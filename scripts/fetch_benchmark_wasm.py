@@ -21,6 +21,8 @@
 # Usage:  python3 scripts/fetch_benchmark_wasm.py
 import base64, struct, hashlib, json, subprocess, sys, os, time, datetime, re
 
+import utils.transport
+import utils.session
 OUT_DIR = os.path.join(os.path.dirname(__file__), "..", "benchmark-data", "mainnet")
 OUT_DIR = os.path.abspath(OUT_DIR)
 
