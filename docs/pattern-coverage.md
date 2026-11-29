@@ -207,7 +207,7 @@ functions, or more decompilation artifacts). Improvements pass; an intentional
 change refreshes the baseline (`scripts/rebuild-benchmark-baseline.sh`). Runs in
 the default `cargo test`.
 
-The headline restoration figure this produces — **89.0 %**
+The headline restoration figure this produces — **87.8 %**
 (`benchmark-data/baseline.json` → `overall_restoration`) — is the equal-weight
 mean of per-contract `restoration_pct` across the 24 corpus contracts. It is
 **correctness-blind**: it grades how much of each function lifted to concrete
@@ -278,7 +278,7 @@ every mainnet corpus contract and `cargo check`s the result for
 lifter emitted: output that *looks* like code but does not type-check. The
 metric is "wrong output", not "incomplete output".
 
-Current status: **332 hard errors across 24 contracts** (ceiling 332), with
+Current status: **320 hard errors across 24 contracts** (ceiling 320), with
 **2 contracts compiling cleanly** — `digicus` and `unknown-oracle`.
 Down from 1042 at the start of the v0.0.4 cycle, and up from 303: the
 equivalence gate showed that `fxdao-oracle` and `soroswap-CA4HEQTL` compiled
@@ -306,7 +306,9 @@ is wholly fabricated and holes, and a slot every live range of which has become
 a hole loses its name, since there is no value in it to read. The general
 live-range split was **refused**: every slot whose key is read through the slot
 has more than one write, so no range's end can be bounded without a store the
-lifter dropped. Every intermediate *rise* in
+lifter dropped. The step to 320 turned conditions that cannot be one (an
+`if` on integer literals, a comparison with a hole) into holes. Every
+intermediate *rise* in
 this ratchet has been an audited, deliberate unmask (fixing a type error
 un-suppresses pre-existing brokenness rustc's error recovery was hiding); see
 the running commentary in the `ERROR_CEILING` docstring, which is the
