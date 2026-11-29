@@ -11090,8 +11090,13 @@ fn lift_function_body(
             &|f| detect_i128_intrinsic(wasm_module, f).is_some(),
             &bool_locals,
         );
-        restructured = o.regions > 0;
-        if std::env::var("DBG_RESTRUCT").is_ok() && (o.regions > 0 || !o.refused.is_empty()) {
+        // A function with guards and no join (every multi-level branch
+        // goes to a panic) is lifted exactly too, under the same acceptance
+        // checks.
+        restructured = o.regions > 0 || o.guards > 0;
+        if std::env::var("DBG_RESTRUCT").is_ok()
+            && (o.regions > 0 || o.guards > 0 || !o.refused.is_empty())
+        {
             eprintln!("[RESTRUCT] func {func_index} {o:?}");
         }
     }
