@@ -14058,23 +14058,30 @@ fn stack_val_mentions_iter_marker(v: &StackVal) -> bool {
 /// `Some(true)` if it is non-zero when an element is present, `Some(false)`
 /// if when exhausted. `None` for any other use of the marker.
 fn iter_marker_cond(v: &StackVal, some_out: i64) -> Option<bool> {
+    // The marker holds exactly 0 ("exhausted") or `some_out` (proven by the
+    // adapter's classification). Evaluate the whole condition for both: it
+    // selects the element path exactly when the two results differ.
+    let with_elem = iter_marker_eval(v, some_out)? != 0;
+    let without = iter_marker_eval(v, 0)? != 0;
+    (with_elem != without).then_some(with_elem)
+}
+
+/// The value of `v` when the "has element" marker holds `m`: `None` for
+/// anything but the marker under `eqz` and `==`/`!=` against a constant.
+fn iter_marker_eval(v: &StackVal, m: i64) -> Option<i64> {
     match v {
-        StackVal::IterHasElem => Some(true),
-        StackVal::Eqz(a) => iter_marker_cond(a, some_out).map(|b| !b),
+        StackVal::IterHasElem => Some(m),
+        StackVal::Eqz(a) => Some(i64::from(iter_marker_eval(a, m)? == 0)),
         StackVal::Compare(a, op, b) => {
-            let inner = iter_marker_cond(a, some_out)?;
-            // The marker holds 0 ("exhausted") or `some_out` (proven by the
-            // adapter's classification), so a test against either is exact.
+            let x = iter_marker_eval(a, m)?;
             let k = match b.as_ref() {
                 StackVal::I32(k) => i64::from(*k),
                 StackVal::I64(k) => *k,
                 _ => return None,
             };
-            match (op, k) {
-                (CmpOp::Ne, 0) => Some(inner),
-                (CmpOp::Eq, 0) => Some(!inner),
-                (CmpOp::Eq, k) if k == some_out => Some(inner),
-                (CmpOp::Ne, k) if k == some_out => Some(!inner),
+            match op {
+                CmpOp::Eq => Some(i64::from(x == k)),
+                CmpOp::Ne => Some(i64::from(x != k)),
                 _ => None,
             }
         }
@@ -14151,7 +14158,9 @@ fn classify_vec_iter_next(paths: &[ProtoPath]) -> Option<VecIterNext> {
                 }
                 // Only the out pair is written (the element slot may be left
                 // as it was); the iterator is untouched.
-                if !matches!(p.param_mem.len(), 1 | 2) || p.param_mem.keys().any(|(q, _)| *q != 0) {
+                if !matches!(p.param_mem.len(), 1 | 2)
+                    || p.param_mem.keys().any(|k| !matches!(k, (0, 0 | 8)))
+                {
                     return None;
                 }
                 let (DkVal::I64(d), 8) = p.param_mem.get(&(0, 0))? else {
@@ -14317,7 +14326,9 @@ fn classify_iter_unwrap_adapter_for(
         paths.pop()
     };
     let written = |p: &ProtoPath| -> Option<i64> {
-        if !matches!(p.end, Ok(None)) || p.param_mem.keys().any(|(q, _)| *q != 0) {
+        // Writes only into the output pair: anything else would be state
+        // the rebuilt loop does not reproduce.
+        if !matches!(p.end, Ok(None)) || p.param_mem.keys().any(|k| !matches!(k, (0, 0 | 8))) {
             return None;
         }
         match p.param_mem.get(&(0, 0))? {
@@ -32501,6 +32512,29 @@ mod tests {
             })
         );
         assert!(classify_iter_unwrap_adapter_for(&adapter("i64.const 7"), 0, &next).is_none());
+        // A write outside the output pair, on the exhausted path.
+        let extra = WasmModule::parse(
+            &wat::parse_str(
+                r#"(module (memory 1) (global (mut i32) (i32.const 65536))
+                  (func (param i32 i64 i64)
+                    local.get 1 i64.eqz
+                    if
+                      local.get 0 local.get 2 i64.store offset=8
+                      local.get 0 i64.const 1 i64.store
+                      return
+                    end
+                    local.get 1 i64.const 2 i64.eq
+                    if
+                      local.get 0 i64.const 0 i64.store
+                      local.get 0 i64.const 9 i64.store offset=48
+                      return
+                    end
+                    unreachable))"#,
+            )
+            .expect("wat"),
+        )
+        .expect("module parses");
+        assert!(classify_iter_unwrap_adapter_for(&extra, 0, &next).is_none());
     }
 
     /// The loop prefix at both layouts: #69's (iterator at `F + it`, the
@@ -32568,6 +32602,21 @@ mod tests {
         assert_eq!(iter_marker_cond(&cmp(CmpOp::Eq, 0), 1), Some(false));
         // Any other constant is neither value.
         assert_eq!(iter_marker_cond(&cmp(CmpOp::Eq, 2), 1), None);
+        // A nested test is a 0/1 value, not the marker: with `some_out = 2`,
+        // `(marker != 0) == 2` is false for both marker values.
+        let nested = |k| {
+            StackVal::Compare(
+                Box::new(cmp(CmpOp::Ne, 0)),
+                CmpOp::Eq,
+                Box::new(StackVal::I64(k)),
+            )
+        };
+        assert_eq!(iter_marker_cond(&nested(2), 2), None);
+        assert_eq!(iter_marker_cond(&nested(1), 2), Some(true));
+        assert_eq!(
+            iter_marker_cond(&StackVal::Eqz(Box::new(cmp(CmpOp::Eq, 2))), 2),
+            Some(false)
+        );
     }
 
     /// Aqua's token salt (func 84): the iterator loop sits in the helper's
