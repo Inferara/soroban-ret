@@ -233,12 +233,12 @@
     {
       "file": "soroswap-CA4HEQTL.wasm",
       "entity": "Soroswap",
-      "restoration_pct": 85.0,
+      "restoration_pct": 84.9,
       "spec_functions": 12,
       "fn_clean": 2,
       "fn_partial": 10,
       "fn_logic_lost": 0,
-      "artifacts_total": 36,
+      "artifacts_total": 37,
       "wasm_size": 9894,
       "error": null
     },
@@ -281,12 +281,12 @@
     {
       "file": "ybx-claim-contract-CBBM3WOK.wasm",
       "entity": "YBX Claim Contract",
-      "restoration_pct": 93.1,
+      "restoration_pct": 92.9,
       "spec_functions": 10,
       "fn_clean": 6,
       "fn_partial": 4,
       "fn_logic_lost": 0,
-      "artifacts_total": 17,
+      "artifacts_total": 13,
       "wasm_size": 9990,
       "error": null
     }
