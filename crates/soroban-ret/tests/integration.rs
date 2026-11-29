@@ -3327,3 +3327,65 @@ fn test_decompile_soroban_domains_slot_type_conflicts() {
         "the slot's own binding stays — only its reads collapse:\n{body}"
     );
 }
+
+/// Issue #80: a cross-contract call runs once. The lifter left a call's value
+/// on the stack as the call itself, so every consumer rendered the whole call
+/// again, and each copy is a real call when the output runs.
+#[test]
+fn contract_call_value_is_read_through_one_binding() {
+    let compact = |s: &str| s.split_whitespace().collect::<String>();
+    let body_of = |src: &str, name: &str| {
+        let start = src.find(&format!("pub fn {name}(")).expect("function");
+        let end = src[start..]
+            .find("\n    pub fn ")
+            .unwrap_or(src.len() - start);
+        compact(&src[start..start + end])
+    };
+
+    // ybx's `refund` asks its token for `balance` once, then tests it and
+    // transfers it (it asked three times).
+    let ybx = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/ybx-claim-contract-CBBM3WOK.wasm"
+    ))
+    .expect("decompilation failed");
+    let refund = body_of(&ybx, "refund");
+    assert_eq!(
+        refund.matches("&symbol_short!(\"balance\")").count(),
+        1,
+        "{refund}"
+    );
+    assert!(
+        refund.contains("letbalance=env.invoke_contract"),
+        "{refund}"
+    );
+    assert!(refund.contains("ifbalance>0{"), "{refund}");
+    assert!(refund.contains("balance.into_val(&env),"), "{refund}");
+
+    // soroswap factory's `create_pair` calls the new pair's `initialize`
+    // once; its result check is a hole (it called `initialize` again).
+    let factory = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/soroswap-CA4HEQTL.wasm"
+    ))
+    .expect("decompilation failed");
+    let create_pair = body_of(&factory, "create_pair");
+    assert_eq!(
+        create_pair
+            .matches("self_addr.into_val(&env),token_a.into_val(&env),token_b.into_val(&env)")
+            .count(),
+        1,
+        "{create_pair}"
+    );
+
+    // soroswap router's `remove_liquidity` keeps the pair's `withdraw`: the
+    // call's single use is an unpack of its result, which the optimizer drops
+    // as marshalling, and the call used to go with it.
+    let router = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/soroswap-CAG5LRYQ.wasm"
+    ))
+    .expect("decompilation failed");
+    let remove = body_of(&router, "remove_liquidity");
+    assert!(
+        remove.contains("&var_10,vec![&env,deadline.into_val(&env)],);"),
+        "{remove}"
+    );
+}
