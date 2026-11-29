@@ -127,11 +127,50 @@ fn lift_ledger_call(name: &str, mut args: Vec<SorobanExpr>) -> SorobanExpr {
                 args: vec![hash],
             }
         }
+        // `get_contract_id(deployer, salt)` and `create_contract(deployer,
+        // wasm_hash, salt)` are what the SDK's `DeployerWithAddress` calls
+        // (soroban-sdk `deploy.rs`): `deployed_address()` and the
+        // `deploy(wasm_hash)` its `deploy_v2` replaced for contracts with no
+        // constructor. As raw calls they rendered `env.ledger().get_contract_id(..)`
+        // / `env.ledger().create_contract(..)`, which have no such method (E0599,
+        // issue #73).
+        "get_contract_id" if args.len() == 2 => {
+            let salt = args.pop().unwrap_or(SorobanExpr::Void);
+            let deployer = args.pop().unwrap_or(SorobanExpr::Void);
+            SorobanExpr::MethodCall {
+                object: Box::new(deployer_with_address(deployer, salt)),
+                method: "deployed_address".to_string(),
+                args: vec![],
+            }
+        }
+        "create_contract" if args.len() == 3 => {
+            let salt = args.pop().unwrap_or(SorobanExpr::Void);
+            let wasm_hash = args.pop().unwrap_or(SorobanExpr::Void);
+            let deployer = args.pop().unwrap_or(SorobanExpr::Void);
+            SorobanExpr::MethodCall {
+                object: Box::new(deployer_with_address(deployer, salt)),
+                method: "deploy".to_string(),
+                args: vec![wasm_hash],
+            }
+        }
         _ => SorobanExpr::RawHostCall {
             module: "Ledger".to_string(),
             function: name.to_string(),
             args,
         },
+    }
+}
+
+/// `env.deployer().with_address(deployer, salt)`.
+fn deployer_with_address(deployer: SorobanExpr, salt: SorobanExpr) -> SorobanExpr {
+    SorobanExpr::MethodCall {
+        object: Box::new(SorobanExpr::MethodCall {
+            object: Box::new(SorobanExpr::Env),
+            method: "deployer".to_string(),
+            args: vec![],
+        }),
+        method: "with_address".to_string(),
+        args: vec![deployer, salt],
     }
 }
 
@@ -1052,6 +1091,66 @@ mod tests {
             }
             other => panic!("expected deployer().update_current_contract_wasm, got {other:?}"),
         }
+    }
+
+    /// `get_contract_id` / `create_contract` render as the SDK's
+    /// `DeployerWithAddress` (`with_address(deployer, salt)`), not as methods
+    /// the `Ledger` does not have (E0599, issue #73).
+    #[test]
+    fn ledger_contract_id_and_create_lower_to_deployer_with_address() {
+        let p = |n: &str| SorobanExpr::Param(n.into());
+        let with_address = |e: &SorobanExpr| match e {
+            SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            } if method == "with_address" => {
+                assert!(matches!(
+                    object.as_ref(),
+                    SorobanExpr::MethodCall { method, .. } if method == "deployer"
+                ));
+                assert!(matches!(
+                    args.as_slice(),
+                    [SorobanExpr::Param(d), SorobanExpr::Param(s)] if d == "factory" && s == "salt"
+                ));
+            }
+            other => panic!("expected with_address(factory, salt), got {other:?}"),
+        };
+        match lift_host_call(
+            &hf(HostModule::Ledger, "get_contract_id"),
+            vec![p("factory"), p("salt")],
+        ) {
+            SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            } => {
+                assert_eq!(method, "deployed_address");
+                assert!(args.is_empty());
+                with_address(&object);
+            }
+            other => panic!("{other:?}"),
+        }
+        match lift_host_call(
+            &hf(HostModule::Ledger, "create_contract"),
+            vec![p("factory"), p("hash"), p("salt")],
+        ) {
+            SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            } => {
+                assert_eq!(method, "deploy");
+                assert!(matches!(args.as_slice(), [SorobanExpr::Param(h)] if h == "hash"));
+                with_address(&object);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Any other arity stays the raw call.
+        assert!(matches!(
+            lift_host_call(&hf(HostModule::Ledger, "get_contract_id"), vec![p("x")]),
+            SorobanExpr::RawHostCall { .. }
+        ));
     }
 
     // ----- Address -----

@@ -645,7 +645,17 @@ use std::process::Command;
 /// mismatch hid in the same functions (seven un-annotated `let value =
 /// get(..)` reads, a `Map::new` and a `Vec::new` nothing pins the element
 /// type of, two `Option::get` on `swaps_chain.get(todo!())`).
-const ERROR_CEILING: u32 = 304;
+/// → 278 (issue #73, the deployer host calls: −26). `get_contract_id` and
+/// `create_contract` rendered as `env.ledger().get_contract_id(..)` /
+/// `.create_contract(..)`, methods the `Ledger` does not have. They are the
+/// SDK's `env.deployer().with_address(deployer, salt).deployed_address()` and
+/// `.deploy(wasm_hash)`. soroswap-CAG5LRYQ 47→17 (the router computes every
+/// pair address this way, as Soroswap's own `pair_for` does); soroswap-CA4HEQTL
+/// 9→13, audited: `create_pair` deploys with the slot `vp` as both the wasm
+/// hash and the salt, and `vp` holds a `DataKey` (the slot issue #80 records
+/// as carrying a key, an error sentinel and a lost value). The wrong method
+/// name hid that its arguments are wrong values; rustc now reports them.
+const ERROR_CEILING: u32 = 278;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
