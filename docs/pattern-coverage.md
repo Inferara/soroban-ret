@@ -278,7 +278,7 @@ every mainnet corpus contract and `cargo check`s the result for
 lifter emitted: output that *looks* like code but does not type-check. The
 metric is "wrong output", not "incomplete output".
 
-Current status: **278 hard errors across 24 contracts** (ceiling 278), with
+Current status: **265 hard errors across 24 contracts** (ceiling 265), with
 **2 contracts compiling cleanly** — `digicus` and `unknown-oracle`.
 Down from 1042 at the start of the v0.0.4 cycle, and up from 303: the
 equivalence gate showed that `fxdao-oracle` and `soroswap-CA4HEQTL` compiled
@@ -312,8 +312,9 @@ lifter dropped. The step to 320 turned conditions that cannot be one (an
 the issue-#69 matcher did not accept, which had rendered as one append of the
 first token. The step to 278 rendered the deployer host calls as the SDK
 does (`env.deployer().with_address(deployer, salt).deployed_address()` /
-`.deploy(wasm_hash)`) instead of `Ledger` methods that do not exist. Every
-intermediate *rise* in
+`.deploy(wasm_hash)`) instead of `Ledger` methods that do not exist. The step
+to 265 rendered a functional push chain on a fresh `Vec` as a block with a
+mutable accumulator. Every intermediate *rise* in
 this ratchet has been an audited, deliberate unmask (fixing a type error
 un-suppresses pre-existing brokenness rustc's error recovery was hiding); see
 the running commentary in the `ERROR_CEILING` docstring, which is the

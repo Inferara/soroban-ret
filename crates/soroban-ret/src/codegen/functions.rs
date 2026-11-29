@@ -745,6 +745,9 @@ fn generate_expr_base(expr: &SorobanExpr) -> TokenStream {
             if let Some(toks) = try_bytes_append_chain(expr) {
                 return toks;
             }
+            if let Some(toks) = try_fresh_collection_chain(expr) {
+                return toks;
+            }
             let obj = generate_expr(object);
             let method_ident = safe_ident(method);
             // `ToXdr::to_xdr(self, env: &Env)` — the env argument is part of
@@ -1943,6 +1946,94 @@ fn ref_arg(e: &SorobanExpr) -> TokenStream {
 /// bare (t14 rule); anything else is passed by reference as-is. Gated to
 /// chains whose base is exactly `CollectionNew("Bytes")` — receiver-typed
 /// appends on locals are real mutating statements and are left alone.
+/// Render a functional push chain rooted at a fresh `Vec` as a block with a
+/// mutable accumulator — the same repair as [`try_bytes_append_chain`], for
+/// `vec_push_back` / `vec_push_front` (issue #73).
+///
+/// The lifter models those HOST fns functionally (each returns the new
+/// vector), giving `Vec::new(&env).push_front(x).len()`. The SDK's
+/// `push_front` takes `&mut self` and returns `()`, so every use of the
+/// chain's value is E0599. On a fresh vector the block is exact:
+///
+/// ```text
+/// { let mut vec_acc = Vec::new(&env); vec_acc.push_front(x); vec_acc }
+/// ```
+///
+/// Gated to chains whose base is exactly `CollectionNew("Vec")`: on a local,
+/// the host value is a modified copy while the SDK call mutates the local,
+/// and which of the two the contract read is not decided here. A `Map` chain
+/// (`map_put`) is left alone too: its values' types fix the map's value type
+/// (aqua's pool info is a `Map<Symbol, Val>` of a `Symbol` and a `u32`), and
+/// the accumulator would take the first value's type instead.
+fn try_fresh_collection_chain(e: &SorobanExpr) -> Option<TokenStream> {
+    let mut rev: Vec<(&str, &[SorobanExpr])> = Vec::new();
+    let mut cur = e;
+    loop {
+        match cur {
+            SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            } if matches!(method.as_str(), "push_back" | "push_front") && args.len() == 1 => {
+                rev.push((method.as_str(), args.as_slice()));
+                cur = object;
+            }
+            SorobanExpr::CollectionNew(name) if name == "Vec" && !rev.is_empty() => break,
+            _ => return None,
+        }
+    }
+    let init = generate_expr(cur);
+    let rendered: Vec<(proc_macro2::Ident, Vec<TokenStream>)> = rev
+        .iter()
+        .rev()
+        .map(|(m, args)| (safe_ident(m), args.iter().map(generate_expr).collect()))
+        .collect();
+    let parts: Vec<&TokenStream> = std::iter::once(&init)
+        .chain(rendered.iter().flat_map(|(_, a)| a.iter()))
+        .collect();
+    let acc = fresh_acc_ident("vec_acc", &parts);
+    let links: Vec<TokenStream> = rendered
+        .iter()
+        .map(|(m, args)| quote! { #acc.#m(#(#args),*); })
+        .collect();
+    Some(quote! {
+        {
+            let mut #acc = #init;
+            #(#links)*
+            #acc
+        }
+    })
+}
+
+/// A name for a block's accumulator that no identifier in `parts` uses: the
+/// block's `let` would otherwise hide that name from the arguments rendered
+/// inside it (a pushed `vec_acc.len()` would read the accumulator). `base`,
+/// else `base_1`, `base_2`, …
+fn fresh_acc_ident(base: &str, parts: &[&TokenStream]) -> proc_macro2::Ident {
+    fn collect(ts: &TokenStream, out: &mut std::collections::HashSet<String>) {
+        for tt in ts.clone() {
+            match tt {
+                proc_macro2::TokenTree::Ident(i) => {
+                    out.insert(i.to_string());
+                }
+                proc_macro2::TokenTree::Group(g) => collect(&g.stream(), out),
+                _ => {}
+            }
+        }
+    }
+    let mut used = std::collections::HashSet::new();
+    for p in parts {
+        collect(p, &mut used);
+    }
+    let mut name = base.to_string();
+    let mut k = 1;
+    while used.contains(&name) {
+        name = format!("{base}_{k}");
+        k += 1;
+    }
+    proc_macro2::Ident::new(&name, proc_macro2::Span::call_site())
+}
+
 fn try_bytes_append_chain(e: &SorobanExpr) -> Option<TokenStream> {
     let mut rev_args: Vec<&SorobanExpr> = Vec::new();
     let mut cur = e;
@@ -1960,29 +2051,34 @@ fn try_bytes_append_chain(e: &SorobanExpr) -> Option<TokenStream> {
             _ => return None,
         }
     }
-    let appends: Vec<TokenStream> = rev_args
+    let rendered: Vec<(&SorobanExpr, TokenStream)> = rev_args
         .iter()
         .rev()
-        .map(|a| {
-            let toks = generate_expr(a);
+        .map(|a| (*a, generate_expr(a)))
+        .collect();
+    let parts: Vec<&TokenStream> = rendered.iter().map(|(_, t)| t).collect();
+    let acc = fresh_acc_ident("bytes_acc", &parts);
+    let appends: Vec<TokenStream> = rendered
+        .iter()
+        .map(|(a, toks)| {
             if is_never_rooted(a) {
                 // Bare `!` coerces to the expected `&Bytes`.
-                quote! { bytes_acc.append(#toks); }
+                quote! { #acc.append(#toks); }
             } else if matches!(
                 a,
                 SorobanExpr::CryptoSha256(_) | SorobanExpr::CryptoKeccak256(_)
             ) {
-                quote! { bytes_acc.append(&Bytes::from(#toks.to_bytes())); }
+                quote! { #acc.append(&Bytes::from(#toks.to_bytes())); }
             } else {
-                quote! { bytes_acc.append(&#toks); }
+                quote! { #acc.append(&#toks); }
             }
         })
         .collect();
     Some(quote! {
         {
-            let mut bytes_acc = Bytes::new(&env);
+            let mut #acc = Bytes::new(&env);
             #(#appends)*
-            bytes_acc
+            #acc
         }
     })
 }
@@ -3241,6 +3337,62 @@ mod generate_expr_tests {
         };
         let out = collapse(&s(generate_expr(&local_append)));
         assert_eq!(out, "salt . append (& x)");
+    }
+
+    /// A functional push chain on a fresh `Vec` is a block with a mutable
+    /// accumulator (the SDK's `push_*` return `()`); on a local, and a `Map`
+    /// chain, it is left as it was (issue #73).
+    #[test]
+    fn fresh_vec_push_chain_renders_as_an_accumulator() {
+        let push = |object, method: &str, x: &str| SorobanExpr::MethodCall {
+            object: boxed(object),
+            method: method.into(),
+            args: vec![SorobanExpr::Param(x.into())],
+        };
+        let chain = push(
+            push(SorobanExpr::CollectionNew("Vec".into()), "push_back", "a"),
+            "push_front",
+            "b",
+        );
+        let len = SorobanExpr::MethodCall {
+            object: boxed(chain),
+            method: "len".into(),
+            args: vec![],
+        };
+        let out = collapse(&s(generate_expr(&len)));
+        assert_eq!(
+            out,
+            "{ let mut vec_acc = Vec :: new (& env) ; vec_acc . push_back (a) ; vec_acc . push_front (b) ; vec_acc } . len ()"
+        );
+        // An argument naming `vec_acc` keeps reading its own value: the
+        // accumulator takes a name the arguments do not use.
+        let collide = SorobanExpr::MethodCall {
+            object: boxed(SorobanExpr::CollectionNew("Vec".into())),
+            method: "push_back".into(),
+            args: vec![SorobanExpr::MethodCall {
+                object: boxed(SorobanExpr::Param("vec_acc".into())),
+                method: "len".into(),
+                args: vec![],
+            }],
+        };
+        assert_eq!(
+            collapse(&s(generate_expr(&collide))),
+            "{ let mut vec_acc_1 = Vec :: new (& env) ; vec_acc_1 . push_back (vec_acc . len ()) ; vec_acc_1 }"
+        );
+        let local = push(SorobanExpr::NamedLocal("v".into()), "push_back", "a");
+        assert_eq!(collapse(&s(generate_expr(&local))), "v . push_back (a)");
+        let map = SorobanExpr::MethodCall {
+            object: boxed(SorobanExpr::CollectionNew("Map".into())),
+            method: "set".into(),
+            args: vec![
+                SorobanExpr::Param("k".into()),
+                SorobanExpr::Param("x".into()),
+            ],
+        };
+        assert_eq!(
+            collapse(&s(generate_expr(&map))),
+            "Map :: new (& env) . set (k , x)"
+        );
     }
 
     #[test]

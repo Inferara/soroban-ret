@@ -655,7 +655,13 @@ use std::process::Command;
 /// hash and the salt, and `vp` holds a `DataKey` (the slot issue #80 records
 /// as carrying a key, an error sentinel and a lost value). The wrong method
 /// name hid that its arguments are wrong values; rustc now reports them.
-const ERROR_CEILING: u32 = 278;
+/// → 265 (issue #73, a push chain on a fresh `Vec`: −13, no rise). The lifter
+/// models `vec_push_back` / `vec_push_front` functionally (each returns the
+/// new vector), so soroswap's router rendered `Vec::new(&env).push_front(x)
+/// .len()` and bound `let var_9 = Vec::new(&env).push_back(x)`: the SDK's
+/// `push_*` return `()`, so every use is E0599. On a fresh vector the chain
+/// is a block with a mutable accumulator, exactly. soroswap-CAG5LRYQ 17→4.
+const ERROR_CEILING: u32 = 265;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
