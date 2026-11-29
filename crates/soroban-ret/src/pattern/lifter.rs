@@ -15709,12 +15709,15 @@ fn i128_result_offsets(func: &crate::wasm::ir::WasmFunction) -> (i32, i32) {
 /// to `[out]` / `[out + 8]` (issue #74).
 ///
 /// `num-integer`'s `Roots::sqrt` for `u128` is a recursion on `x >> 2` with a
-/// 64-bit Newton loop at its base; it is identified by running it, not by its
-/// shape. Only a function of that signature that calls itself is tried, and
-/// it must give the exact root on every input of a fixed set: the edges of
-/// each limb, perfect squares and their neighbours at every width, and
-/// `u128::MAX`. Anything the evaluator cannot run (a host call, a trap, a
-/// step budget overrun) fails the proof.
+/// 64-bit Newton loop at its base. A function of that signature that calls
+/// itself is recognized only when it and everything it calls are exactly
+/// that compiled code ([`NUM_INTEGER_U128_SQRT_SHAPE`]): identical code
+/// computes the same thing on every input, which no set of samples can
+/// show. It must then also give the exact root on a fixed set of inputs (the
+/// edges of each limb, perfect squares and their neighbours at every width,
+/// `u128::MAX`) when run — a check that the shape is read right, and that
+/// nothing in it reaches memory outside the stack frames the evaluator
+/// models.
 fn is_u128_isqrt_helper(module: &WasmModule, func_idx: u32) -> bool {
     use crate::wasm::ir::{WasmInstr as WI, WasmType};
     let Some(ft) = module.get_func_type(func_idx) else {
@@ -15729,9 +15732,60 @@ fn is_u128_isqrt_helper(module: &WasmModule, func_idx: u32) -> bool {
     if !func.body.iter().any(|i| matches!(i, WI::Call(t) if *t == func_idx)) {
         return false;
     }
+    if helper_closure_shape(module, func_idx).as_deref() != Some(NUM_INTEGER_U128_SQRT_SHAPE) {
+        return false;
+    }
     ISQRT_PROOF_VECTORS
         .iter()
         .all(|&x| run_u128_helper(module, func_idx, x) == Some(isqrt_u128(x)))
+}
+
+/// The exact compiled shape of `num-integer`'s `u128` square root and every
+/// function it calls (see [`helper_closure_shape`]), taken from the
+/// liquidity pool fixture's build. Agreeing on a set of inputs is not a
+/// proof: a helper could compute the root everywhere but one input and do
+/// something else there (PR #111 review). Identical code is.
+const NUM_INTEGER_U128_SQRT_SHAPE: &str = include_str!("known_shapes/num_integer_u128_sqrt.txt");
+
+/// `root` and every local function it calls, transitively, as text: each
+/// function's type, locals and instructions, call targets renamed `#k` in
+/// first-visit order so the text does not depend on where the functions sit
+/// in the module. `None` when the closure calls a host import or calls
+/// indirectly — code outside the module whose behaviour the text cannot fix.
+fn helper_closure_shape(module: &WasmModule, root: u32) -> Option<String> {
+    use crate::wasm::ir::WasmInstr as WI;
+    use std::fmt::Write;
+    let mut order = vec![root];
+    let mut out = String::new();
+    let mut k = 0;
+    while let Some(&f) = order.get(k) {
+        if f < module.num_imported_functions {
+            return None;
+        }
+        let func = module.get_function(f)?;
+        let ft = module.get_func_type(f)?;
+        let _ = writeln!(out, "fn #{k} {:?} -> {:?} locals {:?}", ft.params, ft.results, func.locals);
+        for ins in &func.body {
+            match ins {
+                WI::CallIndirect(_) => return None,
+                WI::Call(t) => {
+                    let id = match order.iter().position(|o| o == t) {
+                        Some(id) => id,
+                        None => {
+                            order.push(*t);
+                            order.len() - 1
+                        }
+                    };
+                    let _ = writeln!(out, "  Call(#{id})");
+                }
+                other => {
+                    let _ = writeln!(out, "  {other:?}");
+                }
+            }
+        }
+        k += 1;
+    }
+    Some(out)
 }
 
 /// The inputs a square-root helper is checked on (see
@@ -27299,6 +27353,26 @@ mod tests {
         // The 128-bit multiply.
         assert!(!is_u128_isqrt_helper(&m, 57));
         assert_eq!(run_u128_helper(&m, 50, 1 << 100), Some(1 << 50));
+
+        // One instruction changed anywhere in the closure — the root, or the
+        // Newton step it calls (func 55) — and the helper is no longer
+        // recognized, though it may still agree on every sampled input.
+        let shape_changed = |f: u32, at: fn(&crate::wasm::ir::WasmInstr) -> bool| {
+            let mut m = WasmModule::parse(include_bytes!(
+                "../../../../tests/fixtures/test_liquidity_pool.wasm"
+            ))
+            .expect("module parses");
+            let func = m
+                .functions
+                .iter_mut()
+                .find(|g| g.index == f)
+                .expect("function");
+            let i = func.body.iter().position(at).expect("instruction");
+            func.body.insert(i, crate::wasm::ir::WasmInstr::Nop);
+            is_u128_isqrt_helper(&m, 50)
+        };
+        assert!(!shape_changed(50, |i| matches!(i, crate::wasm::ir::WasmInstr::I64Const(62))));
+        assert!(!shape_changed(55, |i| matches!(i, crate::wasm::ir::WasmInstr::I64DivU)));
     }
 
     #[test]
