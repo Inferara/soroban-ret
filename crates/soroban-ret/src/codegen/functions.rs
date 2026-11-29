@@ -1983,22 +1983,55 @@ fn try_fresh_collection_chain(e: &SorobanExpr) -> Option<TokenStream> {
         }
     }
     let init = generate_expr(cur);
-    let links: Vec<TokenStream> = rev
+    let rendered: Vec<(proc_macro2::Ident, Vec<TokenStream>)> = rev
         .iter()
         .rev()
-        .map(|(m, args)| {
-            let m = safe_ident(m);
-            let args: Vec<TokenStream> = args.iter().map(generate_expr).collect();
-            quote! { vec_acc.#m(#(#args),*); }
-        })
+        .map(|(m, args)| (safe_ident(m), args.iter().map(generate_expr).collect()))
+        .collect();
+    let parts: Vec<&TokenStream> = std::iter::once(&init)
+        .chain(rendered.iter().flat_map(|(_, a)| a.iter()))
+        .collect();
+    let acc = fresh_acc_ident("vec_acc", &parts);
+    let links: Vec<TokenStream> = rendered
+        .iter()
+        .map(|(m, args)| quote! { #acc.#m(#(#args),*); })
         .collect();
     Some(quote! {
         {
-            let mut vec_acc = #init;
+            let mut #acc = #init;
             #(#links)*
-            vec_acc
+            #acc
         }
     })
+}
+
+/// A name for a block's accumulator that no identifier in `parts` uses: the
+/// block's `let` would otherwise hide that name from the arguments rendered
+/// inside it (a pushed `vec_acc.len()` would read the accumulator). `base`,
+/// else `base_1`, `base_2`, …
+fn fresh_acc_ident(base: &str, parts: &[&TokenStream]) -> proc_macro2::Ident {
+    fn collect(ts: &TokenStream, out: &mut std::collections::HashSet<String>) {
+        for tt in ts.clone() {
+            match tt {
+                proc_macro2::TokenTree::Ident(i) => {
+                    out.insert(i.to_string());
+                }
+                proc_macro2::TokenTree::Group(g) => collect(&g.stream(), out),
+                _ => {}
+            }
+        }
+    }
+    let mut used = std::collections::HashSet::new();
+    for p in parts {
+        collect(p, &mut used);
+    }
+    let mut name = base.to_string();
+    let mut k = 1;
+    while used.contains(&name) {
+        name = format!("{base}_{k}");
+        k += 1;
+    }
+    proc_macro2::Ident::new(&name, proc_macro2::Span::call_site())
 }
 
 fn try_bytes_append_chain(e: &SorobanExpr) -> Option<TokenStream> {
@@ -2018,29 +2051,34 @@ fn try_bytes_append_chain(e: &SorobanExpr) -> Option<TokenStream> {
             _ => return None,
         }
     }
-    let appends: Vec<TokenStream> = rev_args
+    let rendered: Vec<(&SorobanExpr, TokenStream)> = rev_args
         .iter()
         .rev()
-        .map(|a| {
-            let toks = generate_expr(a);
+        .map(|a| (*a, generate_expr(a)))
+        .collect();
+    let parts: Vec<&TokenStream> = rendered.iter().map(|(_, t)| t).collect();
+    let acc = fresh_acc_ident("bytes_acc", &parts);
+    let appends: Vec<TokenStream> = rendered
+        .iter()
+        .map(|(a, toks)| {
             if is_never_rooted(a) {
                 // Bare `!` coerces to the expected `&Bytes`.
-                quote! { bytes_acc.append(#toks); }
+                quote! { #acc.append(#toks); }
             } else if matches!(
                 a,
                 SorobanExpr::CryptoSha256(_) | SorobanExpr::CryptoKeccak256(_)
             ) {
-                quote! { bytes_acc.append(&Bytes::from(#toks.to_bytes())); }
+                quote! { #acc.append(&Bytes::from(#toks.to_bytes())); }
             } else {
-                quote! { bytes_acc.append(&#toks); }
+                quote! { #acc.append(&#toks); }
             }
         })
         .collect();
     Some(quote! {
         {
-            let mut bytes_acc = Bytes::new(&env);
+            let mut #acc = Bytes::new(&env);
             #(#appends)*
-            bytes_acc
+            #acc
         }
     })
 }
@@ -3325,6 +3363,21 @@ mod generate_expr_tests {
         assert_eq!(
             out,
             "{ let mut vec_acc = Vec :: new (& env) ; vec_acc . push_back (a) ; vec_acc . push_front (b) ; vec_acc } . len ()"
+        );
+        // An argument naming `vec_acc` keeps reading its own value: the
+        // accumulator takes a name the arguments do not use.
+        let collide = SorobanExpr::MethodCall {
+            object: boxed(SorobanExpr::CollectionNew("Vec".into())),
+            method: "push_back".into(),
+            args: vec![SorobanExpr::MethodCall {
+                object: boxed(SorobanExpr::Param("vec_acc".into())),
+                method: "len".into(),
+                args: vec![],
+            }],
+        };
+        assert_eq!(
+            collapse(&s(generate_expr(&collide))),
+            "{ let mut vec_acc_1 = Vec :: new (& env) ; vec_acc_1 . push_back (vec_acc . len ()) ; vec_acc_1 }"
         );
         let local = push(SorobanExpr::NamedLocal("v".into()), "push_back", "a");
         assert_eq!(collapse(&s(generate_expr(&local))), "v . push_back (a)");
