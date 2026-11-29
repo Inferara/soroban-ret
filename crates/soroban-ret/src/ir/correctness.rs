@@ -27,9 +27,95 @@ use super::soroban_ir::{MatchArm, SorobanExpr, SorobanStmt, StorageType};
 /// disjoint shapes — but expression husking runs first so a later statement
 /// walker never re-inspects a subtree we already neutralised.
 pub fn guard_broken_constructs(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    let stmts = husk_integer_conditions(stmts);
     let stmts = husk_error_sentinel_access(stmts);
     let stmts = drop_breaks_outside_loops(stmts, false);
     declare_undeclared_assignments(stmts)
+}
+
+// ---------------------------------------------------------------------------
+// Detector 0: an `if` on an integer constant (rustc E0308, issue #73).
+// ---------------------------------------------------------------------------
+//
+// A Rust `if` needs a `bool`. A condition built only from integer literals
+// (`!0`, `4294967296 - 1`) is no condition the contract wrote: it is where the
+// lifter lost the value the branch tested and kept a placeholder — aqua-amm's
+// role checks read `if !0 { panic_with_error!(BadRoleUsage) }`, which, read
+// as a constant, would make every call fail. A constant `bool` condition is
+// folded long before this pass, so what is left here is a lost value: the
+// honest render is a hole, `if todo!() { .. }`, never a guessed constant.
+// A `!`-rooted condition (`todo!() < 4294967296`, see
+// `SorobanExpr::is_never_rooted`) collapses to that hole too: it panics
+// before it is tested, so the collapse is exact.
+
+fn husk_integer_conditions(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    stmts
+        .into_iter()
+        .map(|stmt| match stmt {
+            SorobanStmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => SorobanStmt::If {
+                // A `!`-rooted condition (`todo!() < 4294967296`) panics
+                // before it is tested: it IS `todo!()`, and only that form
+                // type-checks (`()` cannot be compared with an integer).
+                condition: if is_integer_constant(&condition) || condition.is_never_rooted() {
+                    SorobanExpr::UnknownVal
+                } else {
+                    condition
+                },
+                then_body: husk_integer_conditions(then_body),
+                else_body: husk_integer_conditions(else_body),
+            },
+            SorobanStmt::Match { scrutinee, arms } => SorobanStmt::Match {
+                scrutinee,
+                arms: arms
+                    .into_iter()
+                    .map(|a| MatchArm {
+                        pattern: a.pattern,
+                        body: husk_integer_conditions(a.body),
+                    })
+                    .collect(),
+            },
+            SorobanStmt::Loop { body } => SorobanStmt::Loop {
+                body: husk_integer_conditions(body),
+            },
+            SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body,
+            } => SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body: husk_integer_conditions(body),
+            },
+            SorobanStmt::Block(body) => SorobanStmt::Block(husk_integer_conditions(body)),
+            other => other,
+        })
+        .collect()
+}
+
+/// An integer literal, or `!`/arithmetic over integer literals only.
+fn is_integer_constant(e: &SorobanExpr) -> bool {
+    use SorobanExpr as E;
+    match e {
+        E::U32Literal(_)
+        | E::I32Literal(_)
+        | E::U64Literal(_)
+        | E::I64Literal(_)
+        | E::U128Literal(_)
+        | E::I128Literal(_) => true,
+        E::Not(a) => is_integer_constant(a),
+        E::Add(a, b) | E::Sub(a, b) | E::Mul(a, b) | E::Div(a, b) | E::Rem(a, b) | E::Shl(a, b) => {
+            is_integer_constant(a) && is_integer_constant(b)
+        }
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2565,6 +2651,79 @@ fn subst_never_uses_stmt(stmt: &mut SorobanStmt, never: &HashSet<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An `if` on integer literals is a lost condition: a hole, never a
+    /// constant (issue #73).
+    #[test]
+    fn integer_constant_condition_is_a_hole() {
+        let panic_if = |condition| SorobanStmt::If {
+            condition,
+            then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+            else_body: Vec::new(),
+        };
+        let not0 = SorobanExpr::Not(Box::new(SorobanExpr::I32Literal(0)));
+        let raw = SorobanExpr::Sub(
+            Box::new(SorobanExpr::I64Literal(4294967296)),
+            Box::new(SorobanExpr::I64Literal(1)),
+        );
+        let out = guard_broken_constructs(vec![
+            panic_if(not0),
+            SorobanStmt::Loop {
+                body: vec![SorobanStmt::If {
+                    condition: raw,
+                    then_body: vec![SorobanStmt::Break],
+                    else_body: Vec::new(),
+                }],
+            },
+        ]);
+        assert!(matches!(
+            &out[0],
+            SorobanStmt::If {
+                condition: SorobanExpr::UnknownVal,
+                ..
+            }
+        ));
+        let SorobanStmt::Loop { body } = &out[1] else {
+            panic!("{out:?}")
+        };
+        assert!(matches!(
+            &body[0],
+            SorobanStmt::If {
+                condition: SorobanExpr::UnknownVal,
+                ..
+            }
+        ));
+        // A real condition, and a bool literal, are left alone.
+        let x = SorobanExpr::Lt(
+            Box::new(SorobanExpr::Param("x".into())),
+            Box::new(SorobanExpr::I32Literal(0)),
+        );
+        let out = guard_broken_constructs(vec![
+            panic_if(x.clone()),
+            panic_if(SorobanExpr::BoolLiteral(true)),
+        ]);
+        assert!(matches!(&out[0], SorobanStmt::If { condition, .. } if *condition == x));
+        // A comparison with a hole is the hole.
+        let lost = SorobanExpr::Lt(
+            Box::new(SorobanExpr::UnknownVal),
+            Box::new(SorobanExpr::I64Literal(4294967296)),
+        );
+        let out2 = guard_broken_constructs(vec![panic_if(lost)]);
+        assert!(matches!(
+            &out2[0],
+            SorobanStmt::If {
+                condition: SorobanExpr::UnknownVal,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &out[1],
+            SorobanStmt::If {
+                condition: SorobanExpr::BoolLiteral(true),
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn lifetime_extensions_are_found_under_the_matching_has_only() {

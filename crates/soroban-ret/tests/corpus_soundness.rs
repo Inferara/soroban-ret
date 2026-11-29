@@ -624,7 +624,15 @@ use std::process::Command;
 /// between `()` and the vec — one mismatch per arm instead of one for a wrong
 /// value). No rise is a new wrong construct: each is code the guess had hidden.
 /// Equivalence stays at 0 divergences with hole cases unchanged at 918.
-const ERROR_CEILING: u32 = 332;
+/// → 320 (issue #73, conditions that cannot be one: −12, no rise). An `if`
+/// on integer literals (`if !0 { panic_with_error!(BadRoleUsage) }` in
+/// aqua-amm's role checks, `if 4294967296 - 1 { break }` in reflector) is a
+/// lost tested value with a placeholder — E0308, and as a constant a wrong
+/// value (every call would fail). A comparison with a hole
+/// (`todo!() < 4294967296`) panics before it is tested and is exactly the
+/// hole — E0277 against an integer. Both render `if todo!()`. aqua-amm 61→54,
+/// aqua-rewards 25→23, lightecho 20→19, reflector ×2 9→8.
+const ERROR_CEILING: u32 = 320;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
