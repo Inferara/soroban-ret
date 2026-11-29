@@ -24598,9 +24598,7 @@ fn may_run_call_afresh(stmts: &[SorobanStmt], call: &SorobanExpr) -> bool {
             else_body,
             ..
         } => may_run_call_afresh(then_body, call) || may_run_call_afresh(else_body, call),
-        SorobanStmt::Match { arms, .. } => {
-            arms.iter().any(|a| may_run_call_afresh(&a.body, call))
-        }
+        SorobanStmt::Match { arms, .. } => arms.iter().any(|a| may_run_call_afresh(&a.body, call)),
         SorobanStmt::Loop { body } | SorobanStmt::For { body, .. } | SorobanStmt::Block(body) => {
             may_run_call_afresh(body, call)
         }

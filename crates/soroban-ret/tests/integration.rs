@@ -3354,7 +3354,10 @@ fn contract_call_value_is_read_through_one_binding() {
         1,
         "{refund}"
     );
-    assert!(refund.contains("letbalance=env.invoke_contract"), "{refund}");
+    assert!(
+        refund.contains("letbalance=env.invoke_contract"),
+        "{refund}"
+    );
     assert!(refund.contains("ifbalance>0{"), "{refund}");
     assert!(refund.contains("balance.into_val(&env),"), "{refund}");
 
