@@ -941,22 +941,48 @@ fn liquidity_pool_deposit_paths_and_reserves() {
     let withdraw = body_of("withdraw");
     // The share total is read once, before the burn lowers it, and the
     // amounts paid out divide by that read (they used to read the total again
-    // after the burn).
+    // after the burn). The inlined burn reads the total again for its own
+    // write, as the source's `burn_shares` does.
     let (before, after) = withdraw
-        .split_once(".set(&DataKey::TotalShares,&(total_shares-share_amount));")
+        .split_once(".set(&DataKey::TotalShares,")
         .expect("burn");
     assert!(
         before.contains("lettotal_shares=env.storage().instance().get::<_,i128>(&DataKey::TotalShares).unwrap();"),
         "{withdraw}"
     );
     assert!(!after.contains("DataKey::TotalShares"), "{withdraw}");
+    // Two transfers, two reserve overflow checks, two reserve writes and the
+    // returned pair.
     assert_eq!(
         after.matches("*share_amount/total_shares").count(),
-        6,
+        8,
+        "{withdraw}"
+    );
+    assert!(!withdraw.contains("/total_shares_"), "{withdraw}");
+    // Its guards (they used to be dropped: a function with no join had its
+    // multi-level `br_if`s to a trap consumed as no-ops). The user's shares
+    // are checked before anything else is read, and both minimum amounts
+    // before the burn.
+    let (head, _) = withdraw.split_once("lettoken_a=").expect("token_a");
+    assert!(
+        head.ends_with("if env.storage().persistent().get::<_,i128>(&DataKey::Shares(to.clone())).unwrap_or(0)<share_amount{panic!();}".replace(' ', "").as_str()),
+        "{withdraw}"
+    );
+    let (pre_burn, burn) = withdraw.split_once(".set(").expect("burn");
+    for min in ["<min_a{panic!();}", "<min_b{panic!();}"] {
+        assert_eq!(pre_burn.matches(min).count(), 1, "{min}:\n{withdraw}");
+        assert!(!burn.contains(min), "{min}:\n{withdraw}");
+    }
+    assert!(
+        pre_burn.contains("ifbalance*share_amount/total_shares<min_a{panic!();}"),
         "{withdraw}"
     );
     assert!(
-        withdraw.contains(".set(&DataKey::Shares(to.clone()),&(env.storage().persistent().get::<_,i128>(&DataKey::Shares(to.clone())).unwrap_or(0)-share_amount)"),
+        pre_burn.ends_with("ifshares<share_amount{panic!();}lettotal_shares_1048591=env.storage().instance().get::<_,i128>(&DataKey::TotalShares).unwrap();ifshares.checked_sub(share_amount).is_none(){panic!();}env.storage().persistent()"),
+        "{withdraw}"
+    );
+    assert!(
+        burn.starts_with("&DataKey::Shares(to.clone()),&(shares-share_amount));"),
         "{withdraw}"
     );
     // `swap` branches on `buy_a` (it used to run both arms on one path and

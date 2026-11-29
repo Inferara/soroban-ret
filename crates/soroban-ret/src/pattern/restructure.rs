@@ -25,10 +25,13 @@
 //! passes "calls an `i128` soft-arith helper", because every other
 //! multi-level join in the corpus is an SDK idiom its recognizers read off
 //! the original shape. A guard (a multi-level branch to a trapping label)
-//! outside a rewritten region is left alone for the same reason: the SDK's
-//! own overflow and marshalling checks take that shape too. The lifter also
-//! keeps a rewrite only when the lift of the rewritten body passes its
-//! acceptance checks (see `lift_function_body`).
+//! outside a rewritten region is rewritten only in a function that calls such
+//! user code, for the same reason: the SDK's own overflow and marshalling
+//! checks take that shape too. A function can have guards and no join at all
+//! (the liquidity pool's `withdraw`: every multi-level branch goes to a
+//! panic); its guards are rewritten all the same. The lifter also keeps a
+//! rewrite only when the lift of the rewritten body passes its acceptance
+//! checks (see `lift_function_body`).
 //!
 //! The region rewrite is a pure control-flow transformation: the body becomes
 //! a CFG of straight-line runs, and each conditional branch is emitted as
@@ -569,6 +572,9 @@ fn branches_on_user_bool(seq: &[StructuredBlock], bool_locals: &[u32]) -> bool {
 /// helper"): that is user code. The SDK's own inline joins — the small/object split
 /// of a `Val` encode or decode, an integer overflow check — call host
 /// functions or nothing, and the lifter has dedicated handling for them.
+///
+/// The standalone guards outside the rewritten regions are rewritten when a
+/// region was, or when the body calls a function `user_call` accepts.
 pub fn restructure_regions(
     body: &mut Vec<StructuredBlock>,
     user_call: &dyn Fn(u32) -> bool,
@@ -670,7 +676,9 @@ pub fn restructure_regions(
         rewritten
     };
 
-    if !rewritten.is_empty() {
+    // A body with no join to rewrite can still have the contract's guards:
+    // rewrite them where the body calls user code.
+    if !rewritten.is_empty() || calls_user_code(body, user_call) {
         out.guards = rewrite_guards(body, &mut vec![labels[0]], &a, &mt, &rewritten);
         apply(body, &rewritten);
     }
@@ -956,27 +964,82 @@ mod tests {
         assert_eq!(o.regions, 0, "{o:?}");
     }
 
-    /// A nested guard to a trapping continuation outside any join region is
-    /// left to the lifter.
-    #[test]
-    fn far_guard_outside_a_region_is_left_alone() {
-        let mut body = structurize(&[
+    /// `block { block { a; br_if 0; b; br_if 1; <user call> } 7; return }
+    /// call 9; unreachable`: a nested guard to a trapping continuation, and
+    /// no join.
+    fn far_guard_without_a_join() -> Vec<StructuredBlock> {
+        structurize(&[
             blk(),
             blk(),
             LocalGet(0),
             BrIf(0),
             LocalGet(1),
             BrIf(1),
+            Call(5),
             End,
             I32Const(7),
             Return,
             End,
             Call(9),
             Unreachable,
-        ]);
-        let o = restructure_regions(&mut body, &|_| true, &[]);
-        assert_eq!(o.regions, 0, "{o:?}");
-        assert!(has_forward_branch(&body));
+        ])
+    }
+
+    /// In a function that calls no user code, a nested guard to a trapping
+    /// continuation is left to the lifter: the SDK's own overflow and
+    /// marshalling checks take that shape.
+    #[test]
+    fn far_guard_outside_user_code_is_left_alone() {
+        let mut body = far_guard_without_a_join();
+        let o = restructure_regions(&mut body, &|_| false, &[]);
+        assert_eq!((o.regions, o.guards), (0, 0), "{o:?}");
+        let StructuredBlock::Block { body: outer, .. } = &body[0] else {
+            panic!("{body:#?}")
+        };
+        let StructuredBlock::Block { body: inner, .. } = &outer[0] else {
+            panic!("{body:#?}")
+        };
+        assert!(
+            matches!(inner[3], StructuredBlock::Instruction(BrIf(1))),
+            "{body:#?}"
+        );
+    }
+
+    /// In a function that calls user code, the same guard becomes an exact
+    /// guard running the trap tail, though no join region is rewritten (the
+    /// liquidity pool's `withdraw`: every multi-level branch goes to a panic).
+    /// The `br_if 0` to a label that does not trap stays.
+    #[test]
+    fn far_guard_in_user_code_without_a_join_runs_the_trap_tail() {
+        let mut body = far_guard_without_a_join();
+        let o = restructure_regions(&mut body, &|f| f == 5, &[]);
+        assert_eq!((o.regions, o.guards), (0, 1), "{o:?}");
+        let StructuredBlock::Block { body: outer, .. } = &body[0] else {
+            panic!("{body:#?}")
+        };
+        let StructuredBlock::Block { body: inner, .. } = &outer[0] else {
+            panic!("{body:#?}")
+        };
+        assert!(
+            matches!(inner[1], StructuredBlock::Instruction(BrIf(0))),
+            "{body:#?}"
+        );
+        assert!(
+            matches!(
+                &inner[3],
+                StructuredBlock::IfElse { block_type, then_body, else_body }
+                    if is_exact_guard(block_type)
+                        && else_body.is_empty()
+                        && matches!(
+                            then_body[..],
+                            [
+                                StructuredBlock::Instruction(Call(9)),
+                                StructuredBlock::Instruction(Unreachable)
+                            ]
+                        )
+            ),
+            "{body:#?}"
+        );
     }
 
     /// In a function with a rewritten region, a guard outside it becomes an
