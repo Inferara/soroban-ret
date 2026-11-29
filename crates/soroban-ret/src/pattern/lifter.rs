@@ -11230,16 +11230,6 @@ fn lift_function_body(
     // An inlined helper's `return` is spliced in as a bare `return`. Where
     // state-changing code follows it, it cannot be this function's exit.
     drop_inlined_returns_before_effects(&mut ctx.stmts);
-    // A cross-contract call that its consumers rendered again is read through
-    // a binding (issue #80).
-    {
-        let ids = Rc::clone(&ctx.next_frame_id);
-        bind_rerendered_calls(&mut ctx.stmts, &mut || {
-            let mut ctr = ids.borrow_mut();
-            *ctr += 1;
-            PROTO_BINDING_BASE + *ctr
-        });
-    }
 
     // Re-attribute enum-payload loads hoisted before a `match` dispatch into the
     // arms (udt::add). Runs over the whole body now that every load is resolved.
@@ -11432,6 +11422,7 @@ fn lift_function_body(
 
     // Check for implicit return: if the function has a return type and there's
     // a meaningful value left on the stack, emit it as a return statement.
+    let mut value_return = false;
     if return_type.is_some()
         && let Some(top) = ctx.stack.last()
     {
@@ -11449,10 +11440,26 @@ fn lift_function_body(
                     && *last_expr == expr
                 {
                     ctx.stmts.pop();
+                } else {
+                    // Nothing was taken back: a call in the returned value
+                    // ran earlier, where its statement still is.
+                    value_return = true;
                 }
                 ctx.stmts.push(SorobanStmt::Return(Some(expr)));
             }
         }
+    }
+
+    // A cross-contract call that its consumers rendered again is read through
+    // a binding (issue #80). After the implicit return, which can be one of
+    // those consumers.
+    {
+        let ids = Rc::clone(&ctx.next_frame_id);
+        bind_rerendered_calls(&mut ctx.stmts, value_return, &mut || {
+            let mut ctr = ids.borrow_mut();
+            *ctr += 1;
+            PROTO_BINDING_BASE + *ctr
+        });
     }
 
     // All-or-nothing for value-returning reconstructions: when no return value was
@@ -24390,16 +24397,23 @@ fn stmt_is_pure_arith_husk(stmt: &SorobanStmt) -> bool {
 /// - another `call;`, `let x = call;` or `x = call;` (anywhere inside it);
 /// - any `return` that mentions the call: a return path drops the trailing
 ///   statement before it renders the returned value, even when that value
-///   only contains the call.
+///   only contains the call. The one exception is `value_return`: the
+///   function's implicit return, built from the value left on the stack
+///   when no statement was taken back for it, is the body's last statement
+///   and reads a call that ran earlier (a call checked and then returned).
 ///
 /// Statements nested in blocks after the call are scanned too: they run after
 /// it, and see a binding made at its level.
 ///
 /// A call with a hole (`UnknownVal`) in it is left alone: it renders the same
 /// as every call that differs only in what was lost.
-fn bind_rerendered_calls(stmts: &mut [SorobanStmt], fresh: &mut dyn FnMut() -> u32) {
+fn bind_rerendered_calls(
+    stmts: &mut [SorobanStmt],
+    value_return: bool,
+    fresh: &mut dyn FnMut() -> u32,
+) {
     let eligible = calls_run_once(stmts);
-    bind_rerendered_calls_in(stmts, &eligible, fresh);
+    bind_rerendered_calls_in(stmts, &eligible, value_return, fresh);
 }
 
 /// The calls [`bind_rerendered_calls`] may bind: each is run by exactly one
@@ -24498,6 +24512,7 @@ fn collect_contract_call_mentions(e: &SorobanExpr, out: &mut Vec<SorobanExpr>) {
 fn bind_rerendered_calls_in(
     stmts: &mut [SorobanStmt],
     eligible: &[SorobanExpr],
+    value_return: bool,
     fresh: &mut dyn FnMut() -> u32,
 ) {
     for i in 0..stmts.len() {
@@ -24517,7 +24532,10 @@ fn bind_rerendered_calls_in(
         let call = call.clone();
         let mut uses: Vec<usize> = Vec::new();
         for (j, stmt) in stmts.iter().enumerate().skip(i + 1) {
-            if may_run_call_afresh(std::slice::from_ref(stmt), &call) {
+            let reads_earlier_run = value_return
+                && j + 1 == stmts.len()
+                && matches!(stmt, SorobanStmt::Return(Some(_)));
+            if !reads_earlier_run && may_run_call_afresh(std::slice::from_ref(stmt), &call) {
                 break;
             }
             if stmt_mentions_expr(stmt, &call) {
@@ -24551,17 +24569,17 @@ fn bind_rerendered_calls_in(
                 else_body,
                 ..
             } => {
-                bind_rerendered_calls_in(then_body, eligible, fresh);
-                bind_rerendered_calls_in(else_body, eligible, fresh);
+                bind_rerendered_calls_in(then_body, eligible, false, fresh);
+                bind_rerendered_calls_in(else_body, eligible, false, fresh);
             }
             SorobanStmt::Match { arms, .. } => {
                 for arm in arms {
-                    bind_rerendered_calls_in(&mut arm.body, eligible, fresh);
+                    bind_rerendered_calls_in(&mut arm.body, eligible, false, fresh);
                 }
             }
             SorobanStmt::Loop { body }
             | SorobanStmt::For { body, .. }
-            | SorobanStmt::Block(body) => bind_rerendered_calls_in(body, eligible, fresh),
+            | SorobanStmt::Block(body) => bind_rerendered_calls_in(body, eligible, false, fresh),
             _ => {}
         }
     }
@@ -27631,14 +27649,15 @@ mod tests {
             then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
             else_body: Vec::new(),
         };
-        let bind = |mut stmts: Vec<SorobanStmt>| {
+        let bind_with = |mut stmts: Vec<SorobanStmt>, value_return: bool| {
             let mut n = 0;
-            bind_rerendered_calls(&mut stmts, &mut || {
+            bind_rerendered_calls(&mut stmts, value_return, &mut || {
                 n += 1;
                 n
             });
             stmts
         };
+        let bind = |stmts: Vec<SorobanStmt>| bind_with(stmts, false);
         let read = |stmt: &SorobanStmt| match stmt {
             SorobanStmt::If { condition, .. } => match condition {
                 SorobanExpr::Gt(a, _) => (**a).clone(),
@@ -27697,6 +27716,36 @@ mod tests {
         assert_eq!(read(&out[1]), SorobanExpr::Local(1));
         assert!(matches!(&out[2], SorobanStmt::Return(Some(e)) if *e == me()));
         assert_eq!(read(&out[3]), me());
+
+        // A call checked and then returned: the function's implicit return,
+        // built from the stack with no statement taken back for it, reads the
+        // call that ran before the check (it used to call again).
+        let checked_then_returned = || {
+            vec![
+                SorobanStmt::Expr(me()),
+                positive(me()),
+                SorobanStmt::Return(Some(me())),
+            ]
+        };
+        let out = bind_with(checked_then_returned(), true);
+        assert_eq!(read(&out[1]), SorobanExpr::Local(1));
+        assert!(
+            matches!(&out[2], SorobanStmt::Return(Some(SorobanExpr::Local(1)))),
+            "{out:?}"
+        );
+        // Not the implicit return: it may run the call afresh.
+        let out = bind_with(checked_then_returned(), false);
+        assert!(matches!(&out[2], SorobanStmt::Return(Some(e)) if *e == me()));
+        // Only the body's last statement is the implicit return.
+        let out = bind_with(
+            vec![
+                SorobanStmt::Expr(me()),
+                SorobanStmt::Return(Some(me())),
+                positive(me()),
+            ],
+            true,
+        );
+        assert!(matches!(&out[1], SorobanStmt::Return(Some(e)) if *e == me()));
     }
 
     #[test]
