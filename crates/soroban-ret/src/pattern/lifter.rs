@@ -804,6 +804,10 @@ struct LiftContext<'a> {
     /// as always passing, and a condition the folds make readable routes
     /// such a guard to merge paths that are not yet exact.
     exact_function: bool,
+    /// The next [`Self::lift_structured`] call is lifting a function body's
+    /// top-level sequence (cleared on entry, so nested sequences see
+    /// `false`). Child contexts start `false`.
+    at_body_top: bool,
     /// WASM locals of declared `u32` parameters that the function body never
     /// writes: a read of one is the incoming raw `Val`. Set for the top-level
     /// function only (empty in inlined callees, whose locals hold the caller's
@@ -880,6 +884,7 @@ impl<'a> LiftContext<'a> {
             relay_index: None,
             pending_store_check: None,
             exact_function: false,
+            at_body_top: false,
             raw_u32_param_locals: Rc::new(Vec::new()),
             raw_param_compare: None,
             bool_param_locals: Rc::new(Vec::new()),
@@ -927,6 +932,7 @@ impl<'a> LiftContext<'a> {
             relay_index: None,
             pending_store_check: None,
             exact_function: self.exact_function,
+            at_body_top: false,
             raw_u32_param_locals: Rc::clone(&self.raw_u32_param_locals),
             raw_param_compare: None,
             bool_param_locals: Rc::clone(&self.bool_param_locals),
@@ -968,48 +974,28 @@ impl<'a> LiftContext<'a> {
         before: &[super::structurize::StructuredBlock],
         after: &[super::structurize::StructuredBlock],
     ) -> Option<bool> {
-        use super::structurize::StructuredBlock;
         use crate::wasm::ir::WasmInstr as WI;
         let (tails, loop_body) = iter_region_levels(body, 0)?;
         let init = iter_init_window(before, self.wasm_module)?;
         // Loop prefix: `next(F + o1, F + vec_abs)`, then
-        // `unwrap(F, load(F + o1), load(F + o1 + 8))`.
-        let flat: Vec<&WI> = loop_body
-            .iter()
-            .take(13)
-            .map(|b| match b {
-                StructuredBlock::Instruction(i) => Some(i),
-                _ => None,
-            })
-            .collect::<Option<_>>()?;
-        let &[
-            WI::LocalGet(f1),
-            WI::I32Const(o1),
-            WI::I32Add,
-            WI::LocalGet(f2),
-            WI::I32Const(it_off),
-            WI::I32Add,
-            WI::Call(next_fn),
-            WI::LocalGet(f3),
-            WI::LocalGet(f4),
-            WI::I64Load(d_off),
-            WI::LocalGet(f5),
-            WI::I64Load(v_off),
-            WI::Call(unwrap_fn),
-        ] = flat.as_slice()
-        else {
-            return None;
-        };
+        // `unwrap(F + a, load(F + o1), load(F + o1 + 8))`. An address at
+        // `F + 0` is `local.get F` alone.
+        let (prefix, f_addrs, o1, it_off, a_off, d_off, v_off, next_fn, unwrap_fn) =
+            iter_loop_prefix(loop_body)?;
+        let (o1, it_off, a_off, d_off, v_off) = (&o1, &it_off, &a_off, &d_off, &v_off);
+        let (next_fn, unwrap_fn) = (&next_fn, &unwrap_fn);
         let f = init.frame_local;
-        if [*f1, *f2, *f3, *f4, *f5].iter().any(|x| *x != f)
+        if f_addrs.iter().any(|x| *x != f)
             || *it_off as u32 != init.vec_abs
             || *o1 < 16
+            || *a_off < 0
             || *d_off != *o1 as u32
             || *v_off != *o1 as u32 + 8
-            // The next-output pair must not overlap the iterator or the
-            // adapter's output pair at `F + 0`.
+            // The three pairs (the iterator, `next`'s output and the
+            // adapter's) do not overlap.
             || byte_ranges_overlap(*o1 as u32, 16, init.vec_abs, 16)
-            || byte_ranges_overlap(0, 16, init.vec_abs, 16)
+            || byte_ranges_overlap(*a_off as u32, 16, init.vec_abs, 16)
+            || byte_ranges_overlap(*a_off as u32, 16, *o1 as u32, 16)
         {
             return None;
         }
@@ -1018,22 +1004,24 @@ impl<'a> LiftContext<'a> {
             .and_then(classify_vec_iter_next)?;
         let adapter = proto_summarize(self.wasm_module, *unwrap_fn)
             .as_deref()
-            .and_then(classify_iter_unwrap_adapter)?;
+            .and_then(classify_iter_unwrap_adapter)
+            .or_else(|| classify_iter_unwrap_adapter_for(self.wasm_module, *unwrap_fn, &next))?;
         if (next.vec_off, next.idx_off, next.len_off) != (0, 8, 12)
             || adapter.none_in != next.none_disc
             || adapter.none_out != 0
         {
             return None;
         }
-        let rest = &loop_body[13..];
+        let rest = &loop_body[prefix..];
         // `rest` may use the frame only to load the adapter's result pair,
         // and never calls the iterator helpers again.
         let mut instrs: Vec<&WI> = Vec::new();
         collect_instrs(rest, &mut instrs);
+        let pair = [*a_off as u32, *a_off as u32 + 8];
         for (k, ins) in instrs.iter().enumerate() {
             match ins {
                 WI::LocalGet(l) if *l == f => {
-                    if !matches!(instrs.get(k + 1), Some(WI::I64Load(0 | 8))) {
+                    if !matches!(instrs.get(k + 1), Some(WI::I64Load(o)) if pair.contains(o)) {
                         return None;
                     }
                 }
@@ -1164,9 +1152,9 @@ impl<'a> LiftContext<'a> {
         }
         let idx_var = fresh(self);
         let elem_var = fresh(self);
-        // The adapter's result pair at `F + 0`: "has element", the element.
-        work.store_frame_slot(fid, fbase, StackVal::IterHasElem, 8);
-        work.store_frame_slot(fid, fbase + 8, StackVal::LetBinding(elem_var), 8);
+        // The adapter's result pair at `F + a`: "has element", the element.
+        work.store_frame_slot(fid, fbase + *a_off, StackVal::IterHasElem, 8);
+        work.store_frame_slot(fid, fbase + *a_off + 8, StackVal::LetBinding(elem_var), 8);
 
         let mut st = IterRegion {
             tails,
@@ -1175,6 +1163,7 @@ impl<'a> LiftContext<'a> {
             post: None,
             normal_k: None,
             elem_breaks: false,
+            some_out: adapter.some_out,
             budget: 256,
         };
         let walked = work.iter_walk(rest, &[], &mut st, false);
@@ -1234,8 +1223,8 @@ impl<'a> LiftContext<'a> {
         {
             let mut slots = self.frame_slots.borrow_mut();
             for off in [
-                0,
-                8,
+                *a_off,
+                *a_off + 8,
                 *o1,
                 *o1 + 8,
                 init.vec_abs as i32,
@@ -1291,7 +1280,7 @@ impl<'a> LiftContext<'a> {
                 StructuredBlock::Instruction(WI::BrIf(d)) => {
                     let cond_val = self.stack.pop()?;
                     if stack_val_mentions_iter_marker(&cond_val) {
-                        let has_elem_when_taken = iter_marker_cond(&cond_val)?;
+                        let has_elem_when_taken = iter_marker_cond(&cond_val, st.some_out)?;
                         // The split happens once, before anything else in
                         // the iteration, on the element path.
                         if st.post.is_some() || !self.stmts.is_empty() || exhausted {
@@ -1367,7 +1356,29 @@ impl<'a> LiftContext<'a> {
                 } => {
                     let cond_val = self.stack.pop()?;
                     if stack_val_mentions_iter_marker(&cond_val) {
-                        return None;
+                        // The split as an `if` (issue #73, aqua's build):
+                        // `if has_elem { element } else { exhausted }`, both
+                        // continuing with what follows the `if`. The same
+                        // rules as the `br_if` split above.
+                        let has_elem_when_true = iter_marker_cond(&cond_val, st.some_out)?;
+                        if st.post.is_some() || !self.stmts.is_empty() || exhausted {
+                            return None;
+                        }
+                        let mut inner = frames.to_vec();
+                        inner.push(rest);
+                        let (elem_arm, none_arm) = if has_elem_when_true {
+                            (then_body, else_body)
+                        } else {
+                            (else_body, then_body)
+                        };
+                        let snap = self.frame_slots.borrow().clone();
+                        let post = self.child_context().iter_walk(none_arm, &inner, st, true)?;
+                        *self.frame_slots.borrow_mut() = snap;
+                        let elem_side = self
+                            .child_context()
+                            .iter_walk(elem_arm, &inner, st, false)?;
+                        st.post = Some(post);
+                        return Some(elem_side);
                     }
                     let condition = crate::ir::optimizer::fold_expr_standalone(stack_val_to_expr(
                         &cond_val,
@@ -1518,7 +1529,7 @@ impl<'a> LiftContext<'a> {
         let pure_orphan = match self.stmts.last() {
             Some(SorobanStmt::Expr(SorobanExpr::MethodCall { method, .. })) => matches!(
                 method.as_str(),
-                "contains_key" | "len" | "get" | "keys" | "values" | "is_empty"
+                "contains_key" | "len" | "get" | "keys" | "values" | "is_empty" | "to_xdr"
             ),
             Some(SorobanStmt::Expr(SorobanExpr::CollectionNew(_))) => true,
             _ => false,
@@ -7426,6 +7437,7 @@ impl<'a> LiftContext<'a> {
 
     fn lift_structured(&mut self, blocks: &[super::structurize::StructuredBlock]) {
         use super::structurize::StructuredBlock;
+        let at_body_top = std::mem::replace(&mut self.at_body_top, false);
         let mut i = 0;
         // Stack depth before a value block that has more than one exit (see
         // `settle_value_block_join`).
@@ -7884,6 +7896,20 @@ impl<'a> LiftContext<'a> {
                     }
                 }
                 StructuredBlock::Loop { body, .. } => {
+                    // SDK `for x in vec.iter()` loop in a function body's own
+                    // sequence (issue #73: aqua's token salt), not inside a
+                    // `block`: the loop and everything after it are the
+                    // region, the code after it the exhaustion path. Only a
+                    // loop no branch leaves except by falling off its end.
+                    if at_body_top
+                        && !branch_escapes(body, 1)
+                        && self
+                            .try_lift_iter_region(&blocks[i..], &blocks[..i], &[])
+                            .is_some()
+                    {
+                        cov_mark::hit!(vec_iter_top_level_loop_rebuilt);
+                        break;
+                    }
                     self.report_loop_gates(body, false);
                     // Issue #38 t23: an armed populate→push relay is
                     // single-shot — the next loop (this one) either consumes
@@ -11182,6 +11208,7 @@ fn lift_function_body(
     }
     I128_LOWER_FAILURES.with(|c| c.set(0));
     ctx.exact_function = restructured;
+    ctx.at_body_top = true;
     ctx.lift_structured(&structured);
     let unlowered = I128_LOWER_FAILURES.with(|c| c.get());
     // The rewrite is an exact control-flow transformation, so it can only
@@ -11201,6 +11228,7 @@ fn lift_function_body(
         plain.raw_u32_param_locals = Rc::clone(&raw_u32_param_locals);
         plain.bool_param_locals = Rc::clone(&bool_param_locals);
         plain.func_index = Some(func_index);
+        plain.at_body_top = true;
         plain.lift_structured(&unrewritten);
         let (kept, lost) = (effect_census(&ctx.stmts), effect_census(&plain.stmts));
         // A terminator with statements after it is cut there by dead-code
@@ -11879,6 +11907,7 @@ fn lift_inline_call_in(
     }
     let log_start = ctx.slot_write_log.borrow().len();
     let fid_start = *ctx.next_frame_id.borrow();
+    ctx.at_body_top = true;
     ctx.lift_structured(&structured);
     // A self-recursive helper is inlined only to a fixed depth, so what its
     // lift wrote into the CALLER's frame slots is one unrolled guess, not
@@ -13800,6 +13829,8 @@ struct IterRegion<'b> {
     normal_k: Option<usize>,
     /// Whether an element path leaves the loop normally (`break`).
     elem_breaks: bool,
+    /// The adapter's "has element" value (its "exhausted" value is 0).
+    some_out: i64,
     budget: u32,
 }
 
@@ -13809,6 +13840,68 @@ fn is_panic_stmt(s: &SorobanStmt) -> bool {
         s,
         SorobanStmt::Expr(SorobanExpr::Panic | SorobanExpr::PanicWithError(_))
     )
+}
+
+/// The prefix of an iterator loop's body (see
+/// [`LiftContext::try_lift_iter_region`]):
+///
+/// ```text
+/// F + o1; F + it; call next
+/// F + a; local.get F; i64.load d; local.get F; i64.load v; call unwrap
+/// ```
+///
+/// where `F + k` is `local.get F; i32.const k; i32.add`, or `local.get F`
+/// alone for `k = 0`. Returns the prefix length, the frame locals read
+/// (all must be `F`), `o1`, `it`, `a`, `d`, `v`, `next` and `unwrap`.
+#[allow(clippy::type_complexity)]
+fn iter_loop_prefix(
+    body: &[super::structurize::StructuredBlock],
+) -> Option<(usize, Vec<u32>, i32, i32, i32, u32, u32, u32, u32)> {
+    use super::structurize::StructuredBlock;
+    use crate::wasm::ir::WasmInstr as WI;
+    let ins = |k: usize| match body.get(k)? {
+        StructuredBlock::Instruction(i) => Some(i),
+        _ => None,
+    };
+    let mut k = 0;
+    let mut frames = Vec::new();
+    let mut addr = |k: &mut usize| -> Option<i32> {
+        let WI::LocalGet(f) = ins(*k)? else {
+            return None;
+        };
+        frames.push(*f);
+        *k += 1;
+        if let (Some(WI::I32Const(c)), Some(WI::I32Add)) = (ins(*k), ins(*k + 1)) {
+            *k += 2;
+            return Some(*c);
+        }
+        Some(0)
+    };
+    let o1 = addr(&mut k)?;
+    let it = addr(&mut k)?;
+    let WI::Call(next) = ins(k)? else {
+        return None;
+    };
+    k += 1;
+    let a = addr(&mut k)?;
+    let WI::LocalGet(f4) = ins(k)? else {
+        return None;
+    };
+    let WI::I64Load(d) = ins(k + 1)? else {
+        return None;
+    };
+    let WI::LocalGet(f5) = ins(k + 2)? else {
+        return None;
+    };
+    let WI::I64Load(v) = ins(k + 3)? else {
+        return None;
+    };
+    let WI::Call(unwrap) = ins(k + 4)? else {
+        return None;
+    };
+    frames.push(*f4);
+    frames.push(*f5);
+    Some((k + 5, frames, o1, it, a, *d, *v, *next, *unwrap))
 }
 
 /// `body` = `[<loop or nested region block>, tail..]`: the region's tails,
@@ -13964,15 +14057,24 @@ fn stack_val_mentions_iter_marker(v: &StackVal) -> bool {
 /// A branch condition that is exactly a test of the "has element" marker:
 /// `Some(true)` if it is non-zero when an element is present, `Some(false)`
 /// if when exhausted. `None` for any other use of the marker.
-fn iter_marker_cond(v: &StackVal) -> Option<bool> {
+fn iter_marker_cond(v: &StackVal, some_out: i64) -> Option<bool> {
     match v {
         StackVal::IterHasElem => Some(true),
-        StackVal::Eqz(a) => iter_marker_cond(a).map(|b| !b),
+        StackVal::Eqz(a) => iter_marker_cond(a, some_out).map(|b| !b),
         StackVal::Compare(a, op, b) => {
-            let inner = iter_marker_cond(a)?;
-            match (op, b.as_ref()) {
-                (CmpOp::Ne, StackVal::I32(0) | StackVal::I64(0)) => Some(inner),
-                (CmpOp::Eq, StackVal::I32(0) | StackVal::I64(0)) => Some(!inner),
+            let inner = iter_marker_cond(a, some_out)?;
+            // The marker holds 0 ("exhausted") or `some_out` (proven by the
+            // adapter's classification), so a test against either is exact.
+            let k = match b.as_ref() {
+                StackVal::I32(k) => i64::from(*k),
+                StackVal::I64(k) => *k,
+                _ => return None,
+            };
+            match (op, k) {
+                (CmpOp::Ne, 0) => Some(inner),
+                (CmpOp::Eq, 0) => Some(!inner),
+                (CmpOp::Eq, k) if k == some_out => Some(inner),
+                (CmpOp::Ne, k) if k == some_out => Some(!inner),
                 _ => None,
             }
         }
@@ -14004,10 +14106,11 @@ struct VecIterNext {
 }
 
 /// Accept a SUMMARY ([`proto_summarize`]) as the `Vec` iterator `next`
-/// protocol only when it is EXACTLY these three paths:
+/// protocol only when it is EXACTLY these three paths (or the first and the
+/// third, for a build without the overflow check — aqua's, issue #73):
 ///
-/// 1. `it.idx <u it.len` false → `out[0] = NONE`, iterator untouched, no
-///    effect;
+/// 1. `it.idx <u it.len` false → `out[0] = NONE` (`out[1]` written or not),
+///    iterator untouched, no effect;
 /// 2. true, and `it.idx + 1` wraps to 0 → the path fails (index overflow);
 /// 3. true → one `vec_get(it.vec, U32Val(it.idx))`, `it.idx = it.idx + 1`,
 ///    `out[1] =` that element, `out[0] =` 0 or the element's tag-mismatch
@@ -14017,9 +14120,12 @@ struct VecIterNext {
 /// incremented index are the SAME entry field; the fetched vector is the
 /// iterator's own field; the stored element is the fetch's result.
 fn classify_vec_iter_next(paths: &[ProtoPath]) -> Option<VecIterNext> {
-    if paths.len() != 3 {
-        return None;
-    }
+    // Three paths with the index-overflow check, two without it.
+    let checked = match paths.len() {
+        3 => true,
+        2 => false,
+        _ => return None,
+    };
     // (param, off, width) of a `ParamField` node.
     let field = |p: &ProtoPath, n: u32| match p.nodes.get(n as usize)? {
         ProtoNode::ParamField { param, off, width } => Some((*param, *off, *width)),
@@ -14043,23 +14149,41 @@ fn classify_vec_iter_next(paths: &[ProtoPath]) -> Option<VecIterNext> {
                 if !p.effects.is_empty() || !matches!(p.end, Ok(None)) {
                     return None;
                 }
-                // Only the out pair is written; the iterator is untouched.
-                if p.param_mem.len() != 2 || p.param_mem.keys().any(|(q, _)| *q != 0) {
+                // Only the out pair is written (the element slot may be left
+                // as it was); the iterator is untouched.
+                if !matches!(p.param_mem.len(), 1 | 2) || p.param_mem.keys().any(|(q, _)| *q != 0) {
                     return None;
                 }
                 let (DkVal::I64(d), 8) = p.param_mem.get(&(0, 0))? else {
                     return None;
                 };
-                if p.param_mem.get(&(0, 8))?.1 != 8 || none.replace((io, lo, *d)).is_some() {
+                if p.param_mem.get(&(0, 8)).is_some_and(|w| w.1 != 8)
+                    || none.replace((io, lo, *d)).is_some()
+                {
                     return None;
                 }
             }
-            [(c, true), (e, taken)] => {
+            [(c, true), rest @ ..] if rest.len() == usize::from(checked) => {
                 let (io, lo) = bound(p, *c)?;
-                // The second decision is `(it.idx + 1) == 0`.
-                let ProtoNode::Eqz(a) = p.nodes.get(*e as usize)? else {
-                    return None;
+                // `a` is `it.idx + 1`: with the check, the second decision is
+                // `(it.idx + 1) == 0`; without it, the value stored back to
+                // the index. Unchecked is still exact: `idx <u len <= u32::MAX`
+                // here, so `idx + 1` cannot wrap.
+                let (a, taken) = match rest {
+                    [(e, taken)] => {
+                        let ProtoNode::Eqz(a) = p.nodes.get(*e as usize)? else {
+                            return None;
+                        };
+                        (*a, *taken)
+                    }
+                    _ => {
+                        let (DkVal::Sym(a), 4) = p.param_mem.get(&(1, io))? else {
+                            return None;
+                        };
+                        (*a, false)
+                    }
                 };
+                let a = &a;
                 let ProtoNode::Add1(i) = p.nodes.get(*a as usize)? else {
                     return None;
                 };
@@ -14078,7 +14202,7 @@ fn classify_vec_iter_next(paths: &[ProtoPath]) -> Option<VecIterNext> {
                 if field(p, *idx)? != (1, io, 4) {
                     return None;
                 }
-                if *taken {
+                if taken {
                     if p.end.is_ok() || overflow {
                         return None;
                     }
@@ -14129,7 +14253,7 @@ fn classify_vec_iter_next(paths: &[ProtoPath]) -> Option<VecIterNext> {
     }
     let (n_io, n_lo, none_disc) = none?;
     let (io, lo, vo, conv_tag) = some?;
-    if !overflow || (n_io, n_lo) != (io, lo) {
+    if overflow != checked || (n_io, n_lo) != (io, lo) {
         return None;
     }
     // A conversion flag is 0/1; NONE must be distinguishable from both.
@@ -14161,6 +14285,66 @@ struct IterUnwrapAdapter {
 /// `disc == NONE` → `out = [none_out, value]`; otherwise `disc as i32 != 0`
 /// → the path fails (the conversion error is unwrapped); otherwise
 /// `out = [some_out, value]`. `value` is passed through untouched.
+/// Prove `func_idx` is the unwrap adapter for `next` by running it on each
+/// discriminant `next` can write (issue #73): `0` (an element, converted),
+/// `1` (the conversion failed — only when `next` checks a tag), and
+/// `next.none_disc`. The value stays symbolic, so each run is one path for
+/// every value. That covers the adapter's whole reachable input, which the
+/// symbolic summary cannot follow when the discriminant is decoded through a
+/// `br_table` (aqua's build):
+///
+/// - `0` → `out[0] = SOME`, `out[1] = value`;
+/// - `1` → traps;
+/// - NONE → `out[0] = NONE`, with `NONE != SOME`.
+fn classify_iter_unwrap_adapter_for(
+    module: &WasmModule,
+    func_idx: u32,
+    next: &VecIterNext,
+) -> Option<IterUnwrapAdapter> {
+    use crate::wasm::ir::WasmType;
+    let ft = module.get_func_type(func_idx)?;
+    if ft.params[..] != [WasmType::I32, WasmType::I64, WasmType::I64] || !ft.results.is_empty() {
+        return None;
+    }
+    let run = |d: i64| -> Option<ProtoPath> {
+        let seed: Vec<ProtoNode> = (0..3).map(ProtoNode::Param).collect();
+        let args = [DkVal::Sym(0), DkVal::I64(d), DkVal::Sym(2)];
+        let mut paths = proto_enumerate_seeded(module, func_idx, &args, &seed)?;
+        // One path: nothing branches on the value.
+        if paths.len() != 1 || !paths[0].decisions.is_empty() || !paths[0].effects.is_empty() {
+            return None;
+        }
+        paths.pop()
+    };
+    let written = |p: &ProtoPath| -> Option<i64> {
+        if !matches!(p.end, Ok(None)) || p.param_mem.keys().any(|(q, _)| *q != 0) {
+            return None;
+        }
+        match p.param_mem.get(&(0, 0))? {
+            (DkVal::I64(d), 8) => Some(*d),
+            _ => None,
+        }
+    };
+    let some = run(0)?;
+    let some_out = written(&some)?;
+    if some.param_mem.len() != 2 || some.param_mem.get(&(0, 8))? != &(DkVal::Sym(2), 8) {
+        return None;
+    }
+    if next.conv_tag.is_some() && run(1)?.end.is_ok() {
+        return None;
+    }
+    let none = run(next.none_disc)?;
+    let none_out = written(&none)?;
+    if none.param_mem.get(&(0, 8)).is_some_and(|w| w.1 != 8) || none_out == some_out {
+        return None;
+    }
+    Some(IterUnwrapAdapter {
+        none_in: next.none_disc,
+        none_out,
+        some_out,
+    })
+}
+
 fn classify_iter_unwrap_adapter(paths: &[ProtoPath]) -> Option<IterUnwrapAdapter> {
     if paths.len() != 3 {
         return None;
@@ -23310,6 +23494,32 @@ fn drop_unreachable_fail_tails(
     }
 }
 
+/// Does any branch inside `blocks` target `depth` or a label outside it,
+/// counted the way [`branch_targets_depth`] counts? A raw control-flow
+/// marker answers yes.
+fn branch_escapes(blocks: &[super::structurize::StructuredBlock], depth: u32) -> bool {
+    use super::structurize::StructuredBlock;
+    use crate::wasm::ir::WasmInstr;
+    blocks.iter().any(|b| match b {
+        StructuredBlock::Instruction(WasmInstr::Br(k) | WasmInstr::BrIf(k)) => *k >= depth,
+        StructuredBlock::Instruction(WasmInstr::BrTable { targets, default }) => {
+            *default >= depth || targets.iter().any(|t| *t >= depth)
+        }
+        StructuredBlock::Block { body, .. } | StructuredBlock::Loop { body, .. } => {
+            branch_escapes(body, depth + 1)
+        }
+        StructuredBlock::IfElse {
+            then_body,
+            else_body,
+            ..
+        } => branch_escapes(then_body, depth + 1) || branch_escapes(else_body, depth + 1),
+        StructuredBlock::Instruction(
+            WasmInstr::Block { .. } | WasmInstr::Loop { .. } | WasmInstr::If { .. },
+        ) => true,
+        _ => false,
+    })
+}
+
 /// Does any branch inside `blocks` target `depth`, counted the way WASM counts
 /// it — every enclosing block, loop and `if` adds one level?
 fn branch_targets_depth(blocks: &[super::structurize::StructuredBlock], depth: u32) -> bool {
@@ -32208,6 +32418,209 @@ mod tests {
         .content
         .map(|c| c.0)
         .unwrap_or_default()
+    }
+
+    fn aqua_amm() -> WasmModule {
+        WasmModule::parse(include_bytes!(
+            "../../../../benchmark-data/mainnet/aqua-amm-CBQDHNBF.wasm"
+        ))
+        .expect("module parses")
+    }
+
+    /// Aqua's build of the iterator helpers (issue #73): `next` (func 95)
+    /// has no index-overflow check, and the unwrap adapter (func 96) decodes
+    /// the discriminant through a `br_table` the symbolic summary cannot
+    /// follow; the adapter is proven per reachable discriminant instead.
+    #[test]
+    fn iter_helpers_of_aquas_build_are_proven() {
+        let m = aqua_amm();
+        let next = proto_summarize(&m, 95)
+            .as_deref()
+            .and_then(classify_vec_iter_next)
+            .expect("next");
+        assert_eq!(
+            next,
+            VecIterNext {
+                vec_off: 0,
+                idx_off: 8,
+                len_off: 12,
+                none_disc: 2,
+                conv_tag: Some(77),
+            }
+        );
+        assert!(
+            proto_summarize(&m, 96)
+                .as_deref()
+                .and_then(classify_iter_unwrap_adapter)
+                .is_none()
+        );
+        assert_eq!(
+            classify_iter_unwrap_adapter_for(&m, 96, &next),
+            Some(IterUnwrapAdapter {
+                none_in: 2,
+                none_out: 0,
+                some_out: 1,
+            })
+        );
+        // `next` itself is no adapter.
+        assert!(classify_iter_unwrap_adapter_for(&m, 95, &next).is_none());
+    }
+
+    /// An adapter that does not pass the element through is not one.
+    #[test]
+    fn iter_adapter_proof_needs_the_element_passed_through() {
+        let adapter = |store_value: &str| {
+            let wat = format!(
+                r#"(module (memory 1) (global (mut i32) (i32.const 65536))
+                  (func (param i32 i64 i64)
+                    local.get 1 i64.eqz
+                    if
+                      local.get 0 {store_value} i64.store offset=8
+                      local.get 0 i64.const 1 i64.store
+                      return
+                    end
+                    local.get 1 i64.const 2 i64.eq
+                    if local.get 0 i64.const 0 i64.store return end
+                    unreachable))"#
+            );
+            WasmModule::parse(&wat::parse_str(&wat).expect("wat")).expect("module parses")
+        };
+        let next = VecIterNext {
+            vec_off: 0,
+            idx_off: 8,
+            len_off: 12,
+            none_disc: 2,
+            conv_tag: Some(77),
+        };
+        assert_eq!(
+            classify_iter_unwrap_adapter_for(&adapter("local.get 2"), 0, &next),
+            Some(IterUnwrapAdapter {
+                none_in: 2,
+                none_out: 0,
+                some_out: 1,
+            })
+        );
+        assert!(classify_iter_unwrap_adapter_for(&adapter("i64.const 7"), 0, &next).is_none());
+    }
+
+    /// The loop prefix at both layouts: #69's (iterator at `F + it`, the
+    /// adapter's pair at `F + 0`) and aqua's (iterator at `F + 0`, the
+    /// adapter's pair at `F + 16`).
+    #[test]
+    fn iter_loop_prefix_reads_both_layouts() {
+        use crate::pattern::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::WasmInstr::*;
+        let i = |v: Vec<crate::wasm::ir::WasmInstr>| {
+            v.into_iter().map(SB::Instruction).collect::<Vec<_>>()
+        };
+        let p = iter_loop_prefix(&i(vec![
+            LocalGet(4),
+            I32Const(32),
+            I32Add,
+            LocalGet(4),
+            I32Const(16),
+            I32Add,
+            Call(9),
+            LocalGet(4),
+            LocalGet(4),
+            I64Load(32),
+            LocalGet(4),
+            I64Load(40),
+            Call(10),
+        ]))
+        .expect("#69 layout");
+        assert_eq!(
+            (p.0, p.2, p.3, p.4, p.5, p.6, p.7, p.8),
+            (13, 32, 16, 0, 32, 40, 9, 10)
+        );
+        let p = iter_loop_prefix(&i(vec![
+            LocalGet(1),
+            I32Const(32),
+            I32Add,
+            LocalGet(1),
+            Call(95),
+            LocalGet(1),
+            I32Const(16),
+            I32Add,
+            LocalGet(1),
+            I64Load(32),
+            LocalGet(1),
+            I64Load(40),
+            Call(96),
+        ]))
+        .expect("aqua layout");
+        assert_eq!(
+            (p.0, p.2, p.3, p.4, p.5, p.6, p.7, p.8),
+            (13, 32, 0, 16, 32, 40, 95, 96)
+        );
+        assert!(p.1.iter().all(|f| *f == 1));
+    }
+
+    /// The marker holds 0 or the adapter's "has element" value: a test
+    /// against either reads exactly.
+    #[test]
+    fn iter_marker_cond_reads_a_test_against_either_value() {
+        let m = || Box::new(StackVal::IterHasElem);
+        let cmp = |op, k| StackVal::Compare(m(), op, Box::new(StackVal::I64(k)));
+        assert_eq!(iter_marker_cond(&cmp(CmpOp::Eq, 1), 1), Some(true));
+        assert_eq!(iter_marker_cond(&cmp(CmpOp::Ne, 1), 1), Some(false));
+        assert_eq!(iter_marker_cond(&cmp(CmpOp::Ne, 0), 1), Some(true));
+        assert_eq!(iter_marker_cond(&cmp(CmpOp::Eq, 0), 1), Some(false));
+        // Any other constant is neither value.
+        assert_eq!(iter_marker_cond(&cmp(CmpOp::Eq, 2), 1), None);
+    }
+
+    /// Aqua's token salt (func 84): the iterator loop sits in the helper's
+    /// own body, not in a `block`, and its exhaustion exit is the fall
+    /// through. Rebuilt as `for t in tokens { bytes.append(t.to_xdr()) }`
+    /// (it rendered `bytes.append(tokens.get(0).to_xdr())` inside a loop that
+    /// ran once).
+    #[test]
+    fn aqua_salt_loop_is_rebuilt_at_a_body_top_level() {
+        cov_mark::check!(vec_iter_top_level_loop_rebuilt);
+        let m = aqua_amm();
+        let stmts = lift_inline_call(
+            &m,
+            &empty_registry(),
+            84,
+            vec![StackVal::Param("tokens".to_string())],
+            0,
+            Rc::new(RefCell::new(HashMap::new())),
+            Rc::new(RefCell::new(0)),
+            Rc::new(RefCell::new(Vec::new())),
+        )
+        .content
+        .map(|c| c.0)
+        .unwrap_or_default();
+        let Some(SorobanStmt::For { end, body, .. }) =
+            stmts.iter().find(|s| matches!(s, SorobanStmt::For { .. }))
+        else {
+            panic!("no `for`: {stmts:?}");
+        };
+        assert!(
+            matches!(end, SorobanExpr::MethodCall { object, method, .. }
+                if method == "len" && **object == SorobanExpr::Param("tokens".into())),
+            "{end:?}"
+        );
+        let [
+            SorobanStmt::Let { name, value, .. },
+            SorobanStmt::Expr(append),
+        ] = body.as_slice()
+        else {
+            panic!("{body:?}");
+        };
+        assert!(
+            matches!(value, SorobanExpr::MethodCall { method, .. } if method == "unwrap"),
+            "{value:?}"
+        );
+        let elem = SorobanExpr::Local(name.trim_start_matches("var_").parse().expect("var_N"));
+        assert!(
+            matches!(append, SorobanExpr::MethodCall { method, args, .. }
+                if method == "append"
+                    && matches!(&args[..], [SorobanExpr::MethodCall { object, method, .. }]
+                        if method == "to_xdr" && **object == elem)),
+            "{append:?}"
+        );
     }
 
     #[test]

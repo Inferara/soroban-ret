@@ -753,6 +753,19 @@ fn generate_expr_base(expr: &SorobanExpr) -> TokenStream {
             if method == "to_xdr" && args.is_empty() {
                 return quote! { #obj.to_xdr(&env) };
             }
+            // The SDK's `append` (`Bytes`, `Vec`) takes the other collection
+            // by reference: `append(&mut self, other: &Self)`. A `!`-rooted
+            // argument stays bare — it coerces to the reference (issue #73).
+            if method == "append"
+                && let [a] = args.as_slice()
+            {
+                let e = generate_expr(a);
+                return if is_never_rooted(a) {
+                    quote! { #obj.append(#e) }
+                } else {
+                    quote! { #obj.append(&#e) }
+                };
+            }
             // BLS12-381 methods take references for most args
             if is_bls_method_chain(object) && is_bls_ref_method(method) {
                 let arg_exprs: Vec<_> = args
@@ -3220,14 +3233,14 @@ mod generate_expr_tests {
             "never arg renders bare: {out}"
         );
         // A receiver-typed append on a local is a REAL mutating statement —
-        // untouched.
+        // kept as one, its argument by reference (`append(&mut self, &Self)`).
         let local_append = SorobanExpr::MethodCall {
             object: boxed(SorobanExpr::NamedLocal("salt".into())),
             method: "append".into(),
             args: vec![SorobanExpr::Param("x".into())],
         };
         let out = collapse(&s(generate_expr(&local_append)));
-        assert_eq!(out, "salt . append (x)");
+        assert_eq!(out, "salt . append (& x)");
     }
 
     #[test]
