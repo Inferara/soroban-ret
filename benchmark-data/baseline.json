@@ -5,12 +5,12 @@
     {
       "file": "aqua-amm-CBQDHNBF.wasm",
       "entity": "Aqua AMM",
-      "restoration_pct": 90.1,
+      "restoration_pct": 90.7,
       "spec_functions": 75,
       "fn_clean": 15,
       "fn_partial": 59,
       "fn_logic_lost": 1,
-      "artifacts_total": 321,
+      "artifacts_total": 409,
       "wasm_size": 44514,
       "error": null
     },

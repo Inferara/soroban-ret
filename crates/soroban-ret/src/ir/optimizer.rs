@@ -8026,6 +8026,26 @@ pub(crate) fn rename_in_stmt(
                 .map(|s| rename_in_stmt(s, renames))
                 .collect(),
         ),
+        // A `for` the lifter built (an SDK iterator loop, issue #69) is here
+        // during optimization: a binding renamed outside it is read inside
+        // it (issue #73 — aqua's salt accumulator kept its old name in the
+        // loop, and the read was holed as unbound).
+        SorobanStmt::For {
+            var,
+            start,
+            end,
+            step,
+            body,
+        } => SorobanStmt::For {
+            var: renames.get(&var).cloned().unwrap_or(var),
+            start: rename_in_expr(start, renames),
+            end: rename_in_expr(end, renames),
+            step,
+            body: body
+                .into_iter()
+                .map(|s| rename_in_stmt(s, renames))
+                .collect(),
+        },
         other => other,
     }
 }
@@ -8553,6 +8573,30 @@ fn stmt_refs_local(stmt: &SorobanStmt, idx: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A binding renamed outside a `for` is renamed where the loop reads it
+    /// (issue #73: aqua's salt accumulator, renamed `bytes`, was read as the
+    /// unbound `var_N` inside the loop and holed).
+    #[test]
+    fn rename_reaches_into_a_for_body() {
+        let renames: std::collections::HashMap<String, String> =
+            [("var_7".to_string(), "bytes".to_string())].into();
+        let f = SorobanStmt::For {
+            var: "i".into(),
+            start: SorobanExpr::U32Literal(0),
+            end: SorobanExpr::Local(7),
+            step: 1,
+            body: vec![SorobanStmt::Expr(SorobanExpr::Local(7))],
+        };
+        let SorobanStmt::For { end, body, .. } = rename_in_stmt(f, &renames) else {
+            panic!("not a for");
+        };
+        assert_eq!(end, SorobanExpr::NamedLocal("bytes".into()));
+        assert!(matches!(
+            &body[..],
+            [SorobanStmt::Expr(SorobanExpr::NamedLocal(n))] if n == "bytes"
+        ));
+    }
 
     #[test]
     fn negated_option_test_flips() {
