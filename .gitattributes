@@ -1,0 +1,2 @@
+# Compared byte-for-byte by the lifter (`is_u128_isqrt_helper`).
+crates/soroban-ret/src/pattern/known_shapes/*.txt text eol=lf

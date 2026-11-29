@@ -931,11 +931,40 @@ fn liquidity_pool_deposit_paths_and_reserves() {
         ),
         "{deposit}"
     );
-    // The minted share balance is the user's own balance, read with its
+    // The minted share balance is the user's own balance, read once with its
     // default (`get_shares` is `get(&Shares(user)).unwrap_or(0)`), not the
-    // total-share count an earlier read left in the result slot.
+    // total-share count an earlier read left in the result slot; the mint
+    // checks the addition before it writes.
     assert!(
-        deposit.contains(".set(&DataKey::Shares(to.clone()),&(env.storage().persistent().get::<_,i128>(&DataKey::Shares(to.clone())).unwrap_or(0)+"),
+        deposit.contains("letshares=env.storage().persistent().get::<_,i128>(&DataKey::Shares(to.clone())).unwrap_or(0);"),
+        "{deposit}"
+    );
+    assert!(
+        deposit.contains("ifshares.checked_add(var_2097167-total_shares).is_none(){panic!();}"),
+        "{deposit}"
+    );
+    assert!(
+        deposit
+            .contains(".set(&DataKey::Shares(to.clone()),&(shares+(var_2097167-total_shares)),);"),
+        "{deposit}"
+    );
+    // The first deposit mints `sqrt(balance_a * balance_b)` shares; the
+    // root is `num-integer`'s, a recursive helper the lifter used to inline
+    // to a fixed depth, which left five holes. Both paths that reach it read
+    // the root, after the sign check `Roots::sqrt` makes.
+    assert!(!deposit.contains("todo!"), "{deposit}");
+    assert_eq!(
+        deposit
+            .matches("=(balance*balance_1048593).isqrt();")
+            .count(),
+        2,
+        "{deposit}"
+    );
+    assert_eq!(
+        deposit
+            .matches("ifbalance*balance_1048593<=-1{panic!();}")
+            .count(),
+        2,
         "{deposit}"
     );
     let withdraw = body_of("withdraw");

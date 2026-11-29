@@ -1859,6 +1859,7 @@ impl<'a> LiftContext<'a> {
             sp: DkVal::StackPtr(0),
             steps: 0,
             gap_zero: None,
+            limits: DkLimits::STANDARD,
             proto: None,
         };
         if dk.run_instrs(&frag, &mut dk_locals, 0, 0).is_none() {
@@ -1953,6 +1954,57 @@ impl<'a> LiftContext<'a> {
     /// On success, writes the result — as a `(lo, hi)` limb pair — to every frame
     /// slot the helper points at, so a later load (whole value or re-decomposed
     /// limbs) recovers it and chained helpers compose.
+    /// Lower a call to a proven 128-bit square-root helper
+    /// ([`is_u128_isqrt_helper`]): `x.isqrt()` written to the result pointer's
+    /// frame slot as a limb pair (`lo@0`, `hi@8`), like the soft-arith helpers.
+    ///
+    /// The helper is the unsigned core; the operand renders as the `i128` it
+    /// is in the caller. `i128::isqrt` agrees with it on every non-negative
+    /// value and panics on a negative one, which the core would read as a
+    /// large unsigned value: the caller's own sign check (`num-integer`'s
+    /// `Roots::sqrt` asserts `x >= 0` before it takes the root) runs first.
+    fn try_lower_isqrt(&mut self, args: &[StackVal]) -> Option<bool> {
+        let [StackVal::FrameSlot(id, base), lo, hi] = args else {
+            return None;
+        };
+        if !base.is_static() {
+            return None;
+        }
+        let (x, clean) = reconstruct_i128_operand(lo, hi)?;
+        if !clean {
+            return None;
+        }
+        let x = {
+            let slots = self.frame_slots.borrow();
+            force_i128_type(stack_val_to_expr(
+                &x,
+                self.params,
+                self.registry,
+                Some(&slots),
+            ))
+        };
+        let result = StackVal::HostCallResult(Box::new(SorobanExpr::MethodCall {
+            object: Box::new(x),
+            method: "isqrt".to_string(),
+            args: Vec::new(),
+        }));
+        let mut slots = self.frame_slots.borrow_mut();
+        for (off, hi) in [(0, false), (8, true)] {
+            slots.insert(
+                (*id, base.base + off),
+                StackVal::I128Limb {
+                    value: Box::new(result.clone()),
+                    hi,
+                },
+            );
+        }
+        drop(slots);
+        self.note_slot_written((*id, base.base));
+        self.note_slot_written((*id, base.base + 8));
+        cov_mark::hit!(isqrt_helper_lowered);
+        Some(true)
+    }
+
     fn try_lower_i128_intrinsic(
         &mut self,
         intr: &I128Intrinsic,
@@ -2094,6 +2146,9 @@ impl<'a> LiftContext<'a> {
                         hi: true,
                     },
                 );
+                drop(slots);
+                self.note_slot_written((*id, base.base + intr.res_lo_off));
+                self.note_slot_written((*id, base.base + intr.res_hi_off));
             }
         }
         self.found_host_calls = true;
@@ -2808,6 +2863,7 @@ impl<'a> LiftContext<'a> {
             sp: DkVal::StackPtr(0),
             steps: 0,
             gap_zero: None,
+            limits: DkLimits::STANDARD,
             proto: None,
         };
         let Some(Some(result)) = ev.eval_call(target_idx, vec![DkVal::StackPtr(DESC_BASE)], 0)
@@ -2899,6 +2955,7 @@ impl<'a> LiftContext<'a> {
             sp: DkVal::StackPtr(0),
             steps: 0,
             gap_zero: None,
+            limits: DkLimits::STANDARD,
             proto: None,
         };
         let Some(Some(result)) = ev.eval_call(target_idx, dk_args, 0) else {
@@ -5593,6 +5650,13 @@ impl<'a> LiftContext<'a> {
                             self.stmts.push(SorobanStmt::Expr(set_expr));
                             self.found_host_calls = true;
                             true
+                        } else if is_u128_isqrt_helper(self.wasm_module, *target_idx)
+                            && let Some(handled) = self.try_lower_isqrt(&args)
+                        {
+                            // A 128-bit integer square root (issue #74: the
+                            // liquidity pool mints `sqrt(a * b)` shares on its
+                            // first deposit), proven by execution.
+                            handled
                         } else if let Some(intr) =
                             detect_i128_intrinsic(self.wasm_module, *target_idx)
                             && let Some(handled) = self.try_lower_i128_intrinsic(&intr, &args)
@@ -7266,6 +7330,17 @@ impl<'a> LiftContext<'a> {
                 cov_mark::hit!(stale_slot_after_unmodelled_store_forgotten);
                 slots.insert(key, StackVal::Unknown);
             }
+        }
+    }
+
+    /// A call handler wrote `key`: it is not stale, whatever it held before
+    /// (see [`Self::check_call_stores`]). A lowered helper can write the very
+    /// value an earlier call left in its result slot — the liquidity pool's
+    /// `deposit` computes `balance_a * balance_b` into the same slot on both
+    /// paths to its square root.
+    fn note_slot_written(&mut self, key: (u32, i32)) {
+        if let Some(check) = self.pending_store_check.as_mut() {
+            check.retain(|(k, _)| *k != key);
         }
     }
 
@@ -12428,6 +12503,7 @@ fn descriptor_key_from_ptr(module: &WasmModule, target_idx: u32, ptr: i32) -> Op
         sp: DkVal::StackPtr(0),
         steps: 0,
         gap_zero: None,
+        limits: DkLimits::STANDARD,
         proto: None,
     };
     if let Some(Some(result)) = ev.eval_call(target_idx, vec![DkVal::I32(ptr)], 0)
@@ -12828,6 +12904,7 @@ fn eval_constant_export(
         sp: DkVal::StackPtr(0),
         steps: 0,
         gap_zero: None,
+        limits: DkLimits::STANDARD,
         proto: None,
     };
     let Some(Some(DkVal::I64(raw))) = ev.run_instrs(&func.body, &mut locals, 1, 0) else {
@@ -13634,6 +13711,7 @@ fn proto_enumerate_seeded(
             sp: DkVal::StackPtr(0),
             steps: 0,
             gap_zero: None,
+            limits: DkLimits::STANDARD,
             proto: Some(ProtoRun {
                 script,
                 nodes: seed.to_vec(),
@@ -14656,9 +14734,36 @@ struct DkEval<'m> {
     /// linker-elided all-zero descriptor row. Static loads inside it read
     /// `0`; everything else about gap memory stays out of model.
     gap_zero: Option<(u32, u32)>,
+    /// How far a run may go (see [`DkLimits`]).
+    limits: DkLimits,
     /// `Some` = protocol mode (issue #67, see [`ProtoRun`]); `None` = the
     /// original concrete-only evaluator, behavior unchanged.
     proto: Option<ProtoRun>,
+}
+
+/// How far a [`DkEval`] run may go.
+#[derive(Debug, Clone, Copy)]
+struct DkLimits {
+    steps: u32,
+    call_depth: u32,
+    /// Whether a called function may contain a loop.
+    loops_in_calls: bool,
+}
+
+impl DkLimits {
+    /// The folds' limits: small helpers, no loops in a callee.
+    const STANDARD: DkLimits = DkLimits {
+        steps: DK_MAX_STEPS,
+        call_depth: DK_MAX_CALL_DEPTH,
+        loops_in_calls: false,
+    };
+    /// Executing a pure arithmetic helper to prove what it computes (issue
+    /// #74: a recursive 128-bit square root, a Newton loop at its base).
+    const PROOF: DkLimits = DkLimits {
+        steps: 200_000,
+        call_depth: 80,
+        loops_in_calls: true,
+    };
 }
 
 impl DkEval<'_> {
@@ -15173,15 +15278,15 @@ impl DkEval<'_> {
     /// (bail the fold); inner value = the function's result (None for void).
     fn eval_call(&mut self, func_idx: u32, args: Vec<DkVal>, depth: u32) -> Option<Option<DkVal>> {
         use crate::wasm::ir::{WasmInstr as WI, WasmType};
-        if depth > DK_MAX_CALL_DEPTH {
+        if depth > self.limits.call_depth {
             return None;
         }
         let func = self.module.get_function(func_idx)?;
         if func.body.len() > DK_MAX_BODY
-            || func
-                .body
-                .iter()
-                .any(|i| matches!(i, WI::Loop { .. } | WI::CallIndirect(_)))
+            || func.body.iter().any(|i| {
+                matches!(i, WI::CallIndirect(_))
+                    || (!self.limits.loops_in_calls && matches!(i, WI::Loop { .. }))
+            })
         {
             return None;
         }
@@ -15253,7 +15358,7 @@ impl DkEval<'_> {
 
         loop {
             self.steps += 1;
-            if self.steps > DK_MAX_STEPS {
+            if self.steps > self.limits.steps {
                 return None;
             }
             let Some(ins) = body.get(ip) else {
@@ -15326,6 +15431,25 @@ impl DkEval<'_> {
                 WI::I64Shl => bin_i64!(|a: i64, b: i64| a.wrapping_shl(b as u32)),
                 WI::I64ShrU => bin_i64!(|a: i64, b: i64| ((a as u64) >> (b as u64 & 63)) as i64),
                 WI::I64ShrS => bin_i64!(|a: i64, b: i64| a.wrapping_shr(b as u32)),
+                // Unsigned divide / remainder: a zero divisor traps (out of model).
+                WI::I64DivU | WI::I64RemU => {
+                    let b = dk_i64(&stack.pop()?)? as u64;
+                    let a = dk_i64(&stack.pop()?)? as u64;
+                    if b == 0 {
+                        return None;
+                    }
+                    let r = if matches!(ins, WI::I64DivU) {
+                        a / b
+                    } else {
+                        a % b
+                    };
+                    stack.push(DkVal::I64(r as i64));
+                }
+                // The IR has no variant for the bit counts; they arrive by name.
+                WI::Unknown(op) if op == "I64Clz" => {
+                    let a = dk_i64(&stack.pop()?)?;
+                    stack.push(DkVal::I64(i64::from(a.leading_zeros())));
+                }
 
                 WI::I32Eqz => {
                     let a = dk_i32(&stack.pop()?)?;
@@ -15592,6 +15716,194 @@ fn i128_result_offsets(func: &crate::wasm::ir::WasmFunction) -> (i32, i32) {
         )
     });
     if checked { (8, 16) } else { (0, 8) }
+}
+
+/// True when `func_idx` is a 128-bit unsigned integer square root:
+/// `(out: i32, lo: i64, hi: i64)`, writing `floor(sqrt(x))` of `x = hi:lo`
+/// to `[out]` / `[out + 8]` (issue #74).
+///
+/// `num-integer`'s `Roots::sqrt` for `u128` is a recursion on `x >> 2` with a
+/// 64-bit Newton loop at its base. A function of that signature that calls
+/// itself is recognized only when it and everything it calls are exactly
+/// that compiled code ([`NUM_INTEGER_U128_SQRT_SHAPE`]): identical code
+/// computes the same thing on every input, which no set of samples can
+/// show. It must then also give the exact root on a fixed set of inputs (the
+/// edges of each limb, perfect squares and their neighbours at every width,
+/// `u128::MAX`) when run — a check that the shape is read right, and that
+/// nothing in it reaches memory outside the stack frames the evaluator
+/// models.
+fn is_u128_isqrt_helper(module: &WasmModule, func_idx: u32) -> bool {
+    use crate::wasm::ir::{WasmInstr as WI, WasmType};
+    let Some(ft) = module.get_func_type(func_idx) else {
+        return false;
+    };
+    if ft.params[..] != [WasmType::I32, WasmType::I64, WasmType::I64] || !ft.results.is_empty() {
+        return false;
+    }
+    let Some(func) = module.get_function(func_idx) else {
+        return false;
+    };
+    if !func
+        .body
+        .iter()
+        .any(|i| matches!(i, WI::Call(t) if *t == func_idx))
+    {
+        return false;
+    }
+    // A checkout may have turned the stored text's line endings into CRLF.
+    if helper_closure_shape(module, func_idx) != Some(NUM_INTEGER_U128_SQRT_SHAPE.replace('\r', ""))
+    {
+        return false;
+    }
+    ISQRT_PROOF_VECTORS
+        .iter()
+        .all(|&x| run_u128_helper(module, func_idx, x) == Some(isqrt_u128(x)))
+}
+
+/// The exact compiled shape of `num-integer`'s `u128` square root and every
+/// function it calls (see [`helper_closure_shape`]), taken from the
+/// liquidity pool fixture's build. Agreeing on a set of inputs is not a
+/// proof: a helper could compute the root everywhere but one input and do
+/// something else there (PR #111 review). Identical code is.
+const NUM_INTEGER_U128_SQRT_SHAPE: &str = include_str!("known_shapes/num_integer_u128_sqrt.txt");
+
+/// `root` and every local function it calls, transitively, as text: each
+/// function's type, locals and instructions, call targets renamed `#k` in
+/// first-visit order so the text does not depend on where the functions sit
+/// in the module. `None` when the closure calls a host import or calls
+/// indirectly — code outside the module whose behaviour the text cannot fix.
+fn helper_closure_shape(module: &WasmModule, root: u32) -> Option<String> {
+    use crate::wasm::ir::WasmInstr as WI;
+    use std::fmt::Write;
+    let mut order = vec![root];
+    let mut out = String::new();
+    let mut k = 0;
+    while let Some(&f) = order.get(k) {
+        if f < module.num_imported_functions {
+            return None;
+        }
+        let func = module.get_function(f)?;
+        let ft = module.get_func_type(f)?;
+        let _ = writeln!(
+            out,
+            "fn #{k} {:?} -> {:?} locals {:?}",
+            ft.params, ft.results, func.locals
+        );
+        for ins in &func.body {
+            match ins {
+                WI::CallIndirect(_) => return None,
+                WI::Call(t) => {
+                    let id = match order.iter().position(|o| o == t) {
+                        Some(id) => id,
+                        None => {
+                            order.push(*t);
+                            order.len() - 1
+                        }
+                    };
+                    let _ = writeln!(out, "  Call(#{id})");
+                }
+                other => {
+                    let _ = writeln!(out, "  {other:?}");
+                }
+            }
+        }
+        k += 1;
+    }
+    Some(out)
+}
+
+/// The inputs a square-root helper is checked on (see
+/// [`is_u128_isqrt_helper`]).
+const ISQRT_PROOF_VECTORS: [u128; 40] = {
+    const fn sq(r: u128) -> u128 {
+        r * r
+    }
+    [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        8,
+        9,
+        10,
+        15,
+        16,
+        17,
+        99,
+        100,
+        101,
+        sq(1 << 16) - 1,
+        sq(1 << 16),
+        (1 << 32) + 1,
+        sq(0xFFFF_FFFF) - 1,
+        sq(0xFFFF_FFFF),
+        sq(0xFFFF_FFFF) + 1,
+        (1 << 63) - 1,
+        1 << 63,
+        u64::MAX as u128,
+        1 << 64,
+        (1 << 64) + 1,
+        sq(1 << 40) - 1,
+        sq((1 << 40) + 7),
+        sq((1 << 40) + 7) + 1,
+        sq((1 << 52) + 3) - 1,
+        sq(u64::MAX as u128) - 1,
+        sq(u64::MAX as u128),
+        sq(u64::MAX as u128) + 1,
+        1 << 126,
+        (1 << 127) - 1,
+        1 << 127,
+        0x1234_5678_9ABC_DEF0_0FED_CBA9_8765_4321,
+        0x7FFF_FFFF_FFFF_FFFF_0000_0000_0000_0001,
+        u128::MAX - 1,
+        u128::MAX,
+    ]
+};
+
+/// `floor(sqrt(n))` (Newton's method from an over-estimate).
+fn isqrt_u128(n: u128) -> u128 {
+    if n < 2 {
+        return n;
+    }
+    let bits = 128 - n.leading_zeros();
+    let mut x: u128 = 1 << bits.div_ceil(2);
+    loop {
+        let y = (x + n / x) / 2;
+        if y >= x {
+            return x;
+        }
+        x = y;
+    }
+}
+
+/// Run a `(out: i32, lo: i64, hi: i64)` helper on `x` and read the 128-bit
+/// value it writes at `[out]` / `[out + 8]`.
+fn run_u128_helper(module: &WasmModule, func_idx: u32, x: u128) -> Option<u128> {
+    // The result goes above the entry stack pointer: the helper's own frame
+    // (and its callees') sits below it.
+    const OUT: i32 = 16;
+    let mut ev = DkEval {
+        module,
+        mem: HashMap::new(),
+        sp: DkVal::StackPtr(0),
+        steps: 0,
+        gap_zero: None,
+        limits: DkLimits::PROOF,
+        proto: None,
+    };
+    let args = vec![
+        DkVal::StackPtr(OUT),
+        DkVal::I64(x as u64 as i64),
+        DkVal::I64((x >> 64) as u64 as i64),
+    ];
+    ev.eval_call(func_idx, args, 0)?;
+    let limb = |off: i32| match ev.mem.get(&(OUT + off)) {
+        Some((DkVal::I64(v), 8)) => Some(*v as u64 as u128),
+        _ => None,
+    };
+    Some(limb(0)? | (limb(8)? << 64))
 }
 
 fn detect_i128_intrinsic(module: &WasmModule, func_idx: u32) -> Option<I128Intrinsic> {
@@ -16661,6 +16973,7 @@ fn load_struct_const_key(
                     sp: DkVal::StackPtr(0),
                     steps: 0,
                     gap_zero,
+                    limits: DkLimits::STANDARD,
                     proto: None,
                 };
                 match ev.eval_call(*t, vec![DkVal::I32(*x)], 0) {
@@ -27035,6 +27348,69 @@ mod tests {
     }
 
     #[test]
+    fn isqrt_reference_is_the_floor_root() {
+        for n in [0u128, 1, 2, 3, 4, 8, 9, 10, 99, 100, 101] {
+            let r = isqrt_u128(n);
+            assert!(r * r <= n && (r + 1) * (r + 1) > n, "{n}: {r}");
+        }
+        assert_eq!(isqrt_u128(u128::MAX), u64::MAX as u128);
+        assert_eq!(isqrt_u128(1 << 126), 1 << 63);
+        for &n in &ISQRT_PROOF_VECTORS {
+            let r = isqrt_u128(n);
+            assert!(r * r <= n, "{n}: {r}");
+            assert!(
+                r.checked_add(1)
+                    .and_then(|s| s.checked_mul(s))
+                    .is_none_or(|s| s > n),
+                "{n}: {r}"
+            );
+        }
+    }
+
+    /// The liquidity pool's `num-integer` square root (func 50) is proven by
+    /// running it; a helper of the same signature that is not one is not
+    /// (issue #74).
+    #[test]
+    fn isqrt_helper_is_proven_by_execution() {
+        let m = WasmModule::parse(include_bytes!(
+            "../../../../tests/fixtures/test_liquidity_pool.wasm"
+        ))
+        .expect("module parses");
+        assert!(is_u128_isqrt_helper(&m, 50));
+        // `(i32, i64, i64)`, not recursive.
+        assert!(!is_u128_isqrt_helper(&m, 43));
+        // The 128-bit multiply.
+        assert!(!is_u128_isqrt_helper(&m, 57));
+        assert_eq!(run_u128_helper(&m, 50, 1 << 100), Some(1 << 50));
+
+        // One instruction changed anywhere in the closure — the root, or the
+        // Newton step it calls (func 55) — and the helper is no longer
+        // recognized, though it may still agree on every sampled input.
+        let shape_changed = |f: u32, at: fn(&crate::wasm::ir::WasmInstr) -> bool| {
+            let mut m = WasmModule::parse(include_bytes!(
+                "../../../../tests/fixtures/test_liquidity_pool.wasm"
+            ))
+            .expect("module parses");
+            let func = m
+                .functions
+                .iter_mut()
+                .find(|g| g.index == f)
+                .expect("function");
+            let i = func.body.iter().position(at).expect("instruction");
+            func.body.insert(i, crate::wasm::ir::WasmInstr::Nop);
+            is_u128_isqrt_helper(&m, 50)
+        };
+        assert!(!shape_changed(50, |i| matches!(
+            i,
+            crate::wasm::ir::WasmInstr::I64Const(62)
+        )));
+        assert!(!shape_changed(55, |i| matches!(
+            i,
+            crate::wasm::ir::WasmInstr::I64DivU
+        )));
+    }
+
+    #[test]
     fn husk_drop_keeps_only_a_top_level_result_binding() {
         let get = |k: &str| SorobanExpr::StorageGet {
             storage_type: StorageType::Instance,
@@ -28015,6 +28391,7 @@ mod tests {
                 sp: DkVal::StackPtr(0),
                 steps: 0,
                 gap_zero,
+                limits: DkLimits::STANDARD,
                 proto: None,
             };
             ev.eval_call(target, vec![DkVal::I32(arg)], 0)
@@ -29644,6 +30021,7 @@ mod tests {
                 sp: DkVal::StackPtr(0),
                 steps: 0,
                 gap_zero: None,
+                limits: DkLimits::STANDARD,
                 proto: None,
             };
             ev.eval_call(disp, vec![sel, payload], 0)
@@ -30437,6 +30815,7 @@ mod tests {
             sp: DkVal::StackPtr(0),
             steps: 0,
             gap_zero: None,
+            limits: DkLimits::STANDARD,
             proto: None,
         };
         ev.store(0, DkVal::I64(0x1122334455667788), 8);
@@ -30760,6 +31139,7 @@ mod tests {
             sp: DkVal::StackPtr(0),
             steps: 0,
             gap_zero: None,
+            limits: DkLimits::STANDARD,
             proto: None,
         };
         assert!(ev.eval_call(9, vec![DkVal::I32(1)], 0).is_none());
