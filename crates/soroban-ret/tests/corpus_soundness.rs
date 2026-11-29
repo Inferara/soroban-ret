@@ -632,7 +632,7 @@ use std::process::Command;
 /// (`todo!() < 4294967296`) panics before it is tested and is exactly the
 /// hole — E0277 against an integer. Both render `if todo!()`. aqua-amm 61→54,
 /// aqua-rewards 25→23, lightecho 20→19, reflector ×2 9→8.
-/// → 301 (issue #73, aqua's token salt: −27 + 8 unmasked = −19). aqua-amm
+/// → 304 (issue #73, aqua's token salt: −27 + 11 unmasked = −16). aqua-amm
 /// builds every pool's salt with `for t in tokens.iter() {
 /// salt.append(&t.to_xdr(e)) }`, the SDK iterator loop issue #69 rebuilds,
 /// in a build #69's matcher did not accept (the loop in the helper's own
@@ -641,10 +641,11 @@ use std::process::Command;
 /// discriminant through a `br_table`; the element test an `if` on `== 1`).
 /// It rendered `bytes.append(tokens.get(0).to_xdr(&env))` inside a loop that
 /// ran once — the first token only, and 27 `&Bytes` mismatches. aqua-amm
-/// 61→42: the loop is the source's, and the 8 rises are errors the type
-/// mismatch hid in the same functions (six un-annotated `let value =
-/// get(..)` reads, two `Option::get` on `swaps_chain.get(todo!())`).
-const ERROR_CEILING: u32 = 301;
+/// 54→38: the loop is the source's, and the 11 rises are errors the type
+/// mismatch hid in the same functions (seven un-annotated `let value =
+/// get(..)` reads, a `Map::new` and a `Vec::new` nothing pins the element
+/// type of, two `Option::get` on `swaps_chain.get(todo!())`).
+const ERROR_CEILING: u32 = 304;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
