@@ -944,7 +944,8 @@ fn liquidity_pool_deposit_paths_and_reserves() {
         "{deposit}"
     );
     assert!(
-        deposit.contains(".set(&DataKey::Shares(to.clone()),&(shares+(var_2097167-total_shares)),);"),
+        deposit
+            .contains(".set(&DataKey::Shares(to.clone()),&(shares+(var_2097167-total_shares)),);"),
         "{deposit}"
     );
     // The first deposit mints `sqrt(balance_a * balance_b)` shares; the
@@ -960,7 +961,9 @@ fn liquidity_pool_deposit_paths_and_reserves() {
         "{deposit}"
     );
     assert_eq!(
-        deposit.matches("ifbalance*balance_1048593<=-1{panic!();}").count(),
+        deposit
+            .matches("ifbalance*balance_1048593<=-1{panic!();}")
+            .count(),
         2,
         "{deposit}"
     );

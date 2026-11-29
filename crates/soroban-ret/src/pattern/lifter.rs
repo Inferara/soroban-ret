@@ -1976,7 +1976,12 @@ impl<'a> LiftContext<'a> {
         }
         let x = {
             let slots = self.frame_slots.borrow();
-            force_i128_type(stack_val_to_expr(&x, self.params, self.registry, Some(&slots)))
+            force_i128_type(stack_val_to_expr(
+                &x,
+                self.params,
+                self.registry,
+                Some(&slots),
+            ))
         };
         let result = StackVal::HostCallResult(Box::new(SorobanExpr::MethodCall {
             object: Box::new(x),
@@ -15428,7 +15433,11 @@ impl DkEval<'_> {
                     if b == 0 {
                         return None;
                     }
-                    let r = if matches!(ins, WI::I64DivU) { a / b } else { a % b };
+                    let r = if matches!(ins, WI::I64DivU) {
+                        a / b
+                    } else {
+                        a % b
+                    };
                     stack.push(DkVal::I64(r as i64));
                 }
                 // The IR has no variant for the bit counts; they arrive by name.
@@ -15729,10 +15738,16 @@ fn is_u128_isqrt_helper(module: &WasmModule, func_idx: u32) -> bool {
     let Some(func) = module.get_function(func_idx) else {
         return false;
     };
-    if !func.body.iter().any(|i| matches!(i, WI::Call(t) if *t == func_idx)) {
+    if !func
+        .body
+        .iter()
+        .any(|i| matches!(i, WI::Call(t) if *t == func_idx))
+    {
         return false;
     }
-    if helper_closure_shape(module, func_idx).as_deref() != Some(NUM_INTEGER_U128_SQRT_SHAPE) {
+    // A checkout may have turned the stored text's line endings into CRLF.
+    if helper_closure_shape(module, func_idx) != Some(NUM_INTEGER_U128_SQRT_SHAPE.replace('\r', ""))
+    {
         return false;
     }
     ISQRT_PROOF_VECTORS
@@ -15764,7 +15779,11 @@ fn helper_closure_shape(module: &WasmModule, root: u32) -> Option<String> {
         }
         let func = module.get_function(f)?;
         let ft = module.get_func_type(f)?;
-        let _ = writeln!(out, "fn #{k} {:?} -> {:?} locals {:?}", ft.params, ft.results, func.locals);
+        let _ = writeln!(
+            out,
+            "fn #{k} {:?} -> {:?} locals {:?}",
+            ft.params, ft.results, func.locals
+        );
         for ins in &func.body {
             match ins {
                 WI::CallIndirect(_) => return None,
@@ -27334,7 +27353,12 @@ mod tests {
         for &n in &ISQRT_PROOF_VECTORS {
             let r = isqrt_u128(n);
             assert!(r * r <= n, "{n}: {r}");
-            assert!(r.checked_add(1).and_then(|s| s.checked_mul(s)).is_none_or(|s| s > n), "{n}: {r}");
+            assert!(
+                r.checked_add(1)
+                    .and_then(|s| s.checked_mul(s))
+                    .is_none_or(|s| s > n),
+                "{n}: {r}"
+            );
         }
     }
 
@@ -27371,8 +27395,14 @@ mod tests {
             func.body.insert(i, crate::wasm::ir::WasmInstr::Nop);
             is_u128_isqrt_helper(&m, 50)
         };
-        assert!(!shape_changed(50, |i| matches!(i, crate::wasm::ir::WasmInstr::I64Const(62))));
-        assert!(!shape_changed(55, |i| matches!(i, crate::wasm::ir::WasmInstr::I64DivU)));
+        assert!(!shape_changed(50, |i| matches!(
+            i,
+            crate::wasm::ir::WasmInstr::I64Const(62)
+        )));
+        assert!(!shape_changed(55, |i| matches!(
+            i,
+            crate::wasm::ir::WasmInstr::I64DivU
+        )));
     }
 
     #[test]
