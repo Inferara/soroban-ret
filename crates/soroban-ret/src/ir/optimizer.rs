@@ -1960,6 +1960,18 @@ fn remove_empty_matches(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
 /// `expr_has_side_effects` classifies raw host calls as side-effectful, and
 /// silently dropping them would delete real semantically-meaningful calls the
 /// lifter failed to recognise. The two predicates must agree.
+/// The outermost cross-contract calls in `e`, in evaluation order.
+fn collect_contract_calls(e: &SorobanExpr, out: &mut Vec<SorobanExpr>) {
+    if matches!(
+        e,
+        SorobanExpr::InvokeContract { .. } | SorobanExpr::TryInvokeContract { .. }
+    ) {
+        out.push(e.clone());
+        return;
+    }
+    super::correctness::for_each_subexpr(e, &mut |c| collect_contract_calls(c, out));
+}
+
 fn remove_orphan_host_calls(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
     let mut result = Vec::new();
     for stmt in stmts {
@@ -1997,12 +2009,27 @@ fn remove_orphan_host_calls(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
             // already express. Only dropped when the result is discarded (a bare
             // expression statement) — a used result lives inside a Let/expr and
             // is left untouched.
-            SorobanStmt::Expr(SorobanExpr::RawHostCall { ref function, .. })
-                if function.ends_with("_to_linear_memory")
-                    || function.ends_with("_from_linear_memory") =>
+            SorobanStmt::Expr(SorobanExpr::RawHostCall {
+                ref function,
+                ref args,
+                ..
+            }) if function.ends_with("_to_linear_memory")
+                || function.ends_with("_from_linear_memory") =>
             {
                 cov_mark::hit!(orphan_linear_memory_marshalling_removed);
-                // Skip — linear-memory marshalling artifact
+                // Skip — linear-memory marshalling artifact. A cross-contract
+                // call it decodes the result of still runs: a single-use
+                // binding of the call is inlined into its only use, and that
+                // use can be this unpack (issue #80, soroswap router's
+                // `remove_liquidity`, where the pair's `withdraw` vanished).
+                let mut calls = Vec::new();
+                for a in args {
+                    collect_contract_calls(a, &mut calls);
+                }
+                if !calls.is_empty() {
+                    cov_mark::hit!(orphan_marshalling_keeps_contract_call);
+                }
+                result.extend(calls.into_iter().map(SorobanStmt::Expr));
             }
             // Recurse into nested bodies
             SorobanStmt::If {
@@ -10266,6 +10293,35 @@ mod tests {
             kept_a_raw_host_call,
             "orphan RawHostCall must survive DCE; got: {out:?}"
         );
+    }
+
+    /// A marshalling unpack dropped as an artifact keeps the cross-contract
+    /// call it decodes (issue #80): the pair's `withdraw` in soroswap's
+    /// router reached the unpack as its only use and vanished with it.
+    #[test]
+    fn remove_orphan_host_calls_keeps_the_call_an_unpack_decodes() {
+        let call = SorobanExpr::InvokeContract {
+            address: Box::new(SorobanExpr::Param("pair".into())),
+            function: Box::new(SorobanExpr::SymbolLiteral("withdraw".into())),
+            args: Vec::new(),
+            return_type: None,
+        };
+        let unpack = |arg: SorobanExpr| {
+            SorobanStmt::Expr(SorobanExpr::RawHostCall {
+                module: "Vec".into(),
+                function: "vec_unpack_to_linear_memory".into(),
+                args: vec![arg, SorobanExpr::UnknownVal],
+            })
+        };
+        cov_mark::check!(orphan_marshalling_keeps_contract_call);
+        let out = remove_orphan_host_calls(vec![unpack(call.clone())]);
+        assert!(
+            matches!(&out[..], [SorobanStmt::Expr(e)] if *e == call),
+            "{out:?}"
+        );
+        // An unpack of anything else still goes.
+        let out = remove_orphan_host_calls(vec![unpack(SorobanExpr::Param("v".into()))]);
+        assert!(out.is_empty(), "{out:?}");
     }
 
     // ----- Val tag expression walkers (issue #4) ----------------------

@@ -11230,6 +11230,16 @@ fn lift_function_body(
     // An inlined helper's `return` is spliced in as a bare `return`. Where
     // state-changing code follows it, it cannot be this function's exit.
     drop_inlined_returns_before_effects(&mut ctx.stmts);
+    // A cross-contract call that its consumers rendered again is read through
+    // a binding (issue #80).
+    {
+        let ids = Rc::clone(&ctx.next_frame_id);
+        bind_rerendered_calls(&mut ctx.stmts, &mut || {
+            let mut ctr = ids.borrow_mut();
+            *ctr += 1;
+            PROTO_BINDING_BASE + *ctr
+        });
+    }
 
     // Re-attribute enum-payload loads hoisted before a `match` dispatch into the
     // arms (udt::add). Runs over the whole body now that every load is resolved.
@@ -24361,6 +24371,263 @@ fn stmt_is_pure_arith_husk(stmt: &SorobanStmt) -> bool {
     }
 }
 
+/// A cross-contract call runs where its statement is, once (issue #80).
+///
+/// The lifter emits a host call as a statement where it runs and leaves its
+/// value on the stack as the call expression itself, so every consumer of the
+/// value renders the whole call again: `ybx-claim-contract` asked its token for
+/// `balance` once and the output asked three times — the statement, the
+/// `> 0` test, and the amount it transfers. Each copy is a real call when the
+/// output runs.
+///
+/// Inside the block of a statement `call;`, a later occurrence of the same
+/// call nested in another statement is that call's value: it becomes `let
+/// var_N = call;` and the occurrences read `var_N`. The scan stops at the
+/// first statement that may run the call afresh, because the lifter renders a
+/// call whose own statement it removed as the whole value of the statement
+/// that takes it:
+///
+/// - another `call;`, `let x = call;` or `x = call;` (anywhere inside it);
+/// - any `return` that mentions the call: a return path drops the trailing
+///   statement before it renders the returned value, even when that value
+///   only contains the call.
+///
+/// Statements nested in blocks after the call are scanned too: they run after
+/// it, and see a binding made at its level.
+///
+/// A call with a hole (`UnknownVal`) in it is left alone: it renders the same
+/// as every call that differs only in what was lost.
+fn bind_rerendered_calls(stmts: &mut [SorobanStmt], fresh: &mut dyn FnMut() -> u32) {
+    let eligible = calls_run_once(stmts);
+    bind_rerendered_calls_in(stmts, &eligible, fresh);
+}
+
+/// The calls [`bind_rerendered_calls`] may bind: each is run by exactly one
+/// statement of the function (`call;`, `let x = call;`, `x = call;`), that
+/// statement is a bare `call;`, and nothing before it in the function
+/// mentions the call. Two statements running the same call (aqua's router
+/// asks its input token for `balance` before a chain of swaps and again
+/// after, and subtracts) make a later copy ambiguous between the two; a copy
+/// before the statement is a value it cannot be.
+fn calls_run_once(stmts: &[SorobanStmt]) -> Vec<SorobanExpr> {
+    fn walk(
+        stmts: &[SorobanStmt],
+        mentioned: &mut Vec<SorobanExpr>,
+        runs: &mut Vec<(SorobanExpr, usize)>,
+        first: &mut Vec<SorobanExpr>,
+    ) {
+        for stmt in stmts {
+            if let SorobanStmt::Expr(c) = stmt
+                && is_contract_call(c)
+                && !mentioned.contains(c)
+            {
+                first.push(c.clone());
+            }
+            if let SorobanStmt::Expr(e)
+            | SorobanStmt::Let { value: e, .. }
+            | SorobanStmt::Assign { value: e, .. } = stmt
+                && is_contract_call(e)
+            {
+                match runs.iter_mut().find(|(c, _)| c == e) {
+                    Some((_, n)) => *n += 1,
+                    None => runs.push((e.clone(), 1)),
+                }
+            }
+            let own: Vec<&SorobanExpr> = match stmt {
+                SorobanStmt::Expr(e)
+                | SorobanStmt::Let { value: e, .. }
+                | SorobanStmt::Assign { value: e, .. }
+                | SorobanStmt::Return(Some(e)) => vec![e],
+                SorobanStmt::If { condition, .. } => vec![condition],
+                SorobanStmt::Match { scrutinee, .. } => vec![scrutinee],
+                SorobanStmt::For { start, end, .. } => vec![start, end],
+                _ => Vec::new(),
+            };
+            for e in own {
+                collect_contract_call_mentions(e, mentioned);
+            }
+            match stmt {
+                SorobanStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    walk(then_body, mentioned, runs, first);
+                    walk(else_body, mentioned, runs, first);
+                }
+                SorobanStmt::Match { arms, .. } => {
+                    for arm in arms {
+                        walk(&arm.body, mentioned, runs, first);
+                    }
+                }
+                SorobanStmt::Loop { body }
+                | SorobanStmt::For { body, .. }
+                | SorobanStmt::Block(body) => walk(body, mentioned, runs, first),
+                _ => {}
+            }
+        }
+    }
+    let (mut mentioned, mut runs, mut first) = (Vec::new(), Vec::new(), Vec::new());
+    walk(stmts, &mut mentioned, &mut runs, &mut first);
+    first.retain(|c| runs.iter().any(|(r, n)| r == c && *n == 1));
+    first
+}
+
+fn is_contract_call(e: &SorobanExpr) -> bool {
+    matches!(
+        e,
+        SorobanExpr::InvokeContract { .. } | SorobanExpr::TryInvokeContract { .. }
+    )
+}
+
+/// Every cross-contract call in `e`, at any depth.
+fn collect_contract_call_mentions(e: &SorobanExpr, out: &mut Vec<SorobanExpr>) {
+    if is_contract_call(e) && !out.contains(e) {
+        out.push(e.clone());
+    }
+    let found = std::cell::RefCell::new(Vec::new());
+    let _ = crate::ir::correctness::map_subexprs(e.clone(), &|c| {
+        found.borrow_mut().push(c.clone());
+        c
+    });
+    for c in found.into_inner() {
+        collect_contract_call_mentions(&c, out);
+    }
+}
+
+fn bind_rerendered_calls_in(
+    stmts: &mut [SorobanStmt],
+    eligible: &[SorobanExpr],
+    fresh: &mut dyn FnMut() -> u32,
+) {
+    for i in 0..stmts.len() {
+        let SorobanStmt::Expr(call) = &stmts[i] else {
+            continue;
+        };
+        if !eligible.contains(call) {
+            continue;
+        }
+        // A call with a hole in it stands for every call that differs only
+        // there: blend-emitter compares the token `balance` of two accounts
+        // it lost, and both render as the same call. Binding would name two
+        // values as one (`balance <= balance`).
+        if expr_mentions(call, &SorobanExpr::UnknownVal) {
+            continue;
+        }
+        let call = call.clone();
+        let mut uses: Vec<usize> = Vec::new();
+        for (j, stmt) in stmts.iter().enumerate().skip(i + 1) {
+            if may_run_call_afresh(std::slice::from_ref(stmt), &call) {
+                break;
+            }
+            if stmt_mentions_expr(stmt, &call) {
+                uses.push(j);
+            }
+        }
+        if uses.is_empty() {
+            continue;
+        }
+        let id = fresh();
+        let binding = SorobanExpr::Local(id);
+        for j in uses {
+            let stmt = std::mem::replace(&mut stmts[j], SorobanStmt::Break);
+            stmts[j] = crate::ir::correctness::map_exprs_in_stmts(vec![stmt], &|e| {
+                replace_expr(e, &call, &binding)
+            })
+            .pop()
+            .expect("one statement in, one out");
+        }
+        stmts[i] = SorobanStmt::Let {
+            name: format!("var_{id}"),
+            mutable: false,
+            value: call,
+        };
+        cov_mark::hit!(rerendered_call_bound);
+    }
+    for stmt in stmts.iter_mut() {
+        match stmt {
+            SorobanStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                bind_rerendered_calls_in(then_body, eligible, fresh);
+                bind_rerendered_calls_in(else_body, eligible, fresh);
+            }
+            SorobanStmt::Match { arms, .. } => {
+                for arm in arms {
+                    bind_rerendered_calls_in(&mut arm.body, eligible, fresh);
+                }
+            }
+            SorobanStmt::Loop { body }
+            | SorobanStmt::For { body, .. }
+            | SorobanStmt::Block(body) => bind_rerendered_calls_in(body, eligible, fresh),
+            _ => {}
+        }
+    }
+}
+
+/// True when a statement in `stmts` (at any depth) may run `call` itself:
+/// see [`bind_rerendered_calls`].
+fn may_run_call_afresh(stmts: &[SorobanStmt], call: &SorobanExpr) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        SorobanStmt::Expr(e)
+        | SorobanStmt::Let { value: e, .. }
+        | SorobanStmt::Assign { value: e, .. } => e == call,
+        SorobanStmt::Return(Some(e)) => expr_mentions(e, call),
+        SorobanStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => may_run_call_afresh(then_body, call) || may_run_call_afresh(else_body, call),
+        SorobanStmt::Match { arms, .. } => {
+            arms.iter().any(|a| may_run_call_afresh(&a.body, call))
+        }
+        SorobanStmt::Loop { body } | SorobanStmt::For { body, .. } | SorobanStmt::Block(body) => {
+            may_run_call_afresh(body, call)
+        }
+        _ => false,
+    })
+}
+
+/// True when `stmt` (at any depth) has an expression containing `target`.
+fn stmt_mentions_expr(stmt: &SorobanStmt, target: &SorobanExpr) -> bool {
+    let found = std::cell::Cell::new(false);
+    let _ = crate::ir::correctness::map_exprs_in_stmts(vec![stmt.clone()], &|e| {
+        if expr_mentions(&e, target) {
+            found.set(true);
+        }
+        e
+    });
+    found.get()
+}
+
+/// True when `e` is or contains `target`.
+fn expr_mentions(e: &SorobanExpr, target: &SorobanExpr) -> bool {
+    let found = std::cell::Cell::new(false);
+    let _ = replace_expr_with(e.clone(), target, &|t| {
+        found.set(true);
+        t
+    });
+    found.get()
+}
+
+/// `e` with every occurrence of `target` replaced by `with`.
+fn replace_expr(e: SorobanExpr, target: &SorobanExpr, with: &SorobanExpr) -> SorobanExpr {
+    replace_expr_with(e, target, &|_| with.clone())
+}
+
+fn replace_expr_with(
+    e: SorobanExpr,
+    target: &SorobanExpr,
+    with: &dyn Fn(SorobanExpr) -> SorobanExpr,
+) -> SorobanExpr {
+    if e == *target {
+        return with(e);
+    }
+    crate::ir::correctness::map_subexprs(e, &|c| replace_expr_with(c, target, with))
+}
+
 /// Remove a bare `return` that is followed, in the same statement list, by
 /// state-changing code.
 ///
@@ -27345,6 +27612,91 @@ mod tests {
             None,
             "halves swapped"
         );
+    }
+
+    /// `bind_rerendered_calls`: a call's later copies read its binding;
+    /// two runs of the call, a hole in it, or a `return` that may run it
+    /// afresh leave the copies alone (issue #80).
+    #[test]
+    fn rerendered_call_reads_one_binding() {
+        let call = |arg: SorobanExpr| SorobanExpr::InvokeContract {
+            address: Box::new(SorobanExpr::Param("token".into())),
+            function: Box::new(SorobanExpr::SymbolLiteral("balance".into())),
+            args: vec![arg],
+            return_type: None,
+        };
+        let me = || call(SorobanExpr::CurrentContractAddress);
+        let positive = |e: SorobanExpr| SorobanStmt::If {
+            condition: SorobanExpr::Gt(Box::new(e), Box::new(SorobanExpr::I128Literal(0))),
+            then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+            else_body: Vec::new(),
+        };
+        let bind = |mut stmts: Vec<SorobanStmt>| {
+            let mut n = 0;
+            bind_rerendered_calls(&mut stmts, &mut || {
+                n += 1;
+                n
+            });
+            stmts
+        };
+        let read = |stmt: &SorobanStmt| match stmt {
+            SorobanStmt::If { condition, .. } => match condition {
+                SorobanExpr::Gt(a, _) => (**a).clone(),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        };
+
+        // `call; if call > 0 {..}` → `let var_1 = call; if var_1 > 0 {..}`,
+        // also inside a later block.
+        cov_mark::check!(rerendered_call_bound);
+        let out = bind(vec![
+            SorobanStmt::Expr(me()),
+            positive(me()),
+            SorobanStmt::Loop {
+                body: vec![positive(me())],
+            },
+        ]);
+        assert!(
+            matches!(&out[0], SorobanStmt::Let { name, value, .. } if name == "var_1" && *value == me()),
+            "{out:?}"
+        );
+        assert_eq!(read(&out[1]), SorobanExpr::Local(1));
+        let SorobanStmt::Loop { body } = &out[2] else {
+            panic!("{out:?}")
+        };
+        assert_eq!(read(&body[0]), SorobanExpr::Local(1));
+
+        // The same call run twice: a later copy may be either value.
+        let twice = vec![
+            SorobanStmt::Expr(me()),
+            SorobanStmt::Block(vec![SorobanStmt::Expr(me())]),
+            positive(me()),
+        ];
+        assert_eq!(format!("{:?}", bind(twice.clone())), format!("{twice:?}"));
+
+        // A copy before the call is not its value.
+        let before = vec![positive(me()), SorobanStmt::Expr(me()), positive(me())];
+        let out = bind(before);
+        assert_eq!(read(&out[0]), me());
+        assert!(matches!(out[1], SorobanStmt::Expr(_)), "{out:?}");
+
+        // A hole in the call stands for every call that differs there.
+        let lost = || call(SorobanExpr::UnknownVal);
+        let holed = vec![SorobanStmt::Expr(lost()), positive(lost())];
+        assert_eq!(format!("{:?}", bind(holed.clone())), format!("{holed:?}"));
+
+        // A `return` that mentions the call may run it afresh: it and every
+        // statement after it are left alone.
+        let out = bind(vec![
+            SorobanStmt::Expr(me()),
+            positive(me()),
+            SorobanStmt::Return(Some(me())),
+            positive(me()),
+        ]);
+        assert_eq!(read(&out[1]), SorobanExpr::Local(1));
+        assert!(matches!(&out[2], SorobanStmt::Return(Some(e)) if *e == me()));
+        assert_eq!(read(&out[3]), me());
     }
 
     #[test]
