@@ -3545,13 +3545,17 @@ fn hoist_stored_collection_updates_in(
             continue;
         };
         let name = format!("var_{n}");
-        let Some(decl) = stmts[..i]
+        let decl = stmts[..i]
             .iter()
-            .rposition(|s| matches!(s, SorobanStmt::Let { name: x, .. } if *x == name))
-        else {
+            .rposition(|s| matches!(s, SorobanStmt::Let { name: x, .. } if *x == name));
+        // Declared once, in an enclosing body (issue #73: digicus
+        // `remove_issues` stores the updated map inside a guard): the update
+        // is applied to a clone below, which leaves the outer binding as the
+        // host's functional update leaves it.
+        if decl.is_none() && bound.get(&name).copied().unwrap_or(0) != 1 {
             i += 1;
             continue;
-        };
+        }
         let SorobanStmt::Expr(SorobanExpr::StorageSet { key, .. }) = &stmts[i] else {
             unreachable!()
         };
@@ -3563,19 +3567,21 @@ fn hoist_stored_collection_updates_in(
         }
         // Every use of the binding lies between its `let` and this store
         // (inclusive), so nothing can observe the in-place update.
-        let mut window_uses = 0usize;
-        walk_exprs(&stmts[decl + 1..=i], &mut |e| {
-            if matches!(e, SorobanExpr::Local(x) if *x == n) {
-                window_uses += 1;
-            }
+        let unobserved = decl.is_some_and(|decl| {
+            let mut window_uses = 0usize;
+            walk_exprs(&stmts[decl + 1..=i], &mut |e| {
+                if matches!(e, SorobanExpr::Local(x) if *x == n) {
+                    window_uses += 1;
+                }
+            });
+            uses.get(&n).copied().unwrap_or(0) == window_uses
+                && bound.get(&name).copied().unwrap_or(0) == 1
         });
-        let unobserved = uses.get(&n).copied().unwrap_or(0) == window_uses
-            && bound.get(&name).copied().unwrap_or(0) == 1;
         let SorobanStmt::Expr(SorobanExpr::StorageSet { value, .. }) = &mut stmts[i] else {
             unreachable!()
         };
         let update = std::mem::replace(value.as_mut(), SorobanExpr::Local(n));
-        if unobserved {
+        if unobserved && let Some(decl) = decl {
             if let SorobanStmt::Let { mutable, .. } = &mut stmts[decl] {
                 *mutable = true;
             }

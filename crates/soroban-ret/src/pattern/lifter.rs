@@ -1965,6 +1965,261 @@ impl<'a> LiftContext<'a> {
     /// On success, writes the result — as a `(lo, hi)` limb pair — to every frame
     /// slot the helper points at, so a later load (whole value or re-decomposed
     /// limbs) recovers it and chained helpers compose.
+    /// `call enc(disc, payload)` where `disc` / `payload` are the decoded
+    /// parts of an enum ARGUMENT `p` (see [`Self::try_absorb_enum_param_decode`])
+    /// and `enc` is PROVEN to be the union's encoder: the value is `p`.
+    ///
+    /// The proof is [`union_encoder_proven`] (executed, not lifted: the
+    /// lifter walks the encoder's own `if` arms one after another and reads
+    /// the last symbol written for every discriminant). Inlined with the
+    /// discriminant unknown, the encode came out as whichever variant that
+    /// walk saw.
+    fn try_fold_enum_reencode(
+        &mut self,
+        target: u32,
+        args: &[StackVal],
+        num_results: usize,
+    ) -> Option<bool> {
+        if num_results != 1 || target < self.wasm_module.num_imported_functions {
+            return None;
+        }
+        let [d, v] = args else {
+            return None;
+        };
+        let expr = |a: &StackVal| {
+            let slots = self.frame_slots.borrow();
+            stack_val_to_expr(a, self.params, self.registry, Some(&slots))
+        };
+        let (
+            SorobanExpr::MethodCall {
+                object: od,
+                method: md,
+                ..
+            },
+            SorobanExpr::MethodCall {
+                object: ov,
+                method: mv,
+                ..
+            },
+        ) = (expr(d), expr(v))
+        else {
+            return None;
+        };
+        if md != ENUM_DISC_MARK || mv != ENUM_PAYLOAD_MARK || od != ov {
+            return None;
+        }
+        let SorobanExpr::Param(param) = *od else {
+            return None;
+        };
+        let union_name = self.params.iter().find_map(|p| match &p.type_def {
+            ScSpecTypeDef::Udt(u) if p.name == param => u.name.to_utf8_string().ok(),
+            _ => None,
+        })?;
+        let spec = self.registry.unions.get(&union_name)?;
+        if !union_encoder_proven(self.wasm_module, target, spec) {
+            // Not proven to be the encoder: the value is not known, and the
+            // call is not inlined either — its own switch, walked with the
+            // discriminant unknown, would name a variant (issue #73).
+            cov_mark::hit!(enum_param_reencode_unproven_holed);
+            self.stack.push(StackVal::Unknown);
+            return Some(true);
+        }
+        self.stack.push(StackVal::Param(param));
+        cov_mark::hit!(enum_param_reencode_folded);
+        Some(true)
+    }
+
+    /// Lower a call to a proven output-pointer `Option` getter
+    /// ([`classify_option_getter_out`]): the read is bound once, `let var_N =
+    /// env.storage().<st>().get::<_, T>(&KEY);`, and the output pair reads it
+    /// — the discriminant as `var_N.is_some()`, the value as
+    /// `var_N.unwrap()`.
+    ///
+    /// Inlined, the helper's absent-key path leaves through a multi-level
+    /// branch the walk runs sequentially (issue #74's class), so the
+    /// discriminant came out as the present path's constant `1`: lightecho's
+    /// `initialize` then read "already initialized" as always true and its
+    /// whole body was discarded as dead.
+    fn try_lower_option_getter_out(
+        &mut self,
+        target: u32,
+        args: &[StackVal],
+        num_results: usize,
+    ) -> Option<bool> {
+        let [StackVal::FrameSlot(id, base)] = args else {
+            return None;
+        };
+        if num_results != 0 || !base.is_static() {
+            return None;
+        }
+        let reads = |name: &str| {
+            function_calls_host_in_chain(
+                self.wasm_module,
+                target,
+                HostModule::Ledger,
+                name,
+                MAX_INLINE_CALL_DEPTH,
+            )
+        };
+        if !reads("get_contract_data") || !reads("has_contract_data") {
+            return None;
+        }
+        let getter = proto_summarize(self.wasm_module, target)
+            .as_deref()
+            .and_then(classify_option_getter_out)?;
+        // The helper traps unless the value carries the asserted tag: only
+        // the object tags whose `TryFromVal` makes exactly that check
+        // (`Address`, `Map`, `Vec`). The read's type is left to the consumer.
+        if !matches!(getter.tag, 75..=77) {
+            return None;
+        }
+        let key = match &getter.key {
+            DkVal::StrObj(s) => SorobanExpr::StringLiteral(s.clone()),
+            other => dk_result_to_const_key(other)?,
+        };
+        let var_idx = {
+            let mut ctr = self.next_frame_id.borrow_mut();
+            *ctr += 1;
+            PROTO_BINDING_BASE + *ctr
+        };
+        OPTION_GETTER_BINDINGS.with(|b| b.borrow_mut().insert(var_idx));
+        self.stmts.push(SorobanStmt::Let {
+            name: format!("var_{var_idx}"),
+            mutable: false,
+            value: SorobanExpr::StorageGet {
+                storage_type: getter.storage_type,
+                key: Box::new(key),
+                unwrap: false,
+                on_missing: None,
+            },
+        });
+        let on = |method: &str| {
+            StackVal::HostCallResult(Box::new(SorobanExpr::MethodCall {
+                object: Box::new(SorobanExpr::Local(var_idx)),
+                method: method.to_string(),
+                args: Vec::new(),
+            }))
+        };
+        let mut slots = self.frame_slots.borrow_mut();
+        slots.insert((*id, base.base), on("is_some"));
+        slots.insert((*id, base.base + 8), on("unwrap"));
+        drop(slots);
+        self.note_slot_written((*id, base.base));
+        self.note_slot_written((*id, base.base + 8));
+        self.found_host_calls = true;
+        cov_mark::hit!(proto_option_getter_out_recovered);
+        Some(true)
+    }
+
+    /// Lower a call to a proven SDK `Vec` iterator `next`
+    /// ([`classify_vec_iter_next`]) whose iterator state is known: the
+    /// iterator's index slot holds a constant `k` and its vector slot a value.
+    /// The element slot of the output gets `vec.get(k)` and the index slot
+    /// `k + 1`; the discriminant is left unknown (its tests are the caller's
+    /// own exhaustion / conversion checks, which stay as they were).
+    ///
+    /// Inlined, the helper's index-overflow trap rendered as a bare
+    /// `panic!()` in the caller (its condition is lost), and dead-code
+    /// removal cut everything after it: lightecho's `initialize` lost the
+    /// whole body that follows the decode of its `Asset` argument. With a
+    /// constant index the overflow cannot happen (`k + 1` does not wrap), so
+    /// no trap is emitted.
+    ///
+    /// Inside an iterator loop this is never reached: the loop is rebuilt as
+    /// a `for` and its `next` call is consumed there.
+    fn try_lower_iter_next_call(&mut self, target: u32, args: &[StackVal]) -> Option<bool> {
+        if !ENUM_ARG_DECODE.with(|c| c.get()) {
+            return None;
+        }
+        let [
+            StackVal::FrameSlot(out_id, out_base),
+            StackVal::FrameSlot(it_id, it_base),
+        ] = args
+        else {
+            return None;
+        };
+        if !out_base.is_static() || !it_base.is_static() {
+            return None;
+        }
+        let next = proto_summarize(self.wasm_module, target)
+            .as_deref()
+            .and_then(classify_vec_iter_next)?;
+        let (vec, idx) = {
+            let slots = self.frame_slots.borrow();
+            (
+                slots
+                    .get(&(*it_id, it_base.base + next.vec_off as i32))?
+                    .clone(),
+                slots
+                    .get(&(*it_id, it_base.base + next.idx_off as i32))?
+                    .clone(),
+            )
+        };
+        let StackVal::I32(k) = idx else {
+            return None;
+        };
+        // Element 0 only: the variant symbol, which the decode only matches
+        // against the union's case table. A payload read (index 1) keeps the
+        // inlined walk, whose element the case's own conversion and the
+        // re-encode of the argument already read (`contract_with_constructor`'s
+        // `match key { .. => get(&key) }`).
+        if k != 0 || matches!(vec, StackVal::Unknown) {
+            return None;
+        }
+        let k1 = k + 1;
+        let vec_expr = {
+            let slots = self.frame_slots.borrow();
+            stack_val_to_expr(&vec, self.params, self.registry, Some(&slots))
+        };
+        // Only the decode of a `contracttype` enum ARGUMENT: its value is a
+        // `Vec` at the host level only. Source code cannot iterate an enum,
+        // so the iterator is the SDK's `TryFromVal`, and every exhaustion or
+        // conversion-failure branch on the discriminant is that decode's
+        // failure (recompiling regenerates it). On every path that does not
+        // fail, the discriminant is "an element, converted": 0.
+        let SorobanExpr::Param(name) = &vec_expr else {
+            return None;
+        };
+        let is_union_param = self.params.iter().any(|p| {
+            &p.name == name
+                && matches!(&p.type_def, ScSpecTypeDef::Udt(u)
+                    if u.name.to_utf8_string().ok().is_some_and(|n| self.registry.unions.contains_key(&n)))
+        });
+        if !is_union_param {
+            return None;
+        }
+        // Bound once, as the inlined walk binds its `vec_get`: later passes
+        // read the element through the binding.
+        let var_idx = {
+            let mut ctr = self.next_frame_id.borrow_mut();
+            *ctr += 1;
+            PROTO_BINDING_BASE + *ctr
+        };
+        self.stmts.push(SorobanStmt::Let {
+            name: format!("var_{var_idx}"),
+            mutable: false,
+            value: SorobanExpr::MethodCall {
+                object: Box::new(vec_expr),
+                method: "get".to_string(),
+                args: vec![SorobanExpr::U32Literal(k as u32)],
+            },
+        });
+        self.found_host_calls = true;
+        let elem = StackVal::LetBinding(var_idx);
+        let mut slots = self.frame_slots.borrow_mut();
+        slots.insert((*out_id, out_base.base), StackVal::I64(0));
+        slots.insert((*out_id, out_base.base + 8), elem);
+        slots.insert(
+            (*it_id, it_base.base + next.idx_off as i32),
+            StackVal::I32(k1),
+        );
+        drop(slots);
+        self.note_slot_written((*out_id, out_base.base));
+        self.note_slot_written((*out_id, out_base.base + 8));
+        cov_mark::hit!(iter_next_call_lowered);
+        Some(true)
+    }
+
     /// Lower a call to a proven 128-bit square-root helper
     /// ([`is_u128_isqrt_helper`]): `x.isqrt()` written to the result pointer's
     /// frame slot as a limb pair (`lo@0`, `hi@8`), like the soft-arith helpers.
@@ -4182,6 +4437,7 @@ impl<'a> LiftContext<'a> {
                 // Multiple LocalGet(idx) uses will all read the same `var_{idx}` binding.
                 if *idx >= self.num_wasm_params
                     && let StackVal::HostCallResult(ref expr) = val
+                    && !is_option_part_read(expr)
                 {
                     let let_stmt = SorobanStmt::Let {
                         name: format!("var_{}", idx),
@@ -4782,39 +5038,76 @@ impl<'a> LiftContext<'a> {
                             // Detected an enum variant construction dispatch (br_table + symbol_new +
                             // vec_new). Build EnumConstruct directly from the caller's args, bypassing
                             // branch-sequential execution which corrupts variant construction.
-                            let variant_idx = args
-                                .first()
-                                .and_then(|a| match a {
-                                    StackVal::I32(v) => Some(*v as usize),
-                                    _ => None,
-                                })
-                                .unwrap_or(0);
-                            let variant_name = enum_info
-                                .variants
-                                .get(variant_idx)
-                                .cloned()
-                                .unwrap_or_else(|| enum_info.variants[0].clone());
-                            let has_data = enum_info
-                                .has_data
-                                .get(variant_idx)
-                                .copied()
-                                .unwrap_or(false);
-
-                            let fields = if has_data && args.len() >= 2 {
-                                vec![stack_val_to_expr(
-                                    &args[1],
+                            let arg_expr = |a: &StackVal| {
+                                stack_val_to_expr(
+                                    a,
                                     self.params,
                                     self.registry,
                                     Some(&self.frame_slots.borrow()),
-                                )]
-                            } else {
-                                vec![]
+                                )
                             };
-
-                            let enum_expr = SorobanExpr::EnumConstruct {
-                                type_name: enum_info.union_name,
-                                variant: variant_name,
-                                fields,
+                            // A decoded enum argument's own parts (see
+                            // `try_absorb_enum_param_decode`) re-encode to
+                            // the argument itself.
+                            let decoded_param = match (args.first(), args.get(1)) {
+                                (Some(d), Some(v)) => match (arg_expr(d), arg_expr(v)) {
+                                    (
+                                        SorobanExpr::MethodCall {
+                                            object: od,
+                                            method: md,
+                                            ..
+                                        },
+                                        SorobanExpr::MethodCall {
+                                            object: ov,
+                                            method: mv,
+                                            ..
+                                        },
+                                    ) if md == ENUM_DISC_MARK
+                                        && mv == ENUM_PAYLOAD_MARK
+                                        && od == ov
+                                        && matches!(&*od, SorobanExpr::Param(name)
+                                            if self.params.iter().any(|p| &p.name == name
+                                                && matches!(&p.type_def, ScSpecTypeDef::Udt(u)
+                                                    if u.name.to_utf8_string().ok().as_deref()
+                                                        == Some(enum_info.union_name.as_str())))) =>
+                                    {
+                                        Some(*od)
+                                    }
+                                    _ => None,
+                                },
+                                _ => None,
+                            };
+                            let enum_expr = if let Some(p) = decoded_param {
+                                cov_mark::hit!(enum_dispatch_reencode_folded);
+                                p
+                            } else {
+                                let variant_idx = args
+                                    .first()
+                                    .and_then(|a| match a {
+                                        StackVal::I32(v) => Some(*v as usize),
+                                        _ => None,
+                                    })
+                                    .unwrap_or(0);
+                                let variant_name = enum_info
+                                    .variants
+                                    .get(variant_idx)
+                                    .cloned()
+                                    .unwrap_or_else(|| enum_info.variants[0].clone());
+                                let has_data = enum_info
+                                    .has_data
+                                    .get(variant_idx)
+                                    .copied()
+                                    .unwrap_or(false);
+                                let fields = if has_data && args.len() >= 2 {
+                                    vec![arg_expr(&args[1])]
+                                } else {
+                                    vec![]
+                                };
+                                SorobanExpr::EnumConstruct {
+                                    type_name: enum_info.union_name,
+                                    variant: variant_name,
+                                    fields,
+                                }
                             };
 
                             if num_results > 0 {
@@ -5661,6 +5954,27 @@ impl<'a> LiftContext<'a> {
                             self.stmts.push(SorobanStmt::Expr(set_expr));
                             self.found_host_calls = true;
                             true
+                        } else if let Some(handled) =
+                            self.try_fold_enum_reencode(*target_idx, &args, num_results)
+                        {
+                            // The union encoder applied to a decoded enum
+                            // argument's own parts (issue #73).
+                            handled
+                        } else if let Some(handled) =
+                            self.try_lower_option_getter_out(*target_idx, &args, num_results)
+                        {
+                            // An output-pointer `Option` storage getter,
+                            // proven (issue #73).
+                            handled
+                        } else if let Some(handled) =
+                            self.try_lower_iter_next_call(*target_idx, &args)
+                        {
+                            // A proven SDK `Vec` iterator `next` called in
+                            // straight-line code (issue #73: the wrapper's
+                            // decode of a `contracttype` enum argument
+                            // walks the argument's `[variant, payload]`
+                            // vector with it).
+                            handled
                         } else if is_u128_isqrt_helper(self.wasm_module, *target_idx)
                             && let Some(handled) = self.try_lower_isqrt(&args)
                         {
@@ -6925,6 +7239,12 @@ impl<'a> LiftContext<'a> {
                     // Both operands are the same value: the condition cannot
                     // change the result.
                     _ if val1 == val2 => self.stack.push(val1),
+                    // `Void` when absent, the value when present: the `Val`
+                    // an `Option` encodes to, so the `Option` itself.
+                    _ if let Some(opt) = option_reencode(&cond, &val1, &val2) => {
+                        cov_mark::hit!(option_getter_reencode_folded);
+                        self.stack.push(opt);
+                    }
                     // The condition is not known here, so neither operand
                     // alone is the result. Keep all three (issue #80): the
                     // old "default to val1" rendered a guess as a value.
@@ -7531,6 +7851,13 @@ impl<'a> LiftContext<'a> {
                         i += 1;
                         continue;
                     }
+                    // The `#[contractimpl]` wrapper's decode of a
+                    // `contracttype` enum argument (issue #73): no `match`,
+                    // the decoded parts are the argument's own.
+                    if self.try_absorb_enum_param_decode(body) {
+                        i += 1;
+                        continue;
+                    }
                     // Try to recognize br_table match pattern first
                     if let Some(match_stmt) = self.try_recognize_match(body) {
                         self.stmts.push(match_stmt);
@@ -7789,6 +8116,33 @@ impl<'a> LiftContext<'a> {
                                     then_stmts = vec![SorobanStmt::Return(Some(value))];
                                 }
                             }
+                            // A body that RETURNS at the function's top level
+                            // ends there: its `return` emits no statement of
+                            // its own (a void return), so the splice below
+                            // would run the body on every path and drop the
+                            // condition with it. lightecho's `initialize` is
+                            // `if read_administrator().is_some() { panic }`
+                            // written as `block { br_if has; stores; return };
+                            // fail` — spliced, the guard against a second
+                            // initialization vanished (issue #73). Make the
+                            // return explicit, so the guard is kept below.
+                            let mut error_tail_follows = false;
+                            if self.inline_depth == 0
+                                && matches!(
+                                    post.last(),
+                                    Some(StructuredBlock::Instruction(
+                                        crate::wasm::ir::WasmInstr::Return
+                                    ))
+                                )
+                                && !then_stmts.last().is_some_and(is_terminator_stmt)
+                                // Nothing returned, or the `Void` `Val` (2) a
+                                // `()` export returns.
+                                && matches!(body_ctx.stack.last(), None | Some(StackVal::I64(2)))
+                            {
+                                cov_mark::hit!(guarded_void_return_made_explicit);
+                                then_stmts.push(SorobanStmt::Return(None));
+                                error_tail_follows = true;
+                            }
                             let has_terminator = then_stmts.iter().any(is_terminator_stmt);
                             self.memory_stores = body_ctx.memory_stores;
                             if has_terminator {
@@ -7818,6 +8172,34 @@ impl<'a> LiftContext<'a> {
                                 self.stack = body_ctx.stack;
                                 self.locals = body_ctx.locals;
                                 self.stmts.extend(then_stmts);
+                            }
+                            // The guard is kept, so the error path after it
+                            // is what runs when it fails: render it here. A
+                            // bare `unreachable` after other statements is
+                            // otherwise dropped at the top level, and the
+                            // failing case would fall off the end and
+                            // return (digicus `remove_issues`).
+                            // It goes in the guard's `else`: a top-level
+                            // trailing `panic!()` is taken for a trap
+                            // artifact and stripped later.
+                            if error_tail_follows
+                                && let Some(SorobanStmt::If { else_body, .. }) =
+                                    self.stmts.last_mut()
+                                && else_body.is_empty()
+                            {
+                                let mut tail = self.child_context();
+                                tail.lift_structured(&blocks[i + 1..]);
+                                self.found_host_calls |= tail.found_host_calls;
+                                let mut fail = tail.stmts;
+                                if !fail.iter().any(is_terminator_stmt) {
+                                    fail.push(SorobanStmt::Expr(SorobanExpr::Panic));
+                                }
+                                if let Some(SorobanStmt::If { else_body, .. }) =
+                                    self.stmts.last_mut()
+                                {
+                                    *else_body = fail;
+                                }
+                                break;
                             }
                         } else {
                             self.memory_stores = body_ctx.memory_stores;
@@ -8958,6 +9340,192 @@ impl<'a> LiftContext<'a> {
                 first,
             ))))],
         })
+    }
+
+    /// Absorb the `#[contractimpl]` wrapper's decode of a `contracttype`
+    /// enum ARGUMENT (issue #73): a `br_table` on the index of the argument's
+    /// variant symbol whose arms only take the payload apart and set two
+    /// locals — the variant index (the discriminant) and the payload — before
+    /// joining. That is `TryFromVal`, which recompiling regenerates from the
+    /// parameter's type; rendered as a `match` it read as the contract's own
+    /// logic, and its arms (lifted one after the other) left the
+    /// discriminant at the last arm's constant. lightecho's `initialize`
+    /// stored `Asset::Stellar(base.len())` for its `base` argument.
+    ///
+    /// Accepted only when:
+    ///
+    /// - the scrutinee is the variant-symbol index of a PARAMETER whose spec
+    ///   type is the union whose variant names the index is taken against;
+    /// - every non-default target is a case body, and the default is not
+    ///   (it is the decode's failure);
+    /// - the case bodies call nothing that has an effect;
+    /// - in every case body, the last write of one local is `i64.const k`,
+    ///   `k` that body's variant index (the discriminant), and the last
+    ///   write of exactly one other local is not a constant (the payload).
+    ///
+    /// The two locals are then seeded with markers of the parameter
+    /// ([`ENUM_DISC_MARK`], [`ENUM_PAYLOAD_MARK`]); the union's encoder reads
+    /// them back as the parameter itself, and anything else that reads one is
+    /// a hole.
+    fn try_absorb_enum_param_decode(
+        &mut self,
+        body: &[super::structurize::StructuredBlock],
+    ) -> bool {
+        use super::structurize::StructuredBlock;
+        use crate::wasm::ir::WasmInstr as WI;
+        if !ENUM_ARG_DECODE.with(|c| c.get()) {
+            return false;
+        }
+        let mut tails: Vec<&[StructuredBlock]> = Vec::new();
+        let mut current = body;
+        while let Some((StructuredBlock::Block { body: inner, .. }, tail)) = current.split_first() {
+            tails.push(tail);
+            current = inner;
+        }
+        if tails.is_empty() {
+            return false;
+        }
+        let Some(pos) = current
+            .iter()
+            .position(|b| matches!(b, StructuredBlock::Instruction(WI::BrTable { .. })))
+        else {
+            return false;
+        };
+        let StructuredBlock::Instruction(WI::BrTable { targets, default }) = &current[pos] else {
+            return false;
+        };
+        // Only the scrutinee is computed before the switch.
+        if !current[pos + 1..].is_empty() {
+            return false;
+        }
+        tails.reverse();
+        let n = tails.len();
+        if targets.len() != n || (*default as usize) < n {
+            return false;
+        }
+        if targets.iter().enumerate().any(|(k, t)| *t as usize != k) {
+            return false;
+        }
+        let mut pre = self.child_context();
+        // The variant-symbol index through a forwarding helper: read the
+        // cases off the helper's constant arguments (the host call sets them
+        // on the helper's own context, which the caller never sees).
+        let mut helper_cases: Option<(Vec<String>, SorobanExpr)> = None;
+        for b in &current[..pos] {
+            if let StructuredBlock::Instruction(WI::Call(f)) = b
+                && let Some((ptr, count)) = symbol_index_forwarder(self.wasm_module, *f)
+                && let Some(arg) = pre.stack.last()
+                && let Some(names) = self
+                    .wasm_module
+                    .data_sections
+                    .read_string_slice_array(ptr, count)
+            {
+                let arg = {
+                    let slots = pre.frame_slots.borrow();
+                    stack_val_to_expr(arg, pre.params, pre.registry, Some(&slots))
+                };
+                if let Some(scr) = pre.find_enum_scrutinee(&arg) {
+                    helper_cases = Some((names, scr));
+                }
+            }
+            let StructuredBlock::Instruction(i) = b else {
+                return false;
+            };
+            pre.lift_instruction(i);
+        }
+        if pre.enum_cases.is_none()
+            && let Some((names, scr)) = helper_cases
+        {
+            pre.enum_cases = Some(names);
+            pre.enum_match_scrutinee = Some(scr);
+        }
+        let (Some(cases), Some(SorobanExpr::Param(param))) =
+            (pre.enum_cases.clone(), pre.enum_match_scrutinee.clone())
+        else {
+            return false;
+        };
+        let Some((union_name, _)) = self.registry.find_union_by_variants(&cases) else {
+            return false;
+        };
+        if cases.len() != n {
+            return false;
+        }
+        let param_is_union = self.params.iter().any(|p| {
+            p.name == param
+                && matches!(&p.type_def, ScSpecTypeDef::Udt(u)
+                    if u.name.to_utf8_string().ok().as_deref() == Some(union_name.as_str()))
+        });
+        if !param_is_union {
+            return false;
+        }
+        // The case bodies: no effect, and the two locals.
+        let mut disc_local: Option<u32> = None;
+        let mut payload_local: Option<u32> = None;
+        for (k, tail) in tails.iter().enumerate() {
+            let mut instrs: Vec<&WI> = Vec::new();
+            collect_instrs(tail, &mut instrs);
+            for ins in &instrs {
+                match ins {
+                    WI::Call(f) if *f < self.wasm_module.num_imported_functions => return false,
+                    WI::Call(f) if function_has_effect_beyond_reads(self.wasm_module, *f) => {
+                        return false;
+                    }
+                    WI::CallIndirect(_) | WI::Return | WI::GlobalSet(_) => return false,
+                    _ => {}
+                }
+            }
+            // Last write of each local in this body: Some(c) for a constant.
+            let mut last: Vec<(u32, Option<i64>)> = Vec::new();
+            for (j, ins) in instrs.iter().enumerate() {
+                let l = match ins {
+                    WI::LocalSet(l) | WI::LocalTee(l) => *l,
+                    _ => continue,
+                };
+                let c = match (j.checked_sub(1).map(|p| instrs[p]), ins) {
+                    (Some(WI::I64Const(c)), WI::LocalSet(_)) => Some(*c),
+                    _ => None,
+                };
+                last.retain(|(x, _)| *x != l);
+                last.push((l, c));
+            }
+            let d: Vec<u32> = last
+                .iter()
+                .filter(|(_, c)| *c == Some(k as i64))
+                .map(|(l, _)| *l)
+                .collect();
+            let v: Vec<u32> = last
+                .iter()
+                .filter(|(l, c)| c.is_none() && !d.contains(l))
+                .map(|(l, _)| *l)
+                .collect();
+            let ([d], [v]) = (d.as_slice(), v.as_slice()) else {
+                return false;
+            };
+            if disc_local.replace(*d).is_some_and(|x| x != *d)
+                || payload_local.replace(*v).is_some_and(|x| x != *v)
+            {
+                return false;
+            }
+        }
+        let (Some(d), Some(v)) = (disc_local, payload_local) else {
+            return false;
+        };
+        let mark = |m: &str| {
+            StackVal::HostCallResult(Box::new(SorobanExpr::MethodCall {
+                object: Box::new(SorobanExpr::Param(param.clone())),
+                method: m.to_string(),
+                args: Vec::new(),
+            }))
+        };
+        if (d as usize) >= self.locals.len() || (v as usize) >= self.locals.len() {
+            return false;
+        }
+        self.locals[d as usize] = mark(ENUM_DISC_MARK);
+        self.locals[v as usize] = mark(ENUM_PAYLOAD_MARK);
+        self.enum_cases = None;
+        self.enum_match_scrutinee = None;
+        cov_mark::hit!(enum_param_decode_absorbed);
+        true
     }
 
     /// Try to recognize a nested block chain with br_table as a match/switch pattern.
@@ -11109,6 +11677,34 @@ fn lift_function_body(
     params: &[FnParam],
     return_type: &Option<ScSpecTypeDef>,
 ) -> LiftBodyResult {
+    ENUM_ARG_DECODE.with(|c| c.set(true));
+    let lifted = lift_function_body_once(wasm_module, registry, func_index, params, return_type);
+    // A decoded enum argument's discriminant or payload read by the body
+    // itself (a `match` on the argument): the lifter does not model the parts
+    // apart from the argument, and the code around such a read is lifted
+    // from values it cannot know (lightecho's `price`). Lift the function as
+    // before instead (issue #73).
+    let reads_parts = {
+        let dump = format!("{:?}", lifted.stmts);
+        dump.contains(ENUM_DISC_MARK) || dump.contains(ENUM_PAYLOAD_MARK)
+    };
+    if !reads_parts {
+        return lifted;
+    }
+    cov_mark::hit!(enum_arg_parts_read_relifted);
+    ENUM_ARG_DECODE.with(|c| c.set(false));
+    let plain = lift_function_body_once(wasm_module, registry, func_index, params, return_type);
+    ENUM_ARG_DECODE.with(|c| c.set(true));
+    plain
+}
+
+fn lift_function_body_once(
+    wasm_module: &WasmModule,
+    registry: &TypeRegistry,
+    func_index: u32,
+    params: &[FnParam],
+    return_type: &Option<ScSpecTypeDef>,
+) -> LiftBodyResult {
     let func = match wasm_module.get_function(func_index) {
         Some(f) => f,
         None => {
@@ -11131,6 +11727,7 @@ fn lift_function_body(
     }
 
     JOIN_BINDING_CTR.with(|c| c.set(0));
+    OPTION_GETTER_BINDINGS.with(|b| b.borrow_mut().clear());
     // Initialize locals: WASM params first, then declared locals
     let mut locals: Vec<StackVal> = Vec::new();
     for i in 0..num_wasm_params {
@@ -11489,6 +12086,9 @@ fn lift_function_body(
             PROTO_BINDING_BASE + *ctr
         });
     }
+
+    // After the implicit return, which reads the getter's value too.
+    ctx.stmts = fold_checked_option_reads(std::mem::take(&mut ctx.stmts));
 
     // All-or-nothing for value-returning reconstructions: when no return value was
     // recovered anywhere — no `Return(Some)` and no value-producing tail — the body
@@ -13557,6 +14157,13 @@ fn expr_is_first_index_of(e: &SorobanExpr) -> bool {
 // bails the whole fold so the call falls back to normal inlining (an honest
 // `todo!`, never a fabricated key).
 
+/// The method a decoded enum argument's discriminant is marked with (see
+/// [`LiftContext::try_absorb_enum_param_decode`]). Never rendered: the
+/// union's encoder folds it back, and a final pass holes any other read.
+pub(crate) const ENUM_DISC_MARK: &str = "__soroban_ret_enum_disc";
+/// The method a decoded enum argument's payload is marked with.
+pub(crate) const ENUM_PAYLOAD_MARK: &str = "__soroban_ret_enum_payload";
+
 /// Hard step budget for one dispatcher evaluation (all interpreted calls included).
 const DK_MAX_STEPS: u32 = 4096;
 /// Max interpreted call depth below the dispatcher itself.
@@ -13586,6 +14193,15 @@ enum DkVal {
     /// static data (`String::from_str(&env, "..")` storage keys) — protocol
     /// mode only.
     StrObj(String),
+    /// A shadow-stack address on its way to the `U32Val` a host
+    /// `*_from_linear_memory` call takes: `stage` 0 = `i64.extend_i32_u`,
+    /// 1 = then `<< 32`, 2 = then `| 4` (the encoded pointer). Nothing else
+    /// accepts it (issue #73: lightecho's `Asset` encoder builds its
+    /// `[symbol, payload]` vector from its own frame).
+    PtrU32Val {
+        off: i32,
+        stage: u8,
+    },
 }
 
 /// A symbolic value in a protocol-mode evaluation. The arena is deliberately
@@ -13664,6 +14280,42 @@ enum ProtoEnd {
 /// Base of the binding-index range used for getters recovered by execution
 /// (see `try_lower_proto_fallible_getter`): far above any WASM local index.
 const PROTO_BINDING_BASE: u32 = 1 << 20;
+
+/// `var_N.is_some()` / `var_N.unwrap()` on an `Option` bound by
+/// [`LiftContext::try_lower_option_getter_out`]: the two halves of its output
+/// pair. Reading a half has no effect in the binary, so a `local.set` of one
+/// is not bound eagerly: `unwrap()` bound before the discriminant's test would
+/// panic on `None` where the contract reads nothing (issue #73).
+fn option_reencode(cond: &StackVal, val1: &StackVal, val2: &StackVal) -> Option<StackVal> {
+    let part = |v: &StackVal, m: &str| match v {
+        StackVal::HostCallResult(e) => match &**e {
+            SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            } if method == m && args.is_empty() && is_option_part_read(e) => {
+                Some((**object).clone())
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    // `select(a, b, c)` is `c != 0 ? a : b`.
+    let (present, absent, tested) = match cond {
+        StackVal::Eqz(inner) => (val2, val1, part(inner, "is_some")?),
+        c => (val1, val2, part(c, "is_some")?),
+    };
+    let value = part(present, "unwrap")?;
+    (value == tested && matches!(absent, StackVal::I64(2)))
+        .then(|| StackVal::HostCallResult(Box::new(value)))
+}
+
+fn is_option_part_read(e: &SorobanExpr) -> bool {
+    matches!(e, SorobanExpr::MethodCall { object, method, args }
+        if args.is_empty()
+            && matches!(method.as_str(), "is_some" | "unwrap")
+            && matches!(**object, SorobanExpr::Local(n) if n > PROTO_BINDING_BASE))
+}
 /// Base of the binding-index range for the merge variables of exact joins
 /// (see `fresh_join_binding`): above both the WASM locals and
 /// [`PROTO_BINDING_BASE`]'s range, so a merge never takes a local's name.
@@ -13676,6 +14328,16 @@ thread_local! {
     /// inlined helpers) whose operands were too degraded to lower; reset by
     /// `lift_function_body`.
     static I128_LOWER_FAILURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The decode of `contracttype` enum arguments is lifted as such (issue
+    /// #73: [`LiftContext::try_absorb_enum_param_decode`] and the
+    /// straight-line iterator `next` it needs). Cleared for the re-lift of a
+    /// function whose body reads the decoded parts other than through the
+    /// proven re-encode (see [`lift_function_body`]).
+    static ENUM_ARG_DECODE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// The `var_N` bindings [`LiftContext::try_lower_option_getter_out`]
+    /// made in the function being lifted (read by
+    /// [`fold_checked_option_reads`]); reset per function.
+    static OPTION_GETTER_BINDINGS: RefCell<std::collections::HashSet<u32>> = RefCell::new(std::collections::HashSet::new());
 }
 /// Max symbolic decisions on one path / max paths per evaluated call.
 const PROTO_MAX_DECISIONS: usize = 6;
@@ -14532,6 +15194,196 @@ fn proto_pred(nodes: &[ProtoNode], n: u32) -> Option<(ProtoPred, bool)> {
     }
 }
 
+/// `func_idx` is the encoder of union `spec`: `(disc: i64, payload: i64) ->
+/// Val` building the SDK's `[variant symbol, payload]` vector (`[symbol]`
+/// for a variant without data). Proven by EXECUTING it for every variant
+/// index with the payload an opaque argument: the result must be exactly
+/// that vector, the symbol encoded as `Symbol` encodes it, the payload the
+/// argument itself. Small symbols only (`≤ 9` characters).
+fn union_encoder_proven(
+    module: &WasmModule,
+    func_idx: u32,
+    spec: &stellar_xdr::ScSpecUdtUnionV0,
+) -> bool {
+    use stellar_xdr::ScSpecUdtUnionCaseV0;
+    let Some(ft) = module.get_func_type(func_idx) else {
+        return false;
+    };
+    if ft.params[..]
+        != [
+            crate::wasm::ir::WasmType::I64,
+            crate::wasm::ir::WasmType::I64,
+        ]
+        || ft.results[..] != [crate::wasm::ir::WasmType::I64]
+    {
+        return false;
+    }
+    spec.cases.iter().enumerate().all(|(k, case)| {
+        let (name, has_data) = match case {
+            ScSpecUdtUnionCaseV0::VoidV0(c) => (c.name.to_utf8_string().ok(), false),
+            ScSpecUdtUnionCaseV0::TupleV0(c) => (c.name.to_utf8_string().ok(), true),
+        };
+        let Some(sym) = name.as_deref().and_then(encode_symbol_small) else {
+            return false;
+        };
+        let mut ev = DkEval {
+            module,
+            mem: HashMap::new(),
+            sp: DkVal::StackPtr(0),
+            steps: 0,
+            gap_zero: None,
+            limits: DkLimits::PROOF,
+            proto: None,
+        };
+        let want = if has_data {
+            vec![DkVal::I64(sym), DkVal::Arg(0)]
+        } else {
+            vec![DkVal::I64(sym)]
+        };
+        let got = ev.eval_call(func_idx, vec![DkVal::I64(k as i64), DkVal::Arg(0)], 0);
+        matches!(got, Some(Some(DkVal::VecVal(v))) if v == want)
+    })
+}
+
+/// `func_idx` only forwards its argument to `symbol_index_in_linear_memory`
+/// with a constant case table: `(sym) -> symbol_index(sym, U32Val(ptr),
+/// U32Val(count))`. Returns `(ptr, count)`.
+fn symbol_index_forwarder(module: &WasmModule, func_idx: u32) -> Option<(u32, u32)> {
+    use crate::wasm::ir::WasmInstr as WI;
+    let func = module.get_function(func_idx)?;
+    let &[
+        WI::LocalGet(0),
+        WI::I32Const(ptr),
+        WI::I64ExtendI32U,
+        WI::I64Const(32),
+        WI::I64Shl,
+        WI::I64Const(4),
+        WI::I64Or,
+        WI::I64Const(count),
+        WI::Call(imp),
+        WI::End,
+    ] = &func.body.iter().collect::<Vec<_>>()[..]
+    else {
+        return None;
+    };
+    let hf = module.imports.get_by_index(*imp)?;
+    if hf.module != HostModule::Buf || hf.name != "symbol_index_in_linear_memory" {
+        return None;
+    }
+    if *count & 0xff != 4 {
+        return None;
+    }
+    Some((*ptr as u32, (*count >> 32) as u32))
+}
+
+/// A helper PROVEN to be an `Option` storage getter writing through an
+/// output pointer: `(out: *mut [i64; 2])`, `out = (0, _)` when the key is
+/// absent and `(1, value)` when it is present with the asserted object tag —
+/// `env.storage().<st>().get::<_, T>(&KEY)` (issue #73: lightecho's
+/// `read_administrator`, which its `initialize` calls to refuse a second
+/// initialization).
+#[derive(Debug, Clone, PartialEq)]
+struct ProtoOptionGetter {
+    key: DkVal,
+    storage_type: StorageType,
+    tag: i64,
+}
+
+/// Accept a SUMMARY ([`proto_summarize`], the output pointer symbolic) as an
+/// `Option` getter only when it is EXACTLY these three paths:
+///
+/// 1. key absent → `out[0] = 0` (`out[1]` anything), nothing else;
+/// 2. present, loaded value's tag ≠ `C` → trap;
+/// 3. present, tag = `C` → `out[0] = 1`, `out[1] =` the get's result.
+///
+/// Every decision is the has-test or the tag compare of the get, the get is
+/// of the SAME key and storage type as the has, and nothing but the output
+/// pair is written (issue #69's discipline: tied by node identity).
+fn classify_option_getter_out(paths: &[ProtoPath]) -> Option<ProtoOptionGetter> {
+    if paths.len() != 3 {
+        return None;
+    }
+    let (mut absent, mut trap, mut present) = (None, false, None);
+    for p in paths {
+        let mut eff = p.effects.iter();
+        let Some(ProtoEffect::Has(h)) = eff.next() else {
+            return None;
+        };
+        let ProtoNode::Has { key, st } = p.nodes.get(*h as usize)? else {
+            return None;
+        };
+        let get = match eff.next() {
+            None => None,
+            Some(ProtoEffect::Get(g)) => {
+                let ProtoNode::Get { key: gk, st: gst } = p.nodes.get(*g as usize)? else {
+                    return None;
+                };
+                if gk != key || gst != st {
+                    return None;
+                }
+                Some(*g)
+            }
+            Some(_) => return None,
+        };
+        if eff.next().is_some() || p.param_mem.keys().any(|k| !matches!(k, (0, 0 | 8))) {
+            return None;
+        }
+        let preds: Vec<(ProtoPred, bool)> = p
+            .decisions
+            .iter()
+            .map(|(n, taken)| proto_pred(&p.nodes, *n).map(|(pr, pol)| (pr, pol == *taken)))
+            .collect::<Option<_>>()?;
+        let disc = match p.param_mem.get(&(0, 0)) {
+            Some((DkVal::I64(d), 8)) => Some(*d),
+            None => None,
+            _ => return None,
+        };
+        match (preds.as_slice(), &p.end, get) {
+            ([(ProtoPred::Has(ph), false)], Ok(None), None) if ph == h && disc == Some(0) => {
+                if absent.replace((key.clone(), *st)).is_some() {
+                    return None;
+                }
+            }
+            (
+                [(ProtoPred::Has(ph), true), (ProtoPred::TagIs(pg, _), false)],
+                Err(ProtoEnd::Trap),
+                Some(g),
+            ) if ph == h && *pg == g => {
+                if std::mem::replace(&mut trap, true) {
+                    return None;
+                }
+            }
+            ([(ProtoPred::Has(ph), true), (ProtoPred::TagIs(pg, c), true)], Ok(None), Some(g))
+                if ph == h
+                    && *pg == g
+                    && disc == Some(1)
+                    && p.param_mem.get(&(0, 8)) == Some(&(DkVal::Sym(g), 8)) =>
+            {
+                if present.replace((key.clone(), *st, *c)).is_some() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    let (key, st) = absent?;
+    let (pkey, pst, tag) = present?;
+    if !trap || pkey != key || pst != st {
+        return None;
+    }
+    let storage_type = match st {
+        0 => StorageType::Temporary,
+        1 => StorageType::Persistent,
+        2 => StorageType::Instance,
+        _ => return None,
+    };
+    Some(ProtoOptionGetter {
+        key,
+        storage_type,
+        tag,
+    })
+}
+
 /// What a proven fallible getter returns on its success path.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ProtoGetterValue {
@@ -15367,7 +16219,35 @@ impl DkEval<'_> {
     fn handle_call(&mut self, target: u32, stack: &mut Vec<DkVal>, depth: u32) -> Option<()> {
         use crate::wasm::ir::WasmType;
         if let Some(hf) = self.module.imports.get_by_index(target) {
-            // Outside protocol mode any host import is out of model.
+            // `vec_new_from_linear_memory(U32Val(ptr), U32Val(n))` over
+            // tracked frame slots: a pure constructor, modeled exactly.
+            if self.proto.is_none()
+                && hf.module == HostModule::Vec
+                && hf.name == "vec_new_from_linear_memory"
+            {
+                let count = dk_i64(&stack.pop()?)?;
+                let Some(DkVal::PtrU32Val { off, stage: 2 }) = stack.pop() else {
+                    return None;
+                };
+                if count & 0xFF != 4 {
+                    return None;
+                }
+                let n = (count as u64 >> 32) as i32;
+                if n <= 0 || n > DK_MAX_VEC {
+                    return None;
+                }
+                let mut elems = Vec::new();
+                for i in 0..n {
+                    let (v, w) = self.mem.get(&(off.checked_add(8 * i)?))?;
+                    if *w != 8 {
+                        return None;
+                    }
+                    elems.push(v.clone());
+                }
+                stack.push(DkVal::VecVal(elems));
+                return Some(());
+            }
+            // Outside protocol mode any other host import is out of model.
             self.proto.as_ref()?;
             let (hm, name) = (hf.module, hf.name.clone());
             return self.proto_host_call(hm, &name, stack);
@@ -15638,8 +16518,34 @@ impl DkEval<'_> {
                 WI::I64Sub => bin_i64!(|a: i64, b: i64| a.wrapping_sub(b)),
                 WI::I64Mul => bin_i64!(|a: i64, b: i64| a.wrapping_mul(b)),
                 WI::I64And => bin_i64!(|a, b| a & b),
+                WI::I64Or
+                    if matches!(stack.as_slice(), [.., a, b]
+                        if matches!((a, b),
+                            (DkVal::PtrU32Val { stage: 1, .. }, DkVal::I64(4))
+                            | (DkVal::I64(4), DkVal::PtrU32Val { stage: 1, .. }))) =>
+                {
+                    let (b, a) = (stack.pop()?, stack.pop()?);
+                    let ((DkVal::PtrU32Val { off, .. }, _) | (_, DkVal::PtrU32Val { off, .. })) =
+                        (a, b)
+                    else {
+                        return None;
+                    };
+                    stack.push(DkVal::PtrU32Val { off, stage: 2 });
+                }
                 WI::I64Or => bin_i64!(|a, b| a | b),
                 WI::I64Xor => bin_i64!(|a, b| a ^ b),
+                WI::I64Shl
+                    if matches!(
+                        stack.as_slice(),
+                        [.., DkVal::PtrU32Val { stage: 0, .. }, DkVal::I64(32)]
+                    ) =>
+                {
+                    stack.pop()?;
+                    let Some(DkVal::PtrU32Val { off, .. }) = stack.pop() else {
+                        return None;
+                    };
+                    stack.push(DkVal::PtrU32Val { off, stage: 1 });
+                }
                 WI::I64Shl => bin_i64!(|a: i64, b: i64| a.wrapping_shl(b as u32)),
                 WI::I64ShrU => bin_i64!(|a: i64, b: i64| ((a as u64) >> (b as u64 & 63)) as i64),
                 WI::I64ShrS => bin_i64!(|a: i64, b: i64| a.wrapping_shr(b as u32)),
@@ -15696,10 +16602,13 @@ impl DkEval<'_> {
                     let a = dk_i64(&stack.pop()?)?;
                     stack.push(DkVal::I32(a as i32));
                 }
-                WI::I64ExtendI32U => {
-                    let a = dk_i32(&stack.pop()?)?;
-                    stack.push(DkVal::I64(a as u32 as i64));
-                }
+                WI::I64ExtendI32U => match stack.pop()? {
+                    DkVal::StackPtr(off) => stack.push(DkVal::PtrU32Val { off, stage: 0 }),
+                    a => {
+                        let a = dk_i32(&a)?;
+                        stack.push(DkVal::I64(a as u32 as i64));
+                    }
+                },
                 WI::I64ExtendI32S => {
                     let a = dk_i32(&stack.pop()?)?;
                     stack.push(DkVal::I64(a as i64));
@@ -24877,6 +25786,135 @@ fn replace_expr_with(
 /// unreachable effects, so a storage write, an auth requirement, a call or an
 /// event after the `return` proves it is not the exit. Where only pure code
 /// follows (a guard, a value computation) the `return` is left as it was.
+/// `let v = get(&K);` made by a lowered output-pointer `Option` getter
+/// ([`LiftContext::try_lower_option_getter_out`]), optionally followed by
+/// `if !v.is_some() { panic!() }`, with every later read of `v` a
+/// `v.unwrap()`, is `let v = get(&K).unwrap();` (issue #73). With the test,
+/// exactly; without it, the call site's `None` test was not lifted and every
+/// read unwraps, which traps on `None` too — earlier, but a trap rolls the
+/// whole invocation back, so no effect in between is observable. This is
+/// what the inlined getter read as before. Left as it was, each read
+/// unwraps again, and a read the optimizer drops takes the trap with it.
+fn fold_checked_option_reads(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    use crate::ir::correctness::map_subexprs;
+    use std::cell::Cell;
+    fn strip(e: SorobanExpr, n: u32, bare: &Cell<usize>) -> SorobanExpr {
+        match e {
+            SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            } if method == "unwrap" && args.is_empty() && *object == SorobanExpr::Local(n) => {
+                SorobanExpr::Local(n)
+            }
+            SorobanExpr::Local(m) if m == n => {
+                bare.set(bare.get() + 1);
+                SorobanExpr::Local(m)
+            }
+            other => map_subexprs(other, &|x| strip(x, n, bare)),
+        }
+    }
+    let nested = |b: Vec<SorobanStmt>| fold_checked_option_reads(b);
+    let mut stmts: Vec<SorobanStmt> = stmts
+        .into_iter()
+        .map(|s| match s {
+            SorobanStmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => SorobanStmt::If {
+                condition,
+                then_body: nested(then_body),
+                else_body: nested(else_body),
+            },
+            SorobanStmt::Match { scrutinee, arms } => SorobanStmt::Match {
+                scrutinee,
+                arms: arms
+                    .into_iter()
+                    .map(|a| MatchArm {
+                        pattern: a.pattern,
+                        body: nested(a.body),
+                    })
+                    .collect(),
+            },
+            SorobanStmt::Loop { body } => SorobanStmt::Loop { body: nested(body) },
+            SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body,
+            } => SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body: nested(body),
+            },
+            SorobanStmt::Block(body) => SorobanStmt::Block(nested(body)),
+            other => other,
+        })
+        .collect();
+    let mut i = 0;
+    while i < stmts.len() {
+        let n = match &stmts[i] {
+            SorobanStmt::Let {
+                name,
+                mutable: false,
+                value:
+                    SorobanExpr::StorageGet {
+                        unwrap: false,
+                        on_missing: None,
+                        ..
+                    },
+            } => name
+                .strip_prefix("var_")
+                .and_then(|x| x.parse::<u32>().ok())
+                .filter(|n| OPTION_GETTER_BINDINGS.with(|b| b.borrow().contains(n))),
+            _ => None,
+        };
+        let checked = n.is_some_and(|n| {
+            matches!(stmts.get(i + 1), Some(SorobanStmt::If { condition, then_body, else_body })
+            if else_body.is_empty()
+                && matches!(then_body.as_slice(), [SorobanStmt::Expr(SorobanExpr::Panic)])
+                && {
+                    // `!v.is_some()`, or `v.is_some() == 0` as an `i32`.
+                    let tested = match condition {
+                        SorobanExpr::Not(c) => Some(&**c),
+                        SorobanExpr::Eq(c, z)
+                            if matches!(**z, SorobanExpr::I32Literal(0)
+                                | SorobanExpr::I64Literal(0)) => Some(&**c),
+                        _ => None,
+                    };
+                    matches!(tested, Some(SorobanExpr::MethodCall { object, method, args })
+                        if method == "is_some" && args.is_empty()
+                            && **object == SorobanExpr::Local(n))
+                })
+        });
+        if let Some(n) = n {
+            let from = if checked { i + 2 } else { i + 1 };
+            let bare = Cell::new(0);
+            let rest = crate::ir::correctness::map_exprs_in_stmts(stmts[from..].to_vec(), &|e| {
+                strip(e, n, &bare)
+            });
+            if bare.get() == 0 {
+                cov_mark::hit!(checked_option_read_folded);
+                if let SorobanStmt::Let {
+                    value: SorobanExpr::StorageGet { unwrap, .. },
+                    ..
+                } = &mut stmts[i]
+                {
+                    *unwrap = true;
+                }
+                stmts.truncate(i + 1);
+                stmts.extend(rest);
+            }
+        }
+        i += 1;
+    }
+    stmts
+}
+
 fn drop_inlined_returns_before_effects(stmts: &mut Vec<SorobanStmt>) {
     for stmt in stmts.iter_mut() {
         match stmt {
