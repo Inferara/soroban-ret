@@ -2199,7 +2199,7 @@ impl<'a> LiftContext<'a> {
             name: format!("var_{var_idx}"),
             mutable: false,
             value: SorobanExpr::MethodCall {
-                object: Box::new(vec_expr),
+                object: Box::new(vec_expr.clone()),
                 method: "get".to_string(),
                 args: vec![SorobanExpr::U32Literal(k as u32)],
             },
@@ -2216,6 +2216,13 @@ impl<'a> LiftContext<'a> {
         drop(slots);
         self.note_slot_written((*out_id, out_base.base));
         self.note_slot_written((*out_id, out_base.base + 8));
+        LOWERED_ENUM_ITER.with(|c| {
+            *c.borrow_mut() = Some(LoweredEnumIter {
+                next_func: target,
+                slot: (*it_id, it_base.base),
+                param: name.clone(),
+            })
+        });
         cov_mark::hit!(iter_next_call_lowered);
         Some(true)
     }
@@ -9510,6 +9517,29 @@ impl<'a> LiftContext<'a> {
         let (Some(d), Some(v)) = (disc_local, payload_local) else {
             return false;
         };
+        // The payload local holds the argument's own payload in every case
+        // that has one: element 1 of the argument's iterator. Otherwise the
+        // re-encode of the marks would be the argument where the code built
+        // another value.
+        let Some(iter) = LOWERED_ENUM_ITER.with(|c| c.borrow().clone()) else {
+            return false;
+        };
+        if iter.param != param {
+            return false;
+        }
+        let Some(spec) = self.registry.unions.get(&union_name) else {
+            return false;
+        };
+        for (k, tail) in tails.iter().enumerate() {
+            let has_data = matches!(
+                spec.cases.get(k),
+                Some(stellar_xdr::ScSpecUdtUnionCaseV0::TupleV0(_))
+            );
+            if has_data && !self.arm_payload_is_element(tail, v, &iter) {
+                cov_mark::hit!(enum_param_payload_unproven);
+                return false;
+            }
+        }
         let mark = |m: &str| {
             StackVal::HostCallResult(Box::new(SorobanExpr::MethodCall {
                 object: Box::new(SorobanExpr::Param(param.clone())),
@@ -9526,6 +9556,152 @@ impl<'a> LiftContext<'a> {
         self.enum_match_scrutinee = None;
         cov_mark::hit!(enum_param_decode_absorbed);
         true
+    }
+
+    /// One case body of an enum-argument decode leaves local `payload`
+    /// holding element 1 of the argument's iterator `iter`, unchanged.
+    ///
+    /// A walk of the body's instructions in order (straight-line code with
+    /// branches out; a loop or `if` declines) over symbolic values: a
+    /// local's entry value, an address `local + c`, the element. The body
+    /// must call `iter`'s `next` exactly once, on the iterator's own slot
+    /// (element 1: element 0 was the variant symbol); the element is then the
+    /// 8 bytes at the output's `+8`, read directly or through a helper that
+    /// provably stores its argument to its output's `+8`
+    /// ([`copies_arg_to_out8`]: the SDK's `Symbol` check). An unknown call
+    /// with an address argument forgets everything it could have written.
+    fn arm_payload_is_element(
+        &self,
+        tail: &[super::structurize::StructuredBlock],
+        payload: u32,
+        iter: &LoweredEnumIter,
+    ) -> bool {
+        use super::structurize::StructuredBlock;
+        use crate::wasm::ir::WasmInstr as WI;
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Av {
+            Addr(u32, i64),
+            Const(i64),
+            Elem,
+            Other,
+        }
+        fn flat<'b>(blocks: &'b [StructuredBlock], out: &mut Vec<&'b WI>) -> bool {
+            for b in blocks {
+                match b {
+                    StructuredBlock::Instruction(i) => out.push(i),
+                    StructuredBlock::Block { body, .. } => {
+                        if !flat(body, out) {
+                            return false;
+                        }
+                    }
+                    StructuredBlock::SafetyNetUnreachable => {}
+                    StructuredBlock::Loop { .. } | StructuredBlock::IfElse { .. } => return false,
+                }
+            }
+            true
+        }
+        let mut instrs = Vec::new();
+        if !flat(tail, &mut instrs) {
+            return false;
+        }
+        // The iterator's address, as `local + c` of a frame-base local.
+        let is_iter = |a: Av| match a {
+            Av::Addr(l, c) => matches!(self.locals.get(l as usize),
+                Some(StackVal::FrameSlot(id, off))
+                    if off.is_static()
+                        && *id == iter.slot.0
+                        && i64::from(off.base) + c == i64::from(iter.slot.1)),
+            _ => false,
+        };
+        let mut locals: HashMap<u32, Av> = HashMap::new();
+        let mut mem: HashMap<(u32, i64), Av> = HashMap::new();
+        let mut stack: Vec<Av> = Vec::new();
+        let mut nexts = 0usize;
+        for ins in instrs {
+            match ins {
+                WI::LocalGet(l) => stack.push(*locals.get(l).unwrap_or(&Av::Addr(*l, 0))),
+                WI::LocalSet(l) => {
+                    let Some(a) = stack.pop() else { return false };
+                    locals.insert(*l, a);
+                }
+                WI::LocalTee(l) => {
+                    let Some(a) = stack.last() else { return false };
+                    locals.insert(*l, *a);
+                }
+                WI::I32Const(c) => stack.push(Av::Const(i64::from(*c))),
+                WI::I64Const(c) => stack.push(Av::Const(*c)),
+                WI::I32Add => {
+                    let (Some(b), Some(a)) = (stack.pop(), stack.pop()) else {
+                        return false;
+                    };
+                    stack.push(match (a, b) {
+                        (Av::Addr(l, o), Av::Const(c)) | (Av::Const(c), Av::Addr(l, o)) => {
+                            Av::Addr(l, o + c)
+                        }
+                        _ => Av::Other,
+                    });
+                }
+                WI::I64Load(off) => {
+                    let Some(a) = stack.pop() else { return false };
+                    stack.push(match a {
+                        Av::Addr(l, o) => *mem.get(&(l, o + i64::from(*off))).unwrap_or(&Av::Other),
+                        _ => Av::Other,
+                    });
+                }
+                WI::Call(f) => {
+                    let Some(ft) = self.wasm_module.get_func_type(*f) else {
+                        return false;
+                    };
+                    let n = ft.params.len();
+                    if stack.len() < n {
+                        return false;
+                    }
+                    let args = stack.split_off(stack.len() - n);
+                    if *f == iter.next_func {
+                        let [Av::Addr(ol, oo), it] = args[..] else {
+                            return false;
+                        };
+                        if !is_iter(it) {
+                            return false;
+                        }
+                        nexts += 1;
+                        mem.retain(|(l, _), _| *l != ol);
+                        mem.insert((ol, oo + 8), Av::Elem);
+                    } else if let [Av::Addr(ol, oo), Av::Elem] = args[..]
+                        && copies_arg_to_out8(self.wasm_module, *f)
+                    {
+                        mem.retain(|(l, _), _| *l != ol);
+                        mem.insert((ol, oo + 8), Av::Elem);
+                    } else if args.iter().any(|a| matches!(a, Av::Addr(..))) {
+                        mem.clear();
+                    }
+                    stack.extend(ft.results.iter().map(|_| Av::Other));
+                }
+                WI::BrIf(_) | WI::BrTable { .. } | WI::Drop => {
+                    stack.pop();
+                }
+                WI::Br(_) | WI::Unreachable | WI::Return | WI::Nop => {}
+                other => {
+                    let Some((pops, pushes)) = instr_stack_effect(self.wasm_module, other) else {
+                        return false;
+                    };
+                    if stack.len() < pops {
+                        return false;
+                    }
+                    let popped = stack.split_off(stack.len() - pops);
+                    // A store through an address forgets what it overlaps.
+                    if pops == 2 && pushes == 0 {
+                        if let Av::Addr(l, _) = popped[0] {
+                            mem.retain(|(x, _), _| *x != l);
+                        } else {
+                            mem.clear();
+                        }
+                    }
+                    stack.extend((0..pushes).map(|_| Av::Other));
+                }
+            }
+        }
+        nexts == 1 && locals.get(&payload) == Some(&Av::Elem)
     }
 
     /// Try to recognize a nested block chain with br_table as a match/switch pattern.
@@ -11728,6 +11904,7 @@ fn lift_function_body_once(
 
     JOIN_BINDING_CTR.with(|c| c.set(0));
     OPTION_GETTER_BINDINGS.with(|b| b.borrow_mut().clear());
+    LOWERED_ENUM_ITER.with(|c| *c.borrow_mut() = None);
     // Initialize locals: WASM params first, then declared locals
     let mut locals: Vec<StackVal> = Vec::new();
     for i in 0..num_wasm_params {
@@ -14338,6 +14515,21 @@ thread_local! {
     /// made in the function being lifted (read by
     /// [`fold_checked_option_reads`]); reset per function.
     static OPTION_GETTER_BINDINGS: RefCell<std::collections::HashSet<u32>> = RefCell::new(std::collections::HashSet::new());
+    /// The enum argument's iterator whose element 0
+    /// [`LiftContext::try_lower_iter_next_call`] lowered last in the function
+    /// being lifted; reset per function.
+    static LOWERED_ENUM_ITER: RefCell<Option<LoweredEnumIter>> = const { RefCell::new(None) };
+}
+
+/// See [`LOWERED_ENUM_ITER`].
+#[derive(Clone, Debug)]
+struct LoweredEnumIter {
+    /// The proven `next` helper.
+    next_func: u32,
+    /// The iterator's frame slot `(frame id, base offset)`.
+    slot: (u32, i32),
+    /// The enum parameter it iterates.
+    param: String,
 }
 /// Max symbolic decisions on one path / max paths per evaluated call.
 const PROTO_MAX_DECISIONS: usize = 6;
@@ -15243,6 +15435,84 @@ fn union_encoder_proven(
         let got = ev.eval_call(func_idx, vec![DkVal::I64(k as i64), DkVal::Arg(0)], 0);
         matches!(got, Some(Some(DkVal::VecVal(v))) if v == want)
     })
+}
+
+/// `(out: i32, v: i64)` whose only effect on `out[8..16]` is storing `v`
+/// there: one `i64.store offset=8` of `local.get 1` through `local.get 0`,
+/// neither parameter ever reassigned, every other store through `out` below
+/// offset 8, no other memory write and no call (the SDK's `Symbol`
+/// conversion check, issue #73).
+fn copies_arg_to_out8(module: &WasmModule, func_idx: u32) -> bool {
+    use crate::wasm::ir::WasmInstr as WI;
+    let Some(ft) = module.get_func_type(func_idx) else {
+        return false;
+    };
+    if ft.params[..]
+        != [
+            crate::wasm::ir::WasmType::I32,
+            crate::wasm::ir::WasmType::I64,
+        ]
+    {
+        return false;
+    }
+    let Some(func) = module.get_function(func_idx) else {
+        return false;
+    };
+    let body: Vec<&WI> = func.body.iter().collect();
+    let mut copies = 0;
+    for (j, ins) in body.iter().enumerate() {
+        let width = match ins {
+            WI::LocalSet(0 | 1) | WI::LocalTee(0 | 1) => return false,
+            WI::Call(_) | WI::CallIndirect(_) | WI::Unknown(_) => return false,
+            WI::I64Store(_) | WI::I64Store32(_) | WI::I32Store(_) => match ins {
+                WI::I64Store(_) => 8,
+                _ => 4,
+            },
+            WI::I64Store8(_) | WI::I32Store8(_) => 1,
+            WI::I64Store16(_) | WI::I32Store16(_) => 2,
+            _ => continue,
+        };
+        let off = match ins {
+            WI::I64Store(o)
+            | WI::I64Store32(o)
+            | WI::I32Store(o)
+            | WI::I64Store8(o)
+            | WI::I32Store8(o)
+            | WI::I64Store16(o)
+            | WI::I32Store16(o) => u64::from(*o),
+            _ => unreachable!(),
+        };
+        // The address is `local.get 0`, pushed right before the value's
+        // own computation; find the value's start by the stack walk.
+        let mut need: isize = 1;
+        let mut k = j;
+        while need > 0 {
+            let Some(p) = k.checked_sub(1) else {
+                return false;
+            };
+            k = p;
+            let Some((pops, pushes)) = instr_stack_effect(module, body[k]) else {
+                return false;
+            };
+            need -= pushes as isize;
+            if need < 0 {
+                return false;
+            }
+            need += pops as isize;
+        }
+        let Some(a) = k.checked_sub(1) else {
+            return false;
+        };
+        if !matches!(body[a], WI::LocalGet(0)) {
+            return false;
+        }
+        if off == 8 && width == 8 && k + 1 == j && matches!(body[k], WI::LocalGet(1)) {
+            copies += 1;
+        } else if off + width > 8 {
+            return false;
+        }
+    }
+    copies == 1
 }
 
 /// `func_idx` only forwards its argument to `symbol_index_in_linear_memory`
@@ -25787,14 +26057,21 @@ fn replace_expr_with(
 /// event after the `return` proves it is not the exit. Where only pure code
 /// follows (a guard, a value computation) the `return` is left as it was.
 /// `let v = get(&K);` made by a lowered output-pointer `Option` getter
-/// ([`LiftContext::try_lower_option_getter_out`]), optionally followed by
-/// `if !v.is_some() { panic!() }`, with every later read of `v` a
-/// `v.unwrap()`, is `let v = get(&K).unwrap();` (issue #73). With the test,
-/// exactly; without it, the call site's `None` test was not lifted and every
-/// read unwraps, which traps on `None` too — earlier, but a trap rolls the
-/// whole invocation back, so no effect in between is observable. This is
-/// what the inlined getter read as before. Left as it was, each read
-/// unwraps again, and a read the optimizer drops takes the trap with it.
+/// ([`LiftContext::try_lower_option_getter_out`]), with every later read of
+/// `v` a `v.unwrap()`, is `let v = get(&K).unwrap();` (issue #73) when `None`
+/// traps right away on every path:
+///
+/// - the next statement is `if !v.is_some() { panic!() }`; or
+/// - the first statement that reads `v` is reached through plain statements
+///   only (bindings, expressions, assignments: no branch, loop or exit), and
+///   reads `v.unwrap()` where it is always evaluated (not in a branch body,
+///   not on the lazy side of `&&` / `||` / a `select`). The trap then comes
+///   earlier, but a trap rolls the whole invocation back, so nothing in
+///   between is observable.
+///
+/// Left as it was, each read unwraps again, and a read the optimizer drops
+/// takes the trap with it. A value read only on some paths is left alone:
+/// moving its unwrap would trap where the contract does not.
 fn fold_checked_option_reads(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
     use crate::ir::correctness::map_subexprs;
     use std::cell::Cell;
@@ -25891,7 +26168,29 @@ fn fold_checked_option_reads(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
                             && **object == SorobanExpr::Local(n))
                 })
         });
-        if let Some(n) = n {
+        let traps_now = checked
+            || n.is_some_and(|n| {
+                stmts[i + 1..]
+                    .iter()
+                    .find(|s| stmt_mentions_local(s, n))
+                    .is_some_and(|first| {
+                        let at = stmts[i + 1..]
+                            .iter()
+                            .position(|s| std::ptr::eq(s, first))
+                            .unwrap_or(0);
+                        stmts[i + 1..i + 1 + at].iter().all(|s| {
+                            matches!(
+                                s,
+                                SorobanStmt::Let { .. }
+                                    | SorobanStmt::Expr(_)
+                                    | SorobanStmt::Assign { .. }
+                            )
+                        }) && stmt_unwraps_unconditionally(first, n)
+                    })
+            });
+        if let Some(n) = n
+            && traps_now
+        {
             let from = if checked { i + 2 } else { i + 1 };
             let bare = Cell::new(0);
             let rest = crate::ir::correctness::map_exprs_in_stmts(stmts[from..].to_vec(), &|e| {
@@ -25913,6 +26212,59 @@ fn fold_checked_option_reads(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
         i += 1;
     }
     stmts
+}
+
+/// The sub-expressions of `e` (one level).
+fn expr_children(e: &SorobanExpr) -> Vec<SorobanExpr> {
+    let out = RefCell::new(Vec::new());
+    crate::ir::correctness::map_subexprs(e.clone(), &|c| {
+        out.borrow_mut().push(c.clone());
+        c
+    });
+    out.into_inner()
+}
+
+fn stmt_mentions_local(s: &SorobanStmt, n: u32) -> bool {
+    let found = std::cell::Cell::new(false);
+    crate::ir::correctness::map_exprs_in_stmts(vec![s.clone()], &|e| {
+        if expr_mentions_local(&e, n) {
+            found.set(true);
+        }
+        e
+    });
+    found.get()
+}
+
+/// Evaluating `e` always evaluates `n.unwrap()`.
+fn expr_unwraps_unconditionally(e: &SorobanExpr, n: u32) -> bool {
+    match e {
+        SorobanExpr::MethodCall {
+            object,
+            method,
+            args,
+        } if method == "unwrap" && args.is_empty() && **object == SorobanExpr::Local(n) => true,
+        SorobanExpr::And(a, _) | SorobanExpr::Or(a, _) => expr_unwraps_unconditionally(a, n),
+        SorobanExpr::Select { cond, .. } => expr_unwraps_unconditionally(cond, n),
+        // Closures and the like are not evaluated where they are written.
+        SorobanExpr::Panic | SorobanExpr::PanicWithError(_) => false,
+        other => expr_children(other)
+            .iter()
+            .any(|c| expr_unwraps_unconditionally(c, n)),
+    }
+}
+
+/// Executing `s` always evaluates `n.unwrap()` (only the parts of `s` that
+/// run whenever it runs: an `if`'s condition, not its bodies).
+fn stmt_unwraps_unconditionally(s: &SorobanStmt, n: u32) -> bool {
+    match s {
+        SorobanStmt::Let { value: e, .. }
+        | SorobanStmt::Assign { value: e, .. }
+        | SorobanStmt::Expr(e)
+        | SorobanStmt::Return(Some(e))
+        | SorobanStmt::If { condition: e, .. }
+        | SorobanStmt::Match { scrutinee: e, .. } => expr_unwraps_unconditionally(e, n),
+        _ => false,
+    }
 }
 
 fn drop_inlined_returns_before_effects(stmts: &mut Vec<SorobanStmt>) {
@@ -34581,5 +34933,86 @@ mod tests {
             stack_val_to_expr(&lost, &[], &registry, None),
             SorobanExpr::UnknownVal
         ));
+    }
+
+    fn option_getter_let(n: u32) -> SorobanStmt {
+        OPTION_GETTER_BINDINGS.with(|b| b.borrow_mut().insert(n));
+        SorobanStmt::Let {
+            name: format!("var_{n}"),
+            mutable: false,
+            value: SorobanExpr::StorageGet {
+                storage_type: StorageType::Instance,
+                key: Box::new(SorobanExpr::StringLiteral("admin".into())),
+                unwrap: false,
+                on_missing: None,
+            },
+        }
+    }
+
+    fn unwrap_of(n: u32) -> SorobanExpr {
+        SorobanExpr::MethodCall {
+            object: Box::new(SorobanExpr::Local(n)),
+            method: "unwrap".into(),
+            args: Vec::new(),
+        }
+    }
+
+    /// Issue #73 (Greptile P1 on #116): an `Option` getter's value read only
+    /// inside a branch keeps its `Option`: moving the `unwrap` to the read
+    /// would trap on `None` where the contract takes the other branch.
+    #[test]
+    fn option_read_in_a_branch_is_not_unwrapped_early() {
+        let n = PROTO_BINDING_BASE + 7;
+        let stmts = vec![
+            option_getter_let(n),
+            SorobanStmt::If {
+                condition: SorobanExpr::Param("flag".into()),
+                then_body: vec![SorobanStmt::Expr(SorobanExpr::RequireAuth(Box::new(
+                    unwrap_of(n),
+                )))],
+                else_body: Vec::new(),
+            },
+        ];
+        let before = format!("{stmts:?}");
+        let out = fold_checked_option_reads(stmts);
+        assert_eq!(format!("{out:?}"), before);
+    }
+
+    /// The same read on every path, first thing after the read: the trap is
+    /// the one the contract takes, so the read is `get(..).unwrap()`.
+    #[test]
+    fn option_read_on_every_path_is_unwrapped_at_the_read() {
+        let n = PROTO_BINDING_BASE + 8;
+        let stmts = vec![
+            option_getter_let(n),
+            SorobanStmt::Expr(SorobanExpr::RequireAuth(Box::new(unwrap_of(n)))),
+        ];
+        let out = fold_checked_option_reads(stmts);
+        assert!(
+            matches!(
+                &out[0],
+                SorobanStmt::Let {
+                    value: SorobanExpr::StorageGet { unwrap: true, .. },
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
+        assert_eq!(
+            format!("{:?}", out[1]),
+            format!(
+                "{:?}",
+                SorobanStmt::Expr(SorobanExpr::RequireAuth(Box::new(SorobanExpr::Local(n))))
+            )
+        );
+    }
+
+    /// Never read: nothing proves the contract traps on `None`.
+    #[test]
+    fn unread_option_getter_is_left_alone() {
+        let n = PROTO_BINDING_BASE + 9;
+        let stmts = vec![option_getter_let(n)];
+        let before = format!("{stmts:?}");
+        assert_eq!(format!("{:?}", fold_checked_option_reads(stmts)), before);
     }
 }
