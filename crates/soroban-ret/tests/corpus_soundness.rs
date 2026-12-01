@@ -670,7 +670,12 @@ use std::process::Command;
 /// panic, with `.get(..)` called on the enum; it is the one instance read it
 /// does for every variant, proven by executing the helper per variant;
 /// −2, no rise).
-const ERROR_CEILING: u32 = 262;
+/// → 259 (issue #73, lightecho's `price` / `price_by_source`: a `PriceData`
+/// read from temporary storage under a `u128` key built from the asset's
+/// index read, proven per `Asset` variant by execution with the SDK's value
+/// conversions known by exact shape; both were a `match asset` whose arms
+/// all panic; −3, no rise).
+const ERROR_CEILING: u32 = 259;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

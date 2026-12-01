@@ -188,6 +188,12 @@ fn generate_expr_prec(expr: &SorobanExpr, parent_prec: u8, is_right: bool) -> To
     // shift/arithmetic mixes in either direction.
     if let SorobanExpr::Shl(a, b) = expr {
         let left = generate_expr_prec(a, PREC_NOT, false);
+        // `x as T << n` parses `T<` as the start of generic arguments.
+        let left = if matches!(a.as_ref(), SorobanExpr::CastAs { .. }) {
+            quote! { (#left) }
+        } else {
+            left
+        };
         let right = generate_expr_prec(b, PREC_NOT, true);
         let inner = quote! { #left << #right };
         return if parent_prec > 0 {
@@ -1045,6 +1051,30 @@ fn generate_expr_base(expr: &SorobanExpr) -> TokenStream {
 
         SorobanExpr::CastAs { value, target_type } => {
             let val = generate_expr(value);
+            // `as` binds tighter than every binary operator: a binary
+            // operand needs its own parentheses (`(a + b) as u128`).
+            let val = if matches!(
+                value.as_ref(),
+                SorobanExpr::Add(..)
+                    | SorobanExpr::Sub(..)
+                    | SorobanExpr::Mul(..)
+                    | SorobanExpr::Div(..)
+                    | SorobanExpr::Rem(..)
+                    | SorobanExpr::Shl(..)
+                    | SorobanExpr::Eq(..)
+                    | SorobanExpr::Ne(..)
+                    | SorobanExpr::Lt(..)
+                    | SorobanExpr::Le(..)
+                    | SorobanExpr::Gt(..)
+                    | SorobanExpr::Ge(..)
+                    | SorobanExpr::And(..)
+                    | SorobanExpr::Or(..)
+                    | SorobanExpr::Not(..)
+            ) {
+                quote! { (#val) }
+            } else {
+                val
+            };
             // `target_type` originates from spec/IR strings and is not guaranteed
             // to parse as a Rust type. Earlier code silently coerced it to a
             // sanitised ident (e.g. `Vec_u32_`), producing valid syntax with

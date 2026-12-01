@@ -1,0 +1,23 @@
+fn #0 [I64, I64] -> [I64] locals []
+  Block { block_type: Empty }
+  LocalGet(0)
+  I64Const(72057594037927935)
+  I64GtU
+  LocalGet(1)
+  I64Const(0)
+  I64Ne
+  LocalGet(1)
+  I64Eqz
+  Select
+  BrIf(0)
+  LocalGet(0)
+  I64Const(8)
+  I64Shl
+  I64Const(10)
+  I64Or
+  Return
+  End
+  LocalGet(1)
+  LocalGet(0)
+  Host(Int.obj_from_u128_pieces)
+  End

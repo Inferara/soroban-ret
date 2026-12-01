@@ -3452,6 +3452,34 @@ fn lightecho_asset_index_read_keyed_by_the_payload() {
     }
 }
 
+/// Issue #73: lightecho's `price` / `price_by_source` read the asset's
+/// index, then the `PriceData` stored in temporary storage under a `u128`
+/// built from the source, that index and the timestamp — both proven by
+/// execution. They were a `match asset` whose arms all panic.
+#[test]
+fn lightecho_price_reads_the_indexed_price() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/lightecho-CDOR3QD2.wasm");
+    let src = decompile(wasm).expect("lightecho should decompile");
+    for (sig, source) in [
+        ("pub fn price(", "(0 as u64) << 32"),
+        ("pub fn price_by_source(", "(source as u64) << 32"),
+    ] {
+        let body = body_after(&src, sig);
+        let flat: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        for needle in [
+            "env.storage().temporary().get::<_, PriceData>(",
+            source,
+            ".get::<_, u32>(&match &asset {",
+            ".unwrap() as u64) as u128) << 64) + timestamp as u128",
+        ] {
+            assert!(flat.contains(needle), "missing {needle:?}\n{body}");
+        }
+        for absent in ["panic!", "todo!(", "match asset"] {
+            assert!(!body.contains(absent), "unexpected {absent:?}\n{body}");
+        }
+    }
+}
+
 /// Issue #73: an output-pointer `Option` storage getter is lowered to one
 /// read; the wrapper's `Void`-or-value re-encode folds back to the `Option`,
 /// and the value half is never unwrapped before its test (that would panic
