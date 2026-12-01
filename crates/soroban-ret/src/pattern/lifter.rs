@@ -15064,6 +15064,9 @@ enum SdkHelper {
     I128Decode,
 }
 
+/// No known SDK helper shape has a longer body (see [`sdk_helper_kind`]).
+const SDK_HELPER_MAX_BODY: usize = 64;
+
 const SDK_U128_INTO_VAL_SHAPE: &str = include_str!("known_shapes/soroban_sdk_u128_into_val.txt");
 const SDK_U64_TRY_FROM_VAL_SHAPE: &str =
     include_str!("known_shapes/soroban_sdk_u64_try_from_val.txt");
@@ -15075,7 +15078,19 @@ const SDK_I128_TRY_FROM_VAL_SHAPE: &str =
 /// shapes are the soroban-sdk builds in the corpus (lightecho's); their
 /// semantics are documented on [`SdkHelper`].
 fn sdk_helper_kind(module: &WasmModule, func_idx: u32) -> Option<SdkHelper> {
+    use crate::wasm::ir::WasmType as WT;
     if func_idx < module.num_imported_functions {
+        return None;
+    }
+    // Cheap rejections first: the protocol evaluator asks about every call
+    // it meets, and only these signatures and small bodies can match (the
+    // longest known shape has 60 lines).
+    let ft = module.get_func_type(func_idx)?;
+    let signature_fits = matches!(
+        (ft.params.as_slice(), ft.results.as_slice()),
+        ([WT::I64, WT::I64], [WT::I64]) | ([WT::I32, WT::I64], [])
+    );
+    if !signature_fits || module.get_function(func_idx)?.body.len() > SDK_HELPER_MAX_BODY {
         return None;
     }
     let shape = sdk_helper_shape(module, func_idx)?;

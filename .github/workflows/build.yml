@@ -91,3 +91,4 @@ jobs:
         run: |
           cargo test --locked -p soroban-ret --test compile_back --test corpus_soundness -- --nocapture
           cargo test --locked -p soroban-ret-equiv --test equivalence -- --nocapture
+          cargo test --locked -p soroban-ret-equiv --test recovered_reads -- --nocapture
