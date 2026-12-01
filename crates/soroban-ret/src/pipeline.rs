@@ -1452,6 +1452,7 @@ fn repair_unknown_invoke_functions_in_expr(expr: &mut SorobanExpr, replacement: 
         | SorobanExpr::CurrentContractAddress
         | SorobanExpr::MaxLiveUntilLedger
         | SorobanExpr::CollectionNew(_)
+        | SorobanExpr::EnumPayloadVal { .. }
         | SorobanExpr::ValTagName(_)
         | SorobanExpr::UnknownVal
         | SorobanExpr::Deferred
@@ -1703,6 +1704,7 @@ fn repair_unknown_event_values_in_expr(expr: &mut SorobanExpr, hint: &EventRepai
         | SorobanExpr::CurrentContractAddress
         | SorobanExpr::MaxLiveUntilLedger
         | SorobanExpr::CollectionNew(_)
+        | SorobanExpr::EnumPayloadVal { .. }
         | SorobanExpr::ValTagName(_)
         | SorobanExpr::UnknownVal
         | SorobanExpr::Deferred
@@ -1970,6 +1972,7 @@ fn repair_weak_auth_in_expr(expr: &mut SorobanExpr, hint: &AuthRepairHint) {
         | SorobanExpr::CurrentContractAddress
         | SorobanExpr::MaxLiveUntilLedger
         | SorobanExpr::CollectionNew(_)
+        | SorobanExpr::EnumPayloadVal { .. }
         | SorobanExpr::ValTagName(_)
         | SorobanExpr::UnknownVal
         | SorobanExpr::Deferred
@@ -2221,6 +2224,7 @@ fn repair_unknown_storage_keys_in_expr(expr: &mut SorobanExpr, replacement: &Sor
         | SorobanExpr::CurrentContractAddress
         | SorobanExpr::MaxLiveUntilLedger
         | SorobanExpr::CollectionNew(_)
+        | SorobanExpr::EnumPayloadVal { .. }
         | SorobanExpr::ValTagName(_)
         | SorobanExpr::UnknownVal
         | SorobanExpr::Deferred
@@ -5240,6 +5244,7 @@ fn score_param_local_base_in_expr(
         | SorobanExpr::SymbolLiteral(_)
         | SorobanExpr::StringLiteral(_)
         | SorobanExpr::BytesLiteral(_)
+        | SorobanExpr::EnumPayloadVal { .. }
         | SorobanExpr::ValTagName(_)
         | SorobanExpr::Param(_) => ParamBaseScore {
             total_hits: 0,
@@ -5453,7 +5458,8 @@ fn stmt_uses_env(stmt: &SorobanStmt) -> bool {
 fn expr_uses_env(expr: &SorobanExpr) -> bool {
     match expr {
         // These variants directly emit `env.` or `&env` in codegen
-        SorobanExpr::StorageGet { .. }
+        SorobanExpr::EnumPayloadVal { .. }
+        | SorobanExpr::StorageGet { .. }
         | SorobanExpr::StorageSet { .. }
         | SorobanExpr::StorageHas { .. }
         | SorobanExpr::StorageRemove { .. }

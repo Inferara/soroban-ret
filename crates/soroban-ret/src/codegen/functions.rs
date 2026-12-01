@@ -276,6 +276,19 @@ pub fn generate_expr(expr: &SorobanExpr) -> TokenStream {
 /// Operator variants delegate back to `generate_expr` (which wraps via `generate_expr_prec`).
 fn generate_expr_base(expr: &SorobanExpr) -> TokenStream {
     match expr {
+        SorobanExpr::EnumPayloadVal {
+            param,
+            union_name,
+            variants,
+        } => {
+            let p = safe_ident(param);
+            let u = safe_ident(union_name);
+            let arms = variants.iter().map(|v| {
+                let v = safe_ident(v);
+                quote! { #u::#v(v) => IntoVal::<Env, Val>::into_val(v, &env) }
+            });
+            quote! { match &#p { #(#arms),* } }
+        }
         // Literals
         SorobanExpr::U32Literal(v) => {
             let lit = proc_macro2::Literal::u32_unsuffixed(*v);

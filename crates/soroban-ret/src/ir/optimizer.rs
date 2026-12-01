@@ -2177,6 +2177,7 @@ fn expr_contains(haystack: &SorobanExpr, needle: &SorobanExpr) -> bool {
         | SorobanExpr::UnknownVal
         | SorobanExpr::Deferred
         | SorobanExpr::CyclicSlot { .. }
+        | SorobanExpr::EnumPayloadVal { .. }
         | SorobanExpr::ValTagName(_)
         | SorobanExpr::ContractError { .. } => false,
 
@@ -5310,6 +5311,7 @@ fn invalidate_seen_gets_for_expr(
         | SorobanExpr::UnknownVal
         | SorobanExpr::Deferred
         | SorobanExpr::CyclicSlot { .. }
+        | SorobanExpr::EnumPayloadVal { .. }
         | SorobanExpr::ValTagName(_)
         | SorobanExpr::ContractError { .. } => {}
     }
@@ -6790,7 +6792,9 @@ fn stmt_mentions_other_params(stmt: &SorobanStmt, excluded: &str) -> bool {
 
 fn expr_mentions_other_params(expr: &SorobanExpr, excluded: &str) -> bool {
     match expr {
-        SorobanExpr::Param(name) => name != excluded,
+        SorobanExpr::Param(name) | SorobanExpr::EnumPayloadVal { param: name, .. } => {
+            name != excluded
+        }
         SorobanExpr::Add(a, b)
         | SorobanExpr::Sub(a, b)
         | SorobanExpr::Mul(a, b)
@@ -8311,6 +8315,7 @@ fn rename_in_expr(
         | SorobanExpr::UnknownVal
         | SorobanExpr::Deferred
         | SorobanExpr::CyclicSlot { .. }
+        | SorobanExpr::EnumPayloadVal { .. }
         | SorobanExpr::ValTagName(_) => expr,
     }
 }

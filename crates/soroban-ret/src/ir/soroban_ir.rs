@@ -257,6 +257,17 @@ pub enum SorobanExpr {
         target_type: String,
     },
 
+    // The payload of `contracttype` enum argument `param`, as a `Val`, where
+    // every variant of union `union_name` carries exactly one value: renders
+    // `match &param { Union::A(v) => v.into_val(&env), .. }`. Only built where
+    // the code is proven to do the same with the payload whatever the variant
+    // (issue #73: lightecho's asset-keyed index read).
+    EnumPayloadVal {
+        param: String,
+        union_name: String,
+        variants: Vec<String>,
+    },
+
     // Rust `as` cast (e.g., `val as i64`)
     CastAs {
         value: Box<SorobanExpr>,
