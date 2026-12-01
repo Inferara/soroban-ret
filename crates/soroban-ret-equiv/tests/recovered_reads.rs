@@ -142,6 +142,17 @@ fn lightecho_price_reads_match_the_original() {
                 timestamp: u64::MAX,
             },
         ),
+        // Under the largest timestamp, which `last_timestamp` is set to
+        // below: its `Val` is an object, the decoder's other branch.
+        (
+            0,
+            3,
+            u64::MAX,
+            PriceData {
+                price: 7,
+                timestamp: u64::MAX,
+            },
+        ),
     ];
     for (_, id) in &sides {
         env.as_contract(id, || {
@@ -156,7 +167,9 @@ fn lightecho_price_reads_match_the_original() {
     }
 
     // `lastprice*` read the price at the stored `last_timestamp`: first
-    // without one (both trap), then at 100.
+    // without one (both trap), then at 100 (a small `u64` `Val`), at
+    // `u64::MAX` (an object `Val`), and finally holding a `u32`, which the
+    // `u64` decode rejects (both trap).
     let mut calls: Vec<(&str, SVec<Val>)> = Vec::new();
     let last = |calls: &mut Vec<(&str, SVec<Val>)>| {
         for asset in [&a, &b, &c] {
@@ -191,23 +204,27 @@ fn lightecho_price_reads_match_the_original() {
     let mut found = 0;
     let compared = calls.len();
     run(&env, &sides, &calls, &mut found);
-    for (_, id) in &sides {
-        env.as_contract(id, || {
-            env.storage().instance().set(
-                &soroban_sdk::String::from_str(&env, "last_timestamp"),
-                &100u64,
-            );
-        });
+    let last_ts = soroban_sdk::String::from_str(&env, "last_timestamp");
+    let stored: [Val; 3] = [
+        100u64.into_val(&env),
+        u64::MAX.into_val(&env),
+        7u32.into_val(&env),
+    ];
+    for value in stored {
+        for (_, id) in &sides {
+            env.as_contract(id, || env.storage().instance().set(&last_ts, &value));
+        }
+        let mut again = Vec::new();
+        last(&mut again);
+        run(&env, &sides, &again, &mut found);
     }
-    let mut again = Vec::new();
-    last(&mut again);
-    run(&env, &sides, &again, &mut found);
-    // Both sides found every stored price the calls ask for: 6 from the
-    // `price*` calls, then at timestamp 100 `lastprice(a)` and
-    // `lastprice_by_source(0 | 5, a)`.
+    // Both sides found every stored price the calls ask for: 8 from the
+    // `price*` calls; at timestamp 100 `lastprice(a)` and
+    // `lastprice_by_source(0 | 5, a)`; at `u64::MAX` `lastprice(a)` and
+    // `lastprice_by_source(0, a)`; none from the `u32`.
     assert_eq!(
         found,
-        2 * (6 + 3),
+        2 * (8 + 3 + 2),
         "stored prices read over {compared} calls"
     );
 }
