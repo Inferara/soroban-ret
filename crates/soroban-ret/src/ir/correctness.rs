@@ -27,10 +27,27 @@ use super::soroban_ir::{MatchArm, SorobanExpr, SorobanStmt, StorageType};
 /// disjoint shapes — but expression husking runs first so a later statement
 /// walker never re-inspects a subtree we already neutralised.
 pub fn guard_broken_constructs(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    let stmts = map_exprs_in_stmts(stmts, &hole_enum_decode_marks);
     let stmts = husk_integer_conditions(stmts);
     let stmts = husk_error_sentinel_access(stmts);
     let stmts = drop_breaks_outside_loops(stmts, false);
     declare_undeclared_assignments(stmts)
+}
+
+/// A decoded enum argument's discriminant or payload marker (see
+/// `LiftContext::try_absorb_enum_param_decode`) that reached the output other
+/// than through the union's encoder: a hole — the lifter does not model the
+/// argument's parts apart from the argument (issue #73).
+fn hole_enum_decode_marks(e: SorobanExpr) -> SorobanExpr {
+    use crate::pattern::lifter::{ENUM_DISC_MARK, ENUM_PAYLOAD_MARK};
+    match e {
+        SorobanExpr::MethodCall { ref method, .. }
+            if method == ENUM_DISC_MARK || method == ENUM_PAYLOAD_MARK =>
+        {
+            SorobanExpr::UnknownVal
+        }
+        other => map_subexprs(other, &hole_enum_decode_marks),
+    }
 }
 
 // ---------------------------------------------------------------------------

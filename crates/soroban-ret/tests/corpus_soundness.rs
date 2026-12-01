@@ -661,7 +661,11 @@ use std::process::Command;
 /// .len()` and bound `let var_9 = Vec::new(&env).push_back(x)`: the SDK's
 /// `push_*` return `()`, so every use is E0599. On a fresh vector the chain
 /// is a block with a mutable accumulator, exactly. soroswap-CAG5LRYQ 17→4.
-const ERROR_CEILING: u32 = 265;
+/// → 264 (issue #73, a `contracttype` enum argument's decode lifted as the
+/// marshalling it is: lightecho's `initialize` was always-panic and is its
+/// guard and stores again, `base` proven by executing the union's encoder;
+/// −1, no rise).
+const ERROR_CEILING: u32 = 264;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

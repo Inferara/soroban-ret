@@ -3389,3 +3389,80 @@ fn contract_call_value_is_read_through_one_binding() {
         "{remove}"
     );
 }
+
+/// The body of the function whose signature starts with `sig`, up to the
+/// next `pub fn` (or the end of the source).
+fn body_after<'a>(src: &'a str, sig: &str) -> &'a str {
+    let start = src
+        .find(sig)
+        .unwrap_or_else(|| panic!("missing {sig:?}\n{src}"));
+    let end = src[start + sig.len()..]
+        .find("\n    pub fn ")
+        .map_or(src.len(), |e| start + sig.len() + e);
+    &src[start..end]
+}
+
+/// Issue #73: lightecho's `initialize(admin, base: Asset, ..)` decodes its
+/// `contracttype` enum argument in the `#[contractimpl]` wrapper (an SDK
+/// `Vec` iterator over the argument, a switch on the variant symbol), then
+/// refuses a second initialization and stores everything. The decode read
+/// as a user `match base { .. }` whose every arm panicked, so the function
+/// rendered as always-panic. Now the decode is absorbed, the re-encode of
+/// the decoded parts is proven (by execution) to be `base` itself, and the
+/// "already initialized" guard keeps its failing branch.
+#[test]
+fn lightecho_initialize_recovers_enum_argument_and_guard() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/lightecho-CDOR3QD2.wasm");
+    let src = decompile(wasm).expect("lightecho should decompile");
+    let body = body_after(&src, "pub fn initialize(");
+    for needle in [
+        ".get(&String::from_str(&env, \"admin\"))",
+        ".is_none()",
+        ".set(&String::from_str(&env, \"admin\"), &admin)",
+        ".set(&String::from_str(&env, \"base_asset\"), &base)",
+        ".set(&String::from_str(&env, \"decimals\"), &decimals)",
+        ".set(&String::from_str(&env, \"resolution\"), &resolution)",
+        "} else {",
+        "panic!()",
+    ] {
+        assert!(body.contains(needle), "missing {needle:?}\n{body}");
+    }
+    assert!(!body.contains("match base"), "{body}");
+    assert!(!body.contains("todo!("), "{body}");
+}
+
+/// Issue #73: an output-pointer `Option` storage getter is lowered to one
+/// read; the wrapper's `Void`-or-value re-encode folds back to the `Option`,
+/// and the value half is never unwrapped before its test (that would panic
+/// where the contract returns `None`).
+#[test]
+fn digicus_option_getter_returns_the_option() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/digicus-CCZLARB4.wasm");
+    let src = decompile(wasm).expect("digicus should decompile");
+    let body = body_after(&src, "pub fn admin(");
+    assert!(
+        body.contains(".get(&String::from_str(&env, \"admin\"))"),
+        "{body}"
+    );
+    assert!(!body.contains("unwrap"), "{body}");
+    assert!(!body.contains("is_some"), "{body}");
+}
+
+/// Issue #73: a guard whose passing body returns at the top level keeps its
+/// failing tail as the `else` (digicus `remove_issues`: the repo's map is
+/// read with `.unwrap()`), and the map update inside it is applied to a
+/// clone of the outer binding, as the host's functional `map_put` leaves it.
+#[test]
+fn digicus_remove_issues_keeps_failing_branch() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/digicus-CCZLARB4.wasm");
+    let src = decompile(wasm).expect("digicus should decompile");
+    let body = body_after(&src, "pub fn remove_issues(");
+    assert!(
+        body.contains("panic_with_error!(&env, Error::RepoMissing)"),
+        "{body}"
+    );
+    assert!(body.contains("} else {\n            panic!();"), "{body}");
+    assert!(body.contains(".clone();"), "{body}");
+    // `Map::set` returns `()`: never stored as the value.
+    assert!(!body.contains("&var_1048579.set("), "{body}");
+}
