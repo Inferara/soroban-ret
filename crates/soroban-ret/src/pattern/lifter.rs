@@ -15743,7 +15743,26 @@ fn classify_option_getter_out(paths: &[ProtoPath]) -> Option<ProtoOptionGetter> 
         return None;
     }
     let (mut absent, mut trap, mut present) = (None, false, None);
+    // The discriminant's width names the layout. Settle it from every path
+    // before checking any, so no path is checked against the wrong one.
     let mut layout: Option<OptionOutLayout> = None;
+    for p in paths {
+        let l = match p.param_mem.get(&(0, 0)) {
+            Some((DkVal::I64(_), 8)) => OptionOutLayout::Object,
+            Some((DkVal::I32(_), 4)) => OptionOutLayout::U32,
+            None => continue,
+            _ => return None,
+        };
+        if layout.replace(l).is_some_and(|x| x != l) {
+            return None;
+        }
+    }
+    let layout = layout?;
+    // `(offset, width)` of the value cell.
+    let (value_off, value_width) = match layout {
+        OptionOutLayout::Object => (8, 8),
+        OptionOutLayout::U32 => (4, 4),
+    };
     for p in paths {
         let mut eff = p.effects.iter();
         let Some(ProtoEffect::Has(h)) = eff.next() else {
@@ -15773,33 +15792,25 @@ fn classify_option_getter_out(paths: &[ProtoPath]) -> Option<ProtoOptionGetter> 
             .iter()
             .map(|(n, taken)| proto_pred(&p.nodes, *n).map(|(pr, pol)| (pr, pol == *taken)))
             .collect::<Option<_>>()?;
-        // The discriminant's width names the layout; every path that writes
-        // one must agree, and nothing outside the layout's pair is written.
-        let (disc, path_layout) = match p.param_mem.get(&(0, 0)) {
-            Some((DkVal::I64(d), 8)) => (Some(*d), Some(OptionOutLayout::Object)),
-            Some((DkVal::I32(d), 4)) => (Some(*d as i64), Some(OptionOutLayout::U32)),
-            None => (None, None),
+        let disc = match p.param_mem.get(&(0, 0)) {
+            Some((DkVal::I64(d), 8)) => Some(*d),
+            Some((DkVal::I32(d), 4)) => Some(*d as i64),
+            None => None,
             _ => return None,
         };
-        if let Some(l) = path_layout
-            && layout.replace(l).is_some_and(|x| x != l)
-        {
-            return None;
-        }
-        let value_off = match layout {
-            Some(OptionOutLayout::U32) => 4,
-            _ => 8,
-        };
-        if p.param_mem
-            .keys()
-            .any(|k| *k != (0, 0) && *k != (0, value_off))
-        {
+        // Every store, on every path, lies inside the layout's two cells: a
+        // wider one at the value's offset would also overwrite the caller's
+        // next slot, which the lowering leaves as it was.
+        if p.param_mem.iter().any(|(&(param, off), (_, w))| {
+            param != 0
+                || !(off == 0 && *w == value_off || off == value_off && *w <= value_width)
+        }) {
             return None;
         }
         // The value cell holds the get's result as the layout encodes it.
         let value_is = |g: u32| match (layout, p.param_mem.get(&(0, value_off))) {
-            (Some(OptionOutLayout::Object), Some((DkVal::Sym(v), 8))) => *v == g,
-            (Some(OptionOutLayout::U32), Some((DkVal::Sym(v), 4))) => {
+            (OptionOutLayout::Object, Some((DkVal::Sym(v), 8))) => *v == g,
+            (OptionOutLayout::U32, Some((DkVal::Sym(v), 4))) => {
                 matches!(p.nodes.get(*v as usize), Some(ProtoNode::Wrap(s))
                     if p.nodes.get(*s as usize) == Some(&ProtoNode::Shr32(g)))
             }
@@ -15832,7 +15843,6 @@ fn classify_option_getter_out(paths: &[ProtoPath]) -> Option<ProtoOptionGetter> 
     }
     let (key, st) = absent?;
     let (pkey, pst, tag) = present?;
-    let layout = layout?;
     if !trap || pkey != key || pst != st {
         return None;
     }
@@ -34511,6 +34521,39 @@ mod tests {
             });
         unit.cases = cases.try_into().expect("cases");
         assert_eq!(enum_keyed_option_getter(&m, 47, &unit), None);
+    }
+
+    /// A store wider than its cell (an `i64.store` at +4 of an `Option<u32>`
+    /// also writes the caller's +8) or outside the layout disproves the
+    /// getter: the lowering rewrites only the layout's two cells.
+    #[test]
+    fn option_getter_store_outside_its_cell_is_not_proven() {
+        let (m, _) = lightecho();
+        let paths = || {
+            proto_enumerate_seeded(
+                &m,
+                47,
+                &[DkVal::Sym(0), DkVal::I64(0), DkVal::Arg(0)],
+                &[ProtoNode::Param(0)],
+            )
+            .expect("paths")
+        };
+        assert!(classify_option_getter_out(&paths()).is_some());
+        let on_absent = |cell: (u32, u32), v: (DkVal, u32)| {
+            let mut ps = paths();
+            ps.iter_mut()
+                .find(|p| p.param_mem.get(&(0, 0)) == Some(&(DkVal::I32(0), 4)))
+                .expect("absent path")
+                .param_mem
+                .insert(cell, v);
+            classify_option_getter_out(&ps)
+        };
+        // Widened: the absent path's +4 store is eight bytes.
+        assert_eq!(on_absent((0, 4), (DkVal::I64(0), 8)), None);
+        // A store past the layout.
+        assert_eq!(on_absent((0, 8), (DkVal::I64(0), 8)), None);
+        // Within its cell is fine.
+        assert!(on_absent((0, 4), (DkVal::I32(7), 4)).is_some());
     }
 
     /// The constant-key admin read keeps the object layout: an `i64` flag
