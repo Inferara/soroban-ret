@@ -80,7 +80,13 @@ fn lightecho_price_reads_match_the_original() {
     }
     let original: &[u8] = include_bytes!("../../../benchmark-data/mainnet/lightecho-CDOR3QD2.wasm");
     let src = soroban_ret::decompile(original).expect("lightecho decompiles");
-    let names = ["get_asset_as_u32", "price", "price_by_source"];
+    let names = [
+        "get_asset_as_u32",
+        "price",
+        "price_by_source",
+        "lastprice",
+        "lastprice_by_source",
+    ];
     let recompiled = soroban_ret_equiv::recompile_to_wasm(&cut_down(&src, &names))
         .expect("the recovered functions recompile");
 
@@ -149,7 +155,21 @@ fn lightecho_price_reads_match_the_original() {
         });
     }
 
+    // `lastprice*` read the price at the stored `last_timestamp`: first
+    // without one (both trap), then at 100.
     let mut calls: Vec<(&str, SVec<Val>)> = Vec::new();
+    let last = |calls: &mut Vec<(&str, SVec<Val>)>| {
+        for asset in [&a, &b, &c] {
+            calls.push(("lastprice", vec![&env, asset.into_val(&env)]));
+            for source in [0u32, 5] {
+                calls.push((
+                    "lastprice_by_source",
+                    vec![&env, source.into_val(&env), asset.into_val(&env)],
+                ));
+            }
+        }
+    };
+    last(&mut calls);
     for asset in [&a, &b, &c] {
         calls.push(("get_asset_as_u32", vec![&env, asset.into_val(&env)]));
         for ts in [100u64, 200, 300, u64::MAX] {
@@ -169,8 +189,34 @@ fn lightecho_price_reads_match_the_original() {
     }
 
     let mut found = 0;
-    for (name, args) in &calls {
-        let f = Symbol::new(&env, name);
+    let compared = calls.len();
+    run(&env, &sides, &calls, &mut found);
+    for (_, id) in &sides {
+        env.as_contract(id, || {
+            env.storage().instance().set(
+                &soroban_sdk::String::from_str(&env, "last_timestamp"),
+                &100u64,
+            );
+        });
+    }
+    let mut again = Vec::new();
+    last(&mut again);
+    run(&env, &sides, &again, &mut found);
+    // Both sides found every stored price the calls ask for: 6 from the
+    // `price*` calls, then at timestamp 100 `lastprice(a)` and
+    // `lastprice_by_source(0 | 5, a)`.
+    assert_eq!(
+        found,
+        2 * (6 + 3),
+        "stored prices read over {compared} calls"
+    );
+}
+
+/// Call each of `calls` on both sides and require the same typed outcome;
+/// count the `Some` prices read into `found`.
+fn run(env: &Env, sides: &[(&str, Address)], calls: &[(&str, SVec<Val>)], found: &mut usize) {
+    for (name, args) in calls {
+        let f = Symbol::new(env, name);
         let outcomes: Vec<String> = sides
             .iter()
             .map(|(_, id)| {
@@ -192,7 +238,7 @@ fn lightecho_price_reads_match_the_original() {
                     );
                     match r {
                         Ok(Ok(v)) => {
-                            found += usize::from(v.is_some());
+                            *found += usize::from(v.is_some());
                             format!("{v:?}")
                         }
                         _ => "fails".to_string(),
@@ -206,6 +252,4 @@ fn lightecho_price_reads_match_the_original() {
             outcomes[0], outcomes[1]
         );
     }
-    // Both sides found every stored price the calls ask for.
-    assert_eq!(found, 2 * 6, "stored prices read");
 }

@@ -173,10 +173,10 @@
     {
       "file": "lightecho-CDOR3QD2.wasm",
       "entity": "Lightecho",
-      "restoration_pct": 92.5,
+      "restoration_pct": 92.9,
       "spec_functions": 23,
-      "fn_clean": 15,
-      "fn_partial": 8,
+      "fn_clean": 16,
+      "fn_partial": 7,
       "fn_logic_lost": 0,
       "artifacts_total": 24,
       "wasm_size": 15293,

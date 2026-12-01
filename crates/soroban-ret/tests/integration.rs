@@ -3455,14 +3455,26 @@ fn lightecho_asset_index_read_keyed_by_the_payload() {
 /// Issue #73: lightecho's `price` / `price_by_source` read the asset's
 /// index, then the `PriceData` stored in temporary storage under a `u128`
 /// built from the source, that index and the timestamp — both proven by
-/// execution. They were a `match asset` whose arms all panic.
+/// execution; `lastprice` / `lastprice_by_source` do the same at the stored
+/// `last_timestamp`. They were a `match asset` whose arms all panic.
 #[test]
 fn lightecho_price_reads_the_indexed_price() {
     let wasm = include_bytes!("../../../benchmark-data/mainnet/lightecho-CDOR3QD2.wasm");
     let src = decompile(wasm).expect("lightecho should decompile");
-    for (sig, source) in [
-        ("pub fn price(", "(0 as u64) << 32"),
-        ("pub fn price_by_source(", "(source as u64) << 32"),
+    let last_ts = ".get::<_, u64>(&String::from_str(&env, \"last_timestamp\")) .unwrap() as u128";
+    for (sig, source, ts) in [
+        ("pub fn price(", "(0 as u64) << 32", "+ timestamp as u128"),
+        (
+            "pub fn price_by_source(",
+            "(source as u64) << 32",
+            "+ timestamp as u128",
+        ),
+        ("pub fn lastprice(", "(0 as u64) << 32", last_ts),
+        (
+            "pub fn lastprice_by_source(",
+            "(source as u64) << 32",
+            last_ts,
+        ),
     ] {
         let body = body_after(&src, sig);
         let flat: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -3470,7 +3482,8 @@ fn lightecho_price_reads_the_indexed_price() {
             "env.storage().temporary().get::<_, PriceData>(",
             source,
             ".get::<_, u32>(&match &asset {",
-            ".unwrap() as u64) as u128) << 64) + timestamp as u128",
+            ".unwrap() as u64) as u128) << 64)",
+            ts,
         ] {
             assert!(flat.contains(needle), "missing {needle:?}\n{body}");
         }
