@@ -15802,8 +15802,7 @@ fn classify_option_getter_out(paths: &[ProtoPath]) -> Option<ProtoOptionGetter> 
         // wider one at the value's offset would also overwrite the caller's
         // next slot, which the lowering leaves as it was.
         if p.param_mem.iter().any(|(&(param, off), (_, w))| {
-            param != 0
-                || !(off == 0 && *w == value_off || off == value_off && *w <= value_width)
+            param != 0 || !(off == 0 && *w == value_off || off == value_off && *w <= value_width)
         }) {
             return None;
         }
