@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a lost call argument or stored value is a hole, not a guessed parameter (issue #73)
+
+When the value passed to a cross-contract call, or written to storage, was
+lost to a Val-encoding artifact, the pipeline filled it with a function
+parameter the body never read. That was a guess, and it was wrong whenever the
+value was computed:
+
+```rust
+// source (test_constructor)            // decompiled, before
+env.storage().persistent()              env.storage().persistent()
+    .set(&DataKey::Persistent(init_key),    .set(&DataKey::Persistent(init_key),
+         &(init_value * 2));                     &init_value);
+```
+
+The same guess sent `amount` where xycloans' flash loan pays back
+`amount + fee`. Both now read `todo!("unknown value")`. The output is less
+complete and no longer wrong:
+
+- restoration falls in 7 mainnet contracts (overall 88.3% -> 88.0%), the
+  largest in xycloans (98.8% -> 96.2%) and the two reflector builds
+  (82.5% -> 81.5%);
+- the equivalence gate's behavioral match falls (79.4% -> 76.1%): the
+  `test_import_contract` calls and the `test_constructor` constructor now stop
+  at a hole instead of being compared. A constructor that stops at a hole
+  while registering is counted as a hole case, like any other function,
+  rather than as a divergence;
+- the corpus ratchet holds at 251.
+
 ### Fixed — a validation guard no longer disappears from a small contract (issue #80)
 
 A user-written `panic_with_error!` guard vanished from the decompiled output,

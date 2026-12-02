@@ -616,9 +616,9 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
 
     // Soroban-specific post-optimization passes (4h–4y + final cleanup).
     if is_soroban {
-        // Stage 4h: Resolve unused params in cross-contract call args.
+        // Stage 4h: a Val-encoding artifact in a cross-contract call argument
+        // or a stored value is a hole, never a guessed parameter.
         for func in &mut contract_module.functions {
-            cov_mark::hit!(stage_4h_artifact_replaced_with_param);
             resolve_unused_invoke_params(&mut func.body, &func.params);
         }
         log::trace!("Pipeline pass: stage_4h resolve_unused_invoke_params");
@@ -5874,6 +5874,20 @@ fn resolve_unbound_locals_in_expr(
     }
 }
 
+/// Stage 4h: hole the Val-encoding artifacts (a stray large literal, or
+/// arithmetic over literals and holes) in cross-contract call arguments and
+/// stored values, where the function has unused 64/128/256-bit parameters.
+///
+/// This used to put the first unused parameter in each artifact's place. That
+/// is a guess, and it is wrong whenever the artifact is a COMPUTED value:
+/// the SDK's constructor fixture stores `init_value * 2` and `init_value * 3`
+/// (an overflow-checked shift and multiply in its bytecode) and read back as
+/// `&init_value` three times; xycloans's `borrow` repays `amount + fee` and
+/// read back as `amount`, and its deposit wrote `amount` as the new total
+/// supply and balance. A literal is no evidence either: the optimizer
+/// constant-folds `artifact * 2` into one literal before this stage. Nothing
+/// here can tell a parameter passed through from a value computed from it,
+/// so the artifact becomes the hole it is (issue #73).
 fn resolve_unused_invoke_params(body: &mut [SorobanStmt], params: &[FnParam]) {
     if params.is_empty() {
         return;
@@ -6228,23 +6242,23 @@ fn replace_invoke_artifact_literals_in_expr(expr: &mut SorobanExpr, unused_param
                 .map(|(i, _)| i)
                 .collect();
 
-            // Replace when the artifact count is <= the unused param count.
-            // Use the first N unused params for N artifact positions.
+            // Where the old guess would have put an unused parameter, the
+            // artifact is a hole.
             if !artifact_indices.is_empty() && artifact_indices.len() <= unused_params.len() {
-                for (idx, param) in artifact_indices.iter().zip(unused_params.iter()) {
-                    args[*idx] = SorobanExpr::Param(param.name.clone());
+                for idx in artifact_indices {
+                    cov_mark::hit!(stage_4h_artifact_holed);
+                    args[idx] = SorobanExpr::UnknownVal;
                 }
             }
         }
         SorobanExpr::StorageSet { value, .. }
-            // Replace artifact literal or artifact expression in the storage value
-            // with an unused param. Only when exactly 1 unused param.
-            // Artifact expressions include i128 multiply remnants (e.g., `3 * todo!() + todo!()`)
-            // where the computation lost its connection to the parameter.
+            // An artifact stored value (e.g. the i128 multiply remnant
+            // `3 * todo!() + todo!()` of `init_value * 3`) is a hole.
             if unused_params.len() == 1
                 && (is_artifact_literal(value) || is_artifact_expression(value))
             => {
-                **value = SorobanExpr::Param(unused_params[0].name.clone());
+                cov_mark::hit!(stage_4h_artifact_holed);
+                **value = SorobanExpr::UnknownVal;
             }
         // Recurse into sub-expressions that might contain InvokeContract/StorageSet
         SorobanExpr::Add(a, b)

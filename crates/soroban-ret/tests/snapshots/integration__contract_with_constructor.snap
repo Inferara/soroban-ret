@@ -18,13 +18,13 @@ impl Contract {
     pub fn __constructor(env: Env, init_key: u32, init_value: i64) {
         env.storage()
             .persistent()
-            .set(&DataKey::Persistent(init_key), &init_value);
+            .set::<_, soroban_sdk::Val>(&DataKey::Persistent(init_key), todo!("unknown value"));
         env.storage()
             .temporary()
-            .set(&DataKey::Temp(init_key << 1), &init_value);
+            .set::<_, soroban_sdk::Val>(&DataKey::Temp(init_key << 1), todo!("unknown value"));
         env.storage()
             .instance()
-            .set(&DataKey::Instance(init_key * 3), &init_value);
+            .set::<_, soroban_sdk::Val>(&DataKey::Instance(init_key * 3), todo!("unknown value"));
     }
     pub fn get_data(env: Env, key: DataKey) -> Option<i64> {
         match key {

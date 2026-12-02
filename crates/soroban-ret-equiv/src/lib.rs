@@ -318,6 +318,13 @@ impl Outcome {
     }
 }
 
+/// Did a registration that panicked with `message` stop at a `todo!()` hole
+/// in the recompiled constructor? The host reports the contract error the
+/// hole fails with ([`HOLE_ERROR_CODE`]) in the panic message.
+fn is_hole_failure(message: &str) -> bool {
+    message.contains(&format!("Error(Contract, #{HOLE_ERROR_CODE})"))
+}
+
 /// Contract error code a reached hole fails with in the recompiled contract
 /// (see [`mark_holes`]). Far outside any code a real contract declares, and
 /// below `i32::MAX` because the host prints contract codes as signed.
@@ -674,13 +681,22 @@ pub fn check_equivalence_with(
                 wasm: callee,
             }];
             let callees: &[Callee<'_>] = if with_callee { &callees } else { &[] };
-            if !ctor_args.is_empty() && World::new(&recompiled, &ctor_args, callees).is_none() {
-                report.divergences.push(Divergence {
-                    function: "__constructor".to_string(),
-                    inputs: format!("{ctor_args:?}"),
-                    original: "registered".to_string(),
-                    recompiled: "registration failed".to_string(),
-                });
+            if !ctor_args.is_empty() {
+                match World::register(&recompiled, &ctor_args, callees) {
+                    Ok(_) => {}
+                    // The recompiled constructor stopped at a hole: an
+                    // unrecovered value, unverified rather than wrong.
+                    Err(why) if is_hole_failure(&why) => {
+                        report.hole_cases += 1;
+                        report.hole_fns.push("__constructor".to_string());
+                    }
+                    Err(_) => report.divergences.push(Divergence {
+                        function: "__constructor".to_string(),
+                        inputs: format!("{ctor_args:?}"),
+                        original: "registered".to_string(),
+                        recompiled: "registration failed".to_string(),
+                    }),
+                }
             }
             // The recompiled contract must be installable in that world.
             if world.with_code(&recompiled).is_none() {

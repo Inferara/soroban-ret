@@ -224,7 +224,8 @@ SOROBAN_RET_CORPUS_SOUNDNESS=1 cargo test -p soroban-ret --test corpus_soundness
 
 # functional equivalence: recompile to wasm, run BOTH the original and
 # recompiled contract through soroban-env-host, and diff their outputs
-# — currently 100% behavioral match, 0 divergences
+# — currently 0 divergences (cases that stop at a `todo!()` hole are
+# counted apart, as unverified)
 SOROBAN_RET_EQUIV=1 cargo test -p soroban-ret-equiv --test equivalence
 ```
 

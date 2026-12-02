@@ -113,7 +113,13 @@ const EXECUTED_FN_FLOOR: usize = 140;
 ///
 /// 918 at campaign stage 1d, up from 630: the three events functions below
 /// (96 cases each).
-const HOLE_CASE_CEILING: usize = 918;
+///
+/// 1065 at issue #73's stage 4h fix, up from 918: a lost cross-contract call
+/// argument or stored value was filled with an unused parameter (a guess,
+/// wrong for `init_value * 2` and for xycloans's `amount + fee`) and is now a
+/// hole, so every `test_import_contract` call reaches one, and so does the
+/// `test_constructor` constructor while registering (one case).
+const HOLE_CASE_CEILING: usize = 1065;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -129,7 +135,11 @@ const HOLE_CASE_CEILING: usize = 918;
 /// (wrong for every muxed address; seen once events were compared), and
 /// `test_events_ref::failed_transfer` got its correct `None` from the same
 /// "an unknown value in an `Option` slot is `None`" guess, which is gone.
-const HOLE_FN_CEILING: usize = 12;
+///
+/// 14 at issue #73's stage 4h fix, up from 12: `test_constructor`'s
+/// constructor and `test_import_contract::add_with` (see
+/// [`HOLE_CASE_CEILING`]).
+const HOLE_FN_CEILING: usize = 14;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against
