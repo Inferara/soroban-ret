@@ -68,6 +68,20 @@ const GUARD_TYPE: u32 = u32::MAX - 1;
 /// as the contract's own check (see `exact_guard_condition`).
 pub const EXACT_GUARD: BlockType = BlockType::FuncType(GUARD_TYPE);
 
+const LOOP_TYPE: u32 = u32::MAX - 2;
+
+/// The block type of the `block` a rewritten region wraps around a loop
+/// that branches out of itself (`block { loop { .. br_if 1 .. br 0 } }`):
+/// every such branch goes to the code after this block, and the loop never
+/// falls off its end. The lifter walks the loop body as exact paths (see
+/// `try_lift_exact_loop`).
+pub const EXACT_LOOP: BlockType = BlockType::FuncType(LOOP_TYPE);
+
+/// True when `bt` is [`EXACT_LOOP`].
+pub fn is_exact_loop(bt: &BlockType) -> bool {
+    matches!(bt, BlockType::FuncType(LOOP_TYPE))
+}
+
 /// True when `bt` is [`EXACT_GUARD`].
 pub fn is_exact_guard(bt: &BlockType) -> bool {
     matches!(bt, BlockType::FuncType(GUARD_TYPE))
@@ -267,6 +281,24 @@ impl Builder {
                     loop_escapes(body, 0, &mut escapes);
                     if escapes.is_empty() {
                         instrs.push(item.clone());
+                    } else if !self.analysis
+                        && let Some(wrapped) = single_exit_loop(item)
+                    {
+                        // Every branch out of the loop goes to the same
+                        // node, and it never falls off its end: the loop is
+                        // one node whose only successor is that target, kept
+                        // as `block { loop }` with those branches retargeted
+                        // to the new block (see `EXACT_LOOP`). Whatever
+                        // followed it in this sequence is dead.
+                        let targets: Vec<usize> = escapes
+                            .iter()
+                            .map(|j| labels[labels.len() - 1 - *j as usize].node)
+                            .collect();
+                        if targets.iter().any(|t| *t != targets[0]) {
+                            return Err(Refusal::EscapingLoop);
+                        }
+                        instrs = vec![wrapped];
+                        term = Term::Goto(targets[0]);
                     } else if self.analysis {
                         instrs.reverse();
                         let after = self.push(std::mem::take(&mut instrs), term);
@@ -289,6 +321,71 @@ impl Builder {
         instrs.reverse();
         Ok(self.push(instrs, term))
     }
+}
+
+/// `loop` as `block (EXACT_LOOP) { loop }`, every branch out of the loop
+/// retargeted to the new block, when the loop body cannot fall off its end
+/// (its last item is `br 0`). `None` otherwise, or for a `br_table` leaving
+/// the loop.
+fn single_exit_loop(item: &StructuredBlock) -> Option<StructuredBlock> {
+    let StructuredBlock::Loop { block_type, body } = item else {
+        return None;
+    };
+    if !matches!(block_type, BlockType::Empty)
+        || !matches!(
+            body.last(),
+            Some(StructuredBlock::Instruction(WasmInstr::Br(0)))
+        )
+    {
+        return None;
+    }
+    fn retarget(seq: &[StructuredBlock], depth: u32) -> Option<Vec<StructuredBlock>> {
+        seq.iter()
+            .map(|b| {
+                Some(match b {
+                    StructuredBlock::Instruction(WasmInstr::Br(k)) if *k > depth => {
+                        StructuredBlock::Instruction(WasmInstr::Br(depth + 1))
+                    }
+                    StructuredBlock::Instruction(WasmInstr::BrIf(k)) if *k > depth => {
+                        StructuredBlock::Instruction(WasmInstr::BrIf(depth + 1))
+                    }
+                    StructuredBlock::Instruction(WasmInstr::BrTable { targets, default })
+                        if targets
+                            .iter()
+                            .chain(std::iter::once(default))
+                            .any(|k| *k > depth) =>
+                    {
+                        return None;
+                    }
+                    StructuredBlock::Block { block_type, body } => StructuredBlock::Block {
+                        block_type: block_type.clone(),
+                        body: retarget(body, depth + 1)?,
+                    },
+                    StructuredBlock::Loop { block_type, body } => StructuredBlock::Loop {
+                        block_type: block_type.clone(),
+                        body: retarget(body, depth + 1)?,
+                    },
+                    StructuredBlock::IfElse {
+                        block_type,
+                        then_body,
+                        else_body,
+                    } => StructuredBlock::IfElse {
+                        block_type: block_type.clone(),
+                        then_body: retarget(then_body, depth + 1)?,
+                        else_body: retarget(else_body, depth + 1)?,
+                    },
+                    other => other.clone(),
+                })
+            })
+            .collect()
+    }
+    Some(StructuredBlock::Block {
+        block_type: EXACT_LOOP,
+        body: vec![StructuredBlock::Loop {
+            block_type: block_type.clone(),
+            body: retarget(body, 0)?,
+        }],
+    })
 }
 
 /// Outer labels (0 = innermost outside the loop) that a branch inside a loop
@@ -530,6 +627,25 @@ fn calls_user_code(seq: &[StructuredBlock], user_call: &dyn Fn(u32) -> bool) -> 
     })
 }
 
+/// True when `seq` holds a loop that a branch leaves (other than by falling
+/// off its end).
+fn has_escaping_loop(seq: &[StructuredBlock]) -> bool {
+    seq.iter().any(|b| match b {
+        StructuredBlock::Loop { body, .. } => {
+            let mut escapes = Vec::new();
+            loop_escapes(body, 0, &mut escapes);
+            !escapes.is_empty() || has_escaping_loop(body)
+        }
+        StructuredBlock::Block { body, .. } => has_escaping_loop(body),
+        StructuredBlock::IfElse {
+            then_body,
+            else_body,
+            ..
+        } => has_escaping_loop(then_body) || has_escaping_loop(else_body),
+        _ => false,
+    })
+}
+
 /// True when `seq` branches on one of `bool_locals` (`local.get L;
 /// i32.const 1; i32.and; br_if`): a `bool` parameter the SDK decoded into
 /// `L`, so the branch is the contract's own `if` on it.
@@ -579,6 +695,7 @@ pub fn restructure_regions(
     body: &mut Vec<StructuredBlock>,
     user_call: &dyn Fn(u32) -> bool,
     bool_locals: &[u32],
+    loop_call: &dyn Fn(u32) -> bool,
 ) -> Outcome {
     let mut out = Outcome::default();
 
@@ -662,7 +779,10 @@ pub fn restructure_regions(
                 out.refused.push(Refusal::ValueBlock);
                 continue;
             }
-            if !calls_user_code(rbody, user_call) && !branches_on_user_bool(rbody, bool_locals) {
+            if !calls_user_code(rbody, user_call)
+                && !branches_on_user_bool(rbody, bool_locals)
+                && !(has_escaping_loop(rbody) && calls_user_code(rbody, loop_call))
+            {
                 continue;
             }
             match rewrite_region(rbody, &outer_of(&info.labels)) {
@@ -903,7 +1023,7 @@ mod tests {
             LocalGet(1),
             Drop,
         ]);
-        let o = restructure_regions(&mut body, &|_| true, &[]);
+        let o = restructure_regions(&mut body, &|_| true, &[], &|_| false);
         assert_eq!(o.regions, 1, "{o:?}");
         assert!(!has_forward_branch(&body), "{body:#?}");
         assert!(
@@ -953,14 +1073,14 @@ mod tests {
             ])
         };
         let mut body = diamond();
-        let o = restructure_regions(&mut body, &|_| false, &[5]);
+        let o = restructure_regions(&mut body, &|_| false, &[5], &|_| false);
         assert_eq!(o.regions, 1, "{o:?}");
         assert!(!has_forward_branch(&body), "{body:#?}");
         let mut body = diamond();
-        let o = restructure_regions(&mut body, &|_| false, &[7]);
+        let o = restructure_regions(&mut body, &|_| false, &[7], &|_| false);
         assert_eq!(o.regions, 0, "{o:?}");
         let mut body = diamond();
-        let o = restructure_regions(&mut body, &|_| false, &[]);
+        let o = restructure_regions(&mut body, &|_| false, &[], &|_| false);
         assert_eq!(o.regions, 0, "{o:?}");
     }
 
@@ -991,7 +1111,7 @@ mod tests {
     #[test]
     fn far_guard_outside_user_code_is_left_alone() {
         let mut body = far_guard_without_a_join();
-        let o = restructure_regions(&mut body, &|_| false, &[]);
+        let o = restructure_regions(&mut body, &|_| false, &[], &|_| false);
         assert_eq!((o.regions, o.guards), (0, 0), "{o:?}");
         let StructuredBlock::Block { body: outer, .. } = &body[0] else {
             panic!("{body:#?}")
@@ -1012,7 +1132,7 @@ mod tests {
     #[test]
     fn far_guard_in_user_code_without_a_join_runs_the_trap_tail() {
         let mut body = far_guard_without_a_join();
-        let o = restructure_regions(&mut body, &|f| f == 5, &[]);
+        let o = restructure_regions(&mut body, &|f| f == 5, &[], &|_| false);
         assert_eq!((o.regions, o.guards), (0, 1), "{o:?}");
         let StructuredBlock::Block { body: outer, .. } = &body[0] else {
             panic!("{body:#?}")
@@ -1074,7 +1194,7 @@ mod tests {
             Unreachable,
         ]);
         // The second join (`br_if 1`) calls no user code and is left alone.
-        let o = restructure_regions(&mut body, &|f| f == 5, &[]);
+        let o = restructure_regions(&mut body, &|f| f == 5, &[], &|_| false);
         assert_eq!((o.regions, o.guards), (1, 1), "{o:?}");
         let StructuredBlock::Block { body: outer, .. } = &body[0] else {
             panic!("{body:#?}")
@@ -1133,7 +1253,7 @@ mod tests {
             Call(9),
             Unreachable,
         ]);
-        let o = restructure_regions(&mut body, &|_| true, &[]);
+        let o = restructure_regions(&mut body, &|_| true, &[], &|_| false);
         assert_eq!(o.regions, 1, "{o:?}");
         let StructuredBlock::Block { body: outer, .. } = &body[0] else {
             panic!("{body:#?}")
@@ -1154,6 +1274,118 @@ mod tests {
         );
     }
 
+    /// lightecho's `prices` helper, reduced: a guard to a trap, an early
+    /// exit to the outer join, then a loop that leaves itself to the middle
+    /// join from two places (`exit_b` = where the second exit goes, in
+    /// labels counted from inside the loop body).
+    fn loop_region(exit_b: u32, falls_through: bool) -> Vec<StructuredBlock> {
+        let mut code = vec![
+            blk(),
+            blk(),
+            blk(),
+            LocalGet(0),
+            BrIf(0),
+            blk(),
+            LocalGet(1),
+            BrIf(0),
+            I64Const(0),
+            LocalSet(6),
+            Br(3),
+            End,
+            Loop {
+                block_type: BlockType::Empty,
+            },
+            LocalGet(4),
+            I32Eqz,
+            BrIf(2),
+            Call(50),
+            LocalGet(6),
+            BrIf(exit_b),
+            LocalGet(4),
+            I32Const(-1),
+            I32Add,
+            LocalSet(4),
+        ];
+        if !falls_through {
+            code.push(Br(0));
+        }
+        code.extend([
+            End,
+            End,
+            Call(49),
+            Unreachable,
+            End,
+            LocalGet(8),
+            LocalSet(6),
+            End,
+            LocalGet(6),
+            Drop,
+        ]);
+        structurize(&code)
+    }
+
+    /// The first `EXACT_LOOP` block in `seq`, at any depth.
+    fn exact_loop(seq: &[StructuredBlock]) -> Option<&[StructuredBlock]> {
+        seq.iter().find_map(|b| match b {
+            StructuredBlock::Block { block_type, body } if is_exact_loop(block_type) => {
+                match body.as_slice() {
+                    [StructuredBlock::Loop { body, .. }] => Some(body.as_slice()),
+                    _ => None,
+                }
+            }
+            StructuredBlock::Block { body, .. } | StructuredBlock::Loop { body, .. } => {
+                exact_loop(body)
+            }
+            StructuredBlock::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => exact_loop(then_body).or_else(|| exact_loop(else_body)),
+            _ => None,
+        })
+    }
+
+    /// A join region holding a loop whose every exit goes to one place is
+    /// rewritten when it calls a function `loop_call` accepts: the loop is
+    /// kept whole in an `EXACT_LOOP` block, its exits retargeted to it.
+    #[test]
+    fn loop_with_one_exit_is_kept_whole_in_a_rewritten_region() {
+        let mut body = loop_region(2, false);
+        let o = restructure_regions(&mut body, &|_| false, &[], &|f| f == 50);
+        assert_eq!(o.regions, 1, "{o:?}");
+        let lb = exact_loop(&body).unwrap_or_else(|| panic!("{body:#?}"));
+        let exits: Vec<u32> = lb
+            .iter()
+            .filter_map(|b| match b {
+                StructuredBlock::Instruction(BrIf(k)) => Some(*k),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(exits, [1, 1], "{lb:#?}");
+        assert!(
+            matches!(lb.last(), Some(StructuredBlock::Instruction(Br(0)))),
+            "{lb:#?}"
+        );
+        // Not without a call `loop_call` accepts.
+        let mut body = loop_region(2, false);
+        let o = restructure_regions(&mut body, &|_| false, &[], &|_| false);
+        assert_eq!(o.regions, 0, "{o:?}");
+        assert!(exact_loop(&body).is_none());
+    }
+
+    /// A loop that leaves itself to two different places, or that can fall
+    /// off its end, is not one node: the region refuses.
+    #[test]
+    fn loop_with_two_exits_or_a_fall_through_refuses() {
+        for (exit_b, falls) in [(3, false), (2, true)] {
+            let mut body = loop_region(exit_b, falls);
+            let o = restructure_regions(&mut body, &|_| false, &[], &|f| f == 50);
+            assert_eq!(o.regions, 0, "{exit_b} {falls}: {o:?}");
+            assert!(o.refused.contains(&Refusal::EscapingLoop), "{o:?}");
+            assert!(exact_loop(&body).is_none());
+        }
+    }
+
     /// A region that calls no user code is left to the lifter.
     #[test]
     fn region_without_user_calls_is_left_alone() {
@@ -1168,7 +1400,7 @@ mod tests {
             Call(4),
             End,
         ]);
-        let o = restructure_regions(&mut body, &|f| f >= 10, &[]);
+        let o = restructure_regions(&mut body, &|f| f >= 10, &[], &|_| false);
         assert_eq!(o.regions, 0, "{o:?}");
     }
 
@@ -1176,7 +1408,7 @@ mod tests {
     #[test]
     fn top_level_br_if_is_left_alone() {
         let mut body = structurize(&[blk(), LocalGet(0), BrIf(0), I32Const(1), Drop, End]);
-        let o = restructure_regions(&mut body, &|_| true, &[]);
+        let o = restructure_regions(&mut body, &|_| true, &[], &|_| false);
         assert_eq!(o.regions, 0);
         assert!(has_forward_branch(&body));
     }
@@ -1201,7 +1433,7 @@ mod tests {
             Drop,
         ]);
         let before = format!("{body:?}");
-        let o = restructure_regions(&mut body, &|_| true, &[]);
+        let o = restructure_regions(&mut body, &|_| true, &[], &|_| false);
         assert_eq!(
             (o.regions, o.refused.clone()),
             (0, vec![Refusal::ValueBlock]),
@@ -1228,7 +1460,7 @@ mod tests {
             LocalGet(1),
             Drop,
         ]);
-        let o = restructure_regions(&mut body, &|_| true, &[]);
+        let o = restructure_regions(&mut body, &|_| true, &[], &|_| false);
         assert_eq!(o.refused, vec![Refusal::BrTable]);
     }
 }

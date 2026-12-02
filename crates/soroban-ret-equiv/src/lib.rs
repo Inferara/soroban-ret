@@ -393,9 +393,26 @@ fn fn_seed(fn_name: &str) -> u64 {
 /// cache dirs would make it hermetic but rebuild `soroban-sdk` for wasm on every
 /// call, which is the dominant cost; that trade-off is deliberately not taken.
 pub fn recompile_to_wasm(source: &str) -> Result<Vec<u8>, EquivError> {
+    // Every recompile writes the same crate in the same cache directory and
+    // reads back the same artifact, so two at once would build or read each
+    // other's source: threads of one test binary, or separate processes
+    // (`cargo nextest` runs each test in its own). Hold both locks from the
+    // write to the read: the mutex for this process's threads (an OS file
+    // lock is per open file, not per thread), the file lock across processes.
+    static RECOMPILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = RECOMPILE.lock().unwrap_or_else(|e| e.into_inner());
     let dir: PathBuf = cache_dir();
     std::fs::create_dir_all(dir.join("src"))
         .map_err(|e| EquivError::NotRecompilable(format!("mkdir: {e}")))?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(".recompile.lock"))
+        .map_err(|e| EquivError::NotRecompilable(format!("open lock: {e}")))?;
+    // Released when `lock` drops, at the end of this function.
+    lock.lock()
+        .map_err(|e| EquivError::NotRecompilable(format!("take lock: {e}")))?;
 
     std::fs::write(
         dir.join("Cargo.toml"),

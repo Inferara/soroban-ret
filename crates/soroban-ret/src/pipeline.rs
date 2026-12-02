@@ -978,6 +978,9 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
             crate::ir::stored_types::hole_decode_fragments(body, &registry, body_supplies_tail);
         let body = annotate_uninferable_gets(body, body_supplies_tail);
         let body = annotate_uninferable_collections(body);
+        // The reads are typed now: a struct rebuilt field by field from a
+        // read of its own type is that read.
+        let body = crate::ir::optimizer::fold_struct_rebuilds(body);
         // Lever 2: a fabricated literal in the success tail whose type contradicts a
         // scalar `Result<T, E>` ok-type (e.g. `Ok(false)` in `-> Result<u128, E>`) →
         // honest `todo!()`. Guaranteed-mismatch only; never touches a coercing value.

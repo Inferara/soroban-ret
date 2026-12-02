@@ -3493,6 +3493,46 @@ fn lightecho_price_reads_the_indexed_price() {
     }
 }
 
+/// Issue #73: lightecho's `prices` and `prices_by_source` walk back from
+/// the last timestamp by the resolution, at most `min(records, 20)` steps,
+/// collecting the prices found. The loop leaves itself from two places and
+/// its exit joins the early `None` (no timestamp yet): it is lifted as one
+/// exact loop with its carried variables, and each path returns its own
+/// `Option`.
+#[test]
+fn lightecho_prices_walk_the_price_history() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/lightecho-CDOR3QD2.wasm");
+    let src = decompile(wasm).expect("lightecho should decompile");
+    for (sig, source) in [
+        ("pub fn prices(", "(0 as u64) << 32"),
+        ("pub fn prices_by_source(", "(source as u64) << 32"),
+    ] {
+        let body = body_after(&src, sig);
+        let flat: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        for needle in [
+            ".get::<_, u64>(&String::from_str(&env, \"last_timestamp\")) .unwrap();",
+            ".get::<_, u32>(&String::from_str(&env, \"resolution\")) .unwrap();",
+            "let mut vec = Vec::new(&env);",
+            "if records < 20 { records } else { 20 };",
+            "loop {",
+            "env.storage().temporary().get::<_, PriceData>(",
+            source,
+            "vec.push_back(",
+            ".unwrap());",
+            "as u64 { break; }",
+            "- 1;",
+            "continue;",
+            "None",
+            "Some(vec)",
+        ] {
+            assert!(flat.contains(needle), "missing {needle:?}\n{body}");
+        }
+        for absent in ["panic!", "todo!(", "match asset", "{ () }"] {
+            assert!(!flat.contains(absent), "unexpected {absent:?}\n{body}");
+        }
+    }
+}
+
 /// Issue #73: an output-pointer `Option` storage getter is lowered to one
 /// read; the wrapper's `Void`-or-value re-encode folds back to the `Option`,
 /// and the value half is never unwrapped before its test (that would panic

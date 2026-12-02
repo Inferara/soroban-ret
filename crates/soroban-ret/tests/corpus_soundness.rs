@@ -679,7 +679,13 @@ use std::process::Command;
 /// same price read at the stored `last_timestamp`, an `Option<u64>` getter
 /// proven with the SDK's `u64` decoder; the read is lowered inside helpers
 /// too, not inside loops; −4, no rise).
-const ERROR_CEILING: u32 = 255;
+/// → 251 (issue #73, lightecho's `prices` / `prices_by_source`: a loop that
+/// leaves itself from two places to one join is kept whole by the
+/// restructure pass and lifted path by path with its carried variables, and
+/// the function's `Option` result is returned on each path; constant-key
+/// out-pointer getters are lowered, which also gives phoenix's
+/// `query_admin` its `AdminNotSet` return; −4, no rise).
+const ERROR_CEILING: u32 = 251;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
