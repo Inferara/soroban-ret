@@ -514,6 +514,20 @@ fn equivalence_within_ceiling() {
          introduced new semantic differences between original and recompiled contracts",
         divergences.len()
     );
+    // A listed contract must have run: if it stopped recompiling (or
+    // errored), its ceiling would go unchecked and its functions' checks
+    // would disappear with the gate still green.
+    for (listed, _) in KNOWN_DIVERGENT_CONTRACTS {
+        let selected = targets.iter().any(|(name, _)| name == listed)
+            && only
+                .as_ref()
+                .is_none_or(|o| o.split(',').any(|part| listed.contains(part)));
+        assert!(
+            !selected || known_divergences.iter().any(|(name, _, _)| name == listed),
+            "{listed} is in KNOWN_DIVERGENT_CONTRACTS but was not executed: its \
+             divergence ceiling and its functions' checks would go unchecked"
+        );
+    }
     for (name, n, ceiling) in &known_divergences {
         assert!(
             n <= ceiling,

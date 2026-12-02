@@ -357,14 +357,21 @@ authorization enforced and once with it mocked, and compares the outcomes (lower
 decompiler correctness limitation; the gate is a ratchet on the divergence
 count, like the corpus-soundness gate.
 
-Current baseline: **147 of 149 functions / 3724 cases executed; 63 contracts
-checked (39 fixtures + all 24 mainnet corpus), 0 errored, 0 divergences**
-(ceiling 0). Of those cases, 2806 match (75.3 %), 1298 of them on a returned
-value; **918 cases in 12 functions reach a `todo!()` hole** and are counted as
-unverified, neither a match nor a divergence (the recompiled contract fails
-with a reserved error code at a hole, so a hole is told apart from wrong code).
-The match rate fell from 83.1 % because three event-publishing functions
-became holes (see below); no case diverges.
+Current baseline: **166 of 169 functions / 5580 cases executed; 66
+contracts checked (42 fixtures + all 24 mainnet corpus), 0 errored, 0
+divergences** (ceiling 0) **outside xycloans**, whose **491** diverging
+cases count against a ceiling of its own (`KNOWN_DIVERGENT_CONTRACTS`; the
+gate fails if a listed contract is not executed). Of those cases, 3824 match
+(68.5 %), 1604 of them on a returned value; **1265 cases in 17 functions
+reach a `todo!()` hole** and are counted as unverified, neither a match nor
+a divergence (the recompiled contract fails with a reserved error code at a
+hole, so a hole is told apart from wrong code). Three corpus contracts
+recompile and run: `digicus`, `unknown-oracle` and, since issue #73,
+`xycloans`. The match rate fell from 76.1 % when xycloans ran for the first
+time (38.3 % of its 1120 cases match): 378 of its cases lose a guard
+(`amount <= 0`, `balance < amount`), 88 trap in getters that return in the
+original, 16 `initialize` cases return where the original fails, and 5
+`withdraw_matured` cases trap; the compile error had hidden all of them.
 
 A case matches only if the return outcome **and the call's effects** are
 equal: the contract events published, the ledger afterwards (every entry of
