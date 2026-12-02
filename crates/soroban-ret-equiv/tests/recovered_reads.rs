@@ -61,10 +61,169 @@ fn cut_down(src: &str, names: &[&str]) -> String {
     out
 }
 
+/// A price history: the last timestamp, the resolution, and the stored
+/// prices' `(source, asset index, timestamp)`.
+type History<'a> = (u64, u32, &'a [(u32, u32, u64)]);
+
 /// lightecho's storage key for a price: `((source << 32 | index) << 64) |
 /// timestamp`.
 fn price_key(source: u32, index: u32, timestamp: u64) -> u128 {
     ((((source as u64) << 32 | index as u64) as u128) << 64) | timestamp as u128
+}
+
+/// Issue #73: lightecho's `prices` and `prices_by_source` (walk back from
+/// the last timestamp by the resolution, collecting the prices found, at
+/// most `min(records, 20)` steps) return what the original returns: no
+/// timestamp yet, gaps in the history, a walk that reaches timestamp 0 or
+/// would go below it, both `Asset` variants, a source with no prices, and
+/// record counts on both sides of the cap.
+#[test]
+fn lightecho_price_history_matches_the_original() {
+    if std::env::var("SOROBAN_RET_EQUIV").as_deref() != Ok("1") {
+        eprintln!("skipping: set SOROBAN_RET_EQUIV=1 to recompile and run");
+        return;
+    }
+    let original: &[u8] = include_bytes!("../../../benchmark-data/mainnet/lightecho-CDOR3QD2.wasm");
+    let src = soroban_ret::decompile(original).expect("lightecho decompiles");
+    let recompiled =
+        soroban_ret_equiv::recompile_to_wasm(&cut_down(&src, &["prices", "prices_by_source"]))
+            .expect("the recovered functions recompile");
+
+    let env = Env::new_with_config(EnvTestConfig {
+        capture_snapshot_at_drop: false,
+    });
+    let sides = [
+        ("original", env.register(original, ())),
+        ("recompiled", env.register(recompiled.as_slice(), ())),
+    ];
+    let stellar = Address::generate(&env);
+    let a = Asset::Stellar(stellar.clone());
+    let b = Asset::Other(symbol_short!("XLM"));
+
+    // (last_timestamp, resolution, stored (source, index, timestamp)s)
+    let histories: [History; 4] = [
+        // No price published yet.
+        (0, 100, &[]),
+        // A history with a gap, reaching timestamp 0.
+        (
+            500,
+            100,
+            &[
+                (0, 3, 500),
+                (0, 3, 400),
+                (0, 3, 200),
+                (0, 3, 0),
+                (0, 7, 500),
+                (5, 3, 300),
+            ],
+        ),
+        // Steps that would go below 0 stop the walk.
+        (250, 100, &[(0, 3, 250), (0, 3, 150), (0, 3, 50)]),
+        // More stored prices than the cap of 20.
+        (
+            3000,
+            100,
+            &[
+                (0, 7, 3000),
+                (0, 7, 2900),
+                (0, 7, 2800),
+                (0, 7, 2700),
+                (0, 7, 2600),
+                (0, 7, 2500),
+                (0, 7, 2400),
+                (0, 7, 2300),
+                (0, 7, 2200),
+                (0, 7, 2100),
+                (0, 7, 2000),
+                (0, 7, 1900),
+                (0, 7, 1800),
+                (0, 7, 1700),
+                (0, 7, 1600),
+                (0, 7, 1500),
+                (0, 7, 1400),
+                (0, 7, 1300),
+                (0, 7, 1200),
+                (0, 7, 1100),
+                (0, 7, 1000),
+                (0, 7, 900),
+            ],
+        ),
+    ];
+
+    let mut found = 0;
+    for (last, resolution, stored) in histories {
+        for (_, id) in &sides {
+            env.as_contract(id, || {
+                let st = env.storage().instance();
+                st.set(&stellar, &3u32);
+                st.set(&symbol_short!("XLM"), &7u32);
+                st.set(
+                    &soroban_sdk::String::from_str(&env, "resolution"),
+                    &resolution,
+                );
+                st.set(
+                    &soroban_sdk::String::from_str(&env, "last_timestamp"),
+                    &last,
+                );
+                for (source, index, ts) in stored {
+                    env.storage().temporary().set(
+                        &price_key(*source, *index, *ts),
+                        &PriceData {
+                            price: (*ts as i128) * 7 - 1000 + *source as i128,
+                            timestamp: *ts,
+                        },
+                    );
+                }
+            });
+        }
+        let mut calls: Vec<(&str, SVec<Val>)> = Vec::new();
+        for asset in [&a, &b] {
+            for records in [0u32, 1, 3, 6, 20, 25] {
+                calls.push((
+                    "prices",
+                    vec![&env, asset.into_val(&env), records.into_val(&env)],
+                ));
+                for source in [0u32, 5, 9] {
+                    calls.push((
+                        "prices_by_source",
+                        vec![
+                            &env,
+                            source.into_val(&env),
+                            asset.into_val(&env),
+                            records.into_val(&env),
+                        ],
+                    ));
+                }
+            }
+        }
+        for (name, args) in &calls {
+            let f = Symbol::new(&env, name);
+            let outcomes: Vec<String> = sides
+                .iter()
+                .map(|(_, id)| {
+                    match env.try_invoke_contract::<Option<SVec<PriceData>>, soroban_sdk::Error>(
+                        id,
+                        &f,
+                        args.clone(),
+                    ) {
+                        Ok(Ok(v)) => {
+                            found += v.as_ref().map_or(0, |v| v.len() as usize);
+                            format!("{v:?}")
+                        }
+                        _ => "fails".to_string(),
+                    }
+                })
+                .collect();
+            assert_eq!(
+                outcomes[0], outcomes[1],
+                "{name}{args:?} (last {last}, resolution {resolution}): original {} / recompiled {}",
+                outcomes[0], outcomes[1]
+            );
+        }
+    }
+    // Both sides collected prices (the walks are not all empty).
+    assert!(found > 0, "no prices collected");
+    eprintln!("prices collected per side: {}", found / 2);
 }
 
 /// Issue #73: lightecho's `get_asset_as_u32`, `price` and `price_by_source`

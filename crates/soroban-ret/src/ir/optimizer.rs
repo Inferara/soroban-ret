@@ -4099,6 +4099,36 @@ fn fold_select_const_compare(
 
 /// Constant/boolean-fold one expression (`bool == 1` → `bool`, …) — for
 /// lifter code that builds a condition outside the statement-level passes.
+/// The value `v` when every field `f` of a struct literal is `v.f` (through
+/// a `ValConvert`), `v` a local, a parameter, or a local's `unwrap()`.
+fn struct_rebuilt_from(fields: &[(String, SorobanExpr)]) -> Option<SorobanExpr> {
+    let mut source: Option<&SorobanExpr> = None;
+    for (name, e) in fields {
+        let e = match e {
+            SorobanExpr::ValConvert { value, .. } => value,
+            other => other,
+        };
+        let SorobanExpr::FieldAccess { object, field } = e else {
+            return None;
+        };
+        if field != name || source.is_some_and(|s| s != &**object) {
+            return None;
+        }
+        source = Some(object);
+    }
+    let v = source?;
+    let plain = |e: &SorobanExpr| {
+        matches!(
+            e,
+            SorobanExpr::Local(_) | SorobanExpr::NamedLocal(_) | SorobanExpr::Param(_)
+        )
+    };
+    let ok = plain(v)
+        || matches!(v, SorobanExpr::MethodCall { object, method, args }
+            if method == "unwrap" && args.is_empty() && plain(object));
+    ok.then(|| v.clone())
+}
+
 pub(crate) fn fold_expr_standalone(expr: SorobanExpr) -> SorobanExpr {
     fold_expr(expr)
 }
@@ -4697,10 +4727,19 @@ fn fold_expr(expr: SorobanExpr) -> SorobanExpr {
             threshold: Box::new(fold_expr(*threshold)),
             extend_to: Box::new(fold_expr(*extend_to)),
         },
-        SorobanExpr::StructConstruct { type_name, fields } => SorobanExpr::StructConstruct {
-            type_name,
-            fields: fields.into_iter().map(|(n, e)| (n, fold_expr(e))).collect(),
-        },
+        SorobanExpr::StructConstruct { type_name, fields } => {
+            let fields: Vec<(String, SorobanExpr)> =
+                fields.into_iter().map(|(n, e)| (n, fold_expr(e))).collect();
+            // `S { a: v.a, b: v.b }` rebuilding every field of a struct value
+            // from that same value (issue #73: lightecho pushes the price it
+            // read) is the value. A struct literal lists every field, so the
+            // fields cover it; `v` is a variable or its `unwrap()`, read once
+            // instead of once per field.
+            match struct_rebuilt_from(&fields) {
+                Some(v) => v,
+                None => SorobanExpr::StructConstruct { type_name, fields },
+            }
+        }
         SorobanExpr::EnumConstruct {
             type_name,
             variant,
@@ -11450,6 +11489,67 @@ mod tests {
             )),
             SorobanExpr::Eq(..)
         ));
+    }
+
+    /// `S { a: v.unwrap().a, b: v.unwrap().b }` is `v.unwrap()`; a field
+    /// from elsewhere, a misnamed field, or a computed source keeps the
+    /// literal.
+    #[test]
+    fn struct_rebuilt_from_its_own_fields_is_the_value() {
+        let unwrap = |n: u32| SorobanExpr::MethodCall {
+            object: Box::new(SorobanExpr::Local(n)),
+            method: "unwrap".into(),
+            args: Vec::new(),
+        };
+        let field = |src: SorobanExpr, f: &str| SorobanExpr::FieldAccess {
+            object: Box::new(src),
+            field: f.into(),
+        };
+        let lit = |fields: Vec<(&str, SorobanExpr)>| SorobanExpr::StructConstruct {
+            type_name: "PriceData".into(),
+            fields: fields
+                .into_iter()
+                .map(|(n, e)| (n.to_string(), e))
+                .collect(),
+        };
+        let same = lit(vec![
+            ("price", field(unwrap(7), "price")),
+            (
+                "timestamp",
+                SorobanExpr::ValConvert {
+                    value: Box::new(field(unwrap(7), "timestamp")),
+                    target_type: "u64".into(),
+                },
+            ),
+        ]);
+        assert_eq!(fold_expr(same), unwrap(7));
+        for kept in [
+            lit(vec![
+                ("price", field(unwrap(7), "price")),
+                ("timestamp", field(unwrap(8), "timestamp")),
+            ]),
+            lit(vec![
+                ("price", field(unwrap(7), "timestamp")),
+                ("timestamp", field(unwrap(7), "price")),
+            ]),
+            lit(vec![(
+                "price",
+                field(
+                    SorobanExpr::StorageGet {
+                        storage_type: crate::ir::soroban_ir::StorageType::Temporary,
+                        key: Box::new(SorobanExpr::U32Literal(1)),
+                        unwrap: true,
+                        on_missing: None,
+                    },
+                    "price",
+                ),
+            )]),
+        ] {
+            assert!(
+                matches!(fold_expr(kept.clone()), SorobanExpr::StructConstruct { .. }),
+                "{kept:?}"
+            );
+        }
     }
 
     /// A read inside a `Shl`, a `Some`, a `Try` or a `VecTryIterFold` follows

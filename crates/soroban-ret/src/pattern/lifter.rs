@@ -1254,6 +1254,177 @@ impl<'a> LiftContext<'a> {
         Some(returned)
     }
 
+    /// Lift a loop the restructure pass wrapped as `block (EXACT_LOOP) {
+    /// loop_body }` (see `restructure::EXACT_LOOP`): every branch out of the
+    /// loop goes to the code after the block, and the loop never falls off
+    /// its end.
+    ///
+    /// The body is lifted as a decision tree over its own control flow, like
+    /// an iterator loop's ([`Self::iter_walk`]): each branch is followed to
+    /// where it goes — the loop head (`continue`), the code after the block
+    /// (`break`), or a failing tail. A local the body reads before it writes
+    /// carries state across iterations and becomes a `let mut` declared
+    /// before the loop, assigned at every `continue` and `break`; any other
+    /// local the body writes is unknown after it. A frame slot the body
+    /// writes holds an unknown value at the top of the body (an iteration
+    /// may see the previous one's write) and after the loop.
+    ///
+    /// `Some(())` when the loop was lifted; `None` leaves no trace.
+    fn try_lift_exact_loop(
+        &mut self,
+        loop_body: &[super::structurize::StructuredBlock],
+        after: &[super::structurize::StructuredBlock],
+    ) -> Option<()> {
+        use crate::wasm::ir::WasmInstr as WI;
+        let mut all: Vec<&WI> = Vec::new();
+        collect_instrs(loop_body, &mut all);
+        if all
+            .iter()
+            .any(|i| matches!(i, WI::Return | WI::GlobalSet(_) | WI::CallIndirect(_)))
+        {
+            return None;
+        }
+        let mut written: Vec<u32> = Vec::new();
+        let mut live_in: Vec<u32> = Vec::new();
+        let mut seen: Vec<u32> = Vec::new();
+        for ins in &all {
+            match ins {
+                WI::LocalGet(l) => {
+                    if !seen.contains(l) {
+                        seen.push(*l);
+                        live_in.push(*l);
+                    }
+                }
+                WI::LocalSet(l) | WI::LocalTee(l) => {
+                    if !seen.contains(l) {
+                        seen.push(*l);
+                    }
+                    if !written.contains(l) {
+                        written.push(*l);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let slots_snap = self.frame_slots.borrow().clone();
+        let taints_snap = self.slot_taints.borrow().clone();
+        let log_len = self.slot_write_log.borrow().len();
+        let restore = |ctx: &Self| {
+            *ctx.frame_slots.borrow_mut() = slots_snap.clone();
+            *ctx.slot_taints.borrow_mut() = taints_snap.clone();
+            ctx.slot_write_log.borrow_mut().truncate(log_len);
+        };
+        let fresh = |ctx: &Self| {
+            let mut ctr = ctx.next_frame_id.borrow_mut();
+            *ctr += 1;
+            PROTO_BINDING_BASE + *ctr
+        };
+        let stmts_len = self.stmts.len();
+
+        // One walk of the body from the state `poison` leaves unknown.
+        let walk = |this: &mut Self,
+                    poison: &[(u32, i32)]|
+         -> Option<(Vec<SorobanStmt>, Vec<SorobanStmt>, IterRegion<'_>)> {
+            {
+                let mut slots = this.frame_slots.borrow_mut();
+                for k in poison {
+                    slots.insert(*k, StackVal::Unknown);
+                }
+            }
+            let mut work = this.child_context();
+            let mut lets: Vec<SorobanStmt> = Vec::new();
+            let mut promoted: Vec<(u32, u32)> = Vec::new();
+            for l in &written {
+                let cur = work.locals.get(*l as usize).cloned()?;
+                if live_in.contains(l) {
+                    let init_expr = {
+                        let slots = this.frame_slots.borrow();
+                        stack_val_to_expr(&cur, this.params, this.registry, Some(&slots))
+                    };
+                    if init_expr.is_never_rooted() {
+                        return None;
+                    }
+                    let init_expr = host_get_unwrapped(init_expr);
+                    let u = fresh(this);
+                    if is_u64_expr(&init_expr, this.params) {
+                        U64_LOOP_VARS.with(|b| b.borrow_mut().insert(u));
+                    }
+                    lets.push(SorobanStmt::Let {
+                        name: format!("var_{u}"),
+                        mutable: true,
+                        value: init_expr,
+                    });
+                    work.locals[*l as usize] = StackVal::LetBinding(u);
+                    promoted.push((*l, u));
+                } else {
+                    work.locals[*l as usize] = StackVal::Unknown;
+                }
+            }
+            let mut st = IterRegion {
+                tails: vec![&[]],
+                after,
+                promoted,
+                post: None,
+                normal_k: None,
+                elem_breaks: false,
+                some_out: 0,
+                budget: 256,
+            };
+            let body = work.iter_walk(loop_body, &[], &mut st, false)?;
+            Some((lets, body, st))
+        };
+
+        // First walk: which frame slots the body writes.
+        let first = walk(self, &[]);
+        let poison: Vec<(u32, i32)> = {
+            let log = self.slot_write_log.borrow();
+            let mut keys: Vec<(u32, i32)> = Vec::new();
+            for w in &log[log_len..] {
+                if !keys.contains(&w.key) {
+                    keys.push(w.key);
+                }
+            }
+            keys
+        };
+        restore(self);
+        first?;
+        // Second walk, with those slots unknown at the top of the body.
+        let second = walk(self, &poison);
+        restore(self);
+        let (lets, mut body, st) = second?;
+        if self.stmts.len() != stmts_len {
+            return None;
+        }
+        if matches!(body.last(), Some(SorobanStmt::Continue)) {
+            body.pop();
+        }
+        // Every exit that does not fail goes to the code after the block.
+        if st.normal_k.is_some_and(|k| k != st.tails.len()) {
+            return None;
+        }
+
+        cov_mark::hit!(exact_loop_rebuilt);
+        // A `u32` read the code widens (`i64.extend_i32_u`, which the walk
+        // reads as the value itself) where it meets a `u64` loop variable:
+        // `v as u64`, the zero-extension the code performs.
+        let body = widen_u32_against_u64_vars(body);
+        self.stmts.extend(lets);
+        self.stmts.push(SorobanStmt::Loop { body });
+        self.found_host_calls = true;
+        for l in &written {
+            self.locals[*l as usize] = StackVal::Unknown;
+        }
+        for (l, u) in &st.promoted {
+            self.locals[*l as usize] = StackVal::LetBinding(*u);
+        }
+        let mut slots = self.frame_slots.borrow_mut();
+        for k in &poison {
+            slots.insert(*k, StackVal::Unknown);
+        }
+        Some(())
+    }
+
     /// Lift `blocks` as one path-tree of an iterator loop's iteration (see
     /// [`Self::try_lift_iter_region`]). `frames` are the enclosing labelled
     /// constructs INSIDE the loop body, outermost first, each as "what runs
@@ -2043,9 +2214,18 @@ impl<'a> LiftContext<'a> {
         args: &[StackVal],
         num_results: usize,
     ) -> Option<bool> {
-        let [StackVal::FrameSlot(id, base)] = args else {
+        // The output pointer, then any constant arguments (a key's bytes in
+        // the data section: lightecho's `(out, "resolution", 10)`).
+        let Some((StackVal::FrameSlot(id, base), extra)) = args.split_first() else {
             return None;
         };
+        let consts: Vec<DkVal> = extra
+            .iter()
+            .map(|a| match a {
+                StackVal::I32(v) => Some(DkVal::I32(*v)),
+                _ => None,
+            })
+            .collect::<Option<Vec<DkVal>>>()?;
         if num_results != 0 || !base.is_static() {
             return None;
         }
@@ -2061,17 +2241,24 @@ impl<'a> LiftContext<'a> {
         if !reads("get_contract_data") || !reads("has_contract_data") {
             return None;
         }
-        let getter = proto_summarize(self.wasm_module, target)
-            .as_deref()
-            .and_then(classify_option_getter_out)?;
+        let paths = if consts.is_empty() {
+            proto_summarize(self.wasm_module, target)
+        } else {
+            let mut dk = vec![DkVal::Sym(0)];
+            dk.extend(consts.iter().cloned());
+            proto_enumerate_seeded(self.wasm_module, target, &dk, &[ProtoNode::Param(0)])
+        };
+        let getter = paths.as_deref().and_then(classify_option_getter_out)?;
         // The helper traps unless the value carries the asserted tag: only
         // the object tags whose `TryFromVal` makes exactly that check
         // (`Address`, `Map`, `Vec`). The read's type is left to the consumer.
-        if getter.layout != OptionOutLayout::Object
-            || !(getter.decoded || matches!(getter.tag, 75..=77))
-        {
-            return None;
-        }
+        // A `u32` cell holds the value of a `U32Val` (the classifier checks
+        // the tag): the read is a `u32`.
+        let value_off = match getter.layout {
+            OptionOutLayout::Object if getter.decoded || matches!(getter.tag, 75..=77) => 8,
+            OptionOutLayout::U32 => 4,
+            OptionOutLayout::Object => return None,
+        };
         let key = match &getter.key {
             DkVal::StrObj(s) => SorobanExpr::StringLiteral(s.clone()),
             other => dk_result_to_const_key(other)?,
@@ -2098,6 +2285,12 @@ impl<'a> LiftContext<'a> {
                     value: Box::new(get),
                     target_type: "u64".to_string(),
                 }
+            } else if getter.layout == OptionOutLayout::U32 {
+                U32_OPTION_BINDINGS.with(|b| b.borrow_mut().insert(var_idx));
+                SorobanExpr::CastAs {
+                    value: Box::new(get),
+                    target_type: "u32".to_string(),
+                }
             } else {
                 get
             },
@@ -2111,10 +2304,10 @@ impl<'a> LiftContext<'a> {
         };
         let mut slots = self.frame_slots.borrow_mut();
         slots.insert((*id, base.base), on("is_some"));
-        slots.insert((*id, base.base + 8), on("unwrap"));
+        slots.insert((*id, base.base + value_off), on("unwrap"));
         drop(slots);
         self.note_slot_written((*id, base.base));
-        self.note_slot_written((*id, base.base + 8));
+        self.note_slot_written((*id, base.base + value_off));
         self.found_host_calls = true;
         cov_mark::hit!(proto_option_getter_out_recovered);
         Some(true)
@@ -2430,6 +2623,12 @@ impl<'a> LiftContext<'a> {
                             if U64_OPTION_BINDINGS.with(|b| b.borrow().contains(&n))) =>
                 {
                     Some(e.clone())
+                }
+                // A loop variable declared from a `u64`.
+                SorobanExpr::Local(n)
+                    if ty == "u64" && U64_LOOP_VARS.with(|b| b.borrow().contains(n)) =>
+                {
+                    Some(SorobanExpr::Local(*n))
                 }
                 SorobanExpr::Param(p) => {
                     let want = if ty == "u32" {
@@ -7382,6 +7581,10 @@ impl<'a> LiftContext<'a> {
                     // the byte IS the parameter; every other tag reaches the
                     // decode trap the SDK inserts again on a rebuild.
                     (_, Some(0xFF)) if is_bool_param(&a, self.params) => self.stack.push(a),
+                    // `x & 1` of a proven getter's discriminant: the helper
+                    // writes exactly 0 or 1 there (issue #73, reflector's
+                    // `decimals`).
+                    (_, Some(1)) if is_option_getter_disc(&a) => self.stack.push(a),
                     _ => self.stack.push(StackVal::Unknown),
                 }
             }
@@ -8450,6 +8653,16 @@ impl<'a> LiftContext<'a> {
                     self.raw_param_compare = None;
                 }
                 StructuredBlock::Block { body, block_type } => {
+                    // A loop the restructure pass kept whole (issue #73).
+                    if super::restructure::is_exact_loop(block_type)
+                        && let [StructuredBlock::Loop { body: lb, .. }] = body.as_slice()
+                    {
+                        if self.try_lift_exact_loop(lb, &blocks[i + 1..]).is_some() {
+                            i += 1;
+                            continue;
+                        }
+                        EXACT_LOOP_DECLINED.with(|c| c.set(true));
+                    }
                     // SDK `for x in vec.iter()` region (issue #69): rebuilt
                     // as a real `for` when the iterator protocol is proven.
                     if let Some(skip_rest) =
@@ -11469,7 +11682,12 @@ impl<'a> LiftContext<'a> {
                         _ => self.lift_instruction(instr),
                     }
                 }
-                StructuredBlock::Block { body, .. } => {
+                StructuredBlock::Block { body, block_type } => {
+                    // A loop the restructure pass kept whole is lifted only by
+                    // `lift_structured` (see `try_lift_exact_loop`).
+                    if super::restructure::is_exact_loop(block_type) {
+                        EXACT_LOOP_DECLINED.with(|c| c.set(true));
+                    }
                     // Same three-part logic as lift_structured's Block handler:
                     // BrIf(0) inside a block exits the block (forward jump), NOT the loop.
 
@@ -12457,6 +12675,94 @@ fn lift_function_body(
     params: &[FnParam],
     return_type: &Option<ScSpecTypeDef>,
 ) -> LiftBodyResult {
+    LOOP_REGIONS.with(|c| c.set(true));
+    EXACT_LOOP_DECLINED.with(|c| c.set(false));
+    let mut lifted =
+        lift_function_body_parts(wasm_module, registry, func_index, params, return_type);
+    if EXACT_LOOP_DECLINED.with(|c| c.get()) {
+        cov_mark::hit!(exact_loop_declined_relifted);
+        LOOP_REGIONS.with(|c| c.set(false));
+        lifted = lift_function_body_parts(wasm_module, registry, func_index, params, return_type);
+        LOOP_REGIONS.with(|c| c.set(true));
+    }
+    EXACT_LOOP_DECLINED.with(|c| c.set(false));
+    sink_option_return_into_branches(&mut lifted.stmts, return_type);
+    lifted.stmts = clone_repeated_option_unwraps(std::mem::take(&mut lifted.stmts));
+    lifted
+}
+
+/// `v.clone().unwrap()` for every `v.unwrap()` of a proven getter's
+/// `Option` binding ([`OPTION_GETTER_BINDINGS`]) read more than once: each
+/// read is the same value, and `unwrap` takes the `Option` by value, so a
+/// second read of a non-`Copy` value (an `Address`, a struct) would use a
+/// moved binding. The `u32`/`u64` reads are `Copy` and stay as they are.
+fn clone_repeated_option_unwraps(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    fn unwrapped(e: &SorobanExpr) -> Option<u32> {
+        match e {
+            SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            } if method == "unwrap" && args.is_empty() => match **object {
+                SorobanExpr::Local(n)
+                    if OPTION_GETTER_BINDINGS.with(|b| b.borrow().contains(&n))
+                        && !U32_OPTION_BINDINGS.with(|b| b.borrow().contains(&n))
+                        && !U64_OPTION_BINDINGS.with(|b| b.borrow().contains(&n)) =>
+                {
+                    Some(n)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    let counts: RefCell<HashMap<u32, usize>> = RefCell::new(HashMap::new());
+    let count = |e: SorobanExpr| -> SorobanExpr {
+        fn walk(e: SorobanExpr, counts: &RefCell<HashMap<u32, usize>>) -> SorobanExpr {
+            if let Some(n) = unwrapped(&e) {
+                *counts.borrow_mut().entry(n).or_insert(0) += 1;
+            }
+            crate::ir::correctness::map_subexprs(e, &|x| walk(x, counts))
+        }
+        walk(e, &counts)
+    };
+    let stmts = crate::ir::correctness::map_exprs_in_stmts(stmts, &count);
+    let repeated: Vec<u32> = counts
+        .into_inner()
+        .into_iter()
+        .filter(|(_, c)| *c > 1)
+        .map(|(n, _)| n)
+        .collect();
+    if repeated.is_empty() {
+        return stmts;
+    }
+    fn clone(e: SorobanExpr, repeated: &[u32]) -> SorobanExpr {
+        if let Some(n) = unwrapped(&e)
+            && repeated.contains(&n)
+        {
+            cov_mark::hit!(repeated_option_unwrap_cloned);
+            return SorobanExpr::MethodCall {
+                object: Box::new(SorobanExpr::MethodCall {
+                    object: Box::new(SorobanExpr::Local(n)),
+                    method: "clone".to_string(),
+                    args: Vec::new(),
+                }),
+                method: "unwrap".to_string(),
+                args: Vec::new(),
+            };
+        }
+        crate::ir::correctness::map_subexprs(e, &|x| clone(x, repeated))
+    }
+    crate::ir::correctness::map_exprs_in_stmts(stmts, &|e| clone(e, &repeated))
+}
+
+fn lift_function_body_parts(
+    wasm_module: &WasmModule,
+    registry: &TypeRegistry,
+    func_index: u32,
+    params: &[FnParam],
+    return_type: &Option<ScSpecTypeDef>,
+) -> LiftBodyResult {
     ENUM_ARG_DECODE.with(|c| c.set(true));
     let lifted = lift_function_body_once(wasm_module, registry, func_index, params, return_type);
     // A decoded enum argument's discriminant or payload read by the body
@@ -12510,6 +12816,7 @@ fn lift_function_body_once(
     OPTION_GETTER_BINDINGS.with(|b| b.borrow_mut().clear());
     U32_OPTION_BINDINGS.with(|b| b.borrow_mut().clear());
     U64_OPTION_BINDINGS.with(|b| b.borrow_mut().clear());
+    U64_LOOP_VARS.with(|b| b.borrow_mut().clear());
     LOWERED_ENUM_ITER.with(|c| *c.borrow_mut() = None);
     ABSORBED_ENUM_ARGS.with(|m| m.borrow_mut().clear());
     FUNCTION_PARAMS.with(|m| *m.borrow_mut() = params.to_vec());
@@ -12573,6 +12880,7 @@ fn lift_function_body_once(
             &mut structured,
             &|f| detect_i128_intrinsic(wasm_module, f).is_some(),
             &bool_locals,
+            &|f| LOOP_REGIONS.with(|c| c.get()) && reads_contract_storage(wasm_module, f),
         );
         // A function with guards and no join (every multi-level branch
         // goes to a panic) is lifted exactly too, under the same acceptance
@@ -13286,11 +13594,15 @@ fn lift_inline_call_in(
     // Only there: the SDK's own helpers (`i128` to `Val` conversion) have
     // joins of this kind that the walk's recognizers read off their
     // original shape, and the caller's acceptance checks cover the callee.
-    if exact && std::env::var("DBG_NORESTRUCT").is_err() {
+    // A loop that leaves itself to a join, around a storage read (lightecho's
+    // price history walk, issue #73): the walk would read the loop's exits
+    // as unconditional, so lift that region exactly whatever the caller is.
+    if std::env::var("DBG_NORESTRUCT").is_err() {
         let o = super::restructure::restructure_regions(
             &mut structured,
-            &|f| detect_i128_intrinsic(wasm_module, f).is_some(),
+            &|f| exact && detect_i128_intrinsic(wasm_module, f).is_some(),
             &[],
+            &|f| LOOP_REGIONS.with(|c| c.get()) && reads_contract_storage(wasm_module, f),
         );
         if std::env::var("DBG_RESTRUCT").is_ok() && (o.regions > 0 || !o.refused.is_empty()) {
             eprintln!("[RESTRUCT] inlined func {target_idx} {o:?}");
@@ -15269,6 +15581,17 @@ thread_local! {
     /// The subset of [`OPTION_GETTER_BINDINGS`] whose value the SDK's `u64`
     /// decoder produced: `var_N.unwrap()` is a `u64`.
     static U64_OPTION_BINDINGS: RefCell<std::collections::HashSet<u32>> = RefCell::new(std::collections::HashSet::new());
+    /// Whether join regions around a loop that leaves itself are rewritten
+    /// (see `restructure_regions`' `loop_call`); off for the re-lift of a
+    /// function where such a loop could not be lifted exactly.
+    static LOOP_REGIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// Set when [`LiftContext::try_lift_exact_loop`] declines a loop the
+    /// restructure pass kept whole: the rewritten region around it would be
+    /// walked as it is not, so the function is lifted again without it.
+    static EXACT_LOOP_DECLINED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Loop-carried variables ([`LiftContext::try_lift_exact_loop`]) declared
+    /// from a `u64` value, so of Rust type `u64`; reset per function.
+    static U64_LOOP_VARS: RefCell<std::collections::HashSet<u32>> = RefCell::new(std::collections::HashSet::new());
     /// The enum argument's iterator whose element 0
     /// [`LiftContext::try_lower_iter_next_call`] lowered last in the function
     /// being lifted; reset per function.
@@ -15563,6 +15886,332 @@ fn iter_loop_prefix(
     frames.push(*f4);
     frames.push(*f5);
     Some((k + 5, frames, o1, it, a, *d, *v, *next, *unwrap))
+}
+
+/// The `Option` an exact join's paths return, returned on each path.
+///
+/// An exact `if` (see `reconcile_exact_branch_locals`) merges the values its
+/// paths leave in `let mut` variables declared before it; when the function
+/// ends by re-encoding them as its `Option` result (`select(Void, v, d ==
+/// 0)`: `None` is `Void`, `Some(x)` is `x`), a path that leaves `d = 0` never
+/// had a `v`: the variable starts as a hole, and reads as one. Here each path
+/// returns its own result instead: the merged variables are replaced by the
+/// values the path assigns them last, the result folded, and `Void` /
+/// `select(Void, x, c)` returned as `None` / `if c { None } else { Some(x) }`.
+///
+/// Only when the merged variables are read nowhere but in that result and
+/// written nowhere but at the end of the two paths, every path's result
+/// folds free of them, and an `x` returned as `Some(x)` is a collection the
+/// function builds (an object: never `Void`).
+fn sink_option_return_into_branches(
+    stmts: &mut Vec<SorobanStmt>,
+    return_type: &Option<ScSpecTypeDef>,
+) {
+    if !matches!(return_type, Some(ScSpecTypeDef::Option(_))) {
+        return;
+    }
+    let n = stmts.len();
+    if n < 2 {
+        return;
+    }
+    let (Some(SorobanStmt::Return(Some(r))), Some(SorobanStmt::If { .. })) =
+        (stmts.get(n - 1), stmts.get(n - 2))
+    else {
+        return;
+    };
+    let r = r.clone();
+    let var_id = |name: &str| name.strip_prefix("var_")?.parse::<u32>().ok();
+    let merge: Vec<(usize, u32)> = stmts[..n - 2]
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| match s {
+            SorobanStmt::Let {
+                name,
+                mutable: true,
+                value: SorobanExpr::Deferred | SorobanExpr::UnknownVal,
+            } => Some((i, var_id(name)?)),
+            _ => None,
+        })
+        .collect();
+    if !merge
+        .iter()
+        .any(|(_, id)| expr_references_local_idx(&r, *id))
+    {
+        return;
+    }
+    let ids: Vec<u32> = merge.iter().map(|(_, id)| *id).collect();
+    let mentions = |s: &SorobanStmt| {
+        let dump = format!("{s:?}");
+        ids.iter().any(|id| {
+            dump.contains(&format!("Local({id})")) || dump.contains(&format!("\"var_{id}\""))
+        })
+    };
+    // Nothing else before the join touches them.
+    if stmts[..n - 2]
+        .iter()
+        .enumerate()
+        .any(|(i, s)| !merge.iter().any(|(j, _)| *j == i) && mentions(s))
+    {
+        return;
+    }
+    // Every `Local` the result reads that the function binds to a fresh
+    // collection, following `let` copies.
+    fn is_collection(stmts: &[SorobanStmt], e: &SorobanExpr, depth: u32) -> bool {
+        let SorobanExpr::Local(id) = e else {
+            return false;
+        };
+        if depth > 8 {
+            return false;
+        }
+        let name = format!("var_{id}");
+        let mut found = None;
+        fn find<'a>(stmts: &'a [SorobanStmt], name: &str, out: &mut Option<&'a SorobanExpr>) {
+            for s in stmts {
+                match s {
+                    SorobanStmt::Let { name: n, value, .. } if n == name => *out = Some(value),
+                    SorobanStmt::If {
+                        then_body,
+                        else_body,
+                        ..
+                    } => {
+                        find(then_body, name, out);
+                        find(else_body, name, out);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        find(stmts, &name, &mut found);
+        match found {
+            Some(SorobanExpr::CollectionNew(_)) => true,
+            Some(e @ SorobanExpr::Local(_)) => is_collection(stmts, e, depth + 1),
+            _ => false,
+        }
+    }
+    let SorobanStmt::If {
+        then_body,
+        else_body,
+        ..
+    } = &stmts[n - 2]
+    else {
+        return;
+    };
+    let mut new_arms: Vec<Vec<SorobanStmt>> = Vec::new();
+    for arm in [then_body, else_body] {
+        let mut cut = arm.len();
+        let mut values: HashMap<u32, SorobanExpr> = HashMap::new();
+        while cut > 0 {
+            let SorobanStmt::Assign { target, value } = &arm[cut - 1] else {
+                break;
+            };
+            let Some(id) = var_id(target).filter(|id| ids.contains(id)) else {
+                break;
+            };
+            if ids.iter().any(|m| expr_references_local_idx(value, *m)) {
+                return;
+            }
+            values.entry(id).or_insert_with(|| value.clone());
+            cut -= 1;
+        }
+        let kept = &arm[..cut];
+        if kept.iter().any(&mentions)
+            || kept.last().is_some_and(|s| {
+                matches!(
+                    s,
+                    SorobanStmt::Return(_) | SorobanStmt::Break | SorobanStmt::Continue
+                )
+            })
+        {
+            return;
+        }
+        let folded =
+            crate::ir::optimizer::fold_expr_standalone(substitute_locals(r.clone(), &values));
+        // A condition comparing two integer constants (a path's `d = 0`
+        // against the encoder's `0`) picks its arm.
+        let int = |e: &SorobanExpr| match e {
+            SorobanExpr::I32Literal(v) => Some(*v as i128),
+            SorobanExpr::I64Literal(v) => Some(*v as i128),
+            SorobanExpr::U32Literal(v) => Some(*v as i128),
+            SorobanExpr::U64Literal(v) => Some(*v as i128),
+            _ => None,
+        };
+        let folded = match folded {
+            SorobanExpr::Select {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                let c = match &*cond {
+                    SorobanExpr::Eq(a, b) => int(a).zip(int(b)).map(|(a, b)| a == b),
+                    SorobanExpr::Ne(a, b) => int(a).zip(int(b)).map(|(a, b)| a != b),
+                    _ => None,
+                };
+                match c {
+                    Some(true) => *then_val,
+                    Some(false) => *else_val,
+                    None => SorobanExpr::Select {
+                        cond,
+                        then_val,
+                        else_val,
+                    },
+                }
+            }
+            other => other,
+        };
+        if ids.iter().any(|m| expr_references_local_idx(&folded, *m)) {
+            return;
+        }
+        let scope: Vec<SorobanStmt> = stmts[..n - 2].iter().chain(kept.iter()).cloned().collect();
+        let ret = match folded {
+            SorobanExpr::Void => SorobanStmt::Return(Some(SorobanExpr::None)),
+            SorobanExpr::Select {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                let (cond, none_when_true, x) = match (*then_val, *else_val) {
+                    (SorobanExpr::Void, x) => (cond, true, x),
+                    (x, SorobanExpr::Void) => (cond, false, x),
+                    _ => return,
+                };
+                if !is_collection(&scope, &x, 0) {
+                    return;
+                }
+                let none = vec![SorobanStmt::Return(Some(SorobanExpr::None))];
+                let some = vec![SorobanStmt::Return(Some(SorobanExpr::Some(Box::new(x))))];
+                let (t, e) = if none_when_true {
+                    (none, some)
+                } else {
+                    (some, none)
+                };
+                SorobanStmt::If {
+                    condition: *cond,
+                    then_body: t,
+                    else_body: e,
+                }
+            }
+            _ => return,
+        };
+        let mut body = kept.to_vec();
+        body.push(ret);
+        new_arms.push(body);
+    }
+    cov_mark::hit!(option_return_sunk_into_branches);
+    stmts.pop();
+    if let Some(SorobanStmt::If {
+        then_body,
+        else_body,
+        ..
+    }) = stmts.last_mut()
+    {
+        let mut arms = new_arms.into_iter();
+        *then_body = arms.next().unwrap_or_default();
+        *else_body = arms.next().unwrap_or_default();
+    }
+    for (i, _) in merge.iter().rev() {
+        stmts.remove(*i);
+    }
+}
+
+/// In `stmts`, every operand of a comparison, `+` or `-` against a `u64`
+/// loop variable ([`U64_LOOP_VARS`]) that is the value of an `Option<u32>`
+/// read becomes `v as u64`; assignments to such a variable too.
+fn widen_u32_against_u64_vars(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    fn is_var(e: &SorobanExpr) -> bool {
+        matches!(e, SorobanExpr::Local(n) if U64_LOOP_VARS.with(|b| b.borrow().contains(n)))
+    }
+    fn widen(e: SorobanExpr) -> SorobanExpr {
+        if is_u32_option_value(&e) {
+            SorobanExpr::CastAs {
+                value: Box::new(e),
+                target_type: "u64".to_string(),
+            }
+        } else {
+            e
+        }
+    }
+    fn expr(e: SorobanExpr) -> SorobanExpr {
+        let e = crate::ir::correctness::map_subexprs(e, &expr);
+        macro_rules! pair {
+            ($v:ident, $a:ident, $b:ident) => {
+                if is_var(&$a) {
+                    SorobanExpr::$v($a, Box::new(widen(*$b)))
+                } else if is_var(&$b) {
+                    SorobanExpr::$v(Box::new(widen(*$a)), $b)
+                } else {
+                    SorobanExpr::$v($a, $b)
+                }
+            };
+        }
+        match e {
+            SorobanExpr::Lt(a, b) => pair!(Lt, a, b),
+            SorobanExpr::Le(a, b) => pair!(Le, a, b),
+            SorobanExpr::Gt(a, b) => pair!(Gt, a, b),
+            SorobanExpr::Ge(a, b) => pair!(Ge, a, b),
+            SorobanExpr::Eq(a, b) => pair!(Eq, a, b),
+            SorobanExpr::Ne(a, b) => pair!(Ne, a, b),
+            SorobanExpr::Add(a, b) => pair!(Add, a, b),
+            SorobanExpr::Sub(a, b) => pair!(Sub, a, b),
+            other => other,
+        }
+    }
+    crate::ir::correctness::map_exprs_in_stmts(stmts, &expr)
+}
+
+/// `var_N.is_some()` of a proven out-pointer getter's binding
+/// ([`OPTION_GETTER_BINDINGS`]).
+fn is_option_getter_disc(v: &StackVal) -> bool {
+    matches!(v, StackVal::HostCallResult(e) if matches!(&**e,
+        SorobanExpr::MethodCall { object, method, args }
+            if method == "is_some"
+                && args.is_empty()
+                && matches!(**object, SorobanExpr::Local(n)
+                    if OPTION_GETTER_BINDINGS.with(|b| b.borrow().contains(&n)))))
+}
+
+/// `var_N.unwrap()` of an `Option<u32>` storage read
+/// ([`U32_OPTION_BINDINGS`]): a `u32`.
+fn is_u32_option_value(e: &SorobanExpr) -> bool {
+    matches!(e, SorobanExpr::MethodCall { object, method, args }
+        if method == "unwrap"
+            && args.is_empty()
+            && matches!(**object, SorobanExpr::Local(n)
+                if U32_OPTION_BINDINGS.with(|b| b.borrow().contains(&n))))
+}
+
+/// True when `e` is of Rust type `u64` by construction: the value of a
+/// decoded `u64` read, a `u64` parameter, or a `u64` loop variable.
+fn is_u64_expr(e: &SorobanExpr, params: &[FnParam]) -> bool {
+    match e {
+        SorobanExpr::MethodCall {
+            object,
+            method,
+            args,
+        } => {
+            method == "unwrap"
+                && args.is_empty()
+                && matches!(**object, SorobanExpr::Local(n)
+                    if U64_OPTION_BINDINGS.with(|b| b.borrow().contains(&n)))
+        }
+        SorobanExpr::Param(p) => params
+            .iter()
+            .any(|q| q.name == *p && q.type_def == ScSpecTypeDef::U64),
+        SorobanExpr::Local(n) => U64_LOOP_VARS.with(|b| b.borrow().contains(n)),
+        _ => false,
+    }
+}
+
+/// True when `f` (a local function) reads contract storage, itself or
+/// through the functions it calls: user code, not an SDK conversion helper.
+fn reads_contract_storage(module: &WasmModule, f: u32) -> bool {
+    f >= module.num_imported_functions
+        && function_calls_host_in_chain(
+            module,
+            f,
+            HostModule::Ledger,
+            "get_contract_data",
+            MAX_INLINE_CALL_DEPTH,
+        )
 }
 
 /// `body` = `[<loop or nested region block>, tail..]`: the region's tails,

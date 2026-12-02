@@ -393,6 +393,12 @@ fn fn_seed(fn_name: &str) -> u64 {
 /// cache dirs would make it hermetic but rebuild `soroban-sdk` for wasm on every
 /// call, which is the dominant cost; that trade-off is deliberately not taken.
 pub fn recompile_to_wasm(source: &str) -> Result<Vec<u8>, EquivError> {
+    // Every recompile writes the same crate in the same cache directory and
+    // reads back the same artifact, so two at once (tests run in parallel)
+    // would build or read each other's source. Hold the lock from the write
+    // to the read.
+    static RECOMPILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = RECOMPILE.lock().unwrap_or_else(|e| e.into_inner());
     let dir: PathBuf = cache_dir();
     std::fs::create_dir_all(dir.join("src"))
         .map_err(|e| EquivError::NotRecompilable(format!("mkdir: {e}")))?;

@@ -278,7 +278,7 @@ every mainnet corpus contract and `cargo check`s the result for
 lifter emitted: output that *looks* like code but does not type-check. The
 metric is "wrong output", not "incomplete output".
 
-Current status: **255 hard errors across 24 contracts** (ceiling 255), with
+Current status: **251 hard errors across 24 contracts** (ceiling 251), with
 **2 contracts compiling cleanly** — `digicus` and `unknown-oracle`.
 Down from 1042 at the start of the v0.0.4 cycle, and up from 303: the
 equivalence gate showed that `fxdao-oracle` and `soroswap-CA4HEQTL` compiled
@@ -322,7 +322,11 @@ same for every variant, as that one read (lightecho's `get_asset_as_u32`).
 The step to 259 rendered lightecho's `price` / `price_by_source` as the
 `PriceData` read from temporary storage under a `u128` key built from that
 index, proven by executing the helper. The step to 255 did the same for
-`lastprice` / `lastprice_by_source`, at the stored `last_timestamp`. Every
+`lastprice` / `lastprice_by_source`, at the stored `last_timestamp`. The
+step to 251 rebuilt `prices` / `prices_by_source`, the walk back through
+the price history: the loop leaves itself from two places to one join, so
+the restructure pass keeps it whole and the lifter follows each path through
+its body, with the values it carries as `let mut` variables. Every
 intermediate *rise* in
 this ratchet has been an audited, deliberate unmask (fixing a type error
 un-suppresses pre-existing brokenness rustc's error recovery was hiding); see
