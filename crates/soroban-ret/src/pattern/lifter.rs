@@ -2067,7 +2067,9 @@ impl<'a> LiftContext<'a> {
         // The helper traps unless the value carries the asserted tag: only
         // the object tags whose `TryFromVal` makes exactly that check
         // (`Address`, `Map`, `Vec`). The read's type is left to the consumer.
-        if !matches!(getter.tag, 75..=77) || getter.layout != OptionOutLayout::Object {
+        if getter.layout != OptionOutLayout::Object
+            || !(getter.decoded || matches!(getter.tag, 75..=77))
+        {
             return None;
         }
         let key = match &getter.key {
@@ -2080,14 +2082,24 @@ impl<'a> LiftContext<'a> {
             PROTO_BINDING_BASE + *ctr
         };
         OPTION_GETTER_BINDINGS.with(|b| b.borrow_mut().insert(var_idx));
+        let get = SorobanExpr::StorageGet {
+            storage_type: getter.storage_type,
+            key: Box::new(key),
+            unwrap: false,
+            on_missing: None,
+        };
         self.stmts.push(SorobanStmt::Let {
             name: format!("var_{var_idx}"),
             mutable: false,
-            value: SorobanExpr::StorageGet {
-                storage_type: getter.storage_type,
-                key: Box::new(key),
-                unwrap: false,
-                on_missing: None,
+            // A decoded read's type is the decoder's: `u64`.
+            value: if getter.decoded {
+                U64_OPTION_BINDINGS.with(|b| b.borrow_mut().insert(var_idx));
+                SorobanExpr::CastAs {
+                    value: Box::new(get),
+                    target_type: "u64".to_string(),
+                }
+            } else {
+                get
             },
         });
         let on = |method: &str| {
@@ -2240,7 +2252,10 @@ impl<'a> LiftContext<'a> {
         args: &[StackVal],
         num_results: usize,
     ) -> Option<bool> {
-        if self.inline_depth != 0
+        // Not inside a loop body: the loop the read sits in (lightecho's
+        // `prices` walks the records) is not rebuilt around it, and with the
+        // read lowered the walk loses the loop and keeps a wrong tail.
+        if self.loop_depth != 0
             || num_results != 0
             || target < self.wasm_module.num_imported_functions
         {
@@ -2403,14 +2418,32 @@ impl<'a> LiftContext<'a> {
                     Some(SorobanExpr::U64Literal(*c as u64))
                 }
                 SorobanExpr::U64Literal(c) if ty == "u64" => Some(SorobanExpr::U64Literal(*c)),
+                // The value of a decoded `u64` read.
+                e @ SorobanExpr::MethodCall {
+                    object,
+                    method,
+                    args,
+                } if ty == "u64"
+                    && method == "unwrap"
+                    && args.is_empty()
+                    && matches!(**object, SorobanExpr::Local(n)
+                            if U64_OPTION_BINDINGS.with(|b| b.borrow().contains(&n))) =>
+                {
+                    Some(e.clone())
+                }
                 SorobanExpr::Param(p) => {
-                    let spec = self.params.iter().find(|q| q.name == *p)?;
                     let want = if ty == "u32" {
                         ScSpecTypeDef::U32
                     } else {
                         ScSpecTypeDef::U64
                     };
-                    (spec.type_def == want).then(|| SorobanExpr::Param(p.clone()))
+                    FUNCTION_PARAMS
+                        .with(|ps| {
+                            ps.borrow()
+                                .iter()
+                                .any(|q| q.name == *p && q.type_def == want)
+                        })
+                        .then(|| SorobanExpr::Param(p.clone()))
                 }
                 _ => None,
             }
@@ -12476,8 +12509,10 @@ fn lift_function_body_once(
     JOIN_BINDING_CTR.with(|c| c.set(0));
     OPTION_GETTER_BINDINGS.with(|b| b.borrow_mut().clear());
     U32_OPTION_BINDINGS.with(|b| b.borrow_mut().clear());
+    U64_OPTION_BINDINGS.with(|b| b.borrow_mut().clear());
     LOWERED_ENUM_ITER.with(|c| *c.borrow_mut() = None);
     ABSORBED_ENUM_ARGS.with(|m| m.borrow_mut().clear());
+    FUNCTION_PARAMS.with(|m| *m.borrow_mut() = params.to_vec());
     STRUCT_OPTION_BINDINGS.with(|m| m.borrow_mut().clear());
     // Initialize locals: WASM params first, then declared locals
     let mut locals: Vec<StackVal> = Vec::new();
@@ -15231,6 +15266,9 @@ thread_local! {
     /// The subset of [`OPTION_GETTER_BINDINGS`] that are `Option<u32>`
     /// (`OptionOutLayout::U32`): their `Some` re-encodes as a `U32Val`.
     static U32_OPTION_BINDINGS: RefCell<std::collections::HashSet<u32>> = RefCell::new(std::collections::HashSet::new());
+    /// The subset of [`OPTION_GETTER_BINDINGS`] whose value the SDK's `u64`
+    /// decoder produced: `var_N.unwrap()` is a `u64`.
+    static U64_OPTION_BINDINGS: RefCell<std::collections::HashSet<u32>> = RefCell::new(std::collections::HashSet::new());
     /// The enum argument's iterator whose element 0
     /// [`LiftContext::try_lower_iter_next_call`] lowered last in the function
     /// being lifted; reset per function.
@@ -15241,6 +15279,10 @@ thread_local! {
     /// consumed, inlined helpers included (their own `params` are empty);
     /// reset per function.
     static ABSORBED_ENUM_ARGS: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    /// The spec parameters of the function being lifted: what a
+    /// `SorobanExpr::Param` names, inlined helpers included (their own
+    /// `params` are empty).
+    static FUNCTION_PARAMS: RefCell<Vec<FnParam>> = const { RefCell::new(Vec::new()) };
     /// The `Option<S>` bindings
     /// [`LiftContext::try_lower_enum_indexed_struct_read`] made in the
     /// function being lifted: binding → (struct, output cells).
@@ -16307,8 +16349,13 @@ fn symbol_index_forwarder(module: &WasmModule, func_idx: u32) -> Option<(u32, u3
 struct ProtoOptionGetter {
     key: DkVal,
     storage_type: StorageType,
+    /// The tag the stored value must carry (a raw `Val` read), or `0` for a
+    /// `decoded` one.
     tag: i64,
     layout: OptionOutLayout,
+    /// The value is decoded by the SDK's `u64` decoder
+    /// ([`SdkHelper::U64Decode`]) rather than tag-checked: `get::<_, u64>`.
+    decoded: bool,
 }
 
 /// How a proven `Option` getter lays its result out behind the output
@@ -16337,7 +16384,7 @@ fn classify_option_getter_out(paths: &[ProtoPath]) -> Option<ProtoOptionGetter> 
     if paths.len() != 3 {
         return None;
     }
-    let (mut absent, mut trap, mut present) = (None, false, None);
+    let (mut absent, mut trap, mut present) = (None, None, None);
     // The discriminant's width names the layout. Settle it from every path
     // before checking any, so no path is checked against the wrong one.
     let mut layout: Option<OptionOutLayout> = None;
@@ -16401,10 +16448,22 @@ fn classify_option_getter_out(paths: &[ProtoPath]) -> Option<ProtoOptionGetter> 
         }) {
             return None;
         }
+        // The check the loaded value passes: a tag compare of the get (a raw
+        // `Val`), or the SDK `u64` decode of it. `Some((tag, decoded))`.
+        let check = |pred: &ProtoPred, g: u32| match pred {
+            ProtoPred::TagIs(pg, c) if *pg == g => Some((*c, false)),
+            ProtoPred::DecodeOk(d) => matches!(p.nodes.get(*d as usize),
+                Some(ProtoNode::DecodeOk { helper: SdkHelper::U64Decode, v }) if *v == g)
+            .then_some((0, true)),
+            _ => None,
+        };
         // The value cell holds the get's result as the layout encodes it.
-        let value_is = |g: u32| match (layout, p.param_mem.get(&(0, value_off))) {
+        let value_is = |g: u32, decoded: bool| match (layout, p.param_mem.get(&(0, value_off))) {
+            (OptionOutLayout::Object, Some((DkVal::Sym(v), 8))) if decoded => {
+                p.nodes.get(*v as usize) == Some(&ProtoNode::U64Of(g))
+            }
             (OptionOutLayout::Object, Some((DkVal::Sym(v), 8))) => *v == g,
-            (OptionOutLayout::U32, Some((DkVal::Sym(v), 4))) => {
+            (OptionOutLayout::U32, Some((DkVal::Sym(v), 4))) if !decoded => {
                 matches!(p.nodes.get(*v as usize), Some(ProtoNode::Wrap(s))
                     if p.nodes.get(*s as usize) == Some(&ProtoNode::Shr32(g)))
             }
@@ -16416,19 +16475,20 @@ fn classify_option_getter_out(paths: &[ProtoPath]) -> Option<ProtoOptionGetter> 
                     return None;
                 }
             }
-            (
-                [(ProtoPred::Has(ph), true), (ProtoPred::TagIs(pg, _), false)],
-                Err(ProtoEnd::Trap),
-                Some(g),
-            ) if ph == h && *pg == g => {
-                if std::mem::replace(&mut trap, true) {
+            ([(ProtoPred::Has(ph), true), (pred, false)], Err(ProtoEnd::Trap), Some(g))
+                if ph == h && check(pred, g).is_some() =>
+            {
+                if trap.replace(check(pred, g)?).is_some() {
                     return None;
                 }
             }
-            ([(ProtoPred::Has(ph), true), (ProtoPred::TagIs(pg, c), true)], Ok(None), Some(g))
-                if ph == h && *pg == g && disc == Some(1) && value_is(g) =>
+            ([(ProtoPred::Has(ph), true), (pred, true)], Ok(None), Some(g))
+                if ph == h
+                    && disc == Some(1)
+                    && check(pred, g).is_some_and(|(_, decoded)| value_is(g, decoded)) =>
             {
-                if present.replace((key.clone(), *st, *c)).is_some() {
+                let (c, decoded) = check(pred, g)?;
+                if present.replace((key.clone(), *st, c, decoded)).is_some() {
                     return None;
                 }
             }
@@ -16436,11 +16496,12 @@ fn classify_option_getter_out(paths: &[ProtoPath]) -> Option<ProtoOptionGetter> 
         }
     }
     let (key, st) = absent?;
-    let (pkey, pst, tag) = present?;
-    if !trap || pkey != key || pst != st {
+    let (pkey, pst, tag, decoded) = present?;
+    // The trapping path fails the same check the present path passes.
+    if trap != Some((tag, decoded)) || pkey != key || pst != st {
         return None;
     }
-    if layout == OptionOutLayout::U32 && tag != TAG_U32 as i64 {
+    if layout == OptionOutLayout::U32 && (decoded || tag != TAG_U32 as i64) {
         return None;
     }
     let storage_type = match st {
@@ -16454,6 +16515,7 @@ fn classify_option_getter_out(paths: &[ProtoPath]) -> Option<ProtoOptionGetter> 
         storage_type,
         tag,
         layout,
+        decoded,
     })
 }
 
@@ -27484,16 +27546,20 @@ fn fold_checked_option_reads(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
             SorobanStmt::Let {
                 name,
                 mutable: false,
-                value:
-                    SorobanExpr::StorageGet {
-                        unwrap: false,
-                        on_missing: None,
-                        ..
-                    },
-            } => name
-                .strip_prefix("var_")
-                .and_then(|x| x.parse::<u32>().ok())
-                .filter(|n| OPTION_GETTER_BINDINGS.with(|b| b.borrow().contains(n))),
+                value,
+            } if matches!(
+                strip_type_annotation(value),
+                SorobanExpr::StorageGet {
+                    unwrap: false,
+                    on_missing: None,
+                    ..
+                }
+            ) =>
+            {
+                name.strip_prefix("var_")
+                    .and_then(|x| x.parse::<u32>().ok())
+                    .filter(|n| OPTION_GETTER_BINDINGS.with(|b| b.borrow().contains(n)))
+            }
             _ => None,
         };
         let checked = n.is_some_and(|n| {
@@ -27544,12 +27610,14 @@ fn fold_checked_option_reads(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
             });
             if bare.get() == 0 {
                 cov_mark::hit!(checked_option_read_folded);
-                if let SorobanStmt::Let {
-                    value: SorobanExpr::StorageGet { unwrap, .. },
-                    ..
-                } = &mut stmts[i]
-                {
-                    *unwrap = true;
+                if let SorobanStmt::Let { value, .. } = &mut stmts[i] {
+                    let get = match value {
+                        SorobanExpr::CastAs { value, .. } => &mut **value,
+                        other => other,
+                    };
+                    if let SorobanExpr::StorageGet { unwrap, .. } = get {
+                        *unwrap = true;
+                    }
                 }
                 stmts.truncate(i + 1);
                 stmts.extend(rest);
@@ -27558,6 +27626,16 @@ fn fold_checked_option_reads(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
         i += 1;
     }
     stmts
+}
+
+/// A storage read under its `get::<_, T>` annotation (`CastAs`), or as is.
+fn strip_type_annotation(e: &SorobanExpr) -> &SorobanExpr {
+    match e {
+        SorobanExpr::CastAs { value, .. } if matches!(**value, SorobanExpr::StorageGet { .. }) => {
+            value
+        }
+        e => e,
+    }
 }
 
 /// The sub-expressions of `e` (one level).
@@ -35695,6 +35773,7 @@ mod tests {
                 storage_type: StorageType::Instance,
                 tag: TAG_U32 as i64,
                 layout: OptionOutLayout::U32,
+                decoded: false,
             })
         );
         // Not that shape: the constant-key admin read (one parameter) and
@@ -35744,6 +35823,28 @@ mod tests {
         assert_eq!(on_absent((0, 8), (DkVal::I64(0), 8)), None);
         // Within its cell is fine.
         assert!(on_absent((0, 4), (DkVal::I32(7), 4)).is_some());
+    }
+
+    /// Issue #73: lightecho's `last_timestamp` read (func 31) is an
+    /// `Option<u64>` getter whose value is the SDK `u64` decode of the
+    /// stored `Val` (a failed decode traps), not a tag-checked raw `Val`.
+    #[test]
+    fn decoded_u64_option_getter_is_proven() {
+        let (m, _) = lightecho();
+        let g = proto_summarize(&m, 31)
+            .as_deref()
+            .and_then(classify_option_getter_out)
+            .expect("last_timestamp getter");
+        assert_eq!(
+            g,
+            ProtoOptionGetter {
+                key: DkVal::StrObj("last_timestamp".to_string()),
+                storage_type: StorageType::Instance,
+                tag: 0,
+                layout: OptionOutLayout::Object,
+                decoded: true,
+            }
+        );
     }
 
     /// The constant-key admin read keeps the object layout: an `i64` flag

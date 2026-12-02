@@ -675,7 +675,11 @@ use std::process::Command;
 /// index read, proven per `Asset` variant by execution with the SDK's value
 /// conversions known by exact shape; both were a `match asset` whose arms
 /// all panic; −3, no rise).
-const ERROR_CEILING: u32 = 259;
+/// → 255 (issue #73, lightecho's `lastprice` / `lastprice_by_source`: the
+/// same price read at the stored `last_timestamp`, an `Option<u64>` getter
+/// proven with the SDK's `u64` decoder; the read is lowered inside helpers
+/// too, not inside loops; −4, no rise).
+const ERROR_CEILING: u32 = 255;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
