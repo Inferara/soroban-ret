@@ -234,6 +234,7 @@ pub fn walk_expr(expr: &SorobanExpr, pred: &dyn Fn(&SorobanExpr) -> bool) -> boo
         | SorobanExpr::BytesLiteral(_)
         | SorobanExpr::CyclicSlot { .. }
         | SorobanExpr::ValTagName(_)
+        | SorobanExpr::EnumPayloadVal { .. }
         | SorobanExpr::ContractError { .. } => false,
     }
 }

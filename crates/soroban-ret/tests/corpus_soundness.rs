@@ -665,7 +665,12 @@ use std::process::Command;
 /// marshalling it is: lightecho's `initialize` was always-panic and is its
 /// guard and stores again, `base` proven by executing the union's encoder;
 /// −1, no rise).
-const ERROR_CEILING: u32 = 264;
+/// → 262 (issue #73, a storage read keyed by a decoded enum argument's
+/// payload: lightecho's `get_asset_as_u32` was a `match asset` whose arms all
+/// panic, with `.get(..)` called on the enum; it is the one instance read it
+/// does for every variant, proven by executing the helper per variant;
+/// −2, no rise).
+const ERROR_CEILING: u32 = 262;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

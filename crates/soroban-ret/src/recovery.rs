@@ -642,7 +642,9 @@ fn walk_expr(e: &SorobanExpr, s: &mut NodeStats) {
         | SorobanExpr::CollectionNew(_)
         | SorobanExpr::ValTagName(_) => {}
 
-        SorobanExpr::Param(name) | SorobanExpr::NamedLocal(name) => {
+        SorobanExpr::Param(name)
+        | SorobanExpr::NamedLocal(name)
+        | SorobanExpr::EnumPayloadVal { param: name, .. } => {
             s.names.insert(name.clone());
         }
         SorobanExpr::Try(b) => {

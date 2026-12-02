@@ -3431,6 +3431,27 @@ fn lightecho_initialize_recovers_enum_argument_and_guard() {
     assert!(!body.contains("todo!("), "{body}");
 }
 
+/// Issue #73: a helper that reads storage keyed by a decoded enum argument's
+/// payload, the same way for every variant, renders as that one read with
+/// the payload as the key — not as a `match` on the argument whose arms
+/// all panic.
+#[test]
+fn lightecho_asset_index_read_keyed_by_the_payload() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/lightecho-CDOR3QD2.wasm");
+    let src = decompile(wasm).expect("lightecho should decompile");
+    let body = body_after(&src, "pub fn get_asset_as_u32(");
+    for needle in [
+        "env.storage().instance().get::<_, u32>(&match &asset {",
+        "Asset::Stellar(v) => IntoVal::<Env, Val>::into_val(v, &env),",
+        "Asset::Other(v) => IntoVal::<Env, Val>::into_val(v, &env),",
+    ] {
+        assert!(body.contains(needle), "missing {needle:?}\n{body}");
+    }
+    for absent in ["panic!", "unwrap", "is_some", "todo!("] {
+        assert!(!body.contains(absent), "unexpected {absent:?}\n{body}");
+    }
+}
+
 /// Issue #73: an output-pointer `Option` storage getter is lowered to one
 /// read; the wrapper's `Void`-or-value re-encode folds back to the `Option`,
 /// and the value half is never unwrapped before its test (that would panic

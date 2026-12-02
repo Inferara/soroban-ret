@@ -313,6 +313,10 @@ fn scan_expr(expr: &SorobanExpr, needs: &mut ImportNeeds) {
             needs.address = true;
             scan_expr(addr, needs);
         }
+        SorobanExpr::EnumPayloadVal { .. } => {
+            needs.into_val = true;
+            needs.val = true;
+        }
         SorobanExpr::RequireAuthForArgs { address, args } => {
             needs.address = true;
             needs.into_val = true;

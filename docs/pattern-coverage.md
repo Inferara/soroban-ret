@@ -278,7 +278,7 @@ every mainnet corpus contract and `cargo check`s the result for
 lifter emitted: output that *looks* like code but does not type-check. The
 metric is "wrong output", not "incomplete output".
 
-Current status: **264 hard errors across 24 contracts** (ceiling 264), with
+Current status: **262 hard errors across 24 contracts** (ceiling 262), with
 **2 contracts compiling cleanly** — `digicus` and `unknown-oracle`.
 Down from 1042 at the start of the v0.0.4 cycle, and up from 303: the
 equivalence gate showed that `fxdao-oracle` and `soroswap-CA4HEQTL` compiled
@@ -316,7 +316,9 @@ does (`env.deployer().with_address(deployer, salt).deployed_address()` /
 to 265 rendered a functional push chain on a fresh `Vec` as a block with a
 mutable accumulator. The step to 264 lifted the wrapper's decode of a
 `contracttype` enum argument as marshalling rather than a `match`, which had
-turned lightecho's `initialize` into a function that always panics. Every
+turned lightecho's `initialize` into a function that always panics. The
+step to 262 rendered a storage read keyed by such an argument's payload, the
+same for every variant, as that one read (lightecho's `get_asset_as_u32`). Every
 intermediate *rise* in
 this ratchet has been an audited, deliberate unmask (fixing a type error
 un-suppresses pre-existing brokenness rustc's error recovery was hiding); see

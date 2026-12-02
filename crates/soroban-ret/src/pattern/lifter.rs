@@ -2011,10 +2011,7 @@ impl<'a> LiftContext<'a> {
         let SorobanExpr::Param(param) = *od else {
             return None;
         };
-        let union_name = self.params.iter().find_map(|p| match &p.type_def {
-            ScSpecTypeDef::Udt(u) if p.name == param => u.name.to_utf8_string().ok(),
-            _ => None,
-        })?;
+        let union_name = absorbed_enum_arg_union(&param)?;
         let spec = self.registry.unions.get(&union_name)?;
         if !union_encoder_proven(self.wasm_module, target, spec) {
             // Not proven to be the encoder: the value is not known, and the
@@ -2070,7 +2067,7 @@ impl<'a> LiftContext<'a> {
         // The helper traps unless the value carries the asserted tag: only
         // the object tags whose `TryFromVal` makes exactly that check
         // (`Address`, `Map`, `Vec`). The read's type is left to the consumer.
-        if !matches!(getter.tag, 75..=77) {
+        if !matches!(getter.tag, 75..=77) || getter.layout != OptionOutLayout::Object {
             return None;
         }
         let key = match &getter.key {
@@ -2108,6 +2105,121 @@ impl<'a> LiftContext<'a> {
         self.note_slot_written((*id, base.base + 8));
         self.found_host_calls = true;
         cov_mark::hit!(proto_option_getter_out_recovered);
+        Some(true)
+    }
+
+    /// Lower a call to a getter proven by [`enum_keyed_option_getter`] whose
+    /// two enum arguments are the decoded parts of one enum ARGUMENT `p`
+    /// (see [`Self::try_absorb_enum_param_decode`]): `let var_N =
+    /// env.storage().<st>().get::<_, T>(&<p's payload>)`, the output pair
+    /// reading it as [`Self::try_lower_option_getter_out`] does.
+    fn try_lower_enum_keyed_option_getter(
+        &mut self,
+        target: u32,
+        args: &[StackVal],
+        num_results: usize,
+    ) -> Option<bool> {
+        let [StackVal::FrameSlot(id, base), d, v] = args else {
+            return None;
+        };
+        // Direct calls only. Inside an inlined helper the read feeds the
+        // helper's own output-pointer protocol, whose writes to the caller's
+        // frame the walk does not model yet: lightecho's `price*` helper
+        // (func 50) would leave its result unwritten and the caller would
+        // read the decode's stale iterator slots as the price.
+        if self.inline_depth != 0
+            || num_results != 0
+            || !base.is_static()
+            || target < self.wasm_module.num_imported_functions
+        {
+            return None;
+        }
+        let (d, v) = {
+            let slots = self.frame_slots.borrow();
+            (
+                stack_val_to_expr(d, self.params, self.registry, Some(&slots)),
+                stack_val_to_expr(v, self.params, self.registry, Some(&slots)),
+            )
+        };
+        let (
+            SorobanExpr::MethodCall {
+                object: od,
+                method: md,
+                ..
+            },
+            SorobanExpr::MethodCall {
+                object: ov,
+                method: mv,
+                ..
+            },
+        ) = (d, v)
+        else {
+            return None;
+        };
+        if md != ENUM_DISC_MARK || mv != ENUM_PAYLOAD_MARK || od != ov {
+            return None;
+        }
+        let SorobanExpr::Param(param) = *od else {
+            return None;
+        };
+        let union_name = absorbed_enum_arg_union(&param)?;
+        let spec = self.registry.unions.get(&union_name)?;
+        let getter = enum_keyed_option_getter(self.wasm_module, target, spec)?;
+        let value_type = match getter.layout {
+            OptionOutLayout::U32 => "u32",
+            OptionOutLayout::Object => return None,
+        };
+        let variants: Vec<String> = spec
+            .cases
+            .iter()
+            .filter_map(|c| match c {
+                stellar_xdr::ScSpecUdtUnionCaseV0::TupleV0(c) => c.name.to_utf8_string().ok(),
+                stellar_xdr::ScSpecUdtUnionCaseV0::VoidV0(_) => None,
+            })
+            .collect();
+        if variants.len() != spec.cases.len() {
+            return None;
+        }
+        let key = SorobanExpr::EnumPayloadVal {
+            param,
+            union_name,
+            variants,
+        };
+        let var_idx = {
+            let mut ctr = self.next_frame_id.borrow_mut();
+            *ctr += 1;
+            PROTO_BINDING_BASE + *ctr
+        };
+        OPTION_GETTER_BINDINGS.with(|b| b.borrow_mut().insert(var_idx));
+        U32_OPTION_BINDINGS.with(|b| b.borrow_mut().insert(var_idx));
+        self.stmts.push(SorobanStmt::Let {
+            name: format!("var_{var_idx}"),
+            mutable: false,
+            value: SorobanExpr::CastAs {
+                value: Box::new(SorobanExpr::StorageGet {
+                    storage_type: getter.storage_type,
+                    key: Box::new(key),
+                    unwrap: false,
+                    on_missing: None,
+                }),
+                target_type: value_type.to_string(),
+            },
+        });
+        let on = |method: &str| {
+            StackVal::HostCallResult(Box::new(SorobanExpr::MethodCall {
+                object: Box::new(SorobanExpr::Local(var_idx)),
+                method: method.to_string(),
+                args: Vec::new(),
+            }))
+        };
+        let mut slots = self.frame_slots.borrow_mut();
+        slots.insert((*id, base.base), on("is_some"));
+        slots.insert((*id, base.base + 4), on("unwrap"));
+        drop(slots);
+        self.note_slot_written((*id, base.base));
+        self.note_slot_written((*id, base.base + 4));
+        self.found_host_calls = true;
+        cov_mark::hit!(enum_keyed_option_getter_lowered);
         Some(true)
     }
 
@@ -5974,6 +6086,13 @@ impl<'a> LiftContext<'a> {
                             // proven (issue #73).
                             handled
                         } else if let Some(handled) =
+                            self.try_lower_enum_keyed_option_getter(*target_idx, &args, num_results)
+                        {
+                            // An `Option` getter keyed by a decoded enum
+                            // argument's payload, the same for every
+                            // variant (issue #73).
+                            handled
+                        } else if let Some(handled) =
                             self.try_lower_iter_next_call(*target_idx, &args)
                         {
                             // A proven SDK `Vec` iterator `next` called in
@@ -9552,6 +9671,7 @@ impl<'a> LiftContext<'a> {
         }
         self.locals[d as usize] = mark(ENUM_DISC_MARK);
         self.locals[v as usize] = mark(ENUM_PAYLOAD_MARK);
+        ABSORBED_ENUM_ARGS.with(|m| m.borrow_mut().insert(param.clone(), union_name.clone()));
         self.enum_cases = None;
         self.enum_match_scrutinee = None;
         cov_mark::hit!(enum_param_decode_absorbed);
@@ -11904,7 +12024,9 @@ fn lift_function_body_once(
 
     JOIN_BINDING_CTR.with(|c| c.set(0));
     OPTION_GETTER_BINDINGS.with(|b| b.borrow_mut().clear());
+    U32_OPTION_BINDINGS.with(|b| b.borrow_mut().clear());
     LOWERED_ENUM_ITER.with(|c| *c.borrow_mut() = None);
+    ABSORBED_ENUM_ARGS.with(|m| m.borrow_mut().clear());
     // Initialize locals: WASM params first, then declared locals
     let mut locals: Vec<StackVal> = Vec::new();
     for i in 0..num_wasm_params {
@@ -12385,6 +12507,7 @@ fn expr_contains_unknown(expr: &SorobanExpr) -> bool {
         | SorobanExpr::CurrentContractAddress
         | SorobanExpr::MaxLiveUntilLedger
         | SorobanExpr::CollectionNew(_)
+        | SorobanExpr::EnumPayloadVal { .. }
         | SorobanExpr::ValTagName(_) => false,
         // Single child.
         SorobanExpr::Some(b)
@@ -14482,7 +14605,26 @@ fn option_reencode(cond: &StackVal, val1: &StackVal, val2: &StackVal) -> Option<
         StackVal::Eqz(inner) => (val2, val1, part(inner, "is_some")?),
         c => (val1, val2, part(c, "is_some")?),
     };
-    let value = part(present, "unwrap")?;
+    // `Some(x)` of an `Option<u32>` encodes as `x`'s `U32Val`:
+    // `(x << 32) | 4`.
+    let u32_val = |v: &StackVal| match v {
+        StackVal::BinOp(shl, BinOper::Or, tag) if **tag == StackVal::I64(TAG_U32 as i64) => {
+            match &**shl {
+                StackVal::BinOp(x, BinOper::Shl, k) if **k == StackVal::I64(32) => {
+                    let x = part(x, "unwrap")?;
+                    let SorobanExpr::Local(n) = x else {
+                        return None;
+                    };
+                    U32_OPTION_BINDINGS
+                        .with(|b| b.borrow().contains(&n))
+                        .then_some(x)
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let value = part(present, "unwrap").or_else(|| u32_val(present))?;
     (value == tested && matches!(absent, StackVal::I64(2)))
         .then(|| StackVal::HostCallResult(Box::new(value)))
 }
@@ -14515,10 +14657,24 @@ thread_local! {
     /// made in the function being lifted (read by
     /// [`fold_checked_option_reads`]); reset per function.
     static OPTION_GETTER_BINDINGS: RefCell<std::collections::HashSet<u32>> = RefCell::new(std::collections::HashSet::new());
+    /// The subset of [`OPTION_GETTER_BINDINGS`] that are `Option<u32>`
+    /// (`OptionOutLayout::U32`): their `Some` re-encodes as a `U32Val`.
+    static U32_OPTION_BINDINGS: RefCell<std::collections::HashSet<u32>> = RefCell::new(std::collections::HashSet::new());
     /// The enum argument's iterator whose element 0
     /// [`LiftContext::try_lower_iter_next_call`] lowered last in the function
     /// being lifted; reset per function.
     static LOWERED_ENUM_ITER: RefCell<Option<LoweredEnumIter>> = const { RefCell::new(None) };
+    /// The enum arguments whose decode
+    /// [`LiftContext::try_absorb_enum_param_decode`] absorbed in the function
+    /// being lifted: parameter name → union name. Read where the marks are
+    /// consumed, inlined helpers included (their own `params` are empty);
+    /// reset per function.
+    static ABSORBED_ENUM_ARGS: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+}
+
+/// The union of absorbed enum argument `param` (see [`ABSORBED_ENUM_ARGS`]).
+fn absorbed_enum_arg_union(param: &str) -> Option<String> {
+    ABSORBED_ENUM_ARGS.with(|m| m.borrow().get(param).cloned())
 }
 
 /// See [`LOWERED_ENUM_ITER`].
@@ -15557,6 +15713,19 @@ struct ProtoOptionGetter {
     key: DkVal,
     storage_type: StorageType,
     tag: i64,
+    layout: OptionOutLayout,
+}
+
+/// How a proven `Option` getter lays its result out behind the output
+/// pointer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum OptionOutLayout {
+    /// `Option<T>` for an object `T`: an `i64` discriminant at +0, the stored
+    /// `Val` itself at +8.
+    Object,
+    /// `Option<u32>`: an `i32` discriminant at +0, the `U32Val`'s payload
+    /// (`(val >> 32) as u32`) at +4; the stored value's tag is `U32Val`'s.
+    U32,
 }
 
 /// Accept a SUMMARY ([`proto_summarize`], the output pointer symbolic) as an
@@ -15574,6 +15743,26 @@ fn classify_option_getter_out(paths: &[ProtoPath]) -> Option<ProtoOptionGetter> 
         return None;
     }
     let (mut absent, mut trap, mut present) = (None, false, None);
+    // The discriminant's width names the layout. Settle it from every path
+    // before checking any, so no path is checked against the wrong one.
+    let mut layout: Option<OptionOutLayout> = None;
+    for p in paths {
+        let l = match p.param_mem.get(&(0, 0)) {
+            Some((DkVal::I64(_), 8)) => OptionOutLayout::Object,
+            Some((DkVal::I32(_), 4)) => OptionOutLayout::U32,
+            None => continue,
+            _ => return None,
+        };
+        if layout.replace(l).is_some_and(|x| x != l) {
+            return None;
+        }
+    }
+    let layout = layout?;
+    // `(offset, width)` of the value cell.
+    let (value_off, value_width) = match layout {
+        OptionOutLayout::Object => (8, 8),
+        OptionOutLayout::U32 => (4, 4),
+    };
     for p in paths {
         let mut eff = p.effects.iter();
         let Some(ProtoEffect::Has(h)) = eff.next() else {
@@ -15595,7 +15784,7 @@ fn classify_option_getter_out(paths: &[ProtoPath]) -> Option<ProtoOptionGetter> 
             }
             Some(_) => return None,
         };
-        if eff.next().is_some() || p.param_mem.keys().any(|k| !matches!(k, (0, 0 | 8))) {
+        if eff.next().is_some() {
             return None;
         }
         let preds: Vec<(ProtoPred, bool)> = p
@@ -15605,8 +15794,26 @@ fn classify_option_getter_out(paths: &[ProtoPath]) -> Option<ProtoOptionGetter> 
             .collect::<Option<_>>()?;
         let disc = match p.param_mem.get(&(0, 0)) {
             Some((DkVal::I64(d), 8)) => Some(*d),
+            Some((DkVal::I32(d), 4)) => Some(*d as i64),
             None => None,
             _ => return None,
+        };
+        // Every store, on every path, lies inside the layout's two cells: a
+        // wider one at the value's offset would also overwrite the caller's
+        // next slot, which the lowering leaves as it was.
+        if p.param_mem.iter().any(|(&(param, off), (_, w))| {
+            param != 0 || !(off == 0 && *w == value_off || off == value_off && *w <= value_width)
+        }) {
+            return None;
+        }
+        // The value cell holds the get's result as the layout encodes it.
+        let value_is = |g: u32| match (layout, p.param_mem.get(&(0, value_off))) {
+            (OptionOutLayout::Object, Some((DkVal::Sym(v), 8))) => *v == g,
+            (OptionOutLayout::U32, Some((DkVal::Sym(v), 4))) => {
+                matches!(p.nodes.get(*v as usize), Some(ProtoNode::Wrap(s))
+                    if p.nodes.get(*s as usize) == Some(&ProtoNode::Shr32(g)))
+            }
+            _ => false,
         };
         match (preds.as_slice(), &p.end, get) {
             ([(ProtoPred::Has(ph), false)], Ok(None), None) if ph == h && disc == Some(0) => {
@@ -15624,10 +15831,7 @@ fn classify_option_getter_out(paths: &[ProtoPath]) -> Option<ProtoOptionGetter> 
                 }
             }
             ([(ProtoPred::Has(ph), true), (ProtoPred::TagIs(pg, c), true)], Ok(None), Some(g))
-                if ph == h
-                    && *pg == g
-                    && disc == Some(1)
-                    && p.param_mem.get(&(0, 8)) == Some(&(DkVal::Sym(g), 8)) =>
+                if ph == h && *pg == g && disc == Some(1) && value_is(g) =>
             {
                 if present.replace((key.clone(), *st, *c)).is_some() {
                     return None;
@@ -15641,6 +15845,9 @@ fn classify_option_getter_out(paths: &[ProtoPath]) -> Option<ProtoOptionGetter> 
     if !trap || pkey != key || pst != st {
         return None;
     }
+    if layout == OptionOutLayout::U32 && tag != TAG_U32 as i64 {
+        return None;
+    }
     let storage_type = match st {
         0 => StorageType::Temporary,
         1 => StorageType::Persistent,
@@ -15651,7 +15858,55 @@ fn classify_option_getter_out(paths: &[ProtoPath]) -> Option<ProtoOptionGetter> 
         key,
         storage_type,
         tag,
+        layout,
     })
+}
+
+/// `func_idx` is ONE `Option` storage getter keyed by the payload of an
+/// enum value passed as its two parts: `(out, disc: i64, payload: i64)`, and
+/// for EVERY variant of union `spec` it reads `get::<_, T>(&payload)` the
+/// same way ([`classify_option_getter_out`], the payload an opaque argument
+/// and the discriminant that variant's index). Every variant must carry
+/// exactly one value, so the payload is always a value of the argument's.
+///
+/// That is the code `match asset { A(x) => get(&x), B(y) => get(&y) }`
+/// compiles to when every arm reads the same storage the same way (issue
+/// #73: lightecho's asset-to-index read, behind all of its `price*`
+/// functions).
+fn enum_keyed_option_getter(
+    module: &WasmModule,
+    func_idx: u32,
+    spec: &stellar_xdr::ScSpecUdtUnionV0,
+) -> Option<ProtoOptionGetter> {
+    use crate::wasm::ir::WasmType as WT;
+    use stellar_xdr::ScSpecUdtUnionCaseV0;
+    let ft = module.get_func_type(func_idx)?;
+    if ft.params[..] != [WT::I32, WT::I64, WT::I64] || !ft.results.is_empty() {
+        return None;
+    }
+    if spec.cases.is_empty() {
+        return None;
+    }
+    let mut proven: Option<ProtoOptionGetter> = None;
+    for (k, case) in spec.cases.iter().enumerate() {
+        let ScSpecUdtUnionCaseV0::TupleV0(c) = case else {
+            return None;
+        };
+        if c.type_.len() != 1 {
+            return None;
+        }
+        let paths = proto_enumerate_seeded(
+            module,
+            func_idx,
+            &[DkVal::Sym(0), DkVal::I64(k as i64), DkVal::Arg(0)],
+            &[ProtoNode::Param(0)],
+        )?;
+        let g = classify_option_getter_out(&paths)?;
+        if g.key != DkVal::Arg(0) || proven.replace(g.clone()).is_some_and(|x| x != g) {
+            return None;
+        }
+    }
+    proven
 }
 
 /// What a proven fallible getter returns on its success path.
@@ -34225,6 +34480,92 @@ mod tests {
             "../../../../benchmark-data/mainnet/aqua-amm-CBQDHNBF.wasm"
         ))
         .expect("module parses")
+    }
+
+    fn lightecho() -> (WasmModule, TypeRegistry) {
+        let bytes = include_bytes!("../../../../benchmark-data/mainnet/lightecho-CDOR3QD2.wasm");
+        (
+            WasmModule::parse(bytes).expect("module parses"),
+            TypeRegistry::from_wasm(bytes).expect("spec parses"),
+        )
+    }
+
+    /// Issue #73: lightecho's asset-to-index read (func 47, `(out, disc,
+    /// payload)`) is one `Option<u32>` instance getter keyed by the payload,
+    /// proven for each `Asset` variant by execution.
+    #[test]
+    fn enum_keyed_option_getter_is_proven_per_variant() {
+        let (m, reg) = lightecho();
+        let asset = reg.unions.get("Asset").expect("Asset union");
+        assert_eq!(
+            enum_keyed_option_getter(&m, 47, asset),
+            Some(ProtoOptionGetter {
+                key: DkVal::Arg(0),
+                storage_type: StorageType::Instance,
+                tag: TAG_U32 as i64,
+                layout: OptionOutLayout::U32,
+            })
+        );
+        // Not that shape: the constant-key admin read (one parameter) and
+        // the price read built on top of func 47.
+        assert_eq!(enum_keyed_option_getter(&m, 33, asset), None);
+        assert_eq!(enum_keyed_option_getter(&m, 50, asset), None);
+        // A variant without a payload has no value to key the read with.
+        let mut unit = asset.clone();
+        let mut cases: Vec<_> = unit.cases.to_vec();
+        cases[1] =
+            stellar_xdr::ScSpecUdtUnionCaseV0::VoidV0(stellar_xdr::ScSpecUdtUnionCaseVoidV0 {
+                doc: Default::default(),
+                name: "Other".try_into().expect("name"),
+            });
+        unit.cases = cases.try_into().expect("cases");
+        assert_eq!(enum_keyed_option_getter(&m, 47, &unit), None);
+    }
+
+    /// A store wider than its cell (an `i64.store` at +4 of an `Option<u32>`
+    /// also writes the caller's +8) or outside the layout disproves the
+    /// getter: the lowering rewrites only the layout's two cells.
+    #[test]
+    fn option_getter_store_outside_its_cell_is_not_proven() {
+        let (m, _) = lightecho();
+        let paths = || {
+            proto_enumerate_seeded(
+                &m,
+                47,
+                &[DkVal::Sym(0), DkVal::I64(0), DkVal::Arg(0)],
+                &[ProtoNode::Param(0)],
+            )
+            .expect("paths")
+        };
+        assert!(classify_option_getter_out(&paths()).is_some());
+        let on_absent = |cell: (u32, u32), v: (DkVal, u32)| {
+            let mut ps = paths();
+            ps.iter_mut()
+                .find(|p| p.param_mem.get(&(0, 0)) == Some(&(DkVal::I32(0), 4)))
+                .expect("absent path")
+                .param_mem
+                .insert(cell, v);
+            classify_option_getter_out(&ps)
+        };
+        // Widened: the absent path's +4 store is eight bytes.
+        assert_eq!(on_absent((0, 4), (DkVal::I64(0), 8)), None);
+        // A store past the layout.
+        assert_eq!(on_absent((0, 8), (DkVal::I64(0), 8)), None);
+        // Within its cell is fine.
+        assert!(on_absent((0, 4), (DkVal::I32(7), 4)).is_some());
+    }
+
+    /// The constant-key admin read keeps the object layout: an `i64` flag
+    /// and the stored `Val`.
+    #[test]
+    fn object_option_getter_keeps_its_layout() {
+        let (m, _) = lightecho();
+        let g = proto_summarize(&m, 33)
+            .as_deref()
+            .and_then(classify_option_getter_out)
+            .expect("admin getter");
+        assert_eq!(g.layout, OptionOutLayout::Object);
+        assert_eq!(g.storage_type, StorageType::Instance);
     }
 
     /// Aqua's build of the iterator helpers (issue #73): `next` (func 95)
