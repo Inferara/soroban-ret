@@ -1,6 +1,6 @@
 {
   "corpus": "benchmark-data/mainnet",
-  "overall_restoration": 88.0,
+  "overall_restoration": 87.9,
   "contracts": [
     {
       "file": "aqua-amm-CBQDHNBF.wasm",
@@ -149,12 +149,12 @@
     {
       "file": "fxdao-oracle-CB5OTV4G.wasm",
       "entity": "FxDAO Oracle",
-      "restoration_pct": 91.5,
+      "restoration_pct": 91.2,
       "spec_functions": 14,
       "fn_clean": 6,
       "fn_partial": 8,
       "fn_logic_lost": 0,
-      "artifacts_total": 10,
+      "artifacts_total": 8,
       "wasm_size": 17181,
       "error": null
     },
@@ -269,12 +269,12 @@
     {
       "file": "xycloans-CBV4OSTR.wasm",
       "entity": "XycLoans",
-      "restoration_pct": 96.2,
+      "restoration_pct": 93.6,
       "spec_functions": 9,
-      "fn_clean": 4,
+      "fn_clean": 2,
       "fn_partial": 5,
-      "fn_logic_lost": 0,
-      "artifacts_total": 21,
+      "fn_logic_lost": 2,
+      "artifacts_total": 17,
       "wasm_size": 11188,
       "error": null
     },

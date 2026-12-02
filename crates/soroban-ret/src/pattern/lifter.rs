@@ -3305,6 +3305,105 @@ impl<'a> LiftContext<'a> {
         Some(true)
     }
 
+    /// The SDK's `i128`/`u128` `IntoVal` ([`SdkHelper::I128Encode`],
+    /// [`SdkHelper::U128Encode`], known by exact shape) encodes exactly the
+    /// value its `(lo, hi)` limbs make up. Walked, its small-value arm
+    /// returns first and the lift took `(lo << 8) | tag` as the result:
+    /// xycloans's `shares` returned `11` (the encoding of a leftover `0`).
+    /// The result is the value when both limbs are proven halves of it
+    /// ([`exact_i128_operand`]), otherwise unknown. A constant pair is not
+    /// proof: it is as often one arm's leftover as a literal.
+    fn try_lower_sdk_int_encode(
+        &mut self,
+        target_idx: u32,
+        args: &[StackVal],
+        num_results: usize,
+    ) -> Option<bool> {
+        if num_results != 1
+            || !matches!(
+                sdk_helper_kind(self.wasm_module, target_idx)?,
+                SdkHelper::I128Encode | SdkHelper::U128Encode
+            )
+        {
+            return None;
+        }
+        let [lo, hi] = args else {
+            return None;
+        };
+        match exact_i128_operand(lo, hi) {
+            Some(v) => {
+                cov_mark::hit!(sdk_int_encode_folded);
+                self.stack.push(v);
+            }
+            None => {
+                cov_mark::hit!(sdk_int_encode_unknown);
+                self.stack.push(StackVal::Unknown);
+            }
+        }
+        Some(true)
+    }
+
+    /// `Symbol::new(&env, "name")` lowered as `call f(str_ptr, str_len) ->
+    /// Val` over a static string (issue #73: xycloans's `transfer_from`, a
+    /// name past the 9 characters of a small symbol, so the SDK's encoder
+    /// loop gives up at 9 and asks the host). The helper is executed on the
+    /// constant arguments, its encoder loop and the host's
+    /// `symbol_new_from_linear_memory` included; only when that execution
+    /// returns the symbol of exactly the string at `(str_ptr, str_len)` is
+    /// the call that symbol. Anything else falls back to inlining.
+    fn try_lower_symbol_new(
+        &mut self,
+        target_idx: u32,
+        args: &[StackVal],
+        num_results: usize,
+    ) -> Option<bool> {
+        use crate::wasm::ir::WasmType;
+        let ft = self.wasm_module.get_func_type(target_idx)?;
+        if num_results != 1
+            || ft.params.as_slice() != [WasmType::I32, WasmType::I32]
+            || ft.results.as_slice() != [WasmType::I64]
+        {
+            return None;
+        }
+        let [StackVal::I32(ptr), StackVal::I32(len)] = args else {
+            return None;
+        };
+        // A name of at most 9 characters is a small symbol, which the
+        // encoder builds in registers and the inline lift already reads;
+        // only a longer one goes through the host.
+        if *ptr <= 1024 || *len <= 9 || *len > 32 {
+            return None;
+        }
+        let name = self
+            .wasm_module
+            .data_sections
+            .read_string(*ptr as u32, *len as u32)?;
+        let mut ev = DkEval {
+            module: self.wasm_module,
+            mem: HashMap::new(),
+            sp: DkVal::StackPtr(0),
+            steps: 0,
+            gap_zero: None,
+            limits: DkLimits::SYMBOL,
+            proto: None,
+        };
+        let built =
+            match ev.eval_call(target_idx, vec![DkVal::I32(*ptr), DkVal::I32(*len)], 0)?? {
+                DkVal::I64(raw) => crate::wasm::data::DataSection::decode_symbol_val(raw as u64)?,
+                DkVal::SymObj(n) => n,
+                _ => return None,
+            };
+        if built != name {
+            return None;
+        }
+        cov_mark::hit!(symbol_new_call_executed);
+        self.stack.push(StackVal::HostCallResult(Box::new(
+            SorobanExpr::SymbolLiteral(name),
+        )));
+        self.found_host_calls = true;
+        Some(true)
+    }
+
     /// Lower a `Symbol`-from-linear-memory builder call to the recovered symbol.
     ///
     /// `Call(builder)[result_ptr, str_ptr, str_len]` where `str_ptr`/`str_len` are
@@ -5230,7 +5329,13 @@ impl<'a> LiftContext<'a> {
                     };
                     // Replace the speculatively-emitted Expr(call) with a Let binding,
                     // preventing the call from appearing as both Expr and Let.
-                    if matches!(self.stmts.last(), Some(SorobanStmt::Expr(_))) {
+                    // A symbol literal is a constant, emitted as no statement:
+                    // the statement before it is someone else's (issue #73:
+                    // `Symbol::new(&env, "WorkingBalance")` took the place of
+                    // aqua-rewards's `extend_ttl`).
+                    let is_symbol = matches!(**expr, SorobanExpr::SymbolLiteral(_));
+                    if matches!(self.stmts.last(), Some(SorobanStmt::Expr(e)) if !is_symbol || e == &**expr)
+                    {
                         *self.stmts.last_mut().unwrap() = let_stmt;
                     } else {
                         // No preceding Expr (e.g., call was in a nested scope), add Let.
@@ -6807,6 +6912,18 @@ impl<'a> LiftContext<'a> {
                             // frame slot that already holds a reconstructed i128
                             // (from a checked-arith composite): return that value
                             // directly instead of inlining the deep unwrap chain.
+                            handled
+                        } else if let Some(handled) =
+                            self.try_lower_sdk_int_encode(*target_idx, &args, num_results)
+                        {
+                            // The SDK's 128-bit `IntoVal`: the value its
+                            // limbs are, or unknown (issue #73).
+                            handled
+                        } else if let Some(handled) =
+                            self.try_lower_symbol_new(*target_idx, &args, num_results)
+                        {
+                            // `Symbol::new(&env, "name")` proven by executing
+                            // the helper on its static string (issue #73).
                             handled
                         } else if let Some(handled) =
                             self.try_lower_symbol_builder(*target_idx, &args)
@@ -9374,6 +9491,7 @@ impl<'a> LiftContext<'a> {
                     // post-loop map value is a ONE-ITERATION artifact (issue
                     // #38 substrate — see `taint_loop_variant_slots`).
                     let loop_pre_wpos = self.slot_write_log.borrow().len();
+                    let loop_pre_stores = self.memory_stores.len();
                     let mut loop_ctx = self.child_context();
                     loop_ctx.loop_carried_locals = carried;
                     loop_ctx.loop_depth += 1;
@@ -9465,35 +9583,78 @@ impl<'a> LiftContext<'a> {
                     // artifacts like any other loop's.
                     let mut copy_extended = false;
                     if let Some(copy_info) = detect_memory_copy_loop(body) {
-                        // Resolve frame_id: find any frame_slot entry at dest_base
-                        // offset that was created by iteration 0's I64Store.
+                        // The frame is the one the loop's base local points
+                        // into, and the copy's offsets are relative to that
+                        // pointer. Any frame that merely has an entry at the
+                        // destination offset is not proof (issue #73:
+                        // xycloans's `transfer_from` arguments were copied
+                        // into another inlined call's frame, and the call
+                        // read this frame's stale slots); an unresolved base
+                        // models nothing.
                         let frame_slots = self.frame_slots.borrow();
-                        let frame_id = frame_slots
-                            .keys()
-                            .find(|(_, off)| *off == copy_info.dest_base)
-                            .map(|(id, _)| *id);
-                        if let Some(fid) = frame_id {
+                        let frame = match self.locals.get(copy_info.base_local as usize) {
+                            Some(StackVal::FrameSlot(id, off)) if off.is_static() => {
+                                Some((*id, off.base))
+                            }
+                            _ => None,
+                        }
+                        .filter(|(id, base)| {
+                            frame_slots.contains_key(&(*id, base + copy_info.dest_base))
+                        });
+                        if let Some((fid, base)) = frame {
+                            let copy_info = MemoryCopyLoopInfo {
+                                src_base: base + copy_info.src_base,
+                                dest_base: base + copy_info.dest_base,
+                                ..copy_info
+                            };
                             let mut new_entries = Vec::new();
                             for iter_offset in
                                 (copy_info.step..copy_info.limit).step_by(copy_info.step as usize)
                             {
                                 let src_key = (fid, copy_info.src_base + iter_offset as i32);
-                                if let Some(val) = frame_slots.get(&src_key)
-                                    && !matches!(
-                                        val,
-                                        StackVal::FrameSlot(..)
-                                            | StackVal::FrameBase(..)
-                                            | StackVal::Unknown
-                                    )
-                                {
-                                    let dest_key = (fid, copy_info.dest_base + iter_offset as i32);
-                                    new_entries.push((dest_key, val.clone()));
-                                }
+                                let dest_key = (fid, copy_info.dest_base + iter_offset as i32);
+                                // A copy of an unknown word is unknown: the
+                                // destination's old value must not survive.
+                                let val = match frame_slots.get(&src_key) {
+                                    Some(val)
+                                        if !matches!(
+                                            val,
+                                            StackVal::FrameSlot(..)
+                                                | StackVal::FrameBase(..)
+                                                | StackVal::Unknown
+                                        ) =>
+                                    {
+                                        val.clone()
+                                    }
+                                    _ => StackVal::Unknown,
+                                };
+                                new_entries.push((dest_key, val));
                             }
                             drop(frame_slots);
                             let mut frame_slots = self.frame_slots.borrow_mut();
                             for (key, val) in new_entries {
                                 frame_slots.insert(key, val);
+                            }
+                            // The stores the one simulated iteration recorded
+                            // are its first word only: replace them with every
+                            // copied word, in address order, so a buffer built
+                            // from the most recent stores reads the copy
+                            // (issue #73: xycloans's `transfer_from` read its
+                            // first argument from the copy and the rest from
+                            // the source, one slot off).
+                            let words: Vec<MemoryStore> = (0..copy_info.limit)
+                                .step_by(copy_info.step as usize)
+                                .map(|o| MemoryStore {
+                                    offset: (copy_info.dest_base + o as i32) as u32,
+                                    value: frame_slots
+                                        .get(&(fid, copy_info.dest_base + o as i32))
+                                        .cloned()
+                                        .unwrap_or(StackVal::Unknown),
+                                })
+                                .collect();
+                            if loop_pre_stores <= self.memory_stores.len() {
+                                self.memory_stores.truncate(loop_pre_stores);
+                                self.memory_stores.extend(words);
                             }
                             copy_extended = true;
                         }
@@ -12620,7 +12781,6 @@ impl<'a> LiftContext<'a> {
         if indices.len() < count {
             return None;
         }
-
         // Remove selected stores from memory_stores (in reverse index order
         // so that earlier indices remain valid after each removal).
         indices.sort();
@@ -15403,6 +15563,10 @@ enum SdkHelper {
     /// `(lo << 8) | 10` when `hi == 0 && lo < 2^56`, else
     /// `obj_from_u128_pieces(hi, lo)`.
     U128Encode,
+    /// `(lo: i64, hi: i64) -> Val`: `i128`'s `IntoVal` — the small encoding
+    /// `(lo << 8) | 11` when the value fits 56 signed bits, else
+    /// `obj_from_i128_pieces(hi, lo)`. Either way, the `i128` `hi:lo`.
+    I128Encode,
     /// `(out, v)`: `u64::try_from_val` — tag 6 `v >> 8`, tag 64
     /// `obj_to_u64(v)`, else an error; `out = [disc, value]`.
     U64Decode,
@@ -15416,6 +15580,7 @@ enum SdkHelper {
 const SDK_HELPER_MAX_BODY: usize = 64;
 
 const SDK_U128_INTO_VAL_SHAPE: &str = include_str!("known_shapes/soroban_sdk_u128_into_val.txt");
+const SDK_I128_INTO_VAL_SHAPE: &str = include_str!("known_shapes/soroban_sdk_i128_into_val.txt");
 const SDK_U64_TRY_FROM_VAL_SHAPE: &str =
     include_str!("known_shapes/soroban_sdk_u64_try_from_val.txt");
 const SDK_I128_TRY_FROM_VAL_SHAPE: &str =
@@ -15445,6 +15610,8 @@ fn sdk_helper_kind(module: &WasmModule, func_idx: u32) -> Option<SdkHelper> {
     let is = |known: &str| shape == known.replace('\r', "");
     if is(SDK_U128_INTO_VAL_SHAPE) {
         Some(SdkHelper::U128Encode)
+    } else if is(SDK_I128_INTO_VAL_SHAPE) {
+        Some(SdkHelper::I128Encode)
     } else if is(SDK_U64_TRY_FROM_VAL_SHAPE) {
         Some(SdkHelper::U64Decode)
     } else if is(SDK_I128_TRY_FROM_VAL_SHAPE) {
@@ -17990,6 +18157,11 @@ struct DkLimits {
     call_depth: u32,
     /// Whether a called function may contain a loop.
     loops_in_calls: bool,
+    /// Interpret `Symbol` builders instead of reading their name from the
+    /// static `(ptr, len)` they are given, with the host's
+    /// `symbol_new_from_linear_memory` modeled exactly: proves by execution
+    /// that a helper builds the symbol of its string.
+    execute_builders: bool,
 }
 
 impl DkLimits {
@@ -17998,6 +18170,7 @@ impl DkLimits {
         steps: DK_MAX_STEPS,
         call_depth: DK_MAX_CALL_DEPTH,
         loops_in_calls: false,
+        execute_builders: false,
     };
     /// [`Self::STANDARD`], with loops anywhere: a protocol helper that
     /// zero-fills its decode buffer in a concrete loop (issue #73:
@@ -18006,6 +18179,7 @@ impl DkLimits {
         steps: DK_MAX_STEPS,
         call_depth: DK_MAX_CALL_DEPTH,
         loops_in_calls: true,
+        execute_builders: false,
     };
     /// Executing a pure arithmetic helper to prove what it computes (issue
     /// #74: a recursive 128-bit square root, a Newton loop at its base).
@@ -18013,6 +18187,15 @@ impl DkLimits {
         steps: 200_000,
         call_depth: 80,
         loops_in_calls: true,
+        execute_builders: false,
+    };
+    /// Executing a `Symbol` builder over its static string (issue #73:
+    /// xycloans calls `transfer_from`, a name too long for a small symbol).
+    const SYMBOL: DkLimits = DkLimits {
+        steps: 20_000,
+        call_depth: DK_MAX_CALL_DEPTH,
+        loops_in_calls: true,
+        execute_builders: true,
     };
 }
 
@@ -18221,6 +18404,8 @@ impl DkEval<'_> {
             return None;
         }
         match kind {
+            // Not modeled here: interpreted as before it was known.
+            SdkHelper::I128Encode => None,
             SdkHelper::U128Encode => {
                 let (DkVal::Sym(lo), DkVal::Sym(hi)) = (&stack[n - 2], &stack[n - 1]) else {
                     return None;
@@ -18554,6 +18739,31 @@ impl DkEval<'_> {
                 stack.push(DkVal::VecVal(elems));
                 return Some(());
             }
+            // `symbol_new_from_linear_memory(U32Val(ptr), U32Val(len))` over
+            // static data: the host builds the symbol of those bytes and
+            // traps on any byte outside `[a-zA-Z0-9_]`, so a valid name is
+            // exactly its result.
+            if self.proto.is_none()
+                && self.limits.execute_builders
+                && hf.module == HostModule::Buf
+                && hf.name == "symbol_new_from_linear_memory"
+            {
+                let len = dk_i64(&stack.pop()?)?;
+                let ptr = dk_i64(&stack.pop()?)?;
+                if len & 0xFF != 4 || ptr & 0xFF != 4 {
+                    return None;
+                }
+                let (ptr, len) = ((ptr as u64 >> 32) as u32, (len as u64 >> 32) as u32);
+                if ptr <= 1024 || len == 0 || len > 32 {
+                    return None;
+                }
+                let name = self.module.data_sections.read_string(ptr, len)?;
+                if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    return None;
+                }
+                stack.push(DkVal::SymObj(name));
+                return Some(());
+            }
             // Outside protocol mode any other host import is out of model.
             self.proto.as_ref()?;
             let (hm, name) = (hf.module, hf.name.clone());
@@ -18577,6 +18787,7 @@ impl DkEval<'_> {
         let args = stack.split_off(stack.len() - n);
 
         if summarizable
+            && !self.limits.execute_builders
             && ft.params.as_slice() == [WasmType::I32, WasmType::I32]
             && ft.results.as_slice() == [WasmType::I64]
         {
@@ -18643,6 +18854,7 @@ impl DkEval<'_> {
         // discriminant at `out+0`, the symbol Val at `out+8`; the symbol
         // name comes from real static data under the same alnum gates.
         if summarizable
+            && !self.limits.execute_builders
             && ft.params.as_slice() == [WasmType::I32, WasmType::I32, WasmType::I32]
             && ft.results.is_empty()
             && is_symbol_from_lm_builder(self.module, target)
@@ -23926,6 +24138,8 @@ fn collect_instrs<'a>(
 
 /// Information about a detected memory copy loop.
 struct MemoryCopyLoopInfo {
+    /// The local holding the frame pointer both offsets are relative to.
+    base_local: u32,
     src_base: i32,
     dest_base: i32,
     limit: u32,
@@ -24054,7 +24268,7 @@ fn detect_memory_copy_loop(
         }
     }
 
-    let _base_local = base_local?;
+    let base_local = base_local?;
     if add_constants.len() < 2 {
         return None;
     }
@@ -24078,6 +24292,7 @@ fn detect_memory_copy_loop(
     // created (from iteration 0's I64Store).
 
     Some(MemoryCopyLoopInfo {
+        base_local,
         src_base: src_add,
         dest_base: dest_add,
         limit,
@@ -36317,6 +36532,13 @@ mod tests {
         assert_eq!(sdk_helper_kind(&m, 40), Some(SdkHelper::U128Encode));
         assert_eq!(sdk_helper_kind(&m, 26), Some(SdkHelper::U64Decode));
         assert_eq!(sdk_helper_kind(&m, 52), Some(SdkHelper::I128Decode));
+        // xycloans's build carries `i128`'s encoder and decoder.
+        let x = WasmModule::parse(include_bytes!(
+            "../../../../benchmark-data/mainnet/xycloans-CBV4OSTR.wasm"
+        ))
+        .expect("module parses");
+        assert_eq!(sdk_helper_kind(&x, 22), Some(SdkHelper::I128Encode));
+        assert_eq!(sdk_helper_kind(&x, 19), Some(SdkHelper::I128Decode));
         // `u64`'s encoder (func 25) and the asset index read are not.
         assert_eq!(sdk_helper_kind(&m, 25), None);
         assert_eq!(sdk_helper_kind(&m, 47), None);

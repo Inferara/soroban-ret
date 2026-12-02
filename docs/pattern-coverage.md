@@ -278,8 +278,9 @@ every mainnet corpus contract and `cargo check`s the result for
 lifter emitted: output that *looks* like code but does not type-check. The
 metric is "wrong output", not "incomplete output".
 
-Current status: **251 hard errors across 24 contracts** (ceiling 251), with
-**2 contracts compiling cleanly** — `digicus` and `unknown-oracle`.
+Current status: **250 hard errors across 24 contracts** (ceiling 250), with
+**3 contracts compiling cleanly** — `digicus`, `unknown-oracle` and
+`xycloans`.
 Down from 1042 at the start of the v0.0.4 cycle, and up from 303: the
 equivalence gate showed that `fxdao-oracle` and `soroswap-CA4HEQTL` compiled
 cleanly only because function bodies had been silently truncated; with the
@@ -326,7 +327,14 @@ index, proven by executing the helper. The step to 255 did the same for
 step to 251 rebuilt `prices` / `prices_by_source`, the walk back through
 the price history: the loop leaves itself from two places to one join, so
 the restructure pass keeps it whole and the lifter follows each path through
-its body, with the values it carries as `let mut` variables. Every
+its body, with the values it carries as `let mut` variables. The step to
+250 made xycloans compile: `transfer_from` is a `Symbol::new` proven by
+executing the SDK's builder on its static string, the arguments copied into
+a call's buffer are read from the copy, and the SDK's `i128` encoder yields
+the value its limbs make up or a hole (it had returned `11`, the encoding of
+a leftover `0`). The equivalence gate then ran xycloans for the first time
+and found 491 divergences the compile error had hidden; they are counted
+against a ceiling of its own. Every
 intermediate *rise* in
 this ratchet has been an audited, deliberate unmask (fixing a type error
 un-suppresses pre-existing brokenness rustc's error recovery was hiding); see
@@ -349,14 +357,21 @@ authorization enforced and once with it mocked, and compares the outcomes (lower
 decompiler correctness limitation; the gate is a ratchet on the divergence
 count, like the corpus-soundness gate.
 
-Current baseline: **147 of 149 functions / 3724 cases executed; 63 contracts
-checked (39 fixtures + all 24 mainnet corpus), 0 errored, 0 divergences**
-(ceiling 0). Of those cases, 2806 match (75.3 %), 1298 of them on a returned
-value; **918 cases in 12 functions reach a `todo!()` hole** and are counted as
-unverified, neither a match nor a divergence (the recompiled contract fails
-with a reserved error code at a hole, so a hole is told apart from wrong code).
-The match rate fell from 83.1 % because three event-publishing functions
-became holes (see below); no case diverges.
+Current baseline: **166 of 169 functions / 5580 cases executed; 66
+contracts checked (42 fixtures + all 24 mainnet corpus), 0 errored, 0
+divergences** (ceiling 0) **outside xycloans**, whose **491** diverging
+cases count against a ceiling of its own (`KNOWN_DIVERGENT_CONTRACTS`; the
+gate fails if a listed contract is not executed). Of those cases, 3824 match
+(68.5 %), 1604 of them on a returned value; **1265 cases in 17 functions
+reach a `todo!()` hole** and are counted as unverified, neither a match nor
+a divergence (the recompiled contract fails with a reserved error code at a
+hole, so a hole is told apart from wrong code). Three corpus contracts
+recompile and run: `digicus`, `unknown-oracle` and, since issue #73,
+`xycloans`. The match rate fell from 76.1 % when xycloans ran for the first
+time (38.3 % of its 1120 cases match): 378 of its cases lose a guard
+(`amount <= 0`, `balance < amount`), 88 trap in getters that return in the
+original, 16 `initialize` cases return where the original fails, and 5
+`withdraw_matured` cases trap; the compile error had hidden all of them.
 
 A case matches only if the return outcome **and the call's effects** are
 equal: the contract events published, the ledger afterwards (every entry of

@@ -2121,6 +2121,56 @@ fn aqua_rewards_recovers_fallible_getters_by_execution() {
     }
 }
 
+/// Issue #73: xycloans's cross-contract calls carry what its bytecode
+/// passes, or a hole.
+///
+/// - `transfer_from` is longer than a small symbol, so the SDK builds it
+///   with `symbol_new_from_linear_memory`; executing the builder on its
+///   static string proves the name.
+/// - `borrow_erc` builds `exec_op`'s arguments `[self, token_id,
+///   i128(amount), i128(fee)]` in a temporary array and copies it into the
+///   call's buffer; the copy is read in address order (it read `[self, self,
+///   token_id, ..]` before), and the two `i128`s, whose limbs the lift does
+///   not know, are holes (the third read `true`).
+/// - the SDK's `i128` encoder encodes exactly its limbs: `shares` and
+///   `matured` read a balance the lift does not know, and returned `11`,
+///   the encoding of a leftover `0`.
+#[test]
+fn xycloans_calls_carry_their_bytecode_arguments() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/xycloans-CBV4OSTR.wasm");
+    cov_mark::check!(symbol_new_call_executed);
+    let src = decompile(wasm).expect("xycloans should decompile");
+    assert_in_fn(
+        &src,
+        "pub fn borrow(",
+        &[
+            "&Symbol::new(&env, \"transfer_from\"),",
+            "env.current_contract_address().into_val(&env),\n                receiver_id.into_val(&env),\n                env.current_contract_address().into_val(&env),\n                todo!(\"unknown value\"),",
+        ],
+    );
+    assert_in_fn(
+        &src,
+        "pub fn borrow_erc(",
+        &[
+            "self_addr.into_val(&env),\n                token_id.into_val(&env),\n                todo!(\"unknown value\"),\n                todo!(\"unknown value\"),",
+        ],
+    );
+    for sig in ["pub fn shares(", "pub fn matured("] {
+        let start = src.find(sig).unwrap();
+        let end = start + src[start..].find("\n    pub fn ").unwrap();
+        assert!(
+            !src[start..end].contains("\n        11\n"),
+            "{sig} must not return the encoding of a leftover:\n{}",
+            &src[start..end]
+        );
+    }
+    assert!(!src.contains("&267"), "no encoding of a leftover is stored");
+    assert!(
+        !src.contains("true.into_val(&env)"),
+        "no leftover is passed as `true`"
+    );
+}
+
 /// Issue #67 (and the class-A symptom of issue #80): a key-constructor fold
 /// must never claim a storage GETTER. `i32.const <descriptor>; call $getter`
 /// used to fold to the getter's own key, so the storage KEY was rendered
