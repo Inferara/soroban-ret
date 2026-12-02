@@ -680,11 +680,29 @@ fn branches_on_user_bool(seq: &[StructuredBlock], bool_locals: &[u32]) -> bool {
     })
 }
 
+/// True when `seq` reads one of `locals` anywhere, nested constructs included.
+fn reads_local(seq: &[StructuredBlock], locals: &[u32]) -> bool {
+    !locals.is_empty()
+        && seq.iter().any(|b| match b {
+            StructuredBlock::Instruction(WasmInstr::LocalGet(l)) => locals.contains(l),
+            StructuredBlock::Block { body, .. } | StructuredBlock::Loop { body, .. } => {
+                reads_local(body, locals)
+            }
+            StructuredBlock::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => reads_local(then_body, locals) || reads_local(else_body, locals),
+            _ => false,
+        })
+}
+
 /// Rewrite the multi-level branches of a function body (see the module docs).
 ///
-/// Only join regions that call a function `user_call` accepts, or that
-/// branch on a decoded `bool` parameter held in one of `bool_locals`, are
-/// rewritten (the caller passes "a local function that is not a bare trap
+/// Only join regions that call a function `user_call` accepts, that branch
+/// on a decoded `bool` parameter held in one of `bool_locals`, or that read
+/// a limb of a decoded `i128` parameter held in one of `i128_locals` (the
+/// contract's own checks and arithmetic on that argument), are rewritten (the caller passes "a local function that is not a bare trap
 /// helper"): that is user code. The SDK's own inline joins — the small/object split
 /// of a `Val` encode or decode, an integer overflow check — call host
 /// functions or nothing, and the lifter has dedicated handling for them.
@@ -695,6 +713,7 @@ pub fn restructure_regions(
     body: &mut Vec<StructuredBlock>,
     user_call: &dyn Fn(u32) -> bool,
     bool_locals: &[u32],
+    i128_locals: &[u32],
     loop_call: &dyn Fn(u32) -> bool,
 ) -> Outcome {
     let mut out = Outcome::default();
@@ -781,6 +800,7 @@ pub fn restructure_regions(
             }
             if !calls_user_code(rbody, user_call)
                 && !branches_on_user_bool(rbody, bool_locals)
+                && !reads_local(rbody, i128_locals)
                 && !(has_escaping_loop(rbody) && calls_user_code(rbody, loop_call))
             {
                 continue;
@@ -1023,7 +1043,7 @@ mod tests {
             LocalGet(1),
             Drop,
         ]);
-        let o = restructure_regions(&mut body, &|_| true, &[], &|_| false);
+        let o = restructure_regions(&mut body, &|_| true, &[], &[], &|_| false);
         assert_eq!(o.regions, 1, "{o:?}");
         assert!(!has_forward_branch(&body), "{body:#?}");
         assert!(
@@ -1073,14 +1093,47 @@ mod tests {
             ])
         };
         let mut body = diamond();
-        let o = restructure_regions(&mut body, &|_| false, &[5], &|_| false);
+        let o = restructure_regions(&mut body, &|_| false, &[5], &[], &|_| false);
         assert_eq!(o.regions, 1, "{o:?}");
         assert!(!has_forward_branch(&body), "{body:#?}");
         let mut body = diamond();
-        let o = restructure_regions(&mut body, &|_| false, &[7], &|_| false);
+        let o = restructure_regions(&mut body, &|_| false, &[7], &[], &|_| false);
         assert_eq!(o.regions, 0, "{o:?}");
         let mut body = diamond();
-        let o = restructure_regions(&mut body, &|_| false, &[], &|_| false);
+        let o = restructure_regions(&mut body, &|_| false, &[], &[], &|_| false);
+        assert_eq!(o.regions, 0, "{o:?}");
+    }
+
+    /// A join region that reads a decoded `i128` argument's limb local is the
+    /// contract's own code on that argument (issue #73: xycloans's `amount`
+    /// guard); one that does not read it keeps its shape.
+    #[test]
+    fn region_reading_a_decoded_i128_argument_is_rewritten() {
+        let diamond = || {
+            structurize(&[
+                blk(),
+                blk(),
+                LocalGet(3),
+                I64Eqz,
+                BrIf(0),
+                I32Const(6),
+                LocalSet(4),
+                Br(1),
+                End,
+                Call(2),
+                I32Const(7),
+                LocalSet(4),
+                End,
+                LocalGet(4),
+                Drop,
+            ])
+        };
+        let mut body = diamond();
+        let o = restructure_regions(&mut body, &|_| false, &[], &[3], &|_| false);
+        assert_eq!(o.regions, 1, "{o:?}");
+        assert!(!has_forward_branch(&body), "{body:#?}");
+        let mut body = diamond();
+        let o = restructure_regions(&mut body, &|_| false, &[], &[9], &|_| false);
         assert_eq!(o.regions, 0, "{o:?}");
     }
 
@@ -1111,7 +1164,7 @@ mod tests {
     #[test]
     fn far_guard_outside_user_code_is_left_alone() {
         let mut body = far_guard_without_a_join();
-        let o = restructure_regions(&mut body, &|_| false, &[], &|_| false);
+        let o = restructure_regions(&mut body, &|_| false, &[], &[], &|_| false);
         assert_eq!((o.regions, o.guards), (0, 0), "{o:?}");
         let StructuredBlock::Block { body: outer, .. } = &body[0] else {
             panic!("{body:#?}")
@@ -1132,7 +1185,7 @@ mod tests {
     #[test]
     fn far_guard_in_user_code_without_a_join_runs_the_trap_tail() {
         let mut body = far_guard_without_a_join();
-        let o = restructure_regions(&mut body, &|f| f == 5, &[], &|_| false);
+        let o = restructure_regions(&mut body, &|f| f == 5, &[], &[], &|_| false);
         assert_eq!((o.regions, o.guards), (0, 1), "{o:?}");
         let StructuredBlock::Block { body: outer, .. } = &body[0] else {
             panic!("{body:#?}")
@@ -1194,7 +1247,7 @@ mod tests {
             Unreachable,
         ]);
         // The second join (`br_if 1`) calls no user code and is left alone.
-        let o = restructure_regions(&mut body, &|f| f == 5, &[], &|_| false);
+        let o = restructure_regions(&mut body, &|f| f == 5, &[], &[], &|_| false);
         assert_eq!((o.regions, o.guards), (1, 1), "{o:?}");
         let StructuredBlock::Block { body: outer, .. } = &body[0] else {
             panic!("{body:#?}")
@@ -1253,7 +1306,7 @@ mod tests {
             Call(9),
             Unreachable,
         ]);
-        let o = restructure_regions(&mut body, &|_| true, &[], &|_| false);
+        let o = restructure_regions(&mut body, &|_| true, &[], &[], &|_| false);
         assert_eq!(o.regions, 1, "{o:?}");
         let StructuredBlock::Block { body: outer, .. } = &body[0] else {
             panic!("{body:#?}")
@@ -1351,7 +1404,7 @@ mod tests {
     #[test]
     fn loop_with_one_exit_is_kept_whole_in_a_rewritten_region() {
         let mut body = loop_region(2, false);
-        let o = restructure_regions(&mut body, &|_| false, &[], &|f| f == 50);
+        let o = restructure_regions(&mut body, &|_| false, &[], &[], &|f| f == 50);
         assert_eq!(o.regions, 1, "{o:?}");
         let lb = exact_loop(&body).unwrap_or_else(|| panic!("{body:#?}"));
         let exits: Vec<u32> = lb
@@ -1368,7 +1421,7 @@ mod tests {
         );
         // Not without a call `loop_call` accepts.
         let mut body = loop_region(2, false);
-        let o = restructure_regions(&mut body, &|_| false, &[], &|_| false);
+        let o = restructure_regions(&mut body, &|_| false, &[], &[], &|_| false);
         assert_eq!(o.regions, 0, "{o:?}");
         assert!(exact_loop(&body).is_none());
     }
@@ -1379,7 +1432,7 @@ mod tests {
     fn loop_with_two_exits_or_a_fall_through_refuses() {
         for (exit_b, falls) in [(3, false), (2, true)] {
             let mut body = loop_region(exit_b, falls);
-            let o = restructure_regions(&mut body, &|_| false, &[], &|f| f == 50);
+            let o = restructure_regions(&mut body, &|_| false, &[], &[], &|f| f == 50);
             assert_eq!(o.regions, 0, "{exit_b} {falls}: {o:?}");
             assert!(o.refused.contains(&Refusal::EscapingLoop), "{o:?}");
             assert!(exact_loop(&body).is_none());
@@ -1400,7 +1453,7 @@ mod tests {
             Call(4),
             End,
         ]);
-        let o = restructure_regions(&mut body, &|f| f >= 10, &[], &|_| false);
+        let o = restructure_regions(&mut body, &|f| f >= 10, &[], &[], &|_| false);
         assert_eq!(o.regions, 0, "{o:?}");
     }
 
@@ -1408,7 +1461,7 @@ mod tests {
     #[test]
     fn top_level_br_if_is_left_alone() {
         let mut body = structurize(&[blk(), LocalGet(0), BrIf(0), I32Const(1), Drop, End]);
-        let o = restructure_regions(&mut body, &|_| true, &[], &|_| false);
+        let o = restructure_regions(&mut body, &|_| true, &[], &[], &|_| false);
         assert_eq!(o.regions, 0);
         assert!(has_forward_branch(&body));
     }
@@ -1433,7 +1486,7 @@ mod tests {
             Drop,
         ]);
         let before = format!("{body:?}");
-        let o = restructure_regions(&mut body, &|_| true, &[], &|_| false);
+        let o = restructure_regions(&mut body, &|_| true, &[], &[], &|_| false);
         assert_eq!(
             (o.regions, o.refused.clone()),
             (0, vec![Refusal::ValueBlock]),
@@ -1460,7 +1513,7 @@ mod tests {
             LocalGet(1),
             Drop,
         ]);
-        let o = restructure_regions(&mut body, &|_| true, &[], &|_| false);
+        let o = restructure_regions(&mut body, &|_| true, &[], &[], &|_| false);
         assert_eq!(o.refused, vec![Refusal::BrTable]);
     }
 }

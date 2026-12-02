@@ -207,7 +207,7 @@ functions, or more decompilation artifacts). Improvements pass; an intentional
 change refreshes the baseline (`scripts/rebuild-benchmark-baseline.sh`). Runs in
 the default `cargo test`.
 
-The headline restoration figure this produces — **87.8 %**
+The headline restoration figure this produces — **88.1 %**
 (`benchmark-data/baseline.json` → `overall_restoration`) — is the equal-weight
 mean of per-contract `restoration_pct` across the 24 corpus contracts. It is
 **correctness-blind**: it grades how much of each function lifted to concrete
@@ -333,8 +333,9 @@ executing the SDK's builder on its static string, the arguments copied into
 a call's buffer are read from the copy, and the SDK's `i128` encoder yields
 the value its limbs make up or a hole (it had returned `11`, the encoding of
 a leftover `0`). The equivalence gate then ran xycloans for the first time
-and found 491 divergences the compile error had hidden; they are counted
-against a ceiling of its own. Every
+and found 491 divergences the compile error had hidden; the next change
+fixed all of them (its `i128` getters, decoded `i128` arguments and
+table-returned errors), with the ratchet unchanged at 250. Every
 intermediate *rise* in
 this ratchet has been an audited, deliberate unmask (fixing a type error
 un-suppresses pre-existing brokenness rustc's error recovery was hiding); see
@@ -359,19 +360,21 @@ count, like the corpus-soundness gate.
 
 Current baseline: **166 of 169 functions / 5580 cases executed; 66
 contracts checked (42 fixtures + all 24 mainnet corpus), 0 errored, 0
-divergences** (ceiling 0) **outside xycloans**, whose **491** diverging
-cases count against a ceiling of its own (`KNOWN_DIVERGENT_CONTRACTS`; the
-gate fails if a listed contract is not executed). Of those cases, 3824 match
-(68.5 %), 1604 of them on a returned value; **1265 cases in 17 functions
-reach a `todo!()` hole** and are counted as unverified, neither a match nor
+divergences** (ceiling 0). A contract whose divergences first appear when
+it starts compiling can be given a ceiling of its own
+(`KNOWN_DIVERGENT_CONTRACTS`; the gate fails if a listed contract is not
+executed); none is listed. Of those cases, 4443 match (79.6 %), 1668 of
+them on a returned value; **1137 cases in 17 functions reach a `todo!()`
+hole** and are counted as unverified, neither a match nor
 a divergence (the recompiled contract fails with a reserved error code at a
 hole, so a hole is told apart from wrong code). Three corpus contracts
 recompile and run: `digicus`, `unknown-oracle` and, since issue #73,
-`xycloans`. The match rate fell from 76.1 % when xycloans ran for the first
-time (38.3 % of its 1120 cases match): 378 of its cases lose a guard
-(`amount <= 0`, `balance < amount`), 88 trap in getters that return in the
-original, 16 `initialize` cases return where the original fails, and 5
-`withdraw_matured` cases trap; the compile error had hidden all of them.
+`xycloans`. When xycloans ran for the first time, 38.3 % of its 1120 cases
+matched and 491 diverged: 378 lost a guard (`amount <= 0`,
+`balance < amount`), 88 trapped in getters that return in the original, 16
+`initialize` cases returned where the original fails, and 5
+`withdraw_matured` cases trapped; the compile error had hidden all of them.
+All 491 are fixed: 1048 of its cases match (93.6 %) and 72 reach a hole.
 
 A case matches only if the return outcome **and the call's effects** are
 equal: the contract events published, the ledger afterwards (every entry of

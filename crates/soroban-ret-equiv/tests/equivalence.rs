@@ -99,18 +99,14 @@ const DIVERGENCE_CEILING: usize = 0;
 /// is a ratchet like the global one: lower it as the divergences are fixed,
 /// and remove the entry at 0. A divergence in any other contract still fails.
 ///
-/// - `xycloans-CBV4OSTR`, 491 (issue #73, the change that made it compile:
-///   `Symbol::new` of `transfer_from`, the copied `exec_op` arguments, the
-///   SDK `i128` encoder). 378 cases lose a guard (`amount <= 0` → error 6 in
-///   `deposit` / `withdraw` / `borrow` / `borrow_erc`; `balance < amount` →
-///   error 2 in `withdraw`), 88 trap where the original returns
-///   (`shares`, `matured`, `update_fee_rewards`), 16 `initialize` cases
-///   return where the original fails with error 0, and 5 `withdraw_matured`
-///   cases trap instead of failing with error 3. The causes: the decoded
-///   `i128` amounts and the balance and supply getters are not recovered,
-///   and a guard whose condition is unknown is dropped instead of kept as a
-///   hole.
-const KNOWN_DIVERGENT_CONTRACTS: &[(&str, usize)] = &[("xycloans-CBV4OSTR", 491)];
+/// None at present. `xycloans-CBV4OSTR` was listed at 491 (issue #73: the
+/// change that made it compile exposed 378 cases that lost an `amount <= 0`
+/// or `balance < amount` guard, 88 that trapped where its `i128` getters
+/// read `0`, 16 `initialize` cases that returned where the original fails
+/// with `AlreadyInitialized`, and 5 `withdraw_matured` cases that trapped);
+/// it was removed at 0 once its decoded `i128` arguments, its defaulting
+/// getters and its table-returned errors were recovered.
+const KNOWN_DIVERGENT_CONTRACTS: &[(&str, usize)] = &[];
 
 /// Minimum functions differentially executed. Guards against silent coverage
 /// collapse (a change that stops recompilation or signature recovery).
@@ -143,7 +139,13 @@ const EXECUTED_FN_FLOOR: usize = 140;
 /// executed for the first time; 200 of its cases reach a hole in `borrow`,
 /// `borrow_erc` (the decoded `i128` amount and the fee they pass on) and
 /// `matured` (the balance it returns).
-const HOLE_CASE_CEILING: usize = 1265;
+///
+/// 1137 at issue #73's xycloans getter fix, down from 1265: `matured`
+/// returns its balance and `borrow` / `borrow_erc` pass the decoded amount,
+/// so xycloans's holes fall from 200 cases to 72, now in `deposit`,
+/// `update_fee_rewards` and `withdraw_matured` (the fee arithmetic on a
+/// balance read the lift does not bind), which run further than before.
+const HOLE_CASE_CEILING: usize = 1137;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -166,6 +168,7 @@ const HOLE_CASE_CEILING: usize = 1265;
 ///
 /// 17 at issue #73's xycloans fix, up from 14: three xycloans functions (see
 /// [`HOLE_CASE_CEILING`]).
+/// Still 17 after the getter fix: xycloans's three are different ones.
 const HOLE_FN_CEILING: usize = 17;
 
 /// Minimum executed functions with at least one case where both sides

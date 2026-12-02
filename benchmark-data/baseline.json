@@ -1,6 +1,6 @@
 {
   "corpus": "benchmark-data/mainnet",
-  "overall_restoration": 87.9,
+  "overall_restoration": 88.1,
   "contracts": [
     {
       "file": "aqua-amm-CBQDHNBF.wasm",
@@ -269,12 +269,12 @@
     {
       "file": "xycloans-CBV4OSTR.wasm",
       "entity": "XycLoans",
-      "restoration_pct": 93.6,
+      "restoration_pct": 97.3,
       "spec_functions": 9,
-      "fn_clean": 2,
-      "fn_partial": 5,
-      "fn_logic_lost": 2,
-      "artifacts_total": 17,
+      "fn_clean": 3,
+      "fn_partial": 6,
+      "fn_logic_lost": 0,
+      "artifacts_total": 13,
       "wasm_size": 11188,
       "error": null
     },
