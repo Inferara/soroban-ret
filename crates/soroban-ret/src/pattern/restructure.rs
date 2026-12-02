@@ -462,14 +462,14 @@ impl Builder {
                     );
                 }
                 StructuredBlock::Instruction(_) => instrs.push(item.clone()),
-                // `block { loop }` whose loop leaves only to the end of that
-                // block (rustc's counted loop, issue #73): control enters
-                // at the top and always leaves at the end, so it is one
-                // instruction, like a loop that does not leave at all.
+                // rustc's counted copy, `block { loop }` (issue #73): it
+                // only copies memory and leaves only to the end of its
+                // block, so it is one instruction, like a loop that does
+                // not leave at all.
                 StructuredBlock::Block {
                     block_type: BlockType::Empty,
                     body,
-                } if leaves_only_to_its_block(body) => {
+                } if is_counted_copy(body) => {
                     cov_mark::hit!(block_loop_kept_whole);
                     instrs.push(item.clone());
                 }
@@ -623,14 +623,60 @@ fn single_exit_loop(item: &StructuredBlock) -> Option<StructuredBlock> {
     })
 }
 
-/// `block { loop }` whose loop branches out only to the end of that block.
-fn leaves_only_to_its_block(block_body: &[StructuredBlock]) -> bool {
+/// `block { loop }` that is rustc's counted copy, and nothing else:
+///
+/// ```text
+/// block
+///   loop
+///     local.get c; i32.const L; i32.eq; br_if 1   ;; the only exit
+///     S                                           ;; loads and stores only
+///     local.get c; i32.const step; i32.add; local.set c
+///     br 0
+///   end
+/// end
+/// ```
+///
+/// `S` has no control flow, calls or local writes, so the loop leaves only
+/// to the end of the block and its only effects are the memory it copies.
+/// A loop that calls the host, or that branches, stays on the exact path.
+fn is_counted_copy(block_body: &[StructuredBlock]) -> bool {
+    use StructuredBlock::Instruction as I;
+    use WasmInstr as W;
     let [StructuredBlock::Loop { body, .. }] = block_body else {
         return false;
     };
-    let mut escapes = Vec::new();
-    loop_escapes(body, 0, &mut escapes);
-    escapes == [0]
+    let [
+        I(W::LocalGet(c)),
+        I(W::I32Const(_)),
+        I(W::I32Eq),
+        I(W::BrIf(1)),
+        straight @ ..,
+        I(W::LocalGet(c2)),
+        I(W::I32Const(step)),
+        I(W::I32Add),
+        I(W::LocalSet(c3)),
+        I(W::Br(0)),
+    ] = body.as_slice()
+    else {
+        return false;
+    };
+    if c != c2 || c != c3 || *step <= 0 {
+        return false;
+    }
+    let mut loads = false;
+    let mut stores = false;
+    for blk in straight {
+        let I(ins) = blk else {
+            return false;
+        };
+        match ins {
+            W::LocalGet(_) | W::I32Const(_) | W::I32Add => {}
+            W::I64Load(_) | W::I32Load(_) => loads = true,
+            W::I64Store(_) | W::I32Store(_) => stores = true,
+            _ => return false,
+        }
+    }
+    loads && stores
 }
 
 /// Outer labels (0 = innermost outside the loop) that a branch inside a loop
@@ -1413,43 +1459,21 @@ mod tests {
     /// xycloans's copied `exec_op` arguments one slot off).
     #[test]
     fn counted_copy_in_a_region_is_kept_whole() {
-        let lp = WasmInstr::Loop {
-            block_type: BlockType::Empty,
+        // `body`: what runs between the exit test and the counter step.
+        let region = |body: &[WasmInstr]| {
+            let lp = WasmInstr::Loop {
+                block_type: BlockType::Empty,
+            };
+            let mut code = vec![blk(), blk(), LocalGet(3), I64Eqz, BrIf(0)];
+            code.extend([I32Const(6), LocalSet(4), Br(1), End]);
+            code.extend([I32Const(0), LocalSet(7), blk(), lp]);
+            code.extend([LocalGet(7), I32Const(16), I32Eq, BrIf(1)]);
+            code.extend_from_slice(body);
+            code.extend([LocalGet(7), I32Const(8), I32Add, LocalSet(7), Br(0)]);
+            code.extend([End, End, Call(2), I32Const(7), LocalSet(4), End]);
+            code.extend([LocalGet(4), Drop]);
+            structurize(&code)
         };
-        let mut body = structurize(&[
-            blk(),
-            blk(),
-            LocalGet(3),
-            I64Eqz,
-            BrIf(0),
-            I32Const(6),
-            LocalSet(4),
-            Br(1),
-            End,
-            I32Const(0),
-            LocalSet(7),
-            blk(),
-            lp,
-            LocalGet(7),
-            I32Const(16),
-            I32Eq,
-            BrIf(1),
-            LocalGet(7),
-            I32Const(8),
-            I32Add,
-            LocalSet(7),
-            Br(0),
-            End,
-            End,
-            Call(2),
-            I32Const(7),
-            LocalSet(4),
-            End,
-            LocalGet(4),
-            Drop,
-        ]);
-        let o = restructure_regions(&mut body, &|_| false, &[], &[3], &|_| false);
-        assert_eq!(o.regions, 1, "{o:?}");
         fn has_exact_loop(seq: &[StructuredBlock]) -> bool {
             seq.iter().any(|b| match b {
                 StructuredBlock::Block { block_type, body } => {
@@ -1464,7 +1488,30 @@ mod tests {
                 _ => false,
             })
         }
+        let copy = [
+            LocalGet(5),
+            I32Const(48),
+            I32Add,
+            LocalGet(7),
+            I32Add,
+            LocalGet(5),
+            I32Const(16),
+            I32Add,
+            LocalGet(7),
+            I32Add,
+            I64Load(0),
+            I64Store(0),
+        ];
+        let mut body = region(&copy);
+        let o = restructure_regions(&mut body, &|_| false, &[], &[3], &|_| false);
+        assert_eq!(o.regions, 1, "{o:?}");
         assert!(!has_exact_loop(&body), "{body:#?}");
+        // A loop that calls the host each time round is no copy: it stays a
+        // loop the exact path lifts, its counter carried (greptile P1).
+        let mut body = region(&[Call(9), Drop]);
+        let o = restructure_regions(&mut body, &|_| false, &[], &[3], &|_| false);
+        assert_eq!(o.regions, 1, "{o:?}");
+        assert!(has_exact_loop(&body), "{body:#?}");
     }
 
     /// A join region that reads a decoded `i128` argument's limb local is the
