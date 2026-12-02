@@ -108,6 +108,18 @@ const DIVERGENCE_CEILING: usize = 0;
 /// getters and its table-returned errors were recovered.
 const KNOWN_DIVERGENT_CONTRACTS: &[(&str, usize)] = &[];
 
+/// Corpus contracts whose output recompiles today and must be executed when
+/// selected. A corpus contract that stops recompiling goes to the
+/// `not_recompilable` bucket, which is not a failure, and a targeted run
+/// (`SOROBAN_RET_EQUIV_ONLY`) skips the coverage floors that would otherwise
+/// notice; without this list such a run would pass without comparing
+/// anything. The fixtures are held to compiling by the compile-back gate.
+const MUST_EXECUTE_CONTRACTS: &[&str] = &[
+    "digicus-CCZLARB4",
+    "unknown-oracle-CAWGFKEL",
+    "xycloans-CBV4OSTR",
+];
+
 /// Minimum functions differentially executed. Guards against silent coverage
 /// collapse (a change that stops recompilation or signature recovery).
 /// Measured 147 of the 149 functions in the contracts that recompile (the
@@ -253,6 +265,7 @@ fn equivalence_within_ceiling() {
     let mut divergences = Vec::new();
     // (contract, divergences, its ceiling) for [`KNOWN_DIVERGENT_CONTRACTS`].
     let mut known_divergences: Vec<(String, usize, usize)> = Vec::new();
+    let mut executed: Vec<String> = Vec::new();
     let mut not_recompilable = Vec::new();
     let mut errored = Vec::new();
     let mut skipped_total = 0usize;
@@ -282,6 +295,7 @@ fn equivalence_within_ceiling() {
             std::panic::catch_unwind(AssertUnwindSafe(|| check_equivalence_with(&wasm, &options)));
         match result {
             Ok(Ok(rep)) => {
+                executed.push(name.clone());
                 exec_fns += rep.executed_fns;
                 exec_cases += rep.executed_cases;
                 matched += rep.matched_cases;
@@ -520,15 +534,22 @@ fn equivalence_within_ceiling() {
     // A listed contract must have run: if it stopped recompiling (or
     // errored), its ceiling would go unchecked and its functions' checks
     // would disappear with the gate still green.
-    for (listed, _) in KNOWN_DIVERGENT_CONTRACTS {
-        let selected = targets.iter().any(|(name, _)| name == listed)
-            && only
-                .as_ref()
-                .is_none_or(|o| o.split(',').any(|part| listed.contains(part)));
+    let listed = KNOWN_DIVERGENT_CONTRACTS
+        .iter()
+        .map(|(c, _)| *c)
+        .chain(MUST_EXECUTE_CONTRACTS.iter().copied());
+    for listed in listed {
         assert!(
-            !selected || known_divergences.iter().any(|(name, _, _)| name == listed),
-            "{listed} is in KNOWN_DIVERGENT_CONTRACTS but was not executed: its \
-             divergence ceiling and its functions' checks would go unchecked"
+            targets.iter().any(|(name, _)| name == listed),
+            "{listed} is listed in the equivalence gate but is not a target"
+        );
+        let selected = only
+            .as_ref()
+            .is_none_or(|o| o.split(',').any(|part| listed.contains(part)));
+        assert!(
+            !selected || executed.iter().any(|name| name == listed),
+            "{listed} was not executed (it no longer recompiles, or errored): its \
+             functions' checks would go unchecked"
         );
     }
     for (name, n, ceiling) in &known_divergences {

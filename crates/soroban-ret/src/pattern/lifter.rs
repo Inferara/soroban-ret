@@ -2464,7 +2464,11 @@ impl<'a> LiftContext<'a> {
                 args,
             }))
         };
-        let value = on("unwrap_or", vec![SorobanExpr::I128Literal(0)]);
+        // The helper leaves the payload cells unwritten when the key is
+        // absent: only a read under the discriminant is proven. Unwrapping
+        // keeps that read and traps where the original would read stale
+        // bytes, instead of inventing a value for them.
+        let value = on("unwrap", Vec::new());
         let mut slots = self.frame_slots.borrow_mut();
         slots.insert((id, base), on("is_some", Vec::new()));
         for (off, hi) in [(8, false), (16, true)] {
