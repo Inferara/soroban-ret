@@ -108,7 +108,8 @@ pub struct EquivReport {
     pub executed_fns: usize,
     /// Each function that could not be executed, and why.
     pub skipped_fns: Vec<SkippedFn>,
-    /// Total (function, input-vector, [`AuthMode`]) cases invoked.
+    /// Total (function, input-vector, [`AuthMode`]) cases invoked, plus one
+    /// for registering a constructor that takes arguments.
     pub executed_cases: usize,
     /// Cases where original and recompiled produced the same outcome.
     pub matched_cases: usize,
@@ -681,9 +682,12 @@ pub fn check_equivalence_with(
                 wasm: callee,
             }];
             let callees: &[Callee<'_>] = if with_callee { &callees } else { &[] };
+            // Registering with arguments is one compared case, counted
+            // like a call: a match, a hole, or a divergence.
             if !ctor_args.is_empty() {
+                report.executed_cases += 1;
                 match World::register(&recompiled, &ctor_args, callees) {
-                    Ok(_) => {}
+                    Ok(_) => report.matched_cases += 1,
                     // The recompiled constructor stopped at a hole: an
                     // unrecovered value, unverified rather than wrong.
                     Err(why) if is_hole_failure(&why) => {
