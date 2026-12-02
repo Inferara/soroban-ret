@@ -1,6 +1,6 @@
 {
   "corpus": "benchmark-data/mainnet",
-  "overall_restoration": 88.0,
+  "overall_restoration": 88.1,
   "contracts": [
     {
       "file": "aqua-amm-CBQDHNBF.wasm",
@@ -173,10 +173,10 @@
     {
       "file": "lightecho-CDOR3QD2.wasm",
       "entity": "Lightecho",
-      "restoration_pct": 91.0,
+      "restoration_pct": 92.5,
       "spec_functions": 23,
-      "fn_clean": 13,
-      "fn_partial": 10,
+      "fn_clean": 15,
+      "fn_partial": 8,
       "fn_logic_lost": 0,
       "artifacts_total": 24,
       "wasm_size": 15293,

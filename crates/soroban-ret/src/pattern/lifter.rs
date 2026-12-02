@@ -2223,6 +2223,439 @@ impl<'a> LiftContext<'a> {
         Some(true)
     }
 
+    /// Lower a call to a helper proven by [`enum_indexed_struct_read`]
+    /// whose enum arguments are the decoded parts of one enum ARGUMENT:
+    ///
+    /// ```text
+    /// let var_i = env.storage().<st>().get::<_, u32>(&<payload>).unwrap();
+    /// let var_s = env.storage().<st>().get::<_, S>(&<key of var_i, args>);
+    /// ```
+    ///
+    /// and the output reads `var_s`: its discriminant `var_s.is_some()`,
+    /// each cell its field of `var_s.unwrap()`. Direct calls only, as
+    /// [`Self::try_lower_enum_keyed_option_getter`].
+    fn try_lower_enum_indexed_struct_read(
+        &mut self,
+        target: u32,
+        args: &[StackVal],
+        num_results: usize,
+    ) -> Option<bool> {
+        if self.inline_depth != 0
+            || num_results != 0
+            || target < self.wasm_module.num_imported_functions
+        {
+            return None;
+        }
+        let Some(StackVal::FrameSlot(id, base)) = args.first() else {
+            return None;
+        };
+        if !base.is_static() {
+            return None;
+        }
+        let exprs: Vec<SorobanExpr> = {
+            let slots = self.frame_slots.borrow();
+            args.iter()
+                .map(|a| stack_val_to_expr(a, self.params, self.registry, Some(&slots)))
+                .collect()
+        };
+        let mark_of = |e: &SorobanExpr, m: &str| match e {
+            SorobanExpr::MethodCall { object, method, .. } if method == m => match &**object {
+                SorobanExpr::Param(p) => Some(p.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let disc = exprs
+            .iter()
+            .position(|e| mark_of(e, ENUM_DISC_MARK).is_some())?;
+        let payload = exprs
+            .iter()
+            .position(|e| mark_of(e, ENUM_PAYLOAD_MARK).is_some())?;
+        let param = mark_of(&exprs[disc], ENUM_DISC_MARK)?;
+        if mark_of(&exprs[payload], ENUM_PAYLOAD_MARK)? != param {
+            return None;
+        }
+        let union_name = absorbed_enum_arg_union(&param)?;
+        let spec = self.registry.unions.get(&union_name)?;
+        let read = enum_indexed_struct_read(
+            self.wasm_module,
+            self.registry,
+            target,
+            spec,
+            disc as u32,
+            payload as u32,
+        );
+        let read = read?;
+        let variants: Vec<String> = spec
+            .cases
+            .iter()
+            .filter_map(|c| match c {
+                stellar_xdr::ScSpecUdtUnionCaseV0::TupleV0(c) => c.name.to_utf8_string().ok(),
+                stellar_xdr::ScSpecUdtUnionCaseV0::VoidV0(_) => None,
+            })
+            .collect();
+        if variants.len() != spec.cases.len() {
+            return None;
+        }
+        let fresh = |ctx: &Self| {
+            let mut ctr = ctx.next_frame_id.borrow_mut();
+            *ctr += 1;
+            PROTO_BINDING_BASE + *ctr
+        };
+        let var_i = fresh(self);
+        let key = self.indexed_key_expr(&read.key, &exprs, var_i)?;
+        let var_s = fresh(self);
+        self.stmts.push(SorobanStmt::Let {
+            name: format!("var_{var_i}"),
+            mutable: false,
+            value: SorobanExpr::CastAs {
+                value: Box::new(SorobanExpr::StorageGet {
+                    storage_type: read.index_st,
+                    key: Box::new(SorobanExpr::EnumPayloadVal {
+                        param,
+                        union_name,
+                        variants,
+                    }),
+                    unwrap: true,
+                    on_missing: None,
+                }),
+                target_type: "u32".to_string(),
+            },
+        });
+        self.stmts.push(SorobanStmt::Let {
+            name: format!("var_{var_s}"),
+            mutable: false,
+            value: SorobanExpr::CastAs {
+                value: Box::new(SorobanExpr::StorageGet {
+                    storage_type: read.st,
+                    key: Box::new(key),
+                    unwrap: false,
+                    on_missing: None,
+                }),
+                target_type: read.struct_name.clone(),
+            },
+        });
+        STRUCT_OPTION_BINDINGS.with(|m| {
+            m.borrow_mut()
+                .insert(var_s, (read.struct_name.clone(), read.cells.clone()))
+        });
+        let unwrapped = SorobanExpr::MethodCall {
+            object: Box::new(SorobanExpr::Local(var_s)),
+            method: "unwrap".to_string(),
+            args: Vec::new(),
+        };
+        let mut slots = self.frame_slots.borrow_mut();
+        slots.insert(
+            (*id, base.base),
+            StackVal::HostCallResult(Box::new(SorobanExpr::MethodCall {
+                object: Box::new(SorobanExpr::Local(var_s)),
+                method: "is_some".to_string(),
+                args: Vec::new(),
+            })),
+        );
+        for (off, field, part) in &read.cells {
+            let value = StackVal::HostCallResult(Box::new(SorobanExpr::FieldAccess {
+                object: Box::new(unwrapped.clone()),
+                field: field.clone(),
+            }));
+            let cell = match part {
+                CellPart::Whole => value,
+                CellPart::I128Lo | CellPart::I128Hi => StackVal::I128Limb {
+                    value: Box::new(value),
+                    hi: *part == CellPart::I128Hi,
+                },
+            };
+            slots.insert((*id, base.base + *off as i32), cell);
+        }
+        drop(slots);
+        self.note_slot_written((*id, base.base));
+        for (off, _, _) in &read.cells {
+            self.note_slot_written((*id, base.base + *off as i32));
+        }
+        self.found_host_calls = true;
+        cov_mark::hit!(enum_indexed_struct_read_lowered);
+        Some(true)
+    }
+
+    /// Render a proven [`KeyTerm`] at a call site: `args` are the call's
+    /// argument expressions, `index` the index read's binding. An argument
+    /// the term widens must be of the unsigned type its WASM width carries
+    /// (a `u32` for `extend_i32_u`, a `u64` for a `u128`'s low half), so the
+    /// Rust cast is the zero-extension the code performs.
+    fn indexed_key_expr(
+        &self,
+        t: &KeyTerm,
+        args: &[SorobanExpr],
+        index: u32,
+    ) -> Option<SorobanExpr> {
+        let cast = |e: SorobanExpr, ty: &str| SorobanExpr::CastAs {
+            value: Box::new(e),
+            target_type: ty.to_string(),
+        };
+        // An argument as the unsigned Rust type `ty` (`u32` / `u64`).
+        let arg = |i: u32, ty: &str| -> Option<SorobanExpr> {
+            match args.get(i as usize)? {
+                SorobanExpr::I32Literal(c) if ty == "u32" => {
+                    Some(SorobanExpr::U32Literal(*c as u32))
+                }
+                SorobanExpr::U32Literal(c) if ty == "u32" => Some(SorobanExpr::U32Literal(*c)),
+                SorobanExpr::I64Literal(c) if ty == "u64" => {
+                    Some(SorobanExpr::U64Literal(*c as u64))
+                }
+                SorobanExpr::U64Literal(c) if ty == "u64" => Some(SorobanExpr::U64Literal(*c)),
+                SorobanExpr::Param(p) => {
+                    let spec = self.params.iter().find(|q| q.name == *p)?;
+                    let want = if ty == "u32" {
+                        ScSpecTypeDef::U32
+                    } else {
+                        ScSpecTypeDef::U64
+                    };
+                    (spec.type_def == want).then(|| SorobanExpr::Param(p.clone()))
+                }
+                _ => None,
+            }
+        };
+        // A `u32`-valued term (the operand of `extend_i32_u`).
+        let u32_term = |t: &KeyTerm| -> Option<SorobanExpr> {
+            match t {
+                KeyTerm::Param(i) => arg(*i, "u32"),
+                KeyTerm::Index => Some(SorobanExpr::Local(index)),
+                _ => None,
+            }
+        };
+        // A `u64`-valued term.
+        let u64_term = |t: &KeyTerm| -> Option<SorobanExpr> {
+            match t {
+                KeyTerm::Param(i) => arg(*i, "u64"),
+                KeyTerm::ExtU(x) => Some(cast(u32_term(x)?, "u64")),
+                KeyTerm::Disjoint(a, b) => {
+                    let (KeyTerm::Shl32(a), KeyTerm::ExtU(b)) = (&**a, &**b) else {
+                        return None;
+                    };
+                    let KeyTerm::ExtU(a) = &**a else {
+                        return None;
+                    };
+                    Some(SorobanExpr::Add(
+                        Box::new(SorobanExpr::Shl(
+                            Box::new(cast(u32_term(a)?, "u64")),
+                            Box::new(SorobanExpr::U32Literal(32)),
+                        )),
+                        Box::new(cast(u32_term(b)?, "u64")),
+                    ))
+                }
+                _ => None,
+            }
+        };
+        let KeyTerm::U128 { hi, lo } = t else {
+            return None;
+        };
+        Some(SorobanExpr::Add(
+            Box::new(SorobanExpr::Shl(
+                Box::new(cast(u64_term(hi)?, "u128")),
+                Box::new(SorobanExpr::U32Literal(64)),
+            )),
+            Box::new(cast(u64_term(lo)?, "u128")),
+        ))
+    }
+
+    /// Lower a call to an SDK `TryFromVal` decoder identified by its exact
+    /// shape ([`sdk_helper_kind`]) on one of the function's own parameters
+    /// whose spec type is the decoded type: the output holds `Ok(param)`.
+    ///
+    /// That is the `#[contractimpl]` wrapper's decode of its argument —
+    /// marshalling, regenerated by the recompiled wrapper, which fails the
+    /// same way on an argument of another type. Walked, the decoder's
+    /// branches ran one after another and the value slot took the error
+    /// constant shifted by the small-value branch (issue #73: lightecho's
+    /// `price` read `timestamp` as `134217736`).
+    fn try_lower_sdk_param_decode(&mut self, target: u32, args: &[StackVal]) -> Option<bool> {
+        let [StackVal::FrameSlot(id, base), StackVal::Param(p)] = args else {
+            return None;
+        };
+        // `u64` only: the walk already reads an `i128` argument's decode
+        // through its own limb machinery (xycloans), which this would
+        // replace.
+        if !base.is_static() || sdk_helper_kind(self.wasm_module, target)? != SdkHelper::U64Decode {
+            return None;
+        }
+        if !self
+            .params
+            .iter()
+            .any(|q| q.name == *p && q.type_def == ScSpecTypeDef::U64)
+        {
+            return None;
+        }
+        let mut slots = self.frame_slots.borrow_mut();
+        slots.insert((*id, base.base), StackVal::I64(0));
+        slots.insert(
+            (*id, base.base + 8),
+            StackVal::HostCallResult(Box::new(SorobanExpr::Param(p.clone()))),
+        );
+        drop(slots);
+        self.note_slot_written((*id, base.base));
+        self.note_slot_written((*id, base.base + 8));
+        cov_mark::hit!(sdk_param_decode_lowered);
+        Some(true)
+    }
+
+    /// Fold the SDK's `Option<S>` encode of an output a proven struct read
+    /// wrote ([`Self::try_lower_enum_indexed_struct_read`]) back to the
+    /// read's binding `v`. The encoder `(out) -> Val` is accepted only when
+    ///
+    /// - its body opens with exactly `if out[0] == 0 { return Void }` — the
+    ///   encoding of `None` — and then loads the read's cells, in its layout,
+    ///   into ONE call `E(cells..)` it returns, nothing else;
+    /// - `E`, walked with the cells, is the struct construct `S { f:
+    ///   v.unwrap().f, .. }` over every field of `S` and does nothing else:
+    ///   `Some(x)` encodes as `x` does.
+    fn try_fold_struct_option_reencode(
+        &mut self,
+        target: u32,
+        args: &[StackVal],
+        num_results: usize,
+    ) -> Option<bool> {
+        use crate::wasm::ir::{WasmInstr as WI, WasmType};
+        let [StackVal::FrameSlot(id, base)] = args else {
+            return None;
+        };
+        if num_results != 1 || !base.is_static() || target < self.wasm_module.num_imported_functions
+        {
+            return None;
+        }
+        let v = match self.frame_slots.borrow().get(&(*id, base.base)) {
+            Some(StackVal::HostCallResult(e)) => match &**e {
+                SorobanExpr::MethodCall { object, method, .. } if method == "is_some" => {
+                    match **object {
+                        SorobanExpr::Local(n) => n,
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let (struct_name, cells) = STRUCT_OPTION_BINDINGS.with(|m| m.borrow().get(&v).cloned())?;
+        let ft = self.wasm_module.get_func_type(target)?;
+        let func = self.wasm_module.get_function(target)?;
+        if ft.params[..] != [WasmType::I32]
+            || ft.results[..] != [WasmType::I64]
+            || !func.locals.is_empty()
+        {
+            return None;
+        }
+        let body = &func.body;
+        let none_prefix = [
+            WI::Block {
+                block_type: crate::wasm::ir::BlockType::Empty,
+            },
+            WI::LocalGet(0),
+            WI::I64Load(0),
+            WI::I64Eqz,
+            WI::I32Eqz,
+            WI::BrIf(0),
+            WI::I64Const(2),
+            WI::Return,
+            WI::End,
+        ];
+        // `WasmInstr` has no `PartialEq`; its `Debug` form is exact.
+        if body.len() < none_prefix.len()
+            || body
+                .iter()
+                .zip(&none_prefix)
+                .any(|(a, b)| format!("{a:?}") != format!("{b:?}"))
+        {
+            return None;
+        }
+        // The cell loads, in order, then the one call.
+        let mut rest = &body[none_prefix.len()..];
+        let mut loaded: Vec<u32> = Vec::new();
+        let callee = loop {
+            match rest {
+                [WI::LocalGet(0), WI::I64Load(o), tail @ ..] => {
+                    loaded.push(*o);
+                    rest = tail;
+                }
+                [
+                    WI::LocalGet(0),
+                    WI::I32Const(k),
+                    WI::I32Add,
+                    WI::I64Load(o),
+                    tail @ ..,
+                ] if *k >= 0 => {
+                    loaded.push(*k as u32 + *o);
+                    rest = tail;
+                }
+                [WI::Call(e)] | [WI::Call(e), WI::End] => break *e,
+                _ => return None,
+            }
+        };
+        let offsets: Vec<u32> = cells.iter().map(|(o, _, _)| *o).collect();
+        if loaded != offsets || callee < self.wasm_module.num_imported_functions {
+            return None;
+        }
+        let arg_vals: Vec<StackVal> = {
+            let slots = self.frame_slots.borrow();
+            offsets
+                .iter()
+                .map(|o| slots.get(&(*id, base.base + *o as i32)).cloned())
+                .collect::<Option<_>>()?
+        };
+        let inlined = lift_inline_call_in(
+            self.wasm_module,
+            self.registry,
+            callee,
+            arg_vals,
+            self.inline_depth,
+            self.frame_slots.clone(),
+            self.next_frame_id.clone(),
+            self.slot_write_log.clone(),
+            false,
+        );
+        let Some((stmts, Some(SorobanExpr::StructConstruct { type_name, fields }))) =
+            inlined.content
+        else {
+            return None;
+        };
+        let spec = self.registry.structs.get(&struct_name)?;
+        if !stmts.is_empty() || type_name != struct_name || fields.len() != spec.fields.len() {
+            return None;
+        }
+        let unwrapped = SorobanExpr::MethodCall {
+            object: Box::new(SorobanExpr::Local(v)),
+            method: "unwrap".to_string(),
+            args: Vec::new(),
+        };
+        for f in spec.fields.iter() {
+            let name = f.name.to_utf8_string().ok()?;
+            let ty = match f.type_ {
+                ScSpecTypeDef::U64 => "u64",
+                ScSpecTypeDef::I128 => "i128",
+                _ => return None,
+            };
+            let mut found = fields.iter().filter(|(n, _)| *n == name);
+            let (_, e) = found.next()?;
+            if found.next().is_some() {
+                return None;
+            }
+            // A conversion to the field's own type is the identity.
+            let e = match e {
+                SorobanExpr::ValConvert { value, target_type } if target_type == ty => &**value,
+                e => e,
+            };
+            let own = SorobanExpr::FieldAccess {
+                object: Box::new(unwrapped.clone()),
+                field: name,
+            };
+            if *e != own {
+                return None;
+            }
+        }
+        self.stack
+            .push(StackVal::HostCallResult(Box::new(SorobanExpr::Local(v))));
+        cov_mark::hit!(struct_option_reencode_folded);
+        Some(true)
+    }
+
     /// Lower a call to a proven SDK `Vec` iterator `next`
     /// ([`classify_vec_iter_next`]) whose iterator state is known: the
     /// iterator's index slot holds a constant `k` and its vector slot a value.
@@ -6084,6 +6517,24 @@ impl<'a> LiftContext<'a> {
                         {
                             // An output-pointer `Option` storage getter,
                             // proven (issue #73).
+                            handled
+                        } else if let Some(handled) =
+                            self.try_fold_struct_option_reencode(*target_idx, &args, num_results)
+                        {
+                            // The  encode of a proven struct
+                            // read's output (issue #73).
+                            handled
+                        } else if let Some(handled) =
+                            self.try_lower_sdk_param_decode(*target_idx, &args)
+                        {
+                            // The wrapper's SDK decode of its own argument
+                            // (issue #73).
+                            handled
+                        } else if let Some(handled) =
+                            self.try_lower_enum_indexed_struct_read(*target_idx, &args, num_results)
+                        {
+                            // A struct read keyed by an index read keyed by
+                            // a decoded enum argument's payload (issue #73).
                             handled
                         } else if let Some(handled) =
                             self.try_lower_enum_keyed_option_getter(*target_idx, &args, num_results)
@@ -12027,6 +12478,7 @@ fn lift_function_body_once(
     U32_OPTION_BINDINGS.with(|b| b.borrow_mut().clear());
     LOWERED_ENUM_ITER.with(|c| *c.borrow_mut() = None);
     ABSORBED_ENUM_ARGS.with(|m| m.borrow_mut().clear());
+    STRUCT_OPTION_BINDINGS.with(|m| m.borrow_mut().clear());
     // Initialize locals: WASM params first, then declared locals
     let mut locals: Vec<StackVal> = Vec::new();
     for i in 0..num_wasm_params {
@@ -14511,13 +14963,23 @@ enum DkVal {
 #[derive(Clone, Debug, PartialEq)]
 enum ProtoNode {
     /// `has_contract_data(key, storage_type)` — a Bool `Val` (i64).
-    Has { key: DkVal, st: i64 },
+    Has {
+        key: DkVal,
+        st: i64,
+    },
     /// `get_contract_data(key, storage_type)` — the stored `Val` (i64).
-    Get { key: DkVal, st: i64 },
+    Get {
+        key: DkVal,
+        st: i64,
+    },
     /// `node & 0xFF` — the Val tag byte of a `Get` (i64).
     TagOf(u32),
     /// `node == konst` (`eq`) / `node != konst` — an i32 boolean.
-    Cmp { eq: bool, node: u32, konst: i64 },
+    Cmp {
+        eq: bool,
+        node: u32,
+        konst: i64,
+    },
     /// `node == 0` — an i32 boolean.
     Eqz(u32),
     /// `node >> 32` (logical) — the body of a small Val (i64).
@@ -14533,7 +14995,11 @@ enum ProtoNode {
     Param(u32),
     /// `width` bytes at `offset` behind pointer parameter `param`, as they
     /// were on entry.
-    ParamField { param: u32, off: u32, width: u32 },
+    ParamField {
+        param: u32,
+        off: u32,
+        width: u32,
+    },
     /// `a <u b` on two symbolic i32s — an i32 boolean.
     LtU(u32, u32),
     /// `i64.extend_i32_u(node)`.
@@ -14545,7 +15011,99 @@ enum ProtoNode {
     /// `node + 1` (i32, wrapping).
     Add1(u32),
     /// `vec_get(vec, U32Val(idx))`: `vec` and `idx` are node ids.
-    VecGet { vec: u32, idx: u32 },
+    VecGet {
+        vec: u32,
+        idx: u32,
+    },
+    /// `a | b` on two symbolic i64s.
+    Or(u32, u32),
+    /// Pointer parameter `param` plus constant `off` (summary mode).
+    PtrOff {
+        param: u32,
+        off: u32,
+    },
+    /// The `Val` of the `u128` `(hi << 64) | lo`, from the SDK's encoder
+    /// ([`SdkHelper::U128Encode`]).
+    U128Val {
+        hi: u32,
+        lo: u32,
+    },
+    /// The value of field `name` of map `map`, unpacked by
+    /// `map_unpack_to_linear_memory` over a static field-name list.
+    MapField {
+        map: u32,
+        name: String,
+    },
+    /// The SDK's `TryFromVal` decode of `v` succeeds (an i32 boolean).
+    DecodeOk {
+        helper: SdkHelper,
+        v: u32,
+    },
+    /// The decoded `u64` of `v` (on the success path of its decode).
+    U64Of(u32),
+    /// The low / high 64 bits of the decoded `i128` of `v`.
+    I128Lo(u32),
+    I128Hi(u32),
+}
+
+/// An SDK value conversion identified by its exact compiled shape
+/// ([`sdk_helper_kind`]); the protocol evaluator takes a call to one as a
+/// single step instead of interpreting its tag dispatch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SdkHelper {
+    /// `(lo: i64, hi: i64) -> Val`: `u128`'s `IntoVal` — the small encoding
+    /// `(lo << 8) | 10` when `hi == 0 && lo < 2^56`, else
+    /// `obj_from_u128_pieces(hi, lo)`.
+    U128Encode,
+    /// `(out, v)`: `u64::try_from_val` — tag 6 `v >> 8`, tag 64
+    /// `obj_to_u64(v)`, else an error; `out = [disc, value]`.
+    U64Decode,
+    /// `(out, v)`: `i128::try_from_val` — tag 11 `(v >> 8, v >> 63)`
+    /// (arithmetic), tag 69 the host's two halves, else an error;
+    /// `out = [disc, lo, hi]`.
+    I128Decode,
+}
+
+/// No known SDK helper shape has a longer body (see [`sdk_helper_kind`]).
+const SDK_HELPER_MAX_BODY: usize = 64;
+
+const SDK_U128_INTO_VAL_SHAPE: &str = include_str!("known_shapes/soroban_sdk_u128_into_val.txt");
+const SDK_U64_TRY_FROM_VAL_SHAPE: &str =
+    include_str!("known_shapes/soroban_sdk_u64_try_from_val.txt");
+const SDK_I128_TRY_FROM_VAL_SHAPE: &str =
+    include_str!("known_shapes/soroban_sdk_i128_try_from_val.txt");
+
+/// Which SDK value conversion `func_idx` is, by its exact compiled shape
+/// (see [`sdk_helper_shape`]): identical code, not similar behaviour. The
+/// shapes are the soroban-sdk builds in the corpus (lightecho's); their
+/// semantics are documented on [`SdkHelper`].
+fn sdk_helper_kind(module: &WasmModule, func_idx: u32) -> Option<SdkHelper> {
+    use crate::wasm::ir::WasmType as WT;
+    if func_idx < module.num_imported_functions {
+        return None;
+    }
+    // Cheap rejections first: the protocol evaluator asks about every call
+    // it meets, and only these signatures and small bodies can match (the
+    // longest known shape has 60 lines).
+    let ft = module.get_func_type(func_idx)?;
+    let signature_fits = matches!(
+        (ft.params.as_slice(), ft.results.as_slice()),
+        ([WT::I64, WT::I64], [WT::I64]) | ([WT::I32, WT::I64], [])
+    );
+    if !signature_fits || module.get_function(func_idx)?.body.len() > SDK_HELPER_MAX_BODY {
+        return None;
+    }
+    let shape = sdk_helper_shape(module, func_idx)?;
+    let is = |known: &str| shape == known.replace('\r', "");
+    if is(SDK_U128_INTO_VAL_SHAPE) {
+        Some(SdkHelper::U128Encode)
+    } else if is(SDK_U64_TRY_FROM_VAL_SHAPE) {
+        Some(SdkHelper::U64Decode)
+    } else if is(SDK_I128_TRY_FROM_VAL_SHAPE) {
+        Some(SdkHelper::I128Decode)
+    } else {
+        None
+    }
 }
 
 /// An observable effect recorded, in execution order, on one evaluated path.
@@ -14630,10 +15188,23 @@ fn option_reencode(cond: &StackVal, val1: &StackVal, val2: &StackVal) -> Option<
 }
 
 fn is_option_part_read(e: &SorobanExpr) -> bool {
-    matches!(e, SorobanExpr::MethodCall { object, method, args }
-        if args.is_empty()
-            && matches!(method.as_str(), "is_some" | "unwrap")
-            && matches!(**object, SorobanExpr::Local(n) if n > PROTO_BINDING_BASE))
+    match e {
+        // A field of the value: `var_N.unwrap().f` (a struct `Option`).
+        SorobanExpr::FieldAccess { object, .. } => {
+            matches!(&**object, SorobanExpr::MethodCall { method, .. } if method == "unwrap")
+                && is_option_part_read(object)
+        }
+        SorobanExpr::MethodCall {
+            object,
+            method,
+            args,
+        } => {
+            args.is_empty()
+                && matches!(method.as_str(), "is_some" | "unwrap")
+                && matches!(**object, SorobanExpr::Local(n) if n > PROTO_BINDING_BASE)
+        }
+        _ => false,
+    }
 }
 /// Base of the binding-index range for the merge variables of exact joins
 /// (see `fresh_join_binding`): above both the WASM locals and
@@ -14670,7 +15241,17 @@ thread_local! {
     /// consumed, inlined helpers included (their own `params` are empty);
     /// reset per function.
     static ABSORBED_ENUM_ARGS: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    /// The `Option<S>` bindings
+    /// [`LiftContext::try_lower_enum_indexed_struct_read`] made in the
+    /// function being lifted: binding → (struct, output cells).
+    /// Reset per function.
+    static STRUCT_OPTION_BINDINGS: RefCell<HashMap<u32, StructOptionRead>> =
+        RefCell::new(HashMap::new());
 }
+
+/// A struct-`Option` binding's struct and output cells (see
+/// [`STRUCT_OPTION_BINDINGS`]).
+type StructOptionRead = (String, Vec<(u32, String, CellPart)>);
 
 /// The union of absorbed enum argument `param` (see [`ABSORBED_ENUM_ARGS`]).
 fn absorbed_enum_arg_union(param: &str) -> Option<String> {
@@ -14754,6 +15335,17 @@ fn proto_enumerate_seeded(
     args: &[DkVal],
     seed: &[ProtoNode],
 ) -> Option<Vec<ProtoPath>> {
+    proto_enumerate_with(module, func_idx, args, seed, DkLimits::STANDARD)
+}
+
+/// [`proto_enumerate_seeded`] under explicit limits.
+fn proto_enumerate_with(
+    module: &WasmModule,
+    func_idx: u32,
+    args: &[DkVal],
+    seed: &[ProtoNode],
+    limits: DkLimits,
+) -> Option<Vec<ProtoPath>> {
     let mut pending: Vec<Vec<bool>> = vec![Vec::new()];
     let mut out = Vec::new();
     while let Some(script) = pending.pop() {
@@ -14767,7 +15359,7 @@ fn proto_enumerate_seeded(
             sp: DkVal::StackPtr(0),
             steps: 0,
             gap_zero: None,
-            limits: DkLimits::STANDARD,
+            limits,
             proto: Some(ProtoRun {
                 script,
                 nodes: seed.to_vec(),
@@ -15508,6 +16100,8 @@ enum ProtoPred {
     Has(u32),
     /// The loaded value's tag byte equals the constant (`Get` node id, tag).
     TagIs(u32, i64),
+    /// An SDK decode succeeds (`DecodeOk` node id).
+    DecodeOk(u32),
 }
 
 /// Resolve boolean node `n` to `(predicate, polarity)`: the node is non-zero
@@ -15529,6 +16123,7 @@ fn proto_pred(nodes: &[ProtoNode], n: u32) -> Option<(ProtoPred, bool)> {
             }
             _ => None,
         },
+        ProtoNode::DecodeOk { .. } => Some((ProtoPred::DecodeOk(n), true)),
         ProtoNode::Eqz(m)
             if matches!(
                 nodes.get(*m as usize)?,
@@ -15907,6 +16502,352 @@ fn enum_keyed_option_getter(
         }
     }
     proven
+}
+
+/// A term of a storage key a helper computes from its arguments, read off
+/// a proven path set ([`classify_indexed_struct_read`]).
+#[derive(Clone, Debug, PartialEq)]
+enum KeyTerm {
+    /// The helper's `i`-th argument.
+    Param(u32),
+    /// The `u32` the helper's index read returns.
+    Index,
+    /// `i64.extend_i32_u`: a `u32` as `u64`.
+    ExtU(Box<KeyTerm>),
+    /// `x << 32`.
+    Shl32(Box<KeyTerm>),
+    /// `(extend(a) << 32) | extend(b)`: no bit in common, so it is also the
+    /// sum.
+    Disjoint(Box<KeyTerm>, Box<KeyTerm>),
+    /// The `u128` `(hi << 64) | lo`, encoded by the SDK.
+    U128 { hi: Box<KeyTerm>, lo: Box<KeyTerm> },
+}
+
+/// Read node `n` as a [`KeyTerm`]; `index` is the node of the index read's
+/// `u32`. `None` for any other operation.
+fn key_term(nodes: &[ProtoNode], n: u32, index: u32) -> Option<KeyTerm> {
+    let t = |x: u32| key_term(nodes, x, index).map(Box::new);
+    Some(match nodes.get(n as usize)? {
+        ProtoNode::Param(i) => KeyTerm::Param(*i),
+        _ if n == index => KeyTerm::Index,
+        ProtoNode::ExtU(x) => KeyTerm::ExtU(t(*x)?),
+        ProtoNode::Shl32(x) => KeyTerm::Shl32(t(*x)?),
+        ProtoNode::Or(a, b) => {
+            let high =
+                |k: &KeyTerm| matches!(k, KeyTerm::Shl32(x) if matches!(**x, KeyTerm::ExtU(_)));
+            let low = |k: &KeyTerm| matches!(k, KeyTerm::ExtU(_));
+            let (a, b) = (t(*a)?, t(*b)?);
+            if high(&a) && low(&b) {
+                KeyTerm::Disjoint(a, b)
+            } else if high(&b) && low(&a) {
+                KeyTerm::Disjoint(b, a)
+            } else {
+                return None;
+            }
+        }
+        ProtoNode::U128Val { hi, lo } => KeyTerm::U128 {
+            hi: t(*hi)?,
+            lo: t(*lo)?,
+        },
+        _ => return None,
+    })
+}
+
+/// Which part of a decoded field an output cell holds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CellPart {
+    Whole,
+    I128Lo,
+    I128Hi,
+}
+
+/// A helper PROVEN to read a struct from storage under a key it computes
+/// from an INDEX it reads first: `let i = get::<_, u32>(&K).unwrap();
+/// get::<_, S>(&key(i, args..))`, the `Option<S>` written through its
+/// first parameter (issue #73: lightecho's price read).
+#[derive(Clone, Debug, PartialEq)]
+struct ProtoIndexedRead {
+    /// The index read: its key (opaque, from the caller) and storage.
+    index_key: DkVal,
+    index_st: StorageType,
+    key: KeyTerm,
+    st: StorageType,
+    struct_name: String,
+    /// The present path's output cells after the discriminant at +0.
+    cells: Vec<(u32, String, CellPart)>,
+}
+
+fn proto_storage_type(st: i64) -> Option<StorageType> {
+    Some(match st {
+        0 => StorageType::Temporary,
+        1 => StorageType::Persistent,
+        2 => StorageType::Instance,
+        _ => return None,
+    })
+}
+
+/// Accept a path set as [`ProtoIndexedRead`] only when it is EXACTLY:
+///
+/// - one path that returns with `out[0] = 1`, whose decisions are, in
+///   order: the index is present, it is a `U32Val`, the value is present,
+///   it is a `Map`, and each field decodes; whose effects are exactly
+///   `has(K), get(K), has(key), get(key)`; and whose other output cells
+///   are each one part of one decoded field, every field of one spec
+///   struct written in full;
+/// - for every decision of that path, one path taking the same earlier
+///   decisions and the other branch there, which traps — except at the
+///   value's presence, where it returns `out[0] = 0` and writes nothing
+///   else (`None`).
+///
+/// The index read must trap when absent (`.unwrap()`), its value is the
+/// `U32Val`'s payload, and the key is a [`KeyTerm`] of the arguments and
+/// that index.
+fn classify_indexed_struct_read(
+    paths: &[ProtoPath],
+    registry: &TypeRegistry,
+) -> Option<ProtoIndexedRead> {
+    let mut present = paths
+        .iter()
+        .filter(|p| p.end == Ok(None) && p.param_mem.get(&(0, 0)) == Some(&(DkVal::I64(1), 8)));
+    let p = present.next()?;
+    if present.next().is_some() || paths.len() != p.decisions.len() + 1 {
+        return None;
+    }
+    let nodes = &p.nodes;
+    let [
+        ProtoEffect::Has(h1),
+        ProtoEffect::Get(g1),
+        ProtoEffect::Has(h2),
+        ProtoEffect::Get(g2),
+    ] = p.effects.as_slice()
+    else {
+        return None;
+    };
+    let (
+        ProtoNode::Has { key: k1, st: s1 },
+        ProtoNode::Get { key: gk1, st: gs1 },
+        ProtoNode::Has { key: k2, st: s2 },
+        ProtoNode::Get { key: gk2, st: gs2 },
+    ) = (
+        nodes.get(*h1 as usize)?,
+        nodes.get(*g1 as usize)?,
+        nodes.get(*h2 as usize)?,
+        nodes.get(*g2 as usize)?,
+    )
+    else {
+        return None;
+    };
+    if k1 != gk1 || s1 != gs1 || k2 != gk2 || s2 != gs2 {
+        return None;
+    }
+    let DkVal::Sym(key_node) = k2 else {
+        return None;
+    };
+    let preds: Vec<ProtoPred> = p
+        .decisions
+        .iter()
+        .map(|(n, taken)| proto_pred(nodes, *n).and_then(|(pr, pol)| (pol == *taken).then_some(pr)))
+        .collect::<Option<_>>()?;
+    let [
+        ProtoPred::Has(ph1),
+        ProtoPred::TagIs(pg1, 4),
+        ProtoPred::Has(ph2),
+        ProtoPred::TagIs(pg2, 76),
+        decodes @ ..,
+    ] = preds.as_slice()
+    else {
+        return None;
+    };
+    if (ph1, pg1, ph2, pg2) != (h1, g1, h2, g2) || decodes.is_empty() {
+        return None;
+    }
+    // The index: the `U32Val` payload of the first read.
+    let index = nodes.iter().position(|x| {
+        matches!(x, ProtoNode::Wrap(s)
+            if nodes.get(*s as usize) == Some(&ProtoNode::Shr32(*g1)))
+    })? as u32;
+    let key = key_term(nodes, *key_node, index)?;
+    // The decoded fields: each a field of the unpacked value map, once.
+    let mut decoded: Vec<(u32, String, SdkHelper)> = Vec::new();
+    for d in decodes {
+        let ProtoPred::DecodeOk(d) = d else {
+            return None;
+        };
+        let ProtoNode::DecodeOk { helper, v } = nodes.get(*d as usize)? else {
+            return None;
+        };
+        let ProtoNode::MapField { map, name } = nodes.get(*v as usize)? else {
+            return None;
+        };
+        if map != g2 || decoded.iter().any(|(_, n, _)| n == name) {
+            return None;
+        }
+        decoded.push((*v, name.clone(), *helper));
+    }
+    // One spec struct with exactly these fields, each of the decoded type.
+    let (struct_name, _) = registry.structs.iter().find(|(_, st)| {
+        st.fields.len() == decoded.len()
+            && st.fields.iter().all(|f| {
+                let Ok(name) = f.name.to_utf8_string() else {
+                    return false;
+                };
+                decoded.iter().any(|(_, n, h)| {
+                    *n == name
+                        && matches!(
+                            (h, &f.type_),
+                            (SdkHelper::U64Decode, ScSpecTypeDef::U64)
+                                | (SdkHelper::I128Decode, ScSpecTypeDef::I128)
+                        )
+                })
+            })
+    })?;
+    // Every map field the unpack produced is one of them.
+    if nodes.iter().any(|x| {
+        matches!(x, ProtoNode::MapField { map, name }
+            if map == g2 && !decoded.iter().any(|(_, n, _)| n == name))
+    }) {
+        return None;
+    }
+    // The output: each decoded field in full, nothing else.
+    let mut cells: Vec<(u32, String, CellPart)> = Vec::new();
+    for (&(param, off), (v, w)) in &p.param_mem {
+        if param != 0 || *w != 8 {
+            return None;
+        }
+        if off == 0 {
+            continue;
+        }
+        let DkVal::Sym(c) = v else {
+            return None;
+        };
+        let (src, part) = match nodes.get(*c as usize)? {
+            ProtoNode::U64Of(x) => (*x, CellPart::Whole),
+            ProtoNode::I128Lo(x) => (*x, CellPart::I128Lo),
+            ProtoNode::I128Hi(x) => (*x, CellPart::I128Hi),
+            _ => return None,
+        };
+        let (_, name, helper) = decoded.iter().find(|(f, _, _)| *f == src)?;
+        let fits = matches!(
+            (helper, part),
+            (SdkHelper::U64Decode, CellPart::Whole)
+                | (SdkHelper::I128Decode, CellPart::I128Lo | CellPart::I128Hi)
+        );
+        if !fits || cells.iter().any(|(_, n, q)| n == name && *q == part) {
+            return None;
+        }
+        cells.push((off, name.clone(), part));
+    }
+    for (_, name, helper) in &decoded {
+        let parts = cells.iter().filter(|(_, n, _)| n == name).count();
+        if parts
+            != if *helper == SdkHelper::I128Decode {
+                2
+            } else {
+                1
+            }
+        {
+            return None;
+        }
+    }
+    cells.sort_by_key(|(off, _, _)| *off);
+    // Every other path: the present path's decisions up to one, flipped
+    // there, over the same nodes; it traps, except a missing value.
+    for k in 0..p.decisions.len() {
+        let q = paths.iter().find(|q| {
+            q.decisions.len() == k + 1
+                && q.decisions[..k] == p.decisions[..k]
+                && q.decisions[k] == (p.decisions[k].0, !p.decisions[k].1)
+        })?;
+        let m = (p.decisions[k].0 as usize + 1).min(p.nodes.len());
+        if q.nodes.len() < m || q.nodes[..m] != p.nodes[..m] {
+            return None;
+        }
+        if !p.effects.starts_with(&q.effects) {
+            return None;
+        }
+        let expected_none = k == 2;
+        let ok = if expected_none {
+            q.end == Ok(None)
+                && q.param_mem.len() == 1
+                && q.param_mem.get(&(0, 0)) == Some(&(DkVal::I64(0), 8))
+        } else {
+            q.end == Err(ProtoEnd::Trap) && q.param_mem.is_empty()
+        };
+        if !ok {
+            return None;
+        }
+    }
+    Some(ProtoIndexedRead {
+        index_key: k1.clone(),
+        index_st: proto_storage_type(*s1)?,
+        key,
+        st: proto_storage_type(*s2)?,
+        struct_name: struct_name.clone(),
+        cells,
+    })
+}
+
+/// `func_idx` is ONE [`ProtoIndexedRead`] keyed, for its index read, by
+/// the payload of an enum value passed as two of its arguments
+/// (`disc_param`, `payload_param`), the same for every variant of union
+/// `spec` (as [`enum_keyed_option_getter`] proves a plain read).
+fn enum_indexed_struct_read(
+    module: &WasmModule,
+    registry: &TypeRegistry,
+    func_idx: u32,
+    spec: &stellar_xdr::ScSpecUdtUnionV0,
+    disc_param: u32,
+    payload_param: u32,
+) -> Option<ProtoIndexedRead> {
+    use crate::wasm::ir::WasmType as WT;
+    use stellar_xdr::ScSpecUdtUnionCaseV0;
+    let ft = module.get_func_type(func_idx)?;
+    if !ft.results.is_empty() || ft.params.first() != Some(&WT::I32) || spec.cases.is_empty() {
+        return None;
+    }
+    let mut proven: Option<ProtoIndexedRead> = None;
+    for (k, case) in spec.cases.iter().enumerate() {
+        let ScSpecUdtUnionCaseV0::TupleV0(c) = case else {
+            return None;
+        };
+        if c.type_.len() != 1 {
+            return None;
+        }
+        let mut seed = Vec::new();
+        let mut args = Vec::new();
+        for i in 0..ft.params.len() as u32 {
+            args.push(if i == disc_param {
+                DkVal::I64(k as i64)
+            } else if i == payload_param {
+                DkVal::Arg(0)
+            } else {
+                seed.push(ProtoNode::Param(i));
+                DkVal::Sym(seed.len() as u32 - 1)
+            });
+        }
+        let paths = proto_enumerate_with(module, func_idx, &args, &seed, DkLimits::PROTO_LOOPS)?;
+        let r = classify_indexed_struct_read(&paths, registry)?;
+        if r.index_key != DkVal::Arg(0)
+            || !key_params_seeded(&r.key, &seed)
+            || proven.replace(r.clone()).is_some_and(|x| x != r)
+        {
+            return None;
+        }
+    }
+    proven
+}
+
+/// Every argument the key names is one the evaluator held symbolic (a
+/// `ProtoNode::Param` carries the WASM parameter index itself).
+fn key_params_seeded(key: &KeyTerm, seed: &[ProtoNode]) -> bool {
+    match key {
+        KeyTerm::Param(i) => seed.contains(&ProtoNode::Param(*i)),
+        KeyTerm::Index => true,
+        KeyTerm::ExtU(x) | KeyTerm::Shl32(x) => key_params_seeded(x, seed),
+        KeyTerm::Disjoint(a, b) | KeyTerm::U128 { hi: a, lo: b } => {
+            key_params_seeded(a, seed) && key_params_seeded(b, seed)
+        }
+    }
 }
 
 /// What a proven fallible getter returns on its success path.
@@ -16346,6 +17287,14 @@ impl DkLimits {
         call_depth: DK_MAX_CALL_DEPTH,
         loops_in_calls: false,
     };
+    /// [`Self::STANDARD`], with loops anywhere: a protocol helper that
+    /// zero-fills its decode buffer in a concrete loop (issue #73:
+    /// lightecho's price read). The step budget still bounds the work.
+    const PROTO_LOOPS: DkLimits = DkLimits {
+        steps: DK_MAX_STEPS,
+        call_depth: DK_MAX_CALL_DEPTH,
+        loops_in_calls: true,
+    };
     /// Executing a pure arithmetic helper to prove what it computes (issue
     /// #74: a recursive 128-bit square root, a Newton loop at its base).
     const PROOF: DkLimits = DkLimits {
@@ -16410,7 +17359,12 @@ impl DkEval<'_> {
             (HostModule::Ledger, "has_contract_data" | "get_contract_data") => {
                 let st = dk_i64(&stack.pop()?)?;
                 let key = stack.pop()?;
-                if !is_key(&key) {
+                // A `u128` the SDK encoder built is a key too: its value is
+                // the node's two halves.
+                let u128_key = matches!(&key, DkVal::Sym(k)
+                    if matches!(self.proto.as_ref()?.nodes.get(*k as usize),
+                        Some(ProtoNode::U128Val { .. })));
+                if !is_key(&key) && !u128_key {
                     return None;
                 }
                 let is_has = name == "has_contract_data";
@@ -16486,6 +17440,38 @@ impl DkEval<'_> {
                 stack.push(v);
                 Some(())
             }
+            // `map_unpack_to_linear_memory(map, keys, vals, len)` over a
+            // static field-name list into the frame: each value slot gets
+            // the map's field of that name. The host traps unless the map
+            // has exactly those keys, which is the SDK struct decode's own
+            // check.
+            (HostModule::Map, "map_unpack_to_linear_memory") => {
+                let len = dk_i64(&stack.pop()?)?;
+                let Some(DkVal::PtrU32Val { off, stage: 2 }) = stack.pop() else {
+                    return None;
+                };
+                let keys = dk_i64(&stack.pop()?)?;
+                let DkVal::Sym(map) = stack.pop()? else {
+                    return None;
+                };
+                if len & 0xff != TAG_U32 as i64 || keys & 0xff != TAG_U32 as i64 {
+                    return None;
+                }
+                let n = (len as u64 >> 32) as u32;
+                if n == 0 || n > 16 {
+                    return None;
+                }
+                let names = self
+                    .module
+                    .data_sections
+                    .read_string_slice_array((keys as u64 >> 32) as u32, n)?;
+                for (i, name) in names.into_iter().enumerate() {
+                    let f = self.proto_node(ProtoNode::MapField { map, name })?;
+                    self.store(off.checked_add(8 * i as i32)?, f, 8);
+                }
+                stack.push(DkVal::I64(2)); // Void
+                Some(())
+            }
             (HostModule::Address, "require_auth") => {
                 let DkVal::Sym(n) = stack.pop()? else {
                     return None;
@@ -16503,6 +17489,64 @@ impl DkEval<'_> {
                 None // terminal: the path ends here
             }
             _ => None,
+        }
+    }
+
+    /// A call to an SDK value conversion ([`sdk_helper_kind`]) on a SYMBOLIC
+    /// value, taken as one step. `None` = not taken here (a concrete operand:
+    /// interpret the helper as usual); `Some(None)` = out of model.
+    ///
+    /// - The `u128` encoder yields [`ProtoNode::U128Val`] of its two halves.
+    /// - A decode is one decision, [`ProtoNode::DecodeOk`]: on success the
+    ///   output gets discriminant `0` and the decoded value's nodes, on
+    ///   failure discriminant `1` and the helper's `ConversionError` `Val`
+    ///   (what both helpers write).
+    fn proto_sdk_helper(&mut self, kind: SdkHelper, stack: &mut Vec<DkVal>) -> Option<Option<()>> {
+        /// The `Error(Value, UnexpectedType)` both decoders write on failure.
+        const CONVERSION_ERROR: i64 = 34_359_740_419;
+        let n = stack.len();
+        if n < 2 {
+            return None;
+        }
+        match kind {
+            SdkHelper::U128Encode => {
+                let (DkVal::Sym(lo), DkVal::Sym(hi)) = (&stack[n - 2], &stack[n - 1]) else {
+                    return None;
+                };
+                let node = ProtoNode::U128Val { hi: *hi, lo: *lo };
+                stack.truncate(n - 2);
+                Some(self.proto_node(node).map(|v| stack.push(v)))
+            }
+            SdkHelper::U64Decode | SdkHelper::I128Decode => {
+                let (DkVal::StackPtr(out), DkVal::Sym(v)) = (&stack[n - 2], &stack[n - 1]) else {
+                    return None;
+                };
+                let (out, v) = (*out, *v);
+                stack.truncate(n - 2);
+                Some((|| {
+                    let DkVal::Sym(ok) =
+                        self.proto_node(ProtoNode::DecodeOk { helper: kind, v })?
+                    else {
+                        return None;
+                    };
+                    if self.proto_decide(ok)? {
+                        self.store(out, DkVal::I64(0), 8);
+                        if kind == SdkHelper::U64Decode {
+                            let x = self.proto_node(ProtoNode::U64Of(v))?;
+                            self.store(out.checked_add(8)?, x, 8);
+                        } else {
+                            let lo = self.proto_node(ProtoNode::I128Lo(v))?;
+                            let hi = self.proto_node(ProtoNode::I128Hi(v))?;
+                            self.store(out.checked_add(8)?, lo, 8);
+                            self.store(out.checked_add(16)?, hi, 8);
+                        }
+                    } else {
+                        self.store(out, DkVal::I64(1), 8);
+                        self.store(out.checked_add(8)?, DkVal::I64(CONVERSION_ERROR), 8);
+                    }
+                    Some(())
+                })())
+            }
         }
     }
 
@@ -16550,9 +17594,28 @@ impl DkEval<'_> {
         if !binary || n < 2 {
             return None;
         }
-        // The one modeled operation on TWO symbolic operands.
-        if let (WI::I32LtU, DkVal::Sym(a), DkVal::Sym(b)) = (ins, &stack[n - 2], &stack[n - 1]) {
-            let node = ProtoNode::LtU(*a, *b);
+        // The modeled operations on TWO symbolic operands.
+        if let (WI::I32LtU | WI::I64Or, DkVal::Sym(a), DkVal::Sym(b)) =
+            (ins, &stack[n - 2], &stack[n - 1])
+        {
+            let node = if matches!(ins, WI::I32LtU) {
+                ProtoNode::LtU(*a, *b)
+            } else {
+                ProtoNode::Or(*a, *b)
+            };
+            stack.truncate(n - 2);
+            return Some(self.proto_node(node).map(|v| stack.push(v)));
+        }
+        // A pointer parameter plus a field offset.
+        if let (WI::I32Add, DkVal::Sym(a), DkVal::I32(k)) = (ins, &stack[n - 2], &stack[n - 1])
+            && *k > 1
+            && *k < 4096
+            && let Some((param, off)) = self.proto_param_base(*a)
+        {
+            let node = ProtoNode::PtrOff {
+                param,
+                off: off + *k as u32,
+            };
             stack.truncate(n - 2);
             return Some(self.proto_node(node).map(|v| stack.push(v)));
         }
@@ -16610,11 +17673,19 @@ impl DkEval<'_> {
     /// a (per-path unique) [`ProtoNode::ParamField`]. Only exact-width
     /// reads of a cell; an overlapping different-width access is out of
     /// model.
+    /// The pointer parameter and constant offset symbolic `node` stands for.
+    fn proto_param_base(&self, node: u32) -> Option<(u32, u32)> {
+        match *self.proto.as_ref()?.nodes.get(node as usize)? {
+            ProtoNode::Param(p) => Some((p, 0)),
+            ProtoNode::PtrOff { param, off } => Some((param, off)),
+            _ => None,
+        }
+    }
+
     fn proto_param_load(&mut self, node: u32, offset: u32, width: u32) -> Option<DkVal> {
+        let (param, base) = self.proto_param_base(node)?;
+        let offset = base.checked_add(offset)?;
         let run = self.proto.as_mut()?;
-        let ProtoNode::Param(param) = *run.nodes.get(node as usize)? else {
-            return None;
-        };
         if let Some((v, w)) = run.param_mem.get(&(param, offset)) {
             return (*w == width).then(|| v.clone());
         }
@@ -16646,10 +17717,9 @@ impl DkEval<'_> {
 
     /// Write through a symbolic pointer PARAMETER (summary mode).
     fn proto_param_store(&mut self, node: u32, offset: u32, val: DkVal, width: u32) -> Option<()> {
+        let (param, base) = self.proto_param_base(node)?;
+        let offset = base.checked_add(offset)?;
         let run = self.proto.as_mut()?;
-        let ProtoNode::Param(param) = *run.nodes.get(node as usize)? else {
-            return None;
-        };
         let overlaps = |o: u32, w: u32| byte_ranges_overlap(o, w, offset, width);
         if run
             .param_mem
@@ -16776,6 +17846,12 @@ impl DkEval<'_> {
             self.proto.as_ref()?;
             let (hm, name) = (hf.module, hf.name.clone());
             return self.proto_host_call(hm, &name, stack);
+        }
+        if self.proto.is_some()
+            && let Some(kind) = sdk_helper_kind(self.module, target)
+            && let Some(handled) = self.proto_sdk_helper(kind, stack)
+        {
+            return handled;
         }
         let ft = self.module.get_func_type(target)?;
         let n = ft.params.len();
@@ -17419,6 +18495,17 @@ const NUM_INTEGER_U128_SQRT_SHAPE: &str = include_str!("known_shapes/num_integer
 /// in the module. `None` when the closure calls a host import or calls
 /// indirectly — code outside the module whose behaviour the text cannot fix.
 fn helper_closure_shape(module: &WasmModule, root: u32) -> Option<String> {
+    closure_shape(module, root, false)
+}
+
+/// [`helper_closure_shape`], but a call to a host import is kept, named by
+/// its module and function (`Host(Int.obj_to_u64)`): the SDK's value
+/// conversions call the host, and the import's name fixes what it does.
+fn sdk_helper_shape(module: &WasmModule, root: u32) -> Option<String> {
+    closure_shape(module, root, true)
+}
+
+fn closure_shape(module: &WasmModule, root: u32, hosts: bool) -> Option<String> {
     use crate::wasm::ir::WasmInstr as WI;
     use std::fmt::Write;
     let mut order = vec![root];
@@ -17438,6 +18525,10 @@ fn helper_closure_shape(module: &WasmModule, root: u32) -> Option<String> {
         for ins in &func.body {
             match ins {
                 WI::CallIndirect(_) => return None,
+                WI::Call(t) if hosts && *t < module.num_imported_functions => {
+                    let hf = module.imports.get_by_index(*t)?;
+                    let _ = writeln!(out, "  Host({:?}.{})", hf.module, hf.name);
+                }
                 WI::Call(t) => {
                     let id = match order.iter().position(|o| o == t) {
                         Some(id) => id,
@@ -34488,6 +35579,106 @@ mod tests {
             WasmModule::parse(bytes).expect("module parses"),
             TypeRegistry::from_wasm(bytes).expect("spec parses"),
         )
+    }
+
+    /// The SDK value conversions lightecho's build carries are known by
+    /// their exact shape; a helper of another shape is not.
+    #[test]
+    fn sdk_helpers_are_known_by_exact_shape() {
+        let (m, _) = lightecho();
+        assert_eq!(sdk_helper_kind(&m, 40), Some(SdkHelper::U128Encode));
+        assert_eq!(sdk_helper_kind(&m, 26), Some(SdkHelper::U64Decode));
+        assert_eq!(sdk_helper_kind(&m, 52), Some(SdkHelper::I128Decode));
+        // `u64`'s encoder (func 25) and the asset index read are not.
+        assert_eq!(sdk_helper_kind(&m, 25), None);
+        assert_eq!(sdk_helper_kind(&m, 47), None);
+    }
+
+    /// The paths of lightecho's price read (func 50) for variant 0.
+    fn price_read_paths(m: &WasmModule) -> Vec<ProtoPath> {
+        proto_enumerate_with(
+            m,
+            50,
+            &[
+                DkVal::Sym(0),
+                DkVal::Sym(1),
+                DkVal::I64(0),
+                DkVal::Arg(0),
+                DkVal::Sym(2),
+            ],
+            &[
+                ProtoNode::Param(0),
+                ProtoNode::Param(1),
+                ProtoNode::Param(4),
+            ],
+            DkLimits::PROTO_LOOPS,
+        )
+        .expect("paths")
+    }
+
+    /// Issue #73: lightecho's price read (func 50, `(out, source, disc,
+    /// payload, timestamp)`) is proven for every `Asset` variant: the
+    /// asset's index read from instance storage and unwrapped, then a
+    /// `PriceData` read from temporary storage under the `u128`
+    /// `((source << 32 | index) << 64) | timestamp`.
+    #[test]
+    fn indexed_price_read_is_proven_per_variant() {
+        let (m, reg) = lightecho();
+        let asset = reg.unions.get("Asset").expect("Asset union");
+        let ext = |t: KeyTerm| Box::new(KeyTerm::ExtU(Box::new(t)));
+        assert_eq!(
+            enum_indexed_struct_read(&m, &reg, 50, asset, 2, 3),
+            Some(ProtoIndexedRead {
+                index_key: DkVal::Arg(0),
+                index_st: StorageType::Instance,
+                key: KeyTerm::U128 {
+                    hi: Box::new(KeyTerm::Disjoint(
+                        Box::new(KeyTerm::Shl32(ext(KeyTerm::Param(1)))),
+                        ext(KeyTerm::Index),
+                    )),
+                    lo: Box::new(KeyTerm::Param(4)),
+                },
+                st: StorageType::Temporary,
+                struct_name: "PriceData".to_string(),
+                cells: vec![
+                    (8, "price".to_string(), CellPart::I128Lo),
+                    (16, "price".to_string(), CellPart::I128Hi),
+                    (24, "timestamp".to_string(), CellPart::Whole),
+                ],
+            })
+        );
+        // The enum parts in other positions: not that read.
+        assert_eq!(enum_indexed_struct_read(&m, &reg, 50, asset, 1, 2), None);
+        // The plain index read is not an indexed struct read.
+        assert_eq!(enum_indexed_struct_read(&m, &reg, 47, asset, 1, 2), None);
+    }
+
+    /// The classifier needs the COMPLETE path set, and the one non-trapping
+    /// failure is the value's absence.
+    #[test]
+    fn indexed_read_needs_every_path() {
+        let (m, reg) = lightecho();
+        let paths = price_read_paths(&m);
+        assert!(classify_indexed_struct_read(&paths, &reg).is_some());
+        // Any path missing.
+        for k in 0..paths.len() {
+            let mut fewer = price_read_paths(&m);
+            fewer.remove(k);
+            assert_eq!(
+                classify_indexed_struct_read(&fewer, &reg),
+                None,
+                "without {k}"
+            );
+        }
+        // The missing value trapping instead of returning `None`.
+        let mut trap = price_read_paths(&m);
+        let none = trap
+            .iter_mut()
+            .find(|p| p.end == Ok(None) && p.param_mem.get(&(0, 0)) == Some(&(DkVal::I64(0), 8)))
+            .expect("none path");
+        none.end = Err(ProtoEnd::Trap);
+        none.param_mem.clear();
+        assert_eq!(classify_indexed_struct_read(&trap, &reg), None);
     }
 
     /// Issue #73: lightecho's asset-to-index read (func 47, `(out, disc,

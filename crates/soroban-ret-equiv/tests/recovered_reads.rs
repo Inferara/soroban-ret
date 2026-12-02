@@ -1,0 +1,211 @@
+//! Execution checks for reads recovered in contracts whose whole output does
+//! not recompile yet, so the equivalence gate cannot run them.
+//!
+//! The functions under test are cut out of the decompiled source (with the
+//! contract's type definitions), recompiled on their own, and registered
+//! next to the original. Both contracts get the SAME storage, written
+//! directly, and every call is compared on its typed result: the value, or
+//! that both fail.
+//!
+//! Skipped unless `SOROBAN_RET_EQUIV=1` (it `cargo build`s for
+//! `wasm32v1-none`, sharing the equivalence gate's build cache: run it after
+//! that gate, never beside it).
+//!
+//! ```text
+//! SOROBAN_RET_EQUIV=1 cargo test -p soroban-ret-equiv --test recovered_reads -- --nocapture
+//! ```
+
+use soroban_sdk::testutils::{Address as _, EnvTestConfig};
+use soroban_sdk::{
+    Address, Env, IntoVal, Symbol, Val, Vec as SVec, contracttype, symbol_short, vec,
+};
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub enum Asset {
+    Stellar(Address),
+    Other(Symbol),
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PriceData {
+    pub price: i128,
+    pub timestamp: u64,
+}
+
+/// The source of `pub fn <name>(` in `src`, up to the next function or the
+/// end of the `impl`.
+fn function_source<'a>(src: &'a str, name: &str) -> &'a str {
+    let sig = format!("    pub fn {name}(");
+    let start = src
+        .find(&sig)
+        .unwrap_or_else(|| panic!("missing {name}\n{src}"));
+    let rest = &src[start + sig.len()..];
+    let end = rest
+        .find("\n    pub fn ")
+        .or_else(|| rest.rfind("\n}"))
+        .map_or(src.len(), |e| start + sig.len() + e);
+    &src[start..end]
+}
+
+/// The decompiled contract cut down to its type definitions and `names`.
+fn cut_down(src: &str, names: &[&str]) -> String {
+    let head_end = src.find("impl Contract {").expect("contract impl") + "impl Contract {".len();
+    let mut out = String::from(&src[..head_end]);
+    for name in names {
+        out.push('\n');
+        out.push_str(function_source(src, name));
+    }
+    out.push_str("\n}\n");
+    out
+}
+
+/// lightecho's storage key for a price: `((source << 32 | index) << 64) |
+/// timestamp`.
+fn price_key(source: u32, index: u32, timestamp: u64) -> u128 {
+    ((((source as u64) << 32 | index as u64) as u128) << 64) | timestamp as u128
+}
+
+/// Issue #73: lightecho's `get_asset_as_u32`, `price` and `price_by_source`
+/// (an asset's index read from instance storage, then a `PriceData` read
+/// from temporary storage under a `u128` key) return what the original
+/// returns, for both `Asset` variants, an asset without an index, a missing
+/// price and a nonzero source.
+#[test]
+fn lightecho_price_reads_match_the_original() {
+    if std::env::var("SOROBAN_RET_EQUIV").as_deref() != Ok("1") {
+        eprintln!("skipping: set SOROBAN_RET_EQUIV=1 to recompile and run");
+        return;
+    }
+    let original: &[u8] = include_bytes!("../../../benchmark-data/mainnet/lightecho-CDOR3QD2.wasm");
+    let src = soroban_ret::decompile(original).expect("lightecho decompiles");
+    let names = ["get_asset_as_u32", "price", "price_by_source"];
+    let recompiled = soroban_ret_equiv::recompile_to_wasm(&cut_down(&src, &names))
+        .expect("the recovered functions recompile");
+
+    let env = Env::new_with_config(EnvTestConfig {
+        capture_snapshot_at_drop: false,
+    });
+    let sides = [
+        ("original", env.register(original, ())),
+        ("recompiled", env.register(recompiled.as_slice(), ())),
+    ];
+
+    let stellar = Address::generate(&env);
+    let unindexed = Address::generate(&env);
+    let a = Asset::Stellar(stellar.clone());
+    let b = Asset::Other(symbol_short!("XLM"));
+    let c = Asset::Stellar(unindexed);
+    let prices = [
+        (
+            0u32,
+            3u32,
+            100u64,
+            PriceData {
+                price: -5,
+                timestamp: 100,
+            },
+        ),
+        (
+            0,
+            7,
+            200,
+            PriceData {
+                price: i128::MAX,
+                timestamp: 200,
+            },
+        ),
+        (
+            5,
+            3,
+            100,
+            PriceData {
+                price: 42,
+                timestamp: 100,
+            },
+        ),
+        // A price too large for the small `i128` encoding, and a timestamp
+        // too large for the small `u64` one.
+        (
+            5,
+            7,
+            300,
+            PriceData {
+                price: 1 << 100,
+                timestamp: u64::MAX,
+            },
+        ),
+    ];
+    for (_, id) in &sides {
+        env.as_contract(id, || {
+            env.storage().instance().set(&stellar, &3u32);
+            env.storage().instance().set(&symbol_short!("XLM"), &7u32);
+            for (source, index, ts, p) in &prices {
+                env.storage()
+                    .temporary()
+                    .set(&price_key(*source, *index, *ts), p);
+            }
+        });
+    }
+
+    let mut calls: Vec<(&str, SVec<Val>)> = Vec::new();
+    for asset in [&a, &b, &c] {
+        calls.push(("get_asset_as_u32", vec![&env, asset.into_val(&env)]));
+        for ts in [100u64, 200, 300, u64::MAX] {
+            calls.push(("price", vec![&env, asset.into_val(&env), ts.into_val(&env)]));
+            for source in [0u32, 5] {
+                calls.push((
+                    "price_by_source",
+                    vec![
+                        &env,
+                        source.into_val(&env),
+                        asset.into_val(&env),
+                        ts.into_val(&env),
+                    ],
+                ));
+            }
+        }
+    }
+
+    let mut found = 0;
+    for (name, args) in &calls {
+        let f = Symbol::new(&env, name);
+        let outcomes: Vec<String> = sides
+            .iter()
+            .map(|(_, id)| {
+                if *name == "get_asset_as_u32" {
+                    let r = env.try_invoke_contract::<Option<u32>, soroban_sdk::Error>(
+                        id,
+                        &f,
+                        args.clone(),
+                    );
+                    match r {
+                        Ok(Ok(v)) => format!("{v:?}"),
+                        _ => "fails".to_string(),
+                    }
+                } else {
+                    let r = env.try_invoke_contract::<Option<PriceData>, soroban_sdk::Error>(
+                        id,
+                        &f,
+                        args.clone(),
+                    );
+                    match r {
+                        Ok(Ok(v)) => {
+                            found += usize::from(v.is_some());
+                            format!("{v:?}")
+                        }
+                        _ => "fails".to_string(),
+                    }
+                }
+            })
+            .collect();
+        assert_eq!(
+            outcomes[0], outcomes[1],
+            "{name}{args:?}: original {} / recompiled {}",
+            outcomes[0], outcomes[1]
+        );
+    }
+    // Both sides found every stored price the calls ask for.
+    assert_eq!(found, 2 * 6, "stored prices read");
+}
