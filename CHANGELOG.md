@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — xycloans's `borrow_erc` returns `Ok(())` on success (issue #73)
+
+`borrow_erc` ended in `Err(Error::AlreadyInitialized)` on every path that
+reached its end, the success path included.
+
+Its `[Val; 4]` buffer for `exec_op`'s arguments is filled by a loop rustc
+rotated: the rest of the function sits in the loop's exit arm, and the
+loop counter is reused to hold the function's result code, which the
+shared `return table[code]` reads after the loop. The lift ran the loop
+body once and left the counter at its first value, `0`, the index of
+`AlreadyInitialized`.
+
+- **A rotated fill is unrolled** when its counter starts at a constant and
+  steps exactly to the limit, the fill stores a constant, and the exit arm
+  never falls through, never returns to the fill or the loop head, and
+  reuses the counter to carry a value to a join after the loop. The fill
+  becomes its stores and the exit arm runs once with the counter at the
+  limit. Fills whose exit arm returns, or does not reuse the counter, keep
+  their loop model: unrolling those made two fixtures' output worse.
+- **rustc's counted copy loop**, `block { loop { .. br_if 1 .. br 0 } }`,
+  leaves only to the end of its own block. Inside a rewritten join region
+  it is now kept whole as one instruction, as a loop with no exit already
+  is. Wrapping it as an exact loop read `exec_op`'s copied arguments one
+  slot off.
+
+Only xycloans's output changes: `borrow_erc`'s last line. Not changed
+here: the repayment check that `borrow` and `borrow_erc` inline
+(`LoanNotRepaid` when `transfer_from` fails) is still lost in both, and
+`borrow`'s `exec_op` arguments are still lost.
+
 ### Fixed — xycloans's reads default to `0` and its errors are returned (issue #73)
 
 xycloans compiled for the first time in the previous change, and the

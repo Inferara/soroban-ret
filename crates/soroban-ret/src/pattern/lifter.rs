@@ -13287,6 +13287,9 @@ fn lift_function_body_once(
     // Unreachable handler only emits Panic for genuine user panics (issue #11).
     let mut structured = super::structurize::structurize(&func.body);
     super::cfg_analysis::classify_safety_net_unreachables(&mut structured, wasm_module);
+    // rustc's rotated `[CONST; N]` fill with the code after it in the exit
+    // arm (issue #73): straight-line, so no loop model has to carry it.
+    super::restructure::unroll_fill_loops(&mut structured);
     // Layer B (issue #12): rewrite multi-level `br_if` to a `fail_with_error`
     // tail into a nested `if cond { panic_with_error!(…) }` (see
     // `recover_fail_with_error_branches`).
