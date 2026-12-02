@@ -50,6 +50,7 @@ fn optimize_stmts_to_fixpoint(stmts: Vec<SorobanStmt>, preserve_orphans: bool) -
     // already processed the loop as a `Loop`. This confines `SorobanStmt::For`
     // to a single late rewrite + codegen, instead of every optimizer walker.
     let current = recover_for_loops(current);
+    let current = fold_struct_rebuilds(current);
     // Final safety net: replace any provably-broken construct that survived
     // lifting + optimization with honest, compiling output (see `correctness`).
     // Runs dead last, on the final IR shape, so it never masks recoverable work.
@@ -4099,9 +4100,103 @@ fn fold_select_const_compare(
 
 /// Constant/boolean-fold one expression (`bool == 1` → `bool`, …) — for
 /// lifter code that builds a condition outside the statement-level passes.
-/// The value `v` when every field `f` of a struct literal is `v.f` (through
-/// a `ValConvert`), `v` a local, a parameter, or a local's `unwrap()`.
-fn struct_rebuilt_from(fields: &[(String, SorobanExpr)]) -> Option<SorobanExpr> {
+/// `S { a: v.a, b: v.b }` → `v` when `v` provably holds an `S` (issue #73:
+/// lightecho pushes the price it read; band returns the config it read).
+///
+/// The proof is the binding: every `let v = …` of the name is a storage read
+/// typed `S` (`get::<_, S>(&k).unwrap()` for `v`, `get::<_, S>(&k)` for
+/// `v.unwrap()`). A struct literal of `S` lists every field of `S`, so the
+/// fields cover the value. Anything else (an untyped or differently typed
+/// binding, a parameter, a name bound twice with different types) stays a
+/// literal: the field names alone do not prove the source is an `S`.
+pub fn fold_struct_rebuilds(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    use std::collections::HashMap;
+    let mut types: HashMap<String, Option<(String, bool)>> = HashMap::new();
+    collect_typed_get_bindings(&stmts, &mut types);
+    let types: HashMap<String, (String, bool)> = types
+        .into_iter()
+        .filter_map(|(n, t)| t.map(|t| (n, t)))
+        .collect();
+    if types.is_empty() {
+        return stmts;
+    }
+    super::correctness::map_exprs_in_stmts(stmts, &|e| fold_struct_rebuild_expr(e, &types))
+}
+
+/// Record, per `let` name, the `(type, unwrapped)` of a typed storage read it
+/// is bound to; `None` once any binding of the name is something else.
+fn collect_typed_get_bindings(
+    stmts: &[SorobanStmt],
+    out: &mut std::collections::HashMap<String, Option<(String, bool)>>,
+) {
+    for stmt in stmts {
+        match stmt {
+            SorobanStmt::Let { name, value, .. } => {
+                let typed = match value {
+                    SorobanExpr::CastAs { value, target_type } => match &**value {
+                        SorobanExpr::StorageGet {
+                            unwrap,
+                            on_missing: None,
+                            ..
+                        } => Some((target_type.clone(), *unwrap)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let entry = out.entry(name.clone()).or_insert_with(|| typed.clone());
+                if *entry != typed {
+                    *entry = None;
+                }
+            }
+            SorobanStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_typed_get_bindings(then_body, out);
+                collect_typed_get_bindings(else_body, out);
+            }
+            SorobanStmt::Match { arms, .. } => {
+                for a in arms {
+                    collect_typed_get_bindings(&a.body, out);
+                }
+            }
+            SorobanStmt::Loop { body } | SorobanStmt::Block(body) => {
+                collect_typed_get_bindings(body, out)
+            }
+            SorobanStmt::For { var, body, .. } => {
+                out.insert(var.clone(), None);
+                collect_typed_get_bindings(body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn fold_struct_rebuild_expr(
+    expr: SorobanExpr,
+    types: &std::collections::HashMap<String, (String, bool)>,
+) -> SorobanExpr {
+    let expr = super::correctness::map_subexprs(expr, &|e| fold_struct_rebuild_expr(e, types));
+    match expr {
+        SorobanExpr::StructConstruct { type_name, fields } => {
+            match struct_rebuilt_from(&type_name, &fields, types) {
+                Some(v) => v,
+                None => SorobanExpr::StructConstruct { type_name, fields },
+            }
+        }
+        other => other,
+    }
+}
+
+/// The value `v` when every field `f` of a struct literal of `type_name` is
+/// `v.f` (through a `ValConvert`) and `v`'s binding is a read typed
+/// `type_name` (see [`fold_struct_rebuilds`]).
+fn struct_rebuilt_from(
+    type_name: &str,
+    fields: &[(String, SorobanExpr)],
+    types: &std::collections::HashMap<String, (String, bool)>,
+) -> Option<SorobanExpr> {
     let mut source: Option<&SorobanExpr> = None;
     for (name, e) in fields {
         let e = match e {
@@ -4117,16 +4212,21 @@ fn struct_rebuilt_from(fields: &[(String, SorobanExpr)]) -> Option<SorobanExpr> 
         source = Some(object);
     }
     let v = source?;
-    let plain = |e: &SorobanExpr| {
-        matches!(
-            e,
-            SorobanExpr::Local(_) | SorobanExpr::NamedLocal(_) | SorobanExpr::Param(_)
-        )
+    let name = |e: &SorobanExpr| match e {
+        SorobanExpr::Local(i) => Some(format!("var_{i}")),
+        SorobanExpr::NamedLocal(n) => Some(n.clone()),
+        _ => None,
     };
-    let ok = plain(v)
-        || matches!(v, SorobanExpr::MethodCall { object, method, args }
-            if method == "unwrap" && args.is_empty() && plain(object));
-    ok.then(|| v.clone())
+    let (binding, unwrapped) = match v {
+        SorobanExpr::MethodCall {
+            object,
+            method,
+            args,
+        } if method == "unwrap" && args.is_empty() => (name(object)?, false),
+        other => (name(other)?, true),
+    };
+    let (ty, is_unwrapped) = types.get(&binding)?;
+    (ty == type_name && *is_unwrapped == unwrapped).then(|| v.clone())
 }
 
 pub(crate) fn fold_expr_standalone(expr: SorobanExpr) -> SorobanExpr {
@@ -4727,19 +4827,10 @@ fn fold_expr(expr: SorobanExpr) -> SorobanExpr {
             threshold: Box::new(fold_expr(*threshold)),
             extend_to: Box::new(fold_expr(*extend_to)),
         },
-        SorobanExpr::StructConstruct { type_name, fields } => {
-            let fields: Vec<(String, SorobanExpr)> =
-                fields.into_iter().map(|(n, e)| (n, fold_expr(e))).collect();
-            // `S { a: v.a, b: v.b }` rebuilding every field of a struct value
-            // from that same value (issue #73: lightecho pushes the price it
-            // read) is the value. A struct literal lists every field, so the
-            // fields cover it; `v` is a variable or its `unwrap()`, read once
-            // instead of once per field.
-            match struct_rebuilt_from(&fields) {
-                Some(v) => v,
-                None => SorobanExpr::StructConstruct { type_name, fields },
-            }
-        }
+        SorobanExpr::StructConstruct { type_name, fields } => SorobanExpr::StructConstruct {
+            type_name,
+            fields: fields.into_iter().map(|(n, e)| (n, fold_expr(e))).collect(),
+        },
         SorobanExpr::EnumConstruct {
             type_name,
             variant,
@@ -11496,6 +11587,7 @@ mod tests {
     /// literal.
     #[test]
     fn struct_rebuilt_from_its_own_fields_is_the_value() {
+        use crate::ir::soroban_ir::StorageType;
         let unwrap = |n: u32| SorobanExpr::MethodCall {
             object: Box::new(SorobanExpr::Local(n)),
             method: "unwrap".into(),
@@ -11505,51 +11597,118 @@ mod tests {
             object: Box::new(src),
             field: f.into(),
         };
-        let lit = |fields: Vec<(&str, SorobanExpr)>| SorobanExpr::StructConstruct {
-            type_name: "PriceData".into(),
+        let lit = |ty: &str, fields: Vec<(&str, SorobanExpr)>| SorobanExpr::StructConstruct {
+            type_name: ty.into(),
             fields: fields
                 .into_iter()
                 .map(|(n, e)| (n.to_string(), e))
                 .collect(),
         };
-        let same = lit(vec![
-            ("price", field(unwrap(7), "price")),
-            (
-                "timestamp",
-                SorobanExpr::ValConvert {
-                    value: Box::new(field(unwrap(7), "timestamp")),
-                    target_type: "u64".into(),
-                },
-            ),
-        ]);
-        assert_eq!(fold_expr(same), unwrap(7));
-        for kept in [
-            lit(vec![
-                ("price", field(unwrap(7), "price")),
-                ("timestamp", field(unwrap(8), "timestamp")),
-            ]),
-            lit(vec![
-                ("price", field(unwrap(7), "timestamp")),
-                ("timestamp", field(unwrap(7), "price")),
-            ]),
-            lit(vec![(
-                "price",
-                field(
-                    SorobanExpr::StorageGet {
-                        storage_type: crate::ir::soroban_ir::StorageType::Temporary,
-                        key: Box::new(SorobanExpr::U32Literal(1)),
-                        unwrap: true,
-                        on_missing: None,
+        // `let var_N = get::<_, ty>(&k)` (`unwrap` false) or `.unwrap()`.
+        let bind = |n: u32, ty: Option<&str>, unwrapped: bool| {
+            let get = SorobanExpr::StorageGet {
+                storage_type: StorageType::Temporary,
+                key: Box::new(SorobanExpr::U32Literal(1)),
+                unwrap: unwrapped,
+                on_missing: None,
+            };
+            SorobanStmt::Let {
+                name: format!("var_{n}"),
+                mutable: false,
+                value: match ty {
+                    Some(t) => SorobanExpr::CastAs {
+                        value: Box::new(get),
+                        target_type: t.into(),
                     },
-                    "price",
+                    None => get,
+                },
+            }
+        };
+        let price = |src: fn(u32) -> SorobanExpr, n: u32| {
+            lit(
+                "PriceData",
+                vec![
+                    ("price", field(src(n), "price")),
+                    (
+                        "timestamp",
+                        SorobanExpr::ValConvert {
+                            value: Box::new(field(src(n), "timestamp")),
+                            target_type: "u64".into(),
+                        },
+                    ),
+                ],
+            )
+        };
+        let run = |binding: SorobanStmt, e: SorobanExpr| {
+            let out = fold_struct_rebuilds(vec![binding, SorobanStmt::Expr(e)]);
+            match out.into_iter().nth(1) {
+                Some(SorobanStmt::Expr(e)) => e,
+                other => panic!("{other:?}"),
+            }
+        };
+        let unwrap_fn: fn(u32) -> SorobanExpr = |n| SorobanExpr::MethodCall {
+            object: Box::new(SorobanExpr::Local(n)),
+            method: "unwrap".into(),
+            args: Vec::new(),
+        };
+        let local_fn: fn(u32) -> SorobanExpr = SorobanExpr::Local;
+
+        // An Option read typed `PriceData`, rebuilt from its `unwrap()`.
+        assert_eq!(
+            run(bind(7, Some("PriceData"), false), price(unwrap_fn, 7)),
+            unwrap(7)
+        );
+        // An unwrapped read typed `PriceData`, rebuilt from the variable.
+        assert_eq!(
+            run(bind(7, Some("PriceData"), true), price(local_fn, 7)),
+            SorobanExpr::Local(7)
+        );
+        let kept = [
+            // The binding is another type with the same field names: a
+            // `Small { a: large.a }` is not `large`.
+            (bind(7, Some("Large"), false), price(unwrap_fn, 7)),
+            // The binding's type is unknown.
+            (bind(7, None, false), price(unwrap_fn, 7)),
+            // `v` is an Option, not a `PriceData`.
+            (bind(7, Some("PriceData"), false), price(local_fn, 7)),
+            // Fields from two sources, or swapped.
+            (
+                bind(7, Some("PriceData"), false),
+                lit(
+                    "PriceData",
+                    vec![
+                        ("price", field(unwrap(7), "price")),
+                        ("timestamp", field(unwrap(8), "timestamp")),
+                    ],
                 ),
-            )]),
-        ] {
+            ),
+            (
+                bind(7, Some("PriceData"), false),
+                lit(
+                    "PriceData",
+                    vec![
+                        ("price", field(unwrap(7), "timestamp")),
+                        ("timestamp", field(unwrap(7), "price")),
+                    ],
+                ),
+            ),
+        ];
+        for (binding, e) in kept {
             assert!(
-                matches!(fold_expr(kept.clone()), SorobanExpr::StructConstruct { .. }),
-                "{kept:?}"
+                matches!(run(binding, e.clone()), SorobanExpr::StructConstruct { .. }),
+                "{e:?}"
             );
         }
+        // Two bindings of the name with different types prove nothing.
+        let out = fold_struct_rebuilds(vec![
+            bind(7, Some("PriceData"), false),
+            bind(7, Some("Large"), false),
+            SorobanStmt::Expr(price(unwrap_fn, 7)),
+        ]);
+        assert!(matches!(
+            out.last(),
+            Some(SorobanStmt::Expr(SorobanExpr::StructConstruct { .. }))
+        ));
     }
 
     /// A read inside a `Shl`, a `Some`, a `Try` or a `VecTryIterFold` follows

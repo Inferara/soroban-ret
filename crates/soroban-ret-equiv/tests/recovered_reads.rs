@@ -89,17 +89,6 @@ fn lightecho_price_history_matches_the_original() {
         soroban_ret_equiv::recompile_to_wasm(&cut_down(&src, &["prices", "prices_by_source"]))
             .expect("the recovered functions recompile");
 
-    let env = Env::new_with_config(EnvTestConfig {
-        capture_snapshot_at_drop: false,
-    });
-    let sides = [
-        ("original", env.register(original, ())),
-        ("recompiled", env.register(recompiled.as_slice(), ())),
-    ];
-    let stellar = Address::generate(&env);
-    let a = Asset::Stellar(stellar.clone());
-    let b = Asset::Other(symbol_short!("XLM"));
-
     // (last_timestamp, resolution, stored (source, index, timestamp)s)
     let histories: [History; 4] = [
         // No price published yet.
@@ -150,8 +139,18 @@ fn lightecho_price_history_matches_the_original() {
         ),
     ];
 
-    let mut found = 0;
     for (last, resolution, stored) in histories {
+        // A fresh ledger per history: no price of another history is read.
+        let env = Env::new_with_config(EnvTestConfig {
+            capture_snapshot_at_drop: false,
+        });
+        let sides = [
+            ("original", env.register(original, ())),
+            ("recompiled", env.register(recompiled.as_slice(), ())),
+        ];
+        let stellar = Address::generate(&env);
+        let a = Asset::Stellar(stellar.clone());
+        let b = Asset::Other(symbol_short!("XLM"));
         for (_, id) in &sides {
             env.as_contract(id, || {
                 let st = env.storage().instance();
@@ -176,13 +175,16 @@ fn lightecho_price_history_matches_the_original() {
                 }
             });
         }
+        // Each call, with the number of prices the walk reads for it.
         let mut calls: Vec<(&str, SVec<Val>)> = Vec::new();
-        for asset in [&a, &b] {
+        let mut expected = 0;
+        for (asset, index) in [(&a, 3u32), (&b, 7)] {
             for records in [0u32, 1, 3, 6, 20, 25] {
                 calls.push((
                     "prices",
                     vec![&env, asset.into_val(&env), records.into_val(&env)],
                 ));
+                expected += walk(last, resolution, stored, 0, index, records);
                 for source in [0u32, 5, 9] {
                     calls.push((
                         "prices_by_source",
@@ -193,37 +195,79 @@ fn lightecho_price_history_matches_the_original() {
                             records.into_val(&env),
                         ],
                     ));
+                    expected += walk(last, resolution, stored, source, index, records);
                 }
             }
         }
+        let mut found = [0usize; 2];
         for (name, args) in &calls {
             let f = Symbol::new(&env, name);
             let outcomes: Vec<String> = sides
                 .iter()
-                .map(|(_, id)| {
+                .zip(found.iter_mut())
+                .map(|((_, id), found)| {
                     match env.try_invoke_contract::<Option<SVec<PriceData>>, soroban_sdk::Error>(
                         id,
                         &f,
                         args.clone(),
                     ) {
                         Ok(Ok(v)) => {
-                            found += v.as_ref().map_or(0, |v| v.len() as usize);
+                            *found += v.as_ref().map_or(0, |v| v.len() as usize);
                             format!("{v:?}")
                         }
                         _ => "fails".to_string(),
                     }
                 })
                 .collect();
+            // Every asset is indexed and every history is valid: no call fails.
+            assert_ne!(
+                outcomes[0], "fails",
+                "{name}{args:?} (last {last}, resolution {resolution}) fails"
+            );
             assert_eq!(
                 outcomes[0], outcomes[1],
                 "{name}{args:?} (last {last}, resolution {resolution}): original {} / recompiled {}",
                 outcomes[0], outcomes[1]
             );
         }
+        // Each side read every price the walk reaches, in this history: the
+        // gap, the stop before 0 and the cap of 20 are each counted here.
+        assert_eq!(
+            found, [expected; 2],
+            "prices read (last {last}, resolution {resolution})"
+        );
+        assert_eq!(
+            expected > 0,
+            !stored.is_empty(),
+            "history {last} reads a price"
+        );
     }
-    // Both sides collected prices (the walks are not all empty).
-    assert!(found > 0, "no prices collected");
-    eprintln!("prices collected per side: {}", found / 2);
+}
+
+/// How many stored prices lightecho's walk reads: from `last` back by
+/// `resolution`, at most `min(records, 20)` steps, stopping before a step
+/// would go below 0; nothing when no price was ever published (`last` 0).
+fn walk(
+    last: u64,
+    resolution: u32,
+    stored: &[(u32, u32, u64)],
+    source: u32,
+    index: u32,
+    records: u32,
+) -> usize {
+    if last == 0 {
+        return 0;
+    }
+    let (mut steps, mut ts, mut read) = (records.min(20), last, 0);
+    while steps > 0 {
+        read += usize::from(stored.contains(&(source, index, ts)));
+        if ts < u64::from(resolution) {
+            break;
+        }
+        steps -= 1;
+        ts -= u64::from(resolution);
+    }
+    read
 }
 
 /// Issue #73: lightecho's `get_asset_as_u32`, `price` and `price_by_source`

@@ -12687,6 +12687,7 @@ fn lift_function_body(
     }
     EXACT_LOOP_DECLINED.with(|c| c.set(false));
     sink_option_return_into_branches(&mut lifted.stmts, return_type);
+    lifted.stmts = crate::ir::optimizer::fold_struct_rebuilds(std::mem::take(&mut lifted.stmts));
     lifted.stmts = clone_repeated_option_unwraps(std::mem::take(&mut lifted.stmts));
     lifted
 }
