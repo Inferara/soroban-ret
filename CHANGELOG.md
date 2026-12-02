@@ -7,6 +7,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — xycloans's calls carry what its bytecode passes (issue #73)
+
+Four places where xycloans's output said something its bytecode does not:
+
+```rust
+// decompiled, before                       // now
+env.try_invoke_contract(&token_id,          env.try_invoke_contract(&token_id,
+    &var_3,  // a lost loop's leftover          &Symbol::new(&env, "transfer_from"),
+    ..);                                        ..);
+exec_op(self, self, token_id, ..)           exec_op(self, token_id, todo!(), todo!())
+pub fn shares(..) -> i128 { .. 11 }         pub fn shares(..) -> i128 { .. todo!() }
+.set(&FeePerShareParticular(a), &267)       .set(&FeePerShareParticular(a), todo!())
+```
+
+- **`Symbol::new` of a long name.** A name longer than a small symbol (9
+  characters) is built by the SDK with `symbol_new_from_linear_memory`. The
+  call is now executed on its static string, and only a result that is the
+  symbol of exactly that string is taken.
+- **An argument array copied into the call's buffer** is read from the copy,
+  in address order, in the frame the loop's pointer points into. An unknown
+  source word is unknown in the copy too. `exec_op` read its arguments one
+  slot off.
+- **The SDK's `i128`/`u128` encoder**, known by its exact compiled shape,
+  encodes exactly the value its two limbs make up. Its small-value branch
+  returns first, and the lift took `(lo << 8) | 11` as the result: `11` is
+  the encoding of a leftover `0`, `267` of a leftover `1`. The result is now
+  the value when both limbs are proven halves of it, otherwise a hole. A
+  constant pair is not proof. fxdao-oracle's stored
+  `AssetRecord { price: 8796093547275, .. }` was the same leftover.
+- **A symbol literal bound to a local** no longer replaces the statement
+  before it. A literal is emitted as no statement, so that statement belongs
+  to something else: aqua-rewards lost an `extend_ttl`, and blend-backstop a
+  `current_contract_address()` call.
+
+xycloans now compiles (corpus ratchet 251 -> 250, 3 of 24 contracts clean).
+That means the equivalence gate runs it for the first time: 9 functions,
+1120 cases, 38.3% match. It finds **491 divergences** that the compile error
+had hidden:
+
+- 378 cases lose a guard: `amount <= 0` (error 6) and `balance < amount`
+  (error 2);
+- 88 cases trap where the original returns (`shares`, `matured`,
+  `update_fee_rewards`);
+- 16 `initialize` cases return where the original fails with error 0;
+- 5 `withdraw_matured` cases trap instead of failing with error 3.
+
+They count against a ceiling of xycloans's own (`KNOWN_DIVERGENT_CONTRACTS`,
+491, to be lowered as they are fixed); every other contract stays at 0.
+Behavioral match overall falls to 68.5% (from 76.1%). Holes rise to 1265
+cases in 17 functions. Restoration: xycloans 96.2% -> 93.6%, fxdao-oracle
+91.5% -> 91.2%, overall 88.0% -> 87.9%.
+
+Not done: the `i128` arguments `amount` and `fee` stay holes. The decoded
+`amount` is known, but xycloans's balance and supply getters still read a
+leftover `0` or `1`, and the two together would make wrong sums
+(`1 + amount`).
+
 ### Fixed — a lost call argument or stored value is a hole, not a guessed parameter (issue #73)
 
 When the value passed to a cross-contract call, or written to storage, was

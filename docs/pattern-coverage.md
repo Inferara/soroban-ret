@@ -278,8 +278,9 @@ every mainnet corpus contract and `cargo check`s the result for
 lifter emitted: output that *looks* like code but does not type-check. The
 metric is "wrong output", not "incomplete output".
 
-Current status: **251 hard errors across 24 contracts** (ceiling 251), with
-**2 contracts compiling cleanly** — `digicus` and `unknown-oracle`.
+Current status: **250 hard errors across 24 contracts** (ceiling 250), with
+**3 contracts compiling cleanly** — `digicus`, `unknown-oracle` and
+`xycloans`.
 Down from 1042 at the start of the v0.0.4 cycle, and up from 303: the
 equivalence gate showed that `fxdao-oracle` and `soroswap-CA4HEQTL` compiled
 cleanly only because function bodies had been silently truncated; with the
@@ -326,7 +327,14 @@ index, proven by executing the helper. The step to 255 did the same for
 step to 251 rebuilt `prices` / `prices_by_source`, the walk back through
 the price history: the loop leaves itself from two places to one join, so
 the restructure pass keeps it whole and the lifter follows each path through
-its body, with the values it carries as `let mut` variables. Every
+its body, with the values it carries as `let mut` variables. The step to
+250 made xycloans compile: `transfer_from` is a `Symbol::new` proven by
+executing the SDK's builder on its static string, the arguments copied into
+a call's buffer are read from the copy, and the SDK's `i128` encoder yields
+the value its limbs make up or a hole (it had returned `11`, the encoding of
+a leftover `0`). The equivalence gate then ran xycloans for the first time
+and found 491 divergences the compile error had hidden; they are counted
+against a ceiling of its own. Every
 intermediate *rise* in
 this ratchet has been an audited, deliberate unmask (fixing a type error
 un-suppresses pre-existing brokenness rustc's error recovery was hiding); see

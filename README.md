@@ -219,13 +219,14 @@ Three heavier gates compile decompiled output back for `wasm32v1-none` and are o
 # ≥95% of fixtures recompile (cargo check) — currently 38/38 = 100% (4 with holes skipped)
 SOROBAN_RET_COMPILE_BACK=1 cargo test -p soroban-ret --test compile_back
 
-# mainnet corpus hard-error ratchet — currently 251 errors, 2 of 24 clean
+# mainnet corpus hard-error ratchet — currently 250 errors, 3 of 24 clean
 SOROBAN_RET_CORPUS_SOUNDNESS=1 cargo test -p soroban-ret --test corpus_soundness
 
 # functional equivalence: recompile to wasm, run BOTH the original and
 # recompiled contract through soroban-env-host, and diff their outputs
 # — currently 0 divergences (cases that stop at a `todo!()` hole are
-# counted apart, as unverified)
+# counted apart, as unverified); xycloans, first executed in issue #73,
+# has its own ratchet of 491 known divergences
 SOROBAN_RET_EQUIV=1 cargo test -p soroban-ret-equiv --test equivalence
 ```
 
