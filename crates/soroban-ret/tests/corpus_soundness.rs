@@ -685,7 +685,11 @@ use std::process::Command;
 /// the function's `Option` result is returned on each path; constant-key
 /// out-pointer getters are lowered, which also gives phoenix's
 /// `query_admin` its `AdminNotSet` return; −4, no rise).
-const ERROR_CEILING: u32 = 251;
+/// → 250 (issue #73, xycloans compiles: `transfer_from` is `Symbol::new`
+/// proven by executing the SDK's builder, copied call arguments are read
+/// from the copy, the SDK `i128` encoder yields its limbs' value or a hole;
+/// −1, no rise).
+const ERROR_CEILING: u32 = 250;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

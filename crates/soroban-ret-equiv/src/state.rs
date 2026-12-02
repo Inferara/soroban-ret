@@ -168,7 +168,18 @@ impl World {
     /// ledger. `None` when registration fails: a constructor that rejects the
     /// arguments, or one that needs arguments that were not given.
     pub(crate) fn new(wasm: &[u8], ctor_args: &[ScVal], callees: &[Callee<'_>]) -> Option<World> {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        World::register(wasm, ctor_args, callees).ok()
+    }
+
+    /// [`World::new`], saying why registration failed: the message the
+    /// registration panicked with (empty when it carried none, or when an
+    /// argument could not be converted).
+    pub(crate) fn register(
+        wasm: &[u8],
+        ctor_args: &[ScVal],
+        callees: &[Callee<'_>],
+    ) -> Result<World, String> {
+        let registered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let env = fresh_env();
             for c in callees {
                 if c.wasm == wasm {
@@ -185,9 +196,16 @@ impl World {
             Some(World {
                 snapshot: env.to_snapshot(),
             })
-        }))
-        .ok()
-        .flatten()
+        }));
+        match registered {
+            Ok(Some(world)) => Ok(world),
+            Ok(None) => Err(String::new()),
+            Err(payload) => Err(payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default()),
+        }
     }
 
     fn env(&self) -> Env {

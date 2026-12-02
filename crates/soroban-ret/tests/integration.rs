@@ -755,7 +755,11 @@ fn test_decompile_constructor() {
             "DataKey::Instance(_) => env.storage().instance().get(&key)",
         ],
     );
-    assert!(!source.contains("todo!("), "unexpected todo! artifact");
+    // The constructor's three stored values (`init_value`, `init_value * 2`,
+    // `init_value * 3`) are lost Val encodings: three holes, and no guessed
+    // `&init_value` (issue #73).
+    assert_eq!(source.matches("todo!(").count(), 3, "{source}");
+    assert!(!source.contains("&init_value"), "{source}");
 }
 
 // -------------------------------------------------------------------------
@@ -1298,6 +1302,9 @@ fn test_decompile_contract_with_constructor() {
     //  - DataKey enum with tuple variants
     //  - match expression dispatch over DataKey
     //  - __constructor host function
+    // The stored values are computed from `init_value`; the Val-encoding
+    // artifacts they leave are holes, not `&init_value` (issue #73).
+    cov_mark::check!(stage_4h_artifact_holed);
     let wasm = include_bytes!("../../../tests/fixtures/contract_with_constructor.wasm");
     let source = decompile(wasm).expect("decompilation failed");
     // DataKey variants must appear in declared order.
@@ -1320,21 +1327,29 @@ fn test_decompile_contract_with_constructor() {
         &[
             "env.storage()",
             ".persistent()",
-            ".set(&DataKey::Persistent(init_key)",
-            "&init_value",
+            "DataKey::Persistent(init_key)",
+            "todo!(\"unknown value\")",
             "env.storage()",
             ".temporary()",
             // `* 2` compiled to a bare (wrapping) i32.shl; the wrapping-exact
             // render is `<< 1` — `* 2` would trap on overflow under the
             // canonical checked rebuild where the original wrapped (issue #38
             // t24). `* 3` below is a genuine multiply and keeps its render.
-            ".set(&DataKey::Temp(init_key << 1)",
-            "&init_value",
+            "DataKey::Temp(init_key << 1)",
+            "todo!(\"unknown value\")",
             "env.storage()",
             ".instance()",
-            ".set(&DataKey::Instance(init_key * 3)",
-            "&init_value",
+            "DataKey::Instance(init_key * 3)",
+            "todo!(\"unknown value\")",
         ],
+    );
+    // The values are lost Val encodings, and the bytecode stores
+    // `init_value`, `init_value << 1` (overflow-checked) and `init_value * 3`
+    // (overflow-checked): naming the unused parameter in each place read
+    // back two wrong values, so each is a hole (issue #73).
+    assert!(
+        !source.contains("&init_value"),
+        "a stored value guessed as the unused parameter:\n{source}"
     );
     // get_data: match-arm order mirrors the enum declaration.
     assert_in_fn(
@@ -1353,7 +1368,8 @@ fn test_decompile_contract_with_constructor() {
             ".get(&key)",
         ],
     );
-    assert!(!source.contains("todo!("), "unexpected todo! artifact");
+    // The constructor's three holes, nothing else.
+    assert_eq!(source.matches("todo!(").count(), 3, "{source}");
 }
 
 #[test]
@@ -1694,7 +1710,15 @@ fn test_all_fixtures_decompile() {
 // `events` / `events_ref`: the muxed id published by `transfer` (and, in the
 // by-reference variant, the optional id in both functions) is not recovered;
 // see `test_decompile_events` / `test_decompile_events_ref`.
+//
+// `constructor` / `contract_with_constructor`: the three values the
+// constructor stores (`init_value`, `* 2`, `* 3`) are lost Val encodings, and
+// `import_contract`'s `x` / `y` arguments are re-encoded `u64`s; each is a
+// hole rather than the unused parameter guessed in its place, which read the
+// computed values back wrong (issue #73).
 const KNOWN_I128_TODO_FIXTURES: &[&str] = &[
+    "test_constructor",
+    "contract_with_constructor",
     "test_import_contract",
     "test_events",
     "test_events_ref",
@@ -2095,6 +2119,56 @@ fn aqua_rewards_recovers_fallible_getters_by_execution() {
             &src[start..end]
         );
     }
+}
+
+/// Issue #73: xycloans's cross-contract calls carry what its bytecode
+/// passes, or a hole.
+///
+/// - `transfer_from` is longer than a small symbol, so the SDK builds it
+///   with `symbol_new_from_linear_memory`; executing the builder on its
+///   static string proves the name.
+/// - `borrow_erc` builds `exec_op`'s arguments `[self, token_id,
+///   i128(amount), i128(fee)]` in a temporary array and copies it into the
+///   call's buffer; the copy is read in address order (it read `[self, self,
+///   token_id, ..]` before), and the two `i128`s, whose limbs the lift does
+///   not know, are holes (the third read `true`).
+/// - the SDK's `i128` encoder encodes exactly its limbs: `shares` and
+///   `matured` read a balance the lift does not know, and returned `11`,
+///   the encoding of a leftover `0`.
+#[test]
+fn xycloans_calls_carry_their_bytecode_arguments() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/xycloans-CBV4OSTR.wasm");
+    cov_mark::check!(symbol_new_call_executed);
+    let src = decompile(wasm).expect("xycloans should decompile");
+    assert_in_fn(
+        &src,
+        "pub fn borrow(",
+        &[
+            "&Symbol::new(&env, \"transfer_from\"),",
+            "env.current_contract_address().into_val(&env),\n                receiver_id.into_val(&env),\n                env.current_contract_address().into_val(&env),\n                todo!(\"unknown value\"),",
+        ],
+    );
+    assert_in_fn(
+        &src,
+        "pub fn borrow_erc(",
+        &[
+            "self_addr.into_val(&env),\n                token_id.into_val(&env),\n                todo!(\"unknown value\"),\n                todo!(\"unknown value\"),",
+        ],
+    );
+    for sig in ["pub fn shares(", "pub fn matured("] {
+        let start = src.find(sig).unwrap();
+        let end = start + src[start..].find("\n    pub fn ").unwrap();
+        assert!(
+            !src[start..end].contains("\n        11\n"),
+            "{sig} must not return the encoding of a leftover:\n{}",
+            &src[start..end]
+        );
+    }
+    assert!(!src.contains("&267"), "no encoding of a leftover is stored");
+    assert!(
+        !src.contains("true.into_val(&env)"),
+        "no leftover is passed as `true`"
+    );
 }
 
 /// Issue #67 (and the class-A symptom of issue #80): a key-constructor fold
@@ -3088,10 +3162,13 @@ fn try_invoke_result_mapping_is_a_hole_not_an_unwrap() {
         !src.contains(".unwrap()"),
         "no fabricated unwrap of the try result:\n{src}"
     );
+    // One hole per try-invoking function's result, plus the `x` / `y`
+    // arguments of each of the three calls: re-encoded `u64`s, holes rather
+    // than guessed parameters (issue #73).
     assert_eq!(
         src.matches("todo!(\"unknown value\")").count(),
-        2,
-        "one hole per try-invoking function:\n{src}"
+        2 + 3 * 2,
+        "{src}"
     );
 }
 

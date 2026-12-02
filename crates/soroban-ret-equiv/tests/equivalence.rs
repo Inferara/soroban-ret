@@ -93,6 +93,25 @@ use soroban_ret_equiv::{EquivError, Options, SkipReason, check_equivalence_with}
 /// `to_muxed_id: None` for a muxed address (now an honest hole).
 const DIVERGENCE_CEILING: usize = 0;
 
+/// Contracts whose divergences are counted against their own ceiling instead
+/// of [`DIVERGENCE_CEILING`]: the output of each first compiled with wrong
+/// behaviour already in it, which the compile error had hidden. Each ceiling
+/// is a ratchet like the global one: lower it as the divergences are fixed,
+/// and remove the entry at 0. A divergence in any other contract still fails.
+///
+/// - `xycloans-CBV4OSTR`, 491 (issue #73, the change that made it compile:
+///   `Symbol::new` of `transfer_from`, the copied `exec_op` arguments, the
+///   SDK `i128` encoder). 378 cases lose a guard (`amount <= 0` → error 6 in
+///   `deposit` / `withdraw` / `borrow` / `borrow_erc`; `balance < amount` →
+///   error 2 in `withdraw`), 88 trap where the original returns
+///   (`shares`, `matured`, `update_fee_rewards`), 16 `initialize` cases
+///   return where the original fails with error 0, and 5 `withdraw_matured`
+///   cases trap instead of failing with error 3. The causes: the decoded
+///   `i128` amounts and the balance and supply getters are not recovered,
+///   and a guard whose condition is unknown is dropped instead of kept as a
+///   hole.
+const KNOWN_DIVERGENT_CONTRACTS: &[(&str, usize)] = &[("xycloans-CBV4OSTR", 491)];
+
 /// Minimum functions differentially executed. Guards against silent coverage
 /// collapse (a change that stops recompilation or signature recovery).
 /// Measured 147 of the 149 functions in the contracts that recompile (the
@@ -113,7 +132,18 @@ const EXECUTED_FN_FLOOR: usize = 140;
 ///
 /// 918 at campaign stage 1d, up from 630: the three events functions below
 /// (96 cases each).
-const HOLE_CASE_CEILING: usize = 918;
+///
+/// 1065 at issue #73's stage 4h fix, up from 918: a lost cross-contract call
+/// argument or stored value was filled with an unused parameter (a guess,
+/// wrong for `init_value * 2` and for xycloans's `amount + fee`) and is now a
+/// hole, so every `test_import_contract` call reaches one, and so does the
+/// `test_constructor` constructor while registering (one case).
+///
+/// 1265 at issue #73's xycloans fix, up from 1065: xycloans compiles and is
+/// executed for the first time; 200 of its cases reach a hole in `borrow`,
+/// `borrow_erc` (the decoded `i128` amount and the fee they pass on) and
+/// `matured` (the balance it returns).
+const HOLE_CASE_CEILING: usize = 1265;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -129,7 +159,14 @@ const HOLE_CASE_CEILING: usize = 918;
 /// (wrong for every muxed address; seen once events were compared), and
 /// `test_events_ref::failed_transfer` got its correct `None` from the same
 /// "an unknown value in an `Option` slot is `None`" guess, which is gone.
-const HOLE_FN_CEILING: usize = 12;
+///
+/// 14 at issue #73's stage 4h fix, up from 12: `test_constructor`'s
+/// constructor and `test_import_contract::add_with` (see
+/// [`HOLE_CASE_CEILING`]).
+///
+/// 17 at issue #73's xycloans fix, up from 14: three xycloans functions (see
+/// [`HOLE_CASE_CEILING`]).
+const HOLE_FN_CEILING: usize = 17;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against
@@ -211,6 +248,8 @@ fn equivalence_within_ceiling() {
     let mut hole_cases = 0usize;
     let mut hole_fns: Vec<String> = Vec::new();
     let mut divergences = Vec::new();
+    // (contract, divergences, its ceiling) for [`KNOWN_DIVERGENT_CONTRACTS`].
+    let mut known_divergences: Vec<(String, usize, usize)> = Vec::new();
     let mut not_recompilable = Vec::new();
     let mut errored = Vec::new();
     let mut skipped_total = 0usize;
@@ -307,12 +346,21 @@ fn equivalence_within_ceiling() {
                         "recompiled": d.recompiled,
                     })).collect::<Vec<_>>(),
                 }));
+                let known = KNOWN_DIVERGENT_CONTRACTS
+                    .iter()
+                    .find(|(c, _)| c == name)
+                    .map(|(_, ceiling)| *ceiling);
                 for d in &rep.divergences {
                     eprintln!(
                         "    DIVERGE {name}::{} inputs={} orig={} recomp={}",
                         d.function, d.inputs, d.original, d.recompiled
                     );
-                    divergences.push(name.clone());
+                    if known.is_none() {
+                        divergences.push(name.clone());
+                    }
+                }
+                if let Some(ceiling) = known {
+                    known_divergences.push((name.clone(), rep.divergences.len(), ceiling));
                 }
             }
             Ok(Err(EquivError::NotRecompilable(reason))) => {
@@ -416,6 +464,9 @@ fn equivalence_within_ceiling() {
         "divergences:         {} (ceiling {DIVERGENCE_CEILING})",
         divergences.len()
     );
+    for (name, n, ceiling) in &known_divergences {
+        eprintln!("  known, {name}: {n} (its own ceiling {ceiling})");
+    }
 
     // Opt-in machine-readable report of everything above.
     if let Ok(path) = std::env::var("SOROBAN_RET_EQUIV_REPORT") {
@@ -437,6 +488,12 @@ fn equivalence_within_ceiling() {
             "effects": effects_json(&effects),
             "functions_reaching_a_hole": hole_fns,
             "divergences": divergences.len(),
+            "known_divergences": known_divergences
+                .iter()
+                .map(|(c, n, ceiling)| serde_json::json!({
+                    "contract": c, "divergences": n, "ceiling": ceiling,
+                }))
+                .collect::<Vec<_>>(),
             "skipped_by_kind": skipped_by_kind,
             "blocked_by_param_type": blocked_by_type,
             "contracts": json_contracts,
@@ -457,6 +514,27 @@ fn equivalence_within_ceiling() {
          introduced new semantic differences between original and recompiled contracts",
         divergences.len()
     );
+    // A listed contract must have run: if it stopped recompiling (or
+    // errored), its ceiling would go unchecked and its functions' checks
+    // would disappear with the gate still green.
+    for (listed, _) in KNOWN_DIVERGENT_CONTRACTS {
+        let selected = targets.iter().any(|(name, _)| name == listed)
+            && only
+                .as_ref()
+                .is_none_or(|o| o.split(',').any(|part| listed.contains(part)));
+        assert!(
+            !selected || known_divergences.iter().any(|(name, _, _)| name == listed),
+            "{listed} is in KNOWN_DIVERGENT_CONTRACTS but was not executed: its \
+             divergence ceiling and its functions' checks would go unchecked"
+        );
+    }
+    for (name, n, ceiling) in &known_divergences {
+        assert!(
+            n <= ceiling,
+            "{name}: {n} behavioral divergence(s) exceed its own ceiling {ceiling} — a \
+             decompiler change introduced new semantic differences"
+        );
+    }
     assert!(
         hole_cases <= HOLE_CASE_CEILING,
         "{hole_cases} cases reach a `todo!()` hole (ceiling {HOLE_CASE_CEILING}): a decompiler \

@@ -108,7 +108,8 @@ pub struct EquivReport {
     pub executed_fns: usize,
     /// Each function that could not be executed, and why.
     pub skipped_fns: Vec<SkippedFn>,
-    /// Total (function, input-vector, [`AuthMode`]) cases invoked.
+    /// Total (function, input-vector, [`AuthMode`]) cases invoked, plus one
+    /// for registering a constructor that takes arguments.
     pub executed_cases: usize,
     /// Cases where original and recompiled produced the same outcome.
     pub matched_cases: usize,
@@ -316,6 +317,13 @@ impl Outcome {
     fn is_hole(&self) -> bool {
         matches!(self, Outcome::ContractError(e) if *e == format!("Error(Contract, #{HOLE_ERROR_CODE})"))
     }
+}
+
+/// Did a registration that panicked with `message` stop at a `todo!()` hole
+/// in the recompiled constructor? The host reports the contract error the
+/// hole fails with ([`HOLE_ERROR_CODE`]) in the panic message.
+fn is_hole_failure(message: &str) -> bool {
+    message.contains(&format!("Error(Contract, #{HOLE_ERROR_CODE})"))
 }
 
 /// Contract error code a reached hole fails with in the recompiled contract
@@ -674,13 +682,25 @@ pub fn check_equivalence_with(
                 wasm: callee,
             }];
             let callees: &[Callee<'_>] = if with_callee { &callees } else { &[] };
-            if !ctor_args.is_empty() && World::new(&recompiled, &ctor_args, callees).is_none() {
-                report.divergences.push(Divergence {
-                    function: "__constructor".to_string(),
-                    inputs: format!("{ctor_args:?}"),
-                    original: "registered".to_string(),
-                    recompiled: "registration failed".to_string(),
-                });
+            // Registering with arguments is one compared case, counted
+            // like a call: a match, a hole, or a divergence.
+            if !ctor_args.is_empty() {
+                report.executed_cases += 1;
+                match World::register(&recompiled, &ctor_args, callees) {
+                    Ok(_) => report.matched_cases += 1,
+                    // The recompiled constructor stopped at a hole: an
+                    // unrecovered value, unverified rather than wrong.
+                    Err(why) if is_hole_failure(&why) => {
+                        report.hole_cases += 1;
+                        report.hole_fns.push("__constructor".to_string());
+                    }
+                    Err(_) => report.divergences.push(Divergence {
+                        function: "__constructor".to_string(),
+                        inputs: format!("{ctor_args:?}"),
+                        original: "registered".to_string(),
+                        recompiled: "registration failed".to_string(),
+                    }),
+                }
             }
             // The recompiled contract must be installable in that world.
             if world.with_code(&recompiled).is_none() {
