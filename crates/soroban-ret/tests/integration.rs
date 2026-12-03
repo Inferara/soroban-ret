@@ -2152,7 +2152,7 @@ fn xycloans_calls_carry_their_bytecode_arguments() {
         &src,
         "pub fn borrow_erc(",
         &[
-            "env.current_contract_address().into_val(&env),\n                token_id.into_val(&env),\n                amount.into_val(&env),\n                todo!(\"unknown value\"),",
+            "env.current_contract_address().into_val(&env),\n                    token_id.into_val(&env),\n                    amount.into_val(&env),\n                    todo!(\"unknown value\"),",
         ],
     );
     for sig in ["pub fn shares(", "pub fn matured("] {
@@ -2257,7 +2257,7 @@ fn xycloans_borrow_erc_returns_its_own_result() {
         "pub fn borrow_erc(",
         &[
             "symbol_short!(\"exec_op\")",
-            "env.current_contract_address().into_val(&env),\n                token_id.into_val(&env),\n                amount.into_val(&env),",
+            "env.current_contract_address().into_val(&env),\n                    token_id.into_val(&env),\n                    amount.into_val(&env),",
             "symbol_short!(\"borrow\")",
             "Ok(())\n",
         ],
@@ -2265,6 +2265,52 @@ fn xycloans_borrow_erc_returns_its_own_result() {
     let body = &src[src.find("pub fn borrow_erc(").unwrap()..];
     let body = &body[..body.find("pub fn borrow(").unwrap()];
     assert!(!body.contains("AlreadyInitialized"), "{body}");
+}
+
+/// Issue #73: `borrow` and `borrow_erc` return `Err(LoanNotRepaid)` when the
+/// loan's repayment (`try_call(token, "transfer_from", ..)`) fails. The
+/// inlined repayment check tests the call's `Val` tag for `Void`, sets its
+/// result code to 4 or 7, and the caller returns `table[code]` unless it is
+/// 7. The lift read the tag as unknown, dropped the test, and returned
+/// `Ok(())` after a failed repayment, publishing the `borrow` event too.
+#[test]
+fn xycloans_borrow_returns_loan_not_repaid() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/xycloans-CBV4OSTR.wasm");
+    cov_mark::check!(try_invoke_void_test_bound);
+    cov_mark::check!(guarded_result_code_selected);
+    cov_mark::check!(select_compare_folded);
+    cov_mark::check!(select_refined_in_arm);
+    let src = decompile(wasm).expect("xycloans should decompile");
+    for f in ["pub fn borrow(", "pub fn borrow_erc("] {
+        let start = src.find(f).unwrap();
+        let end = start
+            + 1
+            + src[start + 1..]
+                .find("\n    pub fn ")
+                .unwrap_or(src.len() - start - 1);
+        let body = &src[start..end];
+        // One call, read through its binding.
+        assert_eq!(body.matches("\"transfer_from\"").count(), 1, "{body}");
+        assert!(
+            body.contains("let transfer_from = env.try_invoke_contract::<(), soroban_sdk::Error>("),
+            "{body}"
+        );
+        // The updates run only after a repayment; a failed one returns the error
+        // and publishes nothing.
+        let ok = body
+            .find("if transfer_from == Result::Ok(Result::Ok(())) {")
+            .expect(body);
+        let fail = body
+            .find("if transfer_from != Result::Ok(Result::Ok(())) {\n")
+            .expect(body);
+        let err = body.find("return Err(Error::LoanNotRepaid);").expect(body);
+        let event = body.find("symbol_short!(\"borrow\")").expect(body);
+        assert!(ok < fail && fail < err && err < event, "{body}");
+        assert!(
+            body[ok..fail].contains("DataKey::FeePerShareUniversal"),
+            "{body}"
+        );
+    }
 }
 
 /// Issue #67 (and the class-A symptom of issue #80): a key-constructor fold

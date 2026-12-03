@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — xycloans's `borrow` and `borrow_erc` return `LoanNotRepaid` (issue #73)
+
+When the loan's repayment (`try_invoke_contract(token, "transfer_from",
+..)`) failed, both functions still updated the dust and fee totals,
+published the `borrow` event, and returned `Ok(())`. The original returns
+`Err(Error::LoanNotRepaid)` and does none of that.
+
+The repayment helper both functions inline sets its result code to `4`,
+tests whether the call returned `Void`, and only then makes the updates
+and sets the code to `7`. The caller returns `table[code]` unless the code
+is `7`. Four changes, which only work together:
+
+- **The tag of a `try_call` result stays known** inside an inlined helper.
+  The test `(r & 0xFF) == 2` becomes `result == Ok(Ok(()))` on
+  `try_invoke_contract::<(), _>`, which holds exactly when the host
+  returned `Void`. The call is bound once (`let transfer_from = ..`) so the
+  test reads its result rather than calling again.
+- **A helper's result code joins as a select.** A local preset to one
+  constant, set to another by a guarded body, and returned becomes
+  `select(c, 4, 7)` instead of either constant.
+- **The caller's test reads the condition back:** `select(c, 4, 7) != 7`
+  is `c`. Inside `if c`, a local holding `select(c, x, y)` is `x` (and `y`
+  in the `else`), so the failing arm reads `table[4]`, `LoanNotRepaid`.
+  Only a condition built from bindings, parameters and constants is
+  assumed this way, never one that would call the host again.
+- **The return tail reaches past a counted copy** whose counter the arm
+  sets again afterwards. `borrow_erc`'s failing arm still holds its
+  argument-copy loop, whose counter is the result-code local; the
+  repayment code overwrites it, so the shared `return table[code]` can be
+  copied into that arm too.
+
+Only xycloans's output changes, and only these two functions.
+
 ### Fixed — xycloans's `borrow_erc` returns `Ok(())` on success (issue #73)
 
 `borrow_erc` ended in `Err(Error::AlreadyInitialized)` on every path that
@@ -33,9 +66,8 @@ body once and left the counter at its first value, `0`, the index of
   slot off.
 
 Only xycloans's output changes: `borrow_erc`'s last line. Not changed
-here: the repayment check that `borrow` and `borrow_erc` inline
-(`LoanNotRepaid` when `transfer_from` fails) is still lost in both, and
-`borrow`'s `exec_op` arguments are still lost.
+here: `borrow`'s `exec_op` arguments are still lost. (The repayment check
+both functions inline, `LoanNotRepaid`, is recovered in a later entry.)
 
 ### Fixed — xycloans's reads default to `0` and its errors are returned (issue #73)
 

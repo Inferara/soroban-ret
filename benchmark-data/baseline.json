@@ -269,7 +269,7 @@
     {
       "file": "xycloans-CBV4OSTR.wasm",
       "entity": "XycLoans",
-      "restoration_pct": 97.3,
+      "restoration_pct": 97.6,
       "spec_functions": 9,
       "fn_clean": 3,
       "fn_partial": 6,
