@@ -640,10 +640,15 @@ fn single_exit_loop(item: &StructuredBlock) -> Option<StructuredBlock> {
 /// to the end of the block and its only effects are the memory it copies.
 /// A loop that calls the host, or that branches, stays on the exact path.
 fn is_counted_copy(block_body: &[StructuredBlock]) -> bool {
+    counted_copy_counter(block_body).is_some()
+}
+
+/// The counter local of a counted copy ([`is_counted_copy`]).
+pub(super) fn counted_copy_counter(block_body: &[StructuredBlock]) -> Option<u32> {
     use StructuredBlock::Instruction as I;
     use WasmInstr as W;
     let [StructuredBlock::Loop { body, .. }] = block_body else {
-        return false;
+        return None;
     };
     let [
         I(W::LocalGet(c)),
@@ -658,25 +663,25 @@ fn is_counted_copy(block_body: &[StructuredBlock]) -> bool {
         I(W::Br(0)),
     ] = body.as_slice()
     else {
-        return false;
+        return None;
     };
     if c != c2 || c != c3 || *step <= 0 {
-        return false;
+        return None;
     }
     let mut loads = false;
     let mut stores = false;
     for blk in straight {
         let I(ins) = blk else {
-            return false;
+            return None;
         };
         match ins {
             W::LocalGet(_) | W::I32Const(_) | W::I32Add => {}
             W::I64Load(_) | W::I32Load(_) => loads = true,
             W::I64Store(_) | W::I32Store(_) => stores = true,
-            _ => return false,
+            _ => return None,
         }
     }
-    loads && stores
+    (loads && stores).then_some(*c)
 }
 
 /// Outer labels (0 = innermost outside the loop) that a branch inside a loop

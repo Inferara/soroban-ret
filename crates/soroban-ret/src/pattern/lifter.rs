@@ -4855,6 +4855,123 @@ impl<'a> LiftContext<'a> {
         Some(bound)
     }
 
+    /// `(r & 0xFF) == 2` (or `!=`) on the raw result `r` of an untyped
+    /// `try_call` whose call is the last statement: the test the SDK compiles
+    /// `matches!(env.try_invoke_contract::<(), E>(..), Ok(Ok(())))` to (issue
+    /// #73: xycloans's repayment check). `try_invoke_contract` returns `Err`
+    /// for an `Error` value, and otherwise `Ok(<() as TryFromVal>::try_from_val(r))`,
+    /// which is `Ok(())` exactly for `Void` (tag 2). So the tag test is exactly
+    /// `result == Ok(Ok(()))`. The call becomes `let var_N = <call>;`, read
+    /// once, and the test reads the binding.
+    fn try_invoke_void_test(&mut self, a: &StackVal, b: &StackVal, ne: bool) -> Option<StackVal> {
+        let (tag, other) = match (a, b) {
+            (StackVal::BinOp(x, BinOper::And, m), o) | (o, StackVal::BinOp(x, BinOper::And, m))
+                if to_u64(m) == Some(0xFF) && is_untyped_try_invoke(x) =>
+            {
+                (x, o)
+            }
+            _ => return None,
+        };
+        if to_u64(other) != Some(TAG_VOID) {
+            return None;
+        }
+        let StackVal::HostCallResult(call) = &**tag else {
+            return None;
+        };
+        let SorobanExpr::TryInvokeContract {
+            address,
+            function,
+            args,
+            return_type: None,
+        } = &**call
+        else {
+            return None;
+        };
+        if !matches!(self.stmts.last(), Some(SorobanStmt::Expr(e)) if e == &**call) {
+            return None;
+        }
+        let var_idx = {
+            let mut ctr = self.next_frame_id.borrow_mut();
+            *ctr += 1;
+            PROTO_BINDING_BASE + *ctr
+        };
+        *self.stmts.last_mut()? = SorobanStmt::Let {
+            name: format!("var_{var_idx}"),
+            mutable: false,
+            value: SorobanExpr::TryInvokeContract {
+                address: address.clone(),
+                function: function.clone(),
+                args: args.clone(),
+                return_type: Some("()".to_string()),
+            },
+        };
+        let bound = StackVal::LetBinding(var_idx);
+        for v in self.locals.iter_mut().chain(self.stack.iter_mut()) {
+            if v == &**tag {
+                *v = bound.clone();
+            }
+        }
+        let ok = |inner: SorobanExpr| SorobanExpr::EnumConstruct {
+            type_name: "Result".to_string(),
+            variant: "Ok".to_string(),
+            fields: vec![inner],
+        };
+        let lhs = Box::new(SorobanExpr::Local(var_idx));
+        let rhs = Box::new(ok(ok(SorobanExpr::Void)));
+        cov_mark::hit!(try_invoke_void_test_bound);
+        Some(StackVal::HostCallResult(Box::new(if ne {
+            SorobanExpr::Ne(lhs, rhs)
+        } else {
+            SorobanExpr::Eq(lhs, rhs)
+        })))
+    }
+
+    /// Inside an arm of `if cond`, whose condition is known to be `taken`: a
+    /// local holding `select(cond, x, y)` is `x` when `cond` holds and `y`
+    /// otherwise (issue #73: the caller of xycloans's repayment check reads
+    /// `table[select(c, 4, 7)]` only on the `c` path, where it is entry 4).
+    /// Only a select on this very condition (or its negation) is refined, and
+    /// only a condition with nothing in it a second evaluation could change.
+    fn refine_selects_on(&mut self, cond: &StackVal, taken: bool) {
+        let holds = |c: &StackVal| -> Option<bool> {
+            if c == cond {
+                return Some(taken);
+            }
+            match (c, cond) {
+                (StackVal::Eqz(x), _) if **x == *cond => Some(!taken),
+                (_, StackVal::Eqz(x)) if **x == *c => Some(!taken),
+                _ => None,
+            }
+        };
+        // The condition must read the same value wherever it appears: no
+        // call it would run again, only bindings, parameters and constants.
+        if !is_pure_condition(cond) {
+            return;
+        }
+        for v in self.locals.iter_mut() {
+            if let Some((c, x, y)) = constant_select(v)
+                && let Some(h) = holds(&c)
+            {
+                cov_mark::hit!(select_refined_in_arm);
+                *v = StackVal::I32(if h { x } else { y });
+            }
+        }
+    }
+
+    /// A `try_call` tag kept for [`Self::try_invoke_void_test`] that no such
+    /// test read: inside an inlined helper it stays unknown, as it was.
+    fn forget_try_invoke_tags(&self, a: StackVal, b: StackVal) -> (StackVal, StackVal) {
+        let forget = |v: StackVal| match &v {
+            StackVal::BinOp(x, BinOper::And, m)
+                if self.inline_depth > 0 && to_u64(m) == Some(0xFF) && is_untyped_try_invoke(x) =>
+            {
+                StackVal::Unknown
+            }
+            _ => v,
+        };
+        (forget(a), forget(b))
+    }
+
     /// Seed the payload slots of a proven `TryFromVal` decode helper (issue
     /// #34 tranche 2) with the conversion of its operand. The helper's
     /// small/object tag split collapsed the payload stores at the lifter's
@@ -7589,6 +7706,8 @@ impl<'a> LiftContext<'a> {
                 let a = self.stack.pop().unwrap_or(StackVal::Unknown);
                 if let (Some(av), Some(bv)) = (as_i32_const(&a), as_i32_const(&b)) {
                     self.stack.push(StackVal::I32(if av == bv { 1 } else { 0 }));
+                } else if let Some(f) = fold_constant_select_compare(&a, &b, false) {
+                    self.stack.push(f);
                 } else {
                     self.stack
                         .push(StackVal::Compare(Box::new(a), CmpOp::Eq, Box::new(b)));
@@ -7597,6 +7716,11 @@ impl<'a> LiftContext<'a> {
             WasmInstr::I64Eq => {
                 let b = self.stack.pop().unwrap_or(StackVal::Unknown);
                 let a = self.stack.pop().unwrap_or(StackVal::Unknown);
+                if let Some(t) = self.try_invoke_void_test(&a, &b, false) {
+                    self.stack.push(t);
+                    return;
+                }
+                let (a, b) = self.forget_try_invoke_tags(a, b);
                 if let Some(f) = self.fold_limb_zero_compare(&a, &b) {
                     self.stack.push(f);
                     return;
@@ -7612,6 +7736,19 @@ impl<'a> LiftContext<'a> {
             WasmInstr::I32Ne | WasmInstr::I64Ne => {
                 let b = self.stack.pop().unwrap_or(StackVal::Unknown);
                 let a = self.stack.pop().unwrap_or(StackVal::Unknown);
+                if matches!(instr, WasmInstr::I64Ne)
+                    && let Some(t) = self.try_invoke_void_test(&a, &b, true)
+                {
+                    self.stack.push(t);
+                    return;
+                }
+                let (a, b) = self.forget_try_invoke_tags(a, b);
+                if matches!(instr, WasmInstr::I32Ne)
+                    && let Some(f) = fold_constant_select_compare(&a, &b, true)
+                {
+                    self.stack.push(f);
+                    return;
+                }
                 if matches!(instr, WasmInstr::I64Ne)
                     && let Some(f) = self.fold_limb_zero_compare(&a, &b)
                 {
@@ -7851,6 +7988,16 @@ impl<'a> LiftContext<'a> {
                     // status flag that the caller constant-folds to reach the happy
                     // path. Recognizing them there turns the flag into a live branch
                     // and drops the helper's result, so keep the old Unknown behavior.
+                    // The tag of a `try_call` result is the call's outcome,
+                    // not marshalling, at any depth: kept so the compare
+                    // arms can read a Void test on it (`try_invoke_void_test`).
+                    (_, Some(0xFF)) if is_untyped_try_invoke(&a) => {
+                        self.stack.push(StackVal::BinOp(
+                            Box::new(a),
+                            BinOper::And,
+                            Box::new(StackVal::I64(0xFF)),
+                        ));
+                    }
                     (_, Some(0xFF))
                         if self.inline_depth == 0
                             && !matches!(a, StackVal::I32(_) | StackVal::I64(_)) =>
@@ -9415,6 +9562,35 @@ impl<'a> LiftContext<'a> {
                                     }
                                 }
                             }
+                            // An inlined helper's result code: preset to one
+                            // constant, set to another by the guarded body, then
+                            // returned (xycloans's repayment check, issue #73:
+                            // `code = 4; block { c; br_if 0; ..; code = 7 };
+                            // return code`). Neither constant alone is the
+                            // result, so it is `select(c, preset, body)` — a
+                            // caller testing it reads `c` back.
+                            // The select re-reads `c` where the code is read,
+                            // after the body ran: only a condition the body
+                            // cannot change (`is_pure_condition`) is read the
+                            // same there (PR #126 review).
+                            if !body_terminates
+                                && self.inline_depth > 0
+                                && !is_static_condition(&cond_val)
+                                && is_pure_condition(&cond_val)
+                                && let Some(l) = epilogue_returned_local(&blocks[i + 1..])
+                                && let (Some(pre), Some(body)) = (
+                                    pre_branch_locals.get(l as usize).and_then(as_i32_const),
+                                    body_ctx.locals.get(l as usize).and_then(as_i32_const),
+                                )
+                                && pre != body
+                            {
+                                cov_mark::hit!(guarded_result_code_selected);
+                                self.locals[l as usize] = StackVal::Select {
+                                    cond: Box::new(cond_val.clone()),
+                                    then_val: Box::new(StackVal::I32(pre)),
+                                    else_val: Box::new(StackVal::I32(body)),
+                                };
+                            }
                             let mut then_stmts = then_stmts;
                             // The guarded body is nothing but an explicit
                             // top-level `return <value>`: at depth 0 that
@@ -10098,6 +10274,7 @@ impl<'a> LiftContext<'a> {
 
                     // Lift then branch with child context
                     let mut then_ctx = self.child_context();
+                    then_ctx.refine_selects_on(&cond_val, true);
                     then_ctx.lift_structured(then_body);
                     let mut then_stmts = std::mem::take(&mut then_ctx.stmts);
                     if super::restructure::is_exact_if(block_type) {
@@ -10157,6 +10334,7 @@ impl<'a> LiftContext<'a> {
 
                     // Lift else branch with child context
                     let mut else_ctx = self.child_context();
+                    else_ctx.refine_selects_on(&cond_val, false);
                     else_ctx.lift_structured(else_body);
                     let mut else_stmts = std::mem::take(&mut else_ctx.stmts);
                     if super::restructure::is_exact_if(block_type) {
@@ -15034,9 +15212,13 @@ fn copy_return_tail_into_exact_arms(
     // Only an arm the lift reads exactly: instructions and exact `if`s. A
     // `block` or `loop` the walk may run sequentially leaves a stale code in
     // the index local (xycloans's `borrow_erc`: the vector-copy loop's
-    // counter, read as entry 0 — `Err(AlreadyInitialized)` on success).
-    fn exact_only(arm: &[SB]) -> bool {
-        arm.iter().all(|b| match b {
+    // counter, read as entry 0 — `Err(AlreadyInitialized)` on success). A
+    // counted copy (`restructure::counted_copy_counter`) writes only memory
+    // and its counter, so it is exact too when the tail does not read the
+    // counter, or the arm sets it again after the copy (`borrow_erc` again:
+    // the repayment check's code overwrites it, issue #73).
+    fn exact_only(arm: &[SB], tail_reads: &[u32]) -> bool {
+        arm.iter().enumerate().all(|(k, b)| match b {
             SB::Instruction(_) | SB::SafetyNetUnreachable => true,
             SB::IfElse {
                 block_type,
@@ -15044,14 +15226,32 @@ fn copy_return_tail_into_exact_arms(
                 else_body,
             } => {
                 super::restructure::is_exact_if(block_type)
-                    && exact_only(then_body)
-                    && exact_only(else_body)
+                    && exact_only(then_body, tail_reads)
+                    && exact_only(else_body, tail_reads)
             }
+            SB::Block { body, .. } => super::restructure::counted_copy_counter(body)
+                .is_some_and(|c| !tail_reads.contains(&c) || resets_counter(&arm[k + 1..], c)),
             _ => false,
         })
     }
-    fn push_into(arm: &mut Vec<SB>, tail: &[SB]) {
-        if super::restructure::arm_terminates(arm) || !exact_only(arm) {
+    // `after` (the arm past the copy) sets `c` again, to a value that does not
+    // depend on the copy's stale counter: a call's result or a constant, with
+    // no read of `c` before it, so not through another local or a call
+    // argument either (PR #126 review: `c = c + 1` would read the stale 0).
+    fn resets_counter(after: &[SB], c: u32) -> bool {
+        let Some(j) = after.iter().position(
+            |x| matches!(x, SB::Instruction(WI::LocalSet(l) | WI::LocalTee(l)) if *l == c),
+        ) else {
+            return false;
+        };
+        j > 0
+            && matches!(after[j - 1], SB::Instruction(WI::Call(_) | WI::I32Const(_)))
+            && after[..j].iter().all(
+                |x| matches!(x, SB::Instruction(i) if !matches!(i, WI::LocalGet(l) if *l == c)),
+            )
+    }
+    fn push_into(arm: &mut Vec<SB>, tail: &[SB], tail_reads: &[u32]) {
+        if super::restructure::arm_terminates(arm) || !exact_only(arm, tail_reads) {
             return;
         }
         if let Some(SB::IfElse {
@@ -15061,8 +15261,8 @@ fn copy_return_tail_into_exact_arms(
         }) = arm.last_mut()
             && super::restructure::is_exact_if(block_type)
         {
-            push_into(then_body, tail);
-            push_into(else_body, tail);
+            push_into(then_body, tail, tail_reads);
+            push_into(else_body, tail, tail_reads);
             return;
         }
         arm.extend(tail.iter().cloned());
@@ -15082,8 +15282,15 @@ fn copy_return_tail_into_exact_arms(
                 if !matches!(tail.last(), Some(SB::Instruction(WI::Return))) {
                     tail.push(SB::Instruction(WI::Return));
                 }
-                push_into(then_body, &tail);
-                push_into(else_body, &tail);
+                let tail_reads: Vec<u32> = tail
+                    .iter()
+                    .filter_map(|b| match b {
+                        SB::Instruction(WI::LocalGet(l) | WI::LocalTee(l)) => Some(*l),
+                        _ => None,
+                    })
+                    .collect();
+                push_into(then_body, &tail, &tail_reads);
+                push_into(else_body, &tail, &tail_reads);
                 return;
             }
             SB::Block { body, .. } | SB::Loop { body, .. } => {
@@ -29523,6 +29730,110 @@ fn expr_has_effect(expr: &SorobanExpr) -> bool {
 /// `block { tag-check; br_if; <value-returning body> }` would otherwise wrap the
 /// body's tail in `if tag == X { ... }` and drop the return value. Treating a lone
 /// tag check as a pass-through (like an unknown condition) keeps such bodies intact.
+/// `select(c, x, y) == k` (or `!=`) for constants `x`, `y`, `k`: the test
+/// reads `c` back (`c`, `!c`, or a constant). A helper's result code joined
+/// as a select (`guarded_result_code_selected`) is tested this way by its
+/// caller: `select(c, 4, 7) != 7` is `c`.
+fn fold_constant_select_compare(a: &StackVal, b: &StackVal, ne: bool) -> Option<StackVal> {
+    let ((cond, x, y), k) = match (constant_select(a), constant_select(b)) {
+        (Some(sel), None) => (sel, b),
+        (None, Some(sel)) => (sel, a),
+        _ => return None,
+    };
+    let k = as_i32_const(k)?;
+    // Whether the test holds when `c` is true / false.
+    let (on_true, on_false) = ((x == k) != ne, (y == k) != ne);
+    cov_mark::hit!(select_compare_folded);
+    Some(match (on_true, on_false) {
+        (true, false) => cond,
+        (false, true) => StackVal::Eqz(Box::new(cond)),
+        (t, _) => StackVal::I32(t as i32),
+    })
+}
+
+/// A condition built only from bindings, parameters, constants and
+/// arithmetic or comparisons on them: it has the same value wherever it is
+/// evaluated.
+fn is_pure_condition(v: &StackVal) -> bool {
+    fn pure_expr(e: &SorobanExpr) -> bool {
+        use SorobanExpr as E;
+        match e {
+            E::U32Literal(_)
+            | E::I32Literal(_)
+            | E::U64Literal(_)
+            | E::I64Literal(_)
+            | E::U128Literal(_)
+            | E::I128Literal(_)
+            | E::BoolLiteral(_)
+            | E::Void
+            | E::Param(_)
+            | E::Local(_) => true,
+            E::EnumConstruct { fields, .. } => fields.iter().all(pure_expr),
+            E::Eq(a, b)
+            | E::Ne(a, b)
+            | E::Lt(a, b)
+            | E::Le(a, b)
+            | E::Gt(a, b)
+            | E::Ge(a, b)
+            | E::And(a, b)
+            | E::Or(a, b) => pure_expr(a) && pure_expr(b),
+            E::Not(a) => pure_expr(a),
+            _ => false,
+        }
+    }
+    match v {
+        StackVal::I32(_) | StackVal::I64(_) | StackVal::Param(_) | StackVal::LetBinding(_) => true,
+        StackVal::HostCallResult(e) => pure_expr(e),
+        StackVal::Eqz(a) => is_pure_condition(a),
+        StackVal::Compare(a, _, b) | StackVal::BinOp(a, _, b) => {
+            is_pure_condition(a) && is_pure_condition(b)
+        }
+        _ => false,
+    }
+}
+
+/// `select(c, x, y)` with constant `x` and `y` — on the stack, or as the
+/// expression an inlined helper's result became — as `(c, x, y)`.
+fn constant_select(v: &StackVal) -> Option<(StackVal, i32, i32)> {
+    match v {
+        StackVal::Select {
+            cond,
+            then_val,
+            else_val,
+        } => Some((
+            (**cond).clone(),
+            as_i32_const(then_val)?,
+            as_i32_const(else_val)?,
+        )),
+        StackVal::HostCallResult(e) => match &**e {
+            SorobanExpr::Select {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                let lit = |e: &SorobanExpr| match e {
+                    SorobanExpr::I32Literal(v) => Some(*v),
+                    SorobanExpr::U32Literal(v) => i32::try_from(*v).ok(),
+                    _ => None,
+                };
+                Some((
+                    StackVal::HostCallResult(cond.clone()),
+                    lit(then_val)?,
+                    lit(else_val)?,
+                ))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The raw result of an untyped `try_call` (`try_invoke_contract::<Val, _>`).
+fn is_untyped_try_invoke(v: &StackVal) -> bool {
+    matches!(v, StackVal::HostCallResult(e)
+        if matches!(**e, SorobanExpr::TryInvokeContract { return_type: None, .. }))
+}
+
 fn is_tag_check_condition(val: &StackVal) -> bool {
     let StackVal::Compare(a, _, b) = val else {
         return false;
@@ -32305,6 +32616,173 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn select_compare_reads_the_condition_back() {
+        let c = StackVal::Param("c".to_string());
+        let sel = |x: i32, y: i32| StackVal::Select {
+            cond: Box::new(c.clone()),
+            then_val: Box::new(StackVal::I32(x)),
+            else_val: Box::new(StackVal::I32(y)),
+        };
+        let k = StackVal::I32;
+        // `select(c, 4, 7) != 7` is `c`; `== 7` is `!c`; either order.
+        assert_eq!(
+            fold_constant_select_compare(&sel(4, 7), &k(7), true),
+            Some(c.clone())
+        );
+        assert_eq!(
+            fold_constant_select_compare(&k(7), &sel(4, 7), false),
+            Some(StackVal::Eqz(Box::new(c.clone())))
+        );
+        // `!= 4` holds exactly when `c` does not.
+        assert_eq!(
+            fold_constant_select_compare(&sel(4, 7), &k(4), true),
+            Some(StackVal::Eqz(Box::new(c.clone())))
+        );
+        // Neither arm is `k`: the test is constant.
+        assert_eq!(
+            fold_constant_select_compare(&sel(4, 7), &k(9), true),
+            Some(StackVal::I32(1))
+        );
+        // The helper-result form: a select expression.
+        let expr = StackVal::HostCallResult(Box::new(SorobanExpr::Select {
+            cond: Box::new(SorobanExpr::Param("c".to_string())),
+            then_val: Box::new(SorobanExpr::I32Literal(4)),
+            else_val: Box::new(SorobanExpr::I32Literal(7)),
+        }));
+        assert_eq!(
+            fold_constant_select_compare(&expr, &k(7), true),
+            Some(StackVal::HostCallResult(Box::new(SorobanExpr::Param(
+                "c".to_string()
+            ))))
+        );
+        // An arm that is not a constant is not folded.
+        let open = StackVal::Select {
+            cond: Box::new(c.clone()),
+            then_val: Box::new(StackVal::Unknown),
+            else_val: Box::new(StackVal::I32(7)),
+        };
+        assert_eq!(fold_constant_select_compare(&open, &k(7), true), None);
+    }
+
+    #[test]
+    fn only_pure_conditions_are_assumed_in_an_arm() {
+        let ok_ok = SorobanExpr::EnumConstruct {
+            type_name: "Result".to_string(),
+            variant: "Ok".to_string(),
+            fields: vec![SorobanExpr::EnumConstruct {
+                type_name: "Result".to_string(),
+                variant: "Ok".to_string(),
+                fields: vec![SorobanExpr::Void],
+            }],
+        };
+        let bound = StackVal::HostCallResult(Box::new(SorobanExpr::Ne(
+            Box::new(SorobanExpr::Local(7)),
+            Box::new(ok_ok),
+        )));
+        assert!(is_pure_condition(&bound));
+        assert!(is_pure_condition(&StackVal::Eqz(Box::new(bound))));
+        // A call would run again where the condition is re-read.
+        let call = StackVal::HostCallResult(Box::new(SorobanExpr::LedgerSequence));
+        assert!(!is_pure_condition(&StackVal::Compare(
+            Box::new(call),
+            CmpOp::Ne,
+            Box::new(StackVal::I32(0))
+        )));
+        assert!(!is_pure_condition(&StackVal::Unknown));
+    }
+
+    #[test]
+    fn return_tail_reaches_past_a_counted_copy_that_resets_the_code() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
+        let i = SB::Instruction;
+        let copy = SB::Block {
+            block_type: BlockType::Empty,
+            body: vec![SB::Loop {
+                block_type: BlockType::Empty,
+                body: vec![
+                    i(WI::LocalGet(5)),
+                    i(WI::I32Const(32)),
+                    i(WI::I32Eq),
+                    i(WI::BrIf(1)),
+                    i(WI::LocalGet(3)),
+                    i(WI::LocalGet(5)),
+                    i(WI::I32Add),
+                    i(WI::LocalGet(3)),
+                    i(WI::I64Load(0)),
+                    i(WI::I64Store(48)),
+                    i(WI::LocalGet(5)),
+                    i(WI::I32Const(8)),
+                    i(WI::I32Add),
+                    i(WI::LocalSet(5)),
+                    i(WI::Br(0)),
+                ],
+            }],
+        };
+        // How the arm sets the code after the copy.
+        let seq = |after_copy: Vec<WI>| {
+            let mut arm = vec![copy.clone()];
+            arm.extend(after_copy.into_iter().map(i));
+            arm.extend([
+                i(WI::I32Const(7)),
+                i(WI::I32Ne),
+                SB::IfElse {
+                    block_type: super::super::restructure::EXACT_IF,
+                    then_body: vec![],
+                    else_body: vec![i(WI::I32Const(7)), i(WI::LocalSet(5))],
+                },
+            ]);
+            vec![
+                i(WI::LocalGet(1)),
+                SB::IfElse {
+                    block_type: super::super::restructure::EXACT_IF,
+                    then_body: arm,
+                    else_body: vec![i(WI::I32Const(6)), i(WI::LocalSet(5))],
+                },
+                i(WI::LocalGet(5)),
+                i(WI::I32Const(3)),
+                i(WI::I32Shl),
+                i(WI::I32Const(1_048_672)),
+                i(WI::I32Add),
+                i(WI::I64Load(0)),
+            ]
+        };
+        let inner_then = |seq: &[SB]| -> Vec<SB> {
+            let SB::IfElse { then_body, .. } = &seq[1] else {
+                panic!("outer if")
+            };
+            let Some(SB::IfElse { then_body, .. }) = then_body.last() else {
+                panic!("inner if")
+            };
+            then_body.clone()
+        };
+        // The repayment code overwrites the copy's counter: the tail is copied.
+        let mut reset = seq(vec![WI::Call(45), WI::LocalTee(5)]);
+        copy_return_tail_into_exact_arms(&mut reset, true);
+        assert!(matches!(
+            inner_then(&reset).last(),
+            Some(SB::Instruction(WI::Return))
+        ));
+        // The counter is left as the copy left it: the arm is not exact.
+        let mut stale = seq(vec![WI::Call(45), WI::LocalTee(6)]);
+        copy_return_tail_into_exact_arms(&mut stale, true);
+        assert!(inner_then(&stale).is_empty());
+        // Set again from the stale counter (`c = c + 1`): not exact either.
+        let mut derived = seq(vec![
+            WI::LocalGet(5),
+            WI::I32Const(1),
+            WI::I32Add,
+            WI::LocalTee(5),
+        ]);
+        copy_return_tail_into_exact_arms(&mut derived, true);
+        assert!(inner_then(&derived).is_empty());
+        // Or through a call that reads it.
+        let mut passed = seq(vec![WI::LocalGet(5), WI::Call(45), WI::LocalTee(5)]);
+        copy_return_tail_into_exact_arms(&mut passed, true);
+        assert!(inner_then(&passed).is_empty());
     }
 
     #[test]
