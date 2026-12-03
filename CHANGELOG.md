@@ -7,6 +7,92 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — xycloans's `borrow_erc` returns `Ok(())` on success (issue #73)
+
+`borrow_erc` ended in `Err(Error::AlreadyInitialized)` on every path that
+reached its end, the success path included.
+
+Its `[Val; 4]` buffer for `exec_op`'s arguments is filled by a loop rustc
+rotated: the rest of the function sits in the loop's exit arm, and the
+loop counter is reused to hold the function's result code, which the
+shared `return table[code]` reads after the loop. The lift ran the loop
+body once and left the counter at its first value, `0`, the index of
+`AlreadyInitialized`.
+
+- **A rotated fill is unrolled** when its counter starts at a constant and
+  steps exactly to the limit, the fill stores a constant, and the exit arm
+  never falls through, never returns to the fill or the loop head, and
+  reuses the counter to carry a value to a join after the loop. The fill
+  becomes its stores and the exit arm runs once with the counter at the
+  limit. Fills whose exit arm returns, or does not reuse the counter, keep
+  their loop model: unrolling those made two fixtures' output worse.
+- **rustc's counted copy loop**, `block { loop { .. br_if 1 .. br 0 } }`,
+  leaves only to the end of its own block. Inside a rewritten join region
+  it is now kept whole as one instruction, as a loop with no exit already
+  is. Wrapping it as an exact loop read `exec_op`'s copied arguments one
+  slot off.
+
+Only xycloans's output changes: `borrow_erc`'s last line. Not changed
+here: the repayment check that `borrow` and `borrow_erc` inline
+(`LoanNotRepaid` when `transfer_from` fails) is still lost in both, and
+`borrow`'s `exec_op` arguments are still lost.
+
+### Fixed — xycloans's reads default to `0` and its errors are returned (issue #73)
+
+xycloans compiled for the first time in the previous change, and the
+equivalence gate found 491 cases where it behaved differently from its
+bytecode. It now behaves the same in every case the gate compares (0
+divergences; 72 of its 1120 cases reach a hole and are not compared), and
+its per-contract ceiling is gone.
+
+```rust
+// decompiled, before                        // now
+// shares
+let _ = persistent.get::<_, Val>(&k)         if persistent.has(&k) {
+    .unwrap();  // traps when absent             persistent.extend_ttl(&k, ..);
+persistent.extend_ttl(&k, ..);               }
+todo!("decompiled return value")             persistent.get::<_, i128>(&k).unwrap_or(0)
+// deposit
+from.require_auth();                         if amount > 0 {
+..                                               from.require_auth();
+.set(&DataKey::TotSupply, todo!());              ..
+Ok(())  // also when amount <= 0                 .set(&DataKey::TotSupply, &(tot_supply + amount));
+                                                 return Ok(());
+                                             }
+                                             return Err(Error::InvalidAmount);
+```
+
+- **The SDK's `i128` getters, proven by execution.** A getter that reads
+  `0` when the key is absent, traps when the stored value is not an `i128`,
+  and (persistent storage) bumps the key's lifetime when present is lowered
+  to `get::<_, i128>(&key).unwrap_or(0)` with the bump under `has`. The
+  `Option<i128>` getter under it is lowered to its `get`, its `is_some()` and
+  its value. Both are recognized only when executing the helper yields
+  exactly those paths and stores.
+- **A decoded `i128` or `u64` argument** is the argument: the SDK decoder's
+  output cells hold its limbs. A join region that branches on such an
+  argument (`amount <= 0`) is the contract's own code and is rewritten into
+  an exact `if`/`else`, like one that branches on a user call's result.
+- **`invoke_contract::<()>`**, known by the SDK wrapper's exact shape (the
+  call, then a trap unless the result is `Void`), is a unit call, not a call
+  followed by `panic!()`.
+- **A `Result` returned through the SDK's table of `Val`s** (the code each
+  path writes, then `table[code]` after the frame epilogue) is read from the
+  table: `Err(Error::AlreadyInitialized)`, `Err(Error::InvalidAmount)`, …
+  A guard block that keeps the preset error code returns it.
+- **A function's return tail is copied into exact arms** that end without
+  one, so an arm that falls through to the shared `return table[code]`
+  returns its own code instead of the last one written.
+
+xycloans: 491 → 0 divergences, 93.6 % of its cases match (38.3 % before),
+holes 200 → 72 cases. Equivalence: 4443 of 5580 cases match (68.5 % →
+79.6 %), hole cases 1265 → 1137 (ceiling lowered). Corpus ratchet unchanged
+at 250; restoration 87.9 % → 88.1 % (xycloans 93.6 % → 97.3 %); no other
+contract's output changes. Known remaining, unchanged by this change:
+`borrow_erc` ends `Err(Error::AlreadyInitialized)` on success (a stale index
+after a loop the restructure pass declines) and `borrow` calls `exec_op`
+with its arguments lost (`vec![&env]`).
+
 ### Fixed — xycloans's calls carry what its bytecode passes (issue #73)
 
 Four places where xycloans's output said something its bytecode does not:

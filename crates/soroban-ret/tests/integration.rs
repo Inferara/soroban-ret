@@ -2130,11 +2130,11 @@ fn aqua_rewards_recovers_fallible_getters_by_execution() {
 /// - `borrow_erc` builds `exec_op`'s arguments `[self, token_id,
 ///   i128(amount), i128(fee)]` in a temporary array and copies it into the
 ///   call's buffer; the copy is read in address order (it read `[self, self,
-///   token_id, ..]` before), and the two `i128`s, whose limbs the lift does
-///   not know, are holes (the third read `true`).
-/// - the SDK's `i128` encoder encodes exactly its limbs: `shares` and
-///   `matured` read a balance the lift does not know, and returned `11`,
-///   the encoding of a leftover `0`.
+///   token_id, ..]` before); `amount` is the decoded argument, and the fee,
+///   whose limbs the lift does not know, is a hole (it read `true`).
+/// - the SDK's `i128` encoder encodes exactly its limbs (`shares` and
+///   `matured` returned `11`, the encoding of a leftover `0`, before they
+///   read their balance).
 #[test]
 fn xycloans_calls_carry_their_bytecode_arguments() {
     let wasm = include_bytes!("../../../benchmark-data/mainnet/xycloans-CBV4OSTR.wasm");
@@ -2145,14 +2145,14 @@ fn xycloans_calls_carry_their_bytecode_arguments() {
         "pub fn borrow(",
         &[
             "&Symbol::new(&env, \"transfer_from\"),",
-            "env.current_contract_address().into_val(&env),\n                receiver_id.into_val(&env),\n                env.current_contract_address().into_val(&env),\n                todo!(\"unknown value\"),",
+            "env.current_contract_address().into_val(&env),\n                    receiver_id.into_val(&env),\n                    env.current_contract_address().into_val(&env),\n                    todo!(\"unknown value\"),",
         ],
     );
     assert_in_fn(
         &src,
         "pub fn borrow_erc(",
         &[
-            "self_addr.into_val(&env),\n                token_id.into_val(&env),\n                todo!(\"unknown value\"),\n                todo!(\"unknown value\"),",
+            "env.current_contract_address().into_val(&env),\n                token_id.into_val(&env),\n                amount.into_val(&env),\n                todo!(\"unknown value\"),",
         ],
     );
     for sig in ["pub fn shares(", "pub fn matured("] {
@@ -2169,6 +2169,102 @@ fn xycloans_calls_carry_their_bytecode_arguments() {
         !src.contains("true.into_val(&env)"),
         "no leftover is passed as `true`"
     );
+}
+
+/// Issue #73: xycloans's `i128` reads default to `0` and its `Result`
+/// exits come from a table of `Val`s indexed by a code each path writes. The
+/// reads were `get::<_, Val>(..).unwrap()` (a trap where the contract reads
+/// `0`, with an unconditional TTL bump), the decoded `amount` a leftover, the
+/// `amount <= 0` and `AlreadyInitialized` exits gone, and every path past a
+/// token transfer cut by the transfer's result check read as `panic!()`.
+#[test]
+fn xycloans_reads_and_exits_are_recovered() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/xycloans-CBV4OSTR.wasm");
+    cov_mark::check!(proto_defaulting_i128_getter_recovered);
+    cov_mark::check!(proto_i128_option_getter_recovered);
+    cov_mark::check!(unit_invoke_check_folded);
+    cov_mark::check!(return_tail_copied_into_exact_arms);
+    cov_mark::check!(block_guard_preset_error_returned);
+    let src = decompile(wasm).expect("xycloans should decompile");
+    assert_in_fn(
+        &src,
+        "pub fn shares(",
+        &[
+            ".has(&DataKey::Balance(addr.clone()))",
+            ".get::<_, i128>(&DataKey::Balance(addr.clone()))\n            .unwrap_or(0)\n",
+        ],
+    );
+    assert_in_fn(
+        &src,
+        "pub fn initialize(",
+        &[
+            "if env.storage().instance().has(&DataKey::TokenId) {\n            return Err(Error::AlreadyInitialized);",
+        ],
+    );
+    assert_in_fn(
+        &src,
+        "pub fn deposit(",
+        &[
+            "if amount > 0 {",
+            "env.invoke_contract::<()>(",
+            ".set(&DataKey::TotSupply, &(tot_supply + amount));",
+            "return Err(Error::InvalidAmount);",
+        ],
+    );
+    assert_in_fn(
+        &src,
+        "pub fn withdraw(",
+        &[
+            "< amount\n            {\n                return Err(Error::InvalidShareBalance);",
+            ".set(&DataKey::TotSupply, &(tot_supply - amount));",
+            "symbol_short!(\"withdrawn\")",
+            "return Err(Error::InvalidAmount);",
+        ],
+    );
+    assert_in_fn(
+        &src,
+        "pub fn update_fee_rewards(",
+        &[".get::<_, i128>(&DataKey::FeePerShareParticular(addr.clone()))\n            .is_some()"],
+    );
+    for leftover in [
+        ".get::<_, Val>(&DataKey::Balance",
+        ".get::<_, Val>(&DataKey::FeePerShareParticular",
+    ] {
+        assert!(
+            !src.contains(leftover),
+            "no trapping read of a defaulting key: {leftover}"
+        );
+    }
+    assert!(
+        !src.contains("panic!()"),
+        "no transfer result check read as a bare panic"
+    );
+}
+
+/// Issue #73: `borrow_erc`'s `[Val; 4]` argument buffer is filled by a loop
+/// whose exit arm runs the rest of the function and keeps the result code
+/// in the loop counter. The lift ran the loop once and read the counter's
+/// first value, `0`, as the code: `Err(Error::AlreadyInitialized)` on
+/// success.
+#[test]
+fn xycloans_borrow_erc_returns_its_own_result() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/xycloans-CBV4OSTR.wasm");
+    cov_mark::check!(fill_loop_unrolled);
+    cov_mark::check!(block_loop_kept_whole);
+    let src = decompile(wasm).expect("xycloans should decompile");
+    assert_in_fn(
+        &src,
+        "pub fn borrow_erc(",
+        &[
+            "symbol_short!(\"exec_op\")",
+            "env.current_contract_address().into_val(&env),\n                token_id.into_val(&env),\n                amount.into_val(&env),",
+            "symbol_short!(\"borrow\")",
+            "Ok(())\n",
+        ],
+    );
+    let body = &src[src.find("pub fn borrow_erc(").unwrap()..];
+    let body = &body[..body.find("pub fn borrow(").unwrap()];
+    assert!(!body.contains("AlreadyInitialized"), "{body}");
 }
 
 /// Issue #67 (and the class-A symptom of issue #80): a key-constructor fold
@@ -2816,10 +2912,12 @@ fn incomplete_functions_are_not_graded_recovered() {
     assert!(!f.status.is_fully_recovered(), "{f:?}");
     assert!(!f.incomplete.is_empty(), "{f:?}");
 
-    let xycloans = include_bytes!("../../../benchmark-data/mainnet/xycloans-CBV4OSTR.wasm");
-    let (f, _) = grade(xycloans, "withdraw");
+    // band's relayer list is walked by a loop the lift loses. (xycloans's
+    // `withdraw` was the example until its decoded `amount` was recovered.)
+    let band = include_bytes!("../../../benchmark-data/mainnet/band-protocol-CCQXWMZV.wasm");
+    let (f, _) = grade(band, "add_relayers");
     assert!(!f.status.is_fully_recovered(), "{f:?}");
-    assert_eq!(f.incomplete, vec!["parameter `amount` is never read"]);
+    assert_eq!(f.incomplete, vec!["parameter `addresses` is never read"]);
 }
 
 /// No function graded fully recovered has a `todo!` in its emitted body, in

@@ -211,7 +211,7 @@ Note the CLI binary is built from `soroban-ret-cli`, not `soroban-ret` —
 
 - **Accuracy** — interface similarity vs the SDK reference sources: **98.3 %** over 37 scored contracts (2 skipped for lacking a reference source).
 - **Spec-consistency** — generated signatures/types vs each contract's own `contractspecv0`, across all 63 contracts including the mainnet corpus, which has no reference source: **0** dropped/extra functions, **0** arity mismatches, mean signature similarity **98.9 %**.
-- **Structural plausibility** — a ratchet on per-contract recovery vs `benchmark-data/baseline.json` (corpus mean restoration **87.8 %**).
+- **Structural plausibility** — a ratchet on per-contract recovery vs `benchmark-data/baseline.json` (corpus mean restoration **88.1 %**).
 
 Three heavier gates compile decompiled output back for `wasm32v1-none` and are opt-in via env var (also run in CI):
 
@@ -225,8 +225,7 @@ SOROBAN_RET_CORPUS_SOUNDNESS=1 cargo test -p soroban-ret --test corpus_soundness
 # functional equivalence: recompile to wasm, run BOTH the original and
 # recompiled contract through soroban-env-host, and diff their outputs
 # — currently 0 divergences (cases that stop at a `todo!()` hole are
-# counted apart, as unverified); xycloans, first executed in issue #73,
-# has its own ratchet of 491 known divergences
+# counted apart, as unverified)
 SOROBAN_RET_EQUIV=1 cargo test -p soroban-ret-equiv --test equivalence
 ```
 
@@ -234,10 +233,10 @@ These three are **error-count ratchets pinned to rustc 1.95.0**
 (`RUSTUP_TOOLCHAIN`, as in CI): rustc diagnostics drift across floating
 `stable` releases, so numbers measured on another toolchain are not comparable.
 
-> **These are corpus metrics, not per-contract guarantees.** 87.8 % is an
+> **These are corpus metrics, not per-contract guarantees.** 88.1 % is an
 > equal-weight mean across 24 mainnet contracts, and it is *correctness-blind* —
 > it grades how much lifted to concrete Rust, not whether the result is right.
-> "0 divergences" (outside xycloans's 491 known ones) covers the slice the equivalence harness can actually
+> "0 divergences" covers the slice the equivalence harness can actually
 > execute (return value, events, ledger and authorizations of single calls, as
 > registered and in a few states the original reaches, on contracts whose
 > output recompiles — 3 of the 24 corpus contracts today), and cases that
@@ -246,10 +245,10 @@ These three are **error-count ratchets pinned to rustc 1.95.0**
 > [`DecompileResult::recovery`](#per-contract-recovery-signals), which is
 > computed from that contract alone.
 
-Outside xycloans, no function the harness can execute diverges. xycloans
-compiled for the first time in issue #73 and brought 491 diverging cases
-that the compile error had hidden (lost guards, getters that trap); they are
-counted against a ceiling of its own, lowered as they are fixed. See [`docs/pattern-coverage.md`](docs/pattern-coverage.md)
+No function the harness can execute diverges. xycloans compiled for the
+first time in issue #73 and brought 491 diverging cases that the compile
+error had hidden (lost guards, getters that trap); they were fixed in the
+same issue. See [`docs/pattern-coverage.md`](docs/pattern-coverage.md)
 for each gate's scope, methodology and current baseline.
 
 ## Roadmap

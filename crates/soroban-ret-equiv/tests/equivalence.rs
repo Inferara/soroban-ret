@@ -99,18 +99,26 @@ const DIVERGENCE_CEILING: usize = 0;
 /// is a ratchet like the global one: lower it as the divergences are fixed,
 /// and remove the entry at 0. A divergence in any other contract still fails.
 ///
-/// - `xycloans-CBV4OSTR`, 491 (issue #73, the change that made it compile:
-///   `Symbol::new` of `transfer_from`, the copied `exec_op` arguments, the
-///   SDK `i128` encoder). 378 cases lose a guard (`amount <= 0` → error 6 in
-///   `deposit` / `withdraw` / `borrow` / `borrow_erc`; `balance < amount` →
-///   error 2 in `withdraw`), 88 trap where the original returns
-///   (`shares`, `matured`, `update_fee_rewards`), 16 `initialize` cases
-///   return where the original fails with error 0, and 5 `withdraw_matured`
-///   cases trap instead of failing with error 3. The causes: the decoded
-///   `i128` amounts and the balance and supply getters are not recovered,
-///   and a guard whose condition is unknown is dropped instead of kept as a
-///   hole.
-const KNOWN_DIVERGENT_CONTRACTS: &[(&str, usize)] = &[("xycloans-CBV4OSTR", 491)];
+/// None at present. `xycloans-CBV4OSTR` was listed at 491 (issue #73: the
+/// change that made it compile exposed 378 cases that lost an `amount <= 0`
+/// or `balance < amount` guard, 88 that trapped where its `i128` getters
+/// read `0`, 16 `initialize` cases that returned where the original fails
+/// with `AlreadyInitialized`, and 5 `withdraw_matured` cases that trapped);
+/// it was removed at 0 once its decoded `i128` arguments, its defaulting
+/// getters and its table-returned errors were recovered.
+const KNOWN_DIVERGENT_CONTRACTS: &[(&str, usize)] = &[];
+
+/// Corpus contracts whose output recompiles today and must be executed when
+/// selected. A corpus contract that stops recompiling goes to the
+/// `not_recompilable` bucket, which is not a failure, and a targeted run
+/// (`SOROBAN_RET_EQUIV_ONLY`) skips the coverage floors that would otherwise
+/// notice; without this list such a run would pass without comparing
+/// anything. The fixtures are held to compiling by the compile-back gate.
+const MUST_EXECUTE_CONTRACTS: &[&str] = &[
+    "digicus-CCZLARB4",
+    "unknown-oracle-CAWGFKEL",
+    "xycloans-CBV4OSTR",
+];
 
 /// Minimum functions differentially executed. Guards against silent coverage
 /// collapse (a change that stops recompilation or signature recovery).
@@ -143,7 +151,13 @@ const EXECUTED_FN_FLOOR: usize = 140;
 /// executed for the first time; 200 of its cases reach a hole in `borrow`,
 /// `borrow_erc` (the decoded `i128` amount and the fee they pass on) and
 /// `matured` (the balance it returns).
-const HOLE_CASE_CEILING: usize = 1265;
+///
+/// 1137 at issue #73's xycloans getter fix, down from 1265: `matured`
+/// returns its balance and `borrow` / `borrow_erc` pass the decoded amount,
+/// so xycloans's holes fall from 200 cases to 72, now in `deposit`,
+/// `update_fee_rewards` and `withdraw_matured` (the fee arithmetic on a
+/// balance read the lift does not bind), which run further than before.
+const HOLE_CASE_CEILING: usize = 1137;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -166,6 +180,7 @@ const HOLE_CASE_CEILING: usize = 1265;
 ///
 /// 17 at issue #73's xycloans fix, up from 14: three xycloans functions (see
 /// [`HOLE_CASE_CEILING`]).
+/// Still 17 after the getter fix: xycloans's three are different ones.
 const HOLE_FN_CEILING: usize = 17;
 
 /// Minimum executed functions with at least one case where both sides
@@ -250,6 +265,7 @@ fn equivalence_within_ceiling() {
     let mut divergences = Vec::new();
     // (contract, divergences, its ceiling) for [`KNOWN_DIVERGENT_CONTRACTS`].
     let mut known_divergences: Vec<(String, usize, usize)> = Vec::new();
+    let mut executed: Vec<String> = Vec::new();
     let mut not_recompilable = Vec::new();
     let mut errored = Vec::new();
     let mut skipped_total = 0usize;
@@ -279,6 +295,7 @@ fn equivalence_within_ceiling() {
             std::panic::catch_unwind(AssertUnwindSafe(|| check_equivalence_with(&wasm, &options)));
         match result {
             Ok(Ok(rep)) => {
+                executed.push(name.clone());
                 exec_fns += rep.executed_fns;
                 exec_cases += rep.executed_cases;
                 matched += rep.matched_cases;
@@ -517,15 +534,22 @@ fn equivalence_within_ceiling() {
     // A listed contract must have run: if it stopped recompiling (or
     // errored), its ceiling would go unchecked and its functions' checks
     // would disappear with the gate still green.
-    for (listed, _) in KNOWN_DIVERGENT_CONTRACTS {
-        let selected = targets.iter().any(|(name, _)| name == listed)
-            && only
-                .as_ref()
-                .is_none_or(|o| o.split(',').any(|part| listed.contains(part)));
+    let listed = KNOWN_DIVERGENT_CONTRACTS
+        .iter()
+        .map(|(c, _)| *c)
+        .chain(MUST_EXECUTE_CONTRACTS.iter().copied());
+    for listed in listed {
         assert!(
-            !selected || known_divergences.iter().any(|(name, _, _)| name == listed),
-            "{listed} is in KNOWN_DIVERGENT_CONTRACTS but was not executed: its \
-             divergence ceiling and its functions' checks would go unchecked"
+            targets.iter().any(|(name, _)| name == listed),
+            "{listed} is listed in the equivalence gate but is not a target"
+        );
+        let selected = only
+            .as_ref()
+            .is_none_or(|o| o.split(',').any(|part| listed.contains(part)));
+        assert!(
+            !selected || executed.iter().any(|name| name == listed),
+            "{listed} was not executed (it no longer recompiles, or errored): its \
+             functions' checks would go unchecked"
         );
     }
     for (name, n, ceiling) in &known_divergences {

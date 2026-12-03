@@ -2313,6 +2313,182 @@ impl<'a> LiftContext<'a> {
         Some(true)
     }
 
+    /// Lower a call to a proven defaulting `i128` getter
+    /// ([`classify_defaulting_i128_getter`]): `let var_N =
+    /// env.storage().<st>().get::<_, i128>(&KEY).unwrap_or(0);`, the output
+    /// pair its two limbs, and — when the helper bumps the key's TTL on a hit
+    /// — `if env.storage().<st>().has(&KEY) { ….extend_ttl(&KEY, t, e); }`.
+    ///
+    /// Inlined, the helper's absent path came out as the present path's
+    /// statements: xycloans's share balance read as `get(..).unwrap()`, which
+    /// traps where the contract reads `0`, with the bump unconditional.
+    fn try_lower_defaulting_i128_getter(
+        &mut self,
+        target: u32,
+        args: &[StackVal],
+        num_results: usize,
+    ) -> Option<bool> {
+        let Some((StackVal::FrameSlot(id, base), extra)) = args.split_first() else {
+            return None;
+        };
+        if num_results != 0 || !base.is_static() || target < self.wasm_module.num_imported_functions
+        {
+            return None;
+        }
+        let reads = |name: &str| {
+            function_calls_host_in_chain(
+                self.wasm_module,
+                target,
+                HostModule::Ledger,
+                name,
+                MAX_INLINE_CALL_DEPTH,
+            )
+        };
+        if !reads("get_contract_data") || !reads("has_contract_data") {
+            return None;
+        }
+        // Constants pass as themselves; anything else is an opaque argument,
+        // rendered from the caller's value if it lands in the key.
+        let mut dk = vec![DkVal::Sym(0)];
+        dk.extend(extra.iter().enumerate().map(|(i, a)| match a {
+            StackVal::I32(v) => DkVal::I32(*v),
+            StackVal::I64(v) => DkVal::I64(*v),
+            _ => DkVal::Arg(i),
+        }));
+        let paths = proto_enumerate_seeded(self.wasm_module, target, &dk, &[ProtoNode::Param(0)])?;
+        let Some(getter) = classify_defaulting_i128_getter(&paths) else {
+            let (key, storage_type) = classify_i128_option_getter(&paths)?;
+            return self.lower_i128_option_getter(*id, base.base, &key, storage_type, extra);
+        };
+        let key = match &getter.key {
+            DkVal::StrObj(s) => SorobanExpr::StringLiteral(s.clone()),
+            other => self.dk_result_to_key_expr(other, extra)?,
+        };
+        if expr_contains_unknown(&key) {
+            return None;
+        }
+        let var_idx = {
+            let mut ctr = self.next_frame_id.borrow_mut();
+            *ctr += 1;
+            PROTO_BINDING_BASE + *ctr
+        };
+        self.stmts.push(SorobanStmt::Let {
+            name: format!("var_{var_idx}"),
+            mutable: false,
+            value: SorobanExpr::CastAs {
+                value: Box::new(SorobanExpr::StorageGet {
+                    storage_type: getter.storage_type,
+                    key: Box::new(key.clone()),
+                    unwrap: false,
+                    on_missing: Some(Box::new(SorobanExpr::I128Literal(0))),
+                }),
+                target_type: "i128".to_string(),
+            },
+        });
+        if let Some((threshold, extend_to)) = getter.ttl {
+            self.stmts.push(SorobanStmt::If {
+                condition: SorobanExpr::StorageHas {
+                    storage_type: getter.storage_type,
+                    key: Box::new(key.clone()),
+                },
+                then_body: vec![SorobanStmt::Expr(SorobanExpr::StorageExtendTtl {
+                    storage_type: getter.storage_type,
+                    key: Box::new(key),
+                    threshold: Box::new(SorobanExpr::U32Literal(threshold)),
+                    extend_to: Box::new(SorobanExpr::U32Literal(extend_to)),
+                })],
+                else_body: Vec::new(),
+            });
+        }
+        let limb = |hi: bool| StackVal::I128Limb {
+            value: Box::new(StackVal::LetBinding(var_idx)),
+            hi,
+        };
+        let mut slots = self.frame_slots.borrow_mut();
+        slots.insert((*id, base.base), limb(false));
+        slots.insert((*id, base.base + 8), limb(true));
+        drop(slots);
+        self.note_slot_written((*id, base.base));
+        self.note_slot_written((*id, base.base + 8));
+        self.found_host_calls = true;
+        cov_mark::hit!(proto_defaulting_i128_getter_recovered);
+        Some(true)
+    }
+
+    /// The lowering of a proven `Option<i128>` getter
+    /// ([`classify_i128_option_getter`]) writing `[disc, lo, hi]` at frame
+    /// slot `(id, base)`: `let var_N = env.storage().<st>().get::<_, i128>(
+    /// &KEY);`, the discriminant `var_N.is_some()`, the value cells the limbs
+    /// of `var_N.unwrap_or(0)`. The contract reads the value cells only when
+    /// the discriminant is `1`, where that is the value; its own fallback is
+    /// the zero its locals start from (xycloans's func 31 and func 33), which
+    /// is what the `None` arm of `unwrap_or(0)` gives where the walk reads
+    /// the cells after the join.
+    fn lower_i128_option_getter(
+        &mut self,
+        id: u32,
+        base: i32,
+        key: &DkVal,
+        storage_type: StorageType,
+        extra: &[StackVal],
+    ) -> Option<bool> {
+        let key = match key {
+            DkVal::StrObj(s) => SorobanExpr::StringLiteral(s.clone()),
+            other => self.dk_result_to_key_expr(other, extra)?,
+        };
+        if expr_contains_unknown(&key) {
+            return None;
+        }
+        let var_idx = {
+            let mut ctr = self.next_frame_id.borrow_mut();
+            *ctr += 1;
+            PROTO_BINDING_BASE + *ctr
+        };
+        self.stmts.push(SorobanStmt::Let {
+            name: format!("var_{var_idx}"),
+            mutable: false,
+            value: SorobanExpr::CastAs {
+                value: Box::new(SorobanExpr::StorageGet {
+                    storage_type,
+                    key: Box::new(key),
+                    unwrap: false,
+                    on_missing: None,
+                }),
+                target_type: "i128".to_string(),
+            },
+        });
+        let on = |method: &str, args: Vec<SorobanExpr>| {
+            StackVal::HostCallResult(Box::new(SorobanExpr::MethodCall {
+                object: Box::new(SorobanExpr::Local(var_idx)),
+                method: method.to_string(),
+                args,
+            }))
+        };
+        // The helper leaves the payload cells unwritten when the key is
+        // absent: only a read under the discriminant is proven. Unwrapping
+        // keeps that read and traps where the original would read stale
+        // bytes, instead of inventing a value for them.
+        let value = on("unwrap", Vec::new());
+        let mut slots = self.frame_slots.borrow_mut();
+        slots.insert((id, base), on("is_some", Vec::new()));
+        for (off, hi) in [(8, false), (16, true)] {
+            slots.insert(
+                (id, base + off),
+                StackVal::I128Limb {
+                    value: Box::new(value.clone()),
+                    hi,
+                },
+            );
+        }
+        drop(slots);
+        for off in [0, 8, 16] {
+            self.note_slot_written((id, base + off));
+        }
+        self.found_host_calls = true;
+        cov_mark::hit!(proto_i128_option_getter_recovered);
+        Some(true)
+    }
+
     /// Lower a call to a getter proven by [`enum_keyed_option_getter`] whose
     /// two enum arguments are the decoded parts of one enum ARGUMENT `p`
     /// (see [`Self::try_absorb_enum_param_decode`]): `let var_N =
@@ -2704,28 +2880,46 @@ impl<'a> LiftContext<'a> {
         let [StackVal::FrameSlot(id, base), StackVal::Param(p)] = args else {
             return None;
         };
-        // `u64` only: the walk already reads an `i128` argument's decode
-        // through its own limb machinery (xycloans), which this would
-        // replace.
-        if !base.is_static() || sdk_helper_kind(self.wasm_module, target)? != SdkHelper::U64Decode {
+        if !base.is_static() {
             return None;
         }
-        if !self
-            .params
-            .iter()
-            .any(|q| q.name == *p && q.type_def == ScSpecTypeDef::U64)
-        {
+        // The decode succeeds on a valid argument (the host checked its type
+        // before the call): `out = [0, value]`, an `i128` as its two limbs.
+        let cells: Vec<(i32, StackVal)> = match sdk_helper_kind(self.wasm_module, target)? {
+            SdkHelper::U64Decode => vec![(
+                8,
+                StackVal::HostCallResult(Box::new(SorobanExpr::Param(p.clone()))),
+            )],
+            SdkHelper::I128Decode => (0..2)
+                .map(|k| {
+                    (
+                        8 + 8 * k,
+                        StackVal::I128Limb {
+                            value: Box::new(StackVal::Param(p.clone())),
+                            hi: k == 1,
+                        },
+                    )
+                })
+                .collect(),
+            _ => return None,
+        };
+        let ty = match cells.len() {
+            1 => ScSpecTypeDef::U64,
+            _ => ScSpecTypeDef::I128,
+        };
+        if !self.params.iter().any(|q| q.name == *p && q.type_def == ty) {
             return None;
         }
         let mut slots = self.frame_slots.borrow_mut();
         slots.insert((*id, base.base), StackVal::I64(0));
-        slots.insert(
-            (*id, base.base + 8),
-            StackVal::HostCallResult(Box::new(SorobanExpr::Param(p.clone()))),
-        );
+        for (off, v) in &cells {
+            slots.insert((*id, base.base + off), v.clone());
+        }
         drop(slots);
         self.note_slot_written((*id, base.base));
-        self.note_slot_written((*id, base.base + 8));
+        for (off, _) in &cells {
+            self.note_slot_written((*id, base.base + off));
+        }
         cov_mark::hit!(sdk_param_decode_lowered);
         Some(true)
     }
@@ -6132,6 +6326,12 @@ impl<'a> LiftContext<'a> {
                             cov_mark::hit!(defaulting_collection_getter_recovered);
                             true
                         } else if let Some(h) =
+                            self.try_lower_defaulting_i128_getter(*target_idx, &args, num_results)
+                        {
+                            // `get::<_, i128>(&KEY).unwrap_or(0)` through an
+                            // output pointer, proven (issue #73).
+                            h
+                        } else if let Some(h) =
                             self.try_lower_proto_fallible_getter(*target_idx, &args, num_results)
                         {
                             h
@@ -7123,6 +7323,14 @@ impl<'a> LiftContext<'a> {
                                         );
                                     }
                                 }
+                            }
+                            // The SDK's `invoke_contract::<()>`: its trap on a
+                            // non-`Void` result lifts as a bare `panic!()`
+                            // after the call, its condition lost.
+                            if is_unit_invoke_wrapper(self.wasm_module, *target_idx)
+                                && let Some((stmts, _)) = inline_result.content.as_mut()
+                            {
+                                fold_unit_invoke_check(stmts);
                             }
                             if let Some((inlined_stmts, return_expr)) = inline_result.content {
                                 // Checked-arith composite husk drop (all-or-nothing): a void
@@ -9160,6 +9368,42 @@ impl<'a> LiftContext<'a> {
                             // branch-sequential execution artifacts, not real
                             // conditional assignments.
                             let body_terminates = then_stmts.iter().any(is_terminator_stmt);
+                            // Preset error local (as in the `if` arm's case
+                            // B): `r = Err; block { c; br_if 0; ..; r = ok }
+                            // return r` — directly or as entry `r` of a
+                            // constant `Val` table (xycloans's `initialize`:
+                            // entry 0 is `AlreadyInitialized`). The skipped
+                            // path returns the preset error; the "weak
+                            // local" upgrade below would read a preset `0`
+                            // as nothing and return the body's success.
+                            let mut preset_error = None;
+                            if !body_terminates
+                                && self.inline_depth == 0
+                                && matches!(self.return_type, Some(ScSpecTypeDef::Result(_)))
+                                && let Some((l, table)) = epilogue_returned_local(&blocks[i + 1..])
+                                    .map(|l| (l, None))
+                                    .or_else(|| {
+                                        epilogue_returned_table_entry(&blocks[i + 1..])
+                                            .map(|(l, at)| (l, Some(at)))
+                                    })
+                                && let Some(pre) = pre_branch_locals
+                                    .get(l as usize)
+                                    .and_then(|v| returned_value(self.wasm_module, table, v))
+                                && is_contract_error_const(&pre)
+                                && let Some(ok) = body_ctx.locals.get(l as usize)
+                                && returned_value(self.wasm_module, table, ok)
+                                    .is_some_and(|v| v != pre && !is_contract_error_const(&v))
+                            {
+                                cov_mark::hit!(block_guard_preset_error_returned);
+                                preset_error = Some(SorobanStmt::Return(Some(stack_val_to_expr(
+                                    &pre,
+                                    self.params,
+                                    self.registry,
+                                    None,
+                                ))));
+                                // Past the guard only the body's path remains.
+                                self.locals[l as usize] = ok.clone();
+                            }
                             if !body_terminates && !is_static_condition(&cond_val) {
                                 for (idx, body_val) in body_ctx.locals.iter().enumerate() {
                                     if idx >= self.num_wasm_params as usize
@@ -9204,7 +9448,21 @@ impl<'a> LiftContext<'a> {
                                     then_stmts = vec![SorobanStmt::Return(Some(value))];
                                 }
                             }
-                            if !then_stmts.is_empty() {
+                            if let Some(ret) = preset_error {
+                                // `if c { return Err } <body>`: the body runs
+                                // after the guard, at this level.
+                                self.stmts.push(SorobanStmt::If {
+                                    condition: stack_val_to_expr(
+                                        &cond_val,
+                                        self.params,
+                                        self.registry,
+                                        Some(&self.frame_slots.borrow()),
+                                    ),
+                                    then_body: vec![ret],
+                                    else_body: Vec::new(),
+                                });
+                                self.stmts.extend(then_stmts);
+                            } else if !then_stmts.is_empty() {
                                 self.stmts.push(SorobanStmt::If {
                                     condition: negated,
                                     then_body: then_stmts,
@@ -10111,17 +10369,30 @@ impl<'a> LiftContext<'a> {
                         // (B) Preset error local: `r = Err; if c { ..; r = ok }
                         // <frame epilogue>; return r`. With no else arm, the
                         // not-taken path returns the preset error untouched.
+                        // The returned value may also be entry `r` of a
+                        // constant `Val` table (xycloans's `initialize`).
                         else if else_body.is_empty()
-                            && let Some(l) = epilogue_returned_local(&blocks[i + 1..])
-                            && let Some(pre) = pre_locals.get(l as usize)
-                            && is_contract_error_const(pre)
+                            && let Some((l, table)) = epilogue_returned_local(&blocks[i + 1..])
+                                .map(|l| (l, None))
+                                .or_else(|| {
+                                    epilogue_returned_table_entry(&blocks[i + 1..])
+                                        .map(|(l, at)| (l, Some(at)))
+                                })
+                            && let Some(pre) = pre_locals
+                                .get(l as usize)
+                                .and_then(|v| returned_value(self.wasm_module, table, v))
+                            && is_contract_error_const(&pre)
                             && then_ctx
                                 .locals
                                 .get(l as usize)
-                                .is_some_and(|v| v != pre && !is_contract_error_const(v))
+                                .and_then(|v| returned_value(self.wasm_module, table, v))
+                                .is_some_and(|v| v != pre && !is_contract_error_const(&v))
                         {
                             cov_mark::hit!(result_preset_error_local_returned);
-                            else_stmts.push(ret_of(pre));
+                            if table.is_some() {
+                                cov_mark::hit!(result_preset_error_table_entry_returned);
+                            }
+                            else_stmts.push(ret_of(&pre));
                             // Past the `if` only the success path remains.
                             self.locals[l as usize] = then_ctx.locals[l as usize].clone();
                         }
@@ -13016,6 +13287,9 @@ fn lift_function_body_once(
     // Unreachable handler only emits Panic for genuine user panics (issue #11).
     let mut structured = super::structurize::structurize(&func.body);
     super::cfg_analysis::classify_safety_net_unreachables(&mut structured, wasm_module);
+    // rustc's rotated `[CONST; N]` fill with the code after it in the exit
+    // arm (issue #73): straight-line, so no loop model has to carry it.
+    super::restructure::unroll_fill_loops(&mut structured);
     // Layer B (issue #12): rewrite multi-level `br_if` to a `fail_with_error`
     // tail into a nested `if cond { panic_with_error!(…) }` (see
     // `recover_fail_with_error_branches`).
@@ -13037,16 +13311,23 @@ fn lift_function_body_once(
         // Also regions that branch on a decoded `bool` parameter: the
         // contract's own `if` on it (`swap`'s `buy_a`).
         let bool_locals: Vec<u32> = bool_param_locals.iter().map(|(l, _)| *l).collect();
+        // And regions reading a decoded `i128` argument: the contract's own
+        // checks and arithmetic on it (xycloans's `amount`, issue #73).
+        let i128_locals = decoded_i128_param_locals(wasm_module, func, params, num_wasm_params);
         let o = super::restructure::restructure_regions(
             &mut structured,
             &|f| detect_i128_intrinsic(wasm_module, f).is_some(),
             &bool_locals,
+            &i128_locals,
             &|f| LOOP_REGIONS.with(|c| c.get()) && reads_contract_storage(wasm_module, f),
         );
         // A function with guards and no join (every multi-level branch
         // goes to a panic) is lifted exactly too, under the same acceptance
         // checks.
         restructured = o.regions > 0 || o.guards > 0;
+        if o.regions > 0 && matches!(return_type, Some(ScSpecTypeDef::Result(_))) {
+            copy_return_tail_into_exact_arms(&mut structured, true);
+        }
         if std::env::var("DBG_RESTRUCT").is_ok()
             && (o.regions > 0 || o.guards > 0 || !o.refused.is_empty())
         {
@@ -13762,6 +14043,7 @@ fn lift_inline_call_in(
         let o = super::restructure::restructure_regions(
             &mut structured,
             &|f| exact && detect_i128_intrinsic(wasm_module, f).is_some(),
+            &[],
             &[],
             &|f| LOOP_REGIONS.with(|c| c.get()) && reads_contract_storage(wasm_module, f),
         );
@@ -14704,6 +14986,265 @@ fn decoded_bool_param_locals(
     out
 }
 
+/// A run that only computes and returns the function's result from locals
+/// and constant data: local reads and writes, constants, address arithmetic,
+/// loads, the shadow-stack reset, then `return` — or, at the end of the
+/// function body (`body_end`), the end of the function. Copying it is exact.
+fn is_pure_return_tail(tail: &[super::structurize::StructuredBlock], body_end: bool) -> bool {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    let body = match tail.split_last() {
+        Some((SB::Instruction(WI::Return), body)) => body,
+        Some(_) if body_end => tail,
+        _ => return false,
+    };
+    !body.is_empty()
+        && body.iter().all(|b| {
+            matches!(
+                b,
+                SB::Instruction(
+                    WI::LocalGet(_)
+                        | WI::LocalSet(_)
+                        | WI::LocalTee(_)
+                        | WI::I32Const(_)
+                        | WI::I32Shl
+                        | WI::I32Add
+                        | WI::I64Load(_)
+                        | WI::GlobalSet(0)
+                )
+            )
+        })
+}
+
+/// Where an exact `if` (see `restructure::EXACT_IF`) of a `Result` function
+/// is followed only by a pure return tail ([`is_pure_return_tail`]), copy
+/// that tail into the end of every arm that falls through to it — into the
+/// arms of a trailing exact `if` rather than after it. Each path then returns
+/// on its own, from the locals its own arm set: the SDK picks a `Result`'s
+/// `Val` from a constant table indexed by a code each path writes (issue
+/// #73: xycloans returns `Err(InvalidAmount)` as entry 6, `Ok(())` as 7),
+/// and the join of the paths' codes is not a value the table can be read at.
+/// `body_end`: `seq` is the function body, so its end returns.
+fn copy_return_tail_into_exact_arms(
+    seq: &mut [super::structurize::StructuredBlock],
+    body_end: bool,
+) {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    // Only an arm the lift reads exactly: instructions and exact `if`s. A
+    // `block` or `loop` the walk may run sequentially leaves a stale code in
+    // the index local (xycloans's `borrow_erc`: the vector-copy loop's
+    // counter, read as entry 0 — `Err(AlreadyInitialized)` on success).
+    fn exact_only(arm: &[SB]) -> bool {
+        arm.iter().all(|b| match b {
+            SB::Instruction(_) | SB::SafetyNetUnreachable => true,
+            SB::IfElse {
+                block_type,
+                then_body,
+                else_body,
+            } => {
+                super::restructure::is_exact_if(block_type)
+                    && exact_only(then_body)
+                    && exact_only(else_body)
+            }
+            _ => false,
+        })
+    }
+    fn push_into(arm: &mut Vec<SB>, tail: &[SB]) {
+        if super::restructure::arm_terminates(arm) || !exact_only(arm) {
+            return;
+        }
+        if let Some(SB::IfElse {
+            block_type,
+            then_body,
+            else_body,
+        }) = arm.last_mut()
+            && super::restructure::is_exact_if(block_type)
+        {
+            push_into(then_body, tail);
+            push_into(else_body, tail);
+            return;
+        }
+        arm.extend(tail.iter().cloned());
+    }
+    for k in 0..seq.len() {
+        let (head, rest) = seq.split_at_mut(k + 1);
+        match &mut head[k] {
+            SB::IfElse {
+                block_type,
+                then_body,
+                else_body,
+            } if super::restructure::is_exact_if(block_type)
+                && is_pure_return_tail(rest, body_end) =>
+            {
+                cov_mark::hit!(return_tail_copied_into_exact_arms);
+                let mut tail = rest.to_vec();
+                if !matches!(tail.last(), Some(SB::Instruction(WI::Return))) {
+                    tail.push(SB::Instruction(WI::Return));
+                }
+                push_into(then_body, &tail);
+                push_into(else_body, &tail);
+                return;
+            }
+            SB::Block { body, .. } | SB::Loop { body, .. } => {
+                copy_return_tail_into_exact_arms(body, false)
+            }
+            SB::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                copy_return_tail_into_exact_arms(then_body, false);
+                copy_return_tail_into_exact_arms(else_body, false);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `f` is the SDK's `invoke_contract::<()>`: `(address, fn, args)` passed
+/// straight to the host's `call`, and a trap unless the result is `Void` —
+/// exactly
+///
+/// ```text
+/// block
+///   local.get 0; local.get 1; local.get 2; call $call
+///   i64.const 255; i64.and; i64.const 2; i64.eq; br_if 0
+///   unreachable
+/// end
+/// ```
+fn is_unit_invoke_wrapper(module: &WasmModule, f: u32) -> bool {
+    use crate::wasm::ir::{BlockType, WasmInstr as WI, WasmType};
+    let (Some(func), Some(ft)) = (module.get_function(f), module.get_func_type(f)) else {
+        return false;
+    };
+    if ft.params[..] != [WasmType::I64, WasmType::I64, WasmType::I64]
+        || !ft.results.is_empty()
+        || !func.locals.is_empty()
+    {
+        return false;
+    }
+    let [
+        WI::Block {
+            block_type: BlockType::Empty,
+        },
+        WI::LocalGet(0),
+        WI::LocalGet(1),
+        WI::LocalGet(2),
+        WI::Call(call),
+        WI::I64Const(255),
+        WI::I64And,
+        WI::I64Const(2),
+        WI::I64Eq,
+        WI::BrIf(0),
+        WI::Unreachable,
+        rest @ ..,
+    ] = &func.body[..]
+    else {
+        return false;
+    };
+    let tail_ok = matches!(
+        rest,
+        [WI::End, WI::End] | [WI::Unreachable, WI::End, WI::End]
+    );
+    tail_ok
+        && module
+            .imports
+            .get_by_index(*call)
+            .is_some_and(|h| h.module == HostModule::Call && h.name == "call")
+}
+
+/// The lift of an inlined [`is_unit_invoke_wrapper`]: the call, then the trap
+/// of its result check as a bare `panic!()`. The call becomes
+/// `invoke_contract::<()>`, which makes that same check, and the panic goes.
+fn fold_unit_invoke_check(stmts: &mut Vec<SorobanStmt>) {
+    let [
+        ..,
+        SorobanStmt::Expr(SorobanExpr::InvokeContract { return_type, .. }),
+        SorobanStmt::Expr(SorobanExpr::Panic),
+    ] = &mut stmts[..]
+    else {
+        return;
+    };
+    if return_type.is_some() {
+        return;
+    }
+    *return_type = Some("()".to_string());
+    stmts.pop();
+    cov_mark::hit!(unit_invoke_check_folded);
+}
+
+/// The locals the limbs of a decoded `i128` parameter are loaded into: the
+/// SDK's decode ([`SdkHelper::I128Decode`]) of the parameter into a frame
+/// cell `fp + o` (`local.get fp; i32.const o; i32.add; local.get p; call`),
+/// then a load of `fp + o + 8` (`lo`) or `fp + o + 16` (`hi`) into a local.
+/// The contract's own checks and arithmetic on that argument read them
+/// (issue #73: xycloans's `amount`).
+fn decoded_i128_param_locals(
+    module: &WasmModule,
+    func: &crate::wasm::ir::WasmFunction,
+    params: &[FnParam],
+    num_wasm_params: u32,
+) -> Vec<u32> {
+    use crate::wasm::ir::WasmInstr as WI;
+    let n = num_wasm_params.min(params.len() as u32);
+    let body = &func.body;
+    let mut out = Vec::new();
+    for w in body.windows(5) {
+        let [
+            WI::LocalGet(fp),
+            WI::I32Const(o),
+            WI::I32Add,
+            WI::LocalGet(p),
+            WI::Call(dec),
+        ] = w
+        else {
+            continue;
+        };
+        if *p >= n
+            || params[*p as usize].type_def != ScSpecTypeDef::I128
+            || sdk_helper_kind(module, *dec) != Some(SdkHelper::I128Decode)
+            || *o < 0
+        {
+            continue;
+        }
+        let limbs = [*o as u32 + 8, *o as u32 + 16];
+        let mut push = |l: u32| {
+            if !out.contains(&l) {
+                out.push(l);
+            }
+        };
+        for v in body.windows(3) {
+            if let [
+                WI::LocalGet(f),
+                WI::I64Load(off),
+                WI::LocalSet(l) | WI::LocalTee(l),
+            ] = v
+                && f == fp
+                && limbs.contains(off)
+            {
+                push(*l);
+            }
+        }
+        for v in body.windows(5) {
+            if let [
+                WI::LocalGet(f),
+                WI::I32Const(c),
+                WI::I32Add,
+                WI::I64Load(0),
+                WI::LocalSet(l) | WI::LocalTee(l),
+            ] = v
+                && f == fp
+                && *c >= 0
+                && limbs.contains(&(*c as u32))
+            {
+                push(*l);
+            }
+        }
+    }
+    out
+}
+
 /// An UNSIGNED order compare of a raw `u32` `Val` against `N << 32`, decoded
 /// to the u32 domain (issue #80 C4). aqua-rewards' `set_protocol_fee_fraction`
 /// checks `new_fraction >= 10001` as `p >=u (10001 << 32)` on the raw `Val`,
@@ -14945,6 +15486,74 @@ fn epilogue_returned_local(rest: &[super::structurize::StructuredBlock]) -> Opti
             )
         })
         .then_some(*l)
+}
+
+/// If `rest` returns entry `L` of a constant table of `Val`s — `local.get L;
+/// i32.const 3; i32.shl; i32.const BASE; i32.add; i64.load off`, then
+/// `return` directly or through a local after a shadow-stack frame epilogue
+/// (only `local.get` / `i32.const` / `i32.add` / `global.set 0`) — return
+/// `(L, BASE + off)`. The SDK returns a `Result<(), E>` this way: each path
+/// writes its entry's index into `L` (xycloans: entry 7 is `Ok(())`).
+fn epilogue_returned_table_entry(
+    rest: &[super::structurize::StructuredBlock],
+) -> Option<(u32, u32)> {
+    use super::structurize::StructuredBlock;
+    use crate::wasm::ir::WasmInstr as WI;
+    let instrs: Vec<&WI> = rest
+        .iter()
+        .map(|b| match b {
+            StructuredBlock::Instruction(i) => Some(i),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    let [
+        WI::LocalGet(l),
+        WI::I32Const(3),
+        WI::I32Shl,
+        WI::I32Const(base),
+        WI::I32Add,
+        WI::I64Load(off),
+        tail @ ..,
+    ] = instrs.as_slice()
+    else {
+        return None;
+    };
+    let direct = matches!(tail, [WI::Return]);
+    let through_local = match tail {
+        [WI::LocalSet(t), epilogue @ .., WI::LocalGet(u), WI::Return] => {
+            t == u
+                && epilogue.iter().all(|i| {
+                    matches!(
+                        i,
+                        WI::LocalGet(_) | WI::I32Const(_) | WI::I32Add | WI::GlobalSet(0)
+                    )
+                })
+        }
+        _ => false,
+    };
+    if !(direct || through_local) || *base < 0 {
+        return None;
+    }
+    Some((*l, (*base as u32).checked_add(*off)?))
+}
+
+/// The value a function returns when the local its epilogue reads holds
+/// `v`: `v` itself, or with a `Val` table at `table`
+/// ([`epilogue_returned_table_entry`]) the entry a constant `v` indexes.
+fn returned_value(module: &WasmModule, table: Option<u32>, v: &StackVal) -> Option<StackVal> {
+    match (table, v) {
+        (None, _) => Some(v.clone()),
+        (Some(at), StackVal::I32(k)) => val_table_entry(module, at, *k).map(StackVal::I64),
+        _ => None,
+    }
+}
+
+/// Entry `k` of the constant table of 8-byte `Val`s at `at` in the data
+/// section.
+fn val_table_entry(module: &WasmModule, at: u32, k: i32) -> Option<i64> {
+    let addr = at.checked_add(u32::try_from(k).ok()?.checked_mul(8)?)?;
+    let bytes = module.data_sections.read_bytes(addr, 8)?;
+    Some(i64::from_le_bytes(bytes.try_into().ok()?))
 }
 
 /// True if `rest` is exactly a shadow-stack frame epilogue followed by
@@ -15634,6 +16243,14 @@ enum ProtoEffect {
     RequireAuth(u32),
     /// A `vec_get` read (node id).
     VecGet(u32),
+    /// `extend_contract_data_ttl(key, st, threshold, extend_to)`, the bounds
+    /// constant `U32Val`s.
+    DataTtl {
+        key: DkVal,
+        st: i64,
+        threshold: u32,
+        extend_to: u32,
+    },
 }
 
 /// How one evaluated path ended when it did not return normally.
@@ -17336,6 +17953,241 @@ fn classify_option_getter_out(paths: &[ProtoPath]) -> Option<ProtoOptionGetter> 
     })
 }
 
+/// Accept the paths of a call (the output pointer symbolic) as the `Option`
+/// getter `env.storage().<st>().get::<_, i128>(&KEY)` writing `[disc, lo,
+/// hi]` through its output pointer — EXACTLY these three paths:
+///
+/// 1. key absent → `out[0] = 0` (the value cells anything), nothing else;
+/// 2. present, the SDK's `i128` decode of the read fails → trap;
+/// 3. present, the decode succeeds → `out = [1, lo, hi]` of that decode.
+///
+/// Returns the key and storage type (issue #73: xycloans's func 16, which its
+/// fee and share reads call).
+fn classify_i128_option_getter(paths: &[ProtoPath]) -> Option<(DkVal, StorageType)> {
+    if paths.len() != 3 {
+        return None;
+    }
+    let (mut absent, mut trap, mut present) = (None, None, None);
+    for p in paths {
+        if p.param_mem
+            .iter()
+            .any(|(&(param, off), (_, w))| param != 0 || !matches!(off, 0 | 8 | 16) || *w != 8)
+        {
+            return None;
+        }
+        let [ProtoEffect::Has(h), rest @ ..] = p.effects.as_slice() else {
+            return None;
+        };
+        let ProtoNode::Has { key, st } = p.nodes.get(*h as usize)? else {
+            return None;
+        };
+        let get = match rest {
+            [] => None,
+            [ProtoEffect::Get(g)] => {
+                let ProtoNode::Get { key: gk, st: gst } = p.nodes.get(*g as usize)? else {
+                    return None;
+                };
+                if gk != key || gst != st {
+                    return None;
+                }
+                Some(*g)
+            }
+            _ => return None,
+        };
+        let preds: Vec<(ProtoPred, bool)> = p
+            .decisions
+            .iter()
+            .map(|(n, taken)| proto_pred(&p.nodes, *n).map(|(pr, pol)| (pr, pol == *taken)))
+            .collect::<Option<_>>()?;
+        let decodes = |d: u32, g: u32| {
+            matches!(p.nodes.get(d as usize),
+                Some(ProtoNode::DecodeOk { helper: SdkHelper::I128Decode, v }) if *v == g)
+        };
+        let cell = |off: u32| p.param_mem.get(&(0, off));
+        let node_at = |off: u32| match cell(off) {
+            Some((DkVal::Sym(n), 8)) => p.nodes.get(*n as usize),
+            _ => None,
+        };
+        match (preds.as_slice(), &p.end, get) {
+            ([(ProtoPred::Has(ph), false)], Ok(None), None)
+                if ph == h && cell(0) == Some(&(DkVal::I64(0), 8)) =>
+            {
+                if absent.replace((key.clone(), *st)).is_some() {
+                    return None;
+                }
+            }
+            (
+                [(ProtoPred::Has(ph), true), (ProtoPred::DecodeOk(d), false)],
+                Err(ProtoEnd::Trap),
+                Some(g),
+            ) if ph == h && decodes(*d, g) => {
+                if trap.replace((key.clone(), *st)).is_some() {
+                    return None;
+                }
+            }
+            ([(ProtoPred::Has(ph), true), (ProtoPred::DecodeOk(d), true)], Ok(None), Some(g))
+                if ph == h
+                    && decodes(*d, g)
+                    && cell(0) == Some(&(DkVal::I64(1), 8))
+                    && node_at(8) == Some(&ProtoNode::I128Lo(g))
+                    && node_at(16) == Some(&ProtoNode::I128Hi(g)) =>
+            {
+                if present.replace((key.clone(), *st)).is_some() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    let (key, st) = absent?;
+    if present? != (key.clone(), st) || trap? != (key.clone(), st) {
+        return None;
+    }
+    let storage_type = match st {
+        0 => StorageType::Temporary,
+        1 => StorageType::Persistent,
+        2 => StorageType::Instance,
+        _ => return None,
+    };
+    Some((key, storage_type))
+}
+
+/// A helper PROVEN to be `env.storage().<st>().get::<_, i128>(&KEY)
+/// .unwrap_or(0)` writing the value as `[lo@0, hi@8]` through its output
+/// pointer, and — when `ttl` is set — bumping the key's TTL only when the
+/// key is present (issue #73: xycloans's share balance and total supply).
+#[derive(Debug, Clone, PartialEq)]
+struct ProtoDefaultingI128Getter {
+    key: DkVal,
+    storage_type: StorageType,
+    /// `(threshold, extend_to)` of the bump on the present path.
+    ttl: Option<(u32, u32)>,
+}
+
+/// Accept the paths of a call (the output pointer symbolic) as a
+/// [`ProtoDefaultingI128Getter`] only when they are EXACTLY these three:
+///
+/// 1. key absent → `out = [0, 0]`, nothing else;
+/// 2. present, the SDK's `i128` decode of the read fails → trap;
+/// 3. present, the decode succeeds → `out = [lo, hi]` of that decode, then
+///    optionally one TTL bump of the same key and storage type.
+///
+/// Every decision is the has-test or the decode of the get, the get is of
+/// the same key and storage type as the has, and nothing but the two output
+/// cells is written.
+fn classify_defaulting_i128_getter(paths: &[ProtoPath]) -> Option<ProtoDefaultingI128Getter> {
+    if paths.len() != 3 {
+        return None;
+    }
+    let (mut absent, mut trap, mut present) = (None, None, None);
+    for p in paths {
+        if p.param_mem
+            .iter()
+            .any(|(&(param, off), (_, w))| param != 0 || !matches!(off, 0 | 8) || *w != 8)
+        {
+            return None;
+        }
+        let mut eff = p.effects.iter();
+        let Some(ProtoEffect::Has(h)) = eff.next() else {
+            return None;
+        };
+        let ProtoNode::Has { key, st } = p.nodes.get(*h as usize)? else {
+            return None;
+        };
+        let get = match eff.next() {
+            None => None,
+            Some(ProtoEffect::Get(g)) => {
+                let ProtoNode::Get { key: gk, st: gst } = p.nodes.get(*g as usize)? else {
+                    return None;
+                };
+                if gk != key || gst != st {
+                    return None;
+                }
+                Some(*g)
+            }
+            Some(_) => return None,
+        };
+        let ttl = match eff.next() {
+            None => None,
+            Some(ProtoEffect::DataTtl {
+                key: tk,
+                st: tst,
+                threshold,
+                extend_to,
+            }) if tk == key && tst == st => Some((*threshold, *extend_to)),
+            Some(_) => return None,
+        };
+        if eff.next().is_some() {
+            return None;
+        }
+        let preds: Vec<(ProtoPred, bool)> = p
+            .decisions
+            .iter()
+            .map(|(n, taken)| proto_pred(&p.nodes, *n).map(|(pr, pol)| (pr, pol == *taken)))
+            .collect::<Option<_>>()?;
+        // The decode is the SDK's `i128` one, of this path's get.
+        let decodes = |d: u32, g: u32| {
+            matches!(p.nodes.get(d as usize),
+                Some(ProtoNode::DecodeOk { helper: SdkHelper::I128Decode, v }) if *v == g)
+        };
+        let cell = |off: u32| p.param_mem.get(&(0, off));
+        let limb_of = |off: u32, g: u32, hi: bool| match cell(off) {
+            Some((DkVal::Sym(n), 8)) => {
+                let want = if hi {
+                    ProtoNode::I128Hi(g)
+                } else {
+                    ProtoNode::I128Lo(g)
+                };
+                p.nodes.get(*n as usize) == Some(&want)
+            }
+            _ => false,
+        };
+        let zero = Some(&(DkVal::I64(0), 8));
+        match (preds.as_slice(), &p.end, get) {
+            ([(ProtoPred::Has(ph), false)], Ok(None), None)
+                if ph == h && ttl.is_none() && cell(0) == zero && cell(8) == zero =>
+            {
+                if absent.replace((key.clone(), *st)).is_some() {
+                    return None;
+                }
+            }
+            (
+                [(ProtoPred::Has(ph), true), (ProtoPred::DecodeOk(d), false)],
+                Err(ProtoEnd::Trap),
+                Some(g),
+            ) if ph == h && ttl.is_none() && decodes(*d, g) => {
+                if trap.replace((key.clone(), *st)).is_some() {
+                    return None;
+                }
+            }
+            ([(ProtoPred::Has(ph), true), (ProtoPred::DecodeOk(d), true)], Ok(None), Some(g))
+                if ph == h && decodes(*d, g) && limb_of(0, g, false) && limb_of(8, g, true) =>
+            {
+                if present.replace((key.clone(), *st, ttl)).is_some() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    let (key, st) = absent?;
+    let (pkey, pst, ttl) = present?;
+    if trap? != (key.clone(), st) || pkey != key || pst != st {
+        return None;
+    }
+    let storage_type = match st {
+        0 => StorageType::Temporary,
+        1 => StorageType::Persistent,
+        2 => StorageType::Instance,
+        _ => return None,
+    };
+    Some(ProtoDefaultingI128Getter {
+        key,
+        storage_type,
+        ttl,
+    })
+}
+
 /// `func_idx` is ONE `Option` storage getter keyed by the payload of an
 /// enum value passed as its two parts: `(out, disc: i64, payload: i64)`, and
 /// for EVERY variant of union `spec` it reads `get::<_, T>(&payload)` the
@@ -18287,6 +19139,24 @@ impl DkEval<'_> {
                     (threshold >> 32) as u32,
                     (extend_to >> 32) as u32,
                 ));
+                stack.push(DkVal::I64(2)); // Void
+                Some(())
+            }
+            // A key's TTL bump: the key fully tracked, the bounds constant.
+            (HostModule::Ledger, "extend_contract_data_ttl") => {
+                let extend_to = dk_i64(&stack.pop()?)? as u64;
+                let threshold = dk_i64(&stack.pop()?)? as u64;
+                let st = dk_i64(&stack.pop()?)?;
+                let key = stack.pop()?;
+                if !is_key(&key) || threshold & 0xff != TAG_U32 || extend_to & 0xff != TAG_U32 {
+                    return None;
+                }
+                self.proto.as_mut()?.effects.push(ProtoEffect::DataTtl {
+                    key,
+                    st,
+                    threshold: (threshold >> 32) as u32,
+                    extend_to: (extend_to >> 32) as u32,
+                });
                 stack.push(DkVal::I64(2)); // Void
                 Some(())
             }
@@ -36526,6 +37396,109 @@ mod tests {
 
     /// The SDK value conversions lightecho's build carries are known by
     /// their exact shape; a helper of another shape is not.
+    #[test]
+    fn xycloans_i128_getters_are_proven_by_execution() {
+        let x = WasmModule::parse(include_bytes!(
+            "../../../../benchmark-data/mainnet/xycloans-CBV4OSTR.wasm"
+        ))
+        .expect("module parses");
+        let paths = |f: u32, args: Vec<DkVal>| {
+            proto_enumerate_seeded(&x, f, &args, &[ProtoNode::Param(0)]).expect("in model")
+        };
+        let keyed = || vec![DkVal::Sym(0), DkVal::Arg(0)];
+        // The share balance and matured fees: persistent, bumped when present.
+        for f in [33, 36] {
+            let g = classify_defaulting_i128_getter(&paths(f, keyed())).expect("defaulting getter");
+            assert_eq!(g.storage_type, StorageType::Persistent, "func {f}");
+            assert_eq!(g.ttl, Some((1_537_920, 1_555_200)), "func {f}");
+            assert!(
+                matches!(&g.key, DkVal::VecVal(es) if es[1] == DkVal::Arg(0)),
+                "func {f}"
+            );
+        }
+        // The total supply: instance storage, no bump.
+        let g = classify_defaulting_i128_getter(&paths(41, vec![DkVal::Sym(0)])).expect("supply");
+        assert_eq!((g.storage_type, g.ttl), (StorageType::Instance, None));
+        // The `Option` getters under them are not defaulting getters (their
+        // absent path leaves the variant in the value cell), but are proven
+        // `Option<i128>` reads.
+        for (f, st) in [(16, StorageType::Persistent), (23, StorageType::Instance)] {
+            let args = vec![DkVal::Sym(0), DkVal::I64(4), DkVal::Arg(0)];
+            assert_eq!(
+                classify_defaulting_i128_getter(&paths(f, args.clone())),
+                None
+            );
+            let (key, got) = classify_i128_option_getter(&paths(f, args)).expect("option getter");
+            assert_eq!(got, st, "func {f}");
+            assert!(matches!(key, DkVal::VecVal(_)), "func {f}");
+        }
+        // A defaulting getter is not an `Option` getter either.
+        assert_eq!(classify_i128_option_getter(&paths(33, keyed())), None);
+    }
+
+    /// The SDK's `invoke_contract::<()>` is known by its exact shape: the
+    /// call, then a trap unless the result is `Void` (xycloans's func 57).
+    #[test]
+    fn unit_invoke_wrapper_is_known_by_exact_shape() {
+        let x = WasmModule::parse(include_bytes!(
+            "../../../../benchmark-data/mainnet/xycloans-CBV4OSTR.wasm"
+        ))
+        .expect("module parses");
+        assert!(is_unit_invoke_wrapper(&x, 57));
+        // The transfer client building the argument vector around it is not.
+        assert!(!is_unit_invoke_wrapper(&x, 43));
+        let (m, _) = lightecho();
+        assert!(
+            (0..m.functions.len() as u32 + m.num_imported_functions)
+                .all(|f| !is_unit_invoke_wrapper(&m, f) || f >= m.num_imported_functions)
+        );
+    }
+
+    /// The SDK's `Result` return through a constant table of `Val`s: entry
+    /// `L` read and returned, directly or through a local after the frame
+    /// epilogue.
+    #[test]
+    fn table_entry_epilogue_names_its_local_and_table() {
+        use crate::pattern::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::WasmInstr as WI;
+        let i = |w: WI| SB::Instruction(w);
+        let head = || {
+            vec![
+                i(WI::LocalGet(4)),
+                i(WI::I32Const(3)),
+                i(WI::I32Shl),
+                i(WI::I32Const(1_048_672)),
+                i(WI::I32Add),
+                i(WI::I64Load(0)),
+            ]
+        };
+        let mut direct = head();
+        direct.push(i(WI::Return));
+        assert_eq!(epilogue_returned_table_entry(&direct), Some((4, 1_048_672)));
+        let mut through = head();
+        through.extend([
+            i(WI::LocalSet(1)),
+            i(WI::LocalGet(2)),
+            i(WI::I32Const(80)),
+            i(WI::I32Add),
+            i(WI::GlobalSet(0)),
+            i(WI::LocalGet(1)),
+            i(WI::Return),
+        ]);
+        assert_eq!(
+            epilogue_returned_table_entry(&through),
+            Some((4, 1_048_672))
+        );
+        // Returning another local than the one the entry went to: not it.
+        let n = through.len();
+        through[n - 2] = i(WI::LocalGet(2));
+        assert_eq!(epilogue_returned_table_entry(&through), None);
+        // A call in the epilogue: not it.
+        let mut call = head();
+        call.extend([i(WI::Call(3)), i(WI::Return)]);
+        assert_eq!(epilogue_returned_table_entry(&call), None);
+    }
+
     #[test]
     fn sdk_helpers_are_known_by_exact_shape() {
         let (m, _) = lightecho();

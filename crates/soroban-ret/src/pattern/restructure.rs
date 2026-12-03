@@ -102,6 +102,230 @@ pub fn arm_terminates(arm: &[StructuredBlock]) -> bool {
     }
 }
 
+/// Most fill iterations [`unroll_fill_loops`] writes out.
+const MAX_FILL_ITERATIONS: i64 = 64;
+
+/// Unroll the rotated fill loop rustc emits for `[CONST; N]` when the code
+/// after it is moved into the loop's exit arm (issue #73: the `[Val; 4]`
+/// buffer of xycloans's `exec_op` arguments, with `borrow_erc`'s remaining
+/// code inside the loop):
+///
+/// ```text
+/// i32.const C0; local.set c
+/// loop
+///   block
+///     local.get c; i32.const L; i32.ne; br_if 0   ;; not done: fill
+///     REST                                        ;; never falls through
+///   end
+///   local.get b; i32.const off; i32.add; local.get c; i32.add
+///   i64.const K; i64.store o                      ;; buf[c] = K
+///   local.get c; i32.const step; i32.add; local.set c
+///   br 0
+/// end
+/// ```
+///
+/// The counter starts at the constant `C0` and only the fill path changes
+/// it, so the loop stores `K` at `b + off + j + o` for `j` in
+/// `C0, C0 + step, .., L - step`, then runs `REST` once with `c == L`. That
+/// is what it becomes, with `REST`'s branches out of the loop retargeted
+/// past the two labels it no longer sits in. Refused when `REST` can fall
+/// through or branch to the fill or to the loop head, or when the trip
+/// count is not exact. Runs before [`restructure_regions`]. Returns how
+/// many it unrolled.
+pub fn unroll_fill_loops(seq: &mut Vec<StructuredBlock>) -> usize {
+    let mut n = 0;
+    let mut i = 0;
+    while i < seq.len() {
+        let counter = match (
+            i.checked_sub(2).map(|k| &seq[k]),
+            i.checked_sub(1).map(|k| &seq[k]),
+        ) {
+            (
+                Some(StructuredBlock::Instruction(WasmInstr::I32Const(c0))),
+                Some(StructuredBlock::Instruction(WasmInstr::LocalSet(c))),
+            ) => Some((*c0 as i64, *c)),
+            _ => None,
+        };
+        if let Some((c0, c)) = counter
+            && let StructuredBlock::Loop {
+                block_type: BlockType::Empty,
+                body,
+            } = &seq[i]
+            && let Some(flat) = unroll_fill(body, c0, c)
+        {
+            cov_mark::hit!(fill_loop_unrolled);
+            n += 1;
+            // Scan the spliced code too: the code after a fill can hold
+            // the next one.
+            seq.splice(i..=i, flat);
+            continue;
+        }
+        match &mut seq[i] {
+            StructuredBlock::Block { body, .. } | StructuredBlock::Loop { body, .. } => {
+                n += unroll_fill_loops(body)
+            }
+            StructuredBlock::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                n += unroll_fill_loops(then_body);
+                n += unroll_fill_loops(else_body);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    n
+}
+
+/// The straight-line form of one fill loop's body (see [`unroll_fill_loops`]).
+fn unroll_fill(body: &[StructuredBlock], c0: i64, c: u32) -> Option<Vec<StructuredBlock>> {
+    use StructuredBlock::Instruction as I;
+    use WasmInstr as W;
+    let [
+        StructuredBlock::Block {
+            block_type,
+            body: inner,
+        },
+        fill @ ..,
+        I(W::Br(0)),
+    ] = body
+    else {
+        return None;
+    };
+    if !matches!(block_type, BlockType::Empty) {
+        return None;
+    }
+    let [
+        I(W::LocalGet(g)),
+        I(W::I32Const(limit)),
+        I(W::I32Ne),
+        I(W::BrIf(0)),
+        rest @ ..,
+    ] = inner.as_slice()
+    else {
+        return None;
+    };
+    let [
+        I(W::LocalGet(b)),
+        I(W::I32Const(off)),
+        I(W::I32Add),
+        I(W::LocalGet(g1)),
+        I(W::I32Add),
+        I(W::I64Const(k)),
+        I(W::I64Store(o)),
+        I(W::LocalGet(g2)),
+        I(W::I32Const(step)),
+        I(W::I32Add),
+        I(W::LocalSet(g3)),
+    ] = fill
+    else {
+        return None;
+    };
+    if [*g, *g1, *g2, *g3].iter().any(|l| *l != c) || *b == c {
+        return None;
+    }
+    let (limit, step) = (*limit as i64, *step as i64);
+    if step <= 0
+        || limit < c0
+        || (limit - c0) % step != 0
+        || (limit - c0) / step > MAX_FILL_ITERATIONS
+    {
+        return None;
+    }
+    // REST runs once and leaves: it may not fall through into the fill.
+    if !matches!(
+        rest.last(),
+        Some(I(W::Br(_) | W::Return | W::Unreachable) | StructuredBlock::SafetyNetUnreachable)
+    ) {
+        return None;
+    }
+    // Only when REST reuses the counter to carry a value out (xycloans's
+    // `borrow_erc` keeps the result code in it): a loop model that runs the
+    // body once leaves the counter's first value there, and the result read
+    // after the loop is that stale value. Elsewhere the loop models already read REST, and
+    // the code they recover from it is kept as it is.
+    fn writes_local(seq: &[StructuredBlock], l: u32) -> bool {
+        seq.iter().any(|blk| match blk {
+            I(W::LocalSet(x) | W::LocalTee(x)) => *x == l,
+            StructuredBlock::Block { body, .. } | StructuredBlock::Loop { body, .. } => {
+                writes_local(body, l)
+            }
+            StructuredBlock::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => writes_local(then_body, l) || writes_local(else_body, l),
+            _ => false,
+        })
+    }
+    // ...and carries it to a join after the loop: REST leaves by a branch,
+    // not by returning (a `return` leaves nothing behind to read it).
+    if !writes_local(rest, c) || !matches!(rest.last(), Some(I(W::Br(_)))) {
+        return None;
+    }
+    // Branches out of REST past the block and the loop lose those two
+    // labels; one to either of them is refused.
+    fn lift_out(seq: &[StructuredBlock], depth: u32) -> Option<Vec<StructuredBlock>> {
+        let k2 = |k: u32| -> Option<u32> {
+            if k < depth {
+                Some(k)
+            } else if k < depth + 2 {
+                None
+            } else {
+                Some(k - 2)
+            }
+        };
+        seq.iter()
+            .map(|blk| {
+                Some(match blk {
+                    I(W::Br(k)) => I(W::Br(k2(*k)?)),
+                    I(W::BrIf(k)) => I(W::BrIf(k2(*k)?)),
+                    I(W::BrTable { targets, default }) => I(W::BrTable {
+                        targets: targets.iter().map(|k| k2(*k)).collect::<Option<_>>()?,
+                        default: k2(*default)?,
+                    }),
+                    StructuredBlock::Block { block_type, body } => StructuredBlock::Block {
+                        block_type: block_type.clone(),
+                        body: lift_out(body, depth + 1)?,
+                    },
+                    StructuredBlock::Loop { block_type, body } => StructuredBlock::Loop {
+                        block_type: block_type.clone(),
+                        body: lift_out(body, depth + 1)?,
+                    },
+                    StructuredBlock::IfElse {
+                        block_type,
+                        then_body,
+                        else_body,
+                    } => StructuredBlock::IfElse {
+                        block_type: block_type.clone(),
+                        then_body: lift_out(then_body, depth + 1)?,
+                        else_body: lift_out(else_body, depth + 1)?,
+                    },
+                    other => other.clone(),
+                })
+            })
+            .collect()
+    }
+    let rest = lift_out(rest, 0)?;
+    let mut flat = Vec::new();
+    let mut j = c0;
+    while j < limit {
+        flat.extend([
+            I(W::LocalGet(*b)),
+            I(W::I32Const(off.wrapping_add(j as i32))),
+            I(W::I32Add),
+            I(W::I64Const(*k)),
+            I(W::I64Store(*o)),
+        ]);
+        j += step;
+    }
+    flat.extend([I(W::I32Const(limit as i32)), I(W::LocalSet(c))]);
+    flat.extend(rest);
+    Some(flat)
+}
+
 /// How a straight-line run ends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Term {
@@ -238,6 +462,17 @@ impl Builder {
                     );
                 }
                 StructuredBlock::Instruction(_) => instrs.push(item.clone()),
+                // rustc's counted copy, `block { loop }` (issue #73): it
+                // only copies memory and leaves only to the end of its
+                // block, so it is one instruction, like a loop that does
+                // not leave at all.
+                StructuredBlock::Block {
+                    block_type: BlockType::Empty,
+                    body,
+                } if is_counted_copy(body) => {
+                    cov_mark::hit!(block_loop_kept_whole);
+                    instrs.push(item.clone());
+                }
                 StructuredBlock::Block { block_type, body } => {
                     if !self.analysis && !matches!(block_type, BlockType::Empty) {
                         return Err(Refusal::ValueBlock);
@@ -386,6 +621,62 @@ fn single_exit_loop(item: &StructuredBlock) -> Option<StructuredBlock> {
             body: retarget(body, 0)?,
         }],
     })
+}
+
+/// `block { loop }` that is rustc's counted copy, and nothing else:
+///
+/// ```text
+/// block
+///   loop
+///     local.get c; i32.const L; i32.eq; br_if 1   ;; the only exit
+///     S                                           ;; loads and stores only
+///     local.get c; i32.const step; i32.add; local.set c
+///     br 0
+///   end
+/// end
+/// ```
+///
+/// `S` has no control flow, calls or local writes, so the loop leaves only
+/// to the end of the block and its only effects are the memory it copies.
+/// A loop that calls the host, or that branches, stays on the exact path.
+fn is_counted_copy(block_body: &[StructuredBlock]) -> bool {
+    use StructuredBlock::Instruction as I;
+    use WasmInstr as W;
+    let [StructuredBlock::Loop { body, .. }] = block_body else {
+        return false;
+    };
+    let [
+        I(W::LocalGet(c)),
+        I(W::I32Const(_)),
+        I(W::I32Eq),
+        I(W::BrIf(1)),
+        straight @ ..,
+        I(W::LocalGet(c2)),
+        I(W::I32Const(step)),
+        I(W::I32Add),
+        I(W::LocalSet(c3)),
+        I(W::Br(0)),
+    ] = body.as_slice()
+    else {
+        return false;
+    };
+    if c != c2 || c != c3 || *step <= 0 {
+        return false;
+    }
+    let mut loads = false;
+    let mut stores = false;
+    for blk in straight {
+        let I(ins) = blk else {
+            return false;
+        };
+        match ins {
+            W::LocalGet(_) | W::I32Const(_) | W::I32Add => {}
+            W::I64Load(_) | W::I32Load(_) => loads = true,
+            W::I64Store(_) | W::I32Store(_) => stores = true,
+            _ => return false,
+        }
+    }
+    loads && stores
 }
 
 /// Outer labels (0 = innermost outside the loop) that a branch inside a loop
@@ -680,11 +971,29 @@ fn branches_on_user_bool(seq: &[StructuredBlock], bool_locals: &[u32]) -> bool {
     })
 }
 
+/// True when `seq` reads one of `locals` anywhere, nested constructs included.
+fn reads_local(seq: &[StructuredBlock], locals: &[u32]) -> bool {
+    !locals.is_empty()
+        && seq.iter().any(|b| match b {
+            StructuredBlock::Instruction(WasmInstr::LocalGet(l)) => locals.contains(l),
+            StructuredBlock::Block { body, .. } | StructuredBlock::Loop { body, .. } => {
+                reads_local(body, locals)
+            }
+            StructuredBlock::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => reads_local(then_body, locals) || reads_local(else_body, locals),
+            _ => false,
+        })
+}
+
 /// Rewrite the multi-level branches of a function body (see the module docs).
 ///
-/// Only join regions that call a function `user_call` accepts, or that
-/// branch on a decoded `bool` parameter held in one of `bool_locals`, are
-/// rewritten (the caller passes "a local function that is not a bare trap
+/// Only join regions that call a function `user_call` accepts, that branch
+/// on a decoded `bool` parameter held in one of `bool_locals`, or that read
+/// a limb of a decoded `i128` parameter held in one of `i128_locals` (the
+/// contract's own checks and arithmetic on that argument), are rewritten (the caller passes "a local function that is not a bare trap
 /// helper"): that is user code. The SDK's own inline joins — the small/object split
 /// of a `Val` encode or decode, an integer overflow check — call host
 /// functions or nothing, and the lifter has dedicated handling for them.
@@ -695,6 +1004,7 @@ pub fn restructure_regions(
     body: &mut Vec<StructuredBlock>,
     user_call: &dyn Fn(u32) -> bool,
     bool_locals: &[u32],
+    i128_locals: &[u32],
     loop_call: &dyn Fn(u32) -> bool,
 ) -> Outcome {
     let mut out = Outcome::default();
@@ -781,6 +1091,7 @@ pub fn restructure_regions(
             }
             if !calls_user_code(rbody, user_call)
                 && !branches_on_user_bool(rbody, bool_locals)
+                && !reads_local(rbody, i128_locals)
                 && !(has_escaping_loop(rbody) && calls_user_code(rbody, loop_call))
             {
                 continue;
@@ -1023,7 +1334,7 @@ mod tests {
             LocalGet(1),
             Drop,
         ]);
-        let o = restructure_regions(&mut body, &|_| true, &[], &|_| false);
+        let o = restructure_regions(&mut body, &|_| true, &[], &[], &|_| false);
         assert_eq!(o.regions, 1, "{o:?}");
         assert!(!has_forward_branch(&body), "{body:#?}");
         assert!(
@@ -1073,14 +1384,166 @@ mod tests {
             ])
         };
         let mut body = diamond();
-        let o = restructure_regions(&mut body, &|_| false, &[5], &|_| false);
+        let o = restructure_regions(&mut body, &|_| false, &[5], &[], &|_| false);
         assert_eq!(o.regions, 1, "{o:?}");
         assert!(!has_forward_branch(&body), "{body:#?}");
         let mut body = diamond();
-        let o = restructure_regions(&mut body, &|_| false, &[7], &|_| false);
+        let o = restructure_regions(&mut body, &|_| false, &[7], &[], &|_| false);
         assert_eq!(o.regions, 0, "{o:?}");
         let mut body = diamond();
-        let o = restructure_regions(&mut body, &|_| false, &[], &|_| false);
+        let o = restructure_regions(&mut body, &|_| false, &[], &[], &|_| false);
+        assert_eq!(o.regions, 0, "{o:?}");
+    }
+
+    /// xycloans's `borrow_erc` shape: a `[Void; 2]` fill whose exit arm
+    /// runs the rest of the function, keeps its result code in the counter,
+    /// and leaves to the join that reads it.
+    fn rotated_fill(rest: &[WasmInstr], c0: i32) -> Vec<StructuredBlock> {
+        let lp = WasmInstr::Loop {
+            block_type: BlockType::Empty,
+        };
+        let mut code = vec![blk(), I32Const(c0), LocalSet(5), lp, blk()];
+        code.extend([LocalGet(5), I32Const(16), I32Ne, BrIf(0)]);
+        code.extend_from_slice(rest);
+        code.extend([End]);
+        code.extend([LocalGet(3), I32Const(48), I32Add, LocalGet(5), I32Add]);
+        code.extend([I64Const(2), I64Store(0)]);
+        code.extend([LocalGet(5), I32Const(8), I32Add, LocalSet(5), Br(0)]);
+        code.extend([End, End, LocalGet(5), Drop]);
+        structurize(&code)
+    }
+
+    #[test]
+    fn rotated_fill_carrying_a_result_is_unrolled() {
+        let mut body = rotated_fill(&[Call(9), LocalSet(5), Br(2)], 0);
+        assert_eq!(unroll_fill_loops(&mut body), 1);
+        let StructuredBlock::Block { body: outer, .. } = &body[0] else {
+            panic!("{body:#?}");
+        };
+        let flat: Vec<WasmInstr> = outer
+            .iter()
+            .map(|b| match b {
+                StructuredBlock::Instruction(i) => i.clone(),
+                other => panic!("not straight-line: {other:#?}"),
+            })
+            .collect();
+        let store = |at: i32| [LocalGet(3), I32Const(at), I32Add, I64Const(2), I64Store(0)];
+        let mut want = vec![I32Const(0), LocalSet(5)];
+        want.extend(store(48));
+        want.extend(store(56));
+        // The counter ends at the limit; the rest leaves the outer block.
+        want.extend([I32Const(16), LocalSet(5), Call(9), LocalSet(5), Br(0)]);
+        // `WasmInstr` has no `PartialEq`; its `Debug` form is exact.
+        assert_eq!(format!("{flat:?}"), format!("{want:?}"));
+    }
+
+    #[test]
+    fn fill_loops_the_loop_models_read_are_kept() {
+        // The rest returns: nothing after the loop reads the counter.
+        let mut body = rotated_fill(&[Call(9), LocalSet(5), Return], 0);
+        assert_eq!(unroll_fill_loops(&mut body), 0);
+        // The rest does not reuse the counter.
+        let mut body = rotated_fill(&[Call(9), LocalSet(6), Br(2)], 0);
+        assert_eq!(unroll_fill_loops(&mut body), 0);
+        // The counter never reaches the limit exactly.
+        let mut body = rotated_fill(&[Call(9), LocalSet(5), Br(2)], 4);
+        assert_eq!(unroll_fill_loops(&mut body), 0);
+        // The rest goes back to the loop head.
+        let mut body = rotated_fill(&[Call(9), LocalSet(5), Br(1)], 0);
+        assert_eq!(unroll_fill_loops(&mut body), 0);
+    }
+
+    /// rustc's counted copy, `block { loop { .. br_if 1 .. br 0 } }`, leaves
+    /// only to the end of its own block: inside a rewritten region it is one
+    /// instruction, not a loop to wrap (whose path-by-path lift read
+    /// xycloans's copied `exec_op` arguments one slot off).
+    #[test]
+    fn counted_copy_in_a_region_is_kept_whole() {
+        // `body`: what runs between the exit test and the counter step.
+        let region = |body: &[WasmInstr]| {
+            let lp = WasmInstr::Loop {
+                block_type: BlockType::Empty,
+            };
+            let mut code = vec![blk(), blk(), LocalGet(3), I64Eqz, BrIf(0)];
+            code.extend([I32Const(6), LocalSet(4), Br(1), End]);
+            code.extend([I32Const(0), LocalSet(7), blk(), lp]);
+            code.extend([LocalGet(7), I32Const(16), I32Eq, BrIf(1)]);
+            code.extend_from_slice(body);
+            code.extend([LocalGet(7), I32Const(8), I32Add, LocalSet(7), Br(0)]);
+            code.extend([End, End, Call(2), I32Const(7), LocalSet(4), End]);
+            code.extend([LocalGet(4), Drop]);
+            structurize(&code)
+        };
+        fn has_exact_loop(seq: &[StructuredBlock]) -> bool {
+            seq.iter().any(|b| match b {
+                StructuredBlock::Block { block_type, body } => {
+                    is_exact_loop(block_type) || has_exact_loop(body)
+                }
+                StructuredBlock::Loop { body, .. } => has_exact_loop(body),
+                StructuredBlock::IfElse {
+                    then_body,
+                    else_body,
+                    ..
+                } => has_exact_loop(then_body) || has_exact_loop(else_body),
+                _ => false,
+            })
+        }
+        let copy = [
+            LocalGet(5),
+            I32Const(48),
+            I32Add,
+            LocalGet(7),
+            I32Add,
+            LocalGet(5),
+            I32Const(16),
+            I32Add,
+            LocalGet(7),
+            I32Add,
+            I64Load(0),
+            I64Store(0),
+        ];
+        let mut body = region(&copy);
+        let o = restructure_regions(&mut body, &|_| false, &[], &[3], &|_| false);
+        assert_eq!(o.regions, 1, "{o:?}");
+        assert!(!has_exact_loop(&body), "{body:#?}");
+        // A loop that calls the host each time round is no copy: it stays a
+        // loop the exact path lifts, its counter carried (greptile P1).
+        let mut body = region(&[Call(9), Drop]);
+        let o = restructure_regions(&mut body, &|_| false, &[], &[3], &|_| false);
+        assert_eq!(o.regions, 1, "{o:?}");
+        assert!(has_exact_loop(&body), "{body:#?}");
+    }
+
+    /// A join region that reads a decoded `i128` argument's limb local is the
+    /// contract's own code on that argument (issue #73: xycloans's `amount`
+    /// guard); one that does not read it keeps its shape.
+    #[test]
+    fn region_reading_a_decoded_i128_argument_is_rewritten() {
+        let diamond = || {
+            structurize(&[
+                blk(),
+                blk(),
+                LocalGet(3),
+                I64Eqz,
+                BrIf(0),
+                I32Const(6),
+                LocalSet(4),
+                Br(1),
+                End,
+                Call(2),
+                I32Const(7),
+                LocalSet(4),
+                End,
+                LocalGet(4),
+                Drop,
+            ])
+        };
+        let mut body = diamond();
+        let o = restructure_regions(&mut body, &|_| false, &[], &[3], &|_| false);
+        assert_eq!(o.regions, 1, "{o:?}");
+        assert!(!has_forward_branch(&body), "{body:#?}");
+        let mut body = diamond();
+        let o = restructure_regions(&mut body, &|_| false, &[], &[9], &|_| false);
         assert_eq!(o.regions, 0, "{o:?}");
     }
 
@@ -1111,7 +1574,7 @@ mod tests {
     #[test]
     fn far_guard_outside_user_code_is_left_alone() {
         let mut body = far_guard_without_a_join();
-        let o = restructure_regions(&mut body, &|_| false, &[], &|_| false);
+        let o = restructure_regions(&mut body, &|_| false, &[], &[], &|_| false);
         assert_eq!((o.regions, o.guards), (0, 0), "{o:?}");
         let StructuredBlock::Block { body: outer, .. } = &body[0] else {
             panic!("{body:#?}")
@@ -1132,7 +1595,7 @@ mod tests {
     #[test]
     fn far_guard_in_user_code_without_a_join_runs_the_trap_tail() {
         let mut body = far_guard_without_a_join();
-        let o = restructure_regions(&mut body, &|f| f == 5, &[], &|_| false);
+        let o = restructure_regions(&mut body, &|f| f == 5, &[], &[], &|_| false);
         assert_eq!((o.regions, o.guards), (0, 1), "{o:?}");
         let StructuredBlock::Block { body: outer, .. } = &body[0] else {
             panic!("{body:#?}")
@@ -1194,7 +1657,7 @@ mod tests {
             Unreachable,
         ]);
         // The second join (`br_if 1`) calls no user code and is left alone.
-        let o = restructure_regions(&mut body, &|f| f == 5, &[], &|_| false);
+        let o = restructure_regions(&mut body, &|f| f == 5, &[], &[], &|_| false);
         assert_eq!((o.regions, o.guards), (1, 1), "{o:?}");
         let StructuredBlock::Block { body: outer, .. } = &body[0] else {
             panic!("{body:#?}")
@@ -1253,7 +1716,7 @@ mod tests {
             Call(9),
             Unreachable,
         ]);
-        let o = restructure_regions(&mut body, &|_| true, &[], &|_| false);
+        let o = restructure_regions(&mut body, &|_| true, &[], &[], &|_| false);
         assert_eq!(o.regions, 1, "{o:?}");
         let StructuredBlock::Block { body: outer, .. } = &body[0] else {
             panic!("{body:#?}")
@@ -1351,7 +1814,7 @@ mod tests {
     #[test]
     fn loop_with_one_exit_is_kept_whole_in_a_rewritten_region() {
         let mut body = loop_region(2, false);
-        let o = restructure_regions(&mut body, &|_| false, &[], &|f| f == 50);
+        let o = restructure_regions(&mut body, &|_| false, &[], &[], &|f| f == 50);
         assert_eq!(o.regions, 1, "{o:?}");
         let lb = exact_loop(&body).unwrap_or_else(|| panic!("{body:#?}"));
         let exits: Vec<u32> = lb
@@ -1368,7 +1831,7 @@ mod tests {
         );
         // Not without a call `loop_call` accepts.
         let mut body = loop_region(2, false);
-        let o = restructure_regions(&mut body, &|_| false, &[], &|_| false);
+        let o = restructure_regions(&mut body, &|_| false, &[], &[], &|_| false);
         assert_eq!(o.regions, 0, "{o:?}");
         assert!(exact_loop(&body).is_none());
     }
@@ -1379,7 +1842,7 @@ mod tests {
     fn loop_with_two_exits_or_a_fall_through_refuses() {
         for (exit_b, falls) in [(3, false), (2, true)] {
             let mut body = loop_region(exit_b, falls);
-            let o = restructure_regions(&mut body, &|_| false, &[], &|f| f == 50);
+            let o = restructure_regions(&mut body, &|_| false, &[], &[], &|f| f == 50);
             assert_eq!(o.regions, 0, "{exit_b} {falls}: {o:?}");
             assert!(o.refused.contains(&Refusal::EscapingLoop), "{o:?}");
             assert!(exact_loop(&body).is_none());
@@ -1400,7 +1863,7 @@ mod tests {
             Call(4),
             End,
         ]);
-        let o = restructure_regions(&mut body, &|f| f >= 10, &[], &|_| false);
+        let o = restructure_regions(&mut body, &|f| f >= 10, &[], &[], &|_| false);
         assert_eq!(o.regions, 0, "{o:?}");
     }
 
@@ -1408,7 +1871,7 @@ mod tests {
     #[test]
     fn top_level_br_if_is_left_alone() {
         let mut body = structurize(&[blk(), LocalGet(0), BrIf(0), I32Const(1), Drop, End]);
-        let o = restructure_regions(&mut body, &|_| true, &[], &|_| false);
+        let o = restructure_regions(&mut body, &|_| true, &[], &[], &|_| false);
         assert_eq!(o.regions, 0);
         assert!(has_forward_branch(&body));
     }
@@ -1433,7 +1896,7 @@ mod tests {
             Drop,
         ]);
         let before = format!("{body:?}");
-        let o = restructure_regions(&mut body, &|_| true, &[], &|_| false);
+        let o = restructure_regions(&mut body, &|_| true, &[], &[], &|_| false);
         assert_eq!(
             (o.regions, o.refused.clone()),
             (0, vec![Refusal::ValueBlock]),
@@ -1460,7 +1923,7 @@ mod tests {
             LocalGet(1),
             Drop,
         ]);
-        let o = restructure_regions(&mut body, &|_| true, &[], &|_| false);
+        let o = restructure_regions(&mut body, &|_| true, &[], &[], &|_| false);
         assert_eq!(o.refused, vec![Refusal::BrTable]);
     }
 }
