@@ -9569,9 +9569,14 @@ impl<'a> LiftContext<'a> {
                             // return code`). Neither constant alone is the
                             // result, so it is `select(c, preset, body)` — a
                             // caller testing it reads `c` back.
+                            // The select re-reads `c` where the code is read,
+                            // after the body ran: only a condition the body
+                            // cannot change (`is_pure_condition`) is read the
+                            // same there (PR #126 review).
                             if !body_terminates
                                 && self.inline_depth > 0
                                 && !is_static_condition(&cond_val)
+                                && is_pure_condition(&cond_val)
                                 && let Some(l) = epilogue_returned_local(&blocks[i + 1..])
                                 && let (Some(pre), Some(body)) = (
                                     pre_branch_locals.get(l as usize).and_then(as_i32_const),
@@ -15224,16 +15229,26 @@ fn copy_return_tail_into_exact_arms(
                     && exact_only(then_body, tail_reads)
                     && exact_only(else_body, tail_reads)
             }
-            SB::Block { body, .. } => {
-                super::restructure::counted_copy_counter(body).is_some_and(|c| {
-                    !tail_reads.contains(&c)
-                        || arm[k + 1..].iter().any(|x| {
-                            matches!(x, SB::Instruction(WI::LocalSet(l) | WI::LocalTee(l)) if *l == c)
-                        })
-                })
-            }
+            SB::Block { body, .. } => super::restructure::counted_copy_counter(body)
+                .is_some_and(|c| !tail_reads.contains(&c) || resets_counter(&arm[k + 1..], c)),
             _ => false,
         })
+    }
+    // `after` (the arm past the copy) sets `c` again, to a value that does not
+    // depend on the copy's stale counter: a call's result or a constant, with
+    // no read of `c` before it, so not through another local or a call
+    // argument either (PR #126 review: `c = c + 1` would read the stale 0).
+    fn resets_counter(after: &[SB], c: u32) -> bool {
+        let Some(j) = after.iter().position(
+            |x| matches!(x, SB::Instruction(WI::LocalSet(l) | WI::LocalTee(l)) if *l == c),
+        ) else {
+            return false;
+        };
+        j > 0
+            && matches!(after[j - 1], SB::Instruction(WI::Call(_) | WI::I32Const(_)))
+            && after[..j].iter().all(
+                |x| matches!(x, SB::Instruction(i) if !matches!(i, WI::LocalGet(l) if *l == c)),
+            )
     }
     fn push_into(arm: &mut Vec<SB>, tail: &[SB], tail_reads: &[u32]) {
         if super::restructure::arm_terminates(arm) || !exact_only(arm, tail_reads) {
@@ -32707,13 +32722,10 @@ mod tests {
                 ],
             }],
         };
-        let seq = |reset: bool| {
-            let mut arm = vec![copy.clone(), i(WI::Call(45))];
-            arm.push(i(if reset {
-                WI::LocalTee(5)
-            } else {
-                WI::LocalTee(6)
-            }));
+        // How the arm sets the code after the copy.
+        let seq = |after_copy: Vec<WI>| {
+            let mut arm = vec![copy.clone()];
+            arm.extend(after_copy.into_iter().map(i));
             arm.extend([
                 i(WI::I32Const(7)),
                 i(WI::I32Ne),
@@ -32748,16 +32760,29 @@ mod tests {
             then_body.clone()
         };
         // The repayment code overwrites the copy's counter: the tail is copied.
-        let mut reset = seq(true);
+        let mut reset = seq(vec![WI::Call(45), WI::LocalTee(5)]);
         copy_return_tail_into_exact_arms(&mut reset, true);
         assert!(matches!(
             inner_then(&reset).last(),
             Some(SB::Instruction(WI::Return))
         ));
         // The counter is left as the copy left it: the arm is not exact.
-        let mut stale = seq(false);
+        let mut stale = seq(vec![WI::Call(45), WI::LocalTee(6)]);
         copy_return_tail_into_exact_arms(&mut stale, true);
         assert!(inner_then(&stale).is_empty());
+        // Set again from the stale counter (`c = c + 1`): not exact either.
+        let mut derived = seq(vec![
+            WI::LocalGet(5),
+            WI::I32Const(1),
+            WI::I32Add,
+            WI::LocalTee(5),
+        ]);
+        copy_return_tail_into_exact_arms(&mut derived, true);
+        assert!(inner_then(&derived).is_empty());
+        // Or through a call that reads it.
+        let mut passed = seq(vec![WI::LocalGet(5), WI::Call(45), WI::LocalTee(5)]);
+        copy_return_tail_into_exact_arms(&mut passed, true);
+        assert!(inner_then(&passed).is_empty());
     }
 
     #[test]
