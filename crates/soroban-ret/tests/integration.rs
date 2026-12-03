@@ -2241,6 +2241,32 @@ fn xycloans_reads_and_exits_are_recovered() {
     );
 }
 
+/// Issue #73: `borrow_erc`'s `[Val; 4]` argument buffer is filled by a loop
+/// whose exit arm runs the rest of the function and keeps the result code
+/// in the loop counter. The lift ran the loop once and read the counter's
+/// first value, `0`, as the code: `Err(Error::AlreadyInitialized)` on
+/// success.
+#[test]
+fn xycloans_borrow_erc_returns_its_own_result() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/xycloans-CBV4OSTR.wasm");
+    cov_mark::check!(fill_loop_unrolled);
+    cov_mark::check!(block_loop_kept_whole);
+    let src = decompile(wasm).expect("xycloans should decompile");
+    assert_in_fn(
+        &src,
+        "pub fn borrow_erc(",
+        &[
+            "symbol_short!(\"exec_op\")",
+            "env.current_contract_address().into_val(&env),\n                token_id.into_val(&env),\n                amount.into_val(&env),",
+            "symbol_short!(\"borrow\")",
+            "Ok(())\n",
+        ],
+    );
+    let body = &src[src.find("pub fn borrow_erc(").unwrap()..];
+    let body = &body[..body.find("pub fn borrow(").unwrap()];
+    assert!(!body.contains("AlreadyInitialized"), "{body}");
+}
+
 /// Issue #67 (and the class-A symptom of issue #80): a key-constructor fold
 /// must never claim a storage GETTER. `i32.const <descriptor>; call $getter`
 /// used to fold to the getter's own key, so the storage KEY was rendered
