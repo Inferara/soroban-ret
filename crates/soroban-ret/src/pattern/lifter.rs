@@ -31460,6 +31460,84 @@ mod tests {
         }
     }
 
+    /// The `i64` / `u64` form, checked near its own limits: `u64::MAX`,
+    /// `2^63`, and ranges whose inclusive upper bound is `u64::MAX`.
+    #[test]
+    fn a_u64_range_check_renders_its_bounds() {
+        let params = vec![FnParam {
+            name: "n".into(),
+            type_def: ScSpecTypeDef::U64,
+        }];
+        let n = || Box::new(StackVal::Param("n".into()));
+        let registry = empty_registry();
+        let top = 1i64 << 62;
+        let cases: [(BinOper, i64, CmpOp, i64); 10] = [
+            (BinOper::Sub, 61, CmpOp::LtU, -59),       // n < 2 || n > 60
+            (BinOper::Add, -2, CmpOp::LeU, 58),        // 2 <= n <= 60
+            (BinOper::Add, -2, CmpOp::GtU, 58),        // n < 2 || n > 60
+            (BinOper::Add, i64::MIN, CmpOp::LtU, top), // 2^63 <= n < 2^63 + 2^62
+            (BinOper::Add, i64::MIN, CmpOp::GeU, top),
+            (BinOper::Add, 1, CmpOp::LtU, 1), // n == u64::MAX (wraps to 0)
+            (BinOper::Add, 1, CmpOp::LeU, 1), // n == u64::MAX || n == 0
+            (BinOper::Sub, 10, CmpOp::LeU, -11), // 10 <= n <= u64::MAX: inclusive top
+            (BinOper::Sub, 10, CmpOp::GtU, -12), // n == u64::MAX || n < 10
+            (BinOper::Add, 0, CmpOp::GeU, -1), // n == u64::MAX
+        ];
+        for (oper, c, op, k) in cases {
+            let a = StackVal::BinOp(n(), oper, Box::new(StackVal::I64(c)));
+            let e = fold_unsigned_range_check(
+                &a,
+                op,
+                &StackVal::I64(k),
+                &params,
+                &registry,
+                None,
+                &mut Vec::new(),
+            )
+            .unwrap_or_else(|| panic!("{oper:?} {c} {op:?} {k} not folded"));
+            for x in [0u64, 1, 2, 9, 10, 11, 59, 60, 61].into_iter().chain([
+                (1 << 63) - 1,
+                1 << 63,
+                (1 << 63) + 1,
+                (1 << 63) + (1 << 62) - 1,
+                (1 << 63) + (1 << 62),
+                u64::MAX - 1,
+                u64::MAX,
+            ]) {
+                let shifted = match oper {
+                    BinOper::Add => x.wrapping_add(c as u64),
+                    _ => x.wrapping_sub(c as u64),
+                };
+                let k = k as u64;
+                let want = match op {
+                    CmpOp::LtU => shifted < k,
+                    CmpOp::LeU => shifted <= k,
+                    CmpOp::GtU => shifted > k,
+                    _ => shifted >= k,
+                };
+                assert_eq!(
+                    eval_range(&e, x),
+                    want,
+                    "{oper:?} {c} {op:?} {k} at {x}: {e:?}"
+                );
+            }
+        }
+        // `n <=u u64::MAX` holds for every `n`: nothing to render.
+        let all = StackVal::BinOp(n(), BinOper::Add, Box::new(StackVal::I64(0)));
+        assert!(
+            fold_unsigned_range_check(
+                &all,
+                CmpOp::LeU,
+                &StackVal::I64(-1),
+                &params,
+                &registry,
+                None,
+                &mut Vec::new(),
+            )
+            .is_none()
+        );
+    }
+
     /// The bounds are exact only in `x`'s own unsigned type: a signed or
     /// untyped operand keeps the raw compare.
     #[test]
