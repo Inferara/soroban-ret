@@ -221,12 +221,12 @@
     {
       "file": "soroban-domains-CATRNPHY.wasm",
       "entity": "Soroban Domains",
-      "restoration_pct": 78.6,
+      "restoration_pct": 78.5,
       "spec_functions": 15,
       "fn_clean": 1,
       "fn_partial": 14,
       "fn_logic_lost": 0,
-      "artifacts_total": 321,
+      "artifacts_total": 322,
       "wasm_size": 20215,
       "error": null
     },

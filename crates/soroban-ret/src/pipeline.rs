@@ -978,6 +978,7 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
             crate::ir::stored_types::hole_decode_fragments(body, &registry, body_supplies_tail);
         let body =
             crate::ir::correctness::annotate_gets_by_field_reads(body, &registry, &stored_types);
+        let body = crate::ir::stored_types::rebind_struct_slots(body, &registry);
         let body = annotate_uninferable_gets(body, body_supplies_tail);
         let body = annotate_uninferable_collections(body);
         // The reads are typed now: a struct rebuilt field by field from a

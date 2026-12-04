@@ -21,15 +21,52 @@ another type: the lifter may have keyed that read wrongly, and typing it
 would make a wrong read compile (blend's `ResConfig(todo!())` read whose
 fields are `AuctionData`'s stays untyped).
 
-This is a type annotation only. Corpus hard errors drop 239 → 237:
+This is a type annotation only. Corpus hard errors drop 232 → 228:
 - 8 E0282 errors are gone (blend ×2: 1 each; fxdao-liquidity-locking-pool:
   4; fxdao-vault: 2).
-- 6 errors surface that the unknown type was hiding (blend ×2: 1 each;
-  fxdao-liquidity-locking-pool: 2; fxdao-vault: 2). Each is a wrong field
-  read already in the output: blend reads `.unlock_time` of a `u32`,
-  fxdao-vault reads `.admin` of an `Address`, and
-  fxdao-liquidity-locking-pool compares a pool's `asset` with `0` and
-  tests it as a `bool`.
+- 4 errors surface that the unknown type was hiding (blend ×2: 1 each;
+  fxdao-liquidity-locking-pool: 2). Each is a wrong field read already in
+  the output: blend reads `.unlock_time` of a `u32`, and
+  fxdao-liquidity-locking-pool compares a pool's `asset` with `0` and tests
+  it as a `bool`. fxdao-vault's typed `CoreState` reads also let the
+  struct-slot rebind below fire there (`vp = core_state.clone()`).
+
+### Fixed — a local that holds a stored struct is the struct, not its first field (issue #73)
+
+The SDK decodes a stored struct into memory, and the local's slot holds the
+whole struct. The lifter rendered that copy as the struct's first field:
+
+```rust
+let mut vp = CoreDataKeys::CoreData;
+if env.storage().instance().has(&CoreDataKeys::CoreData) {
+    let core_data = env.storage().instance().get::<_, CoreData>(..).unwrap();
+    vp = core_data.adm;
+}
+let col_asset = vp.col_asset; // a field of `CoreData`, not of an `Address`
+```
+
+When every use of the local reads a field of that struct, the assignment is
+now `vp = core_data` (`core_data.clone()` when it is read elsewhere). This
+is right whichever half the lifter got wrong: if the slot did hold the
+field, `vp.adm` on the struct is still that field. The key left in the slot
+before the read (`CoreDataKeys::CoreData`, the wrong type for the value)
+becomes a hole.
+
+This applies only when all of the following hold:
+- the struct comes from one annotated `get::<_, S>(..).unwrap()`;
+- the assigned field is not itself a struct;
+- the local is never used bare;
+- every other value it takes is a hole, a self-read `vp = vp.f`
+  (dropped), or that key.
+
+Each `let` is judged over its own scope; a nested `let` of the same name
+starts another variable.
+
+Corpus hard errors drop 239 → 232, and no error surfaces. The 7 removed
+errors (6 E0609, 1 E0308) are in blend-emitter (`swap_backstop`) and
+soroban-domains (`set_record` and `set_offer`, each reading `CoreData`).
+soroban-domains restoration dips 78.6 → 78.5 for the key default that is
+now a hole.
 
 ### Fixed — a storage read whose value is only discarded compiles (issue #73)
 
