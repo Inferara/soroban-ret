@@ -592,7 +592,8 @@ fn collect_field_reads(
     map_subexprs(e, &|x| collect_field_reads(x, acc))
 }
 
-/// How many times each name is bound (`let`) or assigned in `stmts`.
+/// How many times each name is bound (`let`, a match pattern, a `for`
+/// variable) or assigned in `stmts`.
 fn count_bindings(stmts: &[SorobanStmt], out: &mut HashMap<String, usize>) {
     for stmt in stmts {
         match stmt {
@@ -608,6 +609,16 @@ fn count_bindings(stmts: &[SorobanStmt], out: &mut HashMap<String, usize>) {
             }
             SorobanStmt::Match { arms, .. } => {
                 for a in arms {
+                    // A payload binding (`E::V(v0) => ..`) is another
+                    // variable of the same name: its field reads say
+                    // nothing about a `let v0` read (PR #128 review).
+                    if let super::soroban_ir::MatchPattern::EnumVariant { bindings, .. } =
+                        &a.pattern
+                    {
+                        for b in bindings {
+                            *out.entry(b.clone()).or_default() += 1;
+                        }
+                    }
                     count_bindings(&a.body, out);
                 }
             }
@@ -3709,6 +3720,41 @@ mod tests {
         );
         assert!(
             matches!(&out[0], SorobanStmt::Let { value, .. } if annotated_as(value, "Lock")),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn a_name_a_match_pattern_also_binds_is_left_alone() {
+        // `let v0 = get(&k).unwrap(); match a { E::V(v0) => { v0.total; } }`:
+        // the payload's `.total` is another variable's field.
+        let out = annotate_gets_by_field_reads(
+            vec![
+                SorobanStmt::Let {
+                    name: "v0".into(),
+                    mutable: false,
+                    value: get("k"),
+                },
+                SorobanStmt::Match {
+                    scrutinee: SorobanExpr::Param("a".into()),
+                    arms: vec![MatchArm {
+                        pattern: super::super::soroban_ir::MatchPattern::EnumVariant {
+                            type_name: "E".into(),
+                            variant: "V".into(),
+                            bindings: vec!["v0".into()],
+                        },
+                        body: vec![SorobanStmt::Expr(field(
+                            SorobanExpr::NamedLocal("v0".into()),
+                            "total",
+                        ))],
+                    }],
+                },
+            ],
+            &field_registry(),
+            &Default::default(),
+        );
+        assert!(
+            matches!(&out[0], SorobanStmt::Let { value, .. } if matches!(value, SorobanExpr::StorageGet { .. })),
             "{out:?}"
         );
     }
