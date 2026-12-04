@@ -485,6 +485,217 @@ fn visit_value_uses(stmts: &[SorobanStmt], tail_is_return: bool, out: &mut HashS
     }
 }
 
+// ---------------------------------------------------------------------------
+// Pass: a storage read whose fields are read is that struct.
+// ---------------------------------------------------------------------------
+
+/// Annotate a storage get whose value has FIELDS read with the one struct of
+/// the contract that has all of them (issue #73): `get(&k).unwrap().eps`,
+/// or `let r = get(&k).unwrap(); .. r.new_config ..`. Nothing else fixed the
+/// get's value type, so rustc could not infer it (E0282), and a field read
+/// is only valid on a struct that has the field. Consumer-driven, like
+/// [`annotate_uninferable_gets`]'s `require_auth` ⟹ `Address`.
+///
+/// Only when exactly one struct of the contract's spec has every field read
+/// (no struct, or two, leave the get alone), on a bare unwrapped get
+/// (`on_missing` none, not already annotated), and for a binding only when
+/// it is bound exactly once in the body and never reassigned. Never when the
+/// get's key holds a hole, or when the contract proves a different type for
+/// that key (`stored`): the read may be keyed wrongly, and typing it would
+/// make a wrong read compile (stage 3b — blend's `ResConfig(todo!())` read
+/// whose fields are `AuctionData`'s).
+pub fn annotate_gets_by_field_reads(
+    stmts: Vec<SorobanStmt>,
+    registry: &crate::spec::registry::TypeRegistry,
+    stored: &crate::ir::stored_types::StoredTypes,
+) -> Vec<SorobanStmt> {
+    let lets = crate::ir::stored_types::single_lets(&stmts);
+    let fields = std::cell::RefCell::new(HashMap::<String, HashSet<String>>::new());
+    let _ = map_exprs_in_stmts(stmts.clone(), &|e| collect_field_reads(e, &fields));
+    let fields = fields.into_inner();
+    let mut binds: HashMap<String, usize> = HashMap::new();
+    count_bindings(&stmts, &mut binds);
+    let struct_with = |wanted: &HashSet<String>| -> Option<String> {
+        if wanted.is_empty() {
+            return None;
+        }
+        let mut hits = registry.structs.iter().filter(|(_, s)| {
+            wanted.iter().all(|w| {
+                s.fields
+                    .iter()
+                    .any(|f| f.name.to_utf8_string().ok().as_deref() == Some(w.as_str()))
+            })
+        });
+        let (name, _) = hits.next()?;
+        hits.next().is_none().then(|| name.clone())
+    };
+    let key_admits = |get: &SorobanExpr, ty: &str| -> bool {
+        let SorobanExpr::StorageGet {
+            storage_type, key, ..
+        } = get
+        else {
+            return false;
+        };
+        if expr_holds_hole(key) {
+            return false;
+        }
+        match crate::ir::stored_types::key_shape(key, &lets) {
+            Some(shape) => !stored.contradicts(*storage_type, &shape, ty),
+            None => var_name_of(key)
+                .and_then(|n| lets.get(&n))
+                .is_none_or(|bound| !expr_holds_hole(bound)),
+        }
+    };
+    let struct_for = |get: &SorobanExpr, wanted: &HashSet<String>| -> Option<String> {
+        struct_with(wanted).filter(|ty| key_admits(get, ty))
+    };
+    let stmts = annotate_bound_field_gets(stmts, &fields, &binds, &struct_for);
+    map_exprs_in_stmts(stmts, &|e| annotate_direct_field_get(e, &struct_for))
+}
+
+/// Whether `e` is, or contains, a `!`-rooted hole (`todo!()`, `panic!()`).
+fn expr_holds_hole(e: &SorobanExpr) -> bool {
+    let mut found = e.is_never_rooted();
+    for_each_subexpr(e, &mut |x| found |= expr_holds_hole(x));
+    found
+}
+
+/// A bare unwrapped, un-annotated storage get (see
+/// [`annotate_gets_by_field_reads`]).
+fn is_bare_unwrapped_get(e: &SorobanExpr) -> bool {
+    matches!(
+        e,
+        SorobanExpr::StorageGet {
+            unwrap: true,
+            on_missing: None,
+            ..
+        }
+    )
+}
+
+fn collect_field_reads(
+    e: SorobanExpr,
+    acc: &std::cell::RefCell<HashMap<String, HashSet<String>>>,
+) -> SorobanExpr {
+    if let SorobanExpr::FieldAccess { object, field } = &e
+        && let Some(n) = var_name_of(object)
+    {
+        acc.borrow_mut().entry(n).or_default().insert(field.clone());
+    }
+    map_subexprs(e, &|x| collect_field_reads(x, acc))
+}
+
+/// How many times each name is bound (`let`) or assigned in `stmts`.
+fn count_bindings(stmts: &[SorobanStmt], out: &mut HashMap<String, usize>) {
+    for stmt in stmts {
+        match stmt {
+            SorobanStmt::Let { name, .. } => *out.entry(name.clone()).or_default() += 1,
+            SorobanStmt::Assign { target, .. } => *out.entry(target.clone()).or_default() += 1,
+            SorobanStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                count_bindings(then_body, out);
+                count_bindings(else_body, out);
+            }
+            SorobanStmt::Match { arms, .. } => {
+                for a in arms {
+                    count_bindings(&a.body, out);
+                }
+            }
+            SorobanStmt::Loop { body } | SorobanStmt::Block(body) => count_bindings(body, out),
+            SorobanStmt::For { var, body, .. } => {
+                *out.entry(var.clone()).or_default() += 1;
+                count_bindings(body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn annotate_bound_field_gets(
+    stmts: Vec<SorobanStmt>,
+    fields: &HashMap<String, HashSet<String>>,
+    binds: &HashMap<String, usize>,
+    struct_with: &dyn Fn(&SorobanExpr, &HashSet<String>) -> Option<String>,
+) -> Vec<SorobanStmt> {
+    let rec = |body: Vec<SorobanStmt>| annotate_bound_field_gets(body, fields, binds, struct_with);
+    stmts
+        .into_iter()
+        .map(|stmt| match stmt {
+            SorobanStmt::Let {
+                name,
+                mutable,
+                value,
+            } if is_bare_unwrapped_get(&value)
+                && binds.get(&name) == Some(&1)
+                && let Some(ty) = fields.get(&name).and_then(|f| struct_with(&value, f)) =>
+            {
+                SorobanStmt::Let {
+                    name,
+                    mutable,
+                    value: annotate_with(value, &ty),
+                }
+            }
+            SorobanStmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => SorobanStmt::If {
+                condition,
+                then_body: rec(then_body),
+                else_body: rec(else_body),
+            },
+            SorobanStmt::Match { scrutinee, arms } => SorobanStmt::Match {
+                scrutinee,
+                arms: arms
+                    .into_iter()
+                    .map(|a| MatchArm {
+                        pattern: a.pattern,
+                        body: rec(a.body),
+                    })
+                    .collect(),
+            },
+            SorobanStmt::Loop { body } => SorobanStmt::Loop { body: rec(body) },
+            SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body,
+            } => SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body: rec(body),
+            },
+            SorobanStmt::Block(body) => SorobanStmt::Block(rec(body)),
+            other => other,
+        })
+        .collect()
+}
+
+/// `get(&k).unwrap().f` → `get::<_, S>(&k).unwrap().f`.
+fn annotate_direct_field_get(
+    e: SorobanExpr,
+    struct_with: &dyn Fn(&SorobanExpr, &HashSet<String>) -> Option<String>,
+) -> SorobanExpr {
+    let e = map_subexprs(e, &|x| annotate_direct_field_get(x, struct_with));
+    match e {
+        SorobanExpr::FieldAccess { object, field } if is_bare_unwrapped_get(&object) => {
+            let wanted = HashSet::from([field.clone()]);
+            let object = match struct_with(&object, &wanted) {
+                Some(ty) => Box::new(annotate_with(*object, &ty)),
+                None => object,
+            };
+            SorobanExpr::FieldAccess { object, field }
+        }
+        other => other,
+    }
+}
+
 /// Case 1: `RequireAuth(StorageGet)` / `RequireAuthForArgs { address:
 /// StorageGet, .. }` → annotate the get `Address`. The value has `require_auth`
 /// called on it, so it can only be an `Address`.
@@ -3390,6 +3601,194 @@ mod tests {
             matches!(&out[0], SorobanStmt::Let { value, .. } if matches!(value, SorobanExpr::StorageGet { .. })),
             "used let-bound get must stay un-annotated: {out:?}"
         );
+    }
+
+    // --- annotate_gets_by_field_reads -----------------------------------
+
+    fn field_registry() -> crate::spec::registry::TypeRegistry {
+        use stellar_xdr::curr::{ScSpecUdtStructFieldV0, ScSpecUdtStructV0, StringM, VecM};
+        let mut registry = crate::spec::registry::TypeRegistry {
+            functions: Default::default(),
+            structs: Default::default(),
+            unions: Default::default(),
+            enums: Default::default(),
+            error_enums: Default::default(),
+            events: Default::default(),
+            meta: Vec::new(),
+            spec_entries: Vec::new(),
+        };
+        // `Pool { asset, total }`, `Lock { asset, until }`: `asset` is in both.
+        for (name, fields) in [("Pool", ["asset", "total"]), ("Lock", ["asset", "until"])] {
+            let fields: Vec<ScSpecUdtStructFieldV0> = fields
+                .iter()
+                .map(|f| ScSpecUdtStructFieldV0 {
+                    doc: StringM::default(),
+                    name: (*f).try_into().unwrap(),
+                    type_: ScSpecTypeDef::U32,
+                })
+                .collect();
+            registry.structs.insert(
+                name.into(),
+                ScSpecUdtStructV0 {
+                    doc: StringM::default(),
+                    lib: StringM::default(),
+                    name: name.try_into().unwrap(),
+                    fields: VecM::try_from(fields).unwrap(),
+                },
+            );
+        }
+        registry
+    }
+
+    fn field(object: SorobanExpr, name: &str) -> SorobanExpr {
+        SorobanExpr::FieldAccess {
+            object: Box::new(object),
+            field: name.into(),
+        }
+    }
+
+    fn annotated_as(e: &SorobanExpr, ty: &str) -> bool {
+        matches!(e, SorobanExpr::CastAs { value, target_type }
+            if target_type == ty && matches!(**value, SorobanExpr::StorageGet { .. }))
+    }
+
+    #[test]
+    fn a_field_read_on_a_get_names_the_one_struct_with_it() {
+        // `get(&k).unwrap().total`: only `Pool` has `total`.
+        let out = annotate_gets_by_field_reads(
+            vec![SorobanStmt::Expr(field(get("k"), "total"))],
+            &field_registry(),
+            &Default::default(),
+        );
+        let SorobanStmt::Expr(SorobanExpr::FieldAccess { object, .. }) = &out[0] else {
+            panic!("expected a field read, got {out:?}");
+        };
+        assert!(annotated_as(object, "Pool"), "{out:?}");
+    }
+
+    #[test]
+    fn a_field_two_structs_share_names_neither() {
+        // `get(&k).unwrap().asset`: `Pool` and `Lock` both have it.
+        let out = annotate_gets_by_field_reads(
+            vec![SorobanStmt::Expr(field(get("k"), "asset"))],
+            &field_registry(),
+            &Default::default(),
+        );
+        let SorobanStmt::Expr(SorobanExpr::FieldAccess { object, .. }) = &out[0] else {
+            panic!("expected a field read, got {out:?}");
+        };
+        assert!(
+            matches!(**object, SorobanExpr::StorageGet { .. }),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn a_binding_takes_the_struct_with_every_field_read() {
+        // `let r = get(&k).unwrap(); r.asset; r.until` — only `Lock` has both.
+        let r = || SorobanExpr::NamedLocal("r".into());
+        let out = annotate_gets_by_field_reads(
+            vec![
+                SorobanStmt::Let {
+                    name: "r".into(),
+                    mutable: false,
+                    value: get("k"),
+                },
+                SorobanStmt::Expr(field(r(), "asset")),
+                SorobanStmt::Expr(field(r(), "until")),
+            ],
+            &field_registry(),
+            &Default::default(),
+        );
+        assert!(
+            matches!(&out[0], SorobanStmt::Let { value, .. } if annotated_as(value, "Lock")),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn a_rebound_name_is_left_alone() {
+        // `r` is bound twice: its field reads may belong to either value.
+        let r = || SorobanExpr::NamedLocal("r".into());
+        let bind = || SorobanStmt::Let {
+            name: "r".into(),
+            mutable: false,
+            value: get("k"),
+        };
+        let out = annotate_gets_by_field_reads(
+            vec![bind(), SorobanStmt::Expr(field(r(), "total")), bind()],
+            &field_registry(),
+            &Default::default(),
+        );
+        assert!(
+            matches!(&out[0], SorobanStmt::Let { value, .. } if matches!(value, SorobanExpr::StorageGet { .. })),
+            "{out:?}"
+        );
+    }
+
+    fn symbol_get(key: SorobanExpr) -> SorobanExpr {
+        SorobanExpr::StorageGet {
+            storage_type: StorageType::Instance,
+            key: Box::new(key),
+            unwrap: true,
+            on_missing: None,
+        }
+    }
+
+    #[test]
+    fn a_get_keyed_by_a_hole_is_left_alone() {
+        // `get(&Key(todo!())).unwrap().total`: the read may be keyed wrongly.
+        let key = SorobanExpr::VecConstruct(vec![
+            SorobanExpr::SymbolLiteral("Key".into()),
+            SorobanExpr::UnknownVal,
+        ]);
+        let out = annotate_gets_by_field_reads(
+            vec![SorobanStmt::Expr(field(symbol_get(key), "total"))],
+            &field_registry(),
+            &Default::default(),
+        );
+        let SorobanStmt::Expr(SorobanExpr::FieldAccess { object, .. }) = &out[0] else {
+            panic!("expected a field read, got {out:?}");
+        };
+        assert!(
+            matches!(**object, SorobanExpr::StorageGet { .. }),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn a_key_proven_to_hold_another_type_is_left_alone() {
+        // The contract decodes `k` as `Lock`; a `total` read says `Pool`.
+        use crate::ir::stored_types::{KeyShape, StoredTypeEvidence, StoredTypes};
+        let stored = StoredTypes::collect(
+            &[StoredTypeEvidence {
+                storage_type: StorageType::Instance,
+                key: KeyShape::Symbol("k".into()),
+                type_name: "Lock".into(),
+            }],
+            std::iter::empty(),
+            &field_registry(),
+        );
+        let read = || {
+            vec![SorobanStmt::Expr(field(
+                symbol_get(SorobanExpr::SymbolLiteral("k".into())),
+                "total",
+            ))]
+        };
+        let out = annotate_gets_by_field_reads(read(), &field_registry(), &stored);
+        let SorobanStmt::Expr(SorobanExpr::FieldAccess { object, .. }) = &out[0] else {
+            panic!("expected a field read, got {out:?}");
+        };
+        assert!(
+            matches!(**object, SorobanExpr::StorageGet { .. }),
+            "{out:?}"
+        );
+        // With no contrary evidence the same read is typed.
+        let out = annotate_gets_by_field_reads(read(), &field_registry(), &Default::default());
+        let SorobanStmt::Expr(SorobanExpr::FieldAccess { object, .. }) = &out[0] else {
+            panic!("expected a field read, got {out:?}");
+        };
+        assert!(annotated_as(object, "Pool"), "{out:?}");
     }
 
     #[test]

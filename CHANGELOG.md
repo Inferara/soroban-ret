@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a storage read whose fields are read is typed as that struct (issue #73)
+
+`env.storage().persistent().get(&k).unwrap().asset` (or a `let` of the
+read whose fields are read later) left the get's value type unknown, since
+a field read does not tell rustc which struct (E0282). A field read is only
+valid on a struct that has the field, so when exactly one struct of the
+contract's spec has every field read, the get is annotated with it:
+`get::<_, Pool>(&k)`. If no struct has them, or two do, the get is left
+alone. A name bound more than once or reassigned is also left alone. So
+is a read whose key holds a hole, or whose key the contract proves holds
+another type: the lifter may have keyed that read wrongly, and typing it
+would make a wrong read compile (blend's `ResConfig(todo!())` read whose
+fields are `AuctionData`'s stays untyped).
+
+This is a type annotation only. Corpus hard errors drop 239 → 237:
+- 8 E0282 errors are gone (blend ×2: 1 each; fxdao-liquidity-locking-pool:
+  4; fxdao-vault: 2).
+- 6 errors surface that the unknown type was hiding (blend ×2: 1 each;
+  fxdao-liquidity-locking-pool: 2; fxdao-vault: 2). Each is a wrong field
+  read already in the output: blend reads `.unlock_time` of a `u32`,
+  fxdao-vault reads `.admin` of an `Address`, and
+  fxdao-liquidity-locking-pool compares a pool's `asset` with `0` and
+  tests it as a `bool`.
+
 ### Fixed — a storage read whose value is only discarded compiles (issue #73)
 
 The SDK's "get, bump the TTL, hand the value back" idiom lifted as

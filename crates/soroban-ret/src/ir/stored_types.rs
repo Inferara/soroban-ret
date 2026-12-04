@@ -333,6 +333,16 @@ impl StoredTypes {
         entry.types.iter().next().map(String::as_str)
     }
 
+    /// Whether anything the contract proves about `key` names a type other
+    /// than `ty`: a typed write, a decode, an `Address` auth target. A read
+    /// typed from how its value is consumed must not contradict it (the
+    /// lifter may have keyed the read wrongly — stage 3b).
+    pub fn contradicts(&self, st: StorageType, key: &KeyShape, ty: &str) -> bool {
+        self.entries
+            .get(&(kind_index(st), key.clone()))
+            .is_some_and(|e| e.types.iter().any(|t| t != ty))
+    }
+
     /// Annotate every bare read of a key with a proven type.
     pub fn annotate(&self, stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
         let lets = single_lets(&stmts);
