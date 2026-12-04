@@ -536,15 +536,11 @@ pub fn annotate_gets_by_field_reads(
         else {
             return false;
         };
-        if expr_holds_hole(key) {
+        if key_holds_hole(key, &lets, 0) {
             return false;
         }
-        match crate::ir::stored_types::key_shape(key, &lets) {
-            Some(shape) => !stored.contradicts(*storage_type, &shape, ty),
-            None => var_name_of(key)
-                .and_then(|n| lets.get(&n))
-                .is_none_or(|bound| !expr_holds_hole(bound)),
-        }
+        crate::ir::stored_types::key_shape(key, &lets)
+            .is_none_or(|shape| !stored.contradicts(*storage_type, &shape, ty))
     };
     let struct_for = |get: &SorobanExpr, wanted: &HashSet<String>| -> Option<String> {
         struct_with(wanted).filter(|ty| key_admits(get, ty))
@@ -553,10 +549,21 @@ pub fn annotate_gets_by_field_reads(
     map_exprs_in_stmts(stmts, &|e| annotate_direct_field_get(e, &struct_for))
 }
 
-/// Whether `e` is, or contains, a `!`-rooted hole (`todo!()`, `panic!()`).
-fn expr_holds_hole(e: &SorobanExpr) -> bool {
-    let mut found = e.is_never_rooted();
-    for_each_subexpr(e, &mut |x| found |= expr_holds_hole(x));
+/// Whether a storage key is, or contains, a `!`-rooted hole (`todo!()`,
+/// `panic!()`), following the single-binding `let`s
+/// it is reached through (`let k = Key(todo!()); get(&k)`): any local in the
+/// key, or in what it is bound to, is resolved and checked too.
+fn key_holds_hole(e: &SorobanExpr, lets: &HashMap<String, SorobanExpr>, depth: u8) -> bool {
+    if depth > 8 || e.is_never_rooted() {
+        return true;
+    }
+    if let Some(bound) = var_name_of(e).and_then(|n| lets.get(&n))
+        && key_holds_hole(bound, lets, depth + 1)
+    {
+        return true;
+    }
+    let mut found = false;
+    for_each_subexpr(e, &mut |x| found |= key_holds_hole(x, lets, depth + 1));
     found
 }
 
@@ -3748,6 +3755,38 @@ mod tests {
             &Default::default(),
         );
         let SorobanStmt::Expr(SorobanExpr::FieldAccess { object, .. }) = &out[0] else {
+            panic!("expected a field read, got {out:?}");
+        };
+        assert!(
+            matches!(**object, SorobanExpr::StorageGet { .. }),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn a_get_keyed_by_a_bound_hole_is_left_alone() {
+        // `let k = Key(todo!()); get(&k).unwrap().total`: the hole is in the
+        // key's binding, not the read.
+        let key = SorobanExpr::VecConstruct(vec![
+            SorobanExpr::SymbolLiteral("Key".into()),
+            SorobanExpr::UnknownVal,
+        ]);
+        let out = annotate_gets_by_field_reads(
+            vec![
+                SorobanStmt::Let {
+                    name: "k".into(),
+                    mutable: false,
+                    value: key,
+                },
+                SorobanStmt::Expr(field(
+                    symbol_get(SorobanExpr::NamedLocal("k".into())),
+                    "total",
+                )),
+            ],
+            &field_registry(),
+            &Default::default(),
+        );
+        let SorobanStmt::Expr(SorobanExpr::FieldAccess { object, .. }) = &out[1] else {
             panic!("expected a field read, got {out:?}");
         };
         assert!(
