@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — an unsigned range check renders its bounds (issue #73)
+
+rustc compiles `lo <= x && x <= hi` on an unsigned `x` to one wrapping
+subtract and one unsigned compare. The lifter rendered that as plain
+arithmetic: blend's `max_positions < 2 || max_positions > 60` check read
+`max_positions - 61 < -59`. That is a checked subtract that traps for every
+`max_positions < 61`, compared against a negative bound no `u32` holds
+(E0600). The compare `x + c <u k` holds exactly for `x` in `[-c, -c + k)`
+modulo `2^n`, so it is now rendered as those bounds:
+`max_positions >= 61 || max_positions < 2`. `<=u` is `< k + 1`, and `>u` /
+`>=u` are the complements. This applies only when `x` is a parameter whose
+spec type is the unsigned integer of the compare's width (`u32` for `i32`,
+`u64` for `i64`), where the bounds are exact. A signed or untyped operand
+keeps the raw compare.
+
+Corpus hard errors drop 239 → 233: the 6 E0600 errors in blend's two pools
+are gone (constructor and `update_pool` `max_positions`, `new_auction`
+`percent`), and no error surfaces.
+
 ### Fixed — a storage read whose value is only discarded compiles (issue #73)
 
 The SDK's "get, bump the TTL, hand the value back" idiom lifted as
