@@ -434,8 +434,55 @@ pub fn annotate_uninferable_gets(
     // Address-from-require_auth first, so the Val pass below skips a get already
     // wrapped as an auth target (it is no longer a bare `StorageGet`).
     let stmts = annotate_auth_target_gets(stmts);
-    let used = collect_referenced_names(&stmts);
+    let used = collect_value_used_names(&stmts, body_supplies_tail);
     annotate_gets(stmts, body_supplies_tail, &used)
+}
+
+/// The names whose VALUE is used somewhere: every reference except a bare
+/// variable statement outside tail position (`value;`), which throws the
+/// value away and so constrains nothing about its type (issue #73: the
+/// lifted `if has(k) { let value = get(&k).unwrap(); extend_ttl(&k, ..);
+/// value; } else { 0; }` left `get`'s value type un-inferable, E0284). A
+/// statement in tail position can be the function's return, so it counts.
+fn collect_value_used_names(stmts: &[SorobanStmt], tail_is_return: bool) -> HashSet<String> {
+    let mut names = HashSet::new();
+    visit_value_uses(stmts, tail_is_return, &mut names);
+    names
+}
+
+fn visit_value_uses(stmts: &[SorobanStmt], tail_is_return: bool, out: &mut HashSet<String>) {
+    let last = stmts.len().saturating_sub(1);
+    for (i, stmt) in stmts.iter().enumerate() {
+        let this_is_tail = tail_is_return && i == last;
+        match stmt {
+            SorobanStmt::Expr(e) if !this_is_tail && var_name_of(e).is_some() => {}
+            SorobanStmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => {
+                visit_expr_names(condition, out);
+                visit_value_uses(then_body, this_is_tail, out);
+                visit_value_uses(else_body, this_is_tail, out);
+            }
+            SorobanStmt::Match { scrutinee, arms } => {
+                visit_expr_names(scrutinee, out);
+                for a in arms {
+                    visit_value_uses(&a.body, this_is_tail, out);
+                }
+            }
+            SorobanStmt::Block(body) => visit_value_uses(body, this_is_tail, out),
+            SorobanStmt::Loop { body } => visit_value_uses(body, false, out),
+            SorobanStmt::For {
+                start, end, body, ..
+            } => {
+                visit_expr_names(start, out);
+                visit_expr_names(end, out);
+                visit_value_uses(body, false, out);
+            }
+            other => visit_stmt_names(std::slice::from_ref(other), out),
+        }
+    }
 }
 
 /// Case 1: `RequireAuth(StorageGet)` / `RequireAuthForArgs { address:
@@ -3342,6 +3389,53 @@ mod tests {
         assert!(
             matches!(&out[0], SorobanStmt::Let { value, .. } if matches!(value, SorobanExpr::StorageGet { .. })),
             "used let-bound get must stay un-annotated: {out:?}"
+        );
+    }
+
+    #[test]
+    fn annotates_let_get_read_only_by_a_discarded_statement() {
+        // `if has(k) { let value = get(&k); value; } else { 0; }` — the
+        // binding's only use throws its value away, so `V` is unconstrained.
+        let body = vec![SorobanStmt::If {
+            condition: SorobanExpr::Param("has".into()),
+            then_body: vec![
+                SorobanStmt::Let {
+                    name: "value".into(),
+                    mutable: false,
+                    value: get("k"),
+                },
+                SorobanStmt::Expr(SorobanExpr::NamedLocal("value".into())),
+            ],
+            else_body: vec![SorobanStmt::Expr(SorobanExpr::I32Literal(0))],
+        }];
+        let out = annotate_uninferable_gets(body, false);
+        let SorobanStmt::If { then_body, .. } = &out[0] else {
+            panic!("expected If, got {out:?}");
+        };
+        assert!(
+            matches!(&then_body[0], SorobanStmt::Let { value, .. } if is_val_annotated(value)),
+            "a get read only by a discarded statement should be Val-annotated: {out:?}"
+        );
+    }
+
+    #[test]
+    fn leaves_let_get_read_by_the_tail_return() {
+        // `let value = get(&k); value` in a value fn: the tail is the return,
+        // whose type fixes `V`.
+        let out = annotate_uninferable_gets(
+            vec![
+                SorobanStmt::Let {
+                    name: "value".into(),
+                    mutable: false,
+                    value: get("k"),
+                },
+                SorobanStmt::Expr(SorobanExpr::NamedLocal("value".into())),
+            ],
+            true,
+        );
+        assert!(
+            matches!(&out[0], SorobanStmt::Let { value, .. } if matches!(value, SorobanExpr::StorageGet { .. })),
+            "a get returned by the tail must stay un-annotated: {out:?}"
         );
     }
 

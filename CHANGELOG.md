@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a storage read whose value is only discarded compiles (issue #73)
+
+The SDK's "get, bump the TTL, hand the value back" idiom lifted as
+
+```rust
+if env.storage().persistent().has(&k) {
+    let value = env.storage().persistent().get(&k).unwrap();
+    env.storage().persistent().extend_ttl(&k, ..);
+    value;
+} else {
+    0;
+}
+```
+
+The `get`'s value type was never fixed: the binding's only reader,
+`value;`, throws the value away. rustc rejected it (E0284). A get whose
+binding is never read was already annotated `get::<_, Val>`; a read that is
+a bare discarded statement outside tail position now counts as no read
+either. A tail statement can be the function's return, so it still
+counts.
+
+This is a type annotation only; no value changes. Corpus hard errors drop
+250 → 239: 11 E0284 errors across aqua-amm, comet, blend-backstop and
+ybx-claim, and no new error elsewhere.
+
 ### Fixed — xycloans's `borrow` and `borrow_erc` return `LoanNotRepaid` (issue #73)
 
 When the loan's repayment (`try_invoke_contract(token, "transfer_from",

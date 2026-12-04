@@ -5,7 +5,7 @@
     {
       "file": "aqua-amm-CBQDHNBF.wasm",
       "entity": "Aqua AMM",
-      "restoration_pct": 91.0,
+      "restoration_pct": 91.1,
       "spec_functions": 75,
       "fn_clean": 19,
       "fn_partial": 55,
@@ -53,7 +53,7 @@
     {
       "file": "blend-backstop-CAQQR5SW.wasm",
       "entity": "Blend Backstop",
-      "restoration_pct": 86.2,
+      "restoration_pct": 86.3,
       "spec_functions": 17,
       "fn_clean": 4,
       "fn_partial": 12,
@@ -113,7 +113,7 @@
     {
       "file": "comet-blnd-usdc-amm-CAS3FL6T.wasm",
       "entity": "Comet BLND-USDC AMM",
-      "restoration_pct": 94.1,
+      "restoration_pct": 94.2,
       "spec_functions": 30,
       "fn_clean": 9,
       "fn_partial": 21,
