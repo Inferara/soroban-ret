@@ -689,7 +689,7 @@ use std::process::Command;
 /// proven by executing the SDK's builder, copied call arguments are read
 /// from the copy, the SDK `i128` encoder yields its limbs' value or a hole;
 /// −1, no rise).
-const ERROR_CEILING: u32 = 239;
+const ERROR_CEILING: u32 = 232;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
