@@ -612,6 +612,428 @@ fn holed_fragments(
     out
 }
 
+/// A local that holds a stored struct, rendered as the struct's first field
+/// (issue #73): `let mut vp = ..; if has(&k) { let s = get::<_, S>(&k)
+/// .unwrap(); vp = s.adm; } .. vp.col_asset ..`. The SDK decodes `S` into
+/// memory and the slot holds the whole struct; the lifter rendered the copy
+/// as the field at its base. Every read of `vp` then names a field of `S` the
+/// first field's type does not have (soroban-domains `vp.col_asset` of an
+/// `Address`, blend-emitter `var_3.new_backstop_token`, E0609).
+///
+/// When EVERY use of the local is a read of a field of `S`, its value is the
+/// whole `S`: `vp = s.f` becomes `vp = s` (`s.clone()` when `s` is read
+/// elsewhere). This is right whichever half the lifter got wrong: if the
+/// slot did hold `s.f` and the reads were the conflation, `vp.f` on the
+/// struct is still `s.f`. Only when:
+///
+/// - `s` is bound once, by an annotated `get::<_, S>(..).unwrap()` of a spec
+///   struct `S`, and `f` is a field of `S` whose type is not a struct (a
+///   struct-typed field could carry the fields read);
+/// - the local is never used bare (passed, returned, compared, called);
+/// - every other value the local takes is a hole, a self-read `vp = vp.g`
+///   of the same kind (dropped: the local already holds the struct), or the
+///   very key `s` is read with (the slot held the key before the read; as a
+///   value it is the wrong type, so it becomes a hole).
+pub fn rebind_struct_slots(stmts: Vec<SorobanStmt>, registry: &TypeRegistry) -> Vec<SorobanStmt> {
+    // Names bound once in the body, by an annotated unwrapped read of a spec
+    // struct: name → (struct, the read's key).
+    let mut values: HashMap<String, Vec<SorobanExpr>> = HashMap::new();
+    collect_values(&stmts, &mut values);
+    let structs: HashMap<String, (String, SorobanExpr)> = values
+        .iter()
+        .filter_map(|(name, vs)| {
+            let [v] = vs.as_slice() else { return None };
+            let ty = read_value_type(v)?;
+            if !registry.structs.contains_key(&ty) {
+                return None;
+            }
+            let SorobanExpr::CastAs { value, .. } = v else {
+                return None;
+            };
+            let SorobanExpr::StorageGet { key, .. } = value.as_ref() else {
+                return None;
+            };
+            Some((name.clone(), (ty, key.as_ref().clone())))
+        })
+        .collect();
+    if structs.is_empty() {
+        return stmts;
+    }
+    let cx = SlotCx {
+        registry,
+        structs: &structs,
+    };
+    cx.block(stmts)
+}
+
+#[derive(Default)]
+struct Uses {
+    fields: BTreeSet<String>,
+    bare: bool,
+}
+
+fn visit_uses(e: &SorobanExpr, uses: &mut HashMap<String, Uses>) {
+    if let SorobanExpr::FieldAccess { object, field } = e
+        && let Some(n) = var_name(object)
+    {
+        let u = uses.entry(n).or_default();
+        u.fields.insert(field.clone());
+        return;
+    }
+    if let Some(n) = var_name(e) {
+        uses.entry(n).or_default().bare = true;
+        return;
+    }
+    for_each_subexpr(e, &mut |x| visit_uses(x, uses));
+}
+
+struct SlotCx<'a> {
+    registry: &'a TypeRegistry,
+    structs: &'a HashMap<String, (String, SorobanExpr)>,
+}
+
+impl SlotCx<'_> {
+    fn fields(&self, ty: &str) -> Vec<(String, ScSpecTypeDef)> {
+        self.registry.structs.get(ty).map_or_else(Vec::new, |s| {
+            s.fields
+                .iter()
+                .filter_map(|f| Some((f.name.to_utf8_string().ok()?, f.type_.clone())))
+                .collect()
+        })
+    }
+
+    /// `f` is a field of `ty` whose type is not a struct (a struct-typed
+    /// field could carry the fields read off the local).
+    fn plain_field(&self, ty: &str, f: &str) -> bool {
+        self.fields(ty).iter().any(|(n, t)| {
+            n == f
+                && !matches!(t, ScSpecTypeDef::Udt(u)
+                    if u.name.to_utf8_string().is_ok_and(|u| self.registry.structs.contains_key(&u)))
+        })
+    }
+
+    /// Rebind the locals `let` in `stmts` (and, first, in its nested
+    /// bodies). Each `let v` is judged over its own region: the statements
+    /// after it up to the next `let v` of this block.
+    fn block(&self, stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+        let mut stmts: Vec<SorobanStmt> = stmts.into_iter().map(|s| self.nested(s)).collect();
+        let mut i = 0;
+        while i < stmts.len() {
+            if let SorobanStmt::Let { name, value, .. } = &stmts[i] {
+                let name = name.clone();
+                let end = stmts[i + 1..]
+                    .iter()
+                    .position(|s| matches!(s, SorobanStmt::Let { name: n, .. } if *n == name))
+                    .map_or(stmts.len(), |p| i + 1 + p);
+                if let Some(plan) = self.judge(&name, value, &stmts[i + 1..end]) {
+                    cov_mark::hit!(struct_slot_rebound);
+                    if let SorobanStmt::Let { value, .. } = &mut stmts[i] {
+                        if *value == plan.key {
+                            *value = SorobanExpr::UnknownVal;
+                        } else if matches!(value, SorobanExpr::FieldAccess { object, .. }
+                            if var_name(object).as_deref() == Some(plan.source.as_str()))
+                        {
+                            *value = plan.whole();
+                        }
+                    }
+                    let region: Vec<SorobanStmt> = stmts.drain(i + 1..end).collect();
+                    let region = rewrite_region(region, &name, &plan);
+                    // The region's own declarations are judged next.
+                    stmts.splice(i + 1..i + 1, region);
+                }
+            }
+            i += 1;
+        }
+        stmts
+    }
+
+    fn nested(&self, stmt: SorobanStmt) -> SorobanStmt {
+        match stmt {
+            SorobanStmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => SorobanStmt::If {
+                condition,
+                then_body: self.block(then_body),
+                else_body: self.block(else_body),
+            },
+            SorobanStmt::Match { scrutinee, arms } => SorobanStmt::Match {
+                scrutinee,
+                arms: arms
+                    .into_iter()
+                    .map(|a| super::soroban_ir::MatchArm {
+                        pattern: a.pattern,
+                        body: self.block(a.body),
+                    })
+                    .collect(),
+            },
+            SorobanStmt::Loop { body } => SorobanStmt::Loop {
+                body: self.block(body),
+            },
+            SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body,
+            } => SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body: self.block(body),
+            },
+            SorobanStmt::Block(body) => SorobanStmt::Block(self.block(body)),
+            other => other,
+        }
+    }
+
+    /// Whether `let local = init;` followed by `region` holds a stored
+    /// struct (see [`rebind_struct_slots`]), and which.
+    fn judge(&self, local: &str, init: &SorobanExpr, region: &[SorobanStmt]) -> Option<Plan> {
+        if self.structs.contains_key(local) {
+            return None;
+        }
+        let region = own_region(region, local);
+        let region = region.as_slice();
+        let mut uses: HashMap<String, Uses> = HashMap::new();
+        for_each_expr_in_stmts(region, &mut |e| visit_uses(e, &mut uses));
+        let u = uses.get(local)?;
+        if u.bare || u.fields.is_empty() {
+            return None;
+        }
+        let mut values = HashMap::new();
+        collect_values(region, &mut values);
+        let mut vs = values.remove(local).unwrap_or_default();
+        vs.push(init.clone());
+        // The one struct binding the local is assigned a field of.
+        let mut source: Option<&str> = None;
+        for v in &vs {
+            if let SorobanExpr::FieldAccess { object, .. } = v
+                && let Some(s) = var_name(object)
+                && let Some((name, _)) = self.structs.get_key_value(&s)
+            {
+                if source.is_some_and(|b| b != name) {
+                    return None;
+                }
+                source = Some(name);
+            }
+        }
+        let s = source?;
+        let (ty, key) = &self.structs[s];
+        let fields = self.fields(ty);
+        if !u.fields.iter().all(|g| fields.iter().any(|(n, _)| n == g)) {
+            return None;
+        }
+        let ok = vs.iter().all(|v| match v {
+            SorobanExpr::FieldAccess { object, field } => match var_name(object) {
+                Some(o) if o == s || o == local => self.plain_field(ty, field),
+                _ => false,
+            },
+            v if v.is_never_rooted() => true,
+            v => v == key,
+        });
+        ok.then(|| Plan {
+            source: s.to_string(),
+            key: key.clone(),
+        })
+    }
+}
+
+/// How a local that holds a stored struct is rebound.
+struct Plan {
+    /// The struct binding.
+    source: String,
+    /// The key the struct is read with.
+    key: SorobanExpr,
+}
+
+impl Plan {
+    /// The whole struct, as the local's value. Always a clone: the source
+    /// may be read again, or the assignment may run on every iteration of a
+    /// loop the source was bound outside of (spec structs are not `Copy`).
+    fn whole(&self) -> SorobanExpr {
+        SorobanExpr::MethodCall {
+            object: Box::new(SorobanExpr::NamedLocal(self.source.clone())),
+            method: "clone".into(),
+            args: vec![],
+        }
+    }
+}
+
+/// The part of `stmts` where `name` still denotes the binding in scope:
+/// each nested body is cut at a `let name` of its own (from there on the
+/// name is another variable, judged on its own), and a `for name` loop body
+/// is dropped.
+fn own_region(stmts: &[SorobanStmt], name: &str) -> Vec<SorobanStmt> {
+    let mut out = Vec::new();
+    for stmt in stmts {
+        out.push(match stmt {
+            SorobanStmt::Let { name: n, .. } if n == name => break,
+            SorobanStmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => SorobanStmt::If {
+                condition: condition.clone(),
+                then_body: own_region(then_body, name),
+                else_body: own_region(else_body, name),
+            },
+            SorobanStmt::Match { scrutinee, arms } => SorobanStmt::Match {
+                scrutinee: scrutinee.clone(),
+                arms: arms
+                    .iter()
+                    .map(|a| super::soroban_ir::MatchArm {
+                        pattern: a.pattern.clone(),
+                        body: own_region(&a.body, name),
+                    })
+                    .collect(),
+            },
+            SorobanStmt::Loop { body } => SorobanStmt::Loop {
+                body: own_region(body, name),
+            },
+            SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body,
+            } => SorobanStmt::For {
+                var: var.clone(),
+                start: start.clone(),
+                end: end.clone(),
+                step: *step,
+                body: if var == name {
+                    Vec::new()
+                } else {
+                    own_region(body, name)
+                },
+            },
+            SorobanStmt::Block(body) => SorobanStmt::Block(own_region(body, name)),
+            other => other.clone(),
+        });
+    }
+    out
+}
+
+fn collect_values(stmts: &[SorobanStmt], out: &mut HashMap<String, Vec<SorobanExpr>>) {
+    for stmt in stmts {
+        match stmt {
+            SorobanStmt::Let { name, value, .. } => {
+                out.entry(name.clone()).or_default().push(value.clone())
+            }
+            SorobanStmt::Assign { target, value } => {
+                out.entry(target.clone()).or_default().push(value.clone())
+            }
+            SorobanStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_values(then_body, out);
+                collect_values(else_body, out);
+            }
+            SorobanStmt::Match { arms, .. } => {
+                for a in arms {
+                    collect_values(&a.body, out);
+                }
+            }
+            SorobanStmt::Loop { body } | SorobanStmt::Block(body) => collect_values(body, out),
+            // A loop variable takes values the IR does not list: never rebound.
+            SorobanStmt::For { var, body, .. } => {
+                out.entry(var.clone())
+                    .or_default()
+                    .push(SorobanExpr::BoolLiteral(false));
+                collect_values(body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Rewrite the assignments to `local` in its region (see [`Plan`]).
+fn rewrite_region(stmts: Vec<SorobanStmt>, local: &str, plan: &Plan) -> Vec<SorobanStmt> {
+    let rec = |b: Vec<SorobanStmt>| rewrite_region(b, local, plan);
+    let mut shadowed = false;
+    stmts
+        .into_iter()
+        .filter_map(|stmt| match stmt {
+            // From a `let local` of its own on, the name is another variable.
+            stmt if shadowed => Some(stmt),
+            stmt @ SorobanStmt::Let { .. }
+                if matches!(&stmt, SorobanStmt::Let { name, .. } if name == local) =>
+            {
+                shadowed = true;
+                Some(stmt)
+            }
+            SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body,
+            } if var == local => Some(SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body,
+            }),
+            SorobanStmt::Assign { target, value } if target == local => match &value {
+                SorobanExpr::FieldAccess { object, .. } => match var_name(object) {
+                    // `local = local.g`: the local already holds the struct.
+                    Some(o) if o == local => None,
+                    _ => Some(SorobanStmt::Assign {
+                        target,
+                        value: plan.whole(),
+                    }),
+                },
+                v if *v == plan.key => Some(SorobanStmt::Assign {
+                    target,
+                    value: SorobanExpr::UnknownVal,
+                }),
+                _ => Some(SorobanStmt::Assign { target, value }),
+            },
+            SorobanStmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => Some(SorobanStmt::If {
+                condition,
+                then_body: rec(then_body),
+                else_body: rec(else_body),
+            }),
+            SorobanStmt::Match { scrutinee, arms } => Some(SorobanStmt::Match {
+                scrutinee,
+                arms: arms
+                    .into_iter()
+                    .map(|a| super::soroban_ir::MatchArm {
+                        pattern: a.pattern,
+                        body: rec(a.body),
+                    })
+                    .collect(),
+            }),
+            SorobanStmt::Loop { body } => Some(SorobanStmt::Loop { body: rec(body) }),
+            SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body,
+            } => Some(SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body: rec(body),
+            }),
+            SorobanStmt::Block(body) => Some(SorobanStmt::Block(rec(body))),
+            other => Some(other),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -700,6 +1122,188 @@ mod tests {
             Some(SorobanStmt::Expr(SorobanExpr::CastAs { target_type, .. })) => Some(target_type),
             _ => None,
         }
+    }
+
+    // --- rebind_struct_slots ---------------------------------------------
+
+    /// `Core { adm: Address, col: Address }`.
+    fn core_registry() -> TypeRegistry {
+        let mut registry = registry();
+        let field = |name: &str| ScSpecUdtStructFieldV0 {
+            doc: StringM::default(),
+            name: name.try_into().unwrap(),
+            type_: ScSpecTypeDef::Address,
+        };
+        registry.structs.insert(
+            "Core".into(),
+            ScSpecUdtStructV0 {
+                doc: StringM::default(),
+                lib: StringM::default(),
+                name: "Core".try_into().unwrap(),
+                fields: VecM::try_from(vec![field("adm"), field("col")]).unwrap(),
+            },
+        );
+        registry
+    }
+
+    fn local(name: &str) -> SorobanExpr {
+        SorobanExpr::NamedLocal(name.into())
+    }
+
+    fn field_of(object: &str, field: &str) -> SorobanExpr {
+        SorobanExpr::FieldAccess {
+            object: Box::new(local(object)),
+            field: field.into(),
+        }
+    }
+
+    /// `let mut vp = DataKey::Core; if c { let s = get::<_, Core>(&DataKey::Core)
+    /// .unwrap(); vp = s.adm; } <tail>`
+    fn slot_body(tail: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+        let mut body = vec![
+            SorobanStmt::Let {
+                name: "vp".into(),
+                mutable: true,
+                value: key("Core"),
+            },
+            SorobanStmt::If {
+                condition: SorobanExpr::Param("c".into()),
+                then_body: vec![
+                    SorobanStmt::Let {
+                        name: "s".into(),
+                        mutable: false,
+                        value: SorobanExpr::CastAs {
+                            value: Box::new(get("Core")),
+                            target_type: "Core".into(),
+                        },
+                    },
+                    SorobanStmt::Assign {
+                        target: "vp".into(),
+                        value: field_of("s", "adm"),
+                    },
+                ],
+                else_body: vec![],
+            },
+        ];
+        body.extend(tail);
+        body
+    }
+
+    fn s_clone() -> SorobanExpr {
+        SorobanExpr::MethodCall {
+            object: Box::new(local("s")),
+            method: "clone".into(),
+            args: vec![],
+        }
+    }
+
+    fn vp_value(body: &[SorobanStmt]) -> &SorobanExpr {
+        let SorobanStmt::If { then_body, .. } = &body[1] else {
+            panic!("{body:?}")
+        };
+        let SorobanStmt::Assign { value, .. } = &then_body[1] else {
+            panic!("{body:?}")
+        };
+        value
+    }
+
+    /// Every use of `vp` reads a field of `Core`: it holds the whole struct,
+    /// not its first field, and the key left in the slot is a hole.
+    #[test]
+    fn a_local_read_by_struct_fields_holds_the_struct() {
+        let out = rebind_struct_slots(
+            slot_body(vec![SorobanStmt::Expr(field_of("vp", "col"))]),
+            &core_registry(),
+        );
+        assert_eq!(vp_value(&out), &s_clone(), "{out:?}");
+        assert!(
+            matches!(
+                &out[0],
+                SorobanStmt::Let {
+                    value: SorobanExpr::UnknownVal,
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
+    }
+
+    /// `let s = get::<_, Core>(..); let mut vp = s.adm; let mut wp = s.adm;
+    /// vp.col; wp.col;` — an initializer is rebound like an assignment,
+    /// and a second slot in the same block is judged too.
+    #[test]
+    fn field_initializers_and_later_slots_are_rebound() {
+        let s_read = SorobanStmt::Let {
+            name: "s".into(),
+            mutable: false,
+            value: SorobanExpr::CastAs {
+                value: Box::new(get("Core")),
+                target_type: "Core".into(),
+            },
+        };
+        let slot = |n: &str| SorobanStmt::Let {
+            name: n.into(),
+            mutable: true,
+            value: field_of("s", "adm"),
+        };
+        let out = rebind_struct_slots(
+            vec![
+                s_read,
+                slot("vp"),
+                slot("wp"),
+                SorobanStmt::Expr(field_of("vp", "col")),
+                SorobanStmt::Expr(field_of("wp", "col")),
+            ],
+            &core_registry(),
+        );
+        for i in [1, 2] {
+            assert!(
+                matches!(&out[i], SorobanStmt::Let { value, .. } if *value == s_clone()),
+                "{out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_local_used_bare_is_left_alone() {
+        let body = slot_body(vec![
+            SorobanStmt::Expr(field_of("vp", "col")),
+            SorobanStmt::Expr(SorobanExpr::RequireAuth(Box::new(local("vp")))),
+        ]);
+        let out = rebind_struct_slots(body.clone(), &core_registry());
+        assert_eq!(format!("{out:?}"), format!("{body:?}"));
+    }
+
+    #[test]
+    fn a_field_the_struct_lacks_is_left_alone() {
+        let body = slot_body(vec![SorobanStmt::Expr(field_of("vp", "node"))]);
+        let out = rebind_struct_slots(body.clone(), &core_registry());
+        assert_eq!(format!("{out:?}"), format!("{body:?}"));
+    }
+
+    /// A nested `let vp` is another variable: its reads neither block nor
+    /// join the outer one's.
+    #[test]
+    fn a_shadowing_binding_is_judged_on_its_own() {
+        let out = rebind_struct_slots(
+            slot_body(vec![
+                SorobanStmt::Expr(field_of("vp", "col")),
+                SorobanStmt::If {
+                    condition: SorobanExpr::Param("d".into()),
+                    then_body: vec![
+                        SorobanStmt::Let {
+                            name: "vp".into(),
+                            mutable: true,
+                            value: SorobanExpr::UnknownVal,
+                        },
+                        SorobanStmt::Expr(field_of("vp", "node")),
+                    ],
+                    else_body: vec![],
+                },
+            ]),
+            &core_registry(),
+        );
+        assert_eq!(vp_value(&out), &s_clone(), "{out:?}");
     }
 
     #[test]

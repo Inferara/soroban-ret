@@ -22,9 +22,46 @@ spec type is the unsigned integer of the compare's width (`u32` for `i32`,
 `u64` for `i64`), where the bounds are exact. A signed or untyped operand
 keeps the raw compare.
 
-Corpus hard errors drop 239 → 233: the 6 E0600 errors in blend's two pools
+Corpus hard errors drop 232 → 226: the 6 E0600 errors in blend's two pools
 are gone (constructor and `update_pool` `max_positions`, `new_auction`
 `percent`), and no error surfaces.
+
+### Fixed — a local that holds a stored struct is the struct, not its first field (issue #73)
+
+The SDK decodes a stored struct into memory, and the local's slot holds the
+whole struct. The lifter rendered that copy as the struct's first field:
+
+```rust
+let mut vp = CoreDataKeys::CoreData;
+if env.storage().instance().has(&CoreDataKeys::CoreData) {
+    let core_data = env.storage().instance().get::<_, CoreData>(..).unwrap();
+    vp = core_data.adm;
+}
+let col_asset = vp.col_asset; // a field of `CoreData`, not of an `Address`
+```
+
+When every use of the local reads a field of that struct, the assignment is
+now `vp = core_data` (`core_data.clone()` when it is read elsewhere). This
+is right whichever half the lifter got wrong: if the slot did hold the
+field, `vp.adm` on the struct is still that field. The key left in the slot
+before the read (`CoreDataKeys::CoreData`, the wrong type for the value)
+becomes a hole.
+
+This applies only when all of the following hold:
+- the struct comes from one annotated `get::<_, S>(..).unwrap()`;
+- the assigned field is not itself a struct;
+- the local is never used bare;
+- every other value it takes is a hole, a self-read `vp = vp.f`
+  (dropped), or that key.
+
+Each `let` is judged over its own scope; a nested `let` of the same name
+starts another variable.
+
+Corpus hard errors drop 239 → 232, and no error surfaces. The 7 removed
+errors (6 E0609, 1 E0308) are in blend-emitter (`swap_backstop`) and
+soroban-domains (`set_record` and `set_offer`, each reading `CoreData`).
+soroban-domains restoration dips 78.6 → 78.5 for the key default that is
+now a hole.
 
 ### Fixed — a storage read whose value is only discarded compiles (issue #73)
 
