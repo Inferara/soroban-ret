@@ -30138,6 +30138,13 @@ fn stack_val_to_expr_inner(
         StackVal::Eqz(a) if is_bool_param(a, params) => SorobanExpr::Not(Box::new(
             stack_val_to_expr_inner(a, params, registry, frame_slots, visiting),
         )),
+        StackVal::Compare(a, op, b)
+            if let Some(range) =
+                fold_unsigned_range_check(a, *op, b, params, registry, frame_slots, visiting) =>
+        {
+            cov_mark::hit!(unsigned_range_check_folded);
+            range
+        }
         StackVal::Compare(a, op, b) => {
             // A masked length against `N << 32` decodes to the u32 length
             // domain at RENDER time only: the abstract value keeps its raw
@@ -30317,6 +30324,107 @@ fn stack_val_to_arith_expr(
 }
 
 #[allow(clippy::only_used_in_recursion)]
+/// rustc's range check `lo <= x && x < hi` on an unsigned `x`, folded to
+/// one wrapping subtract and one unsigned compare: `x.wrapping_add(c) <u k`
+/// (`blend` `max_positions` → `x + -61 <u -59`, i.e. `x < 2 || x > 60`).
+/// Rendered as plain arithmetic it read `x - 61 < -59`: a checked subtract
+/// that traps for every `x < 61` and a negative bound no unsigned type holds.
+///
+/// `x + c <u k` holds exactly for `x` in `[-c, -c + k)` modulo `2^n`, so the
+/// compare is rendered as those bounds on `x`. Only when `x` renders as a
+/// parameter whose spec type is the unsigned integer of the compare's width
+/// (`u32` for `i32`, `u64` for `i64`): the bounds are then exact in `x`'s own
+/// type. `<=u` is `< k + 1`; `>u` and `>=u` are the complements. A compare
+/// that holds for no `x` or for every `x` is left alone.
+fn fold_unsigned_range_check(
+    a: &StackVal,
+    op: CmpOp,
+    b: &StackVal,
+    params: &[FnParam],
+    registry: &TypeRegistry,
+    frame_slots: Option<&FrameSlotMap>,
+    visiting: &mut Vec<(u32, i32)>,
+) -> Option<SorobanExpr> {
+    let StackVal::BinOp(x, oper @ (BinOper::Add | BinOper::Sub), c) = a else {
+        return None;
+    };
+    // (offset added to x, bound, width)
+    let (c, k, bits): (u64, u64, u32) = match (c.as_ref(), b) {
+        (StackVal::I32(c), StackVal::I32(k)) => (*c as u32 as u64, *k as u32 as u64, 32),
+        (StackVal::I64(c), StackVal::I64(k)) => (*c as u64, *k as u64, 64),
+        _ => return None,
+    };
+    let modulus: u128 = 1u128 << bits;
+    let mask = |v: u128| v % modulus;
+    let c = c as u128;
+    let add = match oper {
+        BinOper::Add => c,
+        _ => mask(modulus - c),
+    };
+    let lo = mask(modulus - add);
+    let (len, negate) = match op {
+        CmpOp::LtU => (k as u128, false),
+        CmpOp::LeU => (k as u128 + 1, false),
+        CmpOp::GtU => (k as u128 + 1, true),
+        CmpOp::GeU => (k as u128, true),
+        _ => return None,
+    };
+    if len == 0 || len >= modulus {
+        return None;
+    }
+    let SorobanExpr::Param(name) =
+        stack_val_to_arith_expr_inner(x, params, registry, frame_slots, visiting)
+    else {
+        return None;
+    };
+    let unsigned = match bits {
+        32 => ScSpecTypeDef::U32,
+        _ => ScSpecTypeDef::U64,
+    };
+    // An inlined helper's own `params` are empty; a `Param` there still
+    // names a parameter of the function being lifted.
+    let is_unsigned = |ps: &[FnParam]| ps.iter().any(|p| p.name == name && p.type_def == unsigned);
+    if !(is_unsigned(params)
+        || params.is_empty() && FUNCTION_PARAMS.with(|m| is_unsigned(&m.borrow())))
+    {
+        return None;
+    }
+    let lit = |v: u128| match bits {
+        32 => SorobanExpr::U32Literal(v as u32),
+        _ => SorobanExpr::U64Literal(v as u64),
+    };
+    let x = || Box::new(SorobanExpr::Param(name.clone()));
+    let ge = |v: u128| SorobanExpr::Ge(x(), Box::new(lit(v)));
+    let lt = |v: u128| SorobanExpr::Lt(x(), Box::new(lit(v)));
+    let gt = |v: u128| SorobanExpr::Gt(x(), Box::new(lit(v)));
+    let le = |v: u128| SorobanExpr::Le(x(), Box::new(lit(v)));
+    let and = |l: SorobanExpr, r: SorobanExpr| SorobanExpr::And(Box::new(l), Box::new(r));
+    let or = |l: SorobanExpr, r: SorobanExpr| SorobanExpr::Or(Box::new(l), Box::new(r));
+    let hi = lo + len; // exclusive; above `modulus` when the range wraps
+    Some(if hi <= modulus {
+        // `x` in `[lo, hi)`, with `lo == 0` / `hi == modulus` bounds dropped
+        // (`len < modulus`, so at least one bound stays).
+        let last = hi - 1;
+        match (lo > 0, hi < modulus, negate) {
+            (true, true, false) => and(ge(lo), le(last)),
+            (true, false, false) => ge(lo),
+            (false, true, false) => le(last),
+            (true, true, true) => or(lt(lo), gt(last)),
+            (true, false, true) => lt(lo),
+            (false, true, true) => gt(last),
+            (false, false, _) => return None,
+        }
+    } else {
+        // Wraps: `x >= lo || x < hi - modulus`; both bounds are inside.
+        let end = hi - modulus;
+        if negate {
+            and(ge(end), lt(lo))
+        } else {
+            or(ge(lo), lt(end))
+        }
+    })
+}
+
 fn stack_val_to_arith_expr_inner(
     val: &StackVal,
     params: &[FnParam],
@@ -31269,6 +31377,193 @@ mod tests {
             b_stmts.is_empty(),
             "the other arm keeps the outer value: {b_stmts:?}"
         );
+    }
+
+    // ----- unsigned range checks -------------------------------------
+
+    /// Evaluate a folded range check at `x` (only the shapes the fold makes).
+    fn eval_range(e: &SorobanExpr, x: u64) -> bool {
+        let lit = |b: &SorobanExpr| match b {
+            SorobanExpr::U32Literal(v) => u64::from(*v),
+            SorobanExpr::U64Literal(v) => *v,
+            other => panic!("bound {other:?}"),
+        };
+        match e {
+            SorobanExpr::Ge(_, b) => x >= lit(b),
+            SorobanExpr::Gt(_, b) => x > lit(b),
+            SorobanExpr::Le(_, b) => x <= lit(b),
+            SorobanExpr::Lt(_, b) => x < lit(b),
+            SorobanExpr::And(l, r) => eval_range(l, x) && eval_range(r, x),
+            SorobanExpr::Or(l, r) => eval_range(l, x) || eval_range(r, x),
+            other => panic!("not a range check: {other:?}"),
+        }
+    }
+
+    /// rustc folds `lo <= x && x <= hi` on an unsigned `x` into one wrapping
+    /// subtract and one unsigned compare. Rendered as plain arithmetic, blend's
+    /// `max_positions` check read `max_positions - 61 < -59`: a checked
+    /// subtract that traps for `max_positions < 61`. The fold renders the
+    /// bounds, and agrees with the wrapping compare at every boundary.
+    #[test]
+    fn an_unsigned_range_check_renders_its_bounds() {
+        let params = vec![FnParam {
+            name: "n".into(),
+            type_def: ScSpecTypeDef::U32,
+        }];
+        let n = || Box::new(StackVal::Param("n".into()));
+        let registry = empty_registry();
+        let cases: [(BinOper, i32, CmpOp, i32); 8] = [
+            (BinOper::Sub, 61, CmpOp::LtU, -59), // blend: n < 2 || n > 60
+            (BinOper::Sub, 101, CmpOp::LtU, -100),
+            (BinOper::Add, -2, CmpOp::LeU, 58), // 2 <= n <= 60
+            (BinOper::Add, -2, CmpOp::LtU, 59),
+            (BinOper::Add, -2, CmpOp::GtU, 58), // n < 2 || n > 60
+            (BinOper::Add, -2, CmpOp::GeU, 59),
+            (BinOper::Add, 0, CmpOp::LtU, 10), // n < 10
+            (BinOper::Sub, 5, CmpOp::GeU, 3),  // n < 5 || n >= 8
+        ];
+        for (oper, c, op, k) in cases {
+            let a = StackVal::BinOp(n(), oper, Box::new(StackVal::I32(c)));
+            let e = fold_unsigned_range_check(
+                &a,
+                op,
+                &StackVal::I32(k),
+                &params,
+                &registry,
+                None,
+                &mut Vec::new(),
+            )
+            .unwrap_or_else(|| panic!("{oper:?} {c} {op:?} {k} not folded"));
+            for x in [
+                0u32, 1, 2, 3, 4, 5, 7, 8, 9, 10, 59, 60, 61, 62, 100, 101, 102,
+            ]
+            .into_iter()
+            .chain([u32::MAX - 1, u32::MAX, 1 << 31])
+            {
+                let shifted = match oper {
+                    BinOper::Add => x.wrapping_add(c as u32),
+                    _ => x.wrapping_sub(c as u32),
+                };
+                let k = k as u32;
+                let want = match op {
+                    CmpOp::LtU => shifted < k,
+                    CmpOp::LeU => shifted <= k,
+                    CmpOp::GtU => shifted > k,
+                    _ => shifted >= k,
+                };
+                assert_eq!(
+                    eval_range(&e, u64::from(x)),
+                    want,
+                    "{oper:?} {c} {op:?} {k} at {x}: {e:?}"
+                );
+            }
+        }
+    }
+
+    /// The `i64` / `u64` form, checked near its own limits: `u64::MAX`,
+    /// `2^63`, and ranges whose inclusive upper bound is `u64::MAX`.
+    #[test]
+    fn a_u64_range_check_renders_its_bounds() {
+        let params = vec![FnParam {
+            name: "n".into(),
+            type_def: ScSpecTypeDef::U64,
+        }];
+        let n = || Box::new(StackVal::Param("n".into()));
+        let registry = empty_registry();
+        let top = 1i64 << 62;
+        let cases: [(BinOper, i64, CmpOp, i64); 10] = [
+            (BinOper::Sub, 61, CmpOp::LtU, -59),       // n < 2 || n > 60
+            (BinOper::Add, -2, CmpOp::LeU, 58),        // 2 <= n <= 60
+            (BinOper::Add, -2, CmpOp::GtU, 58),        // n < 2 || n > 60
+            (BinOper::Add, i64::MIN, CmpOp::LtU, top), // 2^63 <= n < 2^63 + 2^62
+            (BinOper::Add, i64::MIN, CmpOp::GeU, top),
+            (BinOper::Add, 1, CmpOp::LtU, 1), // n == u64::MAX (wraps to 0)
+            (BinOper::Add, 1, CmpOp::LeU, 1), // n == u64::MAX || n == 0
+            (BinOper::Sub, 10, CmpOp::LeU, -11), // 10 <= n <= u64::MAX: inclusive top
+            (BinOper::Sub, 10, CmpOp::GtU, -12), // n == u64::MAX || n < 10
+            (BinOper::Add, 0, CmpOp::GeU, -1), // n == u64::MAX
+        ];
+        for (oper, c, op, k) in cases {
+            let a = StackVal::BinOp(n(), oper, Box::new(StackVal::I64(c)));
+            let e = fold_unsigned_range_check(
+                &a,
+                op,
+                &StackVal::I64(k),
+                &params,
+                &registry,
+                None,
+                &mut Vec::new(),
+            )
+            .unwrap_or_else(|| panic!("{oper:?} {c} {op:?} {k} not folded"));
+            for x in [0u64, 1, 2, 9, 10, 11, 59, 60, 61].into_iter().chain([
+                (1 << 63) - 1,
+                1 << 63,
+                (1 << 63) + 1,
+                (1 << 63) + (1 << 62) - 1,
+                (1 << 63) + (1 << 62),
+                u64::MAX - 1,
+                u64::MAX,
+            ]) {
+                let shifted = match oper {
+                    BinOper::Add => x.wrapping_add(c as u64),
+                    _ => x.wrapping_sub(c as u64),
+                };
+                let k = k as u64;
+                let want = match op {
+                    CmpOp::LtU => shifted < k,
+                    CmpOp::LeU => shifted <= k,
+                    CmpOp::GtU => shifted > k,
+                    _ => shifted >= k,
+                };
+                assert_eq!(
+                    eval_range(&e, x),
+                    want,
+                    "{oper:?} {c} {op:?} {k} at {x}: {e:?}"
+                );
+            }
+        }
+        // `n <=u u64::MAX` holds for every `n`: nothing to render.
+        let all = StackVal::BinOp(n(), BinOper::Add, Box::new(StackVal::I64(0)));
+        assert!(
+            fold_unsigned_range_check(
+                &all,
+                CmpOp::LeU,
+                &StackVal::I64(-1),
+                &params,
+                &registry,
+                None,
+                &mut Vec::new(),
+            )
+            .is_none()
+        );
+    }
+
+    /// The bounds are exact only in `x`'s own unsigned type: a signed or
+    /// untyped operand keeps the raw compare.
+    #[test]
+    fn a_signed_range_check_is_left_alone() {
+        let params = vec![FnParam {
+            name: "n".into(),
+            type_def: ScSpecTypeDef::I32,
+        }];
+        let a = StackVal::BinOp(
+            Box::new(StackVal::Param("n".into())),
+            BinOper::Sub,
+            Box::new(StackVal::I32(61)),
+        );
+        let fold = |params: &[FnParam]| {
+            fold_unsigned_range_check(
+                &a,
+                CmpOp::LtU,
+                &StackVal::I32(-59),
+                params,
+                &empty_registry(),
+                None,
+                &mut Vec::new(),
+            )
+        };
+        assert!(fold(&params).is_none());
+        assert!(fold(&[]).is_none());
     }
 
     fn empty_registry() -> crate::spec::registry::TypeRegistry {

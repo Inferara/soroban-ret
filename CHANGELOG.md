@@ -21,7 +21,7 @@ another type: the lifter may have keyed that read wrongly, and typing it
 would make a wrong read compile (blend's `ResConfig(todo!())` read whose
 fields are `AuctionData`'s stays untyped).
 
-This is a type annotation only. Corpus hard errors drop 232 → 228:
+This is a type annotation only. Corpus hard errors drop 226 → 222:
 - 8 E0282 errors are gone (blend ×2: 1 each; fxdao-liquidity-locking-pool:
   4; fxdao-vault: 2).
 - 4 errors surface that the unknown type was hiding (blend ×2: 1 each;
@@ -30,6 +30,25 @@ This is a type annotation only. Corpus hard errors drop 232 → 228:
   fxdao-liquidity-locking-pool compares a pool's `asset` with `0` and tests
   it as a `bool`. fxdao-vault's typed `CoreState` reads also let the
   struct-slot rebind below fire there (`vp = core_state.clone()`).
+
+### Fixed — an unsigned range check renders its bounds (issue #73)
+
+rustc compiles `lo <= x && x <= hi` on an unsigned `x` to one wrapping
+subtract and one unsigned compare. The lifter rendered that as plain
+arithmetic: blend's `max_positions < 2 || max_positions > 60` check read
+`max_positions - 61 < -59`. That is a checked subtract that traps for every
+`max_positions < 61`, compared against a negative bound no `u32` holds
+(E0600). The compare `x + c <u k` holds exactly for `x` in `[-c, -c + k)`
+modulo `2^n`, so it is now rendered as those bounds:
+`max_positions >= 61 || max_positions < 2`. `<=u` is `< k + 1`, and `>u` /
+`>=u` are the complements. This applies only when `x` is a parameter whose
+spec type is the unsigned integer of the compare's width (`u32` for `i32`,
+`u64` for `i64`), where the bounds are exact. A signed or untyped operand
+keeps the raw compare.
+
+Corpus hard errors drop 232 → 226: the 6 E0600 errors in blend's two pools
+are gone (constructor and `update_pool` `max_positions`, `new_auction`
+`percent`), and no error surfaces.
 
 ### Fixed — a local that holds a stored struct is the struct, not its first field (issue #73)
 
