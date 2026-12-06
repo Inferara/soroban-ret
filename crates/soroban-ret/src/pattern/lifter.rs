@@ -10710,6 +10710,27 @@ impl<'a> LiftContext<'a> {
                             super::restructure::is_exact_if(block_type),
                         );
                     }
+                    // An `Option` niche tag: the local is `k` unless the
+                    // `then` arm ran, which leaves it proven not `k` (see
+                    // `niche_proof_arms`). Testing it against `k` is `!c`.
+                    if !then_terminates
+                        && !else_terminates
+                        && let Some((l, k)) = NICHE_PROOF_ARMS
+                            .with(|t| t.borrow().get(&(then_body.as_ptr() as usize)).copied())
+                        && let l = l as usize
+                        && pre_locals.get(l) == Some(&StackVal::I32(k))
+                        && else_ctx.locals.get(l) == Some(&StackVal::I32(k))
+                        && let Some(v) = then_ctx.locals.get(l)
+                        && *v != StackVal::I32(k)
+                        && self.locals.get(l) == Some(&StackVal::Unknown)
+                    {
+                        cov_mark::hit!(niche_tag_joined);
+                        self.locals[l] = StackVal::Select {
+                            cond: Box::new(cond_val.clone()),
+                            then_val: Box::new(v.clone()),
+                            else_val: Box::new(StackVal::Niche(k)),
+                        };
+                    }
 
                     // Value-producing `if (result T)`: the wasm construct pushes one
                     // value from whichever arm ran, but the generic handler drops both
@@ -14499,6 +14520,11 @@ fn lift_function_body_once(
         trap_label_value_blocks(&structured, &mut t);
         trap_label_value_blocks(&unrewritten, &mut t);
     });
+    NICHE_PROOF_ARMS.with(|t| {
+        let mut t = t.borrow_mut();
+        t.clear();
+        niche_proof_arms(&structured, &mut t);
+    });
     I128_LOWER_FAILURES.with(|c| c.set(0));
     ctx.exact_function = restructured;
     ctx.at_body_top = true;
@@ -15226,8 +15252,22 @@ fn lift_inline_call_in(
     }
     let log_start = ctx.slot_write_log.borrow().len();
     let fid_start = *ctx.next_frame_id.borrow();
+    // This body's arms, for its own lift only: its tree is freed after it,
+    // and another tree may reuse the addresses.
+    let mut niche_arms = HashMap::new();
+    niche_proof_arms(&structured, &mut niche_arms);
+    NICHE_PROOF_ARMS.with(|t| {
+        t.borrow_mut()
+            .extend(niche_arms.iter().map(|(k, v)| (*k, *v)))
+    });
     ctx.at_body_top = true;
     ctx.lift_structured(&structured);
+    NICHE_PROOF_ARMS.with(|t| {
+        let mut t = t.borrow_mut();
+        for k in niche_arms.keys() {
+            t.remove(k);
+        }
+    });
     // A self-recursive helper is inlined only to a fixed depth, so what its
     // lift wrote into the CALLER's frame slots is one unrolled guess, not
     // its result (issue #74: the liquidity pool's integer square root
@@ -16942,6 +16982,77 @@ fn blocks_contain_branch(blocks: &[super::structurize::StructuredBlock]) -> bool
     })
 }
 
+/// `block { .. if c { ..; local.tee l; i32.const k; i32.eq; br_if 1; .. }
+/// .. } unreachable`: the `br_if` leaves to the trap, so where the arm goes
+/// on, local `l` is not `k`. Collect, by the address of the arm, the
+/// `(l, k)` it leaves proven: nothing later in the arm writes `l`. The
+/// SDK's `Option<S>` getter decodes a `bool` field this way (a byte that is
+/// neither `0` nor `1` decodes to `2` and traps) and stores it where the
+/// tag of the `Option` goes, `2` meaning `None`.
+fn niche_proof_arms(
+    seq: &[super::structurize::StructuredBlock],
+    out: &mut HashMap<usize, (u32, i32)>,
+) {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    fn writes(seq: &[SB], l: u32) -> bool {
+        seq.iter().any(|b| match b {
+            SB::Instruction(WI::LocalSet(x) | WI::LocalTee(x)) => *x == l,
+            SB::Block { body, .. } | SB::Loop { body, .. } => writes(body, l),
+            SB::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => writes(then_body, l) || writes(else_body, l),
+            _ => false,
+        })
+    }
+    for (j, b) in seq.iter().enumerate() {
+        let traps_after = matches!(
+            seq.get(j + 1),
+            Some(SB::Instruction(WI::Unreachable) | SB::SafetyNetUnreachable)
+        );
+        if traps_after && let SB::Block { body, .. } = b {
+            for inner in body {
+                let SB::IfElse { then_body, .. } = inner else {
+                    continue;
+                };
+                let proof = then_body
+                    .windows(4)
+                    .enumerate()
+                    .rev()
+                    .find_map(|(at, w)| match w {
+                        [
+                            SB::Instruction(WI::LocalTee(l)),
+                            SB::Instruction(WI::I32Const(k)),
+                            SB::Instruction(WI::I32Eq),
+                            SB::Instruction(WI::BrIf(1)),
+                        ] => Some((at, *l, *k)),
+                        _ => None,
+                    });
+                if let Some((at, l, k)) = proof
+                    && !then_body.is_empty()
+                    && !writes(&then_body[at + 1..], l)
+                {
+                    out.insert(then_body.as_ptr() as usize, (l, k));
+                }
+            }
+        }
+        match b {
+            SB::Block { body, .. } | SB::Loop { body, .. } => niche_proof_arms(body, out),
+            SB::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                niche_proof_arms(then_body, out);
+                niche_proof_arms(else_body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Collect the value blocks whose label 1 only traps (see
 /// [`TRAP_LABEL_VALUE_BLOCKS`]): a value `block` at the top level of a
 /// `block` or `if` arm whose continuation is `unreachable`.
@@ -17686,6 +17797,11 @@ thread_local! {
     /// a `br_if 1` out of one is a trap (see [`trap_label_value_blocks`]).
     static TRAP_LABEL_VALUE_BLOCKS: RefCell<std::collections::HashSet<usize>> =
         RefCell::new(std::collections::HashSet::new());
+    /// The `if` arms of the function being lifted, inlined helpers
+    /// included, that leave a local proven different from a constant, by
+    /// the address of their `then_body` (see [`niche_proof_arms`]).
+    static NICHE_PROOF_ARMS: RefCell<HashMap<usize, (u32, i32)>> =
+        RefCell::new(HashMap::new());
     /// The `Option<S>` bindings
     /// [`LiftContext::try_lower_enum_indexed_struct_read`] made in the
     /// function being lifted: binding → (struct, output cells).
@@ -27523,6 +27639,12 @@ enum StackVal {
         then_val: Box<StackVal>,
         else_val: Box<StackVal>,
     },
+    /// The constant `k`, as the `else_val` of a [`StackVal::Select`] whose
+    /// `then_val` is proven not to be `k`: an `Option` niche tag, `k` where
+    /// the value is absent and the value's own byte where it is present
+    /// (see [`niche_proof_arms`]). Testing the select against `k` reads
+    /// back its condition.
+    Niche(i32),
     /// Unknown/untracked value
     Unknown,
 }
@@ -30973,6 +31095,20 @@ fn expr_has_effect(expr: &SorobanExpr) -> bool {
 /// as a select (`guarded_result_code_selected`) is tested this way by its
 /// caller: `select(c, 4, 7) != 7` is `c`.
 fn fold_constant_select_compare(a: &StackVal, b: &StackVal, ne: bool) -> Option<StackVal> {
+    // `select(c, v, niche k) == k` is `!c`: `v` is proven not `k`.
+    for (sel, other) in [(a, b), (b, a)] {
+        if let StackVal::Select { cond, else_val, .. } = sel
+            && let StackVal::Niche(k) = **else_val
+            && as_i32_const(other) == Some(k)
+        {
+            cov_mark::hit!(niche_tag_compare_folded);
+            return Some(if ne {
+                (**cond).clone()
+            } else {
+                StackVal::Eqz(cond.clone())
+            });
+        }
+    }
     let ((cond, x, y), k) = match (constant_select(a), constant_select(b)) {
         (Some(sel), None) => (sel, b),
         (None, Some(sel)) => (sel, a),
@@ -31410,7 +31546,7 @@ fn stack_val_to_expr_inner(
     visiting: &mut Vec<(u32, i32)>,
 ) -> SorobanExpr {
     match val {
-        StackVal::I32(v) => SorobanExpr::I32Literal(*v),
+        StackVal::I32(v) | StackVal::Niche(v) => SorobanExpr::I32Literal(*v),
         StackVal::I64(v) => try_decode_val(*v, registry),
         StackVal::Param(name) => SorobanExpr::Param(name.clone()),
         StackVal::WasmParam(idx) => SorobanExpr::Local(*idx),
@@ -33611,6 +33747,79 @@ mod tests {
             ]);
         }
         assert_eq!(ctx.locals[1], StackVal::Unknown);
+    }
+
+    /// `t = 2; block { if c { t = v; br_if 1 if t == 2 } .. t == 2 .. }
+    /// unreachable`: past the `br_if` (the other way is the trap) `t` is not
+    /// `2`, so after the `if` `t == 2` is `!c`.
+    #[test]
+    fn an_option_niche_tag_tests_the_condition_that_set_it() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let seq = |k: i32| {
+            vec![
+                SB::Instruction(WI::I32Const(2)),
+                SB::Instruction(WI::LocalSet(1)),
+                SB::Block {
+                    block_type: BlockType::Empty,
+                    body: vec![
+                        SB::Instruction(WI::LocalGet(0)),
+                        SB::IfElse {
+                            block_type: BlockType::Empty,
+                            then_body: vec![
+                                SB::Instruction(WI::LocalGet(0)),
+                                SB::Instruction(WI::I32Const(1)),
+                                SB::Instruction(WI::I32And),
+                                SB::Instruction(WI::LocalTee(1)),
+                                SB::Instruction(WI::I32Const(k)),
+                                SB::Instruction(WI::I32Eq),
+                                SB::Instruction(WI::BrIf(1)),
+                            ],
+                            else_body: vec![],
+                        },
+                        SB::Instruction(WI::LocalGet(1)),
+                        SB::Instruction(WI::I32Const(2)),
+                        SB::Instruction(WI::I32Eq),
+                        SB::Instruction(WI::LocalSet(2)),
+                    ],
+                },
+                SB::Instruction(WI::Unreachable),
+            ]
+        };
+        let lift = |seq: &[SB]| {
+            let mut arms = HashMap::new();
+            niche_proof_arms(seq, &mut arms);
+            NICHE_PROOF_ARMS.with(|t| *t.borrow_mut() = arms);
+            let locals = vec![
+                StackVal::Param("c".into()),
+                StackVal::Unknown,
+                StackVal::Unknown,
+            ];
+            let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, locals, 0);
+            ctx.lift_structured(&seq[..3]);
+            NICHE_PROOF_ARMS.with(|t| t.borrow_mut().clear());
+            ctx.locals[2].clone()
+        };
+        {
+            cov_mark::check!(niche_tag_joined);
+            cov_mark::check!(niche_tag_compare_folded);
+            assert_eq!(
+                lift(&seq(2)),
+                StackVal::Eqz(Box::new(StackVal::Param("c".into())))
+            );
+        }
+        // The trap tests another value: `t` may still be `2` past it.
+        let other = lift(&seq(3));
+        assert_ne!(other, StackVal::Eqz(Box::new(StackVal::Param("c".into()))));
+        // No trap after the block: the `br_if` is no proof.
+        let mut no_trap = seq(2);
+        no_trap.pop();
+        let mut arms = HashMap::new();
+        niche_proof_arms(&no_trap, &mut arms);
+        assert!(arms.is_empty());
     }
 
     /// `block (result t) { pre; if c { A; br 1 } rest }` lifts as `if c { A }

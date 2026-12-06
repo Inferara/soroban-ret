@@ -233,6 +233,10 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         // of an inlined validity/tag assertion — husk to an honest hole (E0308).
         func.body = husk_handle_int_comparisons(std::mem::take(&mut func.body), &func.params);
 
+        func.body = crate::ir::optimizer::unwrap_reads_only_where_missing_traps(std::mem::take(
+            &mut func.body,
+        ));
+
         let optimized = optimize_stmts(std::mem::take(&mut func.body));
         func.body = optimized;
 

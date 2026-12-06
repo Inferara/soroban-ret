@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — an `Option` getter's niche tag is read as `!has(key)` (issue #80)
+
+The SDK's `Option<Pool>` getter in fxdao-llp stores its tag in the byte of
+the pool's `bool` field. The tag is `2` where no pool is stored. Where a
+pool is stored, it holds the decoded flag, and a byte that decodes to `2`
+traps first (`br_if` to an `unreachable`). The previous fix made the tag
+unknown after the getter's `if`, so every `PoolDoesntExist` guard was a hole.
+The lift now proves the found arm cannot leave `2` (`niche_proof_arms`:
+`local.tee l; i32.const k; i32.eq; br_if 1` to a block followed by
+`unreachable`, and nothing later in the arm writes `l`). It then joins the
+tag as `select(c, flag, niche 2)`, and a test of that against `2` reads back
+`!c`. Each guard is now the contract's own
+`if !has(Pool(asset)) { panic_with_error!(PoolDoesntExist) }`.
+
+The read of a key that a later `if` tests for presence again is no longer
+unwrapped (`unwrap_reads_only_where_missing_traps`, run before optimizing).
+The code goes on where the key is missing, so folding `if has(k) {
+get(k).unwrap() }` into an unconditional unwrap made it trap there.
+fxdao-llp's `set_pool` makes a new pool where none is stored. The SDK's
+`get(k).unwrap_or(..)` reads in aqua-amm, aqua-rewards and comet take the
+same shape.
+
+Five contracts change. fxdao-vault gains `if !has(CoreState) { panic!() }`,
+the `unwrap` of its missing state. The ratchet holds at 287, and
+equivalence is unchanged (0 divergences). Restoration is 88.4 → 88.5:
+fxdao-llp 87.4 → 89.2, fxdao-vault 87.9 → 88.7.
+
 ### Fixed — an `if` the lift cannot join leaves its locals unknown, not as they were before it (issue #80)
 
 After an `if` whose two arms leave a local with different values, the lift

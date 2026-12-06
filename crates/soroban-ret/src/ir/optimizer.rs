@@ -2719,6 +2719,83 @@ fn expr_contains_param(expr: &SorobanExpr) -> bool {
     }
 }
 
+/// `if has(k) { get(k).unwrap(); .. }` followed, in the same statement list,
+/// by another `if` that tests `has(k)`: the code goes on where `k` is
+/// missing (fxdao-llp's `set_pool` makes a new pool), so the discarded read
+/// in the first arm must not become an unwrap that traps there when
+/// [`fold_has_get_pattern`] hoists it. Its unwrap is dropped (the read is
+/// discarded, so nothing reads the value). Run before optimizing, while the
+/// second test is still there; recurses into nested statement lists.
+pub fn unwrap_reads_only_where_missing_traps(mut stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    fn has_key(cond: &SorobanExpr) -> Option<&SorobanExpr> {
+        match cond {
+            SorobanExpr::StorageHas { .. } => Some(cond),
+            SorobanExpr::Eq(a, b)
+                if matches!(**b, SorobanExpr::I64Literal(1) | SorobanExpr::I32Literal(1)) =>
+            {
+                has_key(a)
+            }
+            _ => None,
+        }
+    }
+    for i in 0..stmts.len() {
+        let retested = match &stmts[i] {
+            SorobanStmt::If {
+                condition,
+                else_body,
+                ..
+            } if else_body.is_empty() => has_key(condition).cloned().filter(|has| {
+                stmts[i + 1..].iter().any(|s| {
+                    matches!(s, SorobanStmt::If { condition, .. } if expr_contains(condition, has))
+                })
+            }),
+            _ => None,
+        };
+        if let (
+            Some(SorobanExpr::StorageHas { storage_type, key }),
+            SorobanStmt::If { then_body, .. },
+        ) = (retested, &mut stmts[i])
+        {
+            for s in then_body.iter_mut() {
+                if let SorobanStmt::Expr(SorobanExpr::StorageGet {
+                    storage_type: st,
+                    key: k,
+                    unwrap,
+                    on_missing: None,
+                }) = s
+                    && *st == storage_type
+                    && *k == key
+                    && *unwrap
+                {
+                    cov_mark::hit!(has_read_unwrap_dropped_for_retest);
+                    *unwrap = false;
+                }
+            }
+        }
+    }
+    stmts
+        .into_iter()
+        .map(|s| match s {
+            SorobanStmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => SorobanStmt::If {
+                condition,
+                then_body: unwrap_reads_only_where_missing_traps(then_body),
+                else_body: unwrap_reads_only_where_missing_traps(else_body),
+            },
+            SorobanStmt::Loop { body } => SorobanStmt::Loop {
+                body: unwrap_reads_only_where_missing_traps(body),
+            },
+            SorobanStmt::Block(body) => {
+                SorobanStmt::Block(unwrap_reads_only_where_missing_traps(body))
+            }
+            other => other,
+        })
+        .collect()
+}
+
 fn fold_has_get_pattern(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
     let mut result = Vec::new();
     let mut i = 0;
@@ -2774,7 +2851,9 @@ fn fold_has_get_pattern(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
                     // the next statement raises a contract error instead,
                     // the missing path reaches that check (fxdao-llp's
                     // `clone_pool`: `PoolDoesntExist`), and an unwrap here
-                    // would trap before it.
+                    // would trap before it. (A later presence test of the
+                    // key is seen before optimizing, by
+                    // `unwrap_reads_only_where_missing_traps`.)
                     let missing_path_checked = matches!(
                         stmts.get(i + 1),
                         Some(SorobanStmt::If { then_body, else_body, .. })
@@ -8805,8 +8884,32 @@ mod tests {
         assert!(unwrapped(&fold_has_get_pattern(vec![get.clone()])));
         {
             cov_mark::check!(fold_has_get_missing_path_checked);
-            assert!(!unwrapped(&fold_has_get_pattern(vec![get, guard])));
+            assert!(!unwrapped(&fold_has_get_pattern(vec![get.clone(), guard])));
         }
+        // A later `if` tests the key's presence again: the code goes on
+        // where it is missing, so the read in the first arm is not unwrapped.
+        let has = || SorobanExpr::StorageHas {
+            storage_type: StorageType::Persistent,
+            key: key(),
+        };
+        let retest = SorobanStmt::If {
+            condition: SorobanExpr::Not(Box::new(has())),
+            then_body: vec![],
+            else_body: vec![SorobanStmt::Expr(SorobanExpr::U32Literal(0))],
+        };
+        let marked = {
+            cov_mark::check!(has_read_unwrap_dropped_for_retest);
+            unwrap_reads_only_where_missing_traps(vec![get.clone(), retest])
+        };
+        let SorobanStmt::If { then_body, .. } = &marked[0] else {
+            panic!("not an if: {marked:?}");
+        };
+        assert!(!unwrapped(then_body));
+        let alone = unwrap_reads_only_where_missing_traps(vec![get.clone()]);
+        let SorobanStmt::If { then_body, .. } = &alone[0] else {
+            panic!("not an if: {alone:?}");
+        };
+        assert!(unwrapped(then_body));
         let is_ok = SorobanExpr::MethodCall {
             object: Box::new(SorobanExpr::Local(1)),
             method: "is_ok".into(),
