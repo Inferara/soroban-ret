@@ -16,7 +16,7 @@ SDK's `bool` decode of the read, which leaves to a trap when the stored value
 is not a `bool`. The lifter handled only the first exit and holed the rest,
 since a further exit made the block's value depend on the path. Now each
 later exit that carries a constant of the return type (the contract's error,
-or an `Ok` `bool`, `u32`, `i32` or `()`) is `if cond { return <constant> }`.
+or an `Ok` `bool`, `u32` or `i32`) is `if cond { return <constant> }`.
 The decode is folded to a `bool`-typed read, whose `TryFromVal` makes the
 same tag check, but only when the decode is the exact SDK sequence and the
 label its `br_if 1` leaves to only traps:

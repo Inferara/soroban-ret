@@ -560,6 +560,7 @@ fn regenerate_crypto_struct_tokens(registry: &TypeRegistry, contract: &mut Contr
 /// `lift_function_body` to rebuild `env.storage().<dur>().get(&key).ok_or(Error::V)`
 /// instead of the lossy `has`/`extend_ttl` + `todo!()` husk. See
 /// [`detect_fallible_storage_get_helper`].
+#[derive(Clone)]
 struct FallibleGetRecord {
     key: SorobanExpr,
     storage_type: StorageType,
@@ -661,6 +662,24 @@ enum SlotTaintKind {
 struct SlotTaint {
     kind: SlotTaintKind,
     val: StackVal,
+}
+
+/// The state a [`LiftContext::child_context`] shares with its parent
+/// through `Rc`, plus how much stored-type evidence there was: what a trial
+/// lift must put back when its result is rejected.
+struct SharedSnapshot {
+    frame_slots: HashMap<(u32, i32), StackVal>,
+    next_frame_id: u32,
+    enum_match_counter: HashMap<String, usize>,
+    dynamic_slots: DynamicSlotMap,
+    fallible_get_recovery: Option<FallibleGetRecord>,
+    fallible_get_count: u32,
+    slot_defs: SlotDefJournal,
+    slot_write_log: SlotWriteLog,
+    slot_taints: HashMap<(u32, i32), SlotTaint>,
+    slot_read_log: SlotReadLog,
+    relay: Option<RelayProtocol>,
+    stored_types: usize,
 }
 
 struct LiftContext<'a> {
@@ -10638,11 +10657,47 @@ impl<'a> LiftContext<'a> {
     /// `set_admin`: the admin write vanished and the function returned
     /// `Ok(())` unconditionally). A constant left by such a block is therefore
     /// replaced by an unknown; a non-constant result is left as lifted.
+    /// The state a child context shares with this one (see
+    /// [`SharedSnapshot`]), copied so a trial lift can be undone.
+    fn snapshot_shared(&self) -> SharedSnapshot {
+        SharedSnapshot {
+            frame_slots: self.frame_slots.borrow().clone(),
+            next_frame_id: *self.next_frame_id.borrow(),
+            enum_match_counter: self.enum_match_counter.borrow().clone(),
+            dynamic_slots: self.dynamic_slots.borrow().clone(),
+            fallible_get_recovery: self.fallible_get_recovery.borrow().clone(),
+            fallible_get_count: *self.fallible_get_count.borrow(),
+            slot_defs: self.slot_defs.borrow().clone(),
+            slot_write_log: self.slot_write_log.borrow().clone(),
+            slot_taints: self.slot_taints.borrow().clone(),
+            slot_read_log: self.slot_read_log.borrow().clone(),
+            relay: self.relay.borrow().clone(),
+            stored_types: STORED_TYPES.with(|t| t.borrow().len()),
+        }
+    }
+
+    /// Undo a trial lift: put back what [`Self::snapshot_shared`] copied.
+    fn restore_shared(&self, s: SharedSnapshot) {
+        *self.frame_slots.borrow_mut() = s.frame_slots;
+        *self.next_frame_id.borrow_mut() = s.next_frame_id;
+        *self.enum_match_counter.borrow_mut() = s.enum_match_counter;
+        *self.dynamic_slots.borrow_mut() = s.dynamic_slots;
+        *self.fallible_get_recovery.borrow_mut() = s.fallible_get_recovery;
+        *self.fallible_get_count.borrow_mut() = s.fallible_get_count;
+        *self.slot_defs.borrow_mut() = s.slot_defs;
+        *self.slot_write_log.borrow_mut() = s.slot_write_log;
+        *self.slot_taints.borrow_mut() = s.slot_taints;
+        *self.slot_read_log.borrow_mut() = s.slot_read_log;
+        *self.relay.borrow_mut() = s.relay;
+        STORED_TYPES.with(|t| t.borrow_mut().truncate(s.stored_types));
+    }
+
     /// One more exit of a returned `Result` value block (issue #80), after
     /// its leading error exit: a straight-line run that leaves a constant
     /// `Val` under a condition, `br_if 0`, `drop`. Taking the branch returns
     /// the constant, so it is `if cond { return <constant> }`, with the
-    /// constant read as the function's error or as its `Ok` type. soroswap's
+    /// constant read as the function's error or as its `Ok` type (`bool`,
+    /// `u32` or `i32`). soroswap's
     /// `fees_enabled` returns `false` this way when the flag was never
     /// stored. Returns how many instructions were consumed, or `None` (with
     /// nothing emitted) when `rest` does not start with such an exit or the
@@ -10669,37 +10724,44 @@ impl<'a> LiftContext<'a> {
         {
             return None;
         }
-        let mut ctx = self.child_context();
-        ctx.lift_structured(&rest[..k]);
-        if ctx.stack.len() != self.stack.len() + 2
-            || ctx.stack[..self.stack.len()] != self.stack[..]
-        {
-            return None;
-        }
-        let cond = ctx.stack.pop()?;
-        let StackVal::I64(carried) = ctx.stack.pop()? else {
-            return None;
-        };
-        if stack_val_contains_unknown(&cond) {
-            return None;
-        }
         let Some(ScSpecTypeDef::Result(r)) = self.return_type else {
             return None;
         };
-        let value = try_decode_val(carried, self.registry);
-        let fits = match (&value, r.ok_type.as_ref()) {
-            (SorobanExpr::ContractError { .. }, _) => {
-                is_contract_error_const(&StackVal::I64(carried))
+        // A trial lift: the child shares the frame and journal state with
+        // this context, so a rejected run is undone before the remainder is
+        // lifted again.
+        let snapshot = self.snapshot_shared();
+        let mut ctx = self.child_context();
+        ctx.lift_structured(&rest[..k]);
+        let base = self.stack.len();
+        let accepted = (|| {
+            if ctx.stack.len() != base + 2 || ctx.stack[..base] != self.stack[..] {
+                return None;
             }
-            (SorobanExpr::BoolLiteral(_), ScSpecTypeDef::Bool)
-            | (SorobanExpr::U32Literal(_), ScSpecTypeDef::U32)
-            | (SorobanExpr::I32Literal(_), ScSpecTypeDef::I32)
-            | (SorobanExpr::Void, ScSpecTypeDef::Void) => true,
-            _ => false,
-        };
-        if !fits {
+            let cond = ctx.stack.pop()?;
+            let StackVal::I64(carried) = ctx.stack.pop()? else {
+                return None;
+            };
+            if stack_val_contains_unknown(&cond) {
+                return None;
+            }
+            let value = try_decode_val(carried, self.registry);
+            // `Ok(())` is left out: a returned `()` renders as `return ();`.
+            let fits = match (&value, r.ok_type.as_ref()) {
+                (SorobanExpr::ContractError { .. }, _) => {
+                    is_contract_error_const(&StackVal::I64(carried))
+                }
+                (SorobanExpr::BoolLiteral(_), ScSpecTypeDef::Bool)
+                | (SorobanExpr::U32Literal(_), ScSpecTypeDef::U32)
+                | (SorobanExpr::I32Literal(_), ScSpecTypeDef::I32) => true,
+                _ => false,
+            };
+            fits.then_some((cond, value))
+        })();
+        let Some((cond, value)) = accepted else {
+            self.restore_shared(snapshot);
             return None;
-        }
+        };
         cov_mark::hit!(result_carried_const_exit_returned);
         let condition = stack_val_to_expr(
             &cond,
@@ -10809,26 +10871,32 @@ impl<'a> LiftContext<'a> {
         }) {
             return None;
         }
+        // A trial lift, undone on rejection (see `lift_carried_const_exit`).
+        let snapshot = self.snapshot_shared();
         let mut ctx = self.child_context();
         ctx.lift_structured(&tail[1..1 + producer.len()]);
-        if ctx.stack.len() != self.stack.len() + 1
-            || ctx.stack[..self.stack.len()] != self.stack[..]
-        {
-            return None;
-        }
-        let StackVal::HostCallResult(read) = ctx.stack.pop()? else {
+        let base = self.stack.len();
+        let read = (|| {
+            if ctx.stack.len() != base + 1 || ctx.stack[..base] != self.stack[..] {
+                return None;
+            }
+            let StackVal::HostCallResult(read) = ctx.stack.pop()? else {
+                return None;
+            };
+            matches!(
+                *read,
+                SorobanExpr::StorageGet {
+                    unwrap: true,
+                    on_missing: None,
+                    ..
+                }
+            )
+            .then_some(read)
+        })();
+        let Some(read) = read else {
+            self.restore_shared(snapshot);
             return None;
         };
-        if !matches!(
-            *read,
-            SorobanExpr::StorageGet {
-                unwrap: true,
-                on_missing: None,
-                ..
-            }
-        ) {
-            return None;
-        }
         cov_mark::hit!(result_bool_decode_tail_read);
         self.locals = ctx.locals;
         if let Some(slot) = self.locals.get_mut(l as usize) {
@@ -25674,6 +25742,7 @@ fn detect_memory_copy_loop(
 /// anything that could alias the buffer in between: a local-function call, a
 /// host call that writes linear memory, a store through a non-frame address,
 /// or a rewrite of the pair itself.
+#[derive(Clone)]
 struct RelayProtocol {
     frame_id: u32,
     cap_off: i32,
