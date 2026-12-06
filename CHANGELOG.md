@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a call through the SDK's argument array keeps its arguments (issue #80)
+
+The SDK builds a contract call's arguments in a `[Val; N]`: a loop fills the
+array with `Void`, and its exit, at `i == N * 8`, copies the arguments in and
+makes the call. Lifted once from the loop's entry, the exit ran with the
+counter at 0, so the copy moved one word. fxdao-liquidity-locking-pool's and
+soroban-domains's token `transfer`s were rendered as `[from, to, from]`, with
+the amount being the sender's address. Every such call also sat inside a
+`loop { if todo!() { .. } else { break } }` that was never in the contract.
+
+- **Fill-then-exit loops.** When the counter provably enters at 0 (set to 0,
+  or a declared local nothing before the loop writes) and the buffer is a
+  tracked frame, the loop is lifted as the fill, run to the end, followed by
+  its exit. The exit may hold only memory loops, never calls, and must not
+  branch out of the loop.
+- **Argument copies.** A copy loop written `while i != N` is modelled like
+  the `if i == N { break }` form, but only when its counter enters at 0. Its
+  direction is now read off the load instead of guessed from the smaller
+  offset; the guess copied aqua-amm's `deposit` arguments backwards.
+- **Helper returns.** An inlined helper whose `return value;` is followed only
+  by the bare trap of the SDK's type check on that value now returns the
+  value. Before, the `return` was spliced into the caller as the caller's own
+  return: phoenix's `simulate_swap` returned its pool lookup, and soroswap's
+  router `add_liquidity` returned `Ok(todo!())` right after `pair_exists`.
+
+The amounts the transfers fabricated are now `todo!()`: the copy reads a
+frame word the lifter does not know. Eleven contracts change, and 34 one-pass
+loops and their `todo!()` conditions go away. Corpus hard errors hold at 219,
+and the equivalence gate is unchanged (0 divergences). Restoration rises in
+aqua-amm (91.0 → 91.2), blend-emitter (91.4 → 91.8), comet (94.2 → 94.4),
+soroswap's router (86.7 → 86.8) and ybx-claim (92.9 → 93.5). It falls in
+fxdao-liquidity-locking-pool (89.4 → 88.9) and soroban-domains (78.5 → 78.4),
+whose fabricated amounts are now holes, and in phoenix (88.6 → 87.9), whose
+`swap` now shows its call to the pool, with holes for most arguments.
+
 ### Fixed — a tuple payload is built as a tuple (issue #73)
 
 A `contracttype` tuple is encoded as the `Vec` of its elements, so the
