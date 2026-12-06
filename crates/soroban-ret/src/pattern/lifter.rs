@@ -10638,7 +10638,8 @@ impl<'a> LiftContext<'a> {
     /// replaced by an unknown; a non-constant result is left as lifted.
     /// The value on entry of each local `body` writes, other than the
     /// loop-carried variables (`carried`), with the enclosing loops' entries
-    /// kept (see [`Self::loop_entry_locals`]).
+    /// kept for the locals this loop does not write (see
+    /// [`Self::loop_entry_locals`]).
     fn loop_entry_values(
         &self,
         body: &[super::structurize::StructuredBlock],
@@ -10653,7 +10654,10 @@ impl<'a> LiftContext<'a> {
                 && !carried.contains(l)
                 && let Some(v) = self.locals.get(*l as usize)
             {
-                out.entry(*l).or_insert_with(|| v.clone());
+                // The innermost loop's entry wins: a local both loops write
+                // is read against what it held when THIS loop was entered
+                // (an outer body that resets `j` before an inner walk).
+                out.insert(*l, v.clone());
             }
         }
         out
@@ -32239,6 +32243,42 @@ mod tests {
             ctx.frame_slots.borrow().get(&(0, 12)),
             Some(&StackVal::Param("b".to_string()))
         );
+    }
+
+    #[test]
+    fn an_inner_loop_reads_against_its_own_entry_values() {
+        use super::super::structurize::StructuredBlock as SB;
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        // Outer loop entered with `j` (local 0) unknown and `k` (local 1)
+        // at 7; its body resets `j` to `U32Val(0)` before an inner loop
+        // that steps `j`.
+        let mut ctx = LiftContext::new(
+            &wasm,
+            &reg,
+            &[],
+            &rt,
+            vec![StackVal::Unknown, StackVal::I64(7)],
+            0,
+        );
+        let inner = vec![SB::Instruction(crate::wasm::ir::WasmInstr::LocalSet(0))];
+        let outer = vec![
+            SB::Instruction(crate::wasm::ir::WasmInstr::LocalSet(0)),
+            SB::Instruction(crate::wasm::ir::WasmInstr::LocalSet(1)),
+            SB::Loop {
+                block_type: crate::wasm::ir::BlockType::Empty,
+                body: inner.clone(),
+            },
+        ];
+        ctx.loop_entry_locals = Rc::new(ctx.loop_entry_values(&outer, &[]));
+        assert_eq!(ctx.loop_entry_locals.get(&0), Some(&StackVal::Unknown));
+        // Entering the inner loop, `j` holds `U32Val(0)`.
+        ctx.locals[0] = StackVal::I64(4);
+        let at_inner = ctx.loop_entry_values(&inner, &[]);
+        assert_eq!(at_inner.get(&0), Some(&StackVal::I64(4)));
+        // `k` is written by the outer body only: its outer entry is kept.
+        assert_eq!(at_inner.get(&1), Some(&StackVal::I64(7)));
     }
 
     #[test]
