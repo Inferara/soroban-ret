@@ -3406,6 +3406,23 @@ impl<'a> LiftContext<'a> {
             if Some(i) == intr.overflow_flag_arg {
                 continue;
             }
+            // A multiply's sixth pointer is its overflow flag (`__muloti4`),
+            // even when the store of the flag is not the exact window
+            // `detect_i128_intrinsic` proves (comet computes it in a
+            // value-`if`). It holds no limb of the product: the flag is
+            // unknown, never the product's low word (issue #80).
+            if i == 5
+                && intr.op == I128Op::Mul
+                && let StackVal::FrameSlot(id, base) = arg
+                && base.is_static()
+            {
+                cov_mark::hit!(i128_mul_unproven_flag_unknown);
+                self.frame_slots
+                    .borrow_mut()
+                    .insert((*id, base.base), StackVal::Unknown);
+                self.note_slot_written((*id, base.base));
+                continue;
+            }
             if let StackVal::FrameSlot(id, base) = arg
                 && base.is_static()
             {
@@ -10685,6 +10702,11 @@ impl<'a> LiftContext<'a> {
                             else_ctx.stack.last(),
                         );
                     }
+                    // An unjoined result is still a value on the stack: an
+                    // empty slot would shift every operand below it, so the
+                    // instruction that consumes the result (a store, say)
+                    // would read a stale value as its own.
+                    let mut pushed_unknown = false;
                     if matches!(block_type, crate::wasm::ir::BlockType::Value(_))
                         && !then_terminates
                         && !else_terminates
@@ -10692,13 +10714,18 @@ impl<'a> LiftContext<'a> {
                         && else_ctx.stack.len() == self.stack.len() + 1
                         && then_ctx.stack[..self.stack.len()] == self.stack[..]
                         && else_ctx.stack[..self.stack.len()] == self.stack[..]
-                        && let Some(joined) = self.join_if_result_values(
+                    {
+                        if let Some(joined) = self.join_if_result_values(
                             then_ctx.stack.last().unwrap(),
                             else_ctx.stack.last().unwrap(),
-                        )
-                    {
-                        cov_mark::hit!(if_result_value_joined);
-                        self.stack.push(joined);
+                        ) {
+                            cov_mark::hit!(if_result_value_joined);
+                            self.stack.push(joined);
+                        } else {
+                            cov_mark::hit!(if_result_value_unknown);
+                            self.stack.push(StackVal::Unknown);
+                            pushed_unknown = true;
+                        }
                     }
 
                     // `Result`-returning exports (issue #80): the SDK lowers
@@ -10729,11 +10756,13 @@ impl<'a> LiftContext<'a> {
                         };
                         // (A) TAIL value-`if`: the function's last block, so
                         // each arm's result is the function's result.
+                        // The parent's depth before any unjoined result.
+                        let parent_len = self.stack.len() - usize::from(pushed_unknown);
                         if self.child_depth == 0
                             && i + 1 == blocks.len()
                             && matches!(block_type, crate::wasm::ir::BlockType::Value(_))
-                            && then_ctx.stack.len() == self.stack.len() + 1
-                            && else_ctx.stack.len() == self.stack.len() + 1
+                            && then_ctx.stack.len() == parent_len + 1
+                            && else_ctx.stack.len() == parent_len + 1
                             && let (Some(tv), Some(ev)) =
                                 (then_ctx.stack.last(), else_ctx.stack.last())
                             && (is_contract_error_const(tv) != is_contract_error_const(ev))
@@ -10741,6 +10770,10 @@ impl<'a> LiftContext<'a> {
                             cov_mark::hit!(result_tail_if_arms_returned);
                             then_stmts.push(ret_of(tv));
                             else_stmts.push(ret_of(ev));
+                            // Both arms return: nothing flows out of the `if`.
+                            if pushed_unknown {
+                                self.stack.pop();
+                            }
                         }
                         // (B) Preset error local: `r = Err; if c { ..; r = ok }
                         // <frame epilogue>; return r`. With no else arm, the
@@ -13186,7 +13219,16 @@ impl<'a> LiftContext<'a> {
                     else_body,
                     ..
                 } => {
-                    let cond_val = self.stack.pop().unwrap_or(StackVal::Unknown);
+                    let mut cond_val = self.stack.pop().unwrap_or(StackVal::Unknown);
+                    // Two constants compared inside a loop body: a local the
+                    // body updates, read at its entry value (the body is
+                    // lifted once). Its outcome on later passes is unknown,
+                    // so it is no constant decision (same as the `block` +
+                    // `br_if` arm above).
+                    if stack_val_is_concrete_compare(&cond_val) {
+                        cov_mark::hit!(loop_if_stale_constant_compare_holed);
+                        cond_val = StackVal::Unknown;
+                    }
                     let condition = stack_val_to_expr(
                         &cond_val,
                         self.params,
@@ -15157,6 +15199,44 @@ fn lift_inline_call_in(
             memory_stores: ctx.memory_stores,
             stack_result,
         };
+    }
+
+    // `if c { ..; return v } panic!()` with straight-line `..`: the helper
+    // returns `v` exactly when `c` holds and traps otherwise (the overflow check after compiler-rt's
+    // `__muloti4`, when its flag is not a known constant). Left in place,
+    // the `return` is spliced into the caller as the caller's own and the
+    // caller's remaining code is lost. The same paths, made explicit, are
+    // `if !c { panic!() } ..` with `v` as the call's value.
+    if let [.., guard, SorobanStmt::Expr(SorobanExpr::Panic)] = ctx.stmts.as_slice()
+        && let SorobanStmt::If {
+            then_body,
+            else_body,
+            ..
+        } = guard
+        && else_body.is_empty()
+        && matches!(then_body.last(), Some(SorobanStmt::Return(Some(_))))
+        && then_body[..then_body.len() - 1].iter().all(|s| {
+            matches!(
+                s,
+                SorobanStmt::Expr(_) | SorobanStmt::Let { .. } | SorobanStmt::Assign { .. }
+            )
+        })
+    {
+        cov_mark::hit!(inline_guarded_return_before_trap_inverted);
+        ctx.stmts.pop();
+        if let Some(SorobanStmt::If {
+            condition,
+            then_body,
+            ..
+        }) = ctx.stmts.pop()
+        {
+            ctx.stmts.push(SorobanStmt::If {
+                condition: SorobanExpr::Not(Box::new(condition)),
+                then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+                else_body: Vec::new(),
+            });
+            ctx.stmts.extend(then_body);
+        }
     }
 
     // A value return followed only by bare `panic!()`s: the panics are the

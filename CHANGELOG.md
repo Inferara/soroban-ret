@@ -7,6 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — an `if` value the lifter cannot join still takes its stack slot (issue #80)
+
+A value-producing `if` whose two arms leave different values that no join
+can express pushed nothing. Every operand below it moved up one place, so
+the instruction that consumed the result read the wrong values. In
+fxdao-liquidity-locking-pool, the deposit getter's `if found { 1 } else { 0 }`
+store wrote nothing to the found flag. `deposit`'s `DepositAlreadyExists`
+guard and `migrate_deposits`'s `DepositDoesntExist` guard then tested the
+pool's `asset` field. The `if` now leaves an unknown value, and both guards
+are holes.
+
+The aligned stack exposed three more wrong shapes, each now fixed:
+
+- **An inlined `if c { ..; return v } panic!()`** spliced its `return` into
+  the caller as the caller's own, ending comet's `join_pool` in `panic!()`.
+  It is now `if !c { panic!() }` followed by the arm's statements, with `v`
+  as the call's value. This applies only to straight-line statements before
+  the `return`.
+- **A multiply's sixth pointer is its overflow flag.** When the flag's store
+  is not the exact window that proves it (comet's `__muloti4` computes it in
+  a value-`if`), the product's low limb was written there. The flag then
+  read as the product, rendering `if amount * 100000000000 != 0 { panic!() }`.
+  The flag is now unknown.
+- **A comparison of two constants in a loop body** reads a local the body
+  updates at its entry value, because the body is lifted once. It is now a
+  hole, as the loop's `block` + `br_if` arm already treated it. The example
+  is blend's `[u8; 16]` decode loop, which rendered `if 0 != 16`.
+
+Other recoveries, as recorded in the corpus outputs:
+
+- reflector's `protocol_update` key is a `String`.
+- aqua-amm's `TokensSetPools` key holds its token hash. The hash was
+  previously stored as the value.
+- comet's `exit_pool` body is lifted past the point where it used to stop.
+- band's `ReferenceDatum { rate: resolve_time, .. }` was built from shifted
+  operands and is now a hole.
+
+Corpus hard errors 216 → 213:
+
+| Contract | Errors |
+|---|---|
+| fxdao | 6 → 4 |
+| band | 19 → 17 |
+| comet | 13 → 14 |
+
+comet rises by one `E0282` because more of its body is lifted. Overall
+restoration falls 88.0 → 87.8, because wrong values became holes in fxdao,
+band, comet, blend and reflector. Equivalence holds at 0 divergences.
+
 ### Fixed — a `try_*` call's status test is `.is_err()` (issue #80)
 
 The SDK's `try_*` helper for a contract call (a token's `try_transfer`)
