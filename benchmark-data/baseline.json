@@ -1,6 +1,6 @@
 {
   "corpus": "benchmark-data/mainnet",
-  "overall_restoration": 87.9,
+  "overall_restoration": 88.0,
   "contracts": [
     {
       "file": "aqua-amm-CBQDHNBF.wasm",
@@ -233,12 +233,12 @@
     {
       "file": "soroswap-CA4HEQTL.wasm",
       "entity": "Soroswap",
-      "restoration_pct": 85.3,
+      "restoration_pct": 86.1,
       "spec_functions": 12,
-      "fn_clean": 2,
-      "fn_partial": 10,
+      "fn_clean": 3,
+      "fn_partial": 9,
       "fn_logic_lost": 0,
-      "artifacts_total": 37,
+      "artifacts_total": 36,
       "wasm_size": 9894,
       "error": null
     },
