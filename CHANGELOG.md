@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a loop index read at its entry value is a hole (issue #80)
+
+A loop body is lifted once, starting from the locals' values on entry. A
+local the body writes holds that value only on the first pass, but a read of
+it before the body's write was rendered as the entry value. The index of a
+`Vec` walk became the literal `0`: fxdao's `migrate_deposits` rendered
+`depositors.get(0)` for every depositor, and band's `relay` read
+`symbol_rates.get(0)` on every pass. It compiled nowhere only because an
+`.unwrap()` was missing; with one, every pass would have read element 0.
+
+Each loop body now knows which locals it writes (other than recovered
+loop-carried variables) and their entry values. When a `vec_get`'s index is
+pushed by plain register arithmetic (`local.get L`, its `U32Val` encoding
+`(L << 32) | 4`, `L ± K`), and it reads such a local that still holds its
+entry value, the index is `todo!()`. Nothing else in the loop changes:
+poisoning every loop-written local broke the SDK's own fill and
+symbol-building loops, which have no host call.
+
+Rendered `.get(0)` indexes that become holes: arb-bot 4, band 8,
+fxdao-liquidity-locking-pool 4, lightecho 2, reflector 1 each (a read used
+in several places renders at each). Corpus hard errors stay 222, and no
+contract's count moves. Restoration drops where a
+fabricated `0` became a hole: arb-bot 97.3 → 95.8, band 86.3 → 85.1,
+fxdao-liquidity-locking-pool 89.8 → 89.2, lightecho 94.4 → 93.9, overall
+88.1 → 88.0.
+
 ### Fixed — a storage read whose fields are read is typed as that struct (issue #73)
 
 `env.storage().persistent().get(&k).unwrap().asset` (or a `let` of the

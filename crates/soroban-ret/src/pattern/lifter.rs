@@ -822,6 +822,11 @@ struct LiftContext<'a> {
     /// The WASM function whose body this context lifts (the callee, in an
     /// inlined call), when known. Child contexts lift the same body.
     func_index: Option<u32>,
+    /// Inside a loop body: the locals the body writes (other than recovered
+    /// loop-carried variables) with the value they held on entry. A read of
+    /// one that still holds it sees the previous pass's value on every pass
+    /// but the first (see [`LiftContext::loop_entry_index_hole`]).
+    loop_entry_locals: Rc<HashMap<u32, StackVal>>,
 }
 
 /// The operand of an unsigned order compare proven to be a raw `u32`
@@ -889,6 +894,7 @@ impl<'a> LiftContext<'a> {
             raw_param_compare: None,
             bool_param_locals: Rc::new(Vec::new()),
             func_index: None,
+            loop_entry_locals: Rc::new(HashMap::new()),
         }
     }
 
@@ -937,6 +943,7 @@ impl<'a> LiftContext<'a> {
             raw_param_compare: None,
             bool_param_locals: Rc::clone(&self.bool_param_locals),
             func_index: self.func_index,
+            loop_entry_locals: Rc::clone(&self.loop_entry_locals),
         }
     }
 
@@ -9123,6 +9130,7 @@ impl<'a> LiftContext<'a> {
                     self.raw_param_compare = self.raw_param_operand(blocks, i, instr);
                     self.lift_instruction(instr);
                     self.raw_param_compare = None;
+                    self.loop_entry_index_hole(blocks, i, instr);
                 }
                 StructuredBlock::Block { body, block_type } => {
                     // A loop the restructure pass kept whole (issue #73).
@@ -9927,6 +9935,7 @@ impl<'a> LiftContext<'a> {
                     let loop_pre_wpos = self.slot_write_log.borrow().len();
                     let loop_pre_stores = self.memory_stores.len();
                     let mut loop_ctx = self.child_context();
+                    loop_ctx.loop_entry_locals = Rc::new(self.loop_entry_values(body, &carried));
                     loop_ctx.loop_carried_locals = carried;
                     loop_ctx.loop_depth += 1;
                     loop_ctx.relay_index = relay_index;
@@ -10627,6 +10636,112 @@ impl<'a> LiftContext<'a> {
     /// `set_admin`: the admin write vanished and the function returned
     /// `Ok(())` unconditionally). A constant left by such a block is therefore
     /// replaced by an unknown; a non-constant result is left as lifted.
+    /// The value on entry of each local `body` writes, other than the
+    /// loop-carried variables (`carried`), with the enclosing loops' entries
+    /// kept (see [`Self::loop_entry_locals`]).
+    fn loop_entry_values(
+        &self,
+        body: &[super::structurize::StructuredBlock],
+        carried: &[u32],
+    ) -> HashMap<u32, StackVal> {
+        let mut out = (*self.loop_entry_locals).clone();
+        let mut instrs = Vec::new();
+        collect_instrs(body, &mut instrs);
+        for i in instrs {
+            if let crate::wasm::ir::WasmInstr::LocalSet(l) | crate::wasm::ir::WasmInstr::LocalTee(l) =
+                i
+                && !carried.contains(l)
+                && let Some(v) = self.locals.get(*l as usize)
+            {
+                out.entry(*l).or_insert_with(|| v.clone());
+            }
+        }
+        out
+    }
+
+    /// After `blocks[i]` (`instr`) was lifted: when it is a `vec_get` whose
+    /// index was pushed by `local.get L` and `L` is a local the enclosing
+    /// loop body writes that still holds its entry value, the index is
+    /// unknown. The body is lifted once, so that value is the index of the
+    /// first pass only (issue #80: fxdao's `migrate_deposits` walks its
+    /// `depositors` with a `U32Val` index that is `4` on entry, and every
+    /// pass rendered `depositors.get(0)`).
+    fn loop_entry_index_hole(
+        &mut self,
+        blocks: &[super::structurize::StructuredBlock],
+        i: usize,
+        instr: &crate::wasm::ir::WasmInstr,
+    ) {
+        use super::structurize::StructuredBlock;
+        if self.loop_entry_locals.is_empty() {
+            return;
+        }
+        let crate::wasm::ir::WasmInstr::Call(f) = instr else {
+            return;
+        };
+        let is_vec_get = self
+            .wasm_module
+            .imports
+            .get_by_index(*f)
+            .is_some_and(|h| h.module == HostModule::Vec && h.name == "vec_get");
+        // The instructions that push the index operand, found by walking
+        // back from the call with each one's stack effect: pure register
+        // arithmetic only (`local.get L` itself, its `U32Val` encoding
+        // `(L << 32) | 4`, `L ± K`, …). Anything else declines.
+        use crate::wasm::ir::WasmInstr as WI;
+        let mut need: i32 = 1;
+        let mut reads: Vec<u32> = Vec::new();
+        let mut k = i;
+        while need > 0 {
+            if i - k >= 12 {
+                return;
+            }
+            let Some(p) = k.checked_sub(1) else {
+                return;
+            };
+            k = p;
+            let Some(StructuredBlock::Instruction(w)) = blocks.get(k) else {
+                return;
+            };
+            let (pops, pushes) = match w {
+                WI::LocalGet(l) => {
+                    reads.push(*l);
+                    (0, 1)
+                }
+                WI::I64Const(_) | WI::I32Const(_) => (0, 1),
+                WI::LocalTee(_) | WI::I64ExtendI32U | WI::I32WrapI64 => (1, 1),
+                WI::I64Add
+                | WI::I64Sub
+                | WI::I64Shl
+                | WI::I64ShrU
+                | WI::I64Or
+                | WI::I64And
+                | WI::I32Add
+                | WI::I32Sub => (2, 1),
+                _ => return,
+            };
+            need += pops - pushes;
+        }
+        let holds_entry = |l: &u32| {
+            self.loop_entry_locals
+                .get(l)
+                .is_some_and(|v| self.locals.get(*l as usize) == Some(v))
+        };
+        if !is_vec_get || !reads.iter().any(holds_entry) {
+            return;
+        }
+        let Some(StackVal::HostCallResult(get)) = self.stack.last_mut() else {
+            return;
+        };
+        if let SorobanExpr::MethodCall { method, args, .. } = get.as_mut()
+            && method == "get"
+            && let [index] = args.as_mut_slice()
+        {
+            cov_mark::hit!(loop_entry_vec_index_holed);
+            *index = SorobanExpr::UnknownVal;
+        }
+    }
+
     fn settle_value_block_join(&mut self, pending: &mut Option<usize>) {
         let Some(base) = pending.take() else {
             return;
@@ -12246,7 +12361,7 @@ impl<'a> LiftContext<'a> {
     fn lift_structured_loop(&mut self, blocks: &[super::structurize::StructuredBlock]) {
         use super::structurize::StructuredBlock;
 
-        for block in blocks {
+        for (bi, block) in blocks.iter().enumerate() {
             match block {
                 StructuredBlock::Instruction(instr) => {
                     use crate::wasm::ir::WasmInstr;
@@ -12289,7 +12404,10 @@ impl<'a> LiftContext<'a> {
                                 else_body: Vec::new(),
                             });
                         }
-                        _ => self.lift_instruction(instr),
+                        _ => {
+                            self.lift_instruction(instr);
+                            self.loop_entry_index_hole(blocks, bi, instr);
+                        }
                     }
                 }
                 StructuredBlock::Block { body, block_type } => {
