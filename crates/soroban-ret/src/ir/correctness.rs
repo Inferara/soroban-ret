@@ -1342,6 +1342,48 @@ fn is_handle_vs_int(param: &SorobanExpr, lit: &SorobanExpr, handles: &HashSet<St
         )
 }
 
+/// A union variant whose payload is a tuple, built from a `vec![..]` of as
+/// many elements (issue #73): the payload is that tuple. A `contracttype`
+/// tuple is encoded as the `Vec` of its elements, so the lifter sees the
+/// vector the key was built from; rendered as one it is an E0308
+/// (fxdao-liquidity-locking-pool's
+/// `DepositsStorageKeys::Deposit(vec![&env, asset, caller])`, whose payload
+/// is `(Address, Address)`). The tuple encodes to the same value.
+pub fn tuple_payloads_from_vecs(
+    stmts: Vec<SorobanStmt>,
+    registry: &crate::spec::registry::TypeRegistry,
+) -> Vec<SorobanStmt> {
+    map_exprs_in_stmts(stmts, &|e| tuple_payload_from_vec(e, registry))
+}
+
+fn tuple_payload_from_vec(
+    expr: SorobanExpr,
+    registry: &crate::spec::registry::TypeRegistry,
+) -> SorobanExpr {
+    let expr = map_subexprs(expr, &|e| tuple_payload_from_vec(e, registry));
+    let SorobanExpr::EnumConstruct {
+        type_name,
+        variant,
+        mut fields,
+    } = expr
+    else {
+        return expr;
+    };
+    if let [SorobanExpr::VecConstruct(elems)] = fields.as_mut_slice()
+        && let Some(ScSpecTypeDef::Tuple(t)) = registry.find_variant_data_type(&type_name, &variant)
+        && t.value_types.len() == elems.len()
+        && elems.len() > 1
+    {
+        cov_mark::hit!(tuple_payload_from_vec);
+        fields = vec![SorobanExpr::TupleConstruct(std::mem::take(elems))];
+    }
+    SorobanExpr::EnumConstruct {
+        type_name,
+        variant,
+        fields,
+    }
+}
+
 /// Insert `.clone()` on a non-Copy param consumed by value in **multiple**
 /// `EnumConstruct` payloads — the `DataKey::Variant(addr)` idiom where the same
 /// `addr` keys several storage ops (`has`/`get`/`extend_ttl`), each move-ing it
@@ -1385,7 +1427,15 @@ fn count_enum_field_params(
     // `DataKeyToken::Allowance(AllowanceDataKey { from, spender })`, built
     // once to read and once to write the allowance — campaign stage 3b).
     let fields: Vec<&SorobanExpr> = match expr {
-        SorobanExpr::EnumConstruct { fields, .. } => fields.iter().collect(),
+        // A tuple payload's elements are moved into it the same way
+        // (`tuple_payloads_from_vecs`).
+        SorobanExpr::EnumConstruct { fields, .. } => fields
+            .iter()
+            .flat_map(|f| match f {
+                SorobanExpr::TupleConstruct(items) => items.iter().collect::<Vec<_>>(),
+                other => vec![other],
+            })
+            .collect(),
         SorobanExpr::StructConstruct { fields, .. } => fields.iter().map(|(_, v)| v).collect(),
         _ => {
             for_each_subexpr(expr, &mut |c| count_enum_field_params(c, eligible, counts));
@@ -1431,7 +1481,15 @@ fn clone_enum_field_params(expr: SorobanExpr, to_clone: &HashSet<String>) -> Sor
         } => SorobanExpr::EnumConstruct {
             type_name,
             variant,
-            fields: fields.into_iter().map(clone_field).collect(),
+            fields: fields
+                .into_iter()
+                .map(|f| match f {
+                    SorobanExpr::TupleConstruct(items) => {
+                        SorobanExpr::TupleConstruct(items.into_iter().map(clone_field).collect())
+                    }
+                    other => clone_field(other),
+                })
+                .collect(),
         },
         other => map_subexprs(other, &|e| clone_enum_field_params(e, to_clone)),
     }

@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a tuple payload is built as a tuple (issue #73)
+
+A `contracttype` tuple is encoded as the `Vec` of its elements, so the
+lifter sees a union variant's tuple payload as the vector it was built from.
+fxdao-liquidity-locking-pool's `DepositsStorageKeys::Deposit((Address,
+Address))` keys rendered as `Deposit(vec![&env, asset, caller])`, an E0308
+at each of its reads and writes. A variant whose spec payload is a tuple, built
+from a `vec!` of as many elements, is now built from that tuple, which
+encodes to the same value. A parameter moved into more than one such tuple
+is cloned, as it already was for other variant payloads.
+
+Corpus hard errors 222 → 219, all three in fxdao-liquidity-locking-pool, and
+no other contract's output changes. Its restoration rises 89.2 → 89.4.
+
 ### Fixed — a loop index read at its entry value is a hole (issue #80)
 
 A loop body is lifted once, starting from the locals' values on entry. A
