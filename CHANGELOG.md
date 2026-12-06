@@ -24,11 +24,16 @@ once.
 Each `if` arm now counts as one more label, so a branch to the header is a
 `continue` and a branch past the loop's label is a `break`. A body that can
 reach its end gets a trailing `break`. The SDK's buffer-fill loops, whose
-stores are not rendered, are then loops of nothing but control flow on
-side-effect-free conditions. The optimizer drops them, as it already did
-for `loop { if c { break } }`.
+stores are not rendered, are then loops of nothing but control flow. Each
+condition is built only from values, comparisons and arithmetic, with no
+call at any depth. The optimizer drops these loops, as it already did for
+`loop { if c { break } }`. A `br_if 0` that closes an arm reaches only that
+arm's end, so the rest of the arm runs under `if !c { .. }`. A
+`loop { ..; break }` is flattened into straight-line code only when it has
+no earlier `break` or `continue`. Before, an earlier exit was lost when the
+loop was inlined.
 
-Eighteen contracts change, and restoration rises 87.8 → 88.3. Corpus hard
+Eighteen contracts change, and restoration rises 87.8 → 88.5. Corpus hard
 errors rise 213 → 284, all from code that used to be hidden:
 
 | Contract | Errors |

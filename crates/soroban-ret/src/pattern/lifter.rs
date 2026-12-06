@@ -13077,11 +13077,41 @@ impl<'a> LiftContext<'a> {
                         WasmInstr::Br(d) if *d > at => {
                             self.stmts.push(SorobanStmt::Break);
                         }
-                        // The last instruction of an `if` arm, to that arm's
-                        // own end: control goes on after the `if`, as if
-                        // the arm fell through.
-                        WasmInstr::Br(0) if bi + 1 == blocks.len() => {
+                        // To this `if` arm's own end: control goes on after
+                        // the `if`, as if the arm fell through; whatever
+                        // follows the branch in the arm never runs.
+                        WasmInstr::Br(0) if at > 0 => {
                             cov_mark::hit!(loop_if_arm_end_branch);
+                            return;
+                        }
+                        // Conditionally to this arm's end: the rest of the
+                        // arm runs only when the condition does not hold.
+                        WasmInstr::BrIf(0) if at > 0 => {
+                            cov_mark::hit!(loop_if_arm_end_branch);
+                            let cond_val = self.stack.pop().unwrap_or(StackVal::Unknown);
+                            let condition = stack_val_to_expr(
+                                &cond_val,
+                                self.params,
+                                self.registry,
+                                Some(&self.frame_slots.borrow()),
+                            );
+                            let mut rest_ctx = self.child_context();
+                            rest_ctx.lift_structured_loop(&blocks[bi + 1..]);
+                            self.found_host_calls |= rest_ctx.found_host_calls;
+                            if rest_ctx.stmts.is_empty() {
+                                // Nothing skipped: the condition is only
+                                // evaluated.
+                                if !crate::ir::optimizer::is_pure_condition(&condition) {
+                                    self.stmts.push(SorobanStmt::Expr(condition));
+                                }
+                            } else {
+                                self.stmts.push(SorobanStmt::If {
+                                    condition: SorobanExpr::Not(Box::new(condition)),
+                                    then_body: rest_ctx.stmts,
+                                    else_body: Vec::new(),
+                                });
+                            }
+                            return;
                         }
                         // To an enclosing arm's end: not modelled.
                         WasmInstr::Br(0) => {
@@ -33404,6 +33434,48 @@ mod tests {
                     if matches!(then_body.as_slice(), [SorobanStmt::Break])
             ),
             "{body:?}"
+        );
+        // `br_if 0` closing an arm reaches only the arm's end: the loop goes
+        // on after the `if` either way, never back to its header. Not last,
+        // the rest of the arm runs when the condition does not hold.
+        let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![StackVal::Unknown; 3], 0);
+        ctx.lift_structured(&[SB::Loop {
+            block_type: BlockType::Empty,
+            body: vec![
+                SB::Instruction(WI::LocalGet(0)),
+                arm(vec![
+                    SB::Instruction(WI::LocalGet(1)),
+                    SB::Instruction(WI::BrIf(0)),
+                    SB::Instruction(WI::LocalGet(2)),
+                    SB::Instruction(WI::BrIf(0)),
+                    SB::Instruction(WI::Br(1)),
+                ]),
+            ],
+        }]);
+        let [SorobanStmt::Loop { body }] = ctx.stmts.as_slice() else {
+            panic!("expected one loop: {:?}", ctx.stmts);
+        };
+        let [SorobanStmt::If { then_body, .. }, SorobanStmt::Break] = body.as_slice() else {
+            panic!("{body:?}");
+        };
+        // if l0 { if !l1 { if !l2 { continue } } }
+        let [
+            SorobanStmt::If {
+                condition: SorobanExpr::Not(_),
+                then_body: inner,
+                ..
+            },
+        ] = then_body.as_slice()
+        else {
+            panic!("{then_body:?}");
+        };
+        assert!(
+            matches!(
+                inner.as_slice(),
+                [SorobanStmt::If { condition: SorobanExpr::Not(_), then_body, .. }]
+                    if matches!(then_body.as_slice(), [SorobanStmt::Continue])
+            ),
+            "{inner:?}"
         );
     }
 
