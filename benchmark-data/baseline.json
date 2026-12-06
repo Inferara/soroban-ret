@@ -137,12 +137,12 @@
     {
       "file": "fxdao-liquidity-locking-pool-CDCART6W.wasm",
       "entity": "FxDAO Liquidity locking pool",
-      "restoration_pct": 88.9,
+      "restoration_pct": 89.1,
       "spec_functions": 12,
       "fn_clean": 1,
       "fn_partial": 11,
       "fn_logic_lost": 0,
-      "artifacts_total": 41,
+      "artifacts_total": 37,
       "wasm_size": 14499,
       "error": null
     },

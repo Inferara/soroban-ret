@@ -846,6 +846,10 @@ struct LiftContext<'a> {
     /// one that still holds it sees the previous pass's value on every pass
     /// but the first (see [`LiftContext::loop_entry_index_hole`]).
     loop_entry_locals: Rc<HashMap<u32, StackVal>>,
+    /// `try_call` results whose helper's success status is proven from its
+    /// bytecode (see [`try_call_ok_status`]): a test of the status against it
+    /// is `.is_ok()` / `.is_err()` on the call's result.
+    try_call_ok_statuses: Rc<RefCell<Vec<(SorobanExpr, i32)>>>,
 }
 
 /// The operand of an unsigned order compare proven to be a raw `u32`
@@ -914,6 +918,7 @@ impl<'a> LiftContext<'a> {
             bool_param_locals: Rc::new(Vec::new()),
             func_index: None,
             loop_entry_locals: Rc::new(HashMap::new()),
+            try_call_ok_statuses: Rc::new(RefCell::new(Vec::new())),
         }
     }
 
@@ -963,6 +968,7 @@ impl<'a> LiftContext<'a> {
             bool_param_locals: Rc::clone(&self.bool_param_locals),
             func_index: self.func_index,
             loop_entry_locals: Rc::clone(&self.loop_entry_locals),
+            try_call_ok_statuses: Rc::clone(&self.try_call_ok_statuses),
         }
     }
 
@@ -4881,6 +4887,96 @@ impl<'a> LiftContext<'a> {
         Some(bound)
     }
 
+    /// After a void `try_call` helper wrote its result to `(id, base)`: when
+    /// the slot's status is the call's `Result` marker and the helper's
+    /// bytecode proves which status it stores on success, remember it.
+    fn note_try_call_ok_status(&self, id: u32, base: i32, target_idx: u32) {
+        let Some(StackVal::HostCallResult(marker)) =
+            self.frame_slots.borrow().get(&(id, base)).cloned()
+        else {
+            return;
+        };
+        let SorobanExpr::SretResult(call) = *marker else {
+            return;
+        };
+        if !matches!(
+            *call,
+            SorobanExpr::TryInvokeContract {
+                return_type: None,
+                ..
+            }
+        ) {
+            return;
+        }
+        if let Some(ok) = try_call_ok_status(self.wasm_module, target_idx) {
+            self.try_call_ok_statuses.borrow_mut().push((*call, ok));
+        }
+    }
+
+    /// `status == OK` (or `!=`) on the status a void `try_call` helper
+    /// stored, `OK` being the status its bytecode stores when the call
+    /// returned a value: `try_invoke_contract` returns `Err` exactly for an
+    /// `Error` value, so the test is `.is_ok()` (`.is_err()`) on the call's
+    /// result (issue #80: fxdao-liquidity-locking-pool's
+    /// `if token.try_transfer(..).is_err() { panic_with_error!(..) }`
+    /// compared the result with `2`). The call becomes `let var_N = <call>;`,
+    /// read once, and the test reads the binding.
+    fn try_call_status_test(&mut self, a: &StackVal, b: &StackVal, ne: bool) -> Option<StackVal> {
+        let (status, other) = match (a, b) {
+            (StackVal::HostCallResult(m), o) | (o, StackVal::HostCallResult(m))
+                if matches!(**m, SorobanExpr::SretResult(_)) =>
+            {
+                (m, o)
+            }
+            _ => return None,
+        };
+        let SorobanExpr::SretResult(call) = &**status else {
+            return None;
+        };
+        let ok = self
+            .try_call_ok_statuses
+            .borrow()
+            .iter()
+            .find(|(c, _)| c == &**call)
+            .map(|(_, ok)| *ok)?;
+        if as_i32_const(other) != Some(ok) {
+            return None;
+        }
+        if !matches!(self.stmts.last(), Some(SorobanStmt::Expr(e)) if e == &**call) {
+            return None;
+        }
+        let var_idx = {
+            let mut ctr = self.next_frame_id.borrow_mut();
+            *ctr += 1;
+            PROTO_BINDING_BASE + *ctr
+        };
+        *self.stmts.last_mut()? = SorobanStmt::Let {
+            name: format!("var_{var_idx}"),
+            mutable: false,
+            value: (**call).clone(),
+        };
+        let bound = StackVal::LetBinding(var_idx);
+        let result = StackVal::HostCallResult(call.clone());
+        for v in self.locals.iter_mut().chain(self.stack.iter_mut()) {
+            if *v == result {
+                *v = bound.clone();
+            }
+        }
+        for v in self.frame_slots.borrow_mut().values_mut() {
+            if *v == result {
+                *v = bound.clone();
+            }
+        }
+        cov_mark::hit!(try_call_status_test_bound);
+        Some(StackVal::HostCallResult(Box::new(
+            SorobanExpr::MethodCall {
+                object: Box::new(SorobanExpr::Local(var_idx)),
+                method: if ne { "is_err" } else { "is_ok" }.to_string(),
+                args: Vec::new(),
+            },
+        )))
+    }
+
     /// `(r & 0xFF) == 2` (or `!=`) on the raw result `r` of an untyped
     /// `try_call` whose call is the last statement: the test the SDK compiles
     /// `matches!(env.try_invoke_contract::<(), E>(..), Ok(Ok(())))` to (issue
@@ -7404,6 +7500,7 @@ impl<'a> LiftContext<'a> {
                             {
                                 // Precise marker first (br_table on Ok/Err)…
                                 self.model_sret_discriminant(id, base);
+                                self.note_try_call_ok_status(id, base, *target_idx);
                                 // …then the success-status seed (br_if-guard pattern),
                                 // which only fires when the slot is still unmodeled…
                                 self.seed_sret_success_status(id, base, *target_idx);
@@ -7730,6 +7827,10 @@ impl<'a> LiftContext<'a> {
             WasmInstr::I32Eq => {
                 let b = self.stack.pop().unwrap_or(StackVal::Unknown);
                 let a = self.stack.pop().unwrap_or(StackVal::Unknown);
+                if let Some(t) = self.try_call_status_test(&a, &b, false) {
+                    self.stack.push(t);
+                    return;
+                }
                 if let (Some(av), Some(bv)) = (as_i32_const(&a), as_i32_const(&b)) {
                     self.stack.push(StackVal::I32(if av == bv { 1 } else { 0 }));
                 } else if let Some(f) = fold_constant_select_compare(&a, &b, false) {
@@ -7764,6 +7865,12 @@ impl<'a> LiftContext<'a> {
                 let a = self.stack.pop().unwrap_or(StackVal::Unknown);
                 if matches!(instr, WasmInstr::I64Ne)
                     && let Some(t) = self.try_invoke_void_test(&a, &b, true)
+                {
+                    self.stack.push(t);
+                    return;
+                }
+                if matches!(instr, WasmInstr::I32Ne)
+                    && let Some(t) = self.try_call_status_test(&a, &b, true)
                 {
                     self.stack.push(t);
                     return;
@@ -30575,6 +30682,102 @@ fn constant_select(v: &StackVal) -> Option<(StackVal, i32, i32)> {
 }
 
 /// The raw result of an untyped `try_call` (`try_invoke_contract::<Val, _>`).
+/// The status a void `try_call` helper stores at its result pointer when the
+/// call returned a value, read off its bytecode. The SDK's helper ends
+///
+/// ```text
+/// local.get 0                        ;; the result pointer
+/// block (result i32)
+///   .. call try_call ..
+///   (tag of the result) i32.const 3 i32.eq   ;; an `Error`
+///   if .. i32.const ERR br 1 end
+///   .. i32.const OK
+/// end
+/// i32.store                          ;; at offset 0
+/// ```
+///
+/// so `OK` is the status of every result that is not an `Error`. `None`
+/// unless that is the whole shape: one `try_call`, an `Error` test, and every
+/// branch to the block an `ERR` other than `OK`.
+fn try_call_ok_status(module: &WasmModule, func_idx: u32) -> Option<i32> {
+    use crate::wasm::ir::{BlockType, WasmInstr as WI, WasmType};
+    let body = &module.get_function(func_idx)?.body;
+    let mut proven = None;
+    for s in 2..body.len() {
+        let (WI::I32Store(0), WI::End, WI::I32Const(ok)) = (&body[s], &body[s - 1], &body[s - 2])
+        else {
+            continue;
+        };
+        // The block this `end` closes.
+        let mut depth = 0u32;
+        let mut open = None;
+        for k in (0..s - 1).rev() {
+            match &body[k] {
+                WI::End => depth += 1,
+                WI::Block { .. } | WI::Loop { .. } | WI::If { .. } if depth == 0 => {
+                    open = Some(k);
+                    break;
+                }
+                WI::Block { .. } | WI::Loop { .. } | WI::If { .. } => depth -= 1,
+                _ => {}
+            }
+        }
+        let Some(open) = open else { continue };
+        if !matches!(
+            &body[open],
+            WI::Block {
+                block_type: BlockType::Value(WasmType::I32)
+            }
+        ) || open == 0
+            || !matches!(&body[open - 1], WI::LocalGet(0))
+        {
+            continue;
+        }
+        let inner = &body[open + 1..s - 1];
+        let try_calls = inner
+            .iter()
+            .filter(|i| {
+                matches!(i, WI::Call(t) if module.imports.get_by_index(*t).is_some_and(|h| {
+                    h.module == HostModule::Call && h.name == "try_call"
+                }))
+            })
+            .count();
+        let error_test = inner
+            .windows(3)
+            .any(|w| matches!(w, [WI::I32Const(3), WI::I32Eq, WI::If { .. }]));
+        if try_calls != 1 || !error_test {
+            continue;
+        }
+        // Every branch that reaches the block carries a non-`OK` status,
+        // and none goes further out.
+        let mut depth = 0u32;
+        let mut exits_ok = true;
+        let mut exits = 0;
+        for (k, i) in inner.iter().enumerate() {
+            match i {
+                WI::Block { .. } | WI::Loop { .. } | WI::If { .. } => depth += 1,
+                WI::End => depth = depth.saturating_sub(1),
+                WI::Br(n) if *n == depth => {
+                    exits += 1;
+                    exits_ok &= matches!(k.checked_sub(1).map(|p| &inner[p]), Some(WI::I32Const(e)) if e != ok);
+                }
+                WI::Br(n) | WI::BrIf(n) if *n >= depth => exits_ok = false,
+                WI::BrTable { targets, default }
+                    if targets.iter().chain([default]).any(|t| *t >= depth) =>
+                {
+                    exits_ok = false
+                }
+                WI::Return => exits_ok = false,
+                _ => {}
+            }
+        }
+        if !exits_ok || exits == 0 || proven.replace(*ok).is_some() {
+            return None;
+        }
+    }
+    proven
+}
+
 fn is_untyped_try_invoke(v: &StackVal) -> bool {
     matches!(v, StackVal::HostCallResult(e)
         if matches!(**e, SorobanExpr::TryInvokeContract { return_type: None, .. }))
@@ -34126,6 +34329,47 @@ mod tests {
     /// PR #102 review: a keyed defaulting `i128` getter is recognized only
     /// when each stored half is the matching half of its decode; one that
     /// stores the halves swapped is left alone.
+    /// The SDK's `try_*` helper stores `0` for an `Error` result and `2`
+    /// otherwise (fxdao-liquidity-locking-pool's token `try_transfer`).
+    #[test]
+    fn a_try_call_helper_proves_its_success_status() {
+        let helper = |err: i32, error_test: &str| {
+            format!(
+                r#"(func (param i32 i64 i64)
+                    (local i64)
+                    local.get 0
+                    block (result i32)
+                        local.get 1 local.get 2 local.get 2 call 0
+                        local.tee 3 i32.wrap_i64 i32.const 255 i32.and
+                        {error_test} i32.eq
+                        if
+                            local.get 0 local.get 3 i64.store offset=8
+                            i32.const {err} br 1
+                        end
+                        i32.const 2
+                    end
+                    i32.store)"#
+            )
+        };
+        let wasm = wat::parse_str(format!(
+            r#"(module
+                (import "d" "0" (func (param i64 i64 i64) (result i64)))
+                (memory 1)
+                {}
+                {}
+                {}
+            )"#,
+            helper(0, "i32.const 3"),
+            helper(2, "i32.const 3"),
+            helper(0, "i32.const 4"),
+        ))
+        .expect("wat parses");
+        let m = WasmModule::parse(&wasm).expect("module parses");
+        assert_eq!(try_call_ok_status(&m, 1), Some(2));
+        assert_eq!(try_call_ok_status(&m, 2), None, "the Err arm stores OK too");
+        assert_eq!(try_call_ok_status(&m, 3), None, "no `Error` test");
+    }
+
     #[test]
     fn defaulting_keyed_i128_getter_needs_halves_in_order() {
         let getter = |lo_off: u32, hi_off: u32| {

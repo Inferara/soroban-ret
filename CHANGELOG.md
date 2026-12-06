@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a `try_*` call's status test is `.is_err()` (issue #80)
+
+The SDK's `try_*` helper for a contract call (a token's `try_transfer`)
+stores a status at its result pointer: one value when `try_call` returns an
+`Error`, another for any other result. fxdao-liquidity-locking-pool's
+`if token.try_transfer(..).is_err() { panic_with_error!(..) }` compiles to a
+test of that status against the second value, `2`. It rendered as the call
+compared with `2`, an E0369, with the call made a second time as a statement
+before it.
+
+The status the helper stores on success is now read off its bytecode. The
+whole shape is required: the result pointer's store of a value block that
+holds one `try_call` and an `Error` tag test, and whose every exit carries a
+different status. A test against that status is `.is_ok()` or `.is_err()` on
+the call's result, and the call is made once.
+
+Corpus hard errors 219 → 216, all three in fxdao-liquidity-locking-pool, and
+no other contract's output changes. Its restoration rises 88.9 → 89.1.
+
 ### Fixed — a call through the SDK's argument array keeps its arguments (issue #80)
 
 The SDK builds a contract call's arguments in a `[Val; N]`: a loop fills the
