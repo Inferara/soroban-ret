@@ -2477,6 +2477,61 @@ fn a_tuple_payload_is_built_as_a_tuple() {
     );
 }
 
+/// Issue #80: a token `transfer` made through the SDK's argument array is
+/// called with its arguments. The array is filled with `Void` by a loop whose
+/// exit copies the arguments in and calls; lifted once from the loop's entry,
+/// the call read the `from` address as its amount too.
+#[test]
+fn a_transfer_through_the_argument_array_keeps_its_arguments() {
+    let wasm = include_bytes!(
+        "../../../benchmark-data/mainnet/fxdao-liquidity-locking-pool-CDCART6W.wasm"
+    );
+    let src = decompile(wasm).expect("fxdao liquidity pool should decompile");
+    assert_in_fn(
+        &src,
+        "pub fn deposit",
+        &[
+            "&symbol_short!(\"transfer\")",
+            "caller.into_val(&env),",
+            "env.current_contract_address().into_val(&env),",
+            "todo!(\"unknown value\"),",
+        ],
+    );
+    let deposit = &src[src.find("pub fn deposit").unwrap()..];
+    let deposit = &deposit[..deposit[1..]
+        .find("pub fn ")
+        .map_or(deposit.len(), |e| e + 1)];
+    let flat: String = deposit.split_whitespace().collect();
+    assert!(
+        !flat.contains("env.current_contract_address().into_val(&env),caller.into_val(&env),]"),
+        "the transfer's amount is its `from`:\n{deposit}"
+    );
+    assert!(
+        !deposit.contains("loop {"),
+        "the argument fill is still a loop:\n{deposit}"
+    );
+}
+
+/// Issue #80: an inlined helper that returns a call's result and then traps
+/// on the SDK's type check of it is a value, not the caller's `return`.
+/// phoenix's `simulate_swap` returned its pool lookup.
+#[test]
+fn a_helper_return_before_its_type_trap_is_its_value() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/phoenix-amm-CCLZRD4E.wasm");
+    let src = decompile(wasm).expect("phoenix multihop should decompile");
+    assert_in_fn(
+        &src,
+        "pub fn simulate_swap",
+        &["let query_for_pool_by_token_pair = env.invoke_contract::<soroban_sdk::Val>("],
+    );
+    assert!(
+        !src.contains(
+            "return env.invoke_contract::<soroban_sdk::Val>(\n                &factory_key,"
+        ),
+        "a pool lookup is returned:\n{src}"
+    );
+}
+
 /// Issue #80: soroswap factory's `fees_enabled` returns its stored flag.
 /// Its value block carries `false` out when the flag was never stored, then
 /// returns the SDK's `bool` decode of the read, whose non-`bool` case leaves

@@ -9689,7 +9689,14 @@ impl<'a> LiftContext<'a> {
                         self.lift_structured(body);
                     }
                 }
-                StructuredBlock::Loop { body, .. } => {
+                StructuredBlock::Loop { body, block_type } => {
+                    if matches!(block_type, crate::wasm::ir::BlockType::Empty)
+                        && self
+                            .try_lift_fill_then_exit_loop(body, at_body_top.then(|| &blocks[..i]))
+                    {
+                        i += 1;
+                        continue;
+                    }
                     // SDK `for x in vec.iter()` loop in a function body's own
                     // sequence (issue #73: aqua's token salt), not inside a
                     // `block`: the loop and everything after it are the
@@ -10055,7 +10062,13 @@ impl<'a> LiftContext<'a> {
                     // nothing, and its body-written slots are one-iteration
                     // artifacts like any other loop's.
                     let mut copy_extended = false;
-                    if let Some(copy_info) = detect_memory_copy_loop(body) {
+                    if let Some(copy_info) = detect_memory_copy_loop(body).filter(|c| {
+                        !c.continue_test
+                            || matches!(
+                                self.locals.get(c.counter_local as usize),
+                                Some(StackVal::I32(0))
+                            )
+                    }) {
                         // The frame is the one the loop's base local points
                         // into, and the copy's offsets are relative to that
                         // pointer. Any frame that merely has an entry at the
@@ -11039,6 +11052,190 @@ impl<'a> LiftContext<'a> {
     /// `set_admin`: the admin write vanished and the function returned
     /// `Ok(())` unconditionally). A constant left by such a block is therefore
     /// replaced by an unknown; a non-constant result is left as lifted.
+    /// The SDK's `[Val; N]` argument array (issue #80): a loop that fills
+    /// every word of a frame array with one constant and, once the counter
+    /// reaches the end, runs the code that uses the array:
+    ///
+    /// ```text
+    /// loop
+    ///   local.get C; i32.const LIMIT; i32.eq
+    ///   if   <exit: copy the arguments in, call>        ;; no branch leaves it
+    ///   else <base + K + C> <- i64.const V; C += STEP; br 1
+    /// ```
+    ///
+    /// Lifted once from the counter's entry value, the exit ran at counter 0
+    /// with only the first word filled, and a token `transfer` read the
+    /// `from` address as its amount (fxdao-liquidity-locking-pool,
+    /// soroban-domains). With the counter entering at 0, the loop is exactly
+    /// the fill run to the end followed by the exit at `C = LIMIT`, so that is
+    /// how it is lifted.
+    ///
+    /// `prefix` is the function body before the loop, when the loop is in
+    /// the body's own sequence: a declared local nothing in it writes still
+    /// holds the zero WASM starts every local at.
+    fn try_lift_fill_then_exit_loop(
+        &mut self,
+        body: &[super::structurize::StructuredBlock],
+        prefix: Option<&[super::structurize::StructuredBlock]>,
+    ) -> bool {
+        use super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::WasmInstr as WI;
+        const MAX_WORDS: i32 = 64;
+        let [
+            SB::Instruction(WI::LocalGet(c)),
+            SB::Instruction(WI::I32Const(limit)),
+            SB::Instruction(WI::I32Eq),
+            SB::IfElse {
+                block_type: crate::wasm::ir::BlockType::Empty,
+                then_body,
+                else_body,
+            },
+        ] = body
+        else {
+            return false;
+        };
+        let (c, limit) = (*c, *limit);
+        // The exit is lifted once, outside any loop: every loop in it must be
+        // a plain memory loop (the argument copy, a `Void` fill), never one
+        // that calls anything.
+        fn only_memory_loops(blocks: &[super::structurize::StructuredBlock]) -> bool {
+            use super::structurize::StructuredBlock as SB;
+            blocks.iter().all(|b| match b {
+                SB::Loop { body, .. } => {
+                    let mut instrs = Vec::new();
+                    collect_instrs(body, &mut instrs);
+                    !instrs
+                        .iter()
+                        .any(|i| matches!(i, WI::Call(_) | WI::CallIndirect(_)))
+                }
+                SB::Block { body, .. } => only_memory_loops(body),
+                SB::IfElse {
+                    then_body,
+                    else_body,
+                    ..
+                } => only_memory_loops(then_body) && only_memory_loops(else_body),
+                _ => true,
+            })
+        }
+        let untouched_declared = || {
+            prefix.is_some_and(|prefix| {
+                let mut instrs = Vec::new();
+                collect_instrs(prefix, &mut instrs);
+                c >= self.num_wasm_params
+                    && matches!(self.locals.get(c as usize), Some(StackVal::Unknown))
+                    && !instrs
+                        .iter()
+                        .any(|i| matches!(i, WI::LocalSet(l) | WI::LocalTee(l) if *l == c))
+            })
+        };
+        let enters_at_zero =
+            matches!(self.locals.get(c as usize), Some(StackVal::I32(0))) || untouched_declared();
+        if !enters_at_zero
+            || self.loop_carried_locals.contains(&c)
+            || branch_escapes(then_body, 0)
+            || !only_memory_loops(then_body)
+        {
+            return false;
+        }
+        let Some(fill) = else_body
+            .iter()
+            .map(|b| match b {
+                SB::Instruction(i) => Some(i),
+                _ => None,
+            })
+            .collect::<Option<Vec<&WI>>>()
+        else {
+            return false;
+        };
+        // `... ; local.get C; i32.const STEP; i32.add; local.set C; br 1`
+        let n = fill.len();
+        if n < 6 {
+            return false;
+        }
+        let step = match &fill[n - 5..] {
+            [
+                WI::LocalGet(a),
+                WI::I32Const(step),
+                WI::I32Add,
+                WI::LocalSet(b),
+                WI::Br(1),
+            ] if *a == c && *b == c && *step > 0 => *step,
+            _ => return false,
+        };
+        if limit <= 0 || limit % step != 0 || limit / step > MAX_WORDS {
+            return false;
+        }
+        // The fill itself: one store of a constant, its address register
+        // arithmetic on the counter.
+        let store = &fill[..n - 5];
+        let stores = store
+            .iter()
+            .filter(|i| matches!(i, WI::I64Store(_)))
+            .count();
+        let only_address_math = store.iter().all(|i| {
+            matches!(
+                i,
+                WI::LocalGet(_) | WI::I32Const(_) | WI::I32Add | WI::I64Const(_) | WI::I64Store(_)
+            )
+        });
+        if stores != 1
+            || !only_address_math
+            || !matches!(store.last(), Some(WI::I64Store(_)))
+            || !matches!(
+                store.get(store.len().wrapping_sub(2)),
+                Some(WI::I64Const(_))
+            )
+            || !store
+                .iter()
+                .any(|i| matches!(i, WI::LocalGet(l) if *l == c))
+        {
+            return false;
+        }
+        // The buffer is a frame the lifter tracks: its base register holds a
+        // frame slot. Stores through an untracked pointer land in the flat
+        // store log, where the copy that follows has no model and the call
+        // reads the fill's words instead of the arguments (soroswap's
+        // `sp + -64` frame shifted a `transfer`'s arguments by one word).
+        let mut bases = store.iter().filter_map(|i| match i {
+            WI::LocalGet(l) if *l != c => Some(*l),
+            _ => None,
+        });
+        let (Some(base), None) = (bases.next(), bases.next()) else {
+            return false;
+        };
+        if !matches!(
+            self.locals.get(base as usize),
+            Some(StackVal::FrameSlot(_, off)) if off.is_static()
+        ) {
+            return false;
+        }
+        // Balanced on its own: an address, a value, the store.
+        let mut height: i32 = 0;
+        for i in store {
+            height += match i {
+                WI::LocalGet(_) | WI::I32Const(_) | WI::I64Const(_) => 1,
+                WI::I32Add => -1,
+                _ => -2,
+            };
+            if height < 0 {
+                return false;
+            }
+        }
+        if height != 0 {
+            return false;
+        }
+        for o in (0..limit).step_by(step as usize) {
+            self.locals[c as usize] = StackVal::I32(o);
+            for ins in store {
+                self.lift_instruction(ins);
+            }
+        }
+        self.locals[c as usize] = StackVal::I32(limit);
+        cov_mark::hit!(fill_then_exit_loop_lifted);
+        self.lift_structured(then_body);
+        true
+    }
+
     fn settle_value_block_join(&mut self, pending: &mut Option<usize>) {
         let Some(base) = pending.take() else {
             return;
@@ -14814,6 +15011,22 @@ fn lift_inline_call_in(
             memory_stores: ctx.memory_stores,
             stack_result,
         };
+    }
+
+    // A value return followed only by bare `panic!()`s: the panics are the
+    // trap of a type check whose branch was dropped (the SDK's `Val -> T`
+    // assertion after a call), so nothing after the return is the helper's
+    // own path. Left in place, the return is spliced into the caller as the
+    // caller's `return` (phoenix's `simulate_swap` returned its pool lookup).
+    if let Some(ret) = ctx
+        .stmts
+        .iter()
+        .rposition(|s| !matches!(s, SorobanStmt::Expr(SorobanExpr::Panic)))
+        && ret + 1 < ctx.stmts.len()
+        && matches!(ctx.stmts[ret], SorobanStmt::Return(Some(_)))
+    {
+        cov_mark::hit!(inline_return_before_trap_extracted);
+        ctx.stmts.truncate(ret + 1);
     }
 
     // Extract return value from final Return statement, or from stack top
@@ -25690,10 +25903,16 @@ fn collect_instrs<'a>(
 struct MemoryCopyLoopInfo {
     /// The local holding the frame pointer both offsets are relative to.
     base_local: u32,
+    /// The loop's byte counter.
+    counter_local: u32,
     src_base: i32,
     dest_base: i32,
     limit: u32,
     step: u32,
+    /// The bound is a continue test (`counter != LIMIT`) rather than an exit
+    /// test, so nothing in the loop says where the counter starts: the caller
+    /// must see it enter at 0.
+    continue_test: bool,
 }
 
 /// Detect a memory copy loop pattern in a structured loop body.
@@ -25738,12 +25957,19 @@ fn detect_memory_copy_loop(
     const MAX_MEMORY_COPY_BYTES: u32 = 1024;
     let mut counter_local = None;
     let mut limit = None;
+    let mut continue_test = false;
     for w in all_instrs.windows(3) {
-        if let (WasmInstr::LocalGet(cnt), WasmInstr::I32Const(lim), WasmInstr::I32Eq) =
-            (w[0], w[1], w[2])
+        if let (
+            WasmInstr::LocalGet(cnt),
+            WasmInstr::I32Const(lim),
+            cmp @ (WasmInstr::I32Eq | WasmInstr::I32Ne),
+        ) = (w[0], w[1], w[2])
         {
             counter_local = Some(*cnt);
             limit = Some((*lim as u32).min(MAX_MEMORY_COPY_BYTES));
+            // The SDK's argument-array copy runs `while i != LIMIT { .. }`
+            // (issue #80: the `[Val; 3]` of a token `transfer`).
+            continue_test = matches!(cmp, WasmInstr::I32Ne);
             break;
         }
     }
@@ -25780,73 +26006,80 @@ fn detect_memory_copy_loop(
         return None;
     }
 
-    // Determine frame_id, src_base, dest_base from the I64Store's frame_slot
-    // entries that iteration 0 already created. The loop copied from
-    // FrameSlot(id, src_base + 0) to FrameSlot(id, dest_base + 0).
-    // We detect this by finding `local.get BASE; i32.const OFFSET; i32.add`
-    // patterns before the I64Load and I64Store.
-    //
-    // Simpler approach: look for two distinct I32Const values used with the
-    // base local in I32Add — the smaller one is src_base_add, larger is dest_base_add.
-    // The actual base offsets include the base local's FrameSlot offset.
-    let mut base_local = None;
-    let mut add_constants: Vec<i32> = Vec::new();
-
-    // Find the local used as the frame base (it should be used with I32Add + I32Const)
-    for w in all_instrs.windows(3) {
-        if let (WasmInstr::LocalGet(loc), WasmInstr::I32Const(c), WasmInstr::I32Add) =
-            (w[0], w[1], w[2])
-            && *loc != counter_local
-        {
-            base_local = Some(*loc);
-            if !add_constants.contains(c) {
-                add_constants.push(*c);
-            }
-        }
-    }
-
-    // Also check for bare `local.get BASE; local.get COUNTER; i32.add`
-    // (src with no additional offset → src_base_add = 0)
-    for w in all_instrs.windows(3) {
-        if let (WasmInstr::LocalGet(loc), WasmInstr::LocalGet(cnt), WasmInstr::I32Add) =
-            (w[0], w[1], w[2])
-            && *cnt == counter_local
-            && Some(*loc) == base_local
-            && !add_constants.contains(&0)
-        {
-            add_constants.push(0);
-        }
-    }
-
-    let base_local = base_local?;
-    if add_constants.len() < 2 {
+    // The copy itself: `<dst address> <src address> i64.load; i64.store`,
+    // each address `base [+ K] + counter` in either operand order. Which
+    // offset is the source is read off the instructions: the address the
+    // load consumes. (Guessing the smaller one copied aqua-amm's `deposit`
+    // arguments backwards — it copies `base + 40 + i` down to `base + i` —
+    // and its call read a stale `Error(8)`, issue #80.)
+    let loads: Vec<usize> = all_instrs
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| matches!(i, WasmInstr::I64Load(_)))
+        .map(|(k, _)| k)
+        .collect();
+    let stores = all_instrs
+        .iter()
+        .filter(|i| matches!(i, WasmInstr::I64Store(_)))
+        .count();
+    let [lp] = loads.as_slice() else {
+        return None;
+    };
+    let lp = *lp;
+    if stores != 1 {
         return None;
     }
-
-    add_constants.sort();
-    let src_add = add_constants[0];
-    let dest_add = add_constants[1];
-
-    // We don't know the frame_id or the base local's FrameSlot offset here
-    // (that's runtime state). But we know the RELATIVE offsets: dest is at
-    // base+dest_add and src is at base+src_add. The absolute offsets are
-    // base_slot_offset + add_constant.
-    //
-    // Since we need the frame_id, we'll use a sentinel approach: return
-    // frame_id=u32::MAX and let the caller resolve it from frame_slots
-    // by looking for an entry that was created during iteration 0.
-    // The caller knows that iteration 0 copied src_base+0 → dest_base+0.
-    //
-    // Actually, simpler: return the relative difference and let the caller
-    // search frame_slots for any entry at offset dest_add that was recently
-    // created (from iteration 0's I64Store).
+    let (WasmInstr::I64Load(load_off), Some(WasmInstr::I64Store(store_off))) =
+        (all_instrs[lp], all_instrs.get(lp + 1))
+    else {
+        return None;
+    };
+    // The address that ends just before `end`: `(start, base, K)`.
+    let address = |end: usize| -> Option<(usize, u32, i32)> {
+        let mut need: i32 = 1;
+        let mut k = end;
+        let (mut base, mut counter, mut konst) = (None, 0u32, 0i32);
+        while need > 0 {
+            k = k.checked_sub(1)?;
+            match all_instrs[k] {
+                WasmInstr::LocalGet(l) if *l == counter_local => {
+                    counter += 1;
+                    need -= 1;
+                }
+                WasmInstr::LocalGet(l) => {
+                    if base.replace(*l).is_some() {
+                        return None;
+                    }
+                    need -= 1;
+                }
+                WasmInstr::I32Const(c) => {
+                    konst = konst.checked_add(*c)?;
+                    need -= 1;
+                }
+                WasmInstr::I32Add => need += 1,
+                _ => return None,
+            }
+        }
+        (counter == 1).then_some(())?;
+        Some((k, base?, konst))
+    };
+    let (src_start, src_local, src_k) = address(lp)?;
+    let (_, dst_local, dst_k) = address(src_start)?;
+    if src_local != dst_local {
+        return None;
+    }
+    let base_local = src_local;
+    let src_add = src_k.checked_add(i32::try_from(*load_off).ok()?)?;
+    let dest_add = dst_k.checked_add(i32::try_from(*store_off).ok()?)?;
 
     Some(MemoryCopyLoopInfo {
         base_local,
+        counter_local,
         src_base: src_add,
         dest_base: dest_add,
         limit,
         step,
+        continue_test,
     })
 }
 
@@ -32660,6 +32893,138 @@ mod tests {
             Some(StackVal::HostCallResult(e)) if matches!(e.as_ref(),
                 SorobanExpr::MethodCall { args, .. } if args[0] == SorobanExpr::U32Literal(2))
         ));
+    }
+
+    /// The SDK's `[Val; 3]` argument fill: `loop { if i == 24 { exit }
+    /// else { buf[i] = Void; i += 8; br } }`, with `buf` in local 0 and `i`
+    /// in local 1.
+    fn fill_then_exit_loop(
+        then_body: Vec<super::super::structurize::StructuredBlock>,
+    ) -> Vec<super::super::structurize::StructuredBlock> {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
+        let fill = [
+            WI::LocalGet(0),
+            WI::LocalGet(1),
+            WI::I32Add,
+            WI::I64Const(2),
+            WI::I64Store(0),
+            WI::LocalGet(1),
+            WI::I32Const(8),
+            WI::I32Add,
+            WI::LocalSet(1),
+            WI::Br(1),
+        ];
+        vec![
+            SB::Instruction(WI::LocalGet(1)),
+            SB::Instruction(WI::I32Const(24)),
+            SB::Instruction(WI::I32Eq),
+            SB::IfElse {
+                block_type: BlockType::Empty,
+                then_body,
+                else_body: fill.into_iter().map(SB::Instruction).collect(),
+            },
+        ]
+    }
+
+    #[test]
+    fn a_fill_loop_entered_at_zero_fills_every_word_then_exits() {
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let frame = StackVal::FrameSlot(0, SlotOffset::at(0));
+        let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![frame, StackVal::I32(0)], 0);
+        let body = fill_then_exit_loop(Vec::new());
+        assert!(ctx.try_lift_fill_then_exit_loop(&body, None));
+        let slots = ctx.frame_slots.borrow();
+        for word in [0, 8, 16] {
+            assert_eq!(
+                slots.get(&(0, word)),
+                Some(&StackVal::I64(2)),
+                "word {word}"
+            );
+        }
+        assert_eq!(ctx.locals[1], StackVal::I32(24));
+    }
+
+    #[test]
+    fn a_fill_loop_is_left_alone_unless_provably_entered_at_zero_into_a_frame() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::WasmInstr as WI;
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let frame = StackVal::FrameSlot(0, SlotOffset::at(0));
+        let body = fill_then_exit_loop(Vec::new());
+        // The counter's entry value is unknown.
+        let mut ctx = LiftContext::new(
+            &wasm,
+            &reg,
+            &[],
+            &rt,
+            vec![frame.clone(), StackVal::Unknown],
+            0,
+        );
+        assert!(!ctx.try_lift_fill_then_exit_loop(&body, None));
+        // ... unless the body before the loop is known and never writes it.
+        assert!(ctx.try_lift_fill_then_exit_loop(&body, Some(&[])));
+        // The buffer is not a frame the lifter tracks.
+        let mut ctx = LiftContext::new(
+            &wasm,
+            &reg,
+            &[],
+            &rt,
+            vec![StackVal::Unknown, StackVal::I32(0)],
+            0,
+        );
+        assert!(!ctx.try_lift_fill_then_exit_loop(&body, None));
+        // The exit branches out of the loop.
+        let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![frame, StackVal::I32(0)], 0);
+        let escaping = fill_then_exit_loop(vec![SB::Instruction(WI::Br(2))]);
+        assert!(!ctx.try_lift_fill_then_exit_loop(&escaping, None));
+    }
+
+    /// aqua-amm's `deposit` copies its arguments down, `base + 40 + i` to
+    /// `base + i`: the source is the address the load reads, not the smaller
+    /// offset.
+    #[test]
+    fn a_copy_loop_reads_its_direction_off_the_load() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
+        let copy = [
+            // dst = base + i
+            WI::LocalGet(0),
+            WI::LocalGet(1),
+            WI::I32Add,
+            // src = i + (base + 40)
+            WI::LocalGet(1),
+            WI::LocalGet(0),
+            WI::I32Const(40),
+            WI::I32Add,
+            WI::I32Add,
+            WI::I64Load(0),
+            WI::I64Store(0),
+            WI::LocalGet(1),
+            WI::I32Const(8),
+            WI::I32Add,
+            WI::LocalSet(1),
+            WI::Br(1),
+        ];
+        let body = [
+            SB::Instruction(WI::LocalGet(1)),
+            SB::Instruction(WI::I32Const(24)),
+            SB::Instruction(WI::I32Ne),
+            SB::IfElse {
+                block_type: BlockType::Empty,
+                then_body: copy.into_iter().map(SB::Instruction).collect(),
+                else_body: Vec::new(),
+            },
+        ];
+        let info = detect_memory_copy_loop(&body).expect("a copy loop");
+        assert_eq!((info.src_base, info.dest_base), (40, 0));
+        assert_eq!((info.base_local, info.counter_local), (0, 1));
+        assert_eq!((info.limit, info.step), (24, 8));
+        assert!(info.continue_test);
     }
 
     #[test]
