@@ -13098,6 +13098,18 @@ impl<'a> LiftContext<'a> {
                             let mut rest_ctx = self.child_context();
                             rest_ctx.lift_structured_loop(&blocks[bi + 1..]);
                             self.found_host_calls |= rest_ctx.found_host_calls;
+                            // Two paths reach the arm's end: the branch, with
+                            // the locals as they are here, and the rest when it
+                            // falls through. Where those differ, a local is a
+                            // hole (PR #141 review).
+                            if loop_stmts_reach_end(&rest_ctx.stmts) {
+                                for (local, rest) in self.locals.iter_mut().zip(&rest_ctx.locals) {
+                                    if local != rest {
+                                        cov_mark::hit!(loop_arm_end_branch_locals_joined);
+                                        *local = StackVal::Unknown;
+                                    }
+                                }
+                            }
                             if rest_ctx.stmts.is_empty() {
                                 // Nothing skipped: the condition is only
                                 // evaluated.
@@ -13375,22 +13387,9 @@ impl<'a> LiftContext<'a> {
                     // reach its end: one such arm's value, the arms' common
                     // value, or a hole where they differ. Read off the parent
                     // instead, a write in an arm was lost (PR #141 review).
-                    let reaches_end = |stmts: &[SorobanStmt]| {
-                        !matches!(
-                            stmts.last(),
-                            Some(
-                                SorobanStmt::Break
-                                    | SorobanStmt::Continue
-                                    | SorobanStmt::Return(_)
-                                    | SorobanStmt::Expr(
-                                        SorobanExpr::Panic | SorobanExpr::PanicWithError(_)
-                                    )
-                            )
-                        )
-                    };
                     let arms: Vec<&[StackVal]> = [
-                        (reaches_end(&then_stmts), &then_ctx.locals),
-                        (reaches_end(&else_stmts), &else_ctx.locals),
+                        (loop_stmts_reach_end(&then_stmts), &then_ctx.locals),
+                        (loop_stmts_reach_end(&else_stmts), &else_ctx.locals),
                     ]
                     .into_iter()
                     .filter_map(|(reaches, locals)| reaches.then_some(locals.as_slice()))
@@ -31234,6 +31233,20 @@ fn is_param_tag_guard_composite(
 }
 
 /// Narrow I32Literal(0/1) to BoolLiteral when the function's return type is bool.
+/// A loop-body statement sequence whose end is reached: it does not end in
+/// a `break`, `continue`, `return` or panic.
+fn loop_stmts_reach_end(stmts: &[SorobanStmt]) -> bool {
+    !matches!(
+        stmts.last(),
+        Some(
+            SorobanStmt::Break
+                | SorobanStmt::Continue
+                | SorobanStmt::Return(_)
+                | SorobanStmt::Expr(SorobanExpr::Panic | SorobanExpr::PanicWithError(_))
+        )
+    )
+}
+
 fn narrow_to_bool(expr: SorobanExpr, return_type: &Option<ScSpecTypeDef>) -> SorobanExpr {
     if matches!(return_type, Some(ScSpecTypeDef::Bool)) {
         match &expr {
@@ -33456,8 +33469,23 @@ mod tests {
         ctx.lift_structured_loop(&arms(set(7), set(8)));
         assert_eq!(ctx.locals[1], StackVal::Unknown);
 
-        let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, locals, 0);
+        let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, locals.clone(), 0);
         ctx.lift_structured_loop(&arms(set(7), vec![]));
+        assert_eq!(ctx.locals[1], StackVal::Unknown);
+
+        // `if c { x = 7; br_if 0 d; x = 0 } else { continue }`: the arm's end
+        // is reached with 7 (branch taken) or 0 (fall through) — a hole.
+        let mut then_body = set(7);
+        then_body.extend([
+            SB::Instruction(WI::LocalGet(0)),
+            SB::Instruction(WI::BrIf(0)),
+        ]);
+        then_body.extend(set(0));
+        let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, locals, 0);
+        {
+            cov_mark::check!(loop_arm_end_branch_locals_joined);
+            ctx.lift_structured_loop(&arms(then_body, vec![SB::Instruction(WI::Br(1))]));
+        }
         assert_eq!(ctx.locals[1], StackVal::Unknown);
     }
 
