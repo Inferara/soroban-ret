@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — soroswap factory's `fees_enabled` returns its stored flag (issue #80)
+
+`fees_enabled` rendered a discarded read and a `todo!()` return. Its value
+block carries a constant out on each early exit: the `NotInitialized` error,
+then `false` when the flag was never stored. The rest of the block is the
+SDK's `bool` decode of the read, which leaves to a trap when the stored value
+is not a `bool`. The lifter handled only the first exit and holed the rest,
+since a further exit made the block's value depend on the path. Now each
+later exit that carries a constant of the return type (the contract's error,
+or an `Ok` `bool`, `u32` or `i32`) is `if cond { return <constant> }`.
+The decode is folded to a `bool`-typed read, whose `TryFromVal` makes the
+same tag check, but only when the decode is the exact SDK sequence and the
+label its `br_if 1` leaves to only traps:
+
+```rust
+if !env.storage().instance().has(&DataKey::FeesEnabled) {
+    return Ok(false);
+}
+Ok(env.storage().instance().get::<_, bool>(&DataKey::FeesEnabled).unwrap())
+```
+
+Only soroswap factory's output changes. Corpus hard errors stay at 222, and
+soroswap factory's restoration goes 85.3% → 86.1%. The contract does not
+build (its 13 errors are all in `create_pair`), so the equivalence gate does
+not run it; the recovered body was checked against the bytecode by hand.
+
 ### Fixed — a storage read whose fields are read is typed as that struct (issue #73)
 
 `env.storage().persistent().get(&k).unwrap().asset` (or a `let` of the
