@@ -3123,12 +3123,7 @@ fn collect_option_uses_expr(e: &SorobanExpr, out: &mut HashSet<String>) {
         }
         _ => {}
     }
-    let seen = std::cell::RefCell::new(HashSet::new());
-    map_subexprs(e.clone(), &|c| {
-        collect_option_uses_expr(&c, &mut seen.borrow_mut());
-        c
-    });
-    out.extend(seen.into_inner());
+    for_each_subexpr(e, &mut |c| collect_option_uses_expr(c, out));
 }
 
 fn rewrite_element_reads_stmts(
