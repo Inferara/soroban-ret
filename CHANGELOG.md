@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a `block` in a loop body that returns to the loop header keeps the loop's labels (issue #139)
+
+Inside a loop body, a plain `block` is one more label for the branches in
+it. The loop lifter lifted the block as if its labels were the loop's own.
+band's relayer loops (`for r in relayers { remove(Relayer(r)) }`) jump
+back to the header from inside such a block, and they rendered as
+`loop { if .. { panic!() } break; ..remove(..); break }`. The per-element
+write sat behind the `break` and was unreachable, and in `add_relayers` it
+was keyed by the wrong slot (`DataKey::Admin`).
+
+A block that branches back to the loop header is now rewritten by the
+exact restructure pass into branch-free `if`s. A branch out of the block
+becomes a `br` that counts the labels from where it lands. The loop lifter
+takes the tree in the block's place. The rewrite is used only when the tree
+is flat, with no `block` or `loop` left in it, and only for blocks that
+continue the loop.
+
+Four contracts change: band (both relayer loops and `transfer_admin`), blend
+fixed and yieldblox (`new_auction` gains the bid map its sibling arm
+already had), and lightecho. lightecho's `remove_assets` was already wrong:
+a `return` in its loop body is dropped and the exit path's storage write is
+spliced in (issue #140). It used to render an unconditional
+`set("assets", Vec::new())` before the filter, and now renders only its
+reads. Overall restoration holds at 88.5. band falls 84.8 → 84.1, since
+its loops are now visible with their holes. lightecho rises 93.9 → 94.2
+only because `remove_assets` lost code. Equivalence holds at 0 divergences.
+Corpus hard errors rise 284 → 287. band gains three `Option<Address>`
+mismatches where the loop's element read (`Vec::get`) is used as an
+`Address`, and loses one. lightecho's orphaned `Vec` binding can no longer
+be typed.
+
 ### Fixed — a wasm `loop` leaves at its end, and an `if` arm's branch back to its header continues (issue #136)
 
 A wasm `loop` repeats only when a branch returns to its label. When control

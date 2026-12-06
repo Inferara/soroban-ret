@@ -13200,6 +13200,20 @@ impl<'a> LiftContext<'a> {
                         continue;
                     }
 
+                    // A block a branch leaves for the loop header: the label
+                    // counts below are off by this block's own label (the
+                    // `continue` read as a `break`), so lift it as the exact
+                    // branch-free tree it is, in its place (issue #139).
+                    if matches!(block_type, crate::wasm::ir::BlockType::Empty)
+                        && super::restructure::block_continues_loop(body, self.loop_label_depth)
+                        && let Ok(tree) =
+                            super::restructure::rewrite_loop_block(body, self.loop_label_depth)
+                    {
+                        cov_mark::hit!(loop_block_rewritten);
+                        self.lift_structured_loop(&tree);
+                        continue;
+                    }
+
                     // 2. Check for block + br_if(0) -> if statement
                     if let Some(brif_pos) = body.iter().position(|b| {
                         matches!(

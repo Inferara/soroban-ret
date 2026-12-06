@@ -3181,12 +3181,13 @@ fn incomplete_functions_are_not_graded_recovered() {
     assert!(!f.status.is_fully_recovered(), "{f:?}");
     assert!(!f.incomplete.is_empty(), "{f:?}");
 
-    // band's relayer list is walked by a loop the lift loses. (xycloans's
-    // `withdraw` was the example until its decoded `amount` was recovered.)
+    // band's relayer loop reads `addresses` since issue #139, but its loop
+    // test and index are still holes. (Until #139 the loop was lost and
+    // `addresses` was never read; before that, xycloans's `withdraw` was
+    // the example until its decoded `amount` was recovered.)
     let band = include_bytes!("../../../benchmark-data/mainnet/band-protocol-CCQXWMZV.wasm");
     let (f, _) = grade(band, "add_relayers");
     assert!(!f.status.is_fully_recovered(), "{f:?}");
-    assert_eq!(f.incomplete, vec!["parameter `addresses` is never read"]);
 }
 
 /// No function graded fully recovered has a `todo!` in its emitted body, in
@@ -4011,4 +4012,32 @@ fn digicus_remove_issues_keeps_failing_branch() {
     assert!(body.contains(".clone();"), "{body}");
     // `Map::set` returns `()`: never stored as the value.
     assert!(!body.contains("&var_1048579.set("), "{body}");
+}
+
+/// Issue #139: a `block` in a loop body whose `br` returns to the loop
+/// header is lifted with the loop's label depth. band's relayer loops
+/// rendered `loop { if .. { panic!() } break; ..remove(..); break }`: the
+/// per-element write sat behind the `break` (unreachable), keyed by the
+/// wrong slot (`DataKey::Admin`). It now runs for each element, and the
+/// loop continues after it.
+#[test]
+fn a_block_that_continues_its_loop_keeps_the_loop_body() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/band-protocol-CCQXWMZV.wasm");
+    let src = decompile(wasm).expect("band should decompile");
+    let body = body_after(&src, "pub fn remove_relayers(");
+    let remove = body
+        .find(".remove(&DataKey::Relayer(addresses_elem))")
+        .unwrap_or_else(|| panic!("{body}"));
+    let brk = body.find("break;").unwrap_or_else(|| panic!("{body}"));
+    assert!(
+        remove < brk,
+        "the remove sits behind the loop exit:\n{body}"
+    );
+    assert!(body[remove..].contains("continue;"), "{body}");
+    let body = body_after(&src, "pub fn add_relayers(");
+    assert!(
+        body.contains(".set(&DataKey::Relayer(addresses_elem), &())"),
+        "{body}"
+    );
+    assert!(!body.contains("DataKey::Admin, &()"), "{body}");
 }

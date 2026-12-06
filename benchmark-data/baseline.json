@@ -41,12 +41,12 @@
     {
       "file": "band-protocol-CCQXWMZV.wasm",
       "entity": "Band Protocol",
-      "restoration_pct": 84.8,
+      "restoration_pct": 84.1,
       "spec_functions": 15,
       "fn_clean": 4,
       "fn_partial": 10,
       "fn_logic_lost": 1,
-      "artifacts_total": 103,
+      "artifacts_total": 90,
       "wasm_size": 13616,
       "error": null
     },
@@ -173,12 +173,12 @@
     {
       "file": "lightecho-CDOR3QD2.wasm",
       "entity": "Lightecho",
-      "restoration_pct": 93.9,
+      "restoration_pct": 94.2,
       "spec_functions": 23,
       "fn_clean": 18,
       "fn_partial": 5,
       "fn_logic_lost": 0,
-      "artifacts_total": 76,
+      "artifacts_total": 74,
       "wasm_size": 15293,
       "error": null
     },

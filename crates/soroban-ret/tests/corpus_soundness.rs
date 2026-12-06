@@ -700,7 +700,15 @@ use std::process::Command;
 /// code: `.set` / `.get` on lost receivers (`()`, `Symbol`), the pre-existing
 /// lost-map class of issue #34. soroban-domains 30→28. Equivalence holds at 0
 /// divergences.
-const ERROR_CEILING: u32 = 284;
+/// → 287 (issue #139, a `block` in a loop body that returns to the loop
+/// header keeps the loop's labels: +3, a deliberate honesty rise). band's
+/// relayer loops now run their per-element write, keyed by the element the
+/// loop reads; that read is `Vec::get`, an `Option` (+3 `expected Address,
+/// found Option<Address>`, the pre-existing Option-index class; one older
+/// band error goes, −1). lightecho's `remove_assets` loses the code its
+/// `Vec` binding fed (issue #140, a dropped loop `return`), so the binding's
+/// type is no longer inferred (+1).
+const ERROR_CEILING: u32 = 287;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
