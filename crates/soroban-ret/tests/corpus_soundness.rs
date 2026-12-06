@@ -689,7 +689,18 @@ use std::process::Command;
 /// proven by executing the SDK's builder, copied call arguments are read
 /// from the copy, the SDK `i128` encoder yields its limbs' value or a hole;
 /// −1, no rise).
-const ERROR_CEILING: u32 = 213;
+/// → 216 → 213 (issue #80: a `try_*` status test is `.is_err()`, −3; an
+/// unjoined value-`if` keeps its stack slot, −3).
+/// → 284 (issue #136, a wasm `loop` leaves at its end: +71, a deliberate
+/// honesty rise). The decompiled Rust `loop` repeats where the wasm `loop`
+/// falls out, and inside an `if` arm a branch back to the header rendered as
+/// `break`. Loops whose body ran once now repeat, and code that followed
+/// `loop { if todo!() { continue } }` (an infinite loop in Rust) is lifted.
+/// aqua-rewards 23→82 and aqua-amm 31→45 are errors in that newly lifted
+/// code: `.set` / `.get` on lost receivers (`()`, `Symbol`), the pre-existing
+/// lost-map class of issue #34. soroban-domains 30→28. Equivalence holds at 0
+/// divergences.
+const ERROR_CEILING: u32 = 284;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

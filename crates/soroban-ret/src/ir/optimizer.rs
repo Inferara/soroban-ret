@@ -1176,6 +1176,24 @@ fn hoist_post_break_code(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
 // Collapse trivial loops (SAILR-style deoptimization)
 // ---------------------------------------------------------------------------
 
+/// Whether `stmts` are only `break` / `continue` and `if`s on conditions
+/// without side effects whose arms are the same.
+fn only_pure_control_flow(stmts: &[SorobanStmt]) -> bool {
+    stmts.iter().all(|s| match s {
+        SorobanStmt::Break | SorobanStmt::Continue => true,
+        SorobanStmt::If {
+            condition,
+            then_body,
+            else_body,
+        } => {
+            !expr_has_side_effects(condition)
+                && only_pure_control_flow(then_body)
+                && only_pure_control_flow(else_body)
+        }
+        _ => false,
+    })
+}
+
 /// Collapse trivial single-iteration loops that result from SDK Val-validation
 /// preambles. After constant-condition folding eliminates dead branches, these
 /// loops often become `loop { break }` or `loop { stmts; break }`.
@@ -1280,6 +1298,14 @@ fn collapse_trivial_loops(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
                 if !stmts_contain_break_or_continue(&body) {
                     cov_mark::hit!(trivial_loop_collapsed);
                     result.extend(body);
+                    continue;
+                }
+                // A loop whose body is only control flow on side-effect-free
+                // conditions does nothing the rendered code can observe (the
+                // SDK's buffer fill, whose stores are not rendered): the
+                // general form of `loop { if cond { break; } }` above.
+                if only_pure_control_flow(&body) {
+                    cov_mark::hit!(control_only_loop_collapsed);
                     continue;
                 }
                 result.push(SorobanStmt::Loop { body });
@@ -9894,6 +9920,34 @@ mod tests {
             out.is_empty(),
             "expected pure-condition trivial loop to collapse; got: {out:?}"
         );
+    }
+
+    #[test]
+    fn a_loop_of_only_pure_control_flow_is_dropped() {
+        // A fill loop whose stores are not rendered:
+        // `loop { if c { continue } break }` — nothing in it is observable.
+        let fill = |condition: SorobanExpr| {
+            vec![SorobanStmt::Loop {
+                body: vec![
+                    SorobanStmt::If {
+                        condition,
+                        then_body: vec![SorobanStmt::Continue],
+                        else_body: Vec::new(),
+                    },
+                    SorobanStmt::Break,
+                ],
+            }]
+        };
+        {
+            cov_mark::check!(control_only_loop_collapsed);
+            assert!(collapse_trivial_loops(fill(SorobanExpr::UnknownVal)).is_empty());
+        }
+        // An observable condition keeps the loop.
+        let kept = collapse_trivial_loops(fill(SorobanExpr::StorageHas {
+            storage_type: StorageType::Persistent,
+            key: Box::new(SorobanExpr::SymbolLiteral("k".into())),
+        }));
+        assert!(matches!(kept.as_slice(), [SorobanStmt::Loop { .. }]));
     }
 
     #[test]
