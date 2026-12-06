@@ -10716,6 +10716,7 @@ impl<'a> LiftContext<'a> {
         use crate::wasm::ir::WasmInstr as WI;
         let mut need: i32 = 1;
         let mut reads: Vec<u32> = Vec::new();
+        let mut tees: Vec<u32> = Vec::new();
         let mut k = i;
         while need > 0 {
             if i - k >= 12 {
@@ -10734,7 +10735,11 @@ impl<'a> LiftContext<'a> {
                     (0, 1)
                 }
                 WI::I64Const(_) | WI::I32Const(_) => (0, 1),
-                WI::LocalTee(_) | WI::I64ExtendI32U | WI::I32WrapI64 => (1, 1),
+                WI::LocalTee(l) => {
+                    tees.push(*l);
+                    (1, 1)
+                }
+                WI::I64ExtendI32U | WI::I32WrapI64 => (1, 1),
                 WI::I64Add
                 | WI::I64Sub
                 | WI::I64Shl
@@ -10747,10 +10752,14 @@ impl<'a> LiftContext<'a> {
             };
             need += pops - pushes;
         }
+        // A local the index instructions also `local.tee` no longer holds
+        // the value they read (`local.get j; +1; local.tee j; vec_get`): what
+        // they read is unknown here, so a loop-written one counts as its
+        // entry value (a wrong hole, never a wrong index).
         let holds_entry = |l: &u32| {
             self.loop_entry_locals
                 .get(l)
-                .is_some_and(|v| self.locals.get(*l as usize) == Some(v))
+                .is_some_and(|v| tees.contains(l) || self.locals.get(*l as usize) == Some(v))
         };
         if !is_vec_get || !reads.iter().any(holds_entry) {
             return;
@@ -32586,6 +32595,71 @@ mod tests {
             ctx.frame_slots.borrow().get(&(0, 12)),
             Some(&StackVal::Param("b".to_string()))
         );
+    }
+
+    #[test]
+    fn an_index_stepped_in_place_at_the_read_is_a_hole() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::WasmInstr as WI;
+        let mut wasm = empty_lift_module();
+        wasm.imports.add("v", "1", 0);
+        let reg = empty_registry();
+        let rt = None;
+        let entry = StackVal::I64(4);
+        let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![StackVal::Unknown; 2], 0);
+        ctx.loop_entry_locals = Rc::new(HashMap::from([(1, entry.clone())]));
+        // `local.get 1; i64.const 1<<32; i64.add; local.tee 1; call vec_get`:
+        // the read is the entry value plus one, the local now holds the sum.
+        let blocks = [
+            SB::Instruction(WI::LocalGet(0)),
+            SB::Instruction(WI::LocalGet(1)),
+            SB::Instruction(WI::I64Const(1 << 32)),
+            SB::Instruction(WI::I64Add),
+            SB::Instruction(WI::LocalTee(1)),
+            SB::Instruction(WI::Call(0)),
+        ];
+        let read = |ctx: &mut LiftContext, local: StackVal| {
+            ctx.locals[1] = local;
+            ctx.stack = vec![StackVal::HostCallResult(Box::new(
+                SorobanExpr::MethodCall {
+                    object: Box::new(SorobanExpr::Param("v".to_string())),
+                    method: "get".to_string(),
+                    args: vec![SorobanExpr::U32Literal(1)],
+                },
+            ))];
+            ctx.loop_entry_index_hole(&blocks, 5, &WI::Call(0));
+            match ctx.stack.last() {
+                Some(StackVal::HostCallResult(e)) => match e.as_ref() {
+                    SorobanExpr::MethodCall { args, .. } => args[0].clone(),
+                    other => panic!("{other:?}"),
+                },
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(
+            read(&mut ctx, StackVal::I64(4 + (1 << 32))),
+            SorobanExpr::UnknownVal
+        );
+        // Without the tee, a local that left its entry value is read as is.
+        let blocks_no_tee = [
+            SB::Instruction(WI::LocalGet(0)),
+            SB::Instruction(WI::LocalGet(1)),
+            SB::Instruction(WI::Call(0)),
+        ];
+        ctx.locals[1] = StackVal::I64(12);
+        ctx.stack = vec![StackVal::HostCallResult(Box::new(
+            SorobanExpr::MethodCall {
+                object: Box::new(SorobanExpr::Param("v".to_string())),
+                method: "get".to_string(),
+                args: vec![SorobanExpr::U32Literal(2)],
+            },
+        ))];
+        ctx.loop_entry_index_hole(&blocks_no_tee, 2, &WI::Call(0));
+        assert!(matches!(
+            ctx.stack.last(),
+            Some(StackVal::HostCallResult(e)) if matches!(e.as_ref(),
+                SorobanExpr::MethodCall { args, .. } if args[0] == SorobanExpr::U32Literal(2))
+        ));
     }
 
     #[test]
