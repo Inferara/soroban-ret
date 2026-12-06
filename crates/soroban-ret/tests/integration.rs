@@ -2427,6 +2427,34 @@ fn soroswap_factory_keeps_not_initialized_error_paths() {
     );
 }
 
+/// Issue #80: soroswap factory's `fees_enabled` returns its stored flag.
+/// Its value block carries `false` out when the flag was never stored, then
+/// returns the SDK's `bool` decode of the read, whose non-`bool` case leaves
+/// to a trap. It rendered a discarded read and `todo!()`.
+#[test]
+fn soroswap_factory_fees_enabled_returns_its_flag() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/soroswap-CA4HEQTL.wasm");
+    let src = decompile(wasm).expect("soroswap factory should decompile");
+    assert_in_fn(
+        &src,
+        "pub fn fees_enabled",
+        &[
+            "return Err(FactoryError::NotInitialized)",
+            "if !env.storage().instance().has(&DataKey::FeesEnabled) {",
+            "return Ok(false);",
+            ".get::<_, bool>(&DataKey::FeesEnabled)",
+            ".unwrap())",
+        ],
+    );
+    let start = src.find("pub fn fees_enabled").unwrap();
+    let end = start + src[start..].find("pub fn get_pair").unwrap();
+    assert!(
+        !src[start..end].contains("todo!("),
+        "fees_enabled keeps a hole:\n{}",
+        &src[start..end]
+    );
+}
+
 #[test]
 fn aquarius_recovers_descriptor_pointer_datakey_storage_keys() {
     // Long-symbol storage keys built via a constant descriptor-pointer chain

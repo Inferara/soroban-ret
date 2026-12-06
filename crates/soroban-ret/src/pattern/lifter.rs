@@ -9206,10 +9206,21 @@ impl<'a> LiftContext<'a> {
                                 else_body: Vec::new(),
                             });
                             // `br_if 0; drop` consumed; the remainder is the
-                            // same block minus its error-exit prefix.
+                            // same block minus its error-exit prefix. Each
+                            // further exit that carries a constant out of the
+                            // block is the same early return.
+                            let mut start = cond_end + 2;
+                            while let Some(len) = self.lift_carried_const_exit(&body[start..]) {
+                                start += len;
+                            }
+                            if let Some(v) = self.lift_bool_decode_tail(body, start) {
+                                self.stack.push(v);
+                                i += 1;
+                                continue;
+                            }
                             let rest = StructuredBlock::Block {
                                 block_type: block_type.clone(),
-                                body: body[cond_end + 2..].to_vec(),
+                                body: body[start..].to_vec(),
                             };
                             let base = self.stack.len();
                             self.lift_structured(std::slice::from_ref(&rest));
@@ -9225,7 +9236,7 @@ impl<'a> LiftContext<'a> {
                             // function's return — `epilogue_returns_stack`),
                             // so no trailing statement can be mistaken for
                             // the tail value either.
-                            if blocks_contain_branch(&body[cond_end + 2..]) {
+                            if blocks_contain_branch(&body[start..]) {
                                 self.stack.truncate(base);
                                 self.stack.push(StackVal::Unknown);
                                 self.stmts
@@ -10627,6 +10638,211 @@ impl<'a> LiftContext<'a> {
     /// `set_admin`: the admin write vanished and the function returned
     /// `Ok(())` unconditionally). A constant left by such a block is therefore
     /// replaced by an unknown; a non-constant result is left as lifted.
+    /// One more exit of a returned `Result` value block (issue #80), after
+    /// its leading error exit: a straight-line run that leaves a constant
+    /// `Val` under a condition, `br_if 0`, `drop`. Taking the branch returns
+    /// the constant, so it is `if cond { return <constant> }`, with the
+    /// constant read as the function's error or as its `Ok` type. soroswap's
+    /// `fees_enabled` returns `false` this way when the flag was never
+    /// stored. Returns how many instructions were consumed, or `None` (with
+    /// nothing emitted) when `rest` does not start with such an exit or the
+    /// constant is not a value of the return type.
+    fn lift_carried_const_exit(
+        &mut self,
+        rest: &[super::structurize::StructuredBlock],
+    ) -> Option<usize> {
+        use super::structurize::StructuredBlock;
+        use crate::wasm::ir::WasmInstr as WI;
+        let k = rest
+            .iter()
+            .position(|b| matches!(b, StructuredBlock::Instruction(WI::BrIf(0))))?;
+        if !matches!(
+            rest.get(k + 1),
+            Some(StructuredBlock::Instruction(WI::Drop))
+        ) || blocks_contain_branch(&rest[..k])
+            || rest[..k].iter().any(|b| {
+                matches!(
+                    b,
+                    StructuredBlock::Instruction(WI::Return | WI::Unreachable)
+                )
+            })
+        {
+            return None;
+        }
+        let mut ctx = self.child_context();
+        ctx.lift_structured(&rest[..k]);
+        if ctx.stack.len() != self.stack.len() + 2
+            || ctx.stack[..self.stack.len()] != self.stack[..]
+        {
+            return None;
+        }
+        let cond = ctx.stack.pop()?;
+        let StackVal::I64(carried) = ctx.stack.pop()? else {
+            return None;
+        };
+        if stack_val_contains_unknown(&cond) {
+            return None;
+        }
+        let Some(ScSpecTypeDef::Result(r)) = self.return_type else {
+            return None;
+        };
+        let value = try_decode_val(carried, self.registry);
+        let fits = match (&value, r.ok_type.as_ref()) {
+            (SorobanExpr::ContractError { .. }, _) => {
+                is_contract_error_const(&StackVal::I64(carried))
+            }
+            (SorobanExpr::BoolLiteral(_), ScSpecTypeDef::Bool)
+            | (SorobanExpr::U32Literal(_), ScSpecTypeDef::U32)
+            | (SorobanExpr::I32Literal(_), ScSpecTypeDef::I32)
+            | (SorobanExpr::Void, ScSpecTypeDef::Void) => true,
+            _ => false,
+        };
+        if !fits {
+            return None;
+        }
+        cov_mark::hit!(result_carried_const_exit_returned);
+        let condition = stack_val_to_expr(
+            &cond,
+            self.params,
+            self.registry,
+            Some(&self.frame_slots.borrow()),
+        );
+        self.stack = ctx.stack;
+        self.locals = ctx.locals;
+        self.memory_stores = ctx.memory_stores;
+        self.stmts.extend(ctx.stmts);
+        self.found_host_calls |= ctx.found_host_calls;
+        self.stmts.push(SorobanStmt::If {
+            condition,
+            then_body: vec![SorobanStmt::Return(Some(value))],
+            else_body: Vec::new(),
+        });
+        Some(k + 2)
+    }
+
+    /// The rest of a returned `Result<bool, E>` value block (issue #80)
+    /// when it is exactly the SDK's `bool` decode of one storage read:
+    ///
+    /// ```text
+    /// i32.const 1; <read>; i32.wrap_i64; i32.const 255; i32.and; local.tee L
+    /// i32.const 0; i32.ne; i32.const 1; i32.shl; local.get L; i32.const 1
+    /// i32.eq; select; local.tee L          ;; tag 1 → 1, tag 0 → 0, else 2
+    /// i32.const 2; i32.eq; br_if 1         ;; 2 (not a bool) → trap
+    /// local.get L; i32.const 0; i32.ne; i64.extend_i32_u
+    /// ```
+    ///
+    /// The block's value is then the stored `bool`, and the read is typed
+    /// `bool`: its `TryFromVal` makes the same tag check and traps the same
+    /// way. Only when the label the `br_if 1` leaves to only traps (see
+    /// [`trap_label_value_blocks`]). soroswap's `fees_enabled` reads its
+    /// flag this way.
+    fn lift_bool_decode_tail(
+        &mut self,
+        body: &[super::structurize::StructuredBlock],
+        start: usize,
+    ) -> Option<StackVal> {
+        use super::structurize::StructuredBlock;
+        use crate::wasm::ir::WasmInstr as WI;
+        if !TRAP_LABEL_VALUE_BLOCKS.with(|t| t.borrow().contains(&(body.as_ptr() as usize))) {
+            return None;
+        }
+        let Some(ScSpecTypeDef::Result(r)) = self.return_type else {
+            return None;
+        };
+        if !matches!(r.ok_type.as_ref(), ScSpecTypeDef::Bool) {
+            return None;
+        }
+        let tail = body.get(start..)?;
+        let instrs: Vec<&WI> = tail
+            .iter()
+            .map(|b| match b {
+                StructuredBlock::Instruction(i) => Some(i),
+                _ => None,
+            })
+            .collect::<Option<_>>()?;
+        let (StructuredBlock::Instruction(WI::I32Const(1)), rest) = (tail.first()?, &instrs[1..])
+        else {
+            return None;
+        };
+        // The decode window is the last 20 instructions; its local is the
+        // one the tag is teed into.
+        let window = rest.len().checked_sub(20)?;
+        let &&WI::LocalTee(l) = rest.get(window + 3)? else {
+            return None;
+        };
+        let expected = [
+            WI::I32WrapI64,
+            WI::I32Const(255),
+            WI::I32And,
+            WI::LocalTee(l),
+            WI::I32Const(0),
+            WI::I32Ne,
+            WI::I32Const(1),
+            WI::I32Shl,
+            WI::LocalGet(l),
+            WI::I32Const(1),
+            WI::I32Eq,
+            WI::Select,
+            WI::LocalTee(l),
+            WI::I32Const(2),
+            WI::I32Eq,
+            WI::BrIf(1),
+            WI::LocalGet(l),
+            WI::I32Const(0),
+            WI::I32Ne,
+            WI::I64ExtendI32U,
+        ];
+        let (producer, decode) = rest.split_at(window);
+        if decode.len() != expected.len()
+            || decode
+                .iter()
+                .zip(expected.iter())
+                .any(|(a, b)| format!("{a:?}") != format!("{b:?}"))
+        {
+            return None;
+        }
+        if producer.iter().any(|i| {
+            matches!(
+                i,
+                WI::Br(_) | WI::BrIf(_) | WI::BrTable { .. } | WI::Return | WI::Unreachable
+            )
+        }) {
+            return None;
+        }
+        let mut ctx = self.child_context();
+        ctx.lift_structured(&tail[1..1 + producer.len()]);
+        if ctx.stack.len() != self.stack.len() + 1
+            || ctx.stack[..self.stack.len()] != self.stack[..]
+        {
+            return None;
+        }
+        let StackVal::HostCallResult(read) = ctx.stack.pop()? else {
+            return None;
+        };
+        if !matches!(
+            *read,
+            SorobanExpr::StorageGet {
+                unwrap: true,
+                on_missing: None,
+                ..
+            }
+        ) {
+            return None;
+        }
+        cov_mark::hit!(result_bool_decode_tail_read);
+        self.locals = ctx.locals;
+        if let Some(slot) = self.locals.get_mut(l as usize) {
+            *slot = StackVal::Unknown;
+        }
+        self.memory_stores = ctx.memory_stores;
+        self.stmts.extend(ctx.stmts);
+        self.found_host_calls = true;
+        Some(StackVal::HostCallResult(Box::new(SorobanExpr::CastAs {
+            value: read,
+            target_type: "bool".to_string(),
+        })))
+    }
+
     fn settle_value_block_join(&mut self, pending: &mut Option<usize>) {
         let Some(base) = pending.take() else {
             return;
@@ -13517,6 +13733,12 @@ fn lift_function_body_once(
     {
         eprintln!("[DBG_STRUCT] func {func_index} structured:\n{structured:#?}");
     }
+    TRAP_LABEL_VALUE_BLOCKS.with(|t| {
+        let mut t = t.borrow_mut();
+        t.clear();
+        trap_label_value_blocks(&structured, &mut t);
+        trap_label_value_blocks(&unrewritten, &mut t);
+    });
     I128_LOWER_FAILURES.with(|c| c.set(0));
     ctx.exact_function = restructured;
     ctx.at_body_top = true;
@@ -15906,6 +16128,53 @@ fn blocks_contain_branch(blocks: &[super::structurize::StructuredBlock]) -> bool
     })
 }
 
+/// Collect the value blocks whose label 1 only traps (see
+/// [`TRAP_LABEL_VALUE_BLOCKS`]): a value `block` at the top level of a
+/// `block` or `if` arm whose continuation is `unreachable`.
+fn trap_label_value_blocks(
+    seq: &[super::structurize::StructuredBlock],
+    out: &mut std::collections::HashSet<usize>,
+) {
+    use super::structurize::StructuredBlock;
+    use crate::wasm::ir::{BlockType, WasmInstr as WI};
+    for (j, b) in seq.iter().enumerate() {
+        let traps_after = matches!(
+            seq.get(j + 1),
+            Some(
+                StructuredBlock::Instruction(WI::Unreachable)
+                    | StructuredBlock::SafetyNetUnreachable
+            )
+        );
+        let arms: Vec<&Vec<StructuredBlock>> = match b {
+            StructuredBlock::Block { body, .. } | StructuredBlock::Loop { body, .. } => vec![body],
+            StructuredBlock::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => vec![then_body, else_body],
+            _ => continue,
+        };
+        let is_block_or_if = !matches!(b, StructuredBlock::Loop { .. });
+        for arm in arms {
+            if traps_after && is_block_or_if {
+                for inner in arm {
+                    if let StructuredBlock::Block {
+                        block_type: BlockType::Value(_),
+                        body,
+                    } = inner
+                        // An empty `Vec`'s address is shared by every
+                        // empty `Vec`; it names no one block.
+                        && !body.is_empty()
+                    {
+                        out.insert(body.as_ptr() as usize);
+                    }
+                }
+            }
+            trap_label_value_blocks(arm, out);
+        }
+    }
+}
+
 /// The error-exit prefix of a value block: `i64.const <contract Err E>` as
 /// the FIRST instruction, a straight-line condition, `br_if 0`, `drop`.
 /// Returns `(index of the br_if, E)`. The constant sits under the condition
@@ -16598,6 +16867,11 @@ thread_local! {
     /// `SorobanExpr::Param` names, inlined helpers included (their own
     /// `params` are empty).
     static FUNCTION_PARAMS: RefCell<Vec<FnParam>> = const { RefCell::new(Vec::new()) };
+    /// The value blocks of the function being lifted whose label 1 (the
+    /// construct around them) only traps, by the address of their body:
+    /// a `br_if 1` out of one is a trap (see [`trap_label_value_blocks`]).
+    static TRAP_LABEL_VALUE_BLOCKS: RefCell<std::collections::HashSet<usize>> =
+        RefCell::new(std::collections::HashSet::new());
     /// The `Option<S>` bindings
     /// [`LiftContext::try_lower_enum_indexed_struct_read`] made in the
     /// function being lifted: binding → (struct, output cells).
@@ -36855,6 +37129,57 @@ mod tests {
     /// "TokA"/"TokB"), then one FUSED keyed getter per `variants` entry
     /// (func 9 + 2k) each followed by its constant-selector caller
     /// (func 10 + 2k), then the u32 sret helper / wrapper / caller.
+    #[test]
+    fn a_value_block_is_trap_labelled_only_when_its_label_traps() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::{BlockType, WasmInstr as WI, WasmType};
+        let value_block = || SB::Block {
+            block_type: BlockType::Value(WasmType::I64),
+            body: vec![SB::Instruction(WI::I64Const(0))],
+        };
+        let wrap = |inner: SB, after: SB| {
+            vec![
+                SB::Block {
+                    block_type: BlockType::Empty,
+                    body: vec![inner, SB::Instruction(WI::Return)],
+                },
+                after,
+            ]
+        };
+        let marked = |seq: &[SB]| {
+            let mut out = std::collections::HashSet::new();
+            trap_label_value_blocks(seq, &mut out);
+            out.len()
+        };
+        // `block { block (result i64) ..; return } unreachable`
+        assert_eq!(
+            marked(&wrap(value_block(), SB::Instruction(WI::Unreachable))),
+            1
+        );
+        assert_eq!(marked(&wrap(value_block(), SB::SafetyNetUnreachable)), 1);
+        // The label's continuation does something else: not a trap.
+        assert_eq!(marked(&wrap(value_block(), SB::Instruction(WI::Nop))), 0);
+        // `if { block (result i64) .. } unreachable`
+        let in_if = vec![
+            SB::IfElse {
+                block_type: BlockType::Empty,
+                then_body: vec![value_block()],
+                else_body: vec![],
+            },
+            SB::Instruction(WI::Unreachable),
+        ];
+        assert_eq!(marked(&in_if), 1);
+        // A loop's label is its start, not its end.
+        let in_loop = vec![
+            SB::Loop {
+                block_type: BlockType::Empty,
+                body: vec![value_block()],
+            },
+            SB::Instruction(WI::Unreachable),
+        ];
+        assert_eq!(marked(&in_loop), 0);
+    }
+
     fn proto_getter_module() -> (WasmModule, u32) {
         // (key expr for the get, success-arm tail after the tag check, extra
         // code run only on the success arm before the tag check)
