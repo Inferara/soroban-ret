@@ -53,12 +53,12 @@
     {
       "file": "blend-backstop-CAQQR5SW.wasm",
       "entity": "Blend Backstop",
-      "restoration_pct": 88.5,
+      "restoration_pct": 88.4,
       "spec_functions": 17,
       "fn_clean": 4,
       "fn_partial": 12,
       "fn_logic_lost": 1,
-      "artifacts_total": 72,
+      "artifacts_total": 74,
       "wasm_size": 30772,
       "error": null
     },
@@ -137,12 +137,12 @@
     {
       "file": "fxdao-liquidity-locking-pool-CDCART6W.wasm",
       "entity": "FxDAO Liquidity locking pool",
-      "restoration_pct": 88.7,
+      "restoration_pct": 87.4,
       "spec_functions": 12,
       "fn_clean": 1,
       "fn_partial": 11,
       "fn_logic_lost": 0,
-      "artifacts_total": 39,
+      "artifacts_total": 51,
       "wasm_size": 14499,
       "error": null
     },
@@ -245,12 +245,12 @@
     {
       "file": "soroswap-CAG5LRYQ.wasm",
       "entity": "Soroswap",
-      "restoration_pct": 86.8,
+      "restoration_pct": 86.3,
       "spec_functions": 20,
       "fn_clean": 7,
-      "fn_partial": 13,
-      "fn_logic_lost": 0,
-      "artifacts_total": 189,
+      "fn_partial": 12,
+      "fn_logic_lost": 1,
+      "artifacts_total": 190,
       "wasm_size": 34253,
       "error": null
     },

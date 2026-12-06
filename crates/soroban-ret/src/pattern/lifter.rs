@@ -9458,6 +9458,20 @@ impl<'a> LiftContext<'a> {
                         break;
                     }
 
+                    // `block (result t) { pre; if c { A; br 1 } rest }` is
+                    // `block (result t) { pre; if c (result t) { A } else
+                    // { rest } }`. Lifted as it stands, the `br` is no exit
+                    // and `rest` runs after `A` on every path (fxdao-llp's
+                    // `set_pool` read the stored pool where its getter found
+                    // none). Only with no other branch in `pre`, `A` or
+                    // `rest`, so nothing else needs relabelling.
+                    if let Some(rewritten) = early_exit_value_block(body, block_type) {
+                        cov_mark::hit!(value_block_early_exit_made_if_else);
+                        self.lift_structured(std::slice::from_ref(&rewritten));
+                        i += 1;
+                        continue;
+                    }
+
                     // Collect all BrIf(0) positions in the body
                     let brif_positions: Vec<usize> = body
                         .iter()
@@ -28197,7 +28211,14 @@ fn reconcile_branch_locals(
         }
 
         // Divergent — need phi, but only for meaningful values
+        // Without a phi the local still holds one of two values after the
+        // `if`, and which one is not known here: keeping the value from
+        // before the `if` is a guess (fxdao-llp's pool getter leaves the
+        // `Option` tag `2` there, the decoded flag in the found arm, and
+        // the caller's `tag == 2` guard folded to `true` and was dropped).
         if !is_meaningful_for_phi(a) && !is_meaningful_for_phi(b) {
+            cov_mark::hit!(unphied_branch_local_unknown);
+            parent_locals[idx] = StackVal::Unknown;
             continue;
         }
 
@@ -29197,6 +29218,75 @@ fn drop_unreachable_fail_tails(
         blocks.truncate(i + 1);
         return;
     }
+}
+
+/// The value block `block (result t) { pre; if c { A; br 1 } rest }` as
+/// `block (result t) { pre; if c (result t) { A } else { rest } }`, the same
+/// program: the `br` leaves the block with `A`'s value, and `rest` runs only
+/// when it is not taken. `None` unless that `if` is the only branch in the
+/// block: `pre`, `A` and `rest` branch nowhere, and the `if` has no `else`.
+fn early_exit_value_block(
+    body: &[super::structurize::StructuredBlock],
+    block_type: &crate::wasm::ir::BlockType,
+) -> Option<super::structurize::StructuredBlock> {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::{BlockType, WasmInstr};
+    if !matches!(block_type, BlockType::Value(_)) {
+        return None;
+    }
+    let k = body.iter().position(|b| matches!(b, SB::IfElse { .. }))?;
+    let SB::IfElse {
+        then_body,
+        else_body,
+        block_type: if_type,
+    } = &body[k]
+    else {
+        return None;
+    };
+    let (Some(SB::Instruction(WasmInstr::Br(1))), arm) = (then_body.last(), {
+        let n = then_body.len().saturating_sub(1);
+        &then_body[..n]
+    }) else {
+        return None;
+    };
+    let (pre, rest) = (&body[..k], &body[k + 1..]);
+    if !else_body.is_empty()
+        || matches!(if_type, BlockType::Value(_))
+        || rest.is_empty()
+        || branch_escapes(pre, 0)
+        || branch_escapes(arm, 0)
+        || branch_escapes(rest, 0)
+        || !calls_nothing(arm)
+        || !calls_nothing(rest)
+    {
+        return None;
+    }
+    let mut new_body = pre.to_vec();
+    new_body.push(SB::IfElse {
+        then_body: arm.to_vec(),
+        else_body: rest.to_vec(),
+        block_type: block_type.clone(),
+    });
+    Some(SB::Block {
+        body: new_body,
+        block_type: block_type.clone(),
+    })
+}
+
+/// True when nothing in `blocks`, at any depth, is a call.
+fn calls_nothing(blocks: &[super::structurize::StructuredBlock]) -> bool {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr;
+    blocks.iter().all(|b| match b {
+        SB::Instruction(WasmInstr::Call(_) | WasmInstr::CallIndirect { .. }) => false,
+        SB::Block { body, .. } | SB::Loop { body, .. } => calls_nothing(body),
+        SB::IfElse {
+            then_body,
+            else_body,
+            ..
+        } => calls_nothing(then_body) && calls_nothing(else_body),
+        _ => true,
+    })
 }
 
 /// Does any branch inside `blocks` target `depth` or a label outside it,
@@ -33487,6 +33577,99 @@ mod tests {
             ctx.lift_structured_loop(&arms(then_body, vec![SB::Instruction(WI::Br(1))]));
         }
         assert_eq!(ctx.locals[1], StackVal::Unknown);
+    }
+
+    /// After an `if` whose arms leave a local different, with no variable to
+    /// hold it, the local is unknown: not the value from before the `if`.
+    #[test]
+    fn an_unjoined_branch_local_is_unknown_after_the_if() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let mut ctx = LiftContext::new(
+            &wasm,
+            &reg,
+            &[],
+            &rt,
+            vec![StackVal::Unknown, StackVal::I32(2)],
+            0,
+        );
+        {
+            cov_mark::check!(unphied_branch_local_unknown);
+            ctx.lift_structured(&[
+                SB::Instruction(WI::LocalGet(0)),
+                SB::IfElse {
+                    block_type: BlockType::Empty,
+                    then_body: vec![
+                        SB::Instruction(WI::I32Const(1)),
+                        SB::Instruction(WI::LocalSet(1)),
+                    ],
+                    else_body: vec![],
+                },
+            ]);
+        }
+        assert_eq!(ctx.locals[1], StackVal::Unknown);
+    }
+
+    /// `block (result t) { pre; if c { A; br 1 } rest }` lifts as `if c { A }
+    /// else { rest }`: `rest` is not run after `A`. Not where an arm calls.
+    #[test]
+    fn a_value_block_left_early_from_an_if_is_an_if_else() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::{BlockType, WasmInstr as WI, WasmType};
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let block = |rest: Vec<SB>| {
+            let mut body = vec![
+                SB::Instruction(WI::LocalGet(0)),
+                SB::IfElse {
+                    block_type: BlockType::Empty,
+                    then_body: vec![
+                        SB::Instruction(WI::I32Const(5)),
+                        SB::Instruction(WI::I32Const(1)),
+                        SB::Instruction(WI::LocalSet(1)),
+                        SB::Instruction(WI::Br(1)),
+                    ],
+                    else_body: vec![],
+                },
+            ];
+            body.extend(rest);
+            SB::Block {
+                block_type: BlockType::Value(WasmType::I32),
+                body,
+            }
+        };
+        let rest = vec![
+            SB::Instruction(WI::I32Const(9)),
+            SB::Instruction(WI::I32Const(3)),
+            SB::Instruction(WI::LocalSet(1)),
+        ];
+        let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![StackVal::Unknown; 2], 0);
+        {
+            cov_mark::check!(value_block_early_exit_made_if_else);
+            ctx.lift_structured(&[block(rest.clone())]);
+        }
+        // `5` or `9`, `1` or `3`: neither is the value.
+        assert_eq!(ctx.stack, vec![StackVal::Unknown]);
+        assert_eq!(ctx.locals[1], StackVal::Unknown);
+
+        let SB::Block { body, block_type } = block(rest.clone()) else {
+            unreachable!()
+        };
+        assert!(early_exit_value_block(&body, &block_type).is_some());
+        let mut calling = rest;
+        calling.insert(0, SB::Instruction(WI::Call(0)));
+        let SB::Block { body, block_type } = block(calling) else {
+            unreachable!()
+        };
+        assert!(early_exit_value_block(&body, &block_type).is_none());
+        let SB::Block { body, .. } = block(vec![SB::Instruction(WI::I32Const(9))]) else {
+            unreachable!()
+        };
+        assert!(early_exit_value_block(&body, &BlockType::Empty).is_none());
     }
 
     /// Inside a loop body's `if` arm, `br 1` returns to the loop header: a
