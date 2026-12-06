@@ -13371,6 +13371,44 @@ impl<'a> LiftContext<'a> {
 
                     self.found_host_calls |= then_ctx.found_host_calls | else_ctx.found_host_calls;
 
+                    // The locals after the `if` are the ones of the arms that
+                    // reach its end: one such arm's value, the arms' common
+                    // value, or a hole where they differ. Read off the parent
+                    // instead, a write in an arm was lost (PR #141 review).
+                    let reaches_end = |stmts: &[SorobanStmt]| {
+                        !matches!(
+                            stmts.last(),
+                            Some(
+                                SorobanStmt::Break
+                                    | SorobanStmt::Continue
+                                    | SorobanStmt::Return(_)
+                                    | SorobanStmt::Expr(
+                                        SorobanExpr::Panic | SorobanExpr::PanicWithError(_)
+                                    )
+                            )
+                        )
+                    };
+                    let arms: Vec<&[StackVal]> = [
+                        (reaches_end(&then_stmts), &then_ctx.locals),
+                        (reaches_end(&else_stmts), &else_ctx.locals),
+                    ]
+                    .into_iter()
+                    .filter_map(|(reaches, locals)| reaches.then_some(locals.as_slice()))
+                    .collect();
+                    for (i, local) in self.locals.iter_mut().enumerate() {
+                        let mut values = arms.iter().filter_map(|arm| arm.get(i));
+                        let Some(first) = values.next() else { continue };
+                        let merged = if values.all(|v| v == first) {
+                            first.clone()
+                        } else {
+                            StackVal::Unknown
+                        };
+                        if merged != *local {
+                            cov_mark::hit!(loop_if_arm_locals_merged);
+                            *local = merged;
+                        }
+                    }
+
                     if !then_stmts.is_empty() || !else_stmts.is_empty() {
                         self.stmts.push(SorobanStmt::If {
                             condition,
@@ -33377,6 +33415,50 @@ mod tests {
             ctx.frame_slots.borrow().get(&(0, 12)),
             Some(&StackVal::Param("b".to_string()))
         );
+    }
+
+    /// After an `if` in a loop body, a local holds what the arms that reach
+    /// the `if`'s end wrote (PR #141 review): `if c { continue } else { x = 7
+    /// }` leaves `x == 7`, and arms that write different values leave a hole.
+    #[test]
+    fn a_loop_if_keeps_the_writes_of_the_arms_that_reach_its_end() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let arms = |then_body: Vec<SB>, else_body: Vec<SB>| {
+            vec![
+                SB::Instruction(WI::LocalGet(0)),
+                SB::IfElse {
+                    block_type: BlockType::Empty,
+                    then_body,
+                    else_body,
+                },
+            ]
+        };
+        let set = |v: i32| {
+            vec![
+                SB::Instruction(WI::I32Const(v)),
+                SB::Instruction(WI::LocalSet(1)),
+            ]
+        };
+        let locals = vec![StackVal::Unknown, StackVal::I32(0)];
+
+        let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, locals.clone(), 0);
+        {
+            cov_mark::check!(loop_if_arm_locals_merged);
+            ctx.lift_structured_loop(&arms(vec![SB::Instruction(WI::Br(1))], set(7)));
+        }
+        assert_eq!(ctx.locals[1], StackVal::I32(7));
+
+        let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, locals.clone(), 0);
+        ctx.lift_structured_loop(&arms(set(7), set(8)));
+        assert_eq!(ctx.locals[1], StackVal::Unknown);
+
+        let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, locals, 0);
+        ctx.lift_structured_loop(&arms(set(7), vec![]));
+        assert_eq!(ctx.locals[1], StackVal::Unknown);
     }
 
     /// Inside a loop body's `if` arm, `br 1` returns to the loop header: a

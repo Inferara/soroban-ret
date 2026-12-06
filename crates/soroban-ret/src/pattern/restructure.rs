@@ -909,9 +909,6 @@ fn rewrite_region(
     emit_tree(&b.nodes, entry)
 }
 
-/// Labels past a loop that a branch in a rewritten loop-body block may name.
-const LOOP_OUTER_LABELS: u32 = 32;
-
 /// Rewrite a plain `block` in a loop body that a branch leaves into an exact
 /// branch-free tree to put in its place (issue #139). The loop lifter maps
 /// a branch by how many labels it crosses to the loop header: inside a
@@ -924,7 +921,15 @@ pub fn rewrite_loop_block(
     body: &[StructuredBlock],
     arm_depth: u32,
 ) -> Result<Vec<StructuredBlock>, Refusal> {
-    let mut outer: Vec<Outer> = (0..LOOP_OUTER_LABELS)
+    // As many labels past the loop as the block's branches name (PR #141
+    // review: a fixed count let a farther branch index past the stack).
+    let mut escapes = Vec::new();
+    loop_escapes(body, 0, &mut escapes);
+    let past_loop = escapes
+        .iter()
+        .max()
+        .map_or(0, |&j| j.saturating_sub(arm_depth));
+    let mut outer: Vec<Outer> = (0..past_loop)
         .rev()
         .map(|j| Outer::Jump(arm_depth + 1 + j))
         .collect();
@@ -2088,6 +2093,39 @@ mod tests {
                 .sum()
         }
         assert_eq!(calls(&tree), 1, "{tree:#?}");
+    }
+
+    /// A branch past the loop by more labels than any fixed allowance is
+    /// counted from the block's own branches (PR #141 review): the rewrite
+    /// keeps it as a `br` that far out, and never indexes past the labels.
+    #[test]
+    fn a_far_branch_out_of_a_loop_block_is_kept() {
+        let lp = Loop {
+            block_type: BlockType::Empty,
+        };
+        let code = [
+            lp,
+            blk(),
+            LocalGet(0),
+            BrIf(40),
+            LocalGet(1),
+            BrIf(1),
+            Call(5),
+            End,
+            End,
+        ];
+        let body = loop_block_body(&code);
+        assert!(block_continues_loop(&body, 0));
+        let tree = rewrite_loop_block(&body, 0).expect("rewritten");
+        let mut brs = Vec::new();
+        branches(&tree, 0, &mut brs);
+        // `br_if 40` from the block is 39 labels past the loop's; from
+        // inside the tree's `if`s, `k - nest` names the same label.
+        assert!(
+            brs.iter().any(|(k, nest)| k - nest == 39),
+            "{brs:?} {tree:#?}"
+        );
+        assert!(brs.iter().any(|(k, nest)| k == nest), "{brs:?} {tree:#?}");
     }
 
     /// A block that only leaves forward (to its own end) is not a

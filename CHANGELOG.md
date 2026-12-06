@@ -30,8 +30,11 @@ already had), and lightecho. lightecho's `remove_assets` was already wrong:
 a `return` in its loop body is dropped and the exit path's storage write is
 spliced in (issue #140). It used to render an unconditional
 `set("assets", Vec::new())` before the filter, and now renders only its
-reads. Overall restoration holds at 88.5. band falls 84.8 → 84.1, since
-its loops are now visible with their holes. lightecho rises 93.9 → 94.2
+reads. A loop-body `if` now passes on the local writes of the arms that
+reach its end, as one arm's value or the arms' common value, or as a hole
+where they differ. Before, it dropped them, so code after it read stale
+values. Overall restoration falls 88.5 → 88.4. band falls 84.8 → 83.4,
+since its loops are now visible with their holes. lightecho rises 93.9 → 94.2
 only because `remove_assets` lost code. Equivalence holds at 0 divergences.
 Corpus hard errors rise 284 → 287. band gains three `Option<Address>`
 mismatches where the loop's element read (`Vec::get`) is used as an
