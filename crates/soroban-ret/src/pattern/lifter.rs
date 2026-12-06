@@ -25975,6 +25975,45 @@ fn detect_memory_copy_loop(
     }
     let counter_local = counter_local?;
     let limit = limit?;
+    // A continue test is one only when it is the whole loop: the comparison
+    // opens an `if` whose arm holds the copy and nothing else follows. Any
+    // other use of `i != LIMIT` (a `br_if` out of the loop, say) can leave
+    // without copying, and modelling the copy would make up the words.
+    if continue_test {
+        use super::structurize::StructuredBlock as SB;
+        let [
+            SB::Instruction(WasmInstr::LocalGet(cnt)),
+            SB::Instruction(WasmInstr::I32Const(_)),
+            SB::Instruction(WasmInstr::I32Ne),
+            SB::IfElse {
+                then_body,
+                else_body,
+                ..
+            },
+        ] = body
+        else {
+            return None;
+        };
+        let mut arm = Vec::new();
+        collect_instrs(then_body, &mut arm);
+        if *cnt != counter_local
+            || !else_body.is_empty()
+            || !arm.iter().any(|i| matches!(i, WasmInstr::I64Store(_)))
+            || !matches!(arm.last(), Some(WasmInstr::Br(1)))
+            || arm
+                .iter()
+                .filter(|i| {
+                    matches!(
+                        i,
+                        WasmInstr::Br(_) | WasmInstr::BrIf(_) | WasmInstr::BrTable { .. }
+                    )
+                })
+                .count()
+                != 1
+        {
+            return None;
+        }
+    }
 
     // Find the step: `local.get COUNTER; i32.const STEP; i32.add; local.set COUNTER`
     let mut step = None;
@@ -33016,7 +33055,7 @@ mod tests {
             SB::Instruction(WI::I32Ne),
             SB::IfElse {
                 block_type: BlockType::Empty,
-                then_body: copy.into_iter().map(SB::Instruction).collect(),
+                then_body: copy.iter().cloned().map(SB::Instruction).collect(),
                 else_body: Vec::new(),
             },
         ];
@@ -33025,6 +33064,35 @@ mod tests {
         assert_eq!((info.base_local, info.counter_local), (0, 1));
         assert_eq!((info.limit, info.step), (24, 8));
         assert!(info.continue_test);
+
+        // `i != 24; br_if 1` leaves the loop at once when entered at 0: no
+        // word is copied, so there is no copy to model.
+        let exits = [
+            SB::Instruction(WI::LocalGet(1)),
+            SB::Instruction(WI::I32Const(24)),
+            SB::Instruction(WI::I32Ne),
+            SB::Instruction(WI::BrIf(1)),
+        ]
+        .into_iter()
+        .chain(copy.iter().cloned().map(SB::Instruction))
+        .collect::<Vec<_>>();
+        assert!(detect_memory_copy_loop(&exits).is_none());
+        // The comparison guards an `if` that copies and then leaves too.
+        let leaves = [
+            SB::Instruction(WI::LocalGet(1)),
+            SB::Instruction(WI::I32Const(24)),
+            SB::Instruction(WI::I32Ne),
+            SB::IfElse {
+                block_type: BlockType::Empty,
+                then_body: [WI::Br(2)]
+                    .into_iter()
+                    .chain(copy.iter().cloned())
+                    .map(SB::Instruction)
+                    .collect(),
+                else_body: Vec::new(),
+            },
+        ];
+        assert!(detect_memory_copy_loop(&leaves).is_none());
     }
 
     #[test]
