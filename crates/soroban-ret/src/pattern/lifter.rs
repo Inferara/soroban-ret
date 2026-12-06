@@ -10707,18 +10707,27 @@ impl<'a> LiftContext<'a> {
                     // instruction that consumes the result (a store, say)
                     // would read a stale value as its own.
                     let mut pushed_unknown = false;
+                    let parent = self.stack.len();
+                    let arm_value = |arm: &[StackVal]| {
+                        (arm.len() == parent + 1 && arm[..parent] == self.stack[..])
+                            .then(|| arm[parent].clone())
+                    };
                     if matches!(block_type, crate::wasm::ir::BlockType::Value(_))
-                        && !then_terminates
-                        && !else_terminates
-                        && then_ctx.stack.len() == self.stack.len() + 1
-                        && else_ctx.stack.len() == self.stack.len() + 1
-                        && then_ctx.stack[..self.stack.len()] == self.stack[..]
-                        && else_ctx.stack[..self.stack.len()] == self.stack[..]
+                        && !(then_terminates && else_terminates)
                     {
-                        if let Some(joined) = self.join_if_result_values(
-                            then_ctx.stack.last().unwrap(),
-                            else_ctx.stack.last().unwrap(),
-                        ) {
+                        // Only two arms that both reach the join can be
+                        // joined. A lifted `if` (an exact one carries no
+                        // result type) cannot tell a trap its lift left in an
+                        // arm from a real one, so a value with a trapping arm
+                        // is unknown, never missing.
+                        let joined = match (arm_value(&then_ctx.stack), arm_value(&else_ctx.stack))
+                        {
+                            (Some(t), Some(e)) if !then_terminates && !else_terminates => {
+                                self.join_if_result_values(&t, &e)
+                            }
+                            _ => None,
+                        };
+                        if let Some(joined) = joined {
                             cov_mark::hit!(if_result_value_joined);
                             self.stack.push(joined);
                         } else {
@@ -33238,6 +33247,51 @@ mod tests {
             ctx.frame_slots.borrow().get(&(0, 12)),
             Some(&StackVal::Param("b".to_string()))
         );
+    }
+
+    /// A value-producing `if` always leaves one value: with nothing pushed,
+    /// the store that consumes it reads its address as the value (issue #80,
+    /// fxdao's deposit getter).
+    #[test]
+    fn an_if_value_always_takes_its_stack_slot() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::{BlockType, WasmInstr as WI, WasmType};
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let lift = |then_body: Vec<SB>, else_body: Vec<SB>| {
+            let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![StackVal::Unknown; 2], 0);
+            ctx.lift_structured(&[
+                SB::Instruction(WI::I32Const(64)),
+                SB::Instruction(WI::LocalGet(0)),
+                SB::IfElse {
+                    block_type: BlockType::Value(WasmType::I64),
+                    then_body,
+                    else_body,
+                },
+            ]);
+            ctx.stack
+        };
+        // `if (result i64) unreachable else i64.const 7 end`: a lifted (not
+        // exact) `if` cannot tell a trap its lift left from a real one, so
+        // the value is unknown, never missing.
+        {
+            cov_mark::check!(if_result_value_unknown);
+            assert_eq!(
+                lift(
+                    vec![SB::Instruction(WI::Unreachable)],
+                    vec![SB::Instruction(WI::I64Const(7))]
+                ),
+                vec![StackVal::I32(64), StackVal::Unknown]
+            );
+        }
+        // Two arms that both fall through: one value, joined or unknown.
+        let both = lift(
+            vec![SB::Instruction(WI::I64Const(7))],
+            vec![SB::Instruction(WI::LocalGet(1))],
+        );
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0], StackVal::I32(64));
     }
 
     #[test]
