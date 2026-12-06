@@ -5778,6 +5778,9 @@ impl<'a> LiftContext<'a> {
     fn lift_instruction(&mut self, instr: &crate::wasm::ir::WasmInstr) {
         self.check_call_stores();
         use crate::wasm::ir::WasmInstr;
+        if matches!(instr, WasmInstr::Call(_) | WasmInstr::CallIndirect(_)) {
+            CALLS_LIFTED.with(|c| c.set(c.get() + 1));
+        }
 
         match instr {
             // Constants
@@ -10728,7 +10731,7 @@ impl<'a> LiftContext<'a> {
                         self.locals[l] = StackVal::Select {
                             cond: Box::new(cond_val.clone()),
                             then_val: Box::new(v.clone()),
-                            else_val: Box::new(StackVal::Niche(k)),
+                            else_val: Box::new(StackVal::Niche(k, CALLS_LIFTED.with(|c| c.get()))),
                         };
                     }
 
@@ -17802,6 +17805,9 @@ thread_local! {
     /// the address of their `then_body` (see [`niche_proof_arms`]).
     static NICHE_PROOF_ARMS: RefCell<HashMap<usize, (u32, i32)>> =
         RefCell::new(HashMap::new());
+    /// How many `call`s have been lifted, host and local alike: anything
+    /// that can change storage is one. See [`StackVal::Niche`].
+    static CALLS_LIFTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The `Option<S>` bindings
     /// [`LiftContext::try_lower_enum_indexed_struct_read`] made in the
     /// function being lifted: binding → (struct, output cells).
@@ -27643,8 +27649,11 @@ enum StackVal {
     /// `then_val` is proven not to be `k`: an `Option` niche tag, `k` where
     /// the value is absent and the value's own byte where it is present
     /// (see [`niche_proof_arms`]). Testing the select against `k` reads
-    /// back its condition.
-    Niche(i32),
+    /// back its condition, which is an expression (a `has(key)`) and is
+    /// read again where the test is: only while no call has been lifted
+    /// since the tag was made (the second field, a [`CALLS_LIFTED`] count),
+    /// so nothing can have changed what it reads.
+    Niche(i32, u64),
     /// Unknown/untracked value
     Unknown,
 }
@@ -31095,11 +31104,13 @@ fn expr_has_effect(expr: &SorobanExpr) -> bool {
 /// as a select (`guarded_result_code_selected`) is tested this way by its
 /// caller: `select(c, 4, 7) != 7` is `c`.
 fn fold_constant_select_compare(a: &StackVal, b: &StackVal, ne: bool) -> Option<StackVal> {
-    // `select(c, v, niche k) == k` is `!c`: `v` is proven not `k`.
+    // `select(c, v, niche k) == k` is `!c`: `v` is proven not `k`, and no
+    // call since the tag was made can have changed what `c` reads.
     for (sel, other) in [(a, b), (b, a)] {
         if let StackVal::Select { cond, else_val, .. } = sel
-            && let StackVal::Niche(k) = **else_val
+            && let StackVal::Niche(k, made_at) = **else_val
             && as_i32_const(other) == Some(k)
+            && CALLS_LIFTED.with(|c| c.get()) == made_at
         {
             cov_mark::hit!(niche_tag_compare_folded);
             return Some(if ne {
@@ -31546,7 +31557,7 @@ fn stack_val_to_expr_inner(
     visiting: &mut Vec<(u32, i32)>,
 ) -> SorobanExpr {
     match val {
-        StackVal::I32(v) | StackVal::Niche(v) => SorobanExpr::I32Literal(*v),
+        StackVal::I32(v) | StackVal::Niche(v, _) => SorobanExpr::I32Literal(*v),
         StackVal::I64(v) => try_decode_val(*v, registry),
         StackVal::Param(name) => SorobanExpr::Param(name.clone()),
         StackVal::WasmParam(idx) => SorobanExpr::Local(*idx),
@@ -33814,6 +33825,18 @@ mod tests {
         // The trap tests another value: `t` may still be `2` past it.
         let other = lift(&seq(3));
         assert_ne!(other, StackVal::Eqz(Box::new(StackVal::Param("c".into()))));
+        // A call between the tag and its test may change what `c` reads.
+        let sel = |made_at| StackVal::Select {
+            cond: Box::new(StackVal::Param("c".into())),
+            then_val: Box::new(StackVal::Unknown),
+            else_val: Box::new(StackVal::Niche(2, made_at)),
+        };
+        let now = CALLS_LIFTED.with(|c| c.get());
+        assert!(fold_constant_select_compare(&sel(now), &StackVal::I32(2), false).is_some());
+        assert!(
+            fold_constant_select_compare(&sel(now.wrapping_sub(1)), &StackVal::I32(2), false)
+                .is_none()
+        );
         // No trap after the block: the `br_if` is no proof.
         let mut no_trap = seq(2);
         no_trap.pop();

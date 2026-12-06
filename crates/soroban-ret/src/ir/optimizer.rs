@@ -2724,8 +2724,10 @@ fn expr_contains_param(expr: &SorobanExpr) -> bool {
 /// missing (fxdao-llp's `set_pool` makes a new pool), so the discarded read
 /// in the first arm must not become an unwrap that traps there when
 /// [`fold_has_get_pattern`] hoists it. Its unwrap is dropped (the read is
-/// discarded, so nothing reads the value). Run before optimizing, while the
-/// second test is still there; recurses into nested statement lists.
+/// discarded, so nothing reads the value) where the read is the arm's first
+/// statement, so nothing can have removed `k` since `has(k)` held. Run
+/// before optimizing, while the second test is still there; recurses into
+/// nested statement lists.
 pub fn unwrap_reads_only_where_missing_traps(mut stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
     fn has_key(cond: &SorobanExpr) -> Option<&SorobanExpr> {
         match cond {
@@ -2751,26 +2753,25 @@ pub fn unwrap_reads_only_where_missing_traps(mut stmts: Vec<SorobanStmt>) -> Vec
             }),
             _ => None,
         };
+        // Only the arm's first statement: right after `has(k)` held, the
+        // read cannot miss, so its unwrap never traps where it stands. A
+        // later read may follow a `remove(k)` and must keep its trap.
         if let (
             Some(SorobanExpr::StorageHas { storage_type, key }),
             SorobanStmt::If { then_body, .. },
         ) = (retested, &mut stmts[i])
+            && let Some(SorobanStmt::Expr(SorobanExpr::StorageGet {
+                storage_type: st,
+                key: k,
+                unwrap,
+                on_missing: None,
+            })) = then_body.first_mut()
+            && *st == storage_type
+            && *k == key
+            && *unwrap
         {
-            for s in then_body.iter_mut() {
-                if let SorobanStmt::Expr(SorobanExpr::StorageGet {
-                    storage_type: st,
-                    key: k,
-                    unwrap,
-                    on_missing: None,
-                }) = s
-                    && *st == storage_type
-                    && *k == key
-                    && *unwrap
-                {
-                    cov_mark::hit!(has_read_unwrap_dropped_for_retest);
-                    *unwrap = false;
-                }
-            }
+            cov_mark::hit!(has_read_unwrap_dropped_for_retest);
+            *unwrap = false;
         }
     }
     stmts
@@ -8892,11 +8893,12 @@ mod tests {
             storage_type: StorageType::Persistent,
             key: key(),
         };
-        let retest = SorobanStmt::If {
+        let retest_again = || SorobanStmt::If {
             condition: SorobanExpr::Not(Box::new(has())),
             then_body: vec![],
             else_body: vec![SorobanStmt::Expr(SorobanExpr::U32Literal(0))],
         };
+        let retest = retest_again();
         let marked = {
             cov_mark::check!(has_read_unwrap_dropped_for_retest);
             unwrap_reads_only_where_missing_traps(vec![get.clone(), retest])
@@ -8905,6 +8907,30 @@ mod tests {
             panic!("not an if: {marked:?}");
         };
         assert!(!unwrapped(then_body));
+        // A read after a `remove(k)` in the arm keeps its trap.
+        let SorobanStmt::If {
+            condition,
+            then_body,
+            ..
+        } = get.clone()
+        else {
+            unreachable!()
+        };
+        let mut removed_first = vec![SorobanStmt::Expr(SorobanExpr::StorageRemove {
+            storage_type: StorageType::Persistent,
+            key: key(),
+        })];
+        removed_first.extend(then_body);
+        let after_remove = SorobanStmt::If {
+            condition,
+            then_body: removed_first,
+            else_body: vec![],
+        };
+        let kept = unwrap_reads_only_where_missing_traps(vec![after_remove, retest_again()]);
+        let SorobanStmt::If { then_body, .. } = &kept[0] else {
+            panic!("not an if: {kept:?}");
+        };
+        assert!(unwrapped(&then_body[1..]));
         let alone = unwrap_reads_only_where_missing_traps(vec![get.clone()]);
         let SorobanStmt::If { then_body, .. } = &alone[0] else {
             panic!("not an if: {alone:?}");
