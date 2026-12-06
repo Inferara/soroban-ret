@@ -4936,15 +4936,16 @@ impl<'a> LiftContext<'a> {
         let SorobanExpr::SretResult(call) = &**status else {
             return None;
         };
-        // Every marker of an equal call carries the same proof.
+        // One call only: a second marker of an equal call is another call,
+        // whose result may differ (a transfer changes state), and nothing
+        // here tells the two apart. Its test, and this one, stay as they are.
         let ok = {
             let proofs = self.try_call_ok_statuses.borrow();
-            let mut agreed = proofs
-                .iter()
-                .filter(|(c, _)| c == &**call)
-                .map(|(_, ok)| *ok);
-            let first = agreed.next()??;
-            agreed.all(|ok| ok == Some(first)).then_some(first)?
+            let mut equal = proofs.iter().filter(|(c, _)| c == &**call);
+            let (Some((_, ok)), None) = (equal.next(), equal.next()) else {
+                return None;
+            };
+            (*ok)?
         };
         if as_i32_const(other) != Some(ok) {
             return None;
@@ -4960,7 +4961,16 @@ impl<'a> LiftContext<'a> {
                 },
             )));
         }
-        if !matches!(self.stmts.last(), Some(SorobanStmt::Expr(e)) if e == &**call) {
+        let made_here = self
+            .stmts
+            .iter()
+            .filter(|s| {
+                matches!(s, SorobanStmt::Expr(e) | SorobanStmt::Let { value: e, .. } if e == &**call)
+            })
+            .count();
+        if made_here != 1
+            || !matches!(self.stmts.last(), Some(SorobanStmt::Expr(e)) if e == &**call)
+        {
             return None;
         }
         let var_idx = {
@@ -34496,10 +34506,10 @@ mod tests {
         assert!(matches!(&ctx.stmts[0], SorobanStmt::Let { value, .. } if *value == call));
     }
 
-    /// Two helpers making an equal call, one proving its status and one not:
-    /// neither test is rewritten.
+    /// Two helpers making an equal call are two calls, whose results may
+    /// differ: neither test is rewritten, whatever the helpers prove.
     #[test]
-    fn equal_try_calls_with_disagreeing_proofs_are_left_alone() {
+    fn equal_try_calls_are_left_alone() {
         let wasm = empty_lift_module();
         let reg = empty_registry();
         let rt = None;
@@ -34519,6 +34529,24 @@ mod tests {
         assert!(
             ctx.try_call_status_test(&marker, &StackVal::I32(2), true)
                 .is_none()
+        );
+        // Both proven alike: still two calls.
+        ctx.try_call_ok_statuses.borrow_mut()[1].1 = Some(2);
+        assert!(
+            ctx.try_call_status_test(&marker, &StackVal::I32(2), true)
+                .is_none()
+        );
+        // One marker, but the call is made twice here.
+        ctx.try_call_ok_statuses.borrow_mut().truncate(1);
+        ctx.stmts.insert(0, SorobanStmt::Expr(call.clone()));
+        assert!(
+            ctx.try_call_status_test(&marker, &StackVal::I32(2), true)
+                .is_none()
+        );
+        ctx.stmts.remove(0);
+        assert!(
+            ctx.try_call_status_test(&marker, &StackVal::I32(2), true)
+                .is_some()
         );
     }
 
