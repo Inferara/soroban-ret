@@ -1,16 +1,16 @@
 {
   "corpus": "benchmark-data/mainnet",
-  "overall_restoration": 88.1,
+  "overall_restoration": 88.0,
   "contracts": [
     {
       "file": "aqua-amm-CBQDHNBF.wasm",
       "entity": "Aqua AMM",
-      "restoration_pct": 91.1,
+      "restoration_pct": 91.0,
       "spec_functions": 75,
       "fn_clean": 19,
       "fn_partial": 55,
       "fn_logic_lost": 1,
-      "artifacts_total": 408,
+      "artifacts_total": 411,
       "wasm_size": 44514,
       "error": null
     },
@@ -29,24 +29,24 @@
     {
       "file": "arb-bot-contract-CCBVCCNP.wasm",
       "entity": "ARB Bot Contract",
-      "restoration_pct": 97.3,
+      "restoration_pct": 95.8,
       "spec_functions": 5,
       "fn_clean": 4,
       "fn_partial": 1,
       "fn_logic_lost": 0,
-      "artifacts_total": 15,
+      "artifacts_total": 19,
       "wasm_size": 7083,
       "error": null
     },
     {
       "file": "band-protocol-CCQXWMZV.wasm",
       "entity": "Band Protocol",
-      "restoration_pct": 86.3,
+      "restoration_pct": 85.1,
       "spec_functions": 15,
       "fn_clean": 4,
       "fn_partial": 10,
       "fn_logic_lost": 1,
-      "artifacts_total": 99,
+      "artifacts_total": 107,
       "wasm_size": 13616,
       "error": null
     },
@@ -65,12 +65,12 @@
     {
       "file": "blend-emitter-CCOQM6S7.wasm",
       "entity": "Blend Emitter",
-      "restoration_pct": 91.7,
+      "restoration_pct": 91.4,
       "spec_functions": 9,
       "fn_clean": 2,
       "fn_partial": 6,
       "fn_logic_lost": 1,
-      "artifacts_total": 67,
+      "artifacts_total": 68,
       "wasm_size": 10448,
       "error": null
     },
@@ -137,12 +137,12 @@
     {
       "file": "fxdao-liquidity-locking-pool-CDCART6W.wasm",
       "entity": "FxDAO Liquidity locking pool",
-      "restoration_pct": 89.8,
+      "restoration_pct": 89.2,
       "spec_functions": 12,
       "fn_clean": 1,
       "fn_partial": 11,
       "fn_logic_lost": 0,
-      "artifacts_total": 34,
+      "artifacts_total": 38,
       "wasm_size": 14499,
       "error": null
     },
@@ -173,12 +173,12 @@
     {
       "file": "lightecho-CDOR3QD2.wasm",
       "entity": "Lightecho",
-      "restoration_pct": 94.4,
+      "restoration_pct": 93.9,
       "spec_functions": 23,
       "fn_clean": 18,
       "fn_partial": 5,
       "fn_logic_lost": 0,
-      "artifacts_total": 74,
+      "artifacts_total": 76,
       "wasm_size": 15293,
       "error": null
     },
@@ -202,7 +202,7 @@
       "fn_clean": 11,
       "fn_partial": 10,
       "fn_logic_lost": 2,
-      "artifacts_total": 86,
+      "artifacts_total": 87,
       "wasm_size": 19418,
       "error": null
     },
@@ -214,7 +214,7 @@
       "fn_clean": 11,
       "fn_partial": 10,
       "fn_logic_lost": 2,
-      "artifacts_total": 86,
+      "artifacts_total": 87,
       "wasm_size": 19418,
       "error": null
     },

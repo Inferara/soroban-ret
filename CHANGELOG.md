@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a loop index read at its entry value is a hole (issue #80)
+
+A loop body is lifted once, starting from the locals' values on entry. A
+local the body writes holds that value only on the first pass, but a read of
+it before the body's write was rendered as the entry value. The index of a
+`Vec` walk became the literal `0`: fxdao's `migrate_deposits` rendered
+`depositors.get(0)` for every depositor, and band's `relay` read
+`symbol_rates.get(0)` on every pass. It compiled nowhere only because an
+`.unwrap()` was missing; with one, every pass would have read element 0.
+
+Each loop body now knows which locals it writes (other than recovered
+loop-carried variables) and their entry values. When a `vec_get`'s index is
+pushed by plain register arithmetic (`local.get L`, its `U32Val` encoding
+`(L << 32) | 4`, `L ± K`), and it reads such a local that still holds its
+entry value, the index is `todo!()`. In a nested loop, a local both loops
+write is checked against what it held when the inner loop was entered, so an
+outer body that resets the index before an inner walk is caught too. Nothing
+else in the loop changes:
+poisoning every loop-written local broke the SDK's own fill and
+symbol-building loops, which have no host call.
+
+Rendered `.get(0)` indexes that become holes: arb-bot 4, band 8,
+fxdao-liquidity-locking-pool 4, lightecho 2, reflector 1 each, aqua-amm 3
+(the swap-chain walk), blend-emitter 1 (a read used in several places
+renders at each). Corpus hard errors stay 222, and no
+contract's count moves. Restoration drops where a
+fabricated `0` became a hole: arb-bot 97.3 → 95.8, band 86.3 → 85.1,
+fxdao-liquidity-locking-pool 89.8 → 89.2, lightecho 94.4 → 93.9, aqua-amm
+91.1 → 91.0, blend-emitter 91.7 → 91.4, overall 88.1 → 88.0.
+
 ### Fixed — soroswap factory's `fees_enabled` returns its stored flag (issue #80)
 
 `fees_enabled` rendered a discarded read and a `todo!()` return. Its value

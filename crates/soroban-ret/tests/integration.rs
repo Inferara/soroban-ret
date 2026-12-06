@@ -2427,6 +2427,35 @@ fn soroswap_factory_keeps_not_initialized_error_paths() {
     );
 }
 
+/// Issue #80: a loop body is lifted once, so a read of a local the body
+/// writes, before the write, holds its entry value on the first pass only.
+/// fxdao's `migrate_deposits` walks `depositors` with a `U32Val` index that
+/// is `4` (`U32Val(0)`) on entry, and band's `relay` walks `symbol_rates` with
+/// a raw counter: every pass rendered element 0. The index is a hole now.
+#[test]
+fn a_loop_index_read_at_its_entry_value_is_a_hole() {
+    let wasm = include_bytes!(
+        "../../../benchmark-data/mainnet/fxdao-liquidity-locking-pool-CDCART6W.wasm"
+    );
+    let src = decompile(wasm).expect("fxdao liquidity pool should decompile");
+    assert_in_fn(
+        &src,
+        "pub fn migrate_deposits",
+        &["depositors.get(todo!(\"unknown value\"))"],
+    );
+    assert!(
+        !src.contains("depositors.get(0)"),
+        "a loop index read as its entry value:\n{src}"
+    );
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/band-protocol-CCQXWMZV.wasm");
+    let src = decompile(wasm).expect("band should decompile");
+    assert!(
+        !src.contains("symbol_rates.get(0)"),
+        "a loop index read as its entry value:\n{src}"
+    );
+    assert!(src.contains("symbol_rates.get(todo!(\"unknown value\"))"));
+}
+
 /// Issue #80: soroswap factory's `fees_enabled` returns its stored flag.
 /// Its value block carries `false` out when the flag was never stored, then
 /// returns the SDK's `bool` decode of the read, whose non-`bool` case leaves

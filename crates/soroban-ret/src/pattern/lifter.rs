@@ -841,6 +841,11 @@ struct LiftContext<'a> {
     /// The WASM function whose body this context lifts (the callee, in an
     /// inlined call), when known. Child contexts lift the same body.
     func_index: Option<u32>,
+    /// Inside a loop body: the locals the body writes (other than recovered
+    /// loop-carried variables) with the value they held on entry. A read of
+    /// one that still holds it sees the previous pass's value on every pass
+    /// but the first (see [`LiftContext::loop_entry_index_hole`]).
+    loop_entry_locals: Rc<HashMap<u32, StackVal>>,
 }
 
 /// The operand of an unsigned order compare proven to be a raw `u32`
@@ -908,6 +913,7 @@ impl<'a> LiftContext<'a> {
             raw_param_compare: None,
             bool_param_locals: Rc::new(Vec::new()),
             func_index: None,
+            loop_entry_locals: Rc::new(HashMap::new()),
         }
     }
 
@@ -956,6 +962,7 @@ impl<'a> LiftContext<'a> {
             raw_param_compare: None,
             bool_param_locals: Rc::clone(&self.bool_param_locals),
             func_index: self.func_index,
+            loop_entry_locals: Rc::clone(&self.loop_entry_locals),
         }
     }
 
@@ -9142,6 +9149,7 @@ impl<'a> LiftContext<'a> {
                     self.raw_param_compare = self.raw_param_operand(blocks, i, instr);
                     self.lift_instruction(instr);
                     self.raw_param_compare = None;
+                    self.loop_entry_index_hole(blocks, i, instr);
                 }
                 StructuredBlock::Block { body, block_type } => {
                     // A loop the restructure pass kept whole (issue #73).
@@ -9957,6 +9965,7 @@ impl<'a> LiftContext<'a> {
                     let loop_pre_wpos = self.slot_write_log.borrow().len();
                     let loop_pre_stores = self.memory_stores.len();
                     let mut loop_ctx = self.child_context();
+                    loop_ctx.loop_entry_locals = Rc::new(self.loop_entry_values(body, &carried));
                     loop_ctx.loop_carried_locals = carried;
                     loop_ctx.loop_depth += 1;
                     loop_ctx.relay_index = relay_index;
@@ -10648,15 +10657,125 @@ impl<'a> LiftContext<'a> {
         self.settle_value_block_join(&mut pending_join);
     }
 
-    /// A value block (`block (result T) … end`) that is also left by a branch
-    /// has a path-dependent result: each exit carries its own value. The
-    /// sequential lift walks every path in order and keeps only the last value
-    /// it saw — for a status helper (`if ok { …; 401; br } else { err }`) that
-    /// is a *constant from one path*, which then folds the caller's
-    /// `if status == 401 { … }` away and deletes real code (unknown-oracle
-    /// `set_admin`: the admin write vanished and the function returned
-    /// `Ok(())` unconditionally). A constant left by such a block is therefore
-    /// replaced by an unknown; a non-constant result is left as lifted.
+    /// The value on entry of each local `body` writes, other than the
+    /// loop-carried variables (`carried`), with the enclosing loops' entries
+    /// kept for the locals this loop does not write (see
+    /// [`Self::loop_entry_locals`]).
+    fn loop_entry_values(
+        &self,
+        body: &[super::structurize::StructuredBlock],
+        carried: &[u32],
+    ) -> HashMap<u32, StackVal> {
+        let mut out = (*self.loop_entry_locals).clone();
+        let mut instrs = Vec::new();
+        collect_instrs(body, &mut instrs);
+        for i in instrs {
+            if let crate::wasm::ir::WasmInstr::LocalSet(l) | crate::wasm::ir::WasmInstr::LocalTee(l) =
+                i
+                && !carried.contains(l)
+                && let Some(v) = self.locals.get(*l as usize)
+            {
+                // The innermost loop's entry wins: a local both loops write
+                // is read against what it held when THIS loop was entered
+                // (an outer body that resets `j` before an inner walk).
+                out.insert(*l, v.clone());
+            }
+        }
+        out
+    }
+
+    /// After `blocks[i]` (`instr`) was lifted: when it is a `vec_get` whose
+    /// index was pushed by `local.get L` and `L` is a local the enclosing
+    /// loop body writes that still holds its entry value, the index is
+    /// unknown. The body is lifted once, so that value is the index of the
+    /// first pass only (issue #80: fxdao's `migrate_deposits` walks its
+    /// `depositors` with a `U32Val` index that is `4` on entry, and every
+    /// pass rendered `depositors.get(0)`).
+    fn loop_entry_index_hole(
+        &mut self,
+        blocks: &[super::structurize::StructuredBlock],
+        i: usize,
+        instr: &crate::wasm::ir::WasmInstr,
+    ) {
+        use super::structurize::StructuredBlock;
+        if self.loop_entry_locals.is_empty() {
+            return;
+        }
+        let crate::wasm::ir::WasmInstr::Call(f) = instr else {
+            return;
+        };
+        let is_vec_get = self
+            .wasm_module
+            .imports
+            .get_by_index(*f)
+            .is_some_and(|h| h.module == HostModule::Vec && h.name == "vec_get");
+        // The instructions that push the index operand, found by walking
+        // back from the call with each one's stack effect: pure register
+        // arithmetic only (`local.get L` itself, its `U32Val` encoding
+        // `(L << 32) | 4`, `L ± K`, …). Anything else declines.
+        use crate::wasm::ir::WasmInstr as WI;
+        let mut need: i32 = 1;
+        let mut reads: Vec<u32> = Vec::new();
+        let mut tees: Vec<u32> = Vec::new();
+        let mut k = i;
+        while need > 0 {
+            if i - k >= 12 {
+                return;
+            }
+            let Some(p) = k.checked_sub(1) else {
+                return;
+            };
+            k = p;
+            let Some(StructuredBlock::Instruction(w)) = blocks.get(k) else {
+                return;
+            };
+            let (pops, pushes) = match w {
+                WI::LocalGet(l) => {
+                    reads.push(*l);
+                    (0, 1)
+                }
+                WI::I64Const(_) | WI::I32Const(_) => (0, 1),
+                WI::LocalTee(l) => {
+                    tees.push(*l);
+                    (1, 1)
+                }
+                WI::I64ExtendI32U | WI::I32WrapI64 => (1, 1),
+                WI::I64Add
+                | WI::I64Sub
+                | WI::I64Shl
+                | WI::I64ShrU
+                | WI::I64Or
+                | WI::I64And
+                | WI::I32Add
+                | WI::I32Sub => (2, 1),
+                _ => return,
+            };
+            need += pops - pushes;
+        }
+        // A local the index instructions also `local.tee` no longer holds
+        // the value they read (`local.get j; +1; local.tee j; vec_get`): what
+        // they read is unknown here, so a loop-written one counts as its
+        // entry value (a wrong hole, never a wrong index).
+        let holds_entry = |l: &u32| {
+            self.loop_entry_locals
+                .get(l)
+                .is_some_and(|v| tees.contains(l) || self.locals.get(*l as usize) == Some(v))
+        };
+        if !is_vec_get || !reads.iter().any(holds_entry) {
+            return;
+        }
+        let Some(StackVal::HostCallResult(get)) = self.stack.last_mut() else {
+            return;
+        };
+        if let SorobanExpr::MethodCall { method, args, .. } = get.as_mut()
+            && method == "get"
+            && let [index] = args.as_mut_slice()
+        {
+            cov_mark::hit!(loop_entry_vec_index_holed);
+            *index = SorobanExpr::UnknownVal;
+        }
+    }
+
     /// The state a child context shares with this one (see
     /// [`SharedSnapshot`]), copied so a trial lift can be undone.
     fn snapshot_shared(&self) -> SharedSnapshot {
@@ -10911,6 +11030,15 @@ impl<'a> LiftContext<'a> {
         })))
     }
 
+    /// A value block (`block (result T) … end`) that is also left by a branch
+    /// has a path-dependent result: each exit carries its own value. The
+    /// sequential lift walks every path in order and keeps only the last value
+    /// it saw — for a status helper (`if ok { …; 401; br } else { err }`) that
+    /// is a *constant from one path*, which then folds the caller's
+    /// `if status == 401 { … }` away and deletes real code (unknown-oracle
+    /// `set_admin`: the admin write vanished and the function returned
+    /// `Ok(())` unconditionally). A constant left by such a block is therefore
+    /// replaced by an unknown; a non-constant result is left as lifted.
     fn settle_value_block_join(&mut self, pending: &mut Option<usize>) {
         let Some(base) = pending.take() else {
             return;
@@ -12530,7 +12658,7 @@ impl<'a> LiftContext<'a> {
     fn lift_structured_loop(&mut self, blocks: &[super::structurize::StructuredBlock]) {
         use super::structurize::StructuredBlock;
 
-        for block in blocks {
+        for (bi, block) in blocks.iter().enumerate() {
             match block {
                 StructuredBlock::Instruction(instr) => {
                     use crate::wasm::ir::WasmInstr;
@@ -12573,7 +12701,10 @@ impl<'a> LiftContext<'a> {
                                 else_body: Vec::new(),
                             });
                         }
-                        _ => self.lift_instruction(instr),
+                        _ => {
+                            self.lift_instruction(instr);
+                            self.loop_entry_index_hole(blocks, bi, instr);
+                        }
                     }
                 }
                 StructuredBlock::Block { body, block_type } => {
@@ -32464,6 +32595,107 @@ mod tests {
             ctx.frame_slots.borrow().get(&(0, 12)),
             Some(&StackVal::Param("b".to_string()))
         );
+    }
+
+    #[test]
+    fn an_index_stepped_in_place_at_the_read_is_a_hole() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::WasmInstr as WI;
+        let mut wasm = empty_lift_module();
+        wasm.imports.add("v", "1", 0);
+        let reg = empty_registry();
+        let rt = None;
+        let entry = StackVal::I64(4);
+        let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![StackVal::Unknown; 2], 0);
+        ctx.loop_entry_locals = Rc::new(HashMap::from([(1, entry.clone())]));
+        // `local.get 1; i64.const 1<<32; i64.add; local.tee 1; call vec_get`:
+        // the read is the entry value plus one, the local now holds the sum.
+        let blocks = [
+            SB::Instruction(WI::LocalGet(0)),
+            SB::Instruction(WI::LocalGet(1)),
+            SB::Instruction(WI::I64Const(1 << 32)),
+            SB::Instruction(WI::I64Add),
+            SB::Instruction(WI::LocalTee(1)),
+            SB::Instruction(WI::Call(0)),
+        ];
+        let read = |ctx: &mut LiftContext, local: StackVal| {
+            ctx.locals[1] = local;
+            ctx.stack = vec![StackVal::HostCallResult(Box::new(
+                SorobanExpr::MethodCall {
+                    object: Box::new(SorobanExpr::Param("v".to_string())),
+                    method: "get".to_string(),
+                    args: vec![SorobanExpr::U32Literal(1)],
+                },
+            ))];
+            ctx.loop_entry_index_hole(&blocks, 5, &WI::Call(0));
+            match ctx.stack.last() {
+                Some(StackVal::HostCallResult(e)) => match e.as_ref() {
+                    SorobanExpr::MethodCall { args, .. } => args[0].clone(),
+                    other => panic!("{other:?}"),
+                },
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(
+            read(&mut ctx, StackVal::I64(4 + (1 << 32))),
+            SorobanExpr::UnknownVal
+        );
+        // Without the tee, a local that left its entry value is read as is.
+        let blocks_no_tee = [
+            SB::Instruction(WI::LocalGet(0)),
+            SB::Instruction(WI::LocalGet(1)),
+            SB::Instruction(WI::Call(0)),
+        ];
+        ctx.locals[1] = StackVal::I64(12);
+        ctx.stack = vec![StackVal::HostCallResult(Box::new(
+            SorobanExpr::MethodCall {
+                object: Box::new(SorobanExpr::Param("v".to_string())),
+                method: "get".to_string(),
+                args: vec![SorobanExpr::U32Literal(2)],
+            },
+        ))];
+        ctx.loop_entry_index_hole(&blocks_no_tee, 2, &WI::Call(0));
+        assert!(matches!(
+            ctx.stack.last(),
+            Some(StackVal::HostCallResult(e)) if matches!(e.as_ref(),
+                SorobanExpr::MethodCall { args, .. } if args[0] == SorobanExpr::U32Literal(2))
+        ));
+    }
+
+    #[test]
+    fn an_inner_loop_reads_against_its_own_entry_values() {
+        use super::super::structurize::StructuredBlock as SB;
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        // Outer loop entered with `j` (local 0) unknown and `k` (local 1)
+        // at 7; its body resets `j` to `U32Val(0)` before an inner loop
+        // that steps `j`.
+        let mut ctx = LiftContext::new(
+            &wasm,
+            &reg,
+            &[],
+            &rt,
+            vec![StackVal::Unknown, StackVal::I64(7)],
+            0,
+        );
+        let inner = vec![SB::Instruction(crate::wasm::ir::WasmInstr::LocalSet(0))];
+        let outer = vec![
+            SB::Instruction(crate::wasm::ir::WasmInstr::LocalSet(0)),
+            SB::Instruction(crate::wasm::ir::WasmInstr::LocalSet(1)),
+            SB::Loop {
+                block_type: crate::wasm::ir::BlockType::Empty,
+                body: inner.clone(),
+            },
+        ];
+        ctx.loop_entry_locals = Rc::new(ctx.loop_entry_values(&outer, &[]));
+        assert_eq!(ctx.loop_entry_locals.get(&0), Some(&StackVal::Unknown));
+        // Entering the inner loop, `j` holds `U32Val(0)`.
+        ctx.locals[0] = StackVal::I64(4);
+        let at_inner = ctx.loop_entry_values(&inner, &[]);
+        assert_eq!(at_inner.get(&0), Some(&StackVal::I64(4)));
+        // `k` is written by the outer body only: its outer entry is kept.
+        assert_eq!(at_inner.get(&1), Some(&StackVal::I64(7)));
     }
 
     #[test]
