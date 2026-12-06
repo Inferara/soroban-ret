@@ -2456,6 +2456,27 @@ fn a_loop_index_read_at_its_entry_value_is_a_hole() {
     assert!(src.contains("symbol_rates.get(todo!(\"unknown value\"))"));
 }
 
+/// Issue #73: a union variant whose payload is a tuple is built from the
+/// tuple, not from the `vec!` that encodes it. fxdao's
+/// `DepositsStorageKeys::Deposit((Address, Address))` rendered as
+/// `Deposit(vec![&env, asset, caller])` (E0308).
+#[test]
+fn a_tuple_payload_is_built_as_a_tuple() {
+    let wasm = include_bytes!(
+        "../../../benchmark-data/mainnet/fxdao-liquidity-locking-pool-CDCART6W.wasm"
+    );
+    let src = decompile(wasm).expect("fxdao liquidity pool should decompile");
+    assert_in_fn(
+        &src,
+        "pub fn deposit",
+        &["DepositsStorageKeys::Deposit((deposit_asset.clone(), caller.clone()))"],
+    );
+    assert!(
+        !src.contains("Deposit(vec!"),
+        "a tuple payload built as a vec:\n{src}"
+    );
+}
+
 /// Issue #80: soroswap factory's `fees_enabled` returns its stored flag.
 /// Its value block carries `false` out when the flag was never stored, then
 /// returns the SDK's `bool` decode of the read, whose non-`bool` case leaves
