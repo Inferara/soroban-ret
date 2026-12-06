@@ -435,7 +435,49 @@ pub fn annotate_uninferable_gets(
     // wrapped as an auth target (it is no longer a bare `StorageGet`).
     let stmts = annotate_auth_target_gets(stmts);
     let used = collect_value_used_names(&stmts, body_supplies_tail);
-    annotate_gets(stmts, body_supplies_tail, &used)
+    // An assigned get is left alone when its variable's value is used, or
+    // when the variable is declared from, or assigned, anything but a hole
+    // or a get: its type is fixed elsewhere, or may clash with `Val`.
+    let mut assign_kept = used.clone();
+    collect_non_get_typed_names(&stmts, &mut assign_kept);
+    annotate_gets(stmts, body_supplies_tail, &used, &assign_kept)
+}
+
+/// Names a `let` declares from something other than a hole (`todo!()`) or a
+/// storage get, or that some assignment gives something other than a storage
+/// get (see [`annotate_uninferable_gets`]).
+fn collect_non_get_typed_names(stmts: &[SorobanStmt], out: &mut HashSet<String>) {
+    for stmt in stmts {
+        match stmt {
+            SorobanStmt::Let { name, value, .. }
+                if !value.is_never_rooted() && !matches!(value, SorobanExpr::StorageGet { .. }) =>
+            {
+                out.insert(name.clone());
+            }
+            SorobanStmt::Assign { target, value }
+                if !matches!(value, SorobanExpr::StorageGet { .. }) =>
+            {
+                out.insert(target.clone());
+            }
+            SorobanStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_non_get_typed_names(then_body, out);
+                collect_non_get_typed_names(else_body, out);
+            }
+            SorobanStmt::Match { arms, .. } => {
+                for a in arms {
+                    collect_non_get_typed_names(&a.body, out);
+                }
+            }
+            SorobanStmt::Loop { body }
+            | SorobanStmt::For { body, .. }
+            | SorobanStmt::Block(body) => collect_non_get_typed_names(body, out),
+            _ => {}
+        }
+    }
 }
 
 /// The names whose VALUE is used somewhere: every reference except a bare
@@ -748,6 +790,7 @@ fn annotate_gets(
     stmts: Vec<SorobanStmt>,
     tail_is_return: bool,
     used: &HashSet<String>,
+    assign_kept: &HashSet<String>,
 ) -> Vec<SorobanStmt> {
     let last = stmts.len().saturating_sub(1);
     stmts
@@ -776,14 +819,29 @@ fn annotate_gets(
                         value: annotate_with(value, ty),
                     }
                 }
+                // Get assigned to a variable whose value is never used, and
+                // that only ever holds gets or a hole: nothing fixes its type
+                // either (ybx-claim's `let mut claim = todo!(); .. claim =
+                // get(..).unwrap();` fell back to `!`, a hard error).
+                SorobanStmt::Assign { target, value }
+                    if matches!(value, SorobanExpr::StorageGet { .. })
+                        && !assign_kept.contains(&target) =>
+                {
+                    cov_mark::hit!(unused_assigned_get_annotated);
+                    let ty = uninferable_get_type(&value);
+                    SorobanStmt::Assign {
+                        target,
+                        value: annotate_with(value, ty),
+                    }
+                }
                 SorobanStmt::If {
                     condition,
                     then_body,
                     else_body,
                 } => SorobanStmt::If {
                     condition,
-                    then_body: annotate_gets(then_body, this_is_tail, used),
-                    else_body: annotate_gets(else_body, this_is_tail, used),
+                    then_body: annotate_gets(then_body, this_is_tail, used, assign_kept),
+                    else_body: annotate_gets(else_body, this_is_tail, used, assign_kept),
                 },
                 SorobanStmt::Match { scrutinee, arms } => SorobanStmt::Match {
                     scrutinee,
@@ -791,12 +849,12 @@ fn annotate_gets(
                         .into_iter()
                         .map(|a| MatchArm {
                             pattern: a.pattern,
-                            body: annotate_gets(a.body, this_is_tail, used),
+                            body: annotate_gets(a.body, this_is_tail, used, assign_kept),
                         })
                         .collect(),
                 },
                 SorobanStmt::Loop { body } => SorobanStmt::Loop {
-                    body: annotate_gets(body, false, used),
+                    body: annotate_gets(body, false, used, assign_kept),
                 },
                 SorobanStmt::For {
                     var,
@@ -809,10 +867,10 @@ fn annotate_gets(
                     start,
                     end,
                     step,
-                    body: annotate_gets(body, false, used),
+                    body: annotate_gets(body, false, used, assign_kept),
                 },
                 SorobanStmt::Block(body) => {
-                    SorobanStmt::Block(annotate_gets(body, this_is_tail, used))
+                    SorobanStmt::Block(annotate_gets(body, this_is_tail, used, assign_kept))
                 }
                 other => other,
             }
@@ -3919,6 +3977,48 @@ mod tests {
         assert!(
             matches!(&out[0], SorobanStmt::Let { value, .. } if matches!(value, SorobanExpr::StorageGet { .. })),
             "used let-bound get must stay un-annotated: {out:?}"
+        );
+    }
+
+    /// `let mut x = todo!(); .. x = get(&k);` with `x` never read: nothing
+    /// fixes the get's type, so it takes `Val`. Not when `x` is read, nor
+    /// when `x` also holds something other than a get.
+    #[test]
+    fn annotates_get_assigned_to_an_unread_hole() {
+        let hole_let = || SorobanStmt::Let {
+            name: "x".into(),
+            mutable: true,
+            value: SorobanExpr::UnknownVal,
+        };
+        let assign = |value: SorobanExpr| SorobanStmt::Assign {
+            target: "x".into(),
+            value,
+        };
+        cov_mark::check!(unused_assigned_get_annotated);
+        let out = annotate_uninferable_gets(vec![hole_let(), assign(get("k"))], false);
+        assert!(
+            matches!(&out[1], SorobanStmt::Assign { value, .. } if is_val_annotated(value)),
+            "{out:?}"
+        );
+        let read = SorobanStmt::Expr(SorobanExpr::RequireAuth(Box::new(SorobanExpr::Param(
+            "x".into(),
+        ))));
+        let out = annotate_uninferable_gets(vec![hole_let(), assign(get("k")), read], false);
+        assert!(
+            matches!(&out[1], SorobanStmt::Assign { value, .. } if matches!(value, SorobanExpr::StorageGet { .. })),
+            "{out:?}"
+        );
+        let out = annotate_uninferable_gets(
+            vec![
+                hole_let(),
+                assign(get("k")),
+                assign(SorobanExpr::I128Literal(0)),
+            ],
+            false,
+        );
+        assert!(
+            matches!(&out[1], SorobanStmt::Assign { value, .. } if matches!(value, SorobanExpr::StorageGet { .. })),
+            "{out:?}"
         );
     }
 

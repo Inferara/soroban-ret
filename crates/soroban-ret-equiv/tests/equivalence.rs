@@ -119,6 +119,7 @@ const MUST_EXECUTE_CONTRACTS: &[&str] = &[
     "unknown-oracle-CAWGFKEL",
     "xycloans-CBV4OSTR",
     "fxdao-liquidity-locking-pool-CDCART6W",
+    "ybx-claim-contract-CBBM3WOK",
 ];
 
 /// Minimum functions differentially executed. Guards against silent coverage

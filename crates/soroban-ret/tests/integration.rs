@@ -4042,6 +4042,53 @@ fn a_block_that_continues_its_loop_keeps_the_loop_body() {
     assert!(!body.contains("DataKey::Admin, &()"), "{body}");
 }
 
+/// ybx-claim's `refund`: `if env.ledger().sequence() > deadline` (the
+/// sequence is the host's `U32Val` shifted down, and was a hole), asks its
+/// token for `balance` as an `i128` (the call's out-of-line decode, with the
+/// `Result` of an 8-aligned build, traps on a failed decode as the typed
+/// call does), transfers it when positive and returns it. The arm's
+/// `return` was dropped, so every refund fell into `DeadlineError`. The
+/// returned value reads the one `balance` call. A guard the lift drops
+/// silently keeps the arm's return implicit: band's `is_relayer` traps first
+/// when it has no admin, so its value stays a hole rather than a clean
+/// `has(..)` with the guard gone.
+#[test]
+fn an_if_arm_returns_the_call_it_made() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/ybx-claim-contract-CBBM3WOK.wasm"
+    ))
+    .expect("ybx-claim should decompile");
+    let refund = body_after(&src, "pub fn refund(");
+    assert_in_fn(
+        refund,
+        "refund",
+        &[
+            "if env.ledger().sequence()",
+            "let balance = env.invoke_contract::<i128>(",
+            "if balance > 0 {",
+            "return balance;",
+            "panic_with_error!(&env, ContractError::DeadlineError)",
+        ],
+    );
+    assert_eq!(
+        refund.matches("symbol_short!(\"balance\")").count(),
+        1,
+        "{refund}"
+    );
+    let claim = body_after(&src, "pub fn claim(");
+    assert!(
+        claim.contains(".get::<_, Val>(&DistributorKey::Claim(user.clone()))"),
+        "an unread get takes `Val`, not the `!` fallback:\n{claim}"
+    );
+
+    let band = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/band-protocol-CCQXWMZV.wasm"
+    ))
+    .expect("band should decompile");
+    let relayer = body_after(&band, "pub fn is_relayer(");
+    assert!(relayer.contains("todo!("), "{relayer}");
+}
+
 /// A local that the two arms of an `if` leave different, with no variable
 /// to hold it, kept its value from before the `if`. fxdao-llp's pool getter
 /// leaves the `Option` tag `2` there and the decoded flag in the found arm:
