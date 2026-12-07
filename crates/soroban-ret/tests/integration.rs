@@ -4070,7 +4070,9 @@ fn an_unjoined_branch_local_is_unknown_after_the_if() {
         );
     }
     let clone = body_after(&src, "pub fn clone_pool(");
-    let guard = clone.find("PoolDoesntExist").unwrap_or_else(|| panic!("{clone}"));
+    let guard = clone
+        .find("PoolDoesntExist")
+        .unwrap_or_else(|| panic!("{clone}"));
     assert!(
         !clone[..guard].contains(".unwrap()"),
         "a missing pool traps before its guard:\n{clone}"
