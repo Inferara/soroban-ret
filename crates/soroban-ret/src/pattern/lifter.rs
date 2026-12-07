@@ -3686,6 +3686,27 @@ impl<'a> LiftContext<'a> {
         Some(true)
     }
 
+    /// The SDK's `env.ledger().timestamp()` ([`SdkHelper::LedgerTimestamp`],
+    /// known by exact shape) is the timestamp as a `u64`. Inlined, its
+    /// object-tag arm's `return` (the decode of a large timestamp) became
+    /// the caller's own: aqua-rewards' `u128` reward getters returned
+    /// `env.ledger().timestamp()` (issue #80).
+    fn try_lower_ledger_timestamp(&mut self, target_idx: u32, num_results: usize) -> Option<bool> {
+        if num_results != 1
+            || sdk_helper_kind(self.wasm_module, target_idx)? != SdkHelper::LedgerTimestamp
+        {
+            return None;
+        }
+        cov_mark::hit!(ledger_timestamp_helper_lowered);
+        self.stack.push(StackVal::HostCallResult(Box::new(
+            SorobanExpr::ValConvert {
+                value: Box::new(SorobanExpr::LedgerTimestamp),
+                target_type: "u64".to_string(),
+            },
+        )));
+        Some(true)
+    }
+
     /// The constant a frame slot holds, when it holds one on every path
     /// (see [`Self::slot_join_tainted`]).
     fn slot_scalar(&self, id: u32, off: i32) -> Option<i64> {
@@ -6352,6 +6373,12 @@ impl<'a> LiftContext<'a> {
                             // The SDK's `Result<i128, E>` `IntoVal`, known by
                             // exact shape: the arm its discriminant selects,
                             // or unknown (issue #80).
+                            handled
+                        } else if let Some(handled) =
+                            self.try_lower_ledger_timestamp(*target_idx, num_results)
+                        {
+                            // `env.ledger().timestamp()`, known by exact
+                            // shape: one `u64` value (issue #80).
                             handled
                         } else if let Some(check_local) =
                             detect_sign_check_function(self.wasm_module, *target_idx)
@@ -17995,6 +18022,10 @@ enum SdkHelper {
     /// Otherwise `Ok`: the `i128` `hi:lo` as [`SdkHelper::I128Encode`]
     /// makes it.
     ResultI128Encode,
+    /// `() -> u64`: `env.ledger().timestamp()`, the host's timestamp `Val`
+    /// decoded to a `u64` (tag 6 `v >> 8`, tag 64 `obj_to_u64(v)`, else a
+    /// trap). The host returns a `u64` `Val`, so the trap is never taken.
+    LedgerTimestamp,
 }
 
 /// No known SDK helper shape has a longer body (see [`sdk_helper_kind`]).
@@ -18008,6 +18039,8 @@ const SDK_I128_TRY_FROM_VAL_SHAPE: &str =
     include_str!("known_shapes/soroban_sdk_i128_try_from_val.txt");
 const SDK_RESULT_I128_INTO_VAL_SHAPE: &str =
     include_str!("known_shapes/soroban_sdk_result_i128_into_val.txt");
+const SDK_LEDGER_TIMESTAMP_SHAPE: &str =
+    include_str!("known_shapes/soroban_sdk_ledger_timestamp.txt");
 
 /// Which SDK value conversion `func_idx` is, by its exact compiled shape
 /// (see [`sdk_helper_shape`]): identical code, not similar behaviour. The
@@ -18027,6 +18060,7 @@ fn sdk_helper_kind(module: &WasmModule, func_idx: u32) -> Option<SdkHelper> {
         ([WT::I64, WT::I64], [WT::I64])
             | ([WT::I32, WT::I64], [])
             | ([WT::I32, WT::I64, WT::I32], [WT::I64])
+            | ([], [WT::I64])
     );
     if !signature_fits || module.get_function(func_idx)?.body.len() > SDK_HELPER_MAX_BODY {
         return None;
@@ -18043,6 +18077,8 @@ fn sdk_helper_kind(module: &WasmModule, func_idx: u32) -> Option<SdkHelper> {
         Some(SdkHelper::I128Decode)
     } else if is(SDK_RESULT_I128_INTO_VAL_SHAPE) {
         Some(SdkHelper::ResultI128Encode)
+    } else if is(SDK_LEDGER_TIMESTAMP_SHAPE) {
+        Some(SdkHelper::LedgerTimestamp)
     } else {
         None
     }
@@ -21117,7 +21153,9 @@ impl DkEval<'_> {
         }
         match kind {
             // Not modeled here: interpreted as before it was known.
-            SdkHelper::I128Encode | SdkHelper::ResultI128Encode => None,
+            SdkHelper::I128Encode | SdkHelper::ResultI128Encode | SdkHelper::LedgerTimestamp => {
+                None
+            }
             SdkHelper::U128Encode => {
                 let (DkVal::Sym(lo), DkVal::Sym(hi)) = (&stack[n - 2], &stack[n - 1]) else {
                     return None;
@@ -33000,6 +33038,28 @@ fn stack_val_to_expr_inner(
                         );
                         (a_e, b_e)
                     }
+                }
+            };
+            // An unsigned compare of a decoded `u64` against a negative
+            // constant compares the constant's unsigned value: aqua-rewards'
+            // `timestamp + 259_200` overflow check is `timestamp <=
+            // u64::MAX - 259_200`, which read as `timestamp <= -259201`
+            // (issue #80). Only a decoded `u64` operand: a `Val`-encoded
+            // compare's constant is rescaled later.
+            let (a_expr, b_expr) = {
+                let is_u64 = |e: &SorobanExpr| matches!(e, SorobanExpr::ValConvert { target_type, .. } if target_type == "u64");
+                let unsigned = |e: SorobanExpr| match e {
+                    SorobanExpr::I64Literal(v) if v < 0 => SorobanExpr::U64Literal(v as u64),
+                    e => e,
+                };
+                if !matches!(op, CmpOp::LtU | CmpOp::GtU | CmpOp::LeU | CmpOp::GeU) {
+                    (a_expr, b_expr)
+                } else if is_u64(&a_expr) {
+                    (a_expr, unsigned(b_expr))
+                } else if is_u64(&b_expr) {
+                    (unsigned(a_expr), b_expr)
+                } else {
+                    (a_expr, b_expr)
                 }
             };
             match op {

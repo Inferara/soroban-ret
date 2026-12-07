@@ -4224,3 +4224,26 @@ fn a_result_whose_err_arm_is_lost_is_not_read_as_ok() {
         assert!(body.contains("todo!("), "{sig}: {body}");
     }
 }
+
+/// aqua-rewards reads the time through the SDK's `env.ledger().timestamp()`,
+/// a helper that decodes the host's `u64` `Val` and returns early on its
+/// object arm. Inlined, that early `return` was the caller's own, so six
+/// `u128` reward getters returned the timestamp. The helper is one `u64`
+/// value, and an unsigned compare of it against a negative constant is the
+/// constant's `u64` value (issue #80).
+#[test]
+fn the_ledger_timestamp_helper_is_one_value() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm"
+    ))
+    .expect("aqua-rewards should decompile");
+    assert!(
+        !src.contains("return env.ledger().timestamp()"),
+        "a timestamp is returned"
+    );
+    let body = body_after(&src, "pub fn commit_upgrade(");
+    assert!(
+        body.contains("env.ledger().timestamp() <= 18446744073709292415"),
+        "{body}"
+    );
+}

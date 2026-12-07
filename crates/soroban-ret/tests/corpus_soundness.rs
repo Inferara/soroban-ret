@@ -736,7 +736,15 @@ use std::process::Command;
 /// second time inside their own result tests; those copies are holes. The
 /// soroswap pairs no longer read unsorted (their tokens are holes), with no
 /// change in either contract's count.
-const ERROR_CEILING: u32 = 235;
+/// → 239 (issue #80: the SDK's `env.ledger().timestamp()` is one `u64`
+/// value, +4 honest unmask). Six aqua-rewards `u128` getters (and the
+/// upgrade paths of both aqua contracts) returned the timestamp: an inlined
+/// helper's early `return`. Those E0308s are gone, and the deadline checks
+/// they hid come back (`timestamp() < deadline`). With them gone, rustc
+/// reports errors already in the same functions: an untyped
+/// `let expired_at_2 = todo!()` (E0282) and the deadline read into the
+/// variable that holds its key (`Vec<Symbol>` against `u64`).
+const ERROR_CEILING: u32 = 239;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

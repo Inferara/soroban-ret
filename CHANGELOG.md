@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — `env.ledger().timestamp()` is one value, not a `return` (issue #80)
+
+The SDK reads the time through a helper that decodes the host's `u64` `Val`
+and returns early on its object arm. Inlined, that early `return` became the
+caller's own: six aqua-rewards `u128` getters (`get_total_accumulated_reward`,
+`get_user_reward`, …) and the upgrade paths of both aqua contracts rendered
+`return env.ledger().timestamp();` behind two holes. The helper is now a known
+SDK shape and lowers to the timestamp as one `u64`, which also brings back the
+deadline checks it hid (`if env.ledger().timestamp() < deadline { … }`). An
+unsigned compare of a decoded `u64` against a negative constant now renders
+the constant's `u64` value (`timestamp <= 18446744073709292415`, not
+`<= -259201`). The ratchet rises from 235 to 239: an honest unmask of errors
+already in those functions, which the fake returns' type errors had hidden.
+
 ### Fixed — an event with one symbol topic publishes a one-element tuple (issue #73)
 
 The host takes an event's topics as a `Vec`. A contract that publishes one
