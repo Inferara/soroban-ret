@@ -240,6 +240,13 @@ mismatches where the loop's element read (`Vec::get`) is used as an
 `Address`, and loses one. lightecho's orphaned `Vec` binding can no longer
 be typed.
 
+A call result an arm binds (`let var_n = call()`) is out of scope after the
+`if`, where `var_n` names an outer binding of the same local. A local or
+frame slot an arm left reading such a binding is now a hole, as is the local
+the arm rebound. Blend's fixed and yieldblox pools read a map through such a
+binding (`map.set(..).len()`); those are holes now, and the ratchet falls
+289 → 283 (12 → 9 in each pool).
+
 ### Fixed — a wasm `loop` leaves at its end, and an `if` arm's branch back to its header continues (issue #136)
 
 A wasm `loop` repeats only when a branch returns to its label. When control

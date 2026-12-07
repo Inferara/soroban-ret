@@ -715,24 +715,30 @@ use std::process::Command;
 /// band error goes, −1). lightecho's `remove_assets` loses the code its
 /// `Vec` binding fed (issue #140, a dropped loop `return`), so the binding's
 /// type is no longer inferred (+1).
-/// → 270 (issue #73: a `Vec`/`Map` element read used as the element is
+/// → 283 (PR #141 review: a binding an `if` arm in a loop declares is out
+/// of scope after the `if`; a value an arm left that reads it is a hole).
+/// blend-fixed-pool and blend-yieldblox 12→9 each: `map.set(..).len()` /
+/// `.contains_key(..)` read a map through a binding of the arm.
+/// → 264 (issue #73: a `Vec`/`Map` element read used as the element is
 /// `get_unchecked`, the trapping host read, not `get`'s `Option`: −19).
 /// band 19→13, aqua-rewards 82→77, aqua-amm 45→44, lightecho 7→6,
 /// soroswap-CAG5 4→2, and fxdao-llp 4→0 compiles (its pool guards are the
 /// real `!has(key)` checks first, so it executes with 0 divergences).
-/// → 271 (issue #73: ybx-claim compiles, −1; +2 honest unmask). `refund`
+const ERROR_CEILING: u32 = 264;
+/// → 265 (issue #73: ybx-claim compiles, −1; +2 honest unmask). `refund`
 /// reads the ledger sequence (the host's `U32Val`), types its `balance` call
 /// `i128` and returns it from the arm. The sequence also replaces a hole in
 /// each blend pool's auction check: `if todo!()` is now `if sequence <
 /// get(&ResConfig(todo!())).unwrap().block + 500`, and that read stays
 /// untyped on purpose (its key is lost; the same E0282 is on the lines
 /// above it), +1 each.
-/// → 269 (issue #80: a call with a hole in it is not rendered again for its
+const ERROR_CEILING: u32 = 265;
+/// → 263 (issue #80: a call with a hole in it is not rendered again for its
 /// value, −2). aqua-amm 44→42: `deposit` and `get_liquidity` were invoked a
 /// second time inside their own result tests; those copies are holes. The
 /// soroswap pairs no longer read unsorted (their tokens are holes), with no
 /// change in either contract's count.
-const ERROR_CEILING: u32 = 269;
+const ERROR_CEILING: u32 = 263;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
