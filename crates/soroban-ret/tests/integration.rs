@@ -4346,7 +4346,9 @@ fn a_void_arm_that_returns_keeps_the_rest_out_of_its_path() {
     ] {
         let body = body_after(&src, f);
         assert!(
-            body.contains(&format!("}} else {{\n            panic_with_error!(&env, {err});")),
+            body.contains(&format!(
+                "}} else {{\n            panic_with_error!(&env, {err});"
+            )),
             "{f}: {body}"
         );
     }
@@ -4356,7 +4358,34 @@ fn a_void_arm_that_returns_keeps_the_rest_out_of_its_path() {
     .expect("blend-emitter should decompile");
     let body = body_after(&src, "pub fn cancel_swap_backstop(");
     assert!(
-        body.contains("} else {\n            panic_with_error!(&env, EmitterError::SwapNotQueued);"),
+        body.contains(
+            "} else {\n            panic_with_error!(&env, EmitterError::SwapNotQueued);"
+        ),
         "{body}"
     );
+}
+
+/// The same exit, one `if` deeper: `if a { if b { w(1); return; } w(2); }
+/// w(3)`. Moving `w(2)` into the inner `else` is not enough, since `w(3)`
+/// follows the outer `if`: the inner `return` itself must survive the
+/// optimizer, which strips the `return;` that ends a body because an inlined
+/// helper's `return` lands there (PR #157 review).
+#[test]
+fn a_nested_void_exit_keeps_its_return() {
+    let wat = r#"(module
+      (import "env" "w" (func $w (param i64)))
+      (func (export "f") (param $a i64) (param $b i64)
+        (if (i64.ne (local.get $a) (i64.const 0)) (then
+          (if (i64.ne (local.get $b) (i64.const 0)) (then
+            (call $w (i64.const 1)) (return)))
+          (call $w (i64.const 2))))
+        (call $w (i64.const 3))))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    let inner = src
+        .split("if arg1 != 0 {")
+        .nth(1)
+        .and_then(|r| r.split("} else {").next())
+        .unwrap_or_else(|| panic!("no inner if:\n{src}"));
+    assert!(inner.trim_end().ends_with("return;"), "{src}");
 }

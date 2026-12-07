@@ -9134,7 +9134,13 @@ impl<'a> LiftContext<'a> {
             && !branch_targets_depth(arm, 0)
         {
             cov_mark::hit!(void_arm_return_made_explicit);
-            arm_stmts.push(SorobanStmt::Return(None));
+            // `Void`, not `None`: the optimizer strips the `return;` that
+            // ends any body, because an inlined helper's own `return` lands
+            // there and leaves only the helper. This one leaves the function,
+            // and must survive when the `if` is nested (`if a { if b { ..;
+            // return } .. } ..`: what follows the outer `if` is not moved).
+            // Stage 4o turns it into `return;`.
+            arm_stmts.push(SorobanStmt::Return(Some(SorobanExpr::Void)));
             return true;
         }
         // Outside an exact `if`, the generic lift drops a branch out of the

@@ -1273,12 +1273,14 @@ pub fn generate_stmt(stmt: &SorobanStmt) -> TokenStream {
             let value = generate_expr(value);
             quote! { #ident = #value; }
         }
+        // `Void` is the lifter's explicit exit of a `()` function (see
+        // `make_arm_return_explicit`).
+        SorobanStmt::Return(None) | SorobanStmt::Return(Some(SorobanExpr::Void)) => {
+            quote! { return; }
+        }
         SorobanStmt::Return(Some(expr)) => {
             let e = generate_expr(expr);
             quote! { return #e; }
-        }
-        SorobanStmt::Return(None) => {
-            quote! { return; }
         }
         SorobanStmt::If {
             condition,
