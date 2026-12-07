@@ -108,7 +108,7 @@ fell back to `!`, a hard error).
 
 ybx-claim compiles (5 clean contracts) and the equivalence gate executes
 it: 10 functions, 136 cases, 0 divergences, no holes; it joins the
-contracts the gate must execute. The ratchet goes 270 → 271: ybx-claim
+contracts the gate must execute. The ratchet goes 264 → 265: ybx-claim
 1→0, and each blend pool +1, where the known sequence turns an `if
 todo!()` into a comparison with a read whose key is lost (left untyped on
 purpose). Restoration 88.5 → 88.7; unknown-oracle 84.0 → 83.0, where an
@@ -126,7 +126,7 @@ element is now `get_unchecked`, which is the same trapping read
 compared with `None`/`Some`, the receiver of an `Option` method, or aliased
 by a binding used that way.
 
-The ratchet goes 289 → 270: band 19→13, aqua-rewards 82→77, aqua-amm
+The ratchet goes 283 → 264: band 19→13, aqua-rewards 82→77, aqua-amm
 45→44, lightecho 7→6, soroswap-CAG5 4→2, and fxdao-llp 4→0. fxdao-llp
 compiles, so the equivalence gate executes it for the first time: 12
 functions, 2360 cases, **0 divergences**. That needed the two fixes above
@@ -162,7 +162,7 @@ fxdao-llp's `set_pool` makes a new pool where none is stored. The SDK's
 same shape.
 
 Five contracts change. fxdao-vault gains `if !has(CoreState) { panic!() }`,
-the `unwrap` of its missing state. The ratchet holds at 289, and
+the `unwrap` of its missing state. The ratchet holds at 283, and
 equivalence is unchanged (0 divergences). Restoration is 88.4 → 88.5:
 fxdao-llp 87.4 → 89.2, fxdao-vault 87.9 → 88.7.
 
