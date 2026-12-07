@@ -10662,6 +10662,10 @@ impl<'a> LiftContext<'a> {
                         }
                     }
 
+                    // Write-log position before the else arm: the then
+                    // segment is `pre_wpos..else_wpos`.
+                    let else_wpos = self.slot_write_log.borrow().len();
+
                     // Lift else branch with child context
                     let mut else_ctx = self.child_context();
                     else_ctx.refine_selects_on(&cond_val, false);
@@ -10759,8 +10763,37 @@ impl<'a> LiftContext<'a> {
                             else_stmts.iter().any(is_terminator_stmt)
                         };
                         if !tt && !et {
+                            // What each arm left in every slot it wrote, a
+                            // re-store of the slot's starting value included:
+                            // `then_writes` drops those as no-ops, but an else
+                            // write over one still leaves two values.
+                            let arm_finals = |from: usize, to: usize| {
+                                let log = self.slot_write_log.borrow();
+                                let mut out: Vec<((u32, i32), StackVal)> = Vec::new();
+                                for w in &log[from..to] {
+                                    if w.depth != self.inline_depth {
+                                        continue;
+                                    }
+                                    match out.iter_mut().find(|(k, _)| *k == w.key) {
+                                        Some((_, last)) => *last = w.new.clone(),
+                                        None => out.push((w.key, w.new.clone())),
+                                    }
+                                }
+                                out
+                            };
+                            let then_finals = arm_finals(pre_wpos, else_wpos);
+                            let end = self.slot_write_log.borrow().len();
+                            let else_finals = arm_finals(else_wpos, end);
+                            // A slot only the else arm wrote stays as it is:
+                            // its reads are the ones the else path guards
+                            // (a decoded payload read where the decode
+                            // succeeded), like the then-only writes the join
+                            // taint already covers.
                             let mut slots = self.frame_slots.borrow_mut();
-                            for (k, tv) in &then_writes {
+                            for (k, tv) in &then_finals {
+                                if !else_finals.iter().any(|(e, _)| e == k) {
+                                    continue;
+                                }
                                 let Some(ev) = slots.get(k).cloned() else {
                                     continue;
                                 };
@@ -39631,6 +39664,17 @@ mod tests {
                         local.get 1 i64.const 99 i64.store offset=8
                     end
                     local.get 1 i64.load offset=8)
+                (func (;7;) (param i64) (result i64)
+                    (local i32)
+                    global.get 0 i32.const 16 i32.sub local.tee 1 drop
+                    local.get 1 i64.const 7 i64.store offset=8
+                    local.get 0 i64.eqz
+                    if
+                        local.get 1 i64.const 7 i64.store offset=8
+                    else
+                        local.get 1 i64.const 99 i64.store offset=8
+                    end
+                    local.get 1 i64.load offset=8)
             )"#,
         )
         .expect("wat parses");
@@ -40007,8 +40051,8 @@ mod tests {
         assert!(matches!(join_poison_result(4), StackVal::I64(42)));
     }
 
-    /// Both arms write the slot, `42` and `99`: after the `if` it is
-    /// neither alone. With a condition that reads the same anywhere the
+    /// Both arms write the slot, `42` and `99` (or the then arm re-stores
+    /// the starting `7`): after the `if` it is neither alone. With a condition that reads the same anywhere the
     /// slot is `select(c, 42, 99)`; with one that may not, it is unknown.
     #[test]
     fn a_slot_both_arms_write_differently_is_joined() {
@@ -40030,9 +40074,18 @@ mod tests {
         // `99` is stored only where the `br` is not taken.
         {
             cov_mark::check!(value_block_early_exit_made_if_else);
-            let v = join_poison_result_with(5, param);
+            let v = join_poison_result_with(5, param.clone());
             assert!(selected(&v), "got {v:?}");
         }
+        // The then arm re-stores the slot's starting value `7`: no change on
+        // its own, but the else arm's `99` is still only the else value.
+        let v = join_poison_result_with(7, param);
+        assert!(
+            matches!(&v, StackVal::Select { then_val, else_val, .. }
+                if **then_val == StackVal::I64(7) && **else_val == StackVal::I64(99)),
+            "got {v:?}"
+        );
+        assert_eq!(join_poison_result(7), StackVal::Unknown);
     }
 
     /// The SDK's `Ord` for objects returns `select(r < 0, -1, r != 0)` of
