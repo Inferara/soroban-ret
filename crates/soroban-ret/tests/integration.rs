@@ -4259,3 +4259,32 @@ fn the_ledger_timestamp_helper_is_one_value() {
         "{arm}"
     );
 }
+
+/// aqua-amm builds its access-control keys through a constructor that maps a
+/// `Role` index to a name by a `br_table` (`0` → `"Admin"`, `5` →
+/// `"EmPauseAdmins"`, …). `Role` is not in the contract spec, so matching the
+/// index against a spec union's variants picked the one union long enough:
+/// `init_admin` stored the admin under `WASMDataKey::TokenHash`, and the
+/// upgrade deadline read the same key. The key is what the constructor's own
+/// bytecode builds for the constant (issue #80).
+#[test]
+fn a_constant_role_key_is_the_one_its_constructor_builds() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/aqua-amm-CBQDHNBF.wasm"
+    ))
+    .expect("aqua-amm should decompile");
+    let body = body_after(&src, "pub fn init_admin(");
+    assert!(
+        body.contains(".set(&vec![&env, symbol_short!(\"Admin\")], &account)"),
+        "{body}"
+    );
+    assert!(
+        !src.contains("WASMDataKey::TokenHash)"),
+        "a role key reads TokenHash"
+    );
+    let body = body_after(&src, "pub fn apply_upgrade(");
+    assert!(
+        body.contains("Symbol::new(&env, \"UpgradeDeadline\")"),
+        "{body}"
+    );
+}

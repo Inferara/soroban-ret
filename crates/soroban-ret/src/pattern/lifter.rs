@@ -4521,6 +4521,46 @@ impl<'a> LiftContext<'a> {
         true
     }
 
+    /// The key an `(i32) -> i64` key constructor builds for a constant
+    /// variant index, by running its bytecode and the symbol builders it calls
+    /// ([`DkEval`], [`DkLimits::SYMBOL`]): the name comes
+    /// from the data section through the arm the index selects. Matching the
+    /// index against a spec union's variant list is a guess when the
+    /// constructor's enum is not in the spec: aqua-amm's access-control
+    /// `Role` is not, and its `init_admin` stored the admin under
+    /// `WASMDataKey::TokenHash`, the one spec union long enough, where the
+    /// bytecode builds `"Admin"` (issue #80). `None` when the evaluation
+    /// bails or the result is no key.
+    fn eval_immediate_key_ctor(
+        &self,
+        target_idx: u32,
+        variant: i32,
+        args: &[StackVal],
+    ) -> Option<SorobanExpr> {
+        use crate::wasm::ir::WasmType;
+        let ft = self.wasm_module.get_func_type(target_idx)?;
+        if ft.params.as_slice() != [WasmType::I32]
+            || ft.results.as_slice() != [WasmType::I64]
+            || !is_pure_key_ctor(self.wasm_module, target_idx)
+        {
+            return None;
+        }
+        let mut ev = DkEval {
+            module: self.wasm_module,
+            mem: HashMap::new(),
+            sp: DkVal::StackPtr(0),
+            steps: 0,
+            gap_zero: None,
+            // The symbol builders it calls are executed, not summarized from
+            // the `(ptr, len)` they are given: a builder may build a symbol
+            // of other bytes than those (a substring, a prefix).
+            limits: DkLimits::SYMBOL,
+            proto: None,
+        };
+        let result = ev.eval_call(target_idx, vec![DkVal::I32(variant)], 0)??;
+        self.dk_result_to_key_expr(&result, args)
+    }
+
     /// Convert a `DkEval` result into a storage-key expression. Accepts only
     /// genuine key shapes: a `Symbol` Val, or a `Vec` headed by a `Symbol`
     /// (the SDK vec-wraps unit variants too — `DataKey::Admin` ⇒
@@ -6240,7 +6280,15 @@ impl<'a> LiftContext<'a> {
                     // passes a constant i32, resolve the correct variant directly
                     // instead of inlining (which picks the wrong variant due to
                     // branch-sequential execution in the dispatch).
-                    let did_key_construct = if let Some(variant_idx) = first_arg_i32 {
+                    let evaluated_key = first_arg_i32
+                        .and_then(|v| self.eval_immediate_key_ctor(*target_idx, v, &args));
+                    let did_key_construct = if let Some(key) = evaluated_key {
+                        // The key the constructor's own bytecode builds for
+                        // this constant (issue #80).
+                        cov_mark::hit!(immediate_key_ctor_evaluated);
+                        self.stack.push(StackVal::HostCallResult(Box::new(key)));
+                        true
+                    } else if let Some(variant_idx) = first_arg_i32 {
                         let variant_idx = variant_idx as usize;
                         self.wasm_module
                             .get_func_type(*target_idx)
@@ -6295,30 +6343,10 @@ impl<'a> LiftContext<'a> {
                                         }
                                     }
 
-                                    // Fallback: if no string match, try unambiguous
-                                    if matched_variants.is_none() {
-                                        let mut candidates: Vec<Vec<String>> = Vec::new();
-                                        for spec in self.registry.unions.values() {
-                                            let variants: Vec<String> = spec
-                                                .cases
-                                                .iter()
-                                                .filter_map(|c| match c {
-                                                    stellar_xdr::ScSpecUdtUnionCaseV0::VoidV0(
-                                                        v,
-                                                    ) => v.name.to_utf8_string().ok(),
-                                                    stellar_xdr::ScSpecUdtUnionCaseV0::TupleV0(
-                                                        t,
-                                                    ) => t.name.to_utf8_string().ok(),
-                                                })
-                                                .collect();
-                                            if variant_idx < variants.len() {
-                                                candidates.push(variants);
-                                            }
-                                        }
-                                        if candidates.len() == 1 {
-                                            matched_variants = Some(candidates.remove(0));
-                                        }
-                                    }
+                                    // No spec union names all its variants: the constructor's enum
+                                    // is not in the spec (or its names are built another way), and
+                                    // picking the one union long enough is a guess (issue #80).
+                                    // Its bytecode was not evaluable either; lift it as usual.
 
                                     if let Some(variants) = matched_variants {
                                         let sym = SorobanExpr::SymbolLiteral(
