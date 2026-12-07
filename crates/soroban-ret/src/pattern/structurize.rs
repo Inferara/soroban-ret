@@ -79,6 +79,19 @@ fn parse_sequence(
     in_block: bool,
     depth: u32,
 ) -> Vec<StructuredBlock> {
+    parse_sequence_to(instrs, cursor, in_block, depth).0
+}
+
+/// [`parse_sequence`], also saying whether it stopped at an `Else` (left
+/// for the caller, the cursor on it). A sequence that stopped at its `End`
+/// has consumed it, and the instruction after that `End` may be an `Else`
+/// of an enclosing `if`: only the stop itself tells the two apart.
+fn parse_sequence_to(
+    instrs: &[WasmInstr],
+    cursor: &mut usize,
+    in_block: bool,
+    depth: u32,
+) -> (Vec<StructuredBlock>, bool) {
     let mut result = Vec::new();
 
     while *cursor < instrs.len() {
@@ -123,15 +136,17 @@ fn parse_sequence(
                     });
                     continue;
                 }
-                let then_body = parse_sequence(instrs, cursor, true, depth + 1);
+                let (then_body, at_else) = parse_sequence_to(instrs, cursor, true, depth + 1);
 
-                let else_body =
-                    if *cursor < instrs.len() && matches!(instrs[*cursor], WasmInstr::Else) {
-                        *cursor += 1;
-                        parse_sequence(instrs, cursor, true, depth + 1)
-                    } else {
-                        Vec::new()
-                    };
+                // Only an `Else` the then body stopped at is this `if`'s.
+                // One right after the then body's `End` belongs to an
+                // enclosing `if`: this one has no else arm.
+                let else_body = if at_else {
+                    *cursor += 1;
+                    parse_sequence(instrs, cursor, true, depth + 1)
+                } else {
+                    Vec::new()
+                };
 
                 result.push(StructuredBlock::IfElse {
                     block_type,
@@ -141,13 +156,13 @@ fn parse_sequence(
             }
             WasmInstr::Else => {
                 // Don't advance cursor; caller handles Else.
-                return result;
+                return (result, true);
             }
             WasmInstr::End => {
                 if in_block {
                     *cursor += 1;
                 }
-                return result;
+                return (result, false);
             }
             other => {
                 result.push(StructuredBlock::Instruction(other.clone()));
@@ -156,7 +171,7 @@ fn parse_sequence(
         }
     }
 
-    result
+    (result, false)
 }
 
 #[cfg(test)]
@@ -282,6 +297,104 @@ mod tests {
                 assert_eq!(else_body.len(), 0);
             }
             other => panic!("expected IfElse, got {:?}", other),
+        }
+    }
+
+    /// `if a { if b { x } } else { y }; z`: the inner `if` has no else arm,
+    /// and the `Else` right after its `End` is the outer one's. It used to
+    /// take that `Else` as its own, leaving the outer `if` with an empty
+    /// else arm and `z` inside its then arm.
+    #[test]
+    fn test_structurize_outer_else_after_inner_one_armed_if() {
+        let if_ = || WasmInstr::If {
+            block_type: BlockType::Empty,
+        };
+        let instrs = vec![
+            if_(),
+            if_(),
+            WasmInstr::I32Const(1),
+            WasmInstr::End,
+            WasmInstr::Else,
+            WasmInstr::I32Const(2),
+            WasmInstr::End,
+            WasmInstr::I32Const(3),
+        ];
+        let result = structurize(&instrs);
+        assert_eq!(result.len(), 2, "{result:?}");
+        let StructuredBlock::IfElse {
+            then_body,
+            else_body,
+            ..
+        } = &result[0]
+        else {
+            panic!("expected IfElse, got {:?}", result[0]);
+        };
+        match then_body.as_slice() {
+            [
+                StructuredBlock::IfElse {
+                    then_body: inner_then,
+                    else_body: inner_else,
+                    ..
+                },
+            ] => {
+                assert!(matches!(
+                    inner_then.as_slice(),
+                    [StructuredBlock::Instruction(WasmInstr::I32Const(1))]
+                ));
+                assert!(inner_else.is_empty(), "{inner_else:?}");
+            }
+            other => panic!("expected one inner IfElse, got {other:?}"),
+        }
+        assert!(matches!(
+            else_body.as_slice(),
+            [StructuredBlock::Instruction(WasmInstr::I32Const(2))]
+        ));
+        assert!(matches!(
+            result[1],
+            StructuredBlock::Instruction(WasmInstr::I32Const(3))
+        ));
+    }
+
+    /// The same with a `block` or a two-armed `if` closing the then arm:
+    /// the instruction before the `Else` is an `End` either way, so only
+    /// where the then arm stopped tells whose `Else` it is.
+    #[test]
+    fn test_structurize_outer_else_after_inner_block_or_if_else() {
+        let if_ = || WasmInstr::If {
+            block_type: BlockType::Empty,
+        };
+        let block = WasmInstr::Block {
+            block_type: BlockType::Empty,
+        };
+        let inner_if_else = vec![
+            if_(),
+            WasmInstr::I32Const(1),
+            WasmInstr::Else,
+            WasmInstr::I32Const(4),
+            WasmInstr::End,
+        ];
+        let inner_block = vec![block, WasmInstr::I32Const(1), WasmInstr::End];
+        for inner in [inner_if_else, inner_block] {
+            let mut instrs = vec![if_()];
+            instrs.extend(inner);
+            instrs.extend([WasmInstr::Else, WasmInstr::I32Const(2), WasmInstr::End]);
+            let result = structurize(&instrs);
+            match result.as_slice() {
+                [
+                    StructuredBlock::IfElse {
+                        then_body,
+                        else_body,
+                        ..
+                    },
+                ] => {
+                    assert_eq!(then_body.len(), 1, "{result:?}");
+                    assert!(matches!(
+                        else_body.as_slice(),
+                        [StructuredBlock::Instruction(WasmInstr::I32Const(2))]
+                    ));
+                }
+                other => panic!("expected one IfElse, got {other:?}"),
+            }
         }
     }
 
