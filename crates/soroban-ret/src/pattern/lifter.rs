@@ -13429,6 +13429,9 @@ impl<'a> LiftContext<'a> {
                         Some(&self.frame_slots.borrow()),
                     );
 
+                    let pre_locals = self.locals.clone();
+                    let pre_wpos = self.slot_write_log.borrow().len();
+
                     // Each arm is one label deeper: a `br` in it that
                     // reaches the loop header counts this `if` too.
                     let mut then_ctx = self.child_context();
@@ -13465,6 +13468,53 @@ impl<'a> LiftContext<'a> {
                         if merged != *local {
                             cov_mark::hit!(loop_if_arm_locals_merged);
                             *local = merged;
+                        }
+                    }
+
+                    // A binding an arm declares (`let var_n = call()`) goes
+                    // out of scope at the arm's end. After the `if`, `var_n`
+                    // names an outer binding of the same local, or nothing:
+                    // a value an arm left that reads it is a hole (PR #141
+                    // review). Local `n` itself was rebound by the arm even
+                    // where it reads `var_n` both before and after. A value
+                    // no arm touched still reads the outer binding.
+                    let mut scoped: Vec<u32> = Vec::new();
+                    for stmts in [&then_stmts, &else_stmts] {
+                        collect_let_names(stmts, &mut |name| {
+                            if let Some(n) = name.strip_prefix("var_").and_then(|n| n.parse().ok())
+                                && !scoped.contains(&n)
+                            {
+                                scoped.push(n);
+                            }
+                        });
+                    }
+                    if !scoped.is_empty() {
+                        let reads_scoped =
+                            |v: &StackVal| scoped.iter().any(|n| stack_val_mentions_binding(v, *n));
+                        for (i, local) in self.locals.iter_mut().enumerate() {
+                            let rebound =
+                                scoped.contains(&(i as u32)) || pre_locals.get(i) != Some(&*local);
+                            if rebound && reads_scoped(local) {
+                                cov_mark::hit!(loop_if_arm_binding_out_of_scope);
+                                *local = StackVal::Unknown;
+                            }
+                        }
+                        let written: Vec<(u32, i32)> = self
+                            .slot_write_log
+                            .borrow()
+                            .get(pre_wpos..)
+                            .unwrap_or(&[])
+                            .iter()
+                            .map(|w| w.key)
+                            .collect();
+                        let mut slots = self.frame_slots.borrow_mut();
+                        for k in written {
+                            if let Some(v) = slots.get_mut(&k)
+                                && reads_scoped(v)
+                            {
+                                cov_mark::hit!(loop_if_arm_binding_out_of_scope);
+                                *v = StackVal::Unknown;
+                            }
                         }
                     }
 
@@ -33892,6 +33942,54 @@ mod tests {
             ctx.lift_structured_loop(&arms(then_body, vec![SB::Instruction(WI::Br(1))]));
         }
         assert_eq!(ctx.locals[1], StackVal::Unknown);
+    }
+
+    /// A call result an arm binds (`let var_1 = call()`) is out of scope after
+    /// the `if`: there `var_1` is the outer binding of the same local (PR #141
+    /// review). Local 1 reads a hole, even though it reads `var_1` before and
+    /// after; local 3, a copy of the outer binding no arm touched, keeps it.
+    #[test]
+    fn a_loop_if_arm_binding_is_not_read_after_the_if() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let call = StackVal::HostCallResult(Box::new(SorobanExpr::RawHostCall {
+            module: "l".into(),
+            function: "get_new".into(),
+            args: vec![],
+        }));
+        let locals = vec![
+            StackVal::Unknown,
+            StackVal::LetBinding(1),
+            call,
+            StackVal::LetBinding(1),
+        ];
+        let body = vec![
+            SB::Instruction(WI::LocalGet(0)),
+            SB::IfElse {
+                block_type: BlockType::Empty,
+                then_body: vec![
+                    SB::Instruction(WI::LocalGet(2)),
+                    SB::Instruction(WI::LocalSet(1)),
+                ],
+                else_body: vec![],
+            },
+        ];
+        let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, locals, 0);
+        {
+            cov_mark::check!(loop_if_arm_binding_out_of_scope);
+            ctx.lift_structured_loop(&body);
+        }
+        assert!(
+            matches!(&ctx.stmts[..], [SorobanStmt::If { then_body, .. }]
+                if matches!(&then_body[..], [SorobanStmt::Let { name, .. }] if name == "var_1")),
+            "{:?}",
+            ctx.stmts
+        );
+        assert_eq!(ctx.locals[1], StackVal::Unknown);
+        assert_eq!(ctx.locals[3], StackVal::LetBinding(1));
     }
 
     /// After an `if` whose arms leave a local different, with no variable to

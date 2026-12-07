@@ -715,12 +715,16 @@ use std::process::Command;
 /// band error goes, −1). lightecho's `remove_assets` loses the code its
 /// `Vec` binding fed (issue #140, a dropped loop `return`), so the binding's
 /// type is no longer inferred (+1).
-/// → 270 (issue #73: a `Vec`/`Map` element read used as the element is
+/// → 283 (PR #141 review: a binding an `if` arm in a loop declares is out
+/// of scope after the `if`; a value an arm left that reads it is a hole).
+/// blend-fixed-pool and blend-yieldblox 12→9 each: `map.set(..).len()` /
+/// `.contains_key(..)` read a map through a binding of the arm.
+/// → 264 (issue #73: a `Vec`/`Map` element read used as the element is
 /// `get_unchecked`, the trapping host read, not `get`'s `Option`: −19).
 /// band 19→13, aqua-rewards 82→77, aqua-amm 45→44, lightecho 7→6,
 /// soroswap-CAG5 4→2, and fxdao-llp 4→0 compiles (its pool guards are the
 /// real `!has(key)` checks first, so it executes with 0 divergences).
-const ERROR_CEILING: u32 = 270;
+const ERROR_CEILING: u32 = 264;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
