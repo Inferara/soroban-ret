@@ -793,9 +793,18 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         }
         log::trace!("Pipeline pass: stage_4o strip_void_returns");
 
-        // Stage 4p2: Convert VecConstruct → TupleConstruct in tuple-returning functions.
+        // Stage 4p2: Convert VecConstruct → TupleConstruct in tuple-returning functions,
+        // a `Result` whose ok value is a tuple included (codegen wraps it in `Ok`).
         for func in &mut contract_module.functions {
-            if let Some(ScSpecTypeDef::Tuple(t)) = &func.return_type {
+            let tuple = match &func.return_type {
+                Some(ScSpecTypeDef::Tuple(t)) => Some(t),
+                Some(ScSpecTypeDef::Result(r)) => match &*r.ok_type {
+                    ScSpecTypeDef::Tuple(t) => Some(t),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(t) = tuple {
                 let expected_len = t.value_types.len();
                 convert_vec_to_tuple_return(&mut func.body, expected_len);
             }

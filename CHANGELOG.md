@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a `Result` of a tuple returns a tuple (issue #73)
+
+A contract returns a tuple as a `Vec` of its elements, and the decompiler
+already renders that `Vec` as a tuple where the function returns one. It did
+not where the function returns a `Result` whose ok value is a tuple:
+soroswap's `remove_liquidity` and `sort_tokens` rendered
+`Ok(vec![&env, a, b])` under `Result<(i128, i128), _>` and
+`Result<(Address, Address), _>`, two hard errors. They now render
+`Ok((a, b))`.
+
 ### Fixed — a sorted pair is not read unsorted; a call is not run twice for its value (issue #80)
 
 soroswap sorts a token pair through a helper that writes the pair one way

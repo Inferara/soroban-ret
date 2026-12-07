@@ -4180,3 +4180,21 @@ fn a_sorted_pair_is_not_read_unsorted() {
     // The pair's `initialize` runs once: its value is read, not called again.
     assert_eq!(create.matches("invoke_contract").count(), 1, "{create}");
 }
+
+/// Issue #73: a `Result` whose ok value is a tuple travels as a `Vec` of
+/// the tuple's elements, as a plain tuple return does. soroswap's
+/// `remove_liquidity` and `sort_tokens` rendered `Ok(vec![&env, a, b])`
+/// under `Result<(i128, i128), _>` and `Result<(Address, Address), _>`,
+/// which does not compile. A vec of the tuple's arity is that tuple.
+#[test]
+fn a_result_tuple_is_returned_as_a_tuple() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/soroswap-CAG5LRYQ.wasm"
+    ))
+    .expect("soroswap should decompile");
+    for sig in ["pub fn remove_liquidity(", "pub fn sort_tokens("] {
+        let body = body_after(&src, sig);
+        assert!(body.contains("Ok(("), "{body}");
+        assert!(!body.contains("Ok(vec!["), "{body}");
+    }
+}
