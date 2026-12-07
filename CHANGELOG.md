@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a bare `get(&key)` is not the plain value a getter returns (issue #80)
+
+A storage read without `.unwrap()` is an `Option`. Seven getters returned
+one where the bytecode returns a value computed from it, which the lift had
+lost: comet `get_swap_fee() -> i128` (`get(..).unwrap_or(0)`: the helper
+stores `0` when the key is missing), `get_spot_price` (a price computed from
+both tokens' records and the fee), and `decimals`/`name`/`symbol` (fields of
+the stored metadata struct); reflector `last_timestamp() -> u64` (the read
+divided by 1000) in both deployments. Each now keeps the read as a statement
+and returns `todo!()`. A getter that does return an `Option`
+(`history_retention_period -> Option<u64>`) keeps the read as its value.
+The ratchet drops 239 → 232.
+
 ### Fixed — a constant key index builds the key its constructor's bytecode builds (issue #80)
 
 aqua-amm builds its access-control keys through a constructor that maps a

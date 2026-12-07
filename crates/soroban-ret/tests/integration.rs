@@ -4288,3 +4288,42 @@ fn a_constant_role_key_is_the_one_its_constructor_builds() {
         "{body}"
     );
 }
+
+/// A getter whose value is computed from a storage read (a default when the
+/// key is missing, a field of a stored struct, the read divided by 1000)
+/// must not return the bare read: `get(&key)` is an `Option`, and the lifter
+/// lost the computation. The read stays and the value is a hole (issue #80).
+#[test]
+fn a_bare_option_read_is_not_a_plain_return_value() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm"
+    ))
+    .expect("comet should decompile");
+    for f in [
+        "pub fn get_swap_fee(",
+        "pub fn get_spot_price(",
+        "pub fn decimals(",
+        "pub fn name(",
+        "pub fn symbol(",
+    ] {
+        let body = body_after(&src, f);
+        let tail = body
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && *l != "}")
+            .unwrap_or_default();
+        assert!(tail.starts_with("todo!("), "{f} returns the read: {body}");
+    }
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/reflector-CAFJZQWS.wasm"
+    ))
+    .expect("reflector should decompile");
+    let body = body_after(&src, "pub fn last_timestamp(");
+    assert!(body.contains("todo!("), "{body}");
+    let body = body_after(&src, "pub fn history_retention_period(");
+    assert!(
+        !body.contains("todo!("),
+        "an `Option<u64>` getter returns the read: {body}"
+    );
+}

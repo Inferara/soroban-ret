@@ -744,7 +744,13 @@ use std::process::Command;
 /// reports errors already in the same functions: an untyped
 /// `let expired_at_2 = todo!()` (E0282) and the deadline read into the
 /// variable that holds its key (`Vec<Symbol>` against `u64`).
-const ERROR_CEILING: u32 = 239;
+/// → 232 (issue #80: a bare `get(&key)` is an `Option`, not the plain value
+/// a getter returns, −7). comet `get_swap_fee`/`get_spot_price` and
+/// `decimals`/`name`/`symbol`, and reflector `last_timestamp` ×2, returned the
+/// read itself where the bytecode returns a value computed from it (a
+/// default, a struct field, the read divided by 1000). Those values are
+/// holes now, with no unmasking.
+const ERROR_CEILING: u32 = 232;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
