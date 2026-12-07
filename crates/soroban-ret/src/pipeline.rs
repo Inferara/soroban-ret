@@ -996,6 +996,7 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         let body = annotate_uninferable_gets(body, body_supplies_tail);
         let body = annotate_uninferable_collections(body);
         let body = crate::ir::correctness::unchecked_element_reads(body);
+        let body = crate::ir::correctness::tuple_field_reads(body, &func.params);
         // The reads are typed now: a struct rebuilt field by field from a
         // read of its own type is that read.
         let body = crate::ir::optimizer::fold_struct_rebuilds(body);

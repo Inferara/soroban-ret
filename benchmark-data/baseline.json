@@ -1,6 +1,6 @@
 {
   "corpus": "benchmark-data/mainnet",
-  "overall_restoration": 86.7,
+  "overall_restoration": 86.6,
   "contracts": [
     {
       "file": "aqua-amm-CBQDHNBF.wasm",
@@ -29,7 +29,7 @@
     {
       "file": "arb-bot-contract-CCBVCCNP.wasm",
       "entity": "ARB Bot Contract",
-      "restoration_pct": 95.8,
+      "restoration_pct": 95.5,
       "spec_functions": 5,
       "fn_clean": 4,
       "fn_partial": 1,
@@ -41,7 +41,7 @@
     {
       "file": "band-protocol-CCQXWMZV.wasm",
       "entity": "Band Protocol",
-      "restoration_pct": 81.7,
+      "restoration_pct": 81.6,
       "spec_functions": 15,
       "fn_clean": 4,
       "fn_partial": 10,

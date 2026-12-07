@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a tuple's element read by a constant index is its field (issue #73)
+
+A tuple is a `Vec` of its elements to the host, and the SDK reads field `N`
+as `vec_get(t, N)`. Lifted, that rendered as `t.get_unchecked(N)`, which
+no Rust tuple has: 17 hard errors across aqua-amm's swap chains, aqua-rewards'
+reward config, arb-bot's calls, band's symbol rates and blend-emitter's list.
+Where the receiver is known to be a tuple (a parameter, the element of a
+`Vec` parameter, a tuple's field, or a `let` bound to one) and `N` is a
+constant within it, the read is now `t.N`. The ratchet falls from 261 to
+250. band's three reads now show what the lift compares them with (a
+`Symbol` against `0`), errors the missing method had hidden.
+
 ### Fixed — a `Result` whose `Err` arm the lift loses is not read as `Ok` (issue #80)
 
 soroswap's library math (`quote`, `get_amount_out`, `get_amount_in`) and the
