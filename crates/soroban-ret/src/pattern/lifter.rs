@@ -10848,7 +10848,7 @@ impl<'a> LiftContext<'a> {
                                 let v = if !sure {
                                     cov_mark::hit!(uncertain_arm_slot_join_unknown);
                                     StackVal::Unknown
-                                } else if is_pure_condition(&cond_val) {
+                                } else if is_entry_condition(&cond_val) {
                                     cov_mark::hit!(divergent_slot_join_selected);
                                     StackVal::Select {
                                         cond: Box::new(cond_val.clone()),
@@ -32252,6 +32252,42 @@ fn as_zero_one(c: StackVal) -> StackVal {
     }
 }
 
+/// A [pure condition](is_pure_condition) that reads no binding or local,
+/// only parameters and constants: nothing either arm of an `if` assigns
+/// changes it, so a `select` on it made after the `if` still tests what
+/// chose the arm (Greptile P1 on PR #146: an arm can reassign a binding the
+/// condition reads).
+fn is_entry_condition(v: &StackVal) -> bool {
+    fn no_local(e: &SorobanExpr) -> bool {
+        use SorobanExpr as E;
+        match e {
+            E::Local(_) => false,
+            E::EnumConstruct { fields, .. } => fields.iter().all(no_local),
+            E::Eq(a, b)
+            | E::Ne(a, b)
+            | E::Lt(a, b)
+            | E::Le(a, b)
+            | E::Gt(a, b)
+            | E::Ge(a, b)
+            | E::And(a, b)
+            | E::Or(a, b) => no_local(a) && no_local(b),
+            E::Not(a) => no_local(a),
+            E::RawHostCall { args, .. } => args.iter().all(no_local),
+            _ => true,
+        }
+    }
+    fn no_binding(v: &StackVal) -> bool {
+        match v {
+            StackVal::LetBinding(_) => false,
+            StackVal::HostCallResult(e) => no_local(e),
+            StackVal::Eqz(a) => no_binding(a),
+            StackVal::Compare(a, _, b) | StackVal::BinOp(a, _, b) => no_binding(a) && no_binding(b),
+            _ => true,
+        }
+    }
+    is_pure_condition(v) && no_binding(v)
+}
+
 /// A condition built only from bindings, parameters, constants and
 /// arithmetic or comparisons on them: it has the same value wherever it is
 /// evaluated.
@@ -40591,6 +40627,18 @@ mod tests {
             "got {v:?}"
         );
         assert_eq!(join_poison_result(7), StackVal::Unknown);
+        // A condition reading a binding, which an arm may reassign: a select
+        // made after the `if` would test the new value (Greptile P1 on PR
+        // #146).
+        {
+            cov_mark::check!(divergent_slot_join_unknown);
+            let bound = StackVal::Compare(
+                Box::new(StackVal::LetBinding(3)),
+                CmpOp::LtS,
+                Box::new(StackVal::I64(0)),
+            );
+            assert_eq!(join_poison_result_with(6, bound), StackVal::Unknown);
+        }
     }
 
     /// The then arm writes the slot only inside a nested one-armed `if`, so
