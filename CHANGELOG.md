@@ -58,7 +58,7 @@ next statement, past nothing but call-free traps, still has the call
 folded into it.
 
 Four contracts change (soroswap ×2, aqua-amm, blend-backstop). Ratchet
-271 → 269 (aqua-amm 44 → 42); equivalence 0 divergences, holes unchanged.
+265 → 263 (aqua-amm 44 → 42); equivalence 0 divergences, holes unchanged.
 Restoration 88.7 → 88.4: the soroswap router 86.3 → 79.1 and factory
 86.1 → 85.5, holes where the token order was wrong.
 
