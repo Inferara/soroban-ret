@@ -3807,7 +3807,9 @@ fn contract_call_value_is_read_through_one_binding() {
     assert!(refund.contains("balance.into_val(&env),"), "{refund}");
 
     // soroswap factory's `create_pair` calls the new pair's `initialize`
-    // once; its result check is a hole (it called `initialize` again).
+    // once; its result check is a hole (it called `initialize` again). The
+    // tokens it passes are the sorted pair, holes until the sort is read
+    // back (see `a_sorted_pair_is_not_read_unsorted`).
     let factory = decompile(include_bytes!(
         "../../../benchmark-data/mainnet/soroswap-CA4HEQTL.wasm"
     ))
@@ -3815,7 +3817,7 @@ fn contract_call_value_is_read_through_one_binding() {
     let create_pair = body_of(&factory, "create_pair");
     assert_eq!(
         create_pair
-            .matches("self_addr.into_val(&env),token_a.into_val(&env),token_b.into_val(&env)")
+            .matches("self_addr.into_val(&env),todo!(\"unknownvalue\"),todo!(\"unknownvalue\")")
             .count(),
         1,
         "{create_pair}"
@@ -4150,4 +4152,31 @@ fn an_unjoined_branch_local_is_unknown_after_the_if() {
         ),
         "{set}"
     );
+}
+
+/// soroswap's `sort_tokens` helper writes the pair one way where
+/// `token_a < token_b` and the other way where not, from a block it leaves
+/// early. The early exit was no exit: the second write ran on every path,
+/// and every caller read the tokens unsorted (`sort_tokens` returned them
+/// as given; the pair address was derived from the unsorted salt). The
+/// slots are now unknown after the sort: holes, not the wrong order.
+#[test]
+fn a_sorted_pair_is_not_read_unsorted() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/soroswap-CAG5LRYQ.wasm"
+    ))
+    .expect("soroswap should decompile");
+    let sort = body_after(&src, "pub fn sort_tokens(");
+    assert!(!sort.contains("token_a, token_b"), "{sort}");
+    let pair = body_after(&src, "pub fn router_pair_for(");
+    assert!(!pair.contains("token_a.to_xdr"), "{pair}");
+
+    let factory = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/soroswap-CA4HEQTL.wasm"
+    ))
+    .expect("soroswap factory should decompile");
+    let create = body_after(&factory, "pub fn create_pair(");
+    assert!(!create.contains("token_0: token_a"), "{create}");
+    // The pair's `initialize` runs once: its value is read, not called again.
+    assert_eq!(create.matches("invoke_contract").count(), 1, "{create}");
 }
