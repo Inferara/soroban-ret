@@ -715,7 +715,11 @@ use std::process::Command;
 /// band error goes, −1). lightecho's `remove_assets` loses the code its
 /// `Vec` binding fed (issue #140, a dropped loop `return`), so the binding's
 /// type is no longer inferred (+1).
-const ERROR_CEILING: u32 = 289;
+/// → 283 (PR #141 review: a binding an `if` arm in a loop declares is out
+/// of scope after the `if`; a value an arm left that reads it is a hole).
+/// blend-fixed-pool and blend-yieldblox 12→9 each: `map.set(..).len()` /
+/// `.contains_key(..)` read a map through a binding of the arm.
+const ERROR_CEILING: u32 = 283;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
