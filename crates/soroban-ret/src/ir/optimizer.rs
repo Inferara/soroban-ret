@@ -1178,7 +1178,7 @@ fn hoist_post_break_code(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
 
 /// Whether `stmts` are only `break` / `continue` and `if`s on conditions
 /// without side effects whose arms are the same.
-fn only_pure_control_flow(stmts: &[SorobanStmt]) -> bool {
+pub(crate) fn only_pure_control_flow(stmts: &[SorobanStmt]) -> bool {
     stmts.iter().all(|s| match s {
         SorobanStmt::Break | SorobanStmt::Continue => true,
         SorobanStmt::If {
@@ -1190,6 +1190,20 @@ fn only_pure_control_flow(stmts: &[SorobanStmt]) -> bool {
                 && only_pure_control_flow(then_body)
                 && only_pure_control_flow(else_body)
         }
+        _ => false,
+    })
+}
+
+/// Whether `stmts` (control flow only, see [`only_pure_control_flow`]) holds
+/// a `continue`, at any depth.
+fn pure_control_flow_continues(stmts: &[SorobanStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        SorobanStmt::Continue => true,
+        SorobanStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => pure_control_flow_continues(then_body) || pure_control_flow_continues(else_body),
         _ => false,
     })
 }
@@ -1337,10 +1351,13 @@ fn collapse_trivial_loops(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
                     continue;
                 }
                 // A loop whose body is only control flow on side-effect-free
-                // conditions does nothing the rendered code can observe (the
-                // SDK's buffer fill, whose stores are not rendered): the
-                // general form of `loop { if cond { break; } }` above.
-                if only_pure_control_flow(&body) {
+                // conditions, with no way back to its top, leaves on its first
+                // pass having done nothing the rendered code can observe: the
+                // general form of `loop { if cond { break; } }` above. A
+                // `continue` in it is a loop whose exit is not proven (the
+                // SDK's buffer fill, whose counter is not rendered, reads as
+                // `loop { if todo!() { continue } break }`): it stays.
+                if only_pure_control_flow(&body) && !pure_control_flow_continues(&body) {
                     cov_mark::hit!(control_only_loop_collapsed);
                     continue;
                 }
@@ -10010,8 +10027,26 @@ mod tests {
 
     #[test]
     fn a_loop_of_only_pure_control_flow_is_dropped() {
+        // `loop { if c { break } break }` leaves on every path and nothing
+        // in it is observable.
+        let once = vec![SorobanStmt::Loop {
+            body: vec![
+                SorobanStmt::If {
+                    condition: SorobanExpr::UnknownVal,
+                    then_body: vec![SorobanStmt::Break],
+                    else_body: Vec::new(),
+                },
+                SorobanStmt::Break,
+            ],
+        }];
+        {
+            cov_mark::check!(control_only_loop_collapsed);
+            assert!(collapse_trivial_loops(once).is_empty());
+        }
         // A fill loop whose stores are not rendered:
-        // `loop { if c { continue } break }` — nothing in it is observable.
+        // `loop { if c { continue } break }`. Nothing here shows it ends, so
+        // it stays: the lifter drops only the ones the wasm proves count to
+        // their test.
         let fill = |condition: SorobanExpr| {
             vec![SorobanStmt::Loop {
                 body: vec![
@@ -10024,10 +10059,11 @@ mod tests {
                 ],
             }]
         };
-        {
-            cov_mark::check!(control_only_loop_collapsed);
-            assert!(collapse_trivial_loops(fill(SorobanExpr::UnknownVal)).is_empty());
-        }
+        let kept = collapse_trivial_loops(fill(SorobanExpr::UnknownVal));
+        assert!(
+            matches!(kept.as_slice(), [SorobanStmt::Loop { .. }]),
+            "{kept:?}"
+        );
         // An observable condition keeps the loop, at any depth: negated or
         // compared, the storage read is still made.
         let has = || SorobanExpr::StorageHas {

@@ -4050,7 +4050,8 @@ fn a_block_that_continues_its_loop_keeps_the_loop_body() {
 /// lost everything after it. The tag is now unknown, the guards are holes,
 /// and `withdraw` keeps its rewards transfer (`.is_ok() == 0` is `!..is_ok()`).
 /// `clone_pool` reads the pool before the guard: a missing pool reaches the
-/// guard, so the read is not unwrapped. `set_pool`'s getter result is a value
+/// guard, so nothing before it is unwrapped (the read itself, whose value
+/// nothing uses, need not be rendered). `set_pool`'s getter result is a value
 /// block whose `if` exits it early: the pool is written under its own asset,
 /// not one read back from storage.
 #[test]
@@ -4069,8 +4070,9 @@ fn an_unjoined_branch_local_is_unknown_after_the_if() {
         );
     }
     let clone = body_after(&src, "pub fn clone_pool(");
+    let guard = clone.find("PoolDoesntExist").unwrap_or_else(|| panic!("{clone}"));
     assert!(
-        clone.contains(".get::<_, Val>(&PoolDataKeys::Pool(existing_asset));"),
+        !clone[..guard].contains(".unwrap()"),
         "a missing pool traps before its guard:\n{clone}"
     );
     let withdraw = body_after(&src, "pub fn withdraw(");
