@@ -707,7 +707,19 @@ use std::process::Command;
 /// Dropping the proven loop at lift time removes that fabricated trap, and the
 /// recovered body's unannotated `Map::new` is the pre-existing E0283 class:
 /// +2, a deliberate honesty rise).
-const ERROR_CEILING: u32 = 286;
+/// → 289 (issue #139, a `block` in a loop body that returns to the loop
+/// header keeps the loop's labels: +3, a deliberate honesty rise). band's
+/// relayer loops now run their per-element write, keyed by the element the
+/// loop reads; that read is `Vec::get`, an `Option` (+3 `expected Address,
+/// found Option<Address>`, the pre-existing Option-index class; one older
+/// band error goes, −1). lightecho's `remove_assets` loses the code its
+/// `Vec` binding fed (issue #140, a dropped loop `return`), so the binding's
+/// type is no longer inferred (+1).
+/// → 283 (PR #141 review: a binding an `if` arm in a loop declares is out
+/// of scope after the `if`; a value an arm left that reads it is a hole).
+/// blend-fixed-pool and blend-yieldblox 12→9 each: `map.set(..).len()` /
+/// `.contains_key(..)` read a map through a binding of the arm.
+const ERROR_CEILING: u32 = 283;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
