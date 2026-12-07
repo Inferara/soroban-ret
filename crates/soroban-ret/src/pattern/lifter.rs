@@ -31286,7 +31286,7 @@ fn fold_constant_select_compare(a: &StackVal, b: &StackVal, ne: bool) -> Option<
         {
             cov_mark::hit!(niche_tag_compare_folded);
             return Some(if ne {
-                (**cond).clone()
+                as_zero_one((**cond).clone())
             } else {
                 StackVal::Eqz(cond.clone())
             });
@@ -31302,10 +31302,41 @@ fn fold_constant_select_compare(a: &StackVal, b: &StackVal, ne: bool) -> Option<
     let (on_true, on_false) = ((x == k) != ne, (y == k) != ne);
     cov_mark::hit!(select_compare_folded);
     Some(match (on_true, on_false) {
-        (true, false) => cond,
+        (true, false) => as_zero_one(cond),
         (false, true) => StackVal::Eqz(Box::new(cond)),
         (t, _) => StackVal::I32(t as i32),
     })
+}
+
+/// `c` as a comparison yields it: 0 or 1. A wasm condition holds for any
+/// nonzero integer, so one that is not already a test is `c != 0`, written
+/// `eqz(eqz(c))` (PR #143 review: `select(c, v, niche 2) != 2` is `1` for
+/// `c == 3`, not `3`).
+fn as_zero_one(c: StackVal) -> StackVal {
+    let test = match &c {
+        StackVal::Compare(..) | StackVal::Eqz(_) => true,
+        StackVal::HostCallResult(e) => matches!(
+            **e,
+            SorobanExpr::Eq(..)
+                | SorobanExpr::Ne(..)
+                | SorobanExpr::Lt(..)
+                | SorobanExpr::Le(..)
+                | SorobanExpr::Gt(..)
+                | SorobanExpr::Ge(..)
+                | SorobanExpr::And(..)
+                | SorobanExpr::Or(..)
+                | SorobanExpr::Not(_)
+                | SorobanExpr::BoolLiteral(_)
+                | SorobanExpr::StorageHas { .. }
+        ),
+        _ => false,
+    };
+    if test {
+        c
+    } else {
+        cov_mark::hit!(select_compare_condition_normalized);
+        StackVal::Eqz(Box::new(StackVal::Eqz(Box::new(c))))
+    }
 }
 
 /// A condition built only from bindings, parameters, constants and
@@ -34099,6 +34130,13 @@ mod tests {
         };
         let now = CALLS_LIFTED.with(|c| c.get());
         assert!(fold_constant_select_compare(&sel(now), &StackVal::I32(2), false).is_some());
+        // `!= 2` is `c != 0`, 0 or 1: `c` itself may be any nonzero integer.
+        assert_eq!(
+            fold_constant_select_compare(&sel(now), &StackVal::I32(2), true),
+            Some(StackVal::Eqz(Box::new(StackVal::Eqz(Box::new(
+                StackVal::Param("c".into())
+            )))))
+        );
         assert!(
             fold_constant_select_compare(&sel(now.wrapping_sub(1)), &StackVal::I32(2), false)
                 .is_none()
@@ -35422,10 +35460,26 @@ mod tests {
             else_val: Box::new(StackVal::I32(y)),
         };
         let k = StackVal::I32;
-        // `select(c, 4, 7) != 7` is `c`; `== 7` is `!c`; either order.
+        // `select(c, 4, 7) != 7` is `c != 0` (0 or 1, where `c` may be any
+        // nonzero integer); `== 7` is `!c`; either order.
+        let nonzero = StackVal::Eqz(Box::new(StackVal::Eqz(Box::new(c.clone()))));
+        {
+            cov_mark::check!(select_compare_condition_normalized);
+            assert_eq!(
+                fold_constant_select_compare(&sel(4, 7), &k(7), true),
+                Some(nonzero)
+            );
+        }
+        // A condition that is already a test is returned as it is.
+        let test = StackVal::Compare(Box::new(c.clone()), CmpOp::LtU, Box::new(StackVal::I32(3)));
+        let on_test = StackVal::Select {
+            cond: Box::new(test.clone()),
+            then_val: Box::new(StackVal::I32(4)),
+            else_val: Box::new(StackVal::I32(7)),
+        };
         assert_eq!(
-            fold_constant_select_compare(&sel(4, 7), &k(7), true),
-            Some(c.clone())
+            fold_constant_select_compare(&on_test, &k(7), true),
+            Some(test)
         );
         assert_eq!(
             fold_constant_select_compare(&k(7), &sel(4, 7), false),
@@ -35441,17 +35495,19 @@ mod tests {
             fold_constant_select_compare(&sel(4, 7), &k(9), true),
             Some(StackVal::I32(1))
         );
-        // The helper-result form: a select expression.
+        // The helper-result form: a select expression on a test.
+        let has = SorobanExpr::Ne(
+            Box::new(SorobanExpr::Param("c".to_string())),
+            Box::new(SorobanExpr::I32Literal(0)),
+        );
         let expr = StackVal::HostCallResult(Box::new(SorobanExpr::Select {
-            cond: Box::new(SorobanExpr::Param("c".to_string())),
+            cond: Box::new(has.clone()),
             then_val: Box::new(SorobanExpr::I32Literal(4)),
             else_val: Box::new(SorobanExpr::I32Literal(7)),
         }));
         assert_eq!(
             fold_constant_select_compare(&expr, &k(7), true),
-            Some(StackVal::HostCallResult(Box::new(SorobanExpr::Param(
-                "c".to_string()
-            ))))
+            Some(StackVal::HostCallResult(Box::new(has)))
         );
         // An arm that is not a constant is not folded.
         let open = StackVal::Select {
