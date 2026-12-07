@@ -724,7 +724,14 @@ use std::process::Command;
 /// band 19→13, aqua-rewards 82→77, aqua-amm 45→44, lightecho 7→6,
 /// soroswap-CAG5 4→2, and fxdao-llp 4→0 compiles (its pool guards are the
 /// real `!has(key)` checks first, so it executes with 0 divergences).
-const ERROR_CEILING: u32 = 264;
+/// → 265 (issue #73: ybx-claim compiles, −1; +2 honest unmask). `refund`
+/// reads the ledger sequence (the host's `U32Val`), types its `balance` call
+/// `i128` and returns it from the arm. The sequence also replaces a hole in
+/// each blend pool's auction check: `if todo!()` is now `if sequence <
+/// get(&ResConfig(todo!())).unwrap().block + 500`, and that read stays
+/// untyped on purpose (its key is lost; the same E0282 is on the lines
+/// above it), +1 each.
+const ERROR_CEILING: u32 = 265;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

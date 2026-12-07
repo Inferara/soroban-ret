@@ -4694,8 +4694,10 @@ fn fold_expr(expr: SorobanExpr) -> SorobanExpr {
             if let Some(result) = try_fold_literal_cmp(&lhs, &rhs, |a, b| a == b) {
                 return result;
             }
-            // Tautology: a == a → true (SorobanExpr derives PartialEq)
-            if lhs == rhs {
+            // Tautology: a == a → true (SorobanExpr derives PartialEq).
+            // Not for an operand with a hole in it: two `todo!()`s are two
+            // values the lift lost, not one.
+            if lhs == rhs && !compare_has_hole(&lhs) {
                 return SorobanExpr::BoolLiteral(true);
             }
             // Decode Val-encoded threshold: (N << 32) | 0xFFFFFFFF → U32Literal(N)
@@ -4763,8 +4765,10 @@ fn fold_expr(expr: SorobanExpr) -> SorobanExpr {
             if let Some(result) = try_fold_literal_cmp(&lhs, &rhs, |a, b| a != b) {
                 return result;
             }
-            // Tautology: a != a → false (SorobanExpr derives PartialEq)
-            if lhs == rhs {
+            // Tautology: a != a → false, with the same exception: aqua-rewards
+            // tests the ledger sequence against the one it last synced at,
+            // and with both lost the whole sync was folded away.
+            if lhs == rhs && !compare_has_hole(&lhs) {
                 return SorobanExpr::BoolLiteral(false);
             }
             // Decode Val-encoded threshold: (N << 32) | 0xFFFFFFFF → U32Literal(N)
@@ -6580,6 +6584,16 @@ fn substitute_local_in_expr(expr: &mut SorobanExpr, idx: u32, value: &SorobanExp
         // Leaves: literals, Param, Env, LedgerX, ContractError, etc.
         _ => false,
     }
+}
+
+/// True when a compared operand holds a value the lift lost: equal-looking
+/// operands then need not be equal.
+fn compare_has_hole(e: &SorobanExpr) -> bool {
+    let hole = expr_contains(e, &SorobanExpr::UnknownVal);
+    if hole {
+        cov_mark::hit!(self_compare_with_hole_kept);
+    }
+    hole
 }
 
 /// Returns true for expressions that call out to the host environment or have
@@ -9182,6 +9196,37 @@ mod tests {
             )),
         );
         assert_eq!(fold_expr(carry), SorobanExpr::Param("x".into()));
+    }
+
+    /// `a == a` / `a != a` fold only when `a` has no hole: two `todo!()`s
+    /// are two lost values (aqua-rewards's reserve sync, `sequence !=
+    /// last_synced`, was folded away with both sides lost).
+    #[test]
+    fn a_self_compare_with_a_hole_is_kept() {
+        let lost = || {
+            SorobanExpr::Add(
+                Box::new(SorobanExpr::UnknownVal),
+                Box::new(SorobanExpr::U32Literal(1)),
+            )
+        };
+        cov_mark::check!(self_compare_with_hole_kept);
+        assert!(matches!(
+            fold_expr(SorobanExpr::Ne(Box::new(lost()), Box::new(lost()))),
+            SorobanExpr::Ne(..)
+        ));
+        assert!(matches!(
+            fold_expr(SorobanExpr::Eq(Box::new(lost()), Box::new(lost()))),
+            SorobanExpr::Eq(..)
+        ));
+        let x = || SorobanExpr::Param("x".into());
+        assert_eq!(
+            fold_expr(SorobanExpr::Ne(Box::new(x()), Box::new(x()))),
+            SorobanExpr::BoolLiteral(false)
+        );
+        assert_eq!(
+            fold_expr(SorobanExpr::Eq(Box::new(x()), Box::new(x()))),
+            SorobanExpr::BoolLiteral(true)
+        );
     }
 
     #[test]
