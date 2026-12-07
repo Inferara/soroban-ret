@@ -2441,19 +2441,19 @@ fn a_loop_index_read_at_its_entry_value_is_a_hole() {
     assert_in_fn(
         &src,
         "pub fn migrate_deposits",
-        &["depositors.get(todo!(\"unknown value\"))"],
+        &["depositors.get_unchecked(todo!(\"unknown value\"))"],
     );
     assert!(
-        !src.contains("depositors.get(0)"),
+        !src.contains("depositors.get(0)") && !src.contains("depositors.get_unchecked(0)"),
         "a loop index read as its entry value:\n{src}"
     );
     let wasm = include_bytes!("../../../benchmark-data/mainnet/band-protocol-CCQXWMZV.wasm");
     let src = decompile(wasm).expect("band should decompile");
     assert!(
-        !src.contains("symbol_rates.get(0)"),
+        !src.contains("symbol_rates.get(0)") && !src.contains("symbol_rates.get_unchecked(0)"),
         "a loop index read as its entry value:\n{src}"
     );
-    assert!(src.contains("symbol_rates.get(todo!(\"unknown value\"))"));
+    assert!(src.contains("symbol_rates.get_unchecked(todo!(\"unknown value\"))"));
 }
 
 /// Issue #73: a union variant whose payload is a tuple is built from the
@@ -4042,31 +4042,88 @@ fn a_block_that_continues_its_loop_keeps_the_loop_body() {
     assert!(!body.contains("DataKey::Admin, &()"), "{body}");
 }
 
+/// ybx-claim's `refund`: `if env.ledger().sequence() > deadline` (the
+/// sequence is the host's `U32Val` shifted down, and was a hole), asks its
+/// token for `balance` as an `i128` (the call's out-of-line decode, with the
+/// `Result` of an 8-aligned build, traps on a failed decode as the typed
+/// call does), transfers it when positive and returns it. The arm's
+/// `return` was dropped, so every refund fell into `DeadlineError`. The
+/// returned value reads the one `balance` call. A guard the lift drops
+/// silently keeps the arm's return implicit: band's `is_relayer` traps first
+/// when it has no admin, so its value stays a hole rather than a clean
+/// `has(..)` with the guard gone.
+#[test]
+fn an_if_arm_returns_the_call_it_made() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/ybx-claim-contract-CBBM3WOK.wasm"
+    ))
+    .expect("ybx-claim should decompile");
+    let refund = body_after(&src, "pub fn refund(");
+    assert_in_fn(
+        refund,
+        "refund",
+        &[
+            "if env.ledger().sequence()",
+            "let balance = env.invoke_contract::<i128>(",
+            "if balance > 0 {",
+            "return balance;",
+            "panic_with_error!(&env, ContractError::DeadlineError)",
+        ],
+    );
+    assert_eq!(
+        refund.matches("symbol_short!(\"balance\")").count(),
+        1,
+        "{refund}"
+    );
+    let claim = body_after(&src, "pub fn claim(");
+    assert!(
+        claim.contains(".get::<_, Val>(&DistributorKey::Claim(user.clone()))"),
+        "an unread get takes `Val`, not the `!` fallback:\n{claim}"
+    );
+
+    let band = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/band-protocol-CCQXWMZV.wasm"
+    ))
+    .expect("band should decompile");
+    let relayer = body_after(&band, "pub fn is_relayer(");
+    assert!(relayer.contains("todo!("), "{relayer}");
+}
+
 /// A local that the two arms of an `if` leave different, with no variable
 /// to hold it, kept its value from before the `if`. fxdao-llp's pool getter
 /// leaves the `Option` tag `2` there and the decoded flag in the found arm:
 /// every caller's `tag == 2` check read `2 == 2`, the `PoolDoesntExist`
 /// guard folded to an unconditional panic or was dropped, and `withdraw`
-/// lost everything after it. The tag is now unknown, the guards are holes,
-/// and `withdraw` keeps its rewards transfer (`.is_ok() == 0` is `!..is_ok()`).
-/// `clone_pool` reads the pool before the guard: a missing pool reaches the
-/// guard, so nothing before it is unwrapped (the read itself, whose value
-/// nothing uses, need not be rendered). `set_pool`'s getter result is a value
-/// block whose `if` exits it early: the pool is written under its own asset,
-/// not one read back from storage.
+/// lost everything after it. The tag is the getter's `Option` niche: `2`
+/// unless the pool was found, and the found pool's flag is never `2` (that
+/// decode traps). So `tag == 2` is `!has(key)`, and the guards are the
+/// contract's own check. `withdraw` keeps its rewards transfer
+/// (`.is_ok() == 0` is `!..is_ok()`). `clone_pool` reads the pool before the
+/// guard: a missing pool reaches the guard, so nothing before it is
+/// unwrapped (the read itself, whose value nothing uses, need not be
+/// rendered); nor is `set_pool`'s read, which makes a new pool where none is
+/// stored.
+/// `set_pool`'s getter result is a value block whose `if` exits it early:
+/// the pool is written under its own asset, not one read back from storage.
 #[test]
 fn an_unjoined_branch_local_is_unknown_after_the_if() {
     let wasm = include_bytes!(
         "../../../benchmark-data/mainnet/fxdao-liquidity-locking-pool-CDCART6W.wasm"
     );
     let src = decompile(wasm).expect("fxdao liquidity pool should decompile");
-    for f in ["pub fn clone_pool(", "pub fn toggle_pool("] {
+    for (f, asset) in [
+        ("pub fn clone_pool(", "existing_asset"),
+        ("pub fn toggle_pool(", "deposit_asset"),
+    ] {
         let body = body_after(&src, f);
-        assert!(
-            body.contains(
-                "if todo!(\"unknown value\") {\n            panic_with_error!(&env, ContractErrors::PoolDoesntExist);"
-            ),
-            "the missing-pool guard is gone:\n{body}"
+        assert_in_fn(
+            body,
+            f,
+            &[
+                "if !env",
+                &format!(".has(&PoolDataKeys::Pool({asset}"),
+                "panic_with_error!(&env, ContractErrors::PoolDoesntExist);",
+            ],
         );
     }
     let clone = body_after(&src, "pub fn clone_pool(");
@@ -4077,6 +4134,7 @@ fn an_unjoined_branch_local_is_unknown_after_the_if() {
         !clone[..guard].contains(".unwrap()"),
         "a missing pool traps before its guard:\n{clone}"
     );
+    assert!(!src.contains("todo!(\"unknown value\") {\n            panic_with_error!(&env, ContractErrors::PoolDoesntExist)"), "{src}");
     let withdraw = body_after(&src, "pub fn withdraw(");
     assert!(
         withdraw.contains("ContractErrors::DepositIsStillLocked"),
@@ -4085,6 +4143,7 @@ fn an_unjoined_branch_local_is_unknown_after_the_if() {
     assert!(withdraw.contains("if !env"), "{withdraw}");
     assert!(!withdraw.contains("== 0"), "{withdraw}");
     let set = body_after(&src, "pub fn set_pool(");
+    assert!(!set.contains(".unwrap()"), "a missing pool traps:\n{set}");
     assert!(
         set.contains(
             ".set::<_, soroban_sdk::Val>(\n            &PoolDataKeys::Pool(deposit_asset.clone()),"
