@@ -19,7 +19,7 @@ element is now `get_unchecked`, which is the same trapping read
 compared with `None`/`Some`, the receiver of an `Option` method, or aliased
 by a binding used that way.
 
-The ratchet goes 287 → 268: band 19→13, aqua-rewards 82→77, aqua-amm
+The ratchet goes 289 → 270: band 19→13, aqua-rewards 82→77, aqua-amm
 45→44, lightecho 7→6, soroswap-CAG5 4→2, and fxdao-llp 4→0. fxdao-llp
 compiles, so the equivalence gate executes it for the first time: 12
 functions, 2360 cases, **0 divergences**. That needed the two fixes above
@@ -41,7 +41,10 @@ The lift now proves the found arm cannot leave `2` (`niche_proof_arms`:
 `unreachable`, and nothing later in the arm writes `l`). It then joins the
 tag as `select(c, flag, niche 2)`, and a test of that against `2` reads back
 `!c`. Each guard is now the contract's own
-`if !has(Pool(asset)) { panic_with_error!(PoolDoesntExist) }`.
+`if !has(Pool(asset)) { panic_with_error!(PoolDoesntExist) }`. The proof
+holds only where every path through the arm passes the trap: a branch
+before it that leaves the arm other than to the trap (`leaves_but_to_trap`)
+would reach the join with `l` still `k`, and there is no proof.
 
 The read of a key that a later `if` tests for presence again is no longer
 unwrapped (`unwrap_reads_only_where_missing_traps`, run before optimizing).
@@ -52,7 +55,7 @@ fxdao-llp's `set_pool` makes a new pool where none is stored. The SDK's
 same shape.
 
 Five contracts change. fxdao-vault gains `if !has(CoreState) { panic!() }`,
-the `unwrap` of its missing state. The ratchet holds at 287, and
+the `unwrap` of its missing state. The ratchet holds at 289, and
 equivalence is unchanged (0 divergences). Restoration is 88.4 → 88.5:
 fxdao-llp 87.4 → 89.2, fxdao-vault 87.9 → 88.7.
 

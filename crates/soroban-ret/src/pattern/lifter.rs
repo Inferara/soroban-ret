@@ -17007,6 +17007,30 @@ fn blocks_contain_branch(blocks: &[super::structurize::StructuredBlock]) -> bool
     })
 }
 
+/// True when a branch in `seq`, an `if` arm's code at nesting `depth`
+/// inside the arm, leaves the arm for anywhere but the trap: label `depth`
+/// is the arm's own end, `depth + 1` the trapping block around it.
+fn leaves_but_to_trap(seq: &[super::structurize::StructuredBlock], depth: u32) -> bool {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    let escapes = |k: u32| k >= depth && k != depth + 1;
+    seq.iter().any(|b| match b {
+        SB::Instruction(WI::Br(k) | WI::BrIf(k)) => escapes(*k),
+        SB::Instruction(WI::BrTable { targets, default }) => {
+            escapes(*default) || targets.iter().any(|t| escapes(*t))
+        }
+        SB::Instruction(WI::Return) => false,
+        SB::Instruction(WI::Block { .. } | WI::Loop { .. } | WI::If { .. }) => true,
+        SB::Block { body, .. } | SB::Loop { body, .. } => leaves_but_to_trap(body, depth + 1),
+        SB::IfElse {
+            then_body,
+            else_body,
+            ..
+        } => leaves_but_to_trap(then_body, depth + 1) || leaves_but_to_trap(else_body, depth + 1),
+        _ => false,
+    })
+}
+
 /// `block { .. if c { ..; local.tee l; i32.const k; i32.eq; br_if 1; .. }
 /// .. } unreachable`: the `br_if` leaves to the trap, so where the arm goes
 /// on, local `l` is not `k`. Collect, by the address of the arm, the
@@ -17055,9 +17079,14 @@ fn niche_proof_arms(
                         ] => Some((at, *l, *k)),
                         _ => None,
                     });
+                // Every path to the end of the arm passes the proof: before
+                // it, nothing leaves the arm but to the trap (label 1 at the
+                // arm's top). A `br_if 0` there would reach the join with
+                // `l` still `k`.
                 if let Some((at, l, k)) = proof
                     && !then_body.is_empty()
                     && !writes(&then_body[at + 1..], l)
+                    && !leaves_but_to_trap(&then_body[..at], 0)
                 {
                     out.insert(then_body.as_ptr() as usize, (l, k));
                 }
@@ -33982,6 +34011,38 @@ mod tests {
         let mut arms = HashMap::new();
         niche_proof_arms(&no_trap, &mut arms);
         assert!(arms.is_empty());
+        // A branch before the proof that leaves the arm for its end reaches
+        // the join with `t` still `2`: no proof. One to the trap keeps it.
+        let early = |at: u32, nested: bool| {
+            let mut s = seq(2);
+            let SB::Block { body, .. } = &mut s[2] else {
+                unreachable!()
+            };
+            let SB::IfElse { then_body, .. } = &mut body[1] else {
+                unreachable!()
+            };
+            let exit = vec![
+                SB::Instruction(WI::LocalGet(0)),
+                SB::Instruction(WI::BrIf(at)),
+            ];
+            let exit = if nested {
+                vec![SB::Block {
+                    block_type: BlockType::Empty,
+                    body: exit,
+                }]
+            } else {
+                exit
+            };
+            then_body.splice(0..0, exit);
+            let mut arms = HashMap::new();
+            niche_proof_arms(&s, &mut arms);
+            arms.len()
+        };
+        assert_eq!(early(0, false), 0);
+        assert_eq!(early(1, true), 0);
+        assert_eq!(early(1, false), 1);
+        assert_eq!(early(2, true), 1);
+        assert_eq!(early(0, true), 1);
     }
 
     /// `block (result t) { pre; if c { A; br 1 } rest }` lifts as `if c { A }

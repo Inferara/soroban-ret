@@ -4074,7 +4074,7 @@ fn an_unjoined_branch_local_is_unknown_after_the_if() {
             f,
             &[
                 "if !env",
-                &format!(".has(&PoolDataKeys::Pool({asset}.clone()))"),
+                &format!(".has(&PoolDataKeys::Pool({asset}"),
                 "panic_with_error!(&env, ContractErrors::PoolDoesntExist);",
             ],
         );
