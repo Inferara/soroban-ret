@@ -1309,6 +1309,28 @@ impl<'a> LiftContext<'a> {
     /// writes holds an unknown value at the top of the body (an iteration
     /// may see the previous one's write) and after the loop.
     ///
+    /// Emit the lifted `body` of the WASM loop `wasm_body`. A counted loop
+    /// (a counter stepped and tested against its bound in the WASM) whose
+    /// lifted body is only control flow on side-effect-free conditions is
+    /// the SDK's buffer fill or copy: its stores are modelled, not rendered,
+    /// and it leaves when the count runs out, so nothing of it is left to
+    /// render. Without that proof such a body may never leave (a `continue`
+    /// on a condition the body does not change), and the loop stays.
+    fn push_loop(
+        &mut self,
+        wasm_body: &[super::structurize::StructuredBlock],
+        body: Vec<SorobanStmt>,
+    ) {
+        if crate::ir::optimizer::only_pure_control_flow(&body)
+            && (detect_counted_loop(wasm_body, self.wasm_module).is_some()
+                || steps_a_counter_to_its_test(wasm_body))
+        {
+            cov_mark::hit!(counted_control_only_loop_dropped);
+            return;
+        }
+        self.stmts.push(SorobanStmt::Loop { body });
+    }
+
     /// `Some(())` when the loop was lifted; `None` leaves no trace.
     fn try_lift_exact_loop(
         &mut self,
@@ -1450,7 +1472,7 @@ impl<'a> LiftContext<'a> {
         // `v as u64`, the zero-extension the code performs.
         let body = widen_u32_against_u64_vars(body);
         self.stmts.extend(lets);
-        self.stmts.push(SorobanStmt::Loop { body });
+        self.push_loop(loop_body, body);
         self.found_host_calls = true;
         for l in &written {
             self.locals[*l as usize] = StackVal::Unknown;
@@ -10476,7 +10498,7 @@ impl<'a> LiftContext<'a> {
                     }
 
                     if !loop_stmts.is_empty() {
-                        self.stmts.push(SorobanStmt::Loop { body: loop_stmts });
+                        self.push_loop(body, loop_stmts);
                     }
 
                     // Issue #38 t23: arm the relay for the next loop. Armed
@@ -13560,7 +13582,7 @@ impl<'a> LiftContext<'a> {
                     self.found_host_calls |= inner_ctx.found_host_calls;
                     self.taint_loop_variant_slots(loop_pre_wpos);
                     if !inner_stmts.is_empty() {
-                        self.stmts.push(SorobanStmt::Loop { body: inner_stmts });
+                        self.push_loop(body, inner_stmts);
                     }
                 }
                 StructuredBlock::IfElse {
@@ -14713,6 +14735,10 @@ fn lift_function_body_once(
     ctx.at_body_top = true;
     ctx.lift_structured(&structured);
     let unlowered = I128_LOWER_FAILURES.with(|c| c.get());
+    // The arm returns each walk records belong to that walk's body: the
+    // walk of the original shape below records its own, and only the kept
+    // body's count against its `return`s (`arm_stack_returns_only`).
+    let structured_arm_returns = ARM_STACK_RETURNS.with(|m| std::mem::take(&mut *m.borrow_mut()));
     // The rewrite is an exact control-flow transformation, so it can only
     // ADD paths the sequential walk flattened away — never lose an effect.
     // Where the lift of the rewritten body loses one anyway (the lifter's
@@ -14732,6 +14758,7 @@ fn lift_function_body_once(
         plain.func_index = Some(func_index);
         plain.at_body_top = true;
         plain.lift_structured(&unrewritten);
+        let plain_arm_returns = ARM_STACK_RETURNS.with(|m| std::mem::take(&mut *m.borrow_mut()));
         let (kept, lost) = (effect_census(&ctx.stmts), effect_census(&plain.stmts));
         // A terminator with statements after it is cut there by dead-code
         // removal: an inlined helper's stray `panic!` that the guard
@@ -14754,7 +14781,12 @@ fn lift_function_body_once(
             }
             ctx = plain;
             restructured = false;
+            ARM_STACK_RETURNS.with(|m| *m.borrow_mut() = plain_arm_returns);
+        } else {
+            ARM_STACK_RETURNS.with(|m| *m.borrow_mut() = structured_arm_returns);
         }
+    } else {
+        ARM_STACK_RETURNS.with(|m| *m.borrow_mut() = structured_arm_returns);
     }
 
     // An inlined helper's `return` is spliced in as a bare `return`. Where
@@ -17182,6 +17214,30 @@ fn blocks_contain_branch(blocks: &[super::structurize::StructuredBlock]) -> bool
     })
 }
 
+/// True when a branch in `seq`, an `if` arm's code at nesting `depth`
+/// inside the arm, leaves the arm for anywhere but the trap: label `depth`
+/// is the arm's own end, `depth + 1` the trapping block around it.
+fn leaves_but_to_trap(seq: &[super::structurize::StructuredBlock], depth: u32) -> bool {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    let escapes = |k: u32| k >= depth && k != depth + 1;
+    seq.iter().any(|b| match b {
+        SB::Instruction(WI::Br(k) | WI::BrIf(k)) => escapes(*k),
+        SB::Instruction(WI::BrTable { targets, default }) => {
+            escapes(*default) || targets.iter().any(|t| escapes(*t))
+        }
+        SB::Instruction(WI::Return) => false,
+        SB::Instruction(WI::Block { .. } | WI::Loop { .. } | WI::If { .. }) => true,
+        SB::Block { body, .. } | SB::Loop { body, .. } => leaves_but_to_trap(body, depth + 1),
+        SB::IfElse {
+            then_body,
+            else_body,
+            ..
+        } => leaves_but_to_trap(then_body, depth + 1) || leaves_but_to_trap(else_body, depth + 1),
+        _ => false,
+    })
+}
+
 /// `block { .. if c { ..; local.tee l; i32.const k; i32.eq; br_if 1; .. }
 /// .. } unreachable`: the `br_if` leaves to the trap, so where the arm goes
 /// on, local `l` is not `k`. Collect, by the address of the arm, the
@@ -17230,9 +17286,14 @@ fn niche_proof_arms(
                         ] => Some((at, *l, *k)),
                         _ => None,
                     });
+                // Every path to the end of the arm passes the proof: before
+                // it, nothing leaves the arm but to the trap (label 1 at the
+                // arm's top). A `br_if 0` there would reach the join with
+                // `l` still `k`.
                 if let Some((at, l, k)) = proof
                     && !then_body.is_empty()
                     && !writes(&then_body[at + 1..], l)
+                    && !leaves_but_to_trap(&then_body[..at], 0)
                 {
                     out.insert(then_body.as_ptr() as usize, (l, k));
                 }
@@ -27370,6 +27431,77 @@ struct CountedLoopInfo {
     bound: Option<i64>,
 }
 
+/// The compiler's own copy, fill and power loops: a local stepped by a
+/// constant every pass (`c ± k`, or `c >> k` unsigned) and tested by the
+/// loop's branch: compared with a constant or another local, tested for
+/// zero, or (a count-down) branched on itself right after the step
+/// (`local.tee c; br_if`). The test may read the stepped value straight off
+/// the `local.tee`. Narrower than [`detect_counted_loop`] in what it
+/// certifies (only that the loop runs its count out) and wider in shape; it
+/// gates nothing but dropping a loop no rendered code can observe.
+fn steps_a_counter_to_its_test(body: &[super::structurize::StructuredBlock]) -> bool {
+    use crate::wasm::ir::WasmInstr as W;
+    let mut all = Vec::new();
+    collect_instrs(body, &mut all);
+    let mut counters: Vec<u32> = Vec::new();
+    for w in all.windows(4) {
+        let (W::LocalSet(c) | W::LocalTee(c)) = w[3] else {
+            continue;
+        };
+        let steps = match (w[0], w[1], w[2]) {
+            (W::LocalGet(g), W::I32Const(k), W::I32Add | W::I32Sub) => *g == *c && *k != 0,
+            (W::LocalGet(g), W::I64Const(k), W::I64Add | W::I64Sub) => *g == *c && *k != 0,
+            (W::LocalGet(g), W::I32Const(k), W::I32ShrU) => *g == *c && *k & 31 != 0,
+            (W::LocalGet(g), W::I64Const(k), W::I64ShrU) => *g == *c && *k & 63 != 0,
+            _ => false,
+        };
+        if steps && !counters.contains(c) {
+            counters.push(*c);
+        }
+    }
+    let reads = |i: &W, c: u32| matches!(i, W::LocalGet(g) | W::LocalTee(g) if *g == c);
+    let is_cmp = |i: &W| {
+        matches!(
+            i,
+            W::I32Eq
+                | W::I32Ne
+                | W::I32LtU
+                | W::I32LtS
+                | W::I32GtU
+                | W::I32GtS
+                | W::I32LeU
+                | W::I32LeS
+                | W::I32GeU
+                | W::I32GeS
+                | W::I64Eq
+                | W::I64Ne
+                | W::I64LtU
+                | W::I64LtS
+                | W::I64GtU
+                | W::I64GtS
+                | W::I64LeU
+                | W::I64LeS
+                | W::I64GeU
+                | W::I64GeS
+        )
+    };
+    let branch = |i: &W| matches!(i, W::BrIf(_) | W::If { .. });
+    counters.iter().any(|&c| {
+        all.windows(4).any(|w| {
+            reads(w[0], c)
+                && matches!(w[1], W::I32Const(_) | W::I64Const(_) | W::LocalGet(_))
+                && !matches!(w[1], W::LocalGet(g) if *g == c)
+                && is_cmp(w[2])
+                && branch(w[3])
+        }) || all
+            .windows(3)
+            .any(|w| reads(w[0], c) && matches!(w[1], W::I32Eqz | W::I64Eqz) && branch(w[2]))
+            || all
+                .windows(2)
+                .any(|w| matches!(w[0], W::LocalTee(g) if *g == c) && matches!(w[1], W::BrIf(_)))
+    })
+}
+
 /// Recognize a counted loop: a body containing both a counter step
 /// `local.get C; (i32|i64).const S; (i32|i64).add; local.set C` (S != 0) and an
 /// exit test on the same counter `C` — a comparison (`eq|ne|lt|gt|le|ge`)
@@ -33632,6 +33764,52 @@ mod tests {
     //! land here first.
     use super::*;
 
+    // ----- steps_a_counter_to_its_test (issue #80 review) --------------
+
+    #[test]
+    fn a_loop_counts_only_when_its_stepped_counter_feeds_the_branch() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::WasmInstr as W;
+        let body = |instrs: Vec<W>| instrs.into_iter().map(SB::Instruction).collect::<Vec<_>>();
+        let step = || vec![W::LocalGet(1), W::I32Const(4), W::I32Add, W::LocalSet(1)];
+        // `i += 4; br_if (i != 40)`: the counter steps to its test.
+        let mut counted = step();
+        counted.extend([W::LocalGet(1), W::I32Const(40), W::I32Ne, W::BrIf(0)]);
+        assert!(steps_a_counter_to_its_test(&body(counted)));
+        // A count-down tested for zero, and one branched on straight off the tee.
+        let mut to_zero = vec![W::LocalGet(2), W::I32Const(1), W::I32Sub, W::LocalTee(2)];
+        to_zero.extend([W::I32Eqz, W::BrIf(1)]);
+        assert!(steps_a_counter_to_its_test(&body(to_zero)));
+        let tee = vec![
+            W::LocalGet(2),
+            W::I32Const(1),
+            W::I32Sub,
+            W::LocalTee(2),
+            W::BrIf(0),
+        ];
+        assert!(steps_a_counter_to_its_test(&body(tee)));
+        // The branch tests a different local the loop never steps: no proof.
+        let mut other = step();
+        other.extend([W::LocalGet(3), W::I32Const(40), W::I32Ne, W::BrIf(0)]);
+        assert!(!steps_a_counter_to_its_test(&body(other)));
+        // A step of zero is no step.
+        let still = vec![
+            W::LocalGet(1),
+            W::I32Const(0),
+            W::I32Add,
+            W::LocalSet(1),
+            W::LocalGet(1),
+            W::I32Const(40),
+            W::I32Ne,
+            W::BrIf(0),
+        ];
+        assert!(!steps_a_counter_to_its_test(&body(still)));
+        // Compared with itself, the counter bounds nothing.
+        let mut itself = step();
+        itself.extend([W::LocalGet(1), W::LocalGet(1), W::I32Ne, W::BrIf(0)]);
+        assert!(!steps_a_counter_to_its_test(&body(itself)));
+    }
+
     // ----- frame_slot_key (Phase 4.1) ----------------------------------
 
     #[test]
@@ -34692,6 +34870,38 @@ mod tests {
         let mut arms = HashMap::new();
         niche_proof_arms(&no_trap, &mut arms);
         assert!(arms.is_empty());
+        // A branch before the proof that leaves the arm for its end reaches
+        // the join with `t` still `2`: no proof. One to the trap keeps it.
+        let early = |at: u32, nested: bool| {
+            let mut s = seq(2);
+            let SB::Block { body, .. } = &mut s[2] else {
+                unreachable!()
+            };
+            let SB::IfElse { then_body, .. } = &mut body[1] else {
+                unreachable!()
+            };
+            let exit = vec![
+                SB::Instruction(WI::LocalGet(0)),
+                SB::Instruction(WI::BrIf(at)),
+            ];
+            let exit = if nested {
+                vec![SB::Block {
+                    block_type: BlockType::Empty,
+                    body: exit,
+                }]
+            } else {
+                exit
+            };
+            then_body.splice(0..0, exit);
+            let mut arms = HashMap::new();
+            niche_proof_arms(&s, &mut arms);
+            arms.len()
+        };
+        assert_eq!(early(0, false), 0);
+        assert_eq!(early(1, true), 0);
+        assert_eq!(early(1, false), 1);
+        assert_eq!(early(2, true), 1);
+        assert_eq!(early(0, true), 1);
     }
 
     /// `block (result t) { pre; if c { A; br 1 } rest }` lifts as `if c { A }

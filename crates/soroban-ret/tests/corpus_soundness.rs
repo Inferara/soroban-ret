@@ -700,7 +700,14 @@ use std::process::Command;
 /// code: `.set` / `.get` on lost receivers (`()`, `Symbol`), the pre-existing
 /// lost-map class of issue #34. soroban-domains 30→28. Equivalence holds at 0
 /// divergences.
-/// → 287 (issue #139, a `block` in a loop body that returns to the loop
+/// → 286 (issue #80 review: a pure-control loop with a `continue` is dropped
+/// only where the wasm proves it counts to its test, so an unproven one stays.
+/// Blend's `flash_loan` (fixed and yieldblox pools) lifted a counted decode
+/// loop followed by an unconditional `panic!()` that cut the rest of the body.
+/// Dropping the proven loop at lift time removes that fabricated trap, and the
+/// recovered body's unannotated `Map::new` is the pre-existing E0283 class:
+/// +2, a deliberate honesty rise).
+/// → 289 (issue #139, a `block` in a loop body that returns to the loop
 /// header keeps the loop's labels: +3, a deliberate honesty rise). band's
 /// relayer loops now run their per-element write, keyed by the element the
 /// loop reads; that read is `Vec::get`, an `Option` (+3 `expected Address,
@@ -708,24 +715,24 @@ use std::process::Command;
 /// band error goes, −1). lightecho's `remove_assets` loses the code its
 /// `Vec` binding fed (issue #140, a dropped loop `return`), so the binding's
 /// type is no longer inferred (+1).
-/// → 268 (issue #73: a `Vec`/`Map` element read used as the element is
+/// → 270 (issue #73: a `Vec`/`Map` element read used as the element is
 /// `get_unchecked`, the trapping host read, not `get`'s `Option`: −19).
 /// band 19→13, aqua-rewards 82→77, aqua-amm 45→44, lightecho 7→6,
 /// soroswap-CAG5 4→2, and fxdao-llp 4→0 compiles (its pool guards are the
 /// real `!has(key)` checks first, so it executes with 0 divergences).
-/// → 269 (issue #73: ybx-claim compiles, −1; +2 honest unmask). `refund`
+/// → 271 (issue #73: ybx-claim compiles, −1; +2 honest unmask). `refund`
 /// reads the ledger sequence (the host's `U32Val`), types its `balance` call
 /// `i128` and returns it from the arm. The sequence also replaces a hole in
 /// each blend pool's auction check: `if todo!()` is now `if sequence <
 /// get(&ResConfig(todo!())).unwrap().block + 500`, and that read stays
 /// untyped on purpose (its key is lost; the same E0282 is on the lines
 /// above it), +1 each.
-/// → 267 (issue #80: a call with a hole in it is not rendered again for its
+/// → 269 (issue #80: a call with a hole in it is not rendered again for its
 /// value, −2). aqua-amm 44→42: `deposit` and `get_liquidity` were invoked a
 /// second time inside their own result tests; those copies are holes. The
 /// soroswap pairs no longer read unsorted (their tokens are holes), with no
 /// change in either contract's count.
-const ERROR_CEILING: u32 = 267;
+const ERROR_CEILING: u32 = 269;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

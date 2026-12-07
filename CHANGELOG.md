@@ -78,7 +78,9 @@ lost:
 - An `if` arm that ends in the function's `return` returned nothing outside
   a restructured function, so the arm fell into the code after the `if`.
   The arm's value is now an explicit `return`, read through the one binding
-  of a call the arm made (`return balance`, not a second call). Only where
+  of a call the arm made (`return balance`, not a second call). A
+  restructured function is lifted twice (rewritten and original shape), and
+  only the kept lift's recorded returns are counted against its body. Only where
   no branch leaves the arm unrecorded: the generic lift drops such
   branches, and band's `is_relayer` traps on a missing admin first, so its
   value stays a hole rather than a clean `has(..)` with the guard gone.
@@ -103,7 +105,7 @@ fell back to `!`, a hard error).
 
 ybx-claim compiles (5 clean contracts) and the equivalence gate executes
 it: 10 functions, 136 cases, 0 divergences, no holes; it joins the
-contracts the gate must execute. The ratchet goes 268 → 269: ybx-claim
+contracts the gate must execute. The ratchet goes 270 → 271: ybx-claim
 1→0, and each blend pool +1, where the known sequence turns an `if
 todo!()` into a comparison with a read whose key is lost (left untyped on
 purpose). Restoration 88.5 → 88.7; unknown-oracle 84.0 → 83.0, where an
@@ -121,7 +123,7 @@ element is now `get_unchecked`, which is the same trapping read
 compared with `None`/`Some`, the receiver of an `Option` method, or aliased
 by a binding used that way.
 
-The ratchet goes 287 → 268: band 19→13, aqua-rewards 82→77, aqua-amm
+The ratchet goes 289 → 270: band 19→13, aqua-rewards 82→77, aqua-amm
 45→44, lightecho 7→6, soroswap-CAG5 4→2, and fxdao-llp 4→0. fxdao-llp
 compiles, so the equivalence gate executes it for the first time: 12
 functions, 2360 cases, **0 divergences**. That needed the two fixes above
@@ -143,7 +145,10 @@ The lift now proves the found arm cannot leave `2` (`niche_proof_arms`:
 `unreachable`, and nothing later in the arm writes `l`). It then joins the
 tag as `select(c, flag, niche 2)`, and a test of that against `2` reads back
 `!c`. Each guard is now the contract's own
-`if !has(Pool(asset)) { panic_with_error!(PoolDoesntExist) }`.
+`if !has(Pool(asset)) { panic_with_error!(PoolDoesntExist) }`. The proof
+holds only where every path through the arm passes the trap: a branch
+before it that leaves the arm other than to the trap (`leaves_but_to_trap`)
+would reach the join with `l` still `k`, and there is no proof.
 
 The read of a key that a later `if` tests for presence again is no longer
 unwrapped (`unwrap_reads_only_where_missing_traps`, run before optimizing).
@@ -154,7 +159,7 @@ fxdao-llp's `set_pool` makes a new pool where none is stored. The SDK's
 same shape.
 
 Five contracts change. fxdao-vault gains `if !has(CoreState) { panic!() }`,
-the `unwrap` of its missing state. The ratchet holds at 287, and
+the `unwrap` of its missing state. The ratchet holds at 289, and
 equivalence is unchanged (0 divergences). Restoration is 88.4 → 88.5:
 fxdao-llp 87.4 → 89.2, fxdao-vault 87.9 → 88.7.
 
@@ -190,8 +195,8 @@ Three smaller fixes come with it:
   `pair_for` returned an address built from the unsorted tokens; it is now a
   hole.
 
-Four contracts change. The ratchet holds at 287, and equivalence is
-unchanged (0 divergences). Overall restoration holds at 88.4. Three
+Four contracts change. The ratchet holds at 289, and equivalence is
+unchanged (0 divergences). Overall restoration does not change. Three
 contracts score lower because guards that were silently gone are now holes:
 fxdao-llp 88.7 → 87.4, soroswap-CAG5 86.8 → 86.3, blend-backstop 88.5 →
 88.4. `set_pool` still reads the stored pool unconditionally where the
@@ -227,7 +232,7 @@ where they differ. Before, it dropped them, so code after it read stale
 values. Overall restoration falls 88.5 → 88.4. band falls 84.8 → 83.4,
 since its loops are now visible with their holes. lightecho rises 93.9 → 94.2
 only because `remove_assets` lost code. Equivalence holds at 0 divergences.
-Corpus hard errors rise 284 → 287. band gains three `Option<Address>`
+Corpus hard errors rise 286 → 289. band gains three `Option<Address>`
 mismatches where the loop's element read (`Vec::get`) is used as an
 `Address`, and loses one. lightecho's orphaned `Vec` binding can no longer
 be typed.
@@ -320,6 +325,22 @@ Corpus hard errors 216 → 213:
 comet rises by one `E0282` because more of its body is lifted. Overall
 restoration falls 88.0 → 87.8, because wrong values became holes in fxdao,
 band, comet, blend and reflector. Equivalence holds at 0 divergences.
+
+A loop of only control flow, `loop { if c { continue } break }`, was deleted
+as unobservable. Deleting it also deleted the chance that it never ends, so
+a function that hangs or runs out of budget there rendered as one that goes
+on. Such a loop is now dropped only where the wasm proves it counts: a local
+stepped by a constant every pass and tested by the loop's branch (the
+compiler's copy, fill and power loops). Others stay as loops, among them
+character walks, symbol encoding and a Euclid step in aqua, fxdao, phoenix,
+reflector and blend-backstop. Overall restoration falls 88.5 → 88.2.
+
+blend-fixed-pool's and blend-yieldblox-pool's `flash_loan` lifted a counted
+decode loop followed by an unconditional `panic!()` that cut the rest of the
+body. Dropping the proven loop when it is lifted removes that panic, and the
+body after it is recovered: the `Positions` read and its TTL extension. Its
+unannotated `Map::new` adds one `E0283` in each, so corpus hard errors go
+284 → 286. Equivalence holds at 0 divergences.
 
 ### Fixed — a `try_*` call's status test is `.is_err()` (issue #80)
 
