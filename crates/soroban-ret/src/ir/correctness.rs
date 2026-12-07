@@ -2999,6 +2999,249 @@ fn subst_never_uses_stmt(stmt: &mut SorobanStmt, never: &HashSet<String>) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Element reads: `vec_get` / `map_get` trap where the SDK's `get` is `None`
+// ---------------------------------------------------------------------------
+
+/// Methods whose receiver is an `Option`: a `get` read through one of them is
+/// the SDK's `Option`-returning `get`, kept as it is.
+const OPTION_METHODS: &[&str] = &[
+    "unwrap",
+    "unwrap_optimized",
+    "expect",
+    "is_some",
+    "is_none",
+    "unwrap_or",
+    "unwrap_or_else",
+    "unwrap_or_default",
+    "ok_or",
+    "ok_or_else",
+    "map",
+    "and_then",
+    "or",
+    "or_else",
+    "filter",
+    "take",
+    "iter",
+    "copied",
+    "cloned",
+    "as_ref",
+];
+
+fn is_option_literal(e: &SorobanExpr) -> bool {
+    matches!(e, SorobanExpr::None | SorobanExpr::Some(_))
+}
+
+/// A `vec.get(i)` / `map.get(k)` read is the host's `vec_get` / `map_get`,
+/// which traps where the element is missing: the SDK's `get_unchecked`, not
+/// its `Option`-returning `get` (issue #73). Read as the element (a key
+/// payload, a field, an argument, an operand), `get` is a type error
+/// (`expected Address, found Option<Address>`) and `None` where the
+/// contract traps. Each such read becomes `get_unchecked`, bound ones only
+/// when no use of the binding is an `Option`: the receiver of an `Option`
+/// method, a `match` scrutinee, a comparison with `None` / `Some`, a
+/// returned value, or an alias. A read in those positions, or discarded, is
+/// left alone.
+pub fn unchecked_element_reads(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    let mut option_names = HashSet::new();
+    collect_option_uses(&stmts, &mut option_names);
+    if let Some(SorobanStmt::Expr(tail)) = stmts.last()
+        && let Some(n) = local_use_name(tail)
+    {
+        option_names.insert(n);
+    }
+    rewrite_element_reads_stmts(stmts, &option_names)
+}
+
+fn collect_option_uses(stmts: &[SorobanStmt], out: &mut HashSet<String>) {
+    let name_of = |e: &SorobanExpr, out: &mut HashSet<String>| {
+        if let Some(n) = local_use_name(e) {
+            out.insert(n);
+        }
+    };
+    for stmt in stmts {
+        match stmt {
+            SorobanStmt::Expr(e) => collect_option_uses_expr(e, out),
+            SorobanStmt::Let { value, .. } | SorobanStmt::Assign { value, .. } => {
+                // `let b = a;`: what `b` is used as, `a` is too.
+                name_of(value, out);
+                collect_option_uses_expr(value, out);
+            }
+            SorobanStmt::Return(v) => {
+                if let Some(v) = v {
+                    name_of(v, out);
+                    collect_option_uses_expr(v, out);
+                }
+            }
+            SorobanStmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => {
+                name_of(condition, out);
+                collect_option_uses_expr(condition, out);
+                collect_option_uses(then_body, out);
+                collect_option_uses(else_body, out);
+            }
+            SorobanStmt::Match { scrutinee, arms } => {
+                name_of(scrutinee, out);
+                collect_option_uses_expr(scrutinee, out);
+                for arm in arms {
+                    collect_option_uses(&arm.body, out);
+                }
+            }
+            SorobanStmt::Loop { body } | SorobanStmt::Block(body) => collect_option_uses(body, out),
+            SorobanStmt::For {
+                start, end, body, ..
+            } => {
+                collect_option_uses_expr(start, out);
+                collect_option_uses_expr(end, out);
+                collect_option_uses(body, out);
+            }
+            SorobanStmt::Comment(_) | SorobanStmt::Break | SorobanStmt::Continue => {}
+        }
+    }
+}
+
+fn collect_option_uses_expr(e: &SorobanExpr, out: &mut HashSet<String>) {
+    match e {
+        SorobanExpr::MethodCall { object, method, .. }
+            if OPTION_METHODS.contains(&method.as_str()) =>
+        {
+            if let Some(n) = local_use_name(object) {
+                out.insert(n);
+            }
+        }
+        SorobanExpr::Eq(a, b) | SorobanExpr::Ne(a, b) => {
+            for (x, y) in [(a, b), (b, a)] {
+                if is_option_literal(y)
+                    && let Some(n) = local_use_name(x)
+                {
+                    out.insert(n);
+                }
+            }
+        }
+        _ => {}
+    }
+    for_each_subexpr(e, &mut |c| collect_option_uses_expr(c, out));
+}
+
+fn rewrite_element_reads_stmts(
+    stmts: Vec<SorobanStmt>,
+    option_names: &HashSet<String>,
+) -> Vec<SorobanStmt> {
+    let rw = |e: SorobanExpr, as_element: bool| rewrite_element_reads(e, as_element);
+    stmts
+        .into_iter()
+        .map(|stmt| match stmt {
+            SorobanStmt::Expr(e) => SorobanStmt::Expr(rw(e, false)),
+            SorobanStmt::Let {
+                name,
+                mutable,
+                value,
+            } => {
+                let as_element = !option_names.contains(&name);
+                SorobanStmt::Let {
+                    name,
+                    mutable,
+                    value: rw(value, as_element),
+                }
+            }
+            SorobanStmt::Assign { target, value } => {
+                let as_element = !option_names.contains(&target);
+                SorobanStmt::Assign {
+                    target,
+                    value: rw(value, as_element),
+                }
+            }
+            SorobanStmt::Return(v) => SorobanStmt::Return(v.map(|v| rw(v, false))),
+            SorobanStmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => SorobanStmt::If {
+                condition: rw(condition, false),
+                then_body: rewrite_element_reads_stmts(then_body, option_names),
+                else_body: rewrite_element_reads_stmts(else_body, option_names),
+            },
+            SorobanStmt::Match { scrutinee, arms } => SorobanStmt::Match {
+                scrutinee: rw(scrutinee, false),
+                arms: arms
+                    .into_iter()
+                    .map(|a| MatchArm {
+                        pattern: a.pattern,
+                        body: rewrite_element_reads_stmts(a.body, option_names),
+                    })
+                    .collect(),
+            },
+            SorobanStmt::Loop { body } => SorobanStmt::Loop {
+                body: rewrite_element_reads_stmts(body, option_names),
+            },
+            SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body,
+            } => SorobanStmt::For {
+                var,
+                start: rw(start, false),
+                end: rw(end, false),
+                step,
+                body: rewrite_element_reads_stmts(body, option_names),
+            },
+            SorobanStmt::Block(body) => {
+                SorobanStmt::Block(rewrite_element_reads_stmts(body, option_names))
+            }
+            other @ (SorobanStmt::Comment(_) | SorobanStmt::Break | SorobanStmt::Continue) => other,
+        })
+        .collect()
+}
+
+/// `as_element`: `e` is read as the element, not as an `Option`.
+fn rewrite_element_reads(e: SorobanExpr, as_element: bool) -> SorobanExpr {
+    match e {
+        SorobanExpr::MethodCall {
+            object,
+            method,
+            args,
+        } => {
+            let object = Box::new(rewrite_element_reads(
+                *object,
+                !OPTION_METHODS.contains(&method.as_str()),
+            ));
+            let args: Vec<SorobanExpr> = args
+                .into_iter()
+                .map(|a| rewrite_element_reads(a, true))
+                .collect();
+            let method = if as_element && method == "get" && args.len() == 1 {
+                "get_unchecked".to_string()
+            } else {
+                method
+            };
+            SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            }
+        }
+        // Kept as an `Option` against `None` / `Some`.
+        SorobanExpr::Eq(a, b) if is_option_literal(&a) || is_option_literal(&b) => SorobanExpr::Eq(
+            Box::new(rewrite_element_reads(*a, false)),
+            Box::new(rewrite_element_reads(*b, false)),
+        ),
+        SorobanExpr::Ne(a, b) if is_option_literal(&a) || is_option_literal(&b) => SorobanExpr::Ne(
+            Box::new(rewrite_element_reads(*a, false)),
+            Box::new(rewrite_element_reads(*b, false)),
+        ),
+        // Rendered as their operand: what it is read as, the operand is.
+        SorobanExpr::SretResult(_) | SorobanExpr::ValConvert { .. } => {
+            map_subexprs(e, &|c| rewrite_element_reads(c, as_element))
+        }
+        other => map_subexprs(other, &|c| rewrite_element_reads(c, true)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4782,5 +5025,96 @@ mod tests {
             format!("{stmts:?}"),
             "an Option holds a literal of any class"
         );
+    }
+
+    // --- unchecked_element_reads -------------------------------------------
+
+    fn elem_get(recv: &str, i: u32) -> SorobanExpr {
+        SorobanExpr::MethodCall {
+            object: Box::new(SorobanExpr::Param(recv.into())),
+            method: "get".into(),
+            args: vec![SorobanExpr::U32Literal(i)],
+        }
+    }
+
+    fn method_of(e: &SorobanExpr) -> &str {
+        match e {
+            SorobanExpr::MethodCall { method, .. } => method,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A read used as the element (a key payload) is `get_unchecked`; one
+    /// whose binding is `.unwrap()`ed, compared with `None`, or discarded
+    /// stays the SDK's `Option` `get`.
+    #[test]
+    fn element_reads_are_unchecked_unless_used_as_options() {
+        let key = |e| SorobanExpr::EnumConstruct {
+            type_name: "DataKey".into(),
+            variant: "Relayer".into(),
+            fields: vec![e],
+        };
+        let body = vec![
+            SorobanStmt::Let {
+                name: "a".into(),
+                mutable: false,
+                value: elem_get("v", 0),
+            },
+            SorobanStmt::Expr(key(SorobanExpr::NamedLocal("a".into()))),
+            SorobanStmt::Let {
+                name: "b".into(),
+                mutable: false,
+                value: elem_get("v", 1),
+            },
+            SorobanStmt::Expr(SorobanExpr::MethodCall {
+                object: Box::new(SorobanExpr::NamedLocal("b".into())),
+                method: "unwrap".into(),
+                args: vec![],
+            }),
+            SorobanStmt::Let {
+                name: "c".into(),
+                mutable: false,
+                value: elem_get("v", 2),
+            },
+            SorobanStmt::If {
+                condition: SorobanExpr::Eq(
+                    Box::new(SorobanExpr::NamedLocal("c".into())),
+                    Box::new(SorobanExpr::None),
+                ),
+                then_body: vec![],
+                else_body: vec![],
+            },
+            SorobanStmt::Expr(key(elem_get("w", 0))),
+            SorobanStmt::Expr(elem_get("w", 1)),
+            SorobanStmt::Expr(SorobanExpr::Void),
+        ];
+        let out = unchecked_element_reads(body);
+        let let_value = |i: usize| match &out[i] {
+            SorobanStmt::Let { value, .. } => method_of(value).to_string(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(let_value(0), "get_unchecked");
+        assert_eq!(let_value(2), "get");
+        assert_eq!(let_value(4), "get");
+        let SorobanStmt::Expr(SorobanExpr::EnumConstruct { fields, .. }) = &out[6] else {
+            panic!("{:?}", out[6]);
+        };
+        assert_eq!(method_of(&fields[0]), "get_unchecked");
+        // `ValConvert { v.get(i) }.unwrap()` (the tail unwrap codegen's
+        // passes add): the wrapper is transparent, the read stays `get`.
+        let wrapped =
+            unchecked_element_reads(vec![SorobanStmt::Return(Some(SorobanExpr::MethodCall {
+                object: Box::new(SorobanExpr::ValConvert {
+                    value: Box::new(elem_get("v", 0)),
+                    target_type: "Fr".into(),
+                }),
+                method: "unwrap".into(),
+                args: vec![],
+            }))]);
+        assert!(format!("{wrapped:?}").contains("\"get\""), "{wrapped:?}");
+        let SorobanStmt::Expr(discarded) = &out[7] else {
+            panic!("{:?}", out[7]);
+        };
+        assert_eq!(method_of(discarded), "get");
     }
 }

@@ -2441,19 +2441,19 @@ fn a_loop_index_read_at_its_entry_value_is_a_hole() {
     assert_in_fn(
         &src,
         "pub fn migrate_deposits",
-        &["depositors.get(todo!(\"unknown value\"))"],
+        &["depositors.get_unchecked(todo!(\"unknown value\"))"],
     );
     assert!(
-        !src.contains("depositors.get(0)"),
+        !src.contains("depositors.get(0)") && !src.contains("depositors.get_unchecked(0)"),
         "a loop index read as its entry value:\n{src}"
     );
     let wasm = include_bytes!("../../../benchmark-data/mainnet/band-protocol-CCQXWMZV.wasm");
     let src = decompile(wasm).expect("band should decompile");
     assert!(
-        !src.contains("symbol_rates.get(0)"),
+        !src.contains("symbol_rates.get(0)") && !src.contains("symbol_rates.get_unchecked(0)"),
         "a loop index read as its entry value:\n{src}"
     );
-    assert!(src.contains("symbol_rates.get(todo!(\"unknown value\"))"));
+    assert!(src.contains("symbol_rates.get_unchecked(todo!(\"unknown value\"))"));
 }
 
 /// Issue #73: a union variant whose payload is a tuple is built from the

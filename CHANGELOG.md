@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a collection element read used as the element is `get_unchecked` (issue #73)
+
+The host's `vec_get` / `map_get` trap when the element is missing. The
+lift rendered them as the SDK's `get`, which returns an `Option`, so a read
+used as the element (a call argument, a field, a key) did not compile
+(`expected Address, found Option<Address>`). A read that is used as the
+element is now `get_unchecked`, which is the same trapping read
+(`unchecked_element_reads`). A read that is used as an `Option` keeps
+`get`. That covers reads that are discarded, returned, tested, matched,
+compared with `None`/`Some`, the receiver of an `Option` method, or aliased
+by a binding used that way.
+
+The ratchet goes 287 → 268: band 19→13, aqua-rewards 82→77, aqua-amm
+45→44, lightecho 7→6, soroswap-CAG5 4→2, and fxdao-llp 4→0. fxdao-llp
+compiles, so the equivalence gate executes it for the first time: 12
+functions, 2360 cases, **0 divergences**. That needed the two fixes above
+first; before them, its pool guards were dropped and 216 cases diverged.
+924 of its cases reach a hole in seven functions: unread conditions, and
+the structs it writes back. The hole ceilings rise with that reason
+recorded (1137 → 2061 cases, 17 → 24 functions), and fxdao-llp joins the
+contracts the gate must execute. Restoration is unchanged.
+
 ### Fixed — an `Option` getter's niche tag is read as `!has(key)` (issue #80)
 
 The SDK's `Option<Pool>` getter in fxdao-llp stores its tag in the byte of
