@@ -731,7 +731,6 @@ use std::process::Command;
 /// get(&ResConfig(todo!())).unwrap().block + 500`, and that read stays
 /// untyped on purpose (its key is lost; the same E0282 is on the lines
 /// above it), +1 each.
-const ERROR_CEILING: u32 = 265;
 /// → 263 (issue #80: a call with a hole in it is not rendered again for its
 /// value, −2). aqua-amm 44→42: `deposit` and `get_liquidity` were invoked a
 /// second time inside their own result tests; those copies are holes. The
