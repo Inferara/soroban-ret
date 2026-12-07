@@ -4246,4 +4246,16 @@ fn the_ledger_timestamp_helper_is_one_value() {
         body.contains("env.ledger().timestamp() <= 18446744073709292415"),
         "{body}"
     );
+    // The deadline check the leaked return hid: an action applied before its
+    // deadline fails with `ActionNotReadyYet`.
+    let body = body_after(&src, "pub fn apply_transfer_ownership(");
+    let guard = body
+        .find("if env.ledger().timestamp() < ")
+        .unwrap_or_else(|| panic!("no deadline check\n{body}"));
+    let arm = &body[guard..];
+    let arm = &arm[..arm.find('}').unwrap_or(arm.len())];
+    assert!(
+        arm.contains("panic_with_error!(&env, AccessControlError::ActionNotReadyYet)"),
+        "{arm}"
+    );
 }
