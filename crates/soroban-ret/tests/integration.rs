@@ -2512,6 +2512,34 @@ fn a_transfer_through_the_argument_array_keeps_its_arguments() {
     );
 }
 
+/// Issue #80: `if token.try_transfer(..).is_err() { panic_with_error!(..) }`.
+/// The SDK's helper stores `2` for a result that is not an `Error`, and the
+/// caller tests the status against it; it rendered as the call compared with
+/// `2` (E0369), the call made twice.
+#[test]
+fn a_try_call_status_test_is_is_err() {
+    let wasm = include_bytes!(
+        "../../../benchmark-data/mainnet/fxdao-liquidity-locking-pool-CDCART6W.wasm"
+    );
+    let src = decompile(wasm).expect("fxdao liquidity pool should decompile");
+    assert_in_fn(
+        &src,
+        "pub fn deposit",
+        &[
+            "if env",
+            ".try_invoke_contract::<soroban_sdk::Val, soroban_sdk::Error>(",
+            ".is_err()",
+            "panic_with_error!(&env, ContractErrors::FundsDepositFailed);",
+        ],
+    );
+    assert!(!src.contains(") != 2"), "a status compared with 2:\n{src}");
+    assert_eq!(
+        src.matches("try_invoke_contract").count(),
+        3,
+        "each transfer is made once:\n{src}"
+    );
+}
+
 /// Issue #80: an inlined helper that returns a call's result and then traps
 /// on the SDK's type check of it is a value, not the caller's `return`.
 /// phoenix's `simulate_swap` returned its pool lookup.
