@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a constant key index builds the key its constructor's bytecode builds (issue #80)
+
+aqua-amm builds its access-control keys through a constructor that maps a
+`Role` index to a name by a `br_table` (`0` → `"Admin"`, …). `Role` is not
+in the contract spec, so the lift matched the index against the one spec
+union with enough variants: `init_admin` stored the admin under
+`WASMDataKey::TokenHash`, the upgrade deadline read the same key, the future
+WASM read `TokenFutureWASM`, and `get_privileged_addrs` keyed its map with
+`WASMDataKey::StableSwapPoolHash`. A constant index now runs the
+constructor's bytecode, and the key is the one it builds: `"Admin"`,
+`"UpgradeDeadline"`, `"FutureWASM"`, `"EmergencyPauseAdmin"`. In aqua-rewards
+the same evaluation reads 21 `TotalShares` keys that read `TokenShare`, and
+removes the bare `panic!()` that the walked constructor's trap left behind,
+which had cut the rest of those functions off. The ratchet holds at 239.
+
 ### Fixed — `env.ledger().timestamp()` is one value, not a `return` (issue #80)
 
 The SDK reads the time through a helper that decodes the host's `u64` `Val`
