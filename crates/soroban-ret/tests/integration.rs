@@ -4327,3 +4327,36 @@ fn a_bare_option_read_is_not_a_plain_return_value() {
         "an `Option<u64>` getter returns the read: {body}"
     );
 }
+
+/// An `if` arm of a `()` function that ends in the function's `return`
+/// ends the function: what follows the `if` runs only when the arm is not
+/// taken. comet's `gulp` is `if records.contains_key(t) { …; write; return }
+/// panic_with_error!(ErrNotBound)`; with the `return` lost it rendered as a
+/// function that always panics. The failure now sits in the `else`
+/// (issue #80).
+#[test]
+fn a_void_arm_that_returns_keeps_the_rest_out_of_its_path() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm"
+    ))
+    .expect("comet should decompile");
+    for (f, err) in [
+        ("pub fn gulp(", "Error::ErrNotBound"),
+        ("pub fn join_pool(", "Error::ErrFreezeOnlyWithdrawals"),
+    ] {
+        let body = body_after(&src, f);
+        assert!(
+            body.contains(&format!("}} else {{\n            panic_with_error!(&env, {err});")),
+            "{f}: {body}"
+        );
+    }
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/blend-emitter-CCOQM6S7.wasm"
+    ))
+    .expect("blend-emitter should decompile");
+    let body = body_after(&src, "pub fn cancel_swap_backstop(");
+    assert!(
+        body.contains("} else {\n            panic_with_error!(&env, EmitterError::SwapNotQueued);"),
+        "{body}"
+    );
+}

@@ -9112,14 +9112,38 @@ impl<'a> LiftContext<'a> {
         arm: &[super::structurize::StructuredBlock],
         arm_ctx: &LiftContext<'a>,
         arm_stmts: &mut Vec<SorobanStmt>,
-    ) {
+    ) -> bool {
+        // A `()` function's arm that ends in its `return` ends the function
+        // there. The `return` emits no statement at depth 0, so without one
+        // here whatever follows the `if` runs on that path too: comet's
+        // `gulp` is `if records.contains_key(t) { …; write; return }
+        // panic_with_error!(ErrNotBound)`, which rendered as a function that
+        // always panics. A branch out of the arm that the lift drops is no
+        // obstacle unless it lands at the `if`'s own end, where what follows
+        // the `if` runs: one further out (gulp's failed decodes, to a trap)
+        // skips that too.
+        if self.inline_depth == 0
+            && self.return_type.is_none()
+            && matches!(
+                arm.last(),
+                Some(super::structurize::StructuredBlock::Instruction(
+                    crate::wasm::ir::WasmInstr::Return
+                ))
+            )
+            && !arm_stmts.last().is_some_and(is_terminator_stmt)
+            && !branch_targets_depth(arm, 0)
+        {
+            cov_mark::hit!(void_arm_return_made_explicit);
+            arm_stmts.push(SorobanStmt::Return(None));
+            return true;
+        }
         // Outside an exact `if`, the generic lift drops a branch out of the
         // arm without a trace: an arm with one may not reach its `return`
         // at all (band's `is_relayer` traps first when it has no admin). The
         // one branch allowed is the trap on a failed decode of a call the
         // lift typed, which the typed call makes itself.
         if !exact && escaping_branches_untraced(arm, 0) {
-            return;
+            return false;
         }
         if self.inline_depth != 0
             || self.return_type.is_none()
@@ -9131,10 +9155,10 @@ impl<'a> LiftContext<'a> {
             )
             || matches!(arm_stmts.last(), Some(SorobanStmt::Return(_)))
         {
-            return;
+            return false;
         }
         let Some(top) = arm_ctx.stack.last() else {
-            return;
+            return false;
         };
         let value = if stack_val_contains_unknown(top) {
             SorobanExpr::UnknownVal
@@ -9148,7 +9172,7 @@ impl<'a> LiftContext<'a> {
             narrow_to_bool(host_get_unwrapped(e), self.return_type)
         };
         if matches!(value, SorobanExpr::Void) {
-            return;
+            return false;
         }
         cov_mark::hit!(exact_arm_return_made_explicit);
         // As at the function's own end: a call whose statement is the arm's
@@ -9161,6 +9185,7 @@ impl<'a> LiftContext<'a> {
             ARM_STACK_RETURNS.with(|m| m.borrow_mut().push(value.clone()));
         }
         arm_stmts.push(SorobanStmt::Return(Some(value)));
+        false
     }
 
     /// `eqz(l1 | l2 | …)` where the OR-ed leaves are exactly the `(lo, hi)`
@@ -10775,7 +10800,7 @@ impl<'a> LiftContext<'a> {
                     then_ctx.refine_selects_on(&cond_val, true);
                     then_ctx.lift_structured(then_body);
                     let mut then_stmts = std::mem::take(&mut then_ctx.stmts);
-                    self.make_arm_return_explicit(
+                    let then_void_exit = self.make_arm_return_explicit(
                         super::restructure::is_exact_if(block_type),
                         then_body,
                         &then_ctx,
@@ -10848,7 +10873,7 @@ impl<'a> LiftContext<'a> {
                     else_ctx.refine_selects_on(&cond_val, false);
                     else_ctx.lift_structured(else_body);
                     let mut else_stmts = std::mem::take(&mut else_ctx.stmts);
-                    self.make_arm_return_explicit(
+                    let else_void_exit = self.make_arm_return_explicit(
                         super::restructure::is_exact_if(block_type),
                         else_body,
                         &else_ctx,
@@ -11216,6 +11241,39 @@ impl<'a> LiftContext<'a> {
                             // Past the `if` only the success path remains.
                             self.locals[l as usize] = then_ctx.locals[l as usize].clone();
                         }
+                    }
+
+                    // One arm ends the `()` function. What follows the `if`
+                    // in this block runs only on the other arm's path, so it
+                    // is that arm's: an optimizer pass strips a `return;`
+                    // that ends a body (an inlined helper's lands there), and
+                    // with the rest after the `if` the function would run it
+                    // on the returning path too. comet's `gulp` is
+                    // `if contains_key(t) { …; return } panic(ErrNotBound)`,
+                    // which rendered as always panicking (issue #80).
+                    if (then_void_exit && !else_terminates) || (else_void_exit && !then_terminates)
+                    {
+                        cov_mark::hit!(void_exit_rest_made_other_arm);
+                        let mut rest = self.child_context();
+                        rest.lift_structured(&blocks[i + 1..]);
+                        self.found_host_calls |= rest.found_host_calls;
+                        let (then_body, else_body) = if then_void_exit {
+                            else_stmts.extend(rest.stmts);
+                            (then_stmts, else_stmts)
+                        } else {
+                            then_stmts.extend(rest.stmts);
+                            (then_stmts, else_stmts)
+                        };
+                        self.stmts.push(SorobanStmt::If {
+                            condition,
+                            then_body,
+                            else_body,
+                        });
+                        // The block ends on the staying path.
+                        self.stack = rest.stack;
+                        self.locals = rest.locals;
+                        self.memory_stores = rest.memory_stores;
+                        break;
                     }
 
                     // An exact `if` with one arm that never falls through:

@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — an arm that ends a `()` function keeps what follows the `if` off its path (issue #80)
+
+At a function's top level a wasm `return` emits no statement; the function's
+value is read off the final stack. In a `()` function nothing is, so an
+`if` arm ending in `return` fell through to the code after the `if`, and the
+usual shape `if ok { …; return } panic_with_error!(E)` rendered as a function
+that always panics. That was comet `gulp` and `join_pool`, blend-backstop
+`add_reward`, blend-emitter `queue_swap_backstop`, `cancel_swap_backstop` and
+`swap_backstop`, ybx-claim `initialize` and `set_distribution`, and the
+aqua-amm/aqua-rewards role and voting-share checks. The rest of the block now
+goes in the other arm. It is done when no branch the lift drops lands at the
+`if`'s own end: a branch out to a trap (comet's failed decodes) skips that
+code too. The ratchet holds at 232.
+
 ### Fixed — a bare `get(&key)` is not the plain value a getter returns (issue #80)
 
 A storage read without `.unwrap()` is an `Option`. Seven getters returned
