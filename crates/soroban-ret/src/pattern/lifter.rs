@@ -6343,30 +6343,10 @@ impl<'a> LiftContext<'a> {
                                         }
                                     }
 
-                                    // Fallback: if no string match, try unambiguous
-                                    if matched_variants.is_none() {
-                                        let mut candidates: Vec<Vec<String>> = Vec::new();
-                                        for spec in self.registry.unions.values() {
-                                            let variants: Vec<String> = spec
-                                                .cases
-                                                .iter()
-                                                .filter_map(|c| match c {
-                                                    stellar_xdr::ScSpecUdtUnionCaseV0::VoidV0(
-                                                        v,
-                                                    ) => v.name.to_utf8_string().ok(),
-                                                    stellar_xdr::ScSpecUdtUnionCaseV0::TupleV0(
-                                                        t,
-                                                    ) => t.name.to_utf8_string().ok(),
-                                                })
-                                                .collect();
-                                            if variant_idx < variants.len() {
-                                                candidates.push(variants);
-                                            }
-                                        }
-                                        if candidates.len() == 1 {
-                                            matched_variants = Some(candidates.remove(0));
-                                        }
-                                    }
+                                    // No spec union names all its variants: the constructor's enum
+                                    // is not in the spec (or its names are built another way), and
+                                    // picking the one union long enough is a guess (issue #80).
+                                    // Its bytecode was not evaluable either; lift it as usual.
 
                                     if let Some(variants) = matched_variants {
                                         let sym = SorobanExpr::SymbolLiteral(
