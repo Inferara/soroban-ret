@@ -26,7 +26,9 @@ lost:
 - An `if` arm that ends in the function's `return` returned nothing outside
   a restructured function, so the arm fell into the code after the `if`.
   The arm's value is now an explicit `return`, read through the one binding
-  of a call the arm made (`return balance`, not a second call). Only where
+  of a call the arm made (`return balance`, not a second call). A
+  restructured function is lifted twice (rewritten and original shape), and
+  only the kept lift's recorded returns are counted against its body. Only where
   no branch leaves the arm unrecorded: the generic lift drops such
   branches, and band's `is_relayer` traps on a missing admin first, so its
   value stays a hole rather than a clean `has(..)` with the guard gone.
@@ -51,7 +53,7 @@ fell back to `!`, a hard error).
 
 ybx-claim compiles (5 clean contracts) and the equivalence gate executes
 it: 10 functions, 136 cases, 0 divergences, no holes; it joins the
-contracts the gate must execute. The ratchet goes 268 → 269: ybx-claim
+contracts the gate must execute. The ratchet goes 270 → 271: ybx-claim
 1→0, and each blend pool +1, where the known sequence turns an `if
 todo!()` into a comparison with a read whose key is lost (left untyped on
 purpose). Restoration 88.5 → 88.7; unknown-oracle 84.0 → 83.0, where an

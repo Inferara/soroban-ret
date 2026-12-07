@@ -14633,6 +14633,10 @@ fn lift_function_body_once(
     ctx.at_body_top = true;
     ctx.lift_structured(&structured);
     let unlowered = I128_LOWER_FAILURES.with(|c| c.get());
+    // The arm returns each walk records belong to that walk's body: the
+    // walk of the original shape below records its own, and only the kept
+    // body's count against its `return`s (`arm_stack_returns_only`).
+    let structured_arm_returns = ARM_STACK_RETURNS.with(|m| std::mem::take(&mut *m.borrow_mut()));
     // The rewrite is an exact control-flow transformation, so it can only
     // ADD paths the sequential walk flattened away — never lose an effect.
     // Where the lift of the rewritten body loses one anyway (the lifter's
@@ -14652,6 +14656,7 @@ fn lift_function_body_once(
         plain.func_index = Some(func_index);
         plain.at_body_top = true;
         plain.lift_structured(&unrewritten);
+        let plain_arm_returns = ARM_STACK_RETURNS.with(|m| std::mem::take(&mut *m.borrow_mut()));
         let (kept, lost) = (effect_census(&ctx.stmts), effect_census(&plain.stmts));
         // A terminator with statements after it is cut there by dead-code
         // removal: an inlined helper's stray `panic!` that the guard
@@ -14674,7 +14679,12 @@ fn lift_function_body_once(
             }
             ctx = plain;
             restructured = false;
+            ARM_STACK_RETURNS.with(|m| *m.borrow_mut() = plain_arm_returns);
+        } else {
+            ARM_STACK_RETURNS.with(|m| *m.borrow_mut() = structured_arm_returns);
         }
+    } else {
+        ARM_STACK_RETURNS.with(|m| *m.borrow_mut() = structured_arm_returns);
     }
 
     // An inlined helper's `return` is spliced in as a bare `return`. Where
