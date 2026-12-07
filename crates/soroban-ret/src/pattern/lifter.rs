@@ -9644,23 +9644,20 @@ impl<'a> LiftContext<'a> {
                         },
                         _ => None,
                     };
+                    // The marked `if` is found once: its `then_body` keeps its
+                    // address when the block moves (PR #148 review).
                     let rewrite = early_exit_value_block(body, block_type, &|_| false)
-                        .map(|b| (b, false))
+                        .map(|b| (b, None))
                         .or_else(|| {
-                            early_exit_value_block(body, block_type, &|t| {
+                            let b = early_exit_value_block(body, block_type, &|t| {
                                 is_symbol_builder(module, t)
-                            })
-                            .filter(|b| literal_if(b).is_some())
-                            .map(|b| (b, true))
-                        });
-                    if let Some((rewritten, symbol_arms)) = rewrite {
-                        cov_mark::hit!(value_block_early_exit_made_if_else);
-                        let marked = if symbol_arms {
+                            })?;
+                            let at = literal_if(&b)?;
                             cov_mark::hit!(literal_symbol_value_block_made_if_else);
-                            literal_if(&rewritten)
-                        } else {
-                            None
-                        };
+                            Some((b, Some(at)))
+                        });
+                    if let Some((rewritten, marked)) = rewrite {
+                        cov_mark::hit!(value_block_early_exit_made_if_else);
                         if let Some(at) = marked {
                             LITERAL_COND_IFS.with(|t| t.borrow_mut().insert(at));
                         }
@@ -10924,7 +10921,7 @@ impl<'a> LiftContext<'a> {
                                 {
                                     cov_mark::hit!(constant_if_slot_join_takes_arm);
                                     v
-                                } else if is_pure_condition(&cond_val) {
+                                } else if is_entry_condition(&cond_val) {
                                     cov_mark::hit!(divergent_slot_join_selected);
                                     StackVal::Select {
                                         cond: Box::new(cond_val.clone()),
@@ -25636,6 +25633,13 @@ fn detect_tryfromval_decode_helper(
 /// `val` is local 1 read before any write to it; a host result is a local
 /// set from `local.get 1; call <import>` with nothing but straight-line
 /// code between the set and the store's read.
+///
+/// A small-form limb is the number only on the small-value path, so it must
+/// be stored in the same straight-line run as the small form of the other
+/// limb, and with no host limb (Greptile P1 on PR #143: an object path
+/// storing the host's low limb and a `0` high limb would pass as the
+/// unsigned small form's high half). A host limb stands alone: the host's
+/// conversion traps on anything but an object.
 fn packed_limbs_proven(
     module: &WasmModule,
     func: &crate::wasm::ir::WasmFunction,
@@ -25696,7 +25700,20 @@ fn packed_limbs_proven(
         };
         shift_ok && k >= 2 && matches!(body[k - 1], W::I64Const(c) if c == n) && param_at(k - 2)
     };
+    #[derive(PartialEq)]
+    enum Limb {
+        Small,
+        Host,
+        Error,
+    }
+    // Each limb store: its straight-line run (the number of control
+    // instructions before it), its offset and its kind.
+    let mut limbs: Vec<(usize, u32, Limb)> = Vec::new();
+    let mut run = 0;
     for (pos, ins) in body.iter().enumerate() {
+        if is_control(ins) {
+            run += 1;
+        }
         let W::I64Store(o) = ins else { continue };
         let Some((0, k)) = address_operand(module, body, pos, 1) else {
             return false;
@@ -25710,32 +25727,31 @@ fn packed_limbs_proven(
         let Some(v) = operand_producer(module, body, pos, 0) else {
             return false;
         };
-        let ok = match off {
-            8 => {
-                host_limb(v, lo_name)
-                    || shifted_param(v, 8)
-                    || matches!(body[v], W::I64Const(c) if c & 0xFF == 3)
-            }
-            16 => {
-                host_limb(v, hi_name)
-                    || if signed {
-                        shifted_param(v, 63)
-                    } else {
-                        matches!(body[v], W::I64Const(0))
-                    }
-            }
-            _ => false,
+        let kind = match off {
+            8 if host_limb(v, lo_name) => Limb::Host,
+            8 if shifted_param(v, 8) => Limb::Small,
+            8 if matches!(body[v], W::I64Const(c) if c & 0xFF == 3) => Limb::Error,
+            16 if host_limb(v, hi_name) => Limb::Host,
+            16 if signed && shifted_param(v, 63) => Limb::Small,
+            16 if !signed && matches!(body[v], W::I64Const(0)) => Limb::Small,
+            _ => return false,
         };
-        if !ok {
-            return false;
-        }
+        limbs.push((run, off, kind));
     }
-    true
+    limbs.iter().all(|(run, off, kind)| {
+        let in_run = |o: u32, k: Limb| limbs.iter().any(|l| l.0 == *run && l.1 == o && l.2 == k);
+        match kind {
+            Limb::Small => in_run(24 - off, Limb::Small) && !in_run(24 - off, Limb::Host),
+            Limb::Host => !in_run(24 - off, Limb::Small),
+            Limb::Error => true,
+        }
+    })
 }
 
 /// The effective offset from the helper's out pointer (local 0) of every
 /// `i64.store` in `func`, or `None` when any store's address is not
-/// `local 0 [+ k]`, local 0 is ever written, or the body has an `i32` store.
+/// `local 0 [+ k]`, local 0 is ever written, or the body has an `i32` store
+/// or a narrow `i64` store.
 fn effective_i64_store_offsets(
     module: &WasmModule,
     func: &crate::wasm::ir::WasmFunction,
@@ -25745,7 +25761,16 @@ fn effective_i64_store_offsets(
     if body.iter().any(|i| {
         matches!(
             i,
-            W::LocalSet(0) | W::LocalTee(0) | W::I32Store(_) | W::I32Store8(_) | W::I32Store16(_)
+            W::LocalSet(0)
+                | W::LocalTee(0)
+                | W::I32Store(_)
+                | W::I32Store8(_)
+                | W::I32Store16(_)
+                // A narrow store would change part of a limb after it is
+                // written (Greptile P1 on PR #143).
+                | W::I64Store8(_)
+                | W::I64Store16(_)
+                | W::I64Store32(_)
         )
     }) {
         return None;
@@ -30230,6 +30255,34 @@ fn calls_only(blocks: &[super::structurize::StructuredBlock], ok: &dyn Fn(u32) -
 /// left in a local is not one: soroban-domains' key getter passes a
 /// discriminant its decoder's arms set one after another.
 fn param_always_literal(module: &WasmModule, func: u32, param: u32, depth: u32) -> bool {
+    param_always_literal_in(module, func, param, depth, &mut HashMap::new())
+}
+
+/// [`param_always_literal`], each `(function, parameter, depth)` proven at
+/// most once: callers shared by many forwarding calls are not searched again
+/// (PR #148 review).
+fn param_always_literal_in(
+    module: &WasmModule,
+    func: u32,
+    param: u32,
+    depth: u32,
+    memo: &mut HashMap<(u32, u32, u32), bool>,
+) -> bool {
+    if let Some(&known) = memo.get(&(func, param, depth)) {
+        return known;
+    }
+    let proven = param_always_literal_uncached(module, func, param, depth, memo);
+    memo.insert((func, param, depth), proven);
+    proven
+}
+
+fn param_always_literal_uncached(
+    module: &WasmModule,
+    func: u32,
+    param: u32,
+    depth: u32,
+    memo: &mut HashMap<(u32, u32, u32), bool>,
+) -> bool {
     use crate::wasm::ir::WasmInstr as W;
     if depth > MAX_INLINE_CALL_DEPTH
         || func < module.num_imported_functions
@@ -30274,7 +30327,7 @@ fn param_always_literal(module: &WasmModule, func: u32, param: u32, depth: u32) 
             }
             let literal = match pushes[0] {
                 W::I32Const(_) | W::I64Const(_) => true,
-                W::LocalGet(l) => param_always_literal(module, caller_idx, l, depth + 1),
+                W::LocalGet(l) => param_always_literal_in(module, caller_idx, l, depth + 1, memo),
                 _ => false,
             };
             if !literal {
@@ -32399,6 +32452,42 @@ fn as_zero_one(c: StackVal) -> StackVal {
         cov_mark::hit!(select_compare_condition_normalized);
         StackVal::Eqz(Box::new(StackVal::Eqz(Box::new(c))))
     }
+}
+
+/// A [pure condition](is_pure_condition) that reads no binding or local,
+/// only parameters and constants: nothing either arm of an `if` assigns
+/// changes it, so a `select` on it made after the `if` still tests what
+/// chose the arm (Greptile P1 on PR #146: an arm can reassign a binding the
+/// condition reads).
+fn is_entry_condition(v: &StackVal) -> bool {
+    fn no_local(e: &SorobanExpr) -> bool {
+        use SorobanExpr as E;
+        match e {
+            E::Local(_) => false,
+            E::EnumConstruct { fields, .. } => fields.iter().all(no_local),
+            E::Eq(a, b)
+            | E::Ne(a, b)
+            | E::Lt(a, b)
+            | E::Le(a, b)
+            | E::Gt(a, b)
+            | E::Ge(a, b)
+            | E::And(a, b)
+            | E::Or(a, b) => no_local(a) && no_local(b),
+            E::Not(a) => no_local(a),
+            E::RawHostCall { args, .. } => args.iter().all(no_local),
+            _ => true,
+        }
+    }
+    fn no_binding(v: &StackVal) -> bool {
+        match v {
+            StackVal::LetBinding(_) => false,
+            StackVal::HostCallResult(e) => no_local(e),
+            StackVal::Eqz(a) => no_binding(a),
+            StackVal::Compare(a, _, b) | StackVal::BinOp(a, _, b) => no_binding(a) && no_binding(b),
+            _ => true,
+        }
+    }
+    is_pure_condition(v) && no_binding(v)
 }
 
 /// A condition built only from bindings, parameters, constants and
@@ -37281,6 +37370,60 @@ mod tests {
             None,
             "an altered limb"
         );
+        // Greptile P1s on PR #143: a narrow store over a stored limb; and the
+        // unsigned form, whose object path stores `0` for the high limb
+        // where only its small path may.
+        let narrow = decoder(16).replace(
+            "local.get 0 local.get 1 i64.store offset=8\n",
+            "local.get 0 local.get 1 i64.store offset=8\n\
+             local.get 0 i64.const 0 i64.store8 offset=8\n",
+        );
+        assert_ne!(narrow, decoder(16));
+        let unsigned = decoder(16)
+            .replace(
+                "local.get 1 i64.const 63 i64.shr_s i64.store",
+                "i64.const 0 i64.store",
+            )
+            .replace("i64.const 8 i64.shr_s", "i64.const 8 i64.shr_u")
+            .replace("i32.const 69 i32.ne", "i32.const 68 i32.ne")
+            .replace("i32.const 11 i32.eq", "i32.const 10 i32.eq");
+        let zero_high = unsigned.replace(
+            "i32.const 16 i32.add local.get 3 i64.store",
+            "i32.const 16 i32.add i64.const 0 i64.store",
+        );
+        assert_ne!(zero_high, unsigned);
+        let narrow = wat::parse_str(format!(
+            r#"(module
+                (import "i" "7" (func (param i64) (result i64)))
+                (import "i" "8" (func (param i64) (result i64)))
+                {narrow}
+            )"#
+        ))
+        .expect("wat parses");
+        let narrow = WasmModule::parse(&narrow).expect("module parses");
+        assert_eq!(
+            detect_tryfromval_decode_helper(&narrow, 2),
+            None,
+            "a narrow store"
+        );
+        let unsigned = wat::parse_str(format!(
+            r#"(module
+                (import "i" "4" (func (param i64) (result i64)))
+                (import "i" "5" (func (param i64) (result i64)))
+                {unsigned} {zero_high}
+            )"#
+        ))
+        .expect("wat parses");
+        let unsigned = WasmModule::parse(&unsigned).expect("module parses");
+        assert_eq!(
+            detect_tryfromval_decode_helper(&unsigned, 2),
+            Some(DecodeHelperClass::U128Packed)
+        );
+        assert_eq!(
+            detect_tryfromval_decode_helper(&unsigned, 3),
+            None,
+            "a zero high limb on the object path"
+        );
         {
             cov_mark::check!(decode_failure_branches_to_trap);
             assert!(decode_failure_traps(&m, 4, 2));
@@ -40782,6 +40925,18 @@ mod tests {
             "got {v:?}"
         );
         assert_eq!(join_poison_result(7), StackVal::Unknown);
+        // A condition reading a binding, which an arm may reassign: a select
+        // made after the `if` would test the new value (Greptile P1 on PR
+        // #146).
+        {
+            cov_mark::check!(divergent_slot_join_unknown);
+            let bound = StackVal::Compare(
+                Box::new(StackVal::LetBinding(3)),
+                CmpOp::LtS,
+                Box::new(StackVal::I64(0)),
+            );
+            assert_eq!(join_poison_result_with(6, bound), StackVal::Unknown);
+        }
     }
 
     /// The then arm writes the slot only inside a nested one-armed `if`, so
