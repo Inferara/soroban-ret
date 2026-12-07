@@ -233,6 +233,10 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         // of an inlined validity/tag assertion — husk to an honest hole (E0308).
         func.body = husk_handle_int_comparisons(std::mem::take(&mut func.body), &func.params);
 
+        func.body = crate::ir::optimizer::unwrap_reads_only_where_missing_traps(std::mem::take(
+            &mut func.body,
+        ));
+
         let optimized = optimize_stmts(std::mem::take(&mut func.body));
         func.body = optimized;
 
@@ -982,6 +986,7 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         let body = crate::ir::correctness::tuple_payloads_from_vecs(body, &registry);
         let body = annotate_uninferable_gets(body, body_supplies_tail);
         let body = annotate_uninferable_collections(body);
+        let body = crate::ir::correctness::unchecked_element_reads(body);
         // The reads are typed now: a struct rebuilt field by field from a
         // read of its own type is that read.
         let body = crate::ir::optimizer::fold_struct_rebuilds(body);

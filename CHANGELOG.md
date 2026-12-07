@@ -7,6 +7,110 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — ybx-claim compiles: `refund` returns the balance it moved (issue #73)
+
+`refund` read as "always panic with `DeadlineError`". Three things were
+lost:
+
+- `env.ledger().sequence()` comes back from the host as a `U32Val`, and the
+  `>> 32` that decodes it made it unknown. It (and
+  `max_live_until_ledger()`) is now the read itself, so the deadline test
+  is `sequence() > deadline`.
+- The token's `balance` result goes through an out-of-line `i128` decode
+  that writes `[disc@0, lo@8, hi@16]` (a build that aligns `i128` to 8
+  bytes, its high limb stored through `out + 16`). That layout is now
+  recognised (`I128Packed` / `U128Packed`, by the store addresses the
+  helper computes), along with the caller's trap on a failed decode (a
+  branch to a block that `unreachable` follows). The call is typed
+  `invoke_contract::<i128>`, which makes that trap itself.
+- An `if` arm that ends in the function's `return` returned nothing outside
+  a restructured function, so the arm fell into the code after the `if`.
+  The arm's value is now an explicit `return`, read through the one binding
+  of a call the arm made (`return balance`, not a second call). A
+  restructured function is lifted twice (rewritten and original shape), and
+  only the kept lift's recorded returns are counted against its body. Only where
+  no branch leaves the arm unrecorded: the generic lift drops such
+  branches, and band's `is_relayer` traps on a missing admin first, so its
+  value stays a hole rather than a clean `has(..)` with the guard gone.
+
+Two fixes the corpus review turned up:
+
+- The optimizer folded `a == a` / `a != a` even when `a` held a hole, so
+  `todo!() != todo!()` was `false`. aqua-rewards syncs its reserves when the
+  ledger sequence differs from the last synced one, and that whole block
+  was deleted; reflector and soroswap lost loop conditions the same way.
+  A comparison of two holes is now kept.
+- A void helper whose out-slots hold a clean `i128` after the call had its
+  guards dropped as checked-arithmetic husks. Blend's constructor stores
+  its decoded `min_collateral` into the pool config and passes it to the
+  validator, which only reads it: the `InvalidPoolConfigArgs` guards
+  vanished once the decode was recognised. The slots must now have been
+  written by the helper.
+
+A storage read assigned to a variable nothing reads, which only ever holds
+reads or a hole, takes `Val` like a discarded read (ybx-claim's `claim`
+fell back to `!`, a hard error).
+
+ybx-claim compiles (5 clean contracts) and the equivalence gate executes
+it: 10 functions, 136 cases, 0 divergences, no holes; it joins the
+contracts the gate must execute. The ratchet goes 264 → 265: ybx-claim
+1→0, and each blend pool +1, where the known sequence turns an `if
+todo!()` into a comparison with a read whose key is lost (left untyped on
+purpose). Restoration 88.5 → 88.7; unknown-oracle 84.0 → 83.0, where an
+`Ok(())` tail that also covered the already-initialised path is now a hole.
+
+### Fixed — a collection element read used as the element is `get_unchecked` (issue #73)
+
+The host's `vec_get` / `map_get` trap when the element is missing. The
+lift rendered them as the SDK's `get`, which returns an `Option`, so a read
+used as the element (a call argument, a field, a key) did not compile
+(`expected Address, found Option<Address>`). A read that is used as the
+element is now `get_unchecked`, which is the same trapping read
+(`unchecked_element_reads`). A read that is used as an `Option` keeps
+`get`. That covers reads that are discarded, returned, tested, matched,
+compared with `None`/`Some`, the receiver of an `Option` method, or aliased
+by a binding used that way.
+
+The ratchet goes 283 → 264: band 19→13, aqua-rewards 82→77, aqua-amm
+45→44, lightecho 7→6, soroswap-CAG5 4→2, and fxdao-llp 4→0. fxdao-llp
+compiles, so the equivalence gate executes it for the first time: 12
+functions, 2360 cases, **0 divergences**. That needed the two fixes above
+first; before them, its pool guards were dropped and 216 cases diverged.
+924 of its cases reach a hole in seven functions: unread conditions, and
+the structs it writes back. The hole ceilings rise with that reason
+recorded (1137 → 2061 cases, 17 → 24 functions), and fxdao-llp joins the
+contracts the gate must execute. Restoration is unchanged.
+
+### Fixed — an `Option` getter's niche tag is read as `!has(key)` (issue #80)
+
+The SDK's `Option<Pool>` getter in fxdao-llp stores its tag in the byte of
+the pool's `bool` field. The tag is `2` where no pool is stored. Where a
+pool is stored, it holds the decoded flag, and a byte that decodes to `2`
+traps first (`br_if` to an `unreachable`). The previous fix made the tag
+unknown after the getter's `if`, so every `PoolDoesntExist` guard was a hole.
+The lift now proves the found arm cannot leave `2` (`niche_proof_arms`:
+`local.tee l; i32.const k; i32.eq; br_if 1` to a block followed by
+`unreachable`, and nothing later in the arm writes `l`). It then joins the
+tag as `select(c, flag, niche 2)`, and a test of that against `2` reads back
+`!c`. Each guard is now the contract's own
+`if !has(Pool(asset)) { panic_with_error!(PoolDoesntExist) }`. The proof
+holds only where every path through the arm passes the trap: a branch
+before it that leaves the arm other than to the trap (`leaves_but_to_trap`)
+would reach the join with `l` still `k`, and there is no proof.
+
+The read of a key that a later `if` tests for presence again is no longer
+unwrapped (`unwrap_reads_only_where_missing_traps`, run before optimizing).
+The code goes on where the key is missing, so folding `if has(k) {
+get(k).unwrap() }` into an unconditional unwrap made it trap there.
+fxdao-llp's `set_pool` makes a new pool where none is stored. The SDK's
+`get(k).unwrap_or(..)` reads in aqua-amm, aqua-rewards and comet take the
+same shape.
+
+Five contracts change. fxdao-vault gains `if !has(CoreState) { panic!() }`,
+the `unwrap` of its missing state. The ratchet holds at 283, and
+equivalence is unchanged (0 divergences). Restoration is 88.4 → 88.5:
+fxdao-llp 87.4 → 89.2, fxdao-vault 87.9 → 88.7.
+
 ### Fixed — an `if` the lift cannot join leaves its locals unknown, not as they were before it (issue #80)
 
 After an `if` whose two arms leave a local with different values, the lift

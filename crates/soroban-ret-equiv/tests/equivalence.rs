@@ -118,6 +118,8 @@ const MUST_EXECUTE_CONTRACTS: &[&str] = &[
     "digicus-CCZLARB4",
     "unknown-oracle-CAWGFKEL",
     "xycloans-CBV4OSTR",
+    "fxdao-liquidity-locking-pool-CDCART6W",
+    "ybx-claim-contract-CBBM3WOK",
 ];
 
 /// Minimum functions differentially executed. Guards against silent coverage
@@ -157,7 +159,15 @@ const EXECUTED_FN_FLOOR: usize = 140;
 /// so xycloans's holes fall from 200 cases to 72, now in `deposit`,
 /// `update_fee_rewards` and `withdraw_matured` (the fee arithmetic on a
 /// balance read the lift does not bind), which run further than before.
-const HOLE_CASE_CEILING: usize = 1137;
+///
+/// 2061 at issue #73's unchecked element reads, up from 1137: fxdao-llp
+/// compiles and is executed for the first time (12 functions, 2360 cases,
+/// 0 divergences). 924 of its cases reach a hole in seven functions: the
+/// conditions the lift does not read (`init`'s `AlreadyStarted` check,
+/// `set_admin` / `set_manager`'s admin check) and the pool and deposit
+/// structs `set_pool`, `remove_pool`, `distribute` and `withdraw` write
+/// back, whose fields it does not bind.
+const HOLE_CASE_CEILING: usize = 2061;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -181,7 +191,10 @@ const HOLE_CASE_CEILING: usize = 1137;
 /// 17 at issue #73's xycloans fix, up from 14: three xycloans functions (see
 /// [`HOLE_CASE_CEILING`]).
 /// Still 17 after the getter fix: xycloans's three are different ones.
-const HOLE_FN_CEILING: usize = 17;
+///
+/// 24 at issue #73's unchecked element reads, up from 17: seven fxdao-llp
+/// functions (see [`HOLE_CASE_CEILING`]).
+const HOLE_FN_CEILING: usize = 24;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against

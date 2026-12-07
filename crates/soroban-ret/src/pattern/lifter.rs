@@ -5212,6 +5212,22 @@ impl<'a> LiftContext<'a> {
             DecodeHelperClass::U64 => {
                 slots.insert((id, base + 8), conv);
             }
+            DecodeHelperClass::U128Packed | DecodeHelperClass::I128Packed => {
+                slots.insert(
+                    (id, base + 8),
+                    StackVal::I128Limb {
+                        value: Box::new(conv.clone()),
+                        hi: false,
+                    },
+                );
+                slots.insert(
+                    (id, base + 16),
+                    StackVal::I128Limb {
+                        value: Box::new(conv),
+                        hi: true,
+                    },
+                );
+            }
             DecodeHelperClass::U128 | DecodeHelperClass::I128 => {
                 slots.insert(
                     (id, base + 16),
@@ -5800,6 +5816,9 @@ impl<'a> LiftContext<'a> {
     fn lift_instruction(&mut self, instr: &crate::wasm::ir::WasmInstr) {
         self.check_call_stores();
         use crate::wasm::ir::WasmInstr;
+        if matches!(instr, WasmInstr::Call(_) | WasmInstr::CallIndirect(_)) {
+            CALLS_LIFTED.with(|c| c.set(c.get() + 1));
+        }
 
         match instr {
             // Constants
@@ -7502,6 +7521,17 @@ impl<'a> LiftContext<'a> {
                             // captured before `args` moves into the inline
                             // (issue #34 t2, `seed_decode_helper_result`).
                             let decode_operand = args.get(1).cloned();
+                            // What the out slots held before the helper ran:
+                            // a result the helper leaves there must be its
+                            // own write, not the caller's argument struct.
+                            let pre_out_slots: Vec<Option<StackVal>> = output_frame_slot
+                                .map(|(id, base)| {
+                                    let slots = self.frame_slots.borrow();
+                                    (0..=3)
+                                        .map(|k| slots.get(&(id, base + 8 * k)).cloned())
+                                        .collect()
+                                })
+                                .unwrap_or_default();
                             let mut inline_result = lift_inline_call_in(
                                 self.wasm_module,
                                 self.registry,
@@ -7613,9 +7643,16 @@ impl<'a> LiftContext<'a> {
                                     )
                                     && let Some(operand) = decode_operand.as_ref()
                                 {
-                                    let operand = self
-                                        .bind_speculative_call(operand, *target_idx, class)
-                                        .unwrap_or_else(|| operand.clone());
+                                    let bound =
+                                        self.bind_speculative_call(operand, *target_idx, class);
+                                    if bound.is_some() && self.inline_depth == 0 {
+                                        TYPED_DECODE_CALLS.with(|t| {
+                                            t.borrow_mut().insert(
+                                                instr as *const crate::wasm::ir::WasmInstr as usize,
+                                            )
+                                        });
+                                    }
+                                    let operand = bound.unwrap_or_else(|| operand.clone());
                                     self.seed_decode_helper_result(id, base, class, &operand);
                                 }
                                 // …then the storage-decode Option seed (issue #35),
@@ -7673,7 +7710,25 @@ impl<'a> LiftContext<'a> {
                                 // dropped, so it can never emit a misleading partial.
                                 let result_layout = output_frame_slot
                                     .filter(|_| num_results == 0)
-                                    .and_then(|(id, base)| self.clean_i128_result_layout(id, base));
+                                    .and_then(|(id, base)| {
+                                        let layout = self.clean_i128_result_layout(id, base)?;
+                                        // A clean `i128` the caller stored
+                                        // before the call is an argument the
+                                        // helper reads (blend's pool config,
+                                        // which its validator checks), not a
+                                        // result it computed: its guards are
+                                        // not husks.
+                                        let slots = self.frame_slots.borrow();
+                                        let written = [layout.0, layout.1].iter().any(|o| {
+                                            let k = (*o / 8) as usize;
+                                            slots.get(&(id, base + o))
+                                                != pre_out_slots.get(k).and_then(|v| v.as_ref())
+                                        });
+                                        if !written {
+                                            cov_mark::hit!(husk_drop_refused_for_caller_struct);
+                                        }
+                                        written.then_some(layout)
+                                    });
                                 // The variables the result slots read that the helper's
                                 // statements define: a top-level `let` is the value
                                 // itself and is kept; one assigned anywhere else (an
@@ -8896,10 +8951,19 @@ impl<'a> LiftContext<'a> {
     /// `return <value>`.
     fn make_arm_return_explicit(
         &self,
+        exact: bool,
         arm: &[super::structurize::StructuredBlock],
         arm_ctx: &LiftContext<'a>,
         arm_stmts: &mut Vec<SorobanStmt>,
     ) {
+        // Outside an exact `if`, the generic lift drops a branch out of the
+        // arm without a trace: an arm with one may not reach its `return`
+        // at all (band's `is_relayer` traps first when it has no admin). The
+        // one branch allowed is the trap on a failed decode of a call the
+        // lift typed, which the typed call makes itself.
+        if !exact && escaping_branches_untraced(arm, 0) {
+            return;
+        }
         if self.inline_depth != 0
             || self.return_type.is_none()
             || !matches!(
@@ -8930,6 +8994,15 @@ impl<'a> LiftContext<'a> {
             return;
         }
         cov_mark::hit!(exact_arm_return_made_explicit);
+        // As at the function's own end: a call whose statement is the arm's
+        // last is taken back and runs in the `return`, once.
+        if matches!(top, StackVal::HostCallResult(_))
+            && matches!(arm_stmts.last(), Some(SorobanStmt::Expr(e)) if *e == value)
+        {
+            arm_stmts.pop();
+        } else {
+            ARM_STACK_RETURNS.with(|m| m.borrow_mut().push(value.clone()));
+        }
         arm_stmts.push(SorobanStmt::Return(Some(value)));
     }
 
@@ -10544,9 +10617,12 @@ impl<'a> LiftContext<'a> {
                     then_ctx.refine_selects_on(&cond_val, true);
                     then_ctx.lift_structured(then_body);
                     let mut then_stmts = std::mem::take(&mut then_ctx.stmts);
-                    if super::restructure::is_exact_if(block_type) {
-                        self.make_arm_return_explicit(then_body, &then_ctx, &mut then_stmts);
-                    }
+                    self.make_arm_return_explicit(
+                        super::restructure::is_exact_if(block_type),
+                        then_body,
+                        &then_ctx,
+                        &mut then_stmts,
+                    );
 
                     let then_slots = DBG_SLOTJOIN.then(|| self.frame_slots.borrow().clone());
 
@@ -10604,9 +10680,12 @@ impl<'a> LiftContext<'a> {
                     else_ctx.refine_selects_on(&cond_val, false);
                     else_ctx.lift_structured(else_body);
                     let mut else_stmts = std::mem::take(&mut else_ctx.stmts);
-                    if super::restructure::is_exact_if(block_type) {
-                        self.make_arm_return_explicit(else_body, &else_ctx, &mut else_stmts);
-                    }
+                    self.make_arm_return_explicit(
+                        super::restructure::is_exact_if(block_type),
+                        else_body,
+                        &else_ctx,
+                        &mut else_stmts,
+                    );
 
                     // Reclassify surviving `CrossArm` taints at the join. A
                     // taint an else-arm store already cleared stays cleared
@@ -10731,6 +10810,27 @@ impl<'a> LiftContext<'a> {
                             Some(&self.frame_slots.borrow()),
                             super::restructure::is_exact_if(block_type),
                         );
+                    }
+                    // An `Option` niche tag: the local is `k` unless the
+                    // `then` arm ran, which leaves it proven not `k` (see
+                    // `niche_proof_arms`). Testing it against `k` is `!c`.
+                    if !then_terminates
+                        && !else_terminates
+                        && let Some((l, k)) = NICHE_PROOF_ARMS
+                            .with(|t| t.borrow().get(&(then_body.as_ptr() as usize)).copied())
+                        && let l = l as usize
+                        && pre_locals.get(l) == Some(&StackVal::I32(k))
+                        && else_ctx.locals.get(l) == Some(&StackVal::I32(k))
+                        && let Some(v) = then_ctx.locals.get(l)
+                        && *v != StackVal::I32(k)
+                        && self.locals.get(l) == Some(&StackVal::Unknown)
+                    {
+                        cov_mark::hit!(niche_tag_joined);
+                        self.locals[l] = StackVal::Select {
+                            cond: Box::new(cond_val.clone()),
+                            then_val: Box::new(v.clone()),
+                            else_val: Box::new(StackVal::Niche(k, CALLS_LIFTED.with(|c| c.get()))),
+                        };
                     }
 
                     // Value-producing `if (result T)`: the wasm construct pushes one
@@ -14479,6 +14579,8 @@ fn lift_function_body_once(
     ABSORBED_ENUM_ARGS.with(|m| m.borrow_mut().clear());
     FUNCTION_PARAMS.with(|m| *m.borrow_mut() = params.to_vec());
     STRUCT_OPTION_BINDINGS.with(|m| m.borrow_mut().clear());
+    ARM_STACK_RETURNS.with(|m| m.borrow_mut().clear());
+    TYPED_DECODE_CALLS.with(|t| t.borrow_mut().clear());
     // Initialize locals: WASM params first, then declared locals
     let mut locals: Vec<StackVal> = Vec::new();
     for i in 0..num_wasm_params {
@@ -14571,11 +14673,20 @@ fn lift_function_body_once(
         trap_label_value_blocks(&structured, &mut t);
         trap_label_value_blocks(&unrewritten, &mut t);
     });
+    NICHE_PROOF_ARMS.with(|t| {
+        let mut t = t.borrow_mut();
+        t.clear();
+        niche_proof_arms(&structured, &mut t);
+    });
     I128_LOWER_FAILURES.with(|c| c.set(0));
     ctx.exact_function = restructured;
     ctx.at_body_top = true;
     ctx.lift_structured(&structured);
     let unlowered = I128_LOWER_FAILURES.with(|c| c.get());
+    // The arm returns each walk records belong to that walk's body: the
+    // walk of the original shape below records its own, and only the kept
+    // body's count against its `return`s (`arm_stack_returns_only`).
+    let structured_arm_returns = ARM_STACK_RETURNS.with(|m| std::mem::take(&mut *m.borrow_mut()));
     // The rewrite is an exact control-flow transformation, so it can only
     // ADD paths the sequential walk flattened away — never lose an effect.
     // Where the lift of the rewritten body loses one anyway (the lifter's
@@ -14595,6 +14706,7 @@ fn lift_function_body_once(
         plain.func_index = Some(func_index);
         plain.at_body_top = true;
         plain.lift_structured(&unrewritten);
+        let plain_arm_returns = ARM_STACK_RETURNS.with(|m| std::mem::take(&mut *m.borrow_mut()));
         let (kept, lost) = (effect_census(&ctx.stmts), effect_census(&plain.stmts));
         // A terminator with statements after it is cut there by dead-code
         // removal: an inlined helper's stray `panic!` that the guard
@@ -14617,7 +14729,12 @@ fn lift_function_body_once(
             }
             ctx = plain;
             restructured = false;
+            ARM_STACK_RETURNS.with(|m| *m.borrow_mut() = plain_arm_returns);
+        } else {
+            ARM_STACK_RETURNS.with(|m| *m.borrow_mut() = structured_arm_returns);
         }
+    } else {
+        ARM_STACK_RETURNS.with(|m| *m.borrow_mut() = structured_arm_returns);
     }
 
     // An inlined helper's `return` is spliced in as a bare `return`. Where
@@ -15298,8 +15415,22 @@ fn lift_inline_call_in(
     }
     let log_start = ctx.slot_write_log.borrow().len();
     let fid_start = *ctx.next_frame_id.borrow();
+    // This body's arms, for its own lift only: its tree is freed after it,
+    // and another tree may reuse the addresses.
+    let mut niche_arms = HashMap::new();
+    niche_proof_arms(&structured, &mut niche_arms);
+    NICHE_PROOF_ARMS.with(|t| {
+        t.borrow_mut()
+            .extend(niche_arms.iter().map(|(k, v)| (*k, *v)))
+    });
     ctx.at_body_top = true;
     ctx.lift_structured(&structured);
+    NICHE_PROOF_ARMS.with(|t| {
+        let mut t = t.borrow_mut();
+        for k in niche_arms.keys() {
+            t.remove(k);
+        }
+    });
     // A self-recursive helper is inlined only to a fixed depth, so what its
     // lift wrote into the CALLER's frame slots is one unrolled guess, not
     // its result (issue #74: the liquidity pool's integer square root
@@ -17014,6 +17145,106 @@ fn blocks_contain_branch(blocks: &[super::structurize::StructuredBlock]) -> bool
     })
 }
 
+/// True when a branch in `seq`, an `if` arm's code at nesting `depth`
+/// inside the arm, leaves the arm for anywhere but the trap: label `depth`
+/// is the arm's own end, `depth + 1` the trapping block around it.
+fn leaves_but_to_trap(seq: &[super::structurize::StructuredBlock], depth: u32) -> bool {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    let escapes = |k: u32| k >= depth && k != depth + 1;
+    seq.iter().any(|b| match b {
+        SB::Instruction(WI::Br(k) | WI::BrIf(k)) => escapes(*k),
+        SB::Instruction(WI::BrTable { targets, default }) => {
+            escapes(*default) || targets.iter().any(|t| escapes(*t))
+        }
+        SB::Instruction(WI::Return) => false,
+        SB::Instruction(WI::Block { .. } | WI::Loop { .. } | WI::If { .. }) => true,
+        SB::Block { body, .. } | SB::Loop { body, .. } => leaves_but_to_trap(body, depth + 1),
+        SB::IfElse {
+            then_body,
+            else_body,
+            ..
+        } => leaves_but_to_trap(then_body, depth + 1) || leaves_but_to_trap(else_body, depth + 1),
+        _ => false,
+    })
+}
+
+/// `block { .. if c { ..; local.tee l; i32.const k; i32.eq; br_if 1; .. }
+/// .. } unreachable`: the `br_if` leaves to the trap, so where the arm goes
+/// on, local `l` is not `k`. Collect, by the address of the arm, the
+/// `(l, k)` it leaves proven: nothing later in the arm writes `l`. The
+/// SDK's `Option<S>` getter decodes a `bool` field this way (a byte that is
+/// neither `0` nor `1` decodes to `2` and traps) and stores it where the
+/// tag of the `Option` goes, `2` meaning `None`.
+fn niche_proof_arms(
+    seq: &[super::structurize::StructuredBlock],
+    out: &mut HashMap<usize, (u32, i32)>,
+) {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    fn writes(seq: &[SB], l: u32) -> bool {
+        seq.iter().any(|b| match b {
+            SB::Instruction(WI::LocalSet(x) | WI::LocalTee(x)) => *x == l,
+            SB::Block { body, .. } | SB::Loop { body, .. } => writes(body, l),
+            SB::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => writes(then_body, l) || writes(else_body, l),
+            _ => false,
+        })
+    }
+    for (j, b) in seq.iter().enumerate() {
+        let traps_after = matches!(
+            seq.get(j + 1),
+            Some(SB::Instruction(WI::Unreachable) | SB::SafetyNetUnreachable)
+        );
+        if traps_after && let SB::Block { body, .. } = b {
+            for inner in body {
+                let SB::IfElse { then_body, .. } = inner else {
+                    continue;
+                };
+                let proof = then_body
+                    .windows(4)
+                    .enumerate()
+                    .rev()
+                    .find_map(|(at, w)| match w {
+                        [
+                            SB::Instruction(WI::LocalTee(l)),
+                            SB::Instruction(WI::I32Const(k)),
+                            SB::Instruction(WI::I32Eq),
+                            SB::Instruction(WI::BrIf(1)),
+                        ] => Some((at, *l, *k)),
+                        _ => None,
+                    });
+                // Every path to the end of the arm passes the proof: before
+                // it, nothing leaves the arm but to the trap (label 1 at the
+                // arm's top). A `br_if 0` there would reach the join with
+                // `l` still `k`.
+                if let Some((at, l, k)) = proof
+                    && !then_body.is_empty()
+                    && !writes(&then_body[at + 1..], l)
+                    && !leaves_but_to_trap(&then_body[..at], 0)
+                {
+                    out.insert(then_body.as_ptr() as usize, (l, k));
+                }
+            }
+        }
+        match b {
+            SB::Block { body, .. } | SB::Loop { body, .. } => niche_proof_arms(body, out),
+            SB::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                niche_proof_arms(then_body, out);
+                niche_proof_arms(else_body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Collect the value blocks whose label 1 only traps (see
 /// [`TRAP_LABEL_VALUE_BLOCKS`]): a value `block` at the top level of a
 /// `block` or `if` arm whose continuation is `unreachable`.
@@ -17757,6 +17988,25 @@ thread_local! {
     /// construct around them) only traps, by the address of their body:
     /// a `br_if 1` out of one is a trap (see [`trap_label_value_blocks`]).
     static TRAP_LABEL_VALUE_BLOCKS: RefCell<std::collections::HashSet<usize>> =
+        RefCell::new(std::collections::HashSet::new());
+    /// The `if` arms of the function being lifted, inlined helpers
+    /// included, that leave a local proven different from a constant, by
+    /// the address of their `then_body` (see [`niche_proof_arms`]).
+    static NICHE_PROOF_ARMS: RefCell<HashMap<usize, (u32, i32)>> =
+        RefCell::new(HashMap::new());
+    /// How many `call`s have been lifted, host and local alike: anything
+    /// that can change storage is one. See [`StackVal::Niche`].
+    static CALLS_LIFTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The values [`LiftContext::make_arm_return_explicit`] returned from an
+    /// arm's stack in the function being lifted, one entry per `return`:
+    /// each reads what ran earlier, nothing taken back. See
+    /// [`bind_rerendered_calls`].
+    static ARM_STACK_RETURNS: RefCell<Vec<SorobanExpr>> = const { RefCell::new(Vec::new()) };
+    /// The top-level `call`s of the function being lifted, by address, to a
+    /// decode helper whose operand [`LiftContext::bind_speculative_call`]
+    /// typed as `invoke_contract::<T>`: the trap on a failed decode that
+    /// follows each is the SDK's own, inside the typed call.
+    static TYPED_DECODE_CALLS: RefCell<std::collections::HashSet<usize>> =
         RefCell::new(std::collections::HashSet::new());
     /// The `Option<S>` bindings
     /// [`LiftContext::try_lower_enum_indexed_struct_read`] made in the
@@ -24927,6 +25177,12 @@ enum DecodeHelperClass {
     U64,
     U128,
     I128,
+    /// `[disc@0, lo@8, hi@16]`: the `Result<u128, _>` of a build that
+    /// aligns 128-bit integers to 8 bytes (older rustc), the error sharing
+    /// `+8` with the low limb.
+    U128Packed,
+    /// As [`Self::U128Packed`], for `i128`.
+    I128Packed,
 }
 
 impl DecodeHelperClass {
@@ -24934,8 +25190,8 @@ impl DecodeHelperClass {
     fn target(self) -> &'static str {
         match self {
             DecodeHelperClass::U64 => "u64",
-            DecodeHelperClass::U128 => "u128",
-            DecodeHelperClass::I128 => "i128",
+            DecodeHelperClass::U128 | DecodeHelperClass::U128Packed => "u128",
+            DecodeHelperClass::I128 | DecodeHelperClass::I128Packed => "i128",
         }
     }
 }
@@ -25095,6 +25351,297 @@ fn detect_tryfromval_decode_helper(
                 && subset_of(&[0, 8]) =>
         {
             Some(DecodeHelperClass::U64)
+        }
+        // The 8-aligned 128-bit layout `[disc@0, lo@8, hi@16]`. Its limb
+        // stores may go through a computed `out + 16` address, so they are
+        // read as effective offsets, every store's address resolved.
+        (false, true, false) | (false, false, true) => {
+            let signed = i128_decode;
+            let other_wide = if signed {
+                ["obj_to_u128_hi64", "obj_to_u128_lo64"]
+            } else {
+                ["obj_to_i128_hi64", "obj_to_i128_lo64"]
+            };
+            if chain("obj_to_u64") || chain("obj_to_i64") || other_wide.iter().any(|n| chain(n)) {
+                return None;
+            }
+            let eff = effective_i64_store_offsets(module, func)?;
+            if !(eff.contains(&8)
+                && eff.contains(&16)
+                && eff.iter().all(|o| [0, 8, 16].contains(o)))
+            {
+                return None;
+            }
+            // Where it stores is not what it stores: each limb must be
+            // exactly the decoded limb, or the seed would change the number.
+            if !packed_limbs_proven(module, func, signed) {
+                return None;
+            }
+            cov_mark::hit!(packed_int128_decode_helper);
+            Some(if signed {
+                DecodeHelperClass::I128Packed
+            } else {
+                DecodeHelperClass::U128Packed
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Every store of a packed 128-bit decode helper (see
+/// [`DecodeHelperClass::I128Packed`]) writes exactly the limb its offset
+/// claims (Greptile P1 on PR #145: the layout check alone admits swapped or
+/// altered limbs, which the seed would then replace with the decoded value):
+///
+/// - `+8` (low): `val >> 8` of the small form (`shr_s` signed, `shr_u`
+///   unsigned), the `obj_to_*_lo64` result, or the conversion `Error` the
+///   failure path stores there (a constant `Val` tagged `Error`);
+/// - `+16` (high): `val >> 63` (signed) or `0` (unsigned) of the small form,
+///   or the `obj_to_*_hi64` result;
+/// - `+0`: the discriminant, which the seed leaves alone.
+///
+/// `val` is local 1 read before any write to it; a host result is a local
+/// set from `local.get 1; call <import>` with nothing but straight-line
+/// code between the set and the store's read.
+///
+/// A small-form limb is the number only on the small-value path, so it must
+/// be stored in the same straight-line run as the small form of the other
+/// limb, and with no host limb (Greptile P1 on PR #143: an object path
+/// storing the host's low limb and a `0` high limb would pass as the
+/// unsigned small form's high half). A host limb stands alone: the host's
+/// conversion traps on anything but an object.
+fn packed_limbs_proven(
+    module: &WasmModule,
+    func: &crate::wasm::ir::WasmFunction,
+    signed: bool,
+) -> bool {
+    use crate::wasm::ir::WasmInstr as W;
+    let body = &func.body;
+    let (lo_name, hi_name) = if signed {
+        ("obj_to_i128_lo64", "obj_to_i128_hi64")
+    } else {
+        ("obj_to_u128_lo64", "obj_to_u128_hi64")
+    };
+    let param_at = |k: usize| {
+        matches!(body[k], W::LocalGet(1))
+            && !body[..k]
+                .iter()
+                .any(|i| matches!(i, W::LocalSet(1) | W::LocalTee(1)))
+    };
+    let is_control = |i: &W| {
+        matches!(
+            i,
+            W::Block { .. }
+                | W::Loop { .. }
+                | W::If { .. }
+                | W::Else
+                | W::End
+                | W::Br(_)
+                | W::BrIf(_)
+                | W::BrTable { .. }
+                | W::Return
+                | W::Unreachable
+        )
+    };
+    // `local.get x` reading `local.get 1; call <name>; local.set x`.
+    let host_limb = |k: usize, name: &str| -> bool {
+        let W::LocalGet(x) = body[k] else {
+            return false;
+        };
+        let Some(j) = (0..k)
+            .rev()
+            .find(|&j| matches!(body[j], W::LocalSet(y) | W::LocalTee(y) if y == x))
+        else {
+            return false;
+        };
+        j >= 2
+            && matches!(body[j], W::LocalSet(_))
+            && !body[j + 1..k].iter().any(is_control)
+            && param_at(j - 2)
+            && matches!(body[j - 1], W::Call(t)
+                if module.imports.get_by_index(t).is_some_and(|hf| hf.module == HostModule::Int && hf.name == name))
+    };
+    // `local.get 1; i64.const n; <shift>` with the param unwritten.
+    let shifted_param = |k: usize, n: i64| -> bool {
+        let shift_ok = if signed {
+            matches!(body[k], W::I64ShrS)
+        } else {
+            matches!(body[k], W::I64ShrU)
+        };
+        shift_ok && k >= 2 && matches!(body[k - 1], W::I64Const(c) if c == n) && param_at(k - 2)
+    };
+    #[derive(PartialEq)]
+    enum Limb {
+        Small,
+        Host,
+        Error,
+    }
+    // Each limb store: its straight-line run (the number of control
+    // instructions before it), its offset and its kind.
+    let mut limbs: Vec<(usize, u32, Limb)> = Vec::new();
+    let mut run = 0;
+    for (pos, ins) in body.iter().enumerate() {
+        if is_control(ins) {
+            run += 1;
+        }
+        let W::I64Store(o) = ins else { continue };
+        let Some((0, k)) = address_operand(module, body, pos, 1) else {
+            return false;
+        };
+        let Some(off) = u32::try_from(k).ok().and_then(|k| k.checked_add(*o)) else {
+            return false;
+        };
+        if off == 0 {
+            continue;
+        }
+        let Some(v) = operand_producer(module, body, pos, 0) else {
+            return false;
+        };
+        let kind = match off {
+            8 if host_limb(v, lo_name) => Limb::Host,
+            8 if shifted_param(v, 8) => Limb::Small,
+            8 if matches!(body[v], W::I64Const(c) if c & 0xFF == 3) => Limb::Error,
+            16 if host_limb(v, hi_name) => Limb::Host,
+            16 if signed && shifted_param(v, 63) => Limb::Small,
+            16 if !signed && matches!(body[v], W::I64Const(0)) => Limb::Small,
+            _ => return false,
+        };
+        limbs.push((run, off, kind));
+    }
+    limbs.iter().all(|(run, off, kind)| {
+        let in_run = |o: u32, k: Limb| limbs.iter().any(|l| l.0 == *run && l.1 == o && l.2 == k);
+        match kind {
+            Limb::Small => in_run(24 - off, Limb::Small) && !in_run(24 - off, Limb::Host),
+            Limb::Host => !in_run(24 - off, Limb::Small),
+            Limb::Error => true,
+        }
+    })
+}
+
+/// The effective offset from the helper's out pointer (local 0) of every
+/// `i64.store` in `func`, or `None` when any store's address is not
+/// `local 0 [+ k]`, local 0 is ever written, or the body has an `i32` store
+/// or a narrow `i64` store.
+fn effective_i64_store_offsets(
+    module: &WasmModule,
+    func: &crate::wasm::ir::WasmFunction,
+) -> Option<Vec<u32>> {
+    use crate::wasm::ir::WasmInstr as W;
+    let body = &func.body;
+    if body.iter().any(|i| {
+        matches!(
+            i,
+            W::LocalSet(0)
+                | W::LocalTee(0)
+                | W::I32Store(_)
+                | W::I32Store8(_)
+                | W::I32Store16(_)
+                // A narrow store would change part of a limb after it is
+                // written (Greptile P1 on PR #143).
+                | W::I64Store8(_)
+                | W::I64Store16(_)
+                | W::I64Store32(_)
+        )
+    }) {
+        return None;
+    }
+    let mut offs: Vec<u32> = Vec::new();
+    for (pos, ins) in body.iter().enumerate() {
+        let W::I64Store(o) = ins else { continue };
+        let (local, k) = address_operand(module, body, pos, 1)?;
+        if local != 0 {
+            return None;
+        }
+        let off = u32::try_from(k).ok()?.checked_add(*o)?;
+        if !offs.contains(&off) {
+            offs.push(off);
+        }
+    }
+    offs.sort_unstable();
+    Some(offs)
+}
+
+/// The instruction that pushes the operand `depth` places below the top of
+/// the stack just before `body[pos]`, walking back over stack effects; a
+/// whole parameterless block is stepped over as one value. `None` when the
+/// walk meets anything else it cannot account for, or the operand is a
+/// block's result.
+fn operand_producer(
+    module: &WasmModule,
+    body: &[crate::wasm::ir::WasmInstr],
+    pos: usize,
+    depth: usize,
+) -> Option<usize> {
+    use crate::wasm::ir::{BlockType, WasmInstr as W};
+    let mut depth = depth;
+    let mut j = pos;
+    while j > 0 {
+        j -= 1;
+        let (pops, pushes, start) = if matches!(body[j], W::End) {
+            let mut level = 0usize;
+            let open = (0..j).rev().find(|&k| match body[k] {
+                W::End => {
+                    level += 1;
+                    false
+                }
+                W::Block { .. } | W::Loop { .. } | W::If { .. } => {
+                    if level == 0 {
+                        true
+                    } else {
+                        level -= 1;
+                        false
+                    }
+                }
+                _ => false,
+            })?;
+            let (cond, block_type) = match &body[open] {
+                W::Block { block_type } | W::Loop { block_type } => (0, block_type),
+                W::If { block_type } => (1, block_type),
+                _ => return None,
+            };
+            let results = match block_type {
+                BlockType::Empty => 0,
+                BlockType::Value(_) => 1,
+                BlockType::FuncType(_) => return None,
+            };
+            (cond, results, open)
+        } else {
+            let (p, r) = instr_stack_effect(module, &body[j])?;
+            (p, r, j)
+        };
+        if depth < pushes {
+            return (start == j).then_some(j);
+        }
+        depth = depth - pushes + pops;
+        j = start;
+    }
+    None
+}
+
+/// `(local, k)` when the operand `depth` below the top before `body[pos]` is
+/// `local.get local`, `local.tee local` of a value not itself resolved, or
+/// `local.get local; i32.const k; i32.add` (either order). A `local.tee` of a
+/// resolved address resolves to that address.
+fn address_operand(
+    module: &WasmModule,
+    body: &[crate::wasm::ir::WasmInstr],
+    pos: usize,
+    depth: usize,
+) -> Option<(u32, i32)> {
+    use crate::wasm::ir::WasmInstr as W;
+    let j = operand_producer(module, body, pos, depth)?;
+    match body[j] {
+        W::LocalGet(l) => Some((l, 0)),
+        W::LocalTee(l) => Some(address_operand(module, body, j, 0).unwrap_or((l, 0))),
+        W::I32Add => {
+            let a = operand_producer(module, body, j, 1)?;
+            let b = operand_producer(module, body, j, 0)?;
+            match (&body[a], &body[b]) {
+                (W::LocalGet(l), W::I32Const(k)) | (W::I32Const(k), W::LocalGet(l)) => {
+                    Some((*l, *k))
+                }
+                _ => None,
+            }
         }
         _ => None,
     }
@@ -25627,7 +26174,11 @@ fn detect_fallible_struct_getter(
             match detect_tryfromval_decode_helper(module, *t) {
                 Some(DecodeHelperClass::U128) => u128_calls += 1,
                 Some(DecodeHelperClass::U64) => u64_calls += 1,
-                Some(DecodeHelperClass::I128) => return None,
+                Some(
+                    DecodeHelperClass::I128
+                    | DecodeHelperClass::I128Packed
+                    | DecodeHelperClass::U128Packed,
+                ) => return None,
                 None => {}
             }
         }
@@ -27531,6 +28082,18 @@ fn strip_val_encode(val: StackVal) -> StackVal {
             cov_mark::hit!(strip_val_encode_field_access_passthrough);
             val
         }
+        // The host returns these as a `U32Val` (`(n << 32) | U32_TAG`), so
+        // `>> 32` of the result is exactly the `u32`. The SDK's
+        // `env.ledger().sequence()` is that call and that shift.
+        StackVal::HostCallResult(ref inner)
+            if matches!(
+                **inner,
+                SorobanExpr::LedgerSequence | SorobanExpr::MaxLiveUntilLedger
+            ) =>
+        {
+            cov_mark::hit!(strip_val_encode_u32_host_result);
+            val
+        }
         _ => StackVal::Unknown,
     }
 }
@@ -27666,6 +28229,15 @@ enum StackVal {
         then_val: Box<StackVal>,
         else_val: Box<StackVal>,
     },
+    /// The constant `k`, as the `else_val` of a [`StackVal::Select`] whose
+    /// `then_val` is proven not to be `k`: an `Option` niche tag, `k` where
+    /// the value is absent and the value's own byte where it is present
+    /// (see [`niche_proof_arms`]). Testing the select against `k` reads
+    /// back its condition, which is an expression (a `has(key)`) and is
+    /// read again where the test is: only while no call has been lifted
+    /// since the tag was made (the second field, a [`CALLS_LIFTED`] count),
+    /// so nothing can have changed what it reads.
+    Niche(i32, u64),
     /// Unknown/untracked value
     Unknown,
 }
@@ -29432,6 +30004,49 @@ fn calls_nothing(blocks: &[super::structurize::StructuredBlock]) -> bool {
     })
 }
 
+/// As [`branch_escapes`], except a `br_if` that is the trap on a failed
+/// decode right after a call in [`TYPED_DECODE_CALLS`] (`local.get; i64.load;
+/// i64.eqz; i32.eqz; br_if` — the shape [`decode_failure_traps`] proves
+/// traps) does not count.
+fn escaping_branches_untraced(blocks: &[super::structurize::StructuredBlock], depth: u32) -> bool {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as W;
+    blocks.iter().enumerate().any(|(i, b)| match b {
+        SB::Instruction(W::BrIf(k)) if *k >= depth => {
+            let typed_decode_trap = i >= 5
+                && matches!(
+                    &blocks[i - 4..i],
+                    [
+                        SB::Instruction(W::LocalGet(_)),
+                        SB::Instruction(W::I64Load(_)),
+                        SB::Instruction(W::I64Eqz),
+                        SB::Instruction(W::I32Eqz),
+                    ]
+                )
+                && matches!(&blocks[i - 5], SB::Instruction(call @ W::Call(_))
+                if TYPED_DECODE_CALLS.with(|t| {
+                    t.borrow().contains(&(call as *const W as usize))
+                }));
+            if typed_decode_trap {
+                cov_mark::hit!(typed_decode_trap_branch_allowed);
+            }
+            !typed_decode_trap
+        }
+        SB::Block { body, .. } | SB::Loop { body, .. } => {
+            escaping_branches_untraced(body, depth + 1)
+        }
+        SB::IfElse {
+            then_body,
+            else_body,
+            ..
+        } => {
+            escaping_branches_untraced(then_body, depth + 1)
+                || escaping_branches_untraced(else_body, depth + 1)
+        }
+        _ => branch_escapes(std::slice::from_ref(b), depth),
+    })
+}
+
 /// Does any branch inside `blocks` target `depth` or a label outside it,
 /// counted the way [`branch_targets_depth`] counts? A raw control-flow
 /// marker answers yes.
@@ -30161,7 +30776,25 @@ fn decode_failure_traps(module: &WasmModule, func: u32, decode: u32) -> bool {
             }
             depth = depth - pushes + pops;
         }
-        let Some(p) = ptr else {
+        // The pointer as written (`local.get p` / `local.tee p`) and, for a
+        // tee, as the address it was computed from (`local.get b; i32.const
+        // k; i32.add`): a later read can name it either way.
+        let forms: Vec<(u32, i32)> = match ptr {
+            Some(p) => vec![(p, 0)],
+            None => match operand_producer(module, body, pos, nparams - 1).map(|j| &body[j]) {
+                Some(W::LocalTee(p)) => {
+                    let mut f = vec![(*p, 0)];
+                    if let Some(a) = address_operand(module, body, pos, nparams - 1)
+                        && a != (*p, 0)
+                    {
+                        f.push(a);
+                    }
+                    f
+                }
+                _ => return false,
+            },
+        };
+        let Some(&(p, _)) = forms.first() else {
             return false;
         };
         let traps = match &body[pos + 1..] {
@@ -30177,6 +30810,26 @@ fn decode_failure_traps(module: &WasmModule, func: u32, decode: u32) -> bool {
                 tail,
                 [W::Unreachable, W::End, ..] | [W::Call(_), W::Unreachable, W::End, ..]
             ),
+            // `if disc != 0 { trap }` as a branch to the end of an enclosing
+            // block that a trap follows (an 8-aligned 128-bit `Result`, whose
+            // discriminant is a full `i64`).
+            [
+                W::LocalGet(l),
+                W::I64Load(o),
+                W::I64Eqz,
+                W::I32Eqz,
+                W::BrIf(d),
+                ..,
+            ] if i32::try_from(*o)
+                .ok()
+                .is_some_and(|o| forms.iter().any(|(fl, fk)| fl == l && *fk == o)) =>
+            {
+                let traps = branch_target_traps(body, pos + 5, *d);
+                if traps {
+                    cov_mark::hit!(decode_failure_branches_to_trap);
+                }
+                traps
+            }
             _ => false,
         };
         if !traps {
@@ -30185,6 +30838,62 @@ fn decode_failure_traps(module: &WasmModule, func: u32, decode: u32) -> bool {
         seen = true;
     }
     seen
+}
+
+/// True when `br_if d` at `body[at]` leaves a `block` (not a `loop`) whose
+/// `end` is followed straight away by a trap (`unreachable`, or a call and
+/// `unreachable`).
+fn branch_target_traps(body: &[crate::wasm::ir::WasmInstr], at: usize, d: u32) -> bool {
+    use crate::wasm::ir::WasmInstr as W;
+    let d = d as usize;
+    // The label's opener, walking back over closed blocks.
+    let mut level = 0usize;
+    let mut opened = 0usize;
+    let mut opener = None;
+    for k in (0..at).rev() {
+        match body[k] {
+            W::End => level += 1,
+            W::Block { .. } | W::Loop { .. } | W::If { .. } => {
+                if level == 0 {
+                    if opened == d {
+                        opener = Some(k);
+                        break;
+                    }
+                    opened += 1;
+                } else {
+                    level -= 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(opener) = opener else { return false };
+    if !matches!(body[opener], W::Block { .. }) {
+        return false;
+    }
+    // Its end, walking forward the same way.
+    let mut level = 0usize;
+    let mut closed = 0usize;
+    for k in at + 1..body.len() {
+        match body[k] {
+            W::Block { .. } | W::Loop { .. } | W::If { .. } => level += 1,
+            W::End => {
+                if level == 0 {
+                    if closed == d {
+                        return matches!(
+                            &body[k + 1..],
+                            [W::Unreachable, ..] | [W::Call(_), W::Unreachable, ..]
+                        );
+                    }
+                    closed += 1;
+                } else {
+                    level -= 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// `(param, offset)` of every store a helper makes through one of its own
@@ -30544,7 +31253,45 @@ fn bind_rerendered_calls(
     fresh: &mut dyn FnMut() -> u32,
 ) {
     let eligible = calls_run_once(stmts);
-    bind_rerendered_calls_in(stmts, &eligible, value_return, fresh);
+    let reads_earlier = arm_stack_returns_only(stmts);
+    bind_rerendered_calls_in(stmts, &eligible, &reads_earlier, value_return, fresh);
+}
+
+/// The returned values that are only ever returned from an arm's stack (see
+/// [`ARM_STACK_RETURNS`]): every `return` of one in `stmts` reads a call that
+/// ran earlier. A value some other `return` also gives — one that took its
+/// call's statement back — is left out: the two cannot be told apart.
+fn arm_stack_returns_only(stmts: &[SorobanStmt]) -> Vec<SorobanExpr> {
+    fn count(stmts: &[SorobanStmt], v: &SorobanExpr) -> usize {
+        stmts
+            .iter()
+            .map(|s| match s {
+                SorobanStmt::Return(Some(e)) => usize::from(e == v),
+                SorobanStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => count(then_body, v) + count(else_body, v),
+                SorobanStmt::Match { arms, .. } => arms.iter().map(|a| count(&a.body, v)).sum(),
+                SorobanStmt::Loop { body }
+                | SorobanStmt::For { body, .. }
+                | SorobanStmt::Block(body) => count(body, v),
+                _ => 0,
+            })
+            .sum()
+    }
+    let made = ARM_STACK_RETURNS.with(|m| m.borrow().clone());
+    let mut out: Vec<SorobanExpr> = Vec::new();
+    for v in &made {
+        if out.contains(v) {
+            continue;
+        }
+        let recorded = made.iter().filter(|m| *m == v).count();
+        if count(stmts, v) == recorded {
+            out.push(v.clone());
+        }
+    }
+    out
 }
 
 /// The calls [`bind_rerendered_calls`] may bind: each is run by exactly one
@@ -30643,6 +31390,7 @@ fn collect_contract_call_mentions(e: &SorobanExpr, out: &mut Vec<SorobanExpr>) {
 fn bind_rerendered_calls_in(
     stmts: &mut [SorobanStmt],
     eligible: &[SorobanExpr],
+    reads_earlier: &[SorobanExpr],
     value_return: bool,
     fresh: &mut dyn FnMut() -> u32,
 ) {
@@ -30666,7 +31414,9 @@ fn bind_rerendered_calls_in(
             let reads_earlier_run = value_return
                 && j + 1 == stmts.len()
                 && matches!(stmt, SorobanStmt::Return(Some(_)));
-            if !reads_earlier_run && may_run_call_afresh(std::slice::from_ref(stmt), &call) {
+            if !reads_earlier_run
+                && may_run_call_afresh(std::slice::from_ref(stmt), &call, reads_earlier)
+            {
                 break;
             }
             if stmt_mentions_expr(stmt, &call) {
@@ -30700,17 +31450,19 @@ fn bind_rerendered_calls_in(
                 else_body,
                 ..
             } => {
-                bind_rerendered_calls_in(then_body, eligible, false, fresh);
-                bind_rerendered_calls_in(else_body, eligible, false, fresh);
+                bind_rerendered_calls_in(then_body, eligible, reads_earlier, false, fresh);
+                bind_rerendered_calls_in(else_body, eligible, reads_earlier, false, fresh);
             }
             SorobanStmt::Match { arms, .. } => {
                 for arm in arms {
-                    bind_rerendered_calls_in(&mut arm.body, eligible, false, fresh);
+                    bind_rerendered_calls_in(&mut arm.body, eligible, reads_earlier, false, fresh);
                 }
             }
             SorobanStmt::Loop { body }
             | SorobanStmt::For { body, .. }
-            | SorobanStmt::Block(body) => bind_rerendered_calls_in(body, eligible, false, fresh),
+            | SorobanStmt::Block(body) => {
+                bind_rerendered_calls_in(body, eligible, reads_earlier, false, fresh)
+            }
             _ => {}
         }
     }
@@ -30718,20 +31470,35 @@ fn bind_rerendered_calls_in(
 
 /// True when a statement in `stmts` (at any depth) may run `call` itself:
 /// see [`bind_rerendered_calls`].
-fn may_run_call_afresh(stmts: &[SorobanStmt], call: &SorobanExpr) -> bool {
+fn may_run_call_afresh(
+    stmts: &[SorobanStmt],
+    call: &SorobanExpr,
+    reads_earlier: &[SorobanExpr],
+) -> bool {
     stmts.iter().any(|stmt| match stmt {
         SorobanStmt::Expr(e)
         | SorobanStmt::Let { value: e, .. }
         | SorobanStmt::Assign { value: e, .. } => e == call,
-        SorobanStmt::Return(Some(e)) => expr_mentions(e, call),
+        SorobanStmt::Return(Some(e)) => {
+            let earlier = reads_earlier.contains(e);
+            if earlier && expr_mentions(e, call) {
+                cov_mark::hit!(arm_return_reads_earlier_call);
+            }
+            !earlier && expr_mentions(e, call)
+        }
         SorobanStmt::If {
             then_body,
             else_body,
             ..
-        } => may_run_call_afresh(then_body, call) || may_run_call_afresh(else_body, call),
-        SorobanStmt::Match { arms, .. } => arms.iter().any(|a| may_run_call_afresh(&a.body, call)),
+        } => {
+            may_run_call_afresh(then_body, call, reads_earlier)
+                || may_run_call_afresh(else_body, call, reads_earlier)
+        }
+        SorobanStmt::Match { arms, .. } => arms
+            .iter()
+            .any(|a| may_run_call_afresh(&a.body, call, reads_earlier)),
         SorobanStmt::Loop { body } | SorobanStmt::For { body, .. } | SorobanStmt::Block(body) => {
-            may_run_call_afresh(body, call)
+            may_run_call_afresh(body, call, reads_earlier)
         }
         _ => false,
     })
@@ -31116,6 +31883,22 @@ fn expr_has_effect(expr: &SorobanExpr) -> bool {
 /// as a select (`guarded_result_code_selected`) is tested this way by its
 /// caller: `select(c, 4, 7) != 7` is `c`.
 fn fold_constant_select_compare(a: &StackVal, b: &StackVal, ne: bool) -> Option<StackVal> {
+    // `select(c, v, niche k) == k` is `!c`: `v` is proven not `k`, and no
+    // call since the tag was made can have changed what `c` reads.
+    for (sel, other) in [(a, b), (b, a)] {
+        if let StackVal::Select { cond, else_val, .. } = sel
+            && let StackVal::Niche(k, made_at) = **else_val
+            && as_i32_const(other) == Some(k)
+            && CALLS_LIFTED.with(|c| c.get()) == made_at
+        {
+            cov_mark::hit!(niche_tag_compare_folded);
+            return Some(if ne {
+                as_zero_one((**cond).clone())
+            } else {
+                StackVal::Eqz(cond.clone())
+            });
+        }
+    }
     let ((cond, x, y), k) = match (constant_select(a), constant_select(b)) {
         (Some(sel), None) => (sel, b),
         (None, Some(sel)) => (sel, a),
@@ -31126,10 +31909,41 @@ fn fold_constant_select_compare(a: &StackVal, b: &StackVal, ne: bool) -> Option<
     let (on_true, on_false) = ((x == k) != ne, (y == k) != ne);
     cov_mark::hit!(select_compare_folded);
     Some(match (on_true, on_false) {
-        (true, false) => cond,
+        (true, false) => as_zero_one(cond),
         (false, true) => StackVal::Eqz(Box::new(cond)),
         (t, _) => StackVal::I32(t as i32),
     })
+}
+
+/// `c` as a comparison yields it: 0 or 1. A wasm condition holds for any
+/// nonzero integer, so one that is not already a test is `c != 0`, written
+/// `eqz(eqz(c))` (PR #143 review: `select(c, v, niche 2) != 2` is `1` for
+/// `c == 3`, not `3`).
+fn as_zero_one(c: StackVal) -> StackVal {
+    let test = match &c {
+        StackVal::Compare(..) | StackVal::Eqz(_) => true,
+        StackVal::HostCallResult(e) => matches!(
+            **e,
+            SorobanExpr::Eq(..)
+                | SorobanExpr::Ne(..)
+                | SorobanExpr::Lt(..)
+                | SorobanExpr::Le(..)
+                | SorobanExpr::Gt(..)
+                | SorobanExpr::Ge(..)
+                | SorobanExpr::And(..)
+                | SorobanExpr::Or(..)
+                | SorobanExpr::Not(_)
+                | SorobanExpr::BoolLiteral(_)
+                | SorobanExpr::StorageHas { .. }
+        ),
+        _ => false,
+    };
+    if test {
+        c
+    } else {
+        cov_mark::hit!(select_compare_condition_normalized);
+        StackVal::Eqz(Box::new(StackVal::Eqz(Box::new(c))))
+    }
 }
 
 /// A condition built only from bindings, parameters, constants and
@@ -31553,7 +32367,7 @@ fn stack_val_to_expr_inner(
     visiting: &mut Vec<(u32, i32)>,
 ) -> SorobanExpr {
     match val {
-        StackVal::I32(v) => SorobanExpr::I32Literal(*v),
+        StackVal::I32(v) | StackVal::Niche(v, _) => SorobanExpr::I32Literal(*v),
         StackVal::I64(v) => try_decode_val(*v, registry),
         StackVal::Param(name) => SorobanExpr::Param(name.clone()),
         StackVal::WasmParam(idx) => SorobanExpr::Local(*idx),
@@ -33850,6 +34664,130 @@ mod tests {
         assert_eq!(ctx.locals[1], StackVal::Unknown);
     }
 
+    /// `t = 2; block { if c { t = v; br_if 1 if t == 2 } .. t == 2 .. }
+    /// unreachable`: past the `br_if` (the other way is the trap) `t` is not
+    /// `2`, so after the `if` `t == 2` is `!c`.
+    #[test]
+    fn an_option_niche_tag_tests_the_condition_that_set_it() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let seq = |k: i32| {
+            vec![
+                SB::Instruction(WI::I32Const(2)),
+                SB::Instruction(WI::LocalSet(1)),
+                SB::Block {
+                    block_type: BlockType::Empty,
+                    body: vec![
+                        SB::Instruction(WI::LocalGet(0)),
+                        SB::IfElse {
+                            block_type: BlockType::Empty,
+                            then_body: vec![
+                                SB::Instruction(WI::LocalGet(0)),
+                                SB::Instruction(WI::I32Const(1)),
+                                SB::Instruction(WI::I32And),
+                                SB::Instruction(WI::LocalTee(1)),
+                                SB::Instruction(WI::I32Const(k)),
+                                SB::Instruction(WI::I32Eq),
+                                SB::Instruction(WI::BrIf(1)),
+                            ],
+                            else_body: vec![],
+                        },
+                        SB::Instruction(WI::LocalGet(1)),
+                        SB::Instruction(WI::I32Const(2)),
+                        SB::Instruction(WI::I32Eq),
+                        SB::Instruction(WI::LocalSet(2)),
+                    ],
+                },
+                SB::Instruction(WI::Unreachable),
+            ]
+        };
+        let lift = |seq: &[SB]| {
+            let mut arms = HashMap::new();
+            niche_proof_arms(seq, &mut arms);
+            NICHE_PROOF_ARMS.with(|t| *t.borrow_mut() = arms);
+            let locals = vec![
+                StackVal::Param("c".into()),
+                StackVal::Unknown,
+                StackVal::Unknown,
+            ];
+            let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, locals, 0);
+            ctx.lift_structured(&seq[..3]);
+            NICHE_PROOF_ARMS.with(|t| t.borrow_mut().clear());
+            ctx.locals[2].clone()
+        };
+        {
+            cov_mark::check!(niche_tag_joined);
+            cov_mark::check!(niche_tag_compare_folded);
+            assert_eq!(
+                lift(&seq(2)),
+                StackVal::Eqz(Box::new(StackVal::Param("c".into())))
+            );
+        }
+        // The trap tests another value: `t` may still be `2` past it.
+        let other = lift(&seq(3));
+        assert_ne!(other, StackVal::Eqz(Box::new(StackVal::Param("c".into()))));
+        // A call between the tag and its test may change what `c` reads.
+        let sel = |made_at| StackVal::Select {
+            cond: Box::new(StackVal::Param("c".into())),
+            then_val: Box::new(StackVal::Unknown),
+            else_val: Box::new(StackVal::Niche(2, made_at)),
+        };
+        let now = CALLS_LIFTED.with(|c| c.get());
+        assert!(fold_constant_select_compare(&sel(now), &StackVal::I32(2), false).is_some());
+        // `!= 2` is `c != 0`, 0 or 1: `c` itself may be any nonzero integer.
+        assert_eq!(
+            fold_constant_select_compare(&sel(now), &StackVal::I32(2), true),
+            Some(StackVal::Eqz(Box::new(StackVal::Eqz(Box::new(
+                StackVal::Param("c".into())
+            )))))
+        );
+        assert!(
+            fold_constant_select_compare(&sel(now.wrapping_sub(1)), &StackVal::I32(2), false)
+                .is_none()
+        );
+        // No trap after the block: the `br_if` is no proof.
+        let mut no_trap = seq(2);
+        no_trap.pop();
+        let mut arms = HashMap::new();
+        niche_proof_arms(&no_trap, &mut arms);
+        assert!(arms.is_empty());
+        // A branch before the proof that leaves the arm for its end reaches
+        // the join with `t` still `2`: no proof. One to the trap keeps it.
+        let early = |at: u32, nested: bool| {
+            let mut s = seq(2);
+            let SB::Block { body, .. } = &mut s[2] else {
+                unreachable!()
+            };
+            let SB::IfElse { then_body, .. } = &mut body[1] else {
+                unreachable!()
+            };
+            let exit = vec![
+                SB::Instruction(WI::LocalGet(0)),
+                SB::Instruction(WI::BrIf(at)),
+            ];
+            let exit = if nested {
+                vec![SB::Block {
+                    block_type: BlockType::Empty,
+                    body: exit,
+                }]
+            } else {
+                exit
+            };
+            then_body.splice(0..0, exit);
+            let mut arms = HashMap::new();
+            niche_proof_arms(&s, &mut arms);
+            arms.len()
+        };
+        assert_eq!(early(0, false), 0);
+        assert_eq!(early(1, true), 0);
+        assert_eq!(early(1, false), 1);
+        assert_eq!(early(2, true), 1);
+        assert_eq!(early(0, true), 1);
+    }
+
     /// `block (result t) { pre; if c { A; br 1 } rest }` lifts as `if c { A }
     /// else { rest }`: `rest` is not run after `A`. Not where an arm calls.
     #[test]
@@ -35129,10 +36067,26 @@ mod tests {
             else_val: Box::new(StackVal::I32(y)),
         };
         let k = StackVal::I32;
-        // `select(c, 4, 7) != 7` is `c`; `== 7` is `!c`; either order.
+        // `select(c, 4, 7) != 7` is `c != 0` (0 or 1, where `c` may be any
+        // nonzero integer); `== 7` is `!c`; either order.
+        let nonzero = StackVal::Eqz(Box::new(StackVal::Eqz(Box::new(c.clone()))));
+        {
+            cov_mark::check!(select_compare_condition_normalized);
+            assert_eq!(
+                fold_constant_select_compare(&sel(4, 7), &k(7), true),
+                Some(nonzero)
+            );
+        }
+        // A condition that is already a test is returned as it is.
+        let test = StackVal::Compare(Box::new(c.clone()), CmpOp::LtU, Box::new(StackVal::I32(3)));
+        let on_test = StackVal::Select {
+            cond: Box::new(test.clone()),
+            then_val: Box::new(StackVal::I32(4)),
+            else_val: Box::new(StackVal::I32(7)),
+        };
         assert_eq!(
-            fold_constant_select_compare(&sel(4, 7), &k(7), true),
-            Some(c.clone())
+            fold_constant_select_compare(&on_test, &k(7), true),
+            Some(test)
         );
         assert_eq!(
             fold_constant_select_compare(&k(7), &sel(4, 7), false),
@@ -35148,17 +36102,19 @@ mod tests {
             fold_constant_select_compare(&sel(4, 7), &k(9), true),
             Some(StackVal::I32(1))
         );
-        // The helper-result form: a select expression.
+        // The helper-result form: a select expression on a test.
+        let has = SorobanExpr::Ne(
+            Box::new(SorobanExpr::Param("c".to_string())),
+            Box::new(SorobanExpr::I32Literal(0)),
+        );
         let expr = StackVal::HostCallResult(Box::new(SorobanExpr::Select {
-            cond: Box::new(SorobanExpr::Param("c".to_string())),
+            cond: Box::new(has.clone()),
             then_val: Box::new(SorobanExpr::I32Literal(4)),
             else_val: Box::new(SorobanExpr::I32Literal(7)),
         }));
         assert_eq!(
             fold_constant_select_compare(&expr, &k(7), true),
-            Some(StackVal::HostCallResult(Box::new(SorobanExpr::Param(
-                "c".to_string()
-            ))))
+            Some(StackVal::HostCallResult(Box::new(has)))
         );
         // An arm that is not a constant is not folded.
         let open = StackVal::Select {
@@ -35639,6 +36595,234 @@ mod tests {
             true,
         );
         assert!(matches!(&out[1], SorobanStmt::Return(Some(e)) if *e == me()));
+
+        // An `if` arm's `return` made from its stack reads the call that ran
+        // in the arm (ybx-claim's `refund` returns the `balance` it moved).
+        let arm = || {
+            vec![SorobanStmt::If {
+                condition: SorobanExpr::Param("open".into()),
+                then_body: vec![
+                    SorobanStmt::Expr(me()),
+                    positive(me()),
+                    SorobanStmt::Return(Some(me())),
+                ],
+                else_body: Vec::new(),
+            }]
+        };
+        let then_of = |out: &[SorobanStmt]| match &out[0] {
+            SorobanStmt::If { then_body, .. } => then_body.clone(),
+            other => panic!("{other:?}"),
+        };
+        ARM_STACK_RETURNS.with(|m| *m.borrow_mut() = vec![me()]);
+        cov_mark::check!(arm_return_reads_earlier_call);
+        let out = then_of(&bind(arm()));
+        assert_eq!(read(&out[1]), SorobanExpr::Local(1));
+        assert!(
+            matches!(&out[2], SorobanStmt::Return(Some(SorobanExpr::Local(1)))),
+            "{out:?}"
+        );
+        // A second `return` of the same value that was not made from a stack
+        // may run the call again: neither is trusted.
+        let mut two = arm();
+        two.push(SorobanStmt::Return(Some(me())));
+        let out = bind(two);
+        assert!(
+            matches!(&then_of(&out)[2], SorobanStmt::Return(Some(e)) if *e == me()),
+            "{out:?}"
+        );
+        ARM_STACK_RETURNS.with(|m| m.borrow_mut().clear());
+        let out = then_of(&bind(arm()));
+        assert!(matches!(&out[2], SorobanStmt::Return(Some(e)) if *e == me()));
+    }
+
+    /// `env.ledger().sequence()` is the host's `U32Val` shifted down: the
+    /// shift keeps the read. A `U64Val` read is not decoded this way.
+    #[test]
+    fn a_ledger_u32_read_survives_its_val_decode() {
+        cov_mark::check!(strip_val_encode_u32_host_result);
+        for e in [SorobanExpr::LedgerSequence, SorobanExpr::MaxLiveUntilLedger] {
+            let read = StackVal::HostCallResult(Box::new(e));
+            assert_eq!(strip_val_encode(read.clone()), read);
+        }
+        let ts = StackVal::HostCallResult(Box::new(SorobanExpr::LedgerTimestamp));
+        assert_eq!(strip_val_encode(ts), StackVal::Unknown);
+    }
+
+    /// The `Result<i128, _>` of an 8-aligned build, `[disc@0, lo@8, hi@16]`,
+    /// its high limb stored through `out + 16`; and the caller's trap on a
+    /// failed decode, a branch to a block that `unreachable` follows.
+    #[test]
+    fn a_packed_i128_decode_and_its_trap_are_recognised() {
+        let decoder = |hi_at: u32| {
+            format!(
+                r#"(func (param i32 i64) (local i32 i64)
+                    local.get 0
+                    block (result i64)
+                        block
+                            local.get 1 i32.wrap_i64 i32.const 255 i32.and
+                            local.tee 2 i32.const 69 i32.ne
+                            if
+                                local.get 2 i32.const 11 i32.eq
+                                if
+                                    local.get 0 i32.const {hi_at} i32.add
+                                    local.get 1 i64.const 63 i64.shr_s i64.store
+                                    local.get 0 local.get 1 i64.const 8 i64.shr_s
+                                    i64.store offset=8
+                                    br 2
+                                end
+                                local.get 0 i64.const 34359740419 i64.store offset=8
+                                i64.const 1 br 2
+                            end
+                            local.get 1 call 1 local.set 3
+                            local.get 1 call 0 local.set 1
+                            local.get 0 i32.const {hi_at} i32.add local.get 3 i64.store
+                            local.get 0 local.get 1 i64.store offset=8
+                        end
+                        i64.const 0
+                    end
+                    i64.store)"#
+            )
+        };
+        // 4 = a caller whose failed decode branches to a trap; 5 = the same
+        // branch to a block that does not trap; 6 = to a loop's label.
+        let caller = |after: &str, label: &str| {
+            format!(
+                r#"(func (param i64) (local i32 i32)
+                    {label}
+                        local.get 0 i64.const 255 i64.and i64.const 0 i64.ne
+                        if
+                            local.get 1 i32.const 8 i32.add local.tee 2
+                            local.get 0 call 2
+                            local.get 1 i64.load offset=8 i64.eqz i32.eqz br_if 1
+                            return
+                        end
+                    end
+                    {after})"#
+            )
+        };
+        let wasm = wat::parse_str(format!(
+            r#"(module
+                (import "i" "7" (func (param i64) (result i64)))
+                (import "i" "8" (func (param i64) (result i64)))
+                {} {} {} {} {}
+            )"#,
+            decoder(16),
+            decoder(24),
+            caller("unreachable", "block"),
+            caller("nop", "block"),
+            caller("unreachable", "loop"),
+        ))
+        .expect("wat parses");
+        let m = WasmModule::parse(&wasm).expect("module parses");
+        cov_mark::check!(packed_int128_decode_helper);
+        assert_eq!(
+            detect_tryfromval_decode_helper(&m, 2),
+            Some(DecodeHelperClass::I128Packed)
+        );
+        assert_eq!(
+            effective_i64_store_offsets(&m, m.get_function(2).unwrap()),
+            Some(vec![0, 8, 16])
+        );
+        assert_eq!(
+            detect_tryfromval_decode_helper(&m, 3),
+            None,
+            "a high limb at +24 is neither layout"
+        );
+        // The right offsets with the wrong values (Greptile P1 on PR #145):
+        // limbs swapped, or one altered before it is stored.
+        let swapped = decoder(16)
+            .replace(
+                "local.get 1 call 1 local.set 3",
+                "local.get 1 call 0 local.set 3",
+            )
+            .replace(
+                "local.get 1 call 0 local.set 1",
+                "local.get 1 call 1 local.set 1",
+            );
+        let altered = decoder(16).replace(
+            "local.get 0 local.get 1 i64.store offset=8\n",
+            "local.get 0 local.get 1 i64.const 1 i64.add i64.store offset=8\n",
+        );
+        assert_ne!(altered, decoder(16));
+        let wrong = wat::parse_str(format!(
+            r#"(module
+                (import "i" "7" (func (param i64) (result i64)))
+                (import "i" "8" (func (param i64) (result i64)))
+                {swapped} {altered}
+            )"#
+        ))
+        .expect("wat parses");
+        let wrong = WasmModule::parse(&wrong).expect("module parses");
+        assert_eq!(
+            detect_tryfromval_decode_helper(&wrong, 2),
+            None,
+            "swapped limbs"
+        );
+        assert_eq!(
+            detect_tryfromval_decode_helper(&wrong, 3),
+            None,
+            "an altered limb"
+        );
+        // Greptile P1s on PR #143: a narrow store over a stored limb; and the
+        // unsigned form, whose object path stores `0` for the high limb
+        // where only its small path may.
+        let narrow = decoder(16).replace(
+            "local.get 0 local.get 1 i64.store offset=8\n",
+            "local.get 0 local.get 1 i64.store offset=8\n\
+             local.get 0 i64.const 0 i64.store8 offset=8\n",
+        );
+        assert_ne!(narrow, decoder(16));
+        let unsigned = decoder(16)
+            .replace(
+                "local.get 1 i64.const 63 i64.shr_s i64.store",
+                "i64.const 0 i64.store",
+            )
+            .replace("i64.const 8 i64.shr_s", "i64.const 8 i64.shr_u")
+            .replace("i32.const 69 i32.ne", "i32.const 68 i32.ne")
+            .replace("i32.const 11 i32.eq", "i32.const 10 i32.eq");
+        let zero_high = unsigned.replace(
+            "i32.const 16 i32.add local.get 3 i64.store",
+            "i32.const 16 i32.add i64.const 0 i64.store",
+        );
+        assert_ne!(zero_high, unsigned);
+        let narrow = wat::parse_str(format!(
+            r#"(module
+                (import "i" "7" (func (param i64) (result i64)))
+                (import "i" "8" (func (param i64) (result i64)))
+                {narrow}
+            )"#
+        ))
+        .expect("wat parses");
+        let narrow = WasmModule::parse(&narrow).expect("module parses");
+        assert_eq!(
+            detect_tryfromval_decode_helper(&narrow, 2),
+            None,
+            "a narrow store"
+        );
+        let unsigned = wat::parse_str(format!(
+            r#"(module
+                (import "i" "4" (func (param i64) (result i64)))
+                (import "i" "5" (func (param i64) (result i64)))
+                {unsigned} {zero_high}
+            )"#
+        ))
+        .expect("wat parses");
+        let unsigned = WasmModule::parse(&unsigned).expect("module parses");
+        assert_eq!(
+            detect_tryfromval_decode_helper(&unsigned, 2),
+            Some(DecodeHelperClass::U128Packed)
+        );
+        assert_eq!(
+            detect_tryfromval_decode_helper(&unsigned, 3),
+            None,
+            "a zero high limb on the object path"
+        );
+        {
+            cov_mark::check!(decode_failure_branches_to_trap);
+            assert!(decode_failure_traps(&m, 4, 2));
+        }
+        assert!(!decode_failure_traps(&m, 5, 2), "no trap after the block");
+        assert!(!decode_failure_traps(&m, 6, 2), "a loop's label repeats");
     }
 
     #[test]
