@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — an outer `else` is not taken by an inner one-armed `if`
+
+`if a { if b { x } } else { y }; z` puts the inner `if`'s `end` right
+before the outer `else`. When the structurizer finished an `if`'s then arm,
+it read any `else` that came next as that `if`'s own. The inner `if` took
+the outer `else`: `y` ran where `a && !b`, and the outer `if` got an empty
+else arm with `z` inside its then arm. An `if` now gets an else arm only
+where its then arm stopped at an `else`. None of the 24 mainnet contracts
+has this shape (LLVM emits `block`/`br_if`), so the corpus output does not
+change.
+
 ### Fixed — a wasm `loop` leaves at its end, and an `if` arm's branch back to its header continues (issue #136)
 
 A wasm `loop` repeats only when a branch returns to its label. When control
