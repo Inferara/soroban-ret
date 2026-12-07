@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a wasm `loop` leaves at its end, and an `if` arm's branch back to its header continues (issue #136)
+
+A wasm `loop` repeats only when a branch returns to its label. When control
+reaches the end of the body, the loop exits. The decompiled Rust `loop`
+does the opposite: it repeats when it reaches the end. The lifter never
+added the exit, so any loop it could not simplify rendered as an infinite
+loop. In aqua-rewards, 26 functions (`get_unused_reward`,
+`checkpoint_reward`, ..) contained `loop { if todo!() { continue } }`, and
+the code after it was lost.
+Inside an `if` arm in a loop body, every label is also one deeper. The
+`br 1` that returns to the loop header rendered as `break`, so loops like
+band's per-symbol removal or fxdao's `migrate_deposits` ran their body
+once.
+
+Each `if` arm now counts as one more label, so a branch to the header is a
+`continue` and a branch past the loop's label is a `break`. A body that can
+reach its end gets a trailing `break`. The SDK's buffer-fill loops, whose
+stores are not rendered, are then loops of nothing but control flow. Each
+condition is built only from values, comparisons and arithmetic, with no
+call at any depth. The optimizer drops these loops, as it already did for
+`loop { if c { break } }`. A `br_if 0` that closes an arm reaches only that
+arm's end, so the rest of the arm runs under `if !c { .. }`. A
+`loop { ..; break }` is flattened into straight-line code only when it has
+no earlier `break` or `continue`. Before, an earlier exit was lost when the
+loop was inlined.
+
+Eighteen contracts change, and restoration rises 87.8 → 88.5. Corpus hard
+errors rise 213 → 284, all from code that used to be hidden:
+
+| Contract | Errors |
+|---|---|
+| aqua-rewards | 23 → 82 |
+| aqua-amm | 31 → 45 |
+| soroban-domains | 30 → 28 |
+
+The new errors are mostly `.set` or `.get` on a receiver the lifter lost,
+the lost-map class of issue #34. Equivalence holds at 0 divergences.
+blend-emitter's re-stored `Swap` now takes its `unlock_time` from the
+stored swap instead of the wrong field.
+
 ### Fixed — an `if` value the lifter cannot join still takes its stack slot (issue #80)
 
 A value-producing `if` whose two arms leave different values that no join

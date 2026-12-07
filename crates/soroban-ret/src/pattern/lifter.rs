@@ -771,6 +771,10 @@ struct LiftContext<'a> {
     /// never fires at `loop_depth > 0`: a load inside a loop body may observe a
     /// later iteration's store, which single-pass journaling cannot see.
     loop_depth: u32,
+    /// In [`LiftContext::lift_structured_loop`]: the labels between this
+    /// position and the loop's own label (each enclosing `if` arm adds one),
+    /// so `br N` returns to the loop header exactly when `N` equals it.
+    loop_label_depth: u32,
     /// Ordered log of every generic static-slot store (issue #34 phase 2):
     /// `(key, previous_value, new_value)` in simulation order. Unlike
     /// `slot_defs` (per-key, unordered across keys) this preserves the
@@ -906,6 +910,7 @@ impl<'a> LiftContext<'a> {
             fallible_get_count: Rc::new(RefCell::new(0)),
             slot_defs: Rc::new(RefCell::new(HashMap::new())),
             loop_depth: 0,
+            loop_label_depth: 0,
             slot_write_log: Rc::new(RefCell::new(Vec::new())),
             slot_taints: Rc::new(RefCell::new(HashMap::new())),
             slot_read_log: Rc::new(RefCell::new(Vec::new())),
@@ -954,6 +959,7 @@ impl<'a> LiftContext<'a> {
             fallible_get_count: Rc::clone(&self.fallible_get_count),
             slot_defs: Rc::clone(&self.slot_defs),
             loop_depth: self.loop_depth,
+            loop_label_depth: self.loop_label_depth,
             slot_write_log: Rc::clone(&self.slot_write_log),
             slot_taints: Rc::clone(&self.slot_taints),
             slot_read_log: Rc::clone(&self.slot_read_log),
@@ -5263,12 +5269,14 @@ impl<'a> LiftContext<'a> {
         sim.in_analysis_sim = true;
         sim.relay = Rc::new(RefCell::new(None));
         sim.loop_depth += 1;
+        sim.loop_label_depth = 0;
         for &l in &written {
             if let Some(slot) = sim.locals.get_mut(l as usize) {
                 *slot = StackVal::LoopPhi(l);
             }
         }
         let stored_mark = STORED_TYPES.with(|t| t.borrow().len());
+        sim.loop_label_depth = 0;
         sim.lift_structured_loop(body);
         // A speculative run's observations are not facts about the body.
         STORED_TYPES.with(|t| t.borrow_mut().truncate(stored_mark));
@@ -5737,6 +5745,7 @@ impl<'a> LiftContext<'a> {
             }
         }
         let stored_mark = STORED_TYPES.with(|t| t.borrow().len());
+        sim.loop_label_depth = 0;
         sim.lift_structured_loop(body);
         // A speculative run's observations are not facts about the body.
         STORED_TYPES.with(|t| t.borrow_mut().truncate(stored_mark));
@@ -10138,9 +10147,16 @@ impl<'a> LiftContext<'a> {
                     loop_ctx.loop_entry_locals = Rc::new(self.loop_entry_values(body, &carried));
                     loop_ctx.loop_carried_locals = carried;
                     loop_ctx.loop_depth += 1;
+                    loop_ctx.loop_label_depth = 0;
                     loop_ctx.relay_index = relay_index;
                     loop_ctx.lift_structured_loop(body);
                     let mut loop_stmts = loop_ctx.stmts;
+                    // A wasm `loop` that reaches its end leaves; a Rust
+                    // `loop` repeats.
+                    if loop_body_falls_through(body) {
+                        cov_mark::hit!(loop_fall_through_break_added);
+                        loop_stmts.push(SorobanStmt::Break);
+                    }
                     self.memory_stores = loop_ctx.memory_stores;
                     self.found_host_calls |= loop_ctx.found_host_calls;
 
@@ -13047,14 +13063,91 @@ impl<'a> LiftContext<'a> {
             match block {
                 StructuredBlock::Instruction(instr) => {
                     use crate::wasm::ir::WasmInstr;
+                    let at = self.loop_label_depth;
                     match instr {
+                        // To the loop header (`at` labels up: one per
+                        // enclosing `if` arm) = continue.
+                        WasmInstr::Br(d) if *d == at => {
+                            if at > 0 {
+                                cov_mark::hit!(loop_if_arm_continue);
+                            }
+                            self.stmts.push(SorobanStmt::Continue);
+                        }
+                        // Past the loop's label = break out of it.
+                        WasmInstr::Br(d) if *d > at => {
+                            self.stmts.push(SorobanStmt::Break);
+                        }
+                        // To this `if` arm's own end: control goes on after
+                        // the `if`, as if the arm fell through; whatever
+                        // follows the branch in the arm never runs.
+                        WasmInstr::Br(0) if at > 0 => {
+                            cov_mark::hit!(loop_if_arm_end_branch);
+                            return;
+                        }
+                        // Conditionally to this arm's end: the rest of the
+                        // arm runs only when the condition does not hold.
+                        WasmInstr::BrIf(0) if at > 0 => {
+                            cov_mark::hit!(loop_if_arm_end_branch);
+                            let cond_val = self.stack.pop().unwrap_or(StackVal::Unknown);
+                            let condition = stack_val_to_expr(
+                                &cond_val,
+                                self.params,
+                                self.registry,
+                                Some(&self.frame_slots.borrow()),
+                            );
+                            let mut rest_ctx = self.child_context();
+                            rest_ctx.lift_structured_loop(&blocks[bi + 1..]);
+                            self.found_host_calls |= rest_ctx.found_host_calls;
+                            if rest_ctx.stmts.is_empty() {
+                                // Nothing skipped: the condition is only
+                                // evaluated.
+                                if !crate::ir::optimizer::is_pure_condition(&condition) {
+                                    self.stmts.push(SorobanStmt::Expr(condition));
+                                }
+                            } else {
+                                self.stmts.push(SorobanStmt::If {
+                                    condition: SorobanExpr::Not(Box::new(condition)),
+                                    then_body: rest_ctx.stmts,
+                                    else_body: Vec::new(),
+                                });
+                            }
+                            return;
+                        }
+                        // To an enclosing arm's end: not modelled.
                         WasmInstr::Br(0) => {
-                            // br 0 in loop = continue (jump to loop header)
                             self.stmts.push(SorobanStmt::Continue);
                         }
                         WasmInstr::Br(_) => {
-                            // br N>0 = break out of enclosing scope
                             self.stmts.push(SorobanStmt::Break);
+                        }
+                        WasmInstr::BrIf(d) if at > 0 && *d == at => {
+                            cov_mark::hit!(loop_if_arm_continue);
+                            let cond_val = self.stack.pop().unwrap_or(StackVal::Unknown);
+                            let condition = stack_val_to_expr(
+                                &cond_val,
+                                self.params,
+                                self.registry,
+                                Some(&self.frame_slots.borrow()),
+                            );
+                            self.stmts.push(SorobanStmt::If {
+                                condition,
+                                then_body: vec![SorobanStmt::Continue],
+                                else_body: Vec::new(),
+                            });
+                        }
+                        WasmInstr::BrIf(d) if at > 0 && *d > at => {
+                            let cond_val = self.stack.pop().unwrap_or(StackVal::Unknown);
+                            let condition = stack_val_to_expr(
+                                &cond_val,
+                                self.params,
+                                self.registry,
+                                Some(&self.frame_slots.borrow()),
+                            );
+                            self.stmts.push(SorobanStmt::If {
+                                condition,
+                                then_body: vec![SorobanStmt::Break],
+                                else_body: Vec::new(),
+                            });
                         }
                         WasmInstr::BrIf(0) => {
                             // br_if 0 = conditional continue
@@ -13215,8 +13308,13 @@ impl<'a> LiftContext<'a> {
                     let loop_pre_wpos = self.slot_write_log.borrow().len();
                     let mut inner_ctx = self.child_context();
                     inner_ctx.loop_depth += 1;
+                    inner_ctx.loop_label_depth = 0;
                     inner_ctx.lift_structured_loop(body);
-                    let inner_stmts = inner_ctx.stmts;
+                    let mut inner_stmts = inner_ctx.stmts;
+                    if loop_body_falls_through(body) {
+                        cov_mark::hit!(loop_fall_through_break_added);
+                        inner_stmts.push(SorobanStmt::Break);
+                    }
                     self.found_host_calls |= inner_ctx.found_host_calls;
                     self.taint_loop_variant_slots(loop_pre_wpos);
                     if !inner_stmts.is_empty() {
@@ -13245,11 +13343,15 @@ impl<'a> LiftContext<'a> {
                         Some(&self.frame_slots.borrow()),
                     );
 
+                    // Each arm is one label deeper: a `br` in it that
+                    // reaches the loop header counts this `if` too.
                     let mut then_ctx = self.child_context();
+                    then_ctx.loop_label_depth += 1;
                     then_ctx.lift_structured_loop(then_body);
                     let then_stmts = then_ctx.stmts;
 
                     let mut else_ctx = self.child_context();
+                    else_ctx.loop_label_depth += 1;
                     else_ctx.lift_structured_loop(else_body);
                     let else_stmts = else_ctx.stmts;
 
@@ -27397,6 +27499,20 @@ enum CmpOp {
 /// Returns true if the StackVal is a comparison where both operands are concrete
 /// constants (I32/I64), with no parameters or Unknown values. Inside a loop,
 /// such comparisons likely use stale initial values of loop variables.
+/// Whether a wasm `loop` body can reach its end, where the loop is left
+/// (a branch to the loop's label is the only way back to its start).
+fn loop_body_falls_through(body: &[super::structurize::StructuredBlock]) -> bool {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    !matches!(
+        body.last(),
+        Some(
+            SB::Instruction(WI::Br(_) | WI::BrTable { .. } | WI::Return | WI::Unreachable)
+                | SB::SafetyNetUnreachable
+        )
+    )
+}
+
 fn stack_val_is_concrete_compare(val: &StackVal) -> bool {
     fn is_concrete_const(v: &StackVal) -> bool {
         matches!(v, StackVal::I32(_) | StackVal::I64(_))
@@ -33246,6 +33362,120 @@ mod tests {
         assert_eq!(
             ctx.frame_slots.borrow().get(&(0, 12)),
             Some(&StackVal::Param("b".to_string()))
+        );
+    }
+
+    /// Inside a loop body's `if` arm, `br 1` returns to the loop header: a
+    /// `continue`, not a `break` (issue #136). A wasm `loop` that reaches its
+    /// end leaves it, so the Rust `loop` ends with a `break`.
+    #[test]
+    fn a_branch_to_the_loop_header_from_an_if_arm_continues() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![StackVal::Unknown; 2], 0);
+        // loop { if (local 0) { br 1 } }   — repeat while local 0 holds
+        let arm = |body: Vec<SB>| SB::IfElse {
+            block_type: BlockType::Empty,
+            then_body: body,
+            else_body: vec![],
+        };
+        {
+            cov_mark::check!(loop_if_arm_continue);
+            cov_mark::check!(loop_fall_through_break_added);
+            ctx.lift_structured(&[SB::Loop {
+                block_type: BlockType::Empty,
+                body: vec![
+                    SB::Instruction(WI::LocalGet(0)),
+                    arm(vec![SB::Instruction(WI::Br(1))]),
+                ],
+            }]);
+        }
+        let [SorobanStmt::Loop { body }] = ctx.stmts.as_slice() else {
+            panic!("expected one loop: {:?}", ctx.stmts);
+        };
+        assert!(
+            matches!(
+                body.as_slice(),
+                [SorobanStmt::If { then_body, .. }, SorobanStmt::Break]
+                    if matches!(then_body.as_slice(), [SorobanStmt::Continue])
+            ),
+            "{body:?}"
+        );
+        // `br 0` closing an arm only reaches the arm's end; `br 2` leaves
+        // the loop.
+        let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![StackVal::Unknown; 2], 0);
+        ctx.lift_structured(&[SB::Block {
+            block_type: BlockType::Empty,
+            body: vec![SB::Loop {
+                block_type: BlockType::Empty,
+                body: vec![
+                    SB::Instruction(WI::LocalGet(0)),
+                    arm(vec![SB::Instruction(WI::Br(2))]),
+                    SB::Instruction(WI::LocalGet(1)),
+                    arm(vec![SB::Instruction(WI::Br(0))]),
+                    SB::Instruction(WI::Br(0)),
+                ],
+            }],
+        }]);
+        let Some(SorobanStmt::Loop { body }) = ctx
+            .stmts
+            .iter()
+            .find(|s| matches!(s, SorobanStmt::Loop { .. }))
+        else {
+            panic!("expected a loop: {:?}", ctx.stmts);
+        };
+        assert!(
+            matches!(
+                body.as_slice(),
+                [SorobanStmt::If { then_body, .. }, SorobanStmt::Continue]
+                    if matches!(then_body.as_slice(), [SorobanStmt::Break])
+            ),
+            "{body:?}"
+        );
+        // `br_if 0` closing an arm reaches only the arm's end: the loop goes
+        // on after the `if` either way, never back to its header. Not last,
+        // the rest of the arm runs when the condition does not hold.
+        let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![StackVal::Unknown; 3], 0);
+        ctx.lift_structured(&[SB::Loop {
+            block_type: BlockType::Empty,
+            body: vec![
+                SB::Instruction(WI::LocalGet(0)),
+                arm(vec![
+                    SB::Instruction(WI::LocalGet(1)),
+                    SB::Instruction(WI::BrIf(0)),
+                    SB::Instruction(WI::LocalGet(2)),
+                    SB::Instruction(WI::BrIf(0)),
+                    SB::Instruction(WI::Br(1)),
+                ]),
+            ],
+        }]);
+        let [SorobanStmt::Loop { body }] = ctx.stmts.as_slice() else {
+            panic!("expected one loop: {:?}", ctx.stmts);
+        };
+        let [SorobanStmt::If { then_body, .. }, SorobanStmt::Break] = body.as_slice() else {
+            panic!("{body:?}");
+        };
+        // if l0 { if !l1 { if !l2 { continue } } }
+        let [
+            SorobanStmt::If {
+                condition: SorobanExpr::Not(_),
+                then_body: inner,
+                ..
+            },
+        ] = then_body.as_slice()
+        else {
+            panic!("{then_body:?}");
+        };
+        assert!(
+            matches!(
+                inner.as_slice(),
+                [SorobanStmt::If { condition: SorobanExpr::Not(_), then_body, .. }]
+                    if matches!(then_body.as_slice(), [SorobanStmt::Continue])
+            ),
+            "{inner:?}"
         );
     }
 
