@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — an `if` the lift cannot join leaves its locals unknown, not as they were before it (issue #80)
+
+After an `if` whose two arms leave a local with different values, the lift
+keeps a variable for the local only when one of the values is something
+it names (a parameter, a call's result, a comparison). For any other value
+it kept the local as it was before the `if`. fxdao-llp's pool getter starts
+its `Option` tag at `2` (no pool) and sets it to the pool's decoded flag
+where the pool exists. Every caller's `tag == 2` check read `2 == 2`, so
+the `PoolDoesntExist` guard was either dropped or folded into an
+unconditional panic. `withdraw` stopped there and lost the rest of its
+body, and blend-backstop wrote its `Backfill` flag on every path. The local
+is now unknown after such an `if`: the guards are honest holes, and
+`withdraw` keeps its deposit checks and its rewards transfer.
+
+Three smaller fixes come with it:
+
+- `r.is_ok() == 0`, which a `try_call` status test negated for a `br_if`
+  past the failure, is `!r.is_ok()`. `is_ok`/`is_err` are known to return
+  `bool`, like `contains_key`.
+- `if has(k) { get(k).unwrap() }` folds to `get(k).unwrap()` on the
+  assumption that a missing key traps. Where the next statement raises a
+  contract error, the missing path goes on to that check instead. The read
+  is no longer unwrapped there (fxdao-llp's `clone_pool`, aqua-amm's
+  `ok_or(ValueNotInitialized)` reads), so it cannot trap first.
+- `block (result t) { pre; if c { A; br 1 } rest }` is lifted as
+  `if c { A } else { rest }` when nothing in it calls and nothing else
+  branches. Lifted as written, the `br` was no exit and `rest` ran after
+  `A` on every path. fxdao-llp's `set_pool` now writes the pool under its
+  own asset rather than under a key read back from storage. soroswap's
+  `pair_for` returned an address built from the unsorted tokens; it is now a
+  hole.
+
+Four contracts change. The ratchet holds at 287, and equivalence is
+unchanged (0 divergences). Overall restoration holds at 88.4. Three
+contracts score lower because guards that were silently gone are now holes:
+fxdao-llp 88.7 → 87.4, soroswap-CAG5 86.8 → 86.3, blend-backstop 88.5 →
+88.4. `set_pool` still reads the stored pool unconditionally where the
+getter found none. Reading the getter's tag as `!has(key)` is what would
+fix that.
+
 ### Fixed — a `block` in a loop body that returns to the loop header keeps the loop's labels (issue #139)
 
 Inside a loop body, a plain `block` is one more label for the branches in

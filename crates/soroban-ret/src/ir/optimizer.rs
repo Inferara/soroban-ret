@@ -2770,10 +2770,27 @@ fn fold_has_get_pattern(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
                     && on_missing.is_none()
                 {
                     cov_mark::hit!(fold_has_get_merged);
+                    // Keeping the unwrap claims the missing key traps. Where
+                    // the next statement raises a contract error instead,
+                    // the missing path reaches that check (fxdao-llp's
+                    // `clone_pool`: `PoolDoesntExist`), and an unwrap here
+                    // would trap before it.
+                    let missing_path_checked = matches!(
+                        stmts.get(i + 1),
+                        Some(SorobanStmt::If { then_body, else_body, .. })
+                            if else_body.is_empty()
+                                && matches!(
+                                    then_body.as_slice(),
+                                    [SorobanStmt::Expr(SorobanExpr::PanicWithError(_))]
+                                )
+                    );
+                    if *unwrap && missing_path_checked {
+                        cov_mark::hit!(fold_has_get_missing_path_checked);
+                    }
                     result.push(SorobanStmt::Expr(SorobanExpr::StorageGet {
                         storage_type: *get_st,
                         key: get_key.clone(),
-                        unwrap: *unwrap,
+                        unwrap: *unwrap && !missing_path_checked,
                         on_missing: None,
                     }));
                     i += 1;
@@ -5148,11 +5165,13 @@ pub(crate) fn is_bool_typed(e: &SorobanExpr) -> bool {
         return true;
     }
     // Soroban methods that return `bool`: collection membership/emptiness queries
-    // (`Map::contains_key`, `Vec::contains`, `*::is_empty`) and crypto checks. The
-    // lifter lowers the WASM `i32` result of these against a `0`/`1` literal
-    // (`map.contains_key(k) == 1`); recognising them lets the existing
-    // `bool == 1 → bool` fold recover the logical comparison (fixes E0308
-    // "expected bool, found integer").
+    // (`Map::contains_key`, `Vec::contains`, `*::is_empty`), crypto checks and
+    // `Option`/`Result` tests. The lifter lowers the WASM `i32` result of these
+    // against a `0`/`1` literal (`map.contains_key(k) == 1`, or a `try_call`
+    // status test negated for a `br_if` past the failure: `r.is_ok() == 0`);
+    // recognising them lets the existing `bool == 1 → bool` / `bool == 0 →
+    // !bool` fold recover the logical comparison (fixes E0308 "expected bool,
+    // found integer").
     if let SorobanExpr::MethodCall { method, .. } = e {
         return matches!(
             method.as_str(),
@@ -5164,6 +5183,8 @@ pub(crate) fn is_bool_typed(e: &SorobanExpr) -> bool {
                 | "g2_is_in_subgroup"
                 | "is_none"
                 | "is_some"
+                | "is_ok"
+                | "is_err"
         );
     }
     false
@@ -8749,6 +8770,56 @@ fn stmt_refs_local(stmt: &SorobanStmt, idx: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `if has(k) { get(k).unwrap() }` folds to the read; it stays unwrapped
+    /// (the missing key traps) unless the next statement raises a contract
+    /// error, where the missing path goes on to that check. `r.is_ok() == 0`
+    /// is `!r.is_ok()`.
+    #[test]
+    fn a_has_guarded_read_is_unwrapped_only_where_a_missing_key_traps() {
+        let key = || Box::new(SorobanExpr::Param("k".into()));
+        let get = SorobanStmt::If {
+            condition: SorobanExpr::StorageHas {
+                storage_type: StorageType::Persistent,
+                key: key(),
+            },
+            then_body: vec![SorobanStmt::Expr(SorobanExpr::StorageGet {
+                storage_type: StorageType::Persistent,
+                key: key(),
+                unwrap: true,
+                on_missing: None,
+            })],
+            else_body: vec![],
+        };
+        let guard = SorobanStmt::If {
+            condition: SorobanExpr::UnknownVal,
+            then_body: vec![SorobanStmt::Expr(SorobanExpr::PanicWithError(Box::new(
+                SorobanExpr::U32Literal(1),
+            )))],
+            else_body: vec![],
+        };
+        let unwrapped = |stmts: &[SorobanStmt]| match stmts.first() {
+            Some(SorobanStmt::Expr(SorobanExpr::StorageGet { unwrap, .. })) => *unwrap,
+            other => panic!("not a read: {other:?}"),
+        };
+        assert!(unwrapped(&fold_has_get_pattern(vec![get.clone()])));
+        {
+            cov_mark::check!(fold_has_get_missing_path_checked);
+            assert!(!unwrapped(&fold_has_get_pattern(vec![get, guard])));
+        }
+        let is_ok = SorobanExpr::MethodCall {
+            object: Box::new(SorobanExpr::Local(1)),
+            method: "is_ok".into(),
+            args: vec![],
+        };
+        assert_eq!(
+            fold_expr(SorobanExpr::Eq(
+                Box::new(is_ok.clone()),
+                Box::new(SorobanExpr::I32Literal(0))
+            )),
+            SorobanExpr::Not(Box::new(is_ok))
+        );
+    }
 
     /// A binding renamed outside a `for` is renamed where the loop reads it
     /// (issue #73: aqua's salt accumulator, renamed `bytes`, was read as the
