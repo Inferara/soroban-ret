@@ -4099,8 +4099,10 @@ fn an_if_arm_returns_the_call_it_made() {
 /// decode traps). So `tag == 2` is `!has(key)`, and the guards are the
 /// contract's own check. `withdraw` keeps its rewards transfer
 /// (`.is_ok() == 0` is `!..is_ok()`). `clone_pool` reads the pool before the
-/// guard: a missing pool reaches the guard, so the read is not unwrapped;
-/// nor is `set_pool`'s, which makes a new pool where none is stored.
+/// guard: a missing pool reaches the guard, so nothing before it is
+/// unwrapped (the read itself, whose value nothing uses, need not be
+/// rendered); nor is `set_pool`'s read, which makes a new pool where none is
+/// stored.
 /// `set_pool`'s getter result is a value block whose `if` exits it early:
 /// the pool is written under its own asset, not one read back from storage.
 #[test]
@@ -4119,14 +4121,17 @@ fn an_unjoined_branch_local_is_unknown_after_the_if() {
             f,
             &[
                 "if !env",
-                &format!(".has(&PoolDataKeys::Pool({asset}.clone()))"),
+                &format!(".has(&PoolDataKeys::Pool({asset}"),
                 "panic_with_error!(&env, ContractErrors::PoolDoesntExist);",
             ],
         );
     }
     let clone = body_after(&src, "pub fn clone_pool(");
+    let guard = clone
+        .find("PoolDoesntExist")
+        .unwrap_or_else(|| panic!("{clone}"));
     assert!(
-        clone.contains(".get::<_, Val>(&PoolDataKeys::Pool(existing_asset.clone()));"),
+        !clone[..guard].contains(".unwrap()"),
         "a missing pool traps before its guard:\n{clone}"
     );
     assert!(!src.contains("todo!(\"unknown value\") {\n            panic_with_error!(&env, ContractErrors::PoolDoesntExist)"), "{src}");
