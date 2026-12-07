@@ -7,6 +7,111 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a wasm `loop` leaves at its end, and an `if` arm's branch back to its header continues (issue #136)
+
+A wasm `loop` repeats only when a branch returns to its label. When control
+reaches the end of the body, the loop exits. The decompiled Rust `loop`
+does the opposite: it repeats when it reaches the end. The lifter never
+added the exit, so any loop it could not simplify rendered as an infinite
+loop. In aqua-rewards, 26 functions (`get_unused_reward`,
+`checkpoint_reward`, ..) contained `loop { if todo!() { continue } }`, and
+the code after it was lost.
+Inside an `if` arm in a loop body, every label is also one deeper. The
+`br 1` that returns to the loop header rendered as `break`, so loops like
+band's per-symbol removal or fxdao's `migrate_deposits` ran their body
+once.
+
+Each `if` arm now counts as one more label, so a branch to the header is a
+`continue` and a branch past the loop's label is a `break`. A body that can
+reach its end gets a trailing `break`. The SDK's buffer-fill loops, whose
+stores are not rendered, are then loops of nothing but control flow. Each
+condition is built only from values, comparisons and arithmetic, with no
+call at any depth. The optimizer drops these loops, as it already did for
+`loop { if c { break } }`. A `br_if 0` that closes an arm reaches only that
+arm's end, so the rest of the arm runs under `if !c { .. }`. A
+`loop { ..; break }` is flattened into straight-line code only when it has
+no earlier `break` or `continue`. Before, an earlier exit was lost when the
+loop was inlined.
+
+Eighteen contracts change, and restoration rises 87.8 → 88.5. Corpus hard
+errors rise 213 → 284, all from code that used to be hidden:
+
+| Contract | Errors |
+|---|---|
+| aqua-rewards | 23 → 82 |
+| aqua-amm | 31 → 45 |
+| soroban-domains | 30 → 28 |
+
+The new errors are mostly `.set` or `.get` on a receiver the lifter lost,
+the lost-map class of issue #34. Equivalence holds at 0 divergences.
+blend-emitter's re-stored `Swap` now takes its `unlock_time` from the
+stored swap instead of the wrong field.
+
+### Fixed — an `if` value the lifter cannot join still takes its stack slot (issue #80)
+
+A value-producing `if` whose two arms leave different values that no join
+can express pushed nothing. Every operand below it moved up one place, so
+the instruction that consumed the result read the wrong values. In
+fxdao-liquidity-locking-pool, the deposit getter's `if found { 1 } else { 0 }`
+store wrote nothing to the found flag. `deposit`'s `DepositAlreadyExists`
+guard and `migrate_deposits`'s `DepositDoesntExist` guard then tested the
+pool's `asset` field. The `if` now leaves an unknown value, and both guards
+are holes.
+
+The aligned stack exposed three more wrong shapes, each now fixed:
+
+- **An inlined `if c { ..; return v } panic!()`** spliced its `return` into
+  the caller as the caller's own, ending comet's `join_pool` in `panic!()`.
+  It is now `if !c { panic!() }` followed by the arm's statements, with `v`
+  as the call's value. This applies only to straight-line statements before
+  the `return`.
+- **A multiply's sixth pointer is its overflow flag.** When the flag's store
+  is not the exact window that proves it (comet's `__muloti4` computes it in
+  a value-`if`), the product's low limb was written there. The flag then
+  read as the product, rendering `if amount * 100000000000 != 0 { panic!() }`.
+  The flag is now unknown.
+- **A comparison of two constants in a loop body** reads a local the body
+  updates at its entry value, because the body is lifted once. It is now a
+  hole, as the loop's `block` + `br_if` arm already treated it. The example
+  is blend's `[u8; 16]` decode loop, which rendered `if 0 != 16`.
+
+Other recoveries, as recorded in the corpus outputs:
+
+- reflector's `protocol_update` key is a `String`.
+- aqua-amm's `TokensSetPools` key holds its token hash. The hash was
+  previously stored as the value.
+- comet's `exit_pool` body is lifted past the point where it used to stop.
+- band's `ReferenceDatum { rate: resolve_time, .. }` was built from shifted
+  operands and is now a hole.
+
+Corpus hard errors 216 → 213:
+
+| Contract | Errors |
+|---|---|
+| fxdao | 6 → 4 |
+| band | 19 → 17 |
+| comet | 13 → 14 |
+
+comet rises by one `E0282` because more of its body is lifted. Overall
+restoration falls 88.0 → 87.8, because wrong values became holes in fxdao,
+band, comet, blend and reflector. Equivalence holds at 0 divergences.
+
+A loop of only control flow, `loop { if c { continue } break }`, was deleted
+as unobservable. Deleting it also deleted the chance that it never ends, so
+a function that hangs or runs out of budget there rendered as one that goes
+on. Such a loop is now dropped only where the wasm proves it counts: a local
+stepped by a constant every pass and tested by the loop's branch (the
+compiler's copy, fill and power loops). Others stay as loops, among them
+character walks, symbol encoding and a Euclid step in aqua, fxdao, phoenix,
+reflector and blend-backstop. Overall restoration falls 88.5 → 88.2.
+
+blend-fixed-pool's and blend-yieldblox-pool's `flash_loan` lifted a counted
+decode loop followed by an unconditional `panic!()` that cut the rest of the
+body. Dropping the proven loop when it is lifted removes that panic, and the
+body after it is recovered: the `Positions` read and its TTL extension. Its
+unannotated `Map::new` adds one `E0283` in each, so corpus hard errors go
+284 → 286. Equivalence holds at 0 divergences.
+
 ### Fixed — a `try_*` call's status test is `.is_err()` (issue #80)
 
 The SDK's `try_*` helper for a contract call (a token's `try_transfer`)

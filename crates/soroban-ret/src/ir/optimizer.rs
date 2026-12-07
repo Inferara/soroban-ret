@@ -1176,6 +1176,72 @@ fn hoist_post_break_code(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
 // Collapse trivial loops (SAILR-style deoptimization)
 // ---------------------------------------------------------------------------
 
+/// Whether `stmts` are only `break` / `continue` and `if`s on conditions
+/// without side effects whose arms are the same.
+pub(crate) fn only_pure_control_flow(stmts: &[SorobanStmt]) -> bool {
+    stmts.iter().all(|s| match s {
+        SorobanStmt::Break | SorobanStmt::Continue => true,
+        SorobanStmt::If {
+            condition,
+            then_body,
+            else_body,
+        } => {
+            is_pure_condition(condition)
+                && only_pure_control_flow(then_body)
+                && only_pure_control_flow(else_body)
+        }
+        _ => false,
+    })
+}
+
+/// Whether `stmts` (control flow only, see [`only_pure_control_flow`]) holds
+/// a `continue`, at any depth.
+fn pure_control_flow_continues(stmts: &[SorobanStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        SorobanStmt::Continue => true,
+        SorobanStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => pure_control_flow_continues(then_body) || pure_control_flow_continues(else_body),
+        _ => false,
+    })
+}
+
+/// A condition built only from values and operators that make no call: a
+/// hole, a literal or error constant, a local or parameter, compared,
+/// combined or added. Anything else (a storage read, a call, a division by
+/// a value) may be observable, at any depth.
+pub(crate) fn is_pure_condition(e: &SorobanExpr) -> bool {
+    match e {
+        SorobanExpr::UnknownVal
+        | SorobanExpr::BoolLiteral(_)
+        | SorobanExpr::U32Literal(_)
+        | SorobanExpr::I32Literal(_)
+        | SorobanExpr::U64Literal(_)
+        | SorobanExpr::I64Literal(_)
+        | SorobanExpr::U128Literal(_)
+        | SorobanExpr::I128Literal(_)
+        | SorobanExpr::Param(_)
+        | SorobanExpr::Local(_)
+        | SorobanExpr::NamedLocal(_)
+        | SorobanExpr::ContractError { .. } => true,
+        SorobanExpr::Not(a) => is_pure_condition(a),
+        SorobanExpr::Add(a, b) | SorobanExpr::Sub(a, b) | SorobanExpr::Mul(a, b) => {
+            is_pure_condition(a) && is_pure_condition(b)
+        }
+        SorobanExpr::Eq(a, b)
+        | SorobanExpr::Ne(a, b)
+        | SorobanExpr::Lt(a, b)
+        | SorobanExpr::Le(a, b)
+        | SorobanExpr::Gt(a, b)
+        | SorobanExpr::Ge(a, b)
+        | SorobanExpr::And(a, b)
+        | SorobanExpr::Or(a, b) => is_pure_condition(a) && is_pure_condition(b),
+        _ => false,
+    }
+}
+
 /// Collapse trivial single-iteration loops that result from SDK Val-validation
 /// preambles. After constant-condition folding eliminates dead branches, these
 /// loops often become `loop { break }` or `loop { stmts; break }`.
@@ -1227,8 +1293,10 @@ fn collapse_trivial_loops(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
                     continue;
                 }
                 // `loop { stmts...; break }` → inline stmts (single iteration)
+                // Only without an earlier exit: outside the loop, a `break`
+                // in the inlined statements would no longer leave anything.
                 if matches!(body.last(), Some(SorobanStmt::Break))
-                    && !stmts_contain_continue(&body[..body.len() - 1])
+                    && !stmts_contain_break_or_continue(&body[..body.len() - 1])
                 {
                     cov_mark::hit!(trivial_loop_collapsed);
                     // Inline all statements except the trailing break
@@ -1280,6 +1348,17 @@ fn collapse_trivial_loops(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
                 if !stmts_contain_break_or_continue(&body) {
                     cov_mark::hit!(trivial_loop_collapsed);
                     result.extend(body);
+                    continue;
+                }
+                // A loop whose body is only control flow on side-effect-free
+                // conditions, with no way back to its top, leaves on its first
+                // pass having done nothing the rendered code can observe: the
+                // general form of `loop { if cond { break; } }` above. A
+                // `continue` in it is a loop whose exit is not proven (the
+                // SDK's buffer fill, whose counter is not rendered, reads as
+                // `loop { if todo!() { continue } break }`): it stays.
+                if only_pure_control_flow(&body) && !pure_control_flow_continues(&body) {
+                    cov_mark::hit!(control_only_loop_collapsed);
                     continue;
                 }
                 result.push(SorobanStmt::Loop { body });
@@ -1807,27 +1886,6 @@ fn stmt_contains_break_or_continue(stmt: &SorobanStmt) -> bool {
             .iter()
             .any(|arm| stmts_contain_break_or_continue(&arm.body)),
         SorobanStmt::Block(body) => stmts_contain_break_or_continue(body),
-        SorobanStmt::Loop { .. } => false,
-        _ => false,
-    }
-}
-
-/// Check if a statement list contains a `Continue` (but don't recurse into nested loops).
-fn stmts_contain_continue(stmts: &[SorobanStmt]) -> bool {
-    stmts.iter().any(stmt_contains_continue)
-}
-
-fn stmt_contains_continue(stmt: &SorobanStmt) -> bool {
-    match stmt {
-        SorobanStmt::Continue => true,
-        SorobanStmt::If {
-            then_body,
-            else_body,
-            ..
-        } => stmts_contain_continue(then_body) || stmts_contain_continue(else_body),
-        SorobanStmt::Match { arms, .. } => arms.iter().any(|arm| stmts_contain_continue(&arm.body)),
-        SorobanStmt::Block(body) => stmts_contain_continue(body),
-        // Don't recurse into nested loops — continue there doesn't affect the outer loop
         SorobanStmt::Loop { .. } => false,
         _ => false,
     }
@@ -9893,6 +9951,95 @@ mod tests {
         assert!(
             out.is_empty(),
             "expected pure-condition trivial loop to collapse; got: {out:?}"
+        );
+    }
+
+    #[test]
+    fn a_loop_of_only_pure_control_flow_is_dropped() {
+        // `loop { if c { break } break }` leaves on every path and nothing
+        // in it is observable.
+        let once = vec![SorobanStmt::Loop {
+            body: vec![
+                SorobanStmt::If {
+                    condition: SorobanExpr::UnknownVal,
+                    then_body: vec![SorobanStmt::Break],
+                    else_body: Vec::new(),
+                },
+                SorobanStmt::Break,
+            ],
+        }];
+        {
+            cov_mark::check!(control_only_loop_collapsed);
+            assert!(collapse_trivial_loops(once).is_empty());
+        }
+        // A fill loop whose stores are not rendered:
+        // `loop { if c { continue } break }`. Nothing here shows it ends, so
+        // it stays: the lifter drops only the ones the wasm proves count to
+        // their test.
+        let fill = |condition: SorobanExpr| {
+            vec![SorobanStmt::Loop {
+                body: vec![
+                    SorobanStmt::If {
+                        condition,
+                        then_body: vec![SorobanStmt::Continue],
+                        else_body: Vec::new(),
+                    },
+                    SorobanStmt::Break,
+                ],
+            }]
+        };
+        let kept = collapse_trivial_loops(fill(SorobanExpr::UnknownVal));
+        assert!(
+            matches!(kept.as_slice(), [SorobanStmt::Loop { .. }]),
+            "{kept:?}"
+        );
+        // An observable condition keeps the loop, at any depth: negated or
+        // compared, the storage read is still made.
+        let has = || SorobanExpr::StorageHas {
+            storage_type: StorageType::Persistent,
+            key: Box::new(SorobanExpr::SymbolLiteral("k".into())),
+        };
+        for condition in [
+            has(),
+            SorobanExpr::Not(Box::new(has())),
+            SorobanExpr::Eq(Box::new(has()), Box::new(SorobanExpr::BoolLiteral(true))),
+        ] {
+            let kept = collapse_trivial_loops(fill(condition));
+            assert!(
+                matches!(kept.as_slice(), [SorobanStmt::Loop { .. }]),
+                "{kept:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_loop_with_an_earlier_exit_is_not_flattened() {
+        // `loop { if stop { break } work(); break }`: inlined, `work()` would
+        // run when `stop` holds.
+        let work = SorobanStmt::Expr(SorobanExpr::Log(Vec::new()));
+        let stmts = vec![SorobanStmt::Loop {
+            body: vec![
+                SorobanStmt::If {
+                    condition: SorobanExpr::Param("stop".into()),
+                    then_body: vec![SorobanStmt::Break],
+                    else_body: Vec::new(),
+                },
+                work.clone(),
+                SorobanStmt::Break,
+            ],
+        }];
+        let out = collapse_trivial_loops(stmts);
+        assert!(
+            matches!(out.as_slice(), [SorobanStmt::Loop { body }] if body.len() == 3),
+            "{out:?}"
+        );
+        // Without the earlier exit it runs once: inlined.
+        let once = collapse_trivial_loops(vec![SorobanStmt::Loop {
+            body: vec![work, SorobanStmt::Break],
+        }]);
+        assert!(
+            matches!(once.as_slice(), [SorobanStmt::Expr(SorobanExpr::Log(_))]),
+            "{once:?}"
         );
     }
 

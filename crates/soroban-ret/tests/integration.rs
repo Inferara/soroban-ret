@@ -2540,6 +2540,68 @@ fn a_try_call_status_test_is_is_err() {
     );
 }
 
+/// Issue #80: a value-producing `if` whose two arms the lifter cannot join
+/// still leaves one value on the stack. Nothing was pushed, so the store of
+/// the result read the operand below it: fxdao's deposit getter stored its
+/// found flag where the caller then read the pool's `asset`, and
+/// `deposit`'s `DepositAlreadyExists` guard tested `pool.asset`.
+#[test]
+fn an_unjoined_if_value_keeps_the_stack_aligned() {
+    let wasm = include_bytes!(
+        "../../../benchmark-data/mainnet/fxdao-liquidity-locking-pool-CDCART6W.wasm"
+    );
+    let src = decompile(wasm).expect("fxdao liquidity pool should decompile");
+    assert_in_fn(
+        &src,
+        "pub fn deposit",
+        &[
+            "if todo!(\"unknown value\") {\n            panic_with_error!(&env, ContractErrors::DepositAlreadyExists);",
+        ],
+    );
+    assert!(
+        !src.contains(".asset\n                    == 0"),
+        "a deposit's existence read as its pool's asset:\n{src}"
+    );
+}
+
+/// Issue #80: an inlined `if c { ..; return v } panic!()` is `if !c { panic!() }`
+/// with `v` as the call's value, and a multiply's overflow-flag pointer holds
+/// no limb of the product. comet's `join_pool` multiplies through an
+/// overflow-checked helper whose flag is computed in a value-`if`: the flag
+/// read as the product's low word (`if amount * 100000000000 != 0
+/// { panic!() }`), or the helper's `return` ended the caller in `panic!()`.
+#[test]
+fn a_guarded_helper_return_before_its_trap_is_its_value() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm");
+    let src = decompile(wasm).expect("comet should decompile");
+    assert!(
+        !src.contains("100000000000 != 0") && !src.contains("100000000000 == 0"),
+        "an overflow flag read as the product:\n{src}"
+    );
+    assert_in_fn(
+        &src,
+        "pub fn join_pool",
+        &[
+            "extend_ttl(&DataKey::TotalShares",
+            "panic_with_error!(&env, Error::ErrMathApprox);",
+            ".set(&DataKey::AllRecordData, &vp_2);",
+            "&DataKeyToken::Balance(user.clone()),",
+            "+ pool_amount_out),",
+            "panic_with_error!(&env, Error::ErrFreezeOnlyWithdrawals);",
+        ],
+    );
+}
+
+/// A loop body is lifted once, so a comparison of two constants in it reads
+/// a local the body updates at its entry value. blend's `[u8; 16]` decode
+/// loop rendered `if 0 != 16`; the comparison is unknown.
+#[test]
+fn a_loop_compare_of_entry_constants_is_unknown() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/blend-fixed-pool-CAJJZSGM.wasm");
+    let src = decompile(wasm).expect("blend pool should decompile");
+    assert!(!src.contains("if 0 != 16"), "a stale loop compare:\n{src}");
+}
+
 /// Issue #80: an inlined helper that returns a call's result and then traps
 /// on the SDK's type check of it is a value, not the caller's `return`.
 /// phoenix's `simulate_swap` returned its pool lookup.

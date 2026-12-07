@@ -689,7 +689,25 @@ use std::process::Command;
 /// proven by executing the SDK's builder, copied call arguments are read
 /// from the copy, the SDK `i128` encoder yields its limbs' value or a hole;
 /// −1, no rise).
-const ERROR_CEILING: u32 = 216;
+/// → 216 → 213 (issue #80: a `try_*` status test is `.is_err()`, −3; an
+/// unjoined value-`if` keeps its stack slot, −3).
+/// → 284 (issue #136, a wasm `loop` leaves at its end: +71, a deliberate
+/// honesty rise). The decompiled Rust `loop` repeats where the wasm `loop`
+/// falls out, and inside an `if` arm a branch back to the header rendered as
+/// `break`. Loops whose body ran once now repeat, and code that followed
+/// `loop { if todo!() { continue } }` (an infinite loop in Rust) is lifted.
+/// aqua-rewards 23→82 and aqua-amm 31→45 are errors in that newly lifted
+/// code: `.set` / `.get` on lost receivers (`()`, `Symbol`), the pre-existing
+/// lost-map class of issue #34. soroban-domains 30→28. Equivalence holds at 0
+/// divergences.
+/// → 286 (issue #80 review: a pure-control loop with a `continue` is dropped
+/// only where the wasm proves it counts to its test, so an unproven one stays.
+/// Blend's `flash_loan` (fixed and yieldblox pools) lifted a counted decode
+/// loop followed by an unconditional `panic!()` that cut the rest of the body.
+/// Dropping the proven loop at lift time removes that fabricated trap, and the
+/// recovered body's unannotated `Map::new` is the pre-existing E0283 class:
+/// +2, a deliberate honesty rise).
+const ERROR_CEILING: u32 = 286;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
