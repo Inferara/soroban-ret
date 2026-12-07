@@ -1,6 +1,6 @@
 {
   "corpus": "benchmark-data/mainnet",
-  "overall_restoration": 88.2,
+  "overall_restoration": 87.9,
   "contracts": [
     {
       "file": "aqua-amm-CBQDHNBF.wasm",
@@ -10,7 +10,7 @@
       "fn_clean": 19,
       "fn_partial": 55,
       "fn_logic_lost": 1,
-      "artifacts_total": 502,
+      "artifacts_total": 500,
       "wasm_size": 44514,
       "error": null
     },
@@ -53,12 +53,12 @@
     {
       "file": "blend-backstop-CAQQR5SW.wasm",
       "entity": "Blend Backstop",
-      "restoration_pct": 88.8,
+      "restoration_pct": 88.9,
       "spec_functions": 17,
       "fn_clean": 4,
       "fn_partial": 12,
       "fn_logic_lost": 1,
-      "artifacts_total": 73,
+      "artifacts_total": 72,
       "wasm_size": 30772,
       "error": null
     },
@@ -233,24 +233,24 @@
     {
       "file": "soroswap-CA4HEQTL.wasm",
       "entity": "Soroswap",
-      "restoration_pct": 86.1,
+      "restoration_pct": 85.5,
       "spec_functions": 12,
       "fn_clean": 3,
       "fn_partial": 9,
       "fn_logic_lost": 0,
-      "artifacts_total": 36,
+      "artifacts_total": 42,
       "wasm_size": 9894,
       "error": null
     },
     {
       "file": "soroswap-CAG5LRYQ.wasm",
       "entity": "Soroswap",
-      "restoration_pct": 86.3,
+      "restoration_pct": 79.1,
       "spec_functions": 20,
-      "fn_clean": 7,
-      "fn_partial": 12,
+      "fn_clean": 6,
+      "fn_partial": 13,
       "fn_logic_lost": 1,
-      "artifacts_total": 192,
+      "artifacts_total": 220,
       "wasm_size": 34253,
       "error": null
     },
