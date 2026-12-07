@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — an event with one symbol topic publishes a one-element tuple (issue #73)
+
+The host takes an event's topics as a `Vec`. A contract that publishes one
+symbol topic builds that `Vec` from the symbol alone, and the lift folds the
+one-element vector to the symbol. Rendered as
+`env.events().publish(Symbol::new(&env, "kill_claim"), ())`, the symbol is
+no `Topics`: 17 hard errors in aqua-rewards and aqua-amm. A lone symbol topic
+now renders as the one-element tuple `(sym,)`. The ratchet falls from 250 to
+235. Two errors the type errors had hidden now show: a `() == i32` in
+aqua-amm and a map written through an immutable binding in aqua-rewards.
+
 ### Fixed — a tuple's element read by a constant index is its field (issue #73)
 
 A tuple is a `Vec` of its elements to the host, and the SDK reads field `N`
