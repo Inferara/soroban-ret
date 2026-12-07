@@ -32082,7 +32082,9 @@ fn mask_bool_select(v: &StackVal, mask: u64) -> Option<StackVal> {
 }
 
 /// `select(c, k, b) == j` (or `!=`), where `b` is a test (0 or 1):
-/// - `j == k` with `k` not 0 or 1 holds exactly when `c` does;
+/// - `j == k` with `k` not 0 or 1 holds exactly when `c` does. `c` is any
+///   nonzero integer where it holds, so `== k` is `c` itself only where `c`
+///   is a test too; `!= k` is `c == 0` either way;
 /// - `j == 0` holds when `b` is 0, provided `c` implies `b` (the `obj_cmp`
 ///   byte: `c` is `r < 0`, `b` is `r != 0`), which makes the `c` arm
 ///   agree with `b`.
@@ -32108,6 +32110,9 @@ fn fold_bool_select_compare(a: &StackVal, b: &StackVal, ne: bool) -> Option<Stac
         return None;
     }
     if j == k {
+        if !ne && !is_zero_one(cond) {
+            return None;
+        }
         cov_mark::hit!(bool_select_compare_reads_cond);
         return Some(if ne {
             StackVal::Eqz(cond.clone())
@@ -40431,6 +40436,23 @@ mod tests {
             None
         );
         assert!(!is_obj_cmp_ordering(&other));
+        // `== 255` of a select on a condition that is not a test would be
+        // that condition, any nonzero integer, not 1: no fold. `!= 255` is
+        // `c == 0`, a test either way.
+        let raw = StackVal::Param("c".into());
+        let on_raw = StackVal::Select {
+            cond: Box::new(raw.clone()),
+            then_val: Box::new(StackVal::I32(255)),
+            else_val: Box::new(ne.clone()),
+        };
+        assert_eq!(
+            fold_bool_select_compare(&on_raw, &StackVal::I32(255), false),
+            None
+        );
+        assert_eq!(
+            fold_bool_select_compare(&on_raw, &StackVal::I32(255), true),
+            Some(StackVal::Eqz(Box::new(raw)))
+        );
     }
 
     /// Fixture for the frame-descriptor DataKey fold (issue #34 t10): the
