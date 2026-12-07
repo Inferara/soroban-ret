@@ -2535,7 +2535,7 @@ fn a_try_call_status_test_is_is_err() {
     assert!(!src.contains(") != 2"), "a status compared with 2:\n{src}");
     assert_eq!(
         src.matches("try_invoke_contract").count(),
-        3,
+        4,
         "each transfer is made once:\n{src}"
     );
 }
@@ -3181,12 +3181,13 @@ fn incomplete_functions_are_not_graded_recovered() {
     assert!(!f.status.is_fully_recovered(), "{f:?}");
     assert!(!f.incomplete.is_empty(), "{f:?}");
 
-    // band's relayer list is walked by a loop the lift loses. (xycloans's
-    // `withdraw` was the example until its decoded `amount` was recovered.)
+    // band's relayer loop reads `addresses` since issue #139, but its loop
+    // test and index are still holes. (Until #139 the loop was lost and
+    // `addresses` was never read; before that, xycloans's `withdraw` was
+    // the example until its decoded `amount` was recovered.)
     let band = include_bytes!("../../../benchmark-data/mainnet/band-protocol-CCQXWMZV.wasm");
     let (f, _) = grade(band, "add_relayers");
     assert!(!f.status.is_fully_recovered(), "{f:?}");
-    assert_eq!(f.incomplete, vec!["parameter `addresses` is never read"]);
 }
 
 /// No function graded fully recovered has a `todo!` in its emitted body, in
@@ -4011,4 +4012,83 @@ fn digicus_remove_issues_keeps_failing_branch() {
     assert!(body.contains(".clone();"), "{body}");
     // `Map::set` returns `()`: never stored as the value.
     assert!(!body.contains("&var_1048579.set("), "{body}");
+}
+
+/// Issue #139: a `block` in a loop body whose `br` returns to the loop
+/// header is lifted with the loop's label depth. band's relayer loops
+/// rendered `loop { if .. { panic!() } break; ..remove(..); break }`: the
+/// per-element write sat behind the `break` (unreachable), keyed by the
+/// wrong slot (`DataKey::Admin`). It now runs for each element, and the
+/// loop continues after it.
+#[test]
+fn a_block_that_continues_its_loop_keeps_the_loop_body() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/band-protocol-CCQXWMZV.wasm");
+    let src = decompile(wasm).expect("band should decompile");
+    let body = body_after(&src, "pub fn remove_relayers(");
+    let remove = body
+        .find(".remove(&DataKey::Relayer(addresses_elem))")
+        .unwrap_or_else(|| panic!("{body}"));
+    let brk = body.find("break;").unwrap_or_else(|| panic!("{body}"));
+    assert!(
+        remove < brk,
+        "the remove sits behind the loop exit:\n{body}"
+    );
+    assert!(body[remove..].contains("continue;"), "{body}");
+    let body = body_after(&src, "pub fn add_relayers(");
+    assert!(
+        body.contains(".set(&DataKey::Relayer(addresses_elem), &())"),
+        "{body}"
+    );
+    assert!(!body.contains("DataKey::Admin, &()"), "{body}");
+}
+
+/// A local that the two arms of an `if` leave different, with no variable
+/// to hold it, kept its value from before the `if`. fxdao-llp's pool getter
+/// leaves the `Option` tag `2` there and the decoded flag in the found arm:
+/// every caller's `tag == 2` check read `2 == 2`, the `PoolDoesntExist`
+/// guard folded to an unconditional panic or was dropped, and `withdraw`
+/// lost everything after it. The tag is now unknown, the guards are holes,
+/// and `withdraw` keeps its rewards transfer (`.is_ok() == 0` is `!..is_ok()`).
+/// `clone_pool` reads the pool before the guard: a missing pool reaches the
+/// guard, so nothing before it is unwrapped (the read itself, whose value
+/// nothing uses, need not be rendered). `set_pool`'s getter result is a value
+/// block whose `if` exits it early: the pool is written under its own asset,
+/// not one read back from storage.
+#[test]
+fn an_unjoined_branch_local_is_unknown_after_the_if() {
+    let wasm = include_bytes!(
+        "../../../benchmark-data/mainnet/fxdao-liquidity-locking-pool-CDCART6W.wasm"
+    );
+    let src = decompile(wasm).expect("fxdao liquidity pool should decompile");
+    for f in ["pub fn clone_pool(", "pub fn toggle_pool("] {
+        let body = body_after(&src, f);
+        assert!(
+            body.contains(
+                "if todo!(\"unknown value\") {\n            panic_with_error!(&env, ContractErrors::PoolDoesntExist);"
+            ),
+            "the missing-pool guard is gone:\n{body}"
+        );
+    }
+    let clone = body_after(&src, "pub fn clone_pool(");
+    let guard = clone
+        .find("PoolDoesntExist")
+        .unwrap_or_else(|| panic!("{clone}"));
+    assert!(
+        !clone[..guard].contains(".unwrap()"),
+        "a missing pool traps before its guard:\n{clone}"
+    );
+    let withdraw = body_after(&src, "pub fn withdraw(");
+    assert!(
+        withdraw.contains("ContractErrors::DepositIsStillLocked"),
+        "{withdraw}"
+    );
+    assert!(withdraw.contains("if !env"), "{withdraw}");
+    assert!(!withdraw.contains("== 0"), "{withdraw}");
+    let set = body_after(&src, "pub fn set_pool(");
+    assert!(
+        set.contains(
+            ".set::<_, soroban_sdk::Val>(\n            &PoolDataKeys::Pool(deposit_asset.clone()),"
+        ),
+        "{set}"
+    );
 }

@@ -345,6 +345,9 @@ enum Term {
     Trap,
     /// An outer label a rewritten region may not branch to.
     Refuse,
+    /// A branch out of the region to the outer label `k` labels above the
+    /// region's own position (see [`rewrite_loop_block`]).
+    Jump(u32),
 }
 
 impl Term {
@@ -353,7 +356,7 @@ impl Term {
             Term::Goto(s) => vec![*s],
             Term::Cond { taken, fall } => vec![*taken, *fall],
             Term::Multi(v) | Term::Opaque(v) => v.clone(),
-            Term::Return | Term::Exit | Term::Trap | Term::Refuse => Vec::new(),
+            Term::Return | Term::Exit | Term::Trap | Term::Refuse | Term::Jump(_) => Vec::new(),
         }
     }
 }
@@ -728,7 +731,7 @@ fn must_trap(nodes: &[Node]) -> Vec<bool> {
     for i in 0..nodes.len() {
         mt[i] = match &nodes[i].term {
             Term::Trap => true,
-            Term::Return | Term::Exit | Term::Refuse | Term::Opaque(_) => false,
+            Term::Return | Term::Exit | Term::Refuse | Term::Opaque(_) | Term::Jump(_) => false,
             t => t.succs().iter().all(|&s| mt[s]),
         };
     }
@@ -820,6 +823,7 @@ fn emit_tree(nodes: &[Node], entry: usize) -> Result<Vec<StructuredBlock>, Refus
         mut at: usize,
         stop: usize,
         budget: &mut usize,
+        nest: u32,
     ) -> Result<Vec<StructuredBlock>, Refusal> {
         let mut out = Vec::new();
         loop {
@@ -833,11 +837,16 @@ fn emit_tree(nodes: &[Node], entry: usize) -> Result<Vec<StructuredBlock>, Refus
             out.extend(node.instrs.iter().cloned());
             match &node.term {
                 Term::Return | Term::Trap | Term::Exit => return Ok(out),
+                // Each `if` the tree opens is one more label to cross.
+                Term::Jump(k) => {
+                    out.push(StructuredBlock::Instruction(WasmInstr::Br(k + nest)));
+                    return Ok(out);
+                }
                 Term::Goto(s) => at = *s,
                 Term::Cond { taken, fall } => {
                     let join = ipdom(at);
-                    let then_body = emit(nodes, ipdom, *taken, join, budget)?;
-                    let else_body = emit(nodes, ipdom, *fall, join, budget)?;
+                    let then_body = emit(nodes, ipdom, *taken, join, budget, nest + 1)?;
+                    let else_body = emit(nodes, ipdom, *fall, join, budget, nest + 1)?;
                     out.push(StructuredBlock::IfElse {
                         block_type: EXACT_IF,
                         then_body,
@@ -854,7 +863,7 @@ fn emit_tree(nodes: &[Node], entry: usize) -> Result<Vec<StructuredBlock>, Refus
             }
         }
     }
-    emit(nodes, &ipdom, entry, EXIT, &mut budget)
+    emit(nodes, &ipdom, entry, EXIT, &mut budget, 0)
 }
 
 /// What an outer label means inside a region being rewritten.
@@ -864,6 +873,9 @@ enum Outer {
     Trap(Vec<StructuredBlock>),
     /// A real join outside the region.
     Refuse,
+    /// Left by a branch: `br k` from the region's own position, where the
+    /// region's body takes the place of its `block`.
+    Jump(u32),
 }
 
 /// Rewrite one region (a `block`'s body) into a branch-free tree. `outer`
@@ -883,6 +895,7 @@ fn rewrite_region(
             let node = match o {
                 Outer::Trap(tail) => b.push(tail.clone(), Term::Trap),
                 Outer::Refuse => b.push(Vec::new(), Term::Refuse),
+                Outer::Jump(k) => b.push(Vec::new(), Term::Jump(*k)),
             };
             Label { node, block: None }
         })
@@ -894,6 +907,62 @@ fn rewrite_region(
     });
     let entry = b.build(body, exit, &mut labels)?;
     emit_tree(&b.nodes, entry)
+}
+
+/// Rewrite a plain `block` in a loop body that a branch leaves into an exact
+/// branch-free tree to put in its place (issue #139). The loop lifter maps
+/// a branch by how many labels it crosses to the loop header: inside a
+/// `block` that count is off by one, so a `continue` read as a `break`.
+/// `arm_depth` is the number of `if` arms between the block and the loop
+/// header. In the tree, the loop header is `br arm_depth` (plus the `if`s
+/// the tree opens) and a label past the loop one more for each step out; a
+/// branch to an enclosing arm's end refuses.
+pub fn rewrite_loop_block(
+    body: &[StructuredBlock],
+    arm_depth: u32,
+) -> Result<Vec<StructuredBlock>, Refusal> {
+    // As many labels past the loop as the block's branches name (PR #141
+    // review: a fixed count let a farther branch index past the stack).
+    let mut escapes = Vec::new();
+    loop_escapes(body, 0, &mut escapes);
+    let past_loop = escapes
+        .iter()
+        .max()
+        .map_or(0, |&j| j.saturating_sub(arm_depth));
+    let mut outer: Vec<Outer> = (0..past_loop)
+        .rev()
+        .map(|j| Outer::Jump(arm_depth + 1 + j))
+        .collect();
+    outer.push(Outer::Jump(arm_depth));
+    outer.extend((0..arm_depth).map(|_| Outer::Refuse));
+    let tree = rewrite_region(body, &outer)?;
+    // The loop lifter takes the tree's `if`s and instructions; a loop kept
+    // whole in it is lifted only by the function-level lifter.
+    fn flat(seq: &[StructuredBlock]) -> bool {
+        seq.iter().all(|b| match b {
+            StructuredBlock::Instruction(_) | StructuredBlock::SafetyNetUnreachable => true,
+            StructuredBlock::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => flat(then_body) && flat(else_body),
+            StructuredBlock::Block { .. } | StructuredBlock::Loop { .. } => false,
+        })
+    }
+    if flat(&tree) {
+        Ok(tree)
+    } else {
+        Err(Refusal::EscapingLoop)
+    }
+}
+
+/// True when a branch in `body` (a `block`'s body, `arm_depth` `if` arms
+/// inside a loop body) returns to the loop header: the loop repeats through
+/// this block.
+pub fn block_continues_loop(body: &[StructuredBlock], arm_depth: u32) -> bool {
+    let mut out = Vec::new();
+    loop_escapes(body, 0, &mut out);
+    out.contains(&arm_depth)
 }
 
 /// What [`restructure_regions`] did.
@@ -1930,5 +1999,169 @@ mod tests {
         ]);
         let o = restructure_regions(&mut body, &|_| true, &[], &[], &|_| false);
         assert_eq!(o.refused, vec![Refusal::BrTable]);
+    }
+
+    /// The body of the first `block` inside the first `loop` of `code`.
+    fn loop_block_body(code: &[WasmInstr]) -> Vec<StructuredBlock> {
+        let body = structurize(code);
+        let Some(StructuredBlock::Loop { body, .. }) = body.first() else {
+            panic!("{body:#?}")
+        };
+        let Some(StructuredBlock::Block { body, .. }) = body.first() else {
+            panic!("{body:#?}")
+        };
+        body.clone()
+    }
+
+    /// Every `br` in `seq` with the number of `if`s it sits in.
+    fn branches(seq: &[StructuredBlock], nest: u32, out: &mut Vec<(u32, u32)>) {
+        for b in seq {
+            match b {
+                StructuredBlock::Instruction(Br(k) | BrIf(k)) => out.push((*k, nest)),
+                StructuredBlock::IfElse {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    branches(then_body, nest + 1, out);
+                    branches(else_body, nest + 1, out);
+                }
+                StructuredBlock::Block { body, .. } | StructuredBlock::Loop { body, .. } => {
+                    branches(body, nest + 1, out)
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// band's relayer loop (issue #139): `loop { block { block { if i < len
+    /// { x = get(i); br_if 2 (out of the loop); br_if 1 (to the work);
+    /// trap } return } remove(x); br 1 (continue) } }`. The block is the
+    /// loop's whole repeating path: rewritten, its continue is a `br` to
+    /// the loop header from inside its `if`s, and nothing else branches.
+    #[test]
+    fn a_block_that_continues_its_loop_is_rewritten_exactly() {
+        let lp = Loop {
+            block_type: BlockType::Empty,
+        };
+        let code = [
+            lp,
+            blk(),
+            blk(),
+            LocalGet(0),
+            If {
+                block_type: BlockType::Empty,
+            },
+            Call(1),
+            LocalSet(2),
+            LocalGet(2),
+            BrIf(2),
+            LocalGet(3),
+            BrIf(1),
+            Unreachable,
+            End,
+            Return,
+            End,
+            LocalGet(2),
+            Call(5),
+            Br(1),
+            End,
+            End,
+            Unreachable,
+        ];
+        let body = loop_block_body(&code);
+        assert!(block_continues_loop(&body, 0));
+        let tree = rewrite_loop_block(&body, 0).expect("rewritten");
+        let mut brs = Vec::new();
+        branches(&tree, 0, &mut brs);
+        // Each `br` reaches the loop header: `k` labels up equals the
+        // `if`s it sits in. The block's own end (`br_if 2`) is reached by
+        // falling out of the tree, not by a branch.
+        assert!(!brs.is_empty(), "{tree:#?}");
+        assert!(brs.iter().all(|(k, nest)| k == nest), "{brs:?} {tree:#?}");
+        fn calls(seq: &[StructuredBlock]) -> usize {
+            seq.iter()
+                .map(|b| match b {
+                    StructuredBlock::Instruction(Call(5)) => 1,
+                    StructuredBlock::IfElse {
+                        then_body,
+                        else_body,
+                        ..
+                    } => calls(then_body) + calls(else_body),
+                    _ => 0,
+                })
+                .sum()
+        }
+        assert_eq!(calls(&tree), 1, "{tree:#?}");
+    }
+
+    /// A branch past the loop by more labels than any fixed allowance is
+    /// counted from the block's own branches (PR #141 review): the rewrite
+    /// keeps it as a `br` that far out, and never indexes past the labels.
+    #[test]
+    fn a_far_branch_out_of_a_loop_block_is_kept() {
+        let lp = Loop {
+            block_type: BlockType::Empty,
+        };
+        let code = [
+            lp,
+            blk(),
+            LocalGet(0),
+            BrIf(40),
+            LocalGet(1),
+            BrIf(1),
+            Call(5),
+            End,
+            End,
+        ];
+        let body = loop_block_body(&code);
+        assert!(block_continues_loop(&body, 0));
+        let tree = rewrite_loop_block(&body, 0).expect("rewritten");
+        let mut brs = Vec::new();
+        branches(&tree, 0, &mut brs);
+        // `br_if 40` from the block is 39 labels past the loop's; from
+        // inside the tree's `if`s, `k - nest` names the same label.
+        assert!(
+            brs.iter().any(|(k, nest)| k - nest == 39),
+            "{brs:?} {tree:#?}"
+        );
+        assert!(brs.iter().any(|(k, nest)| k == nest), "{brs:?} {tree:#?}");
+    }
+
+    /// A block that only leaves forward (to its own end) is not a
+    /// continue: [`block_continues_loop`] keeps the rewrite off it.
+    #[test]
+    fn a_block_that_only_leaves_forward_does_not_continue_its_loop() {
+        let lp = Loop {
+            block_type: BlockType::Empty,
+        };
+        let code = [lp, blk(), LocalGet(0), BrIf(0), Call(1), End, Br(0), End];
+        let body = loop_block_body(&code);
+        assert!(!block_continues_loop(&body, 0));
+    }
+
+    /// A block nested in a loop with a further loop inside it is left to
+    /// the loop lifter: the tree must be flat.
+    #[test]
+    fn a_block_holding_a_loop_is_not_rewritten_for_the_loop_lifter() {
+        let lp = || Loop {
+            block_type: BlockType::Empty,
+        };
+        let code = [
+            lp(),
+            blk(),
+            lp(),
+            LocalGet(0),
+            BrIf(0),
+            End,
+            LocalGet(1),
+            BrIf(1),
+            Br(1),
+            End,
+            End,
+        ];
+        let body = loop_block_body(&code);
+        assert!(block_continues_loop(&body, 0));
+        assert!(rewrite_loop_block(&body, 0).is_err());
     }
 }

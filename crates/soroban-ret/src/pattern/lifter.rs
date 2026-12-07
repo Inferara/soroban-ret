@@ -9480,6 +9480,20 @@ impl<'a> LiftContext<'a> {
                         break;
                     }
 
+                    // `block (result t) { pre; if c { A; br 1 } rest }` is
+                    // `block (result t) { pre; if c (result t) { A } else
+                    // { rest } }`. Lifted as it stands, the `br` is no exit
+                    // and `rest` runs after `A` on every path (fxdao-llp's
+                    // `set_pool` read the stored pool where its getter found
+                    // none). Only with no other branch in `pre`, `A` or
+                    // `rest`, so nothing else needs relabelling.
+                    if let Some(rewritten) = early_exit_value_block(body, block_type) {
+                        cov_mark::hit!(value_block_early_exit_made_if_else);
+                        self.lift_structured(std::slice::from_ref(&rewritten));
+                        i += 1;
+                        continue;
+                    }
+
                     // Collect all BrIf(0) positions in the body
                     let brif_positions: Vec<usize> = body
                         .iter()
@@ -13120,6 +13134,18 @@ impl<'a> LiftContext<'a> {
                             let mut rest_ctx = self.child_context();
                             rest_ctx.lift_structured_loop(&blocks[bi + 1..]);
                             self.found_host_calls |= rest_ctx.found_host_calls;
+                            // Two paths reach the arm's end: the branch, with
+                            // the locals as they are here, and the rest when it
+                            // falls through. Where those differ, a local is a
+                            // hole (PR #141 review).
+                            if loop_stmts_reach_end(&rest_ctx.stmts) {
+                                for (local, rest) in self.locals.iter_mut().zip(&rest_ctx.locals) {
+                                    if local != rest {
+                                        cov_mark::hit!(loop_arm_end_branch_locals_joined);
+                                        *local = StackVal::Unknown;
+                                    }
+                                }
+                            }
                             if rest_ctx.stmts.is_empty() {
                                 // Nothing skipped: the condition is only
                                 // evaluated.
@@ -13219,6 +13245,20 @@ impl<'a> LiftContext<'a> {
                     // 1. Try match recognition (blocks inside loops can contain br_table)
                     if let Some(match_stmt) = self.try_recognize_match(body) {
                         self.stmts.push(match_stmt);
+                        continue;
+                    }
+
+                    // A block a branch leaves for the loop header: the label
+                    // counts below are off by this block's own label (the
+                    // `continue` read as a `break`), so lift it as the exact
+                    // branch-free tree it is, in its place (issue #139).
+                    if matches!(block_type, crate::wasm::ir::BlockType::Empty)
+                        && super::restructure::block_continues_loop(body, self.loop_label_depth)
+                        && let Ok(tree) =
+                            super::restructure::rewrite_loop_block(body, self.loop_label_depth)
+                    {
+                        cov_mark::hit!(loop_block_rewritten);
+                        self.lift_structured_loop(&tree);
                         continue;
                     }
 
@@ -13365,6 +13405,9 @@ impl<'a> LiftContext<'a> {
                         Some(&self.frame_slots.borrow()),
                     );
 
+                    let pre_locals = self.locals.clone();
+                    let pre_wpos = self.slot_write_log.borrow().len();
+
                     // Each arm is one label deeper: a `br` in it that
                     // reaches the loop header counts this `if` too.
                     let mut then_ctx = self.child_context();
@@ -13378,6 +13421,78 @@ impl<'a> LiftContext<'a> {
                     let else_stmts = else_ctx.stmts;
 
                     self.found_host_calls |= then_ctx.found_host_calls | else_ctx.found_host_calls;
+
+                    // The locals after the `if` are the ones of the arms that
+                    // reach its end: one such arm's value, the arms' common
+                    // value, or a hole where they differ. Read off the parent
+                    // instead, a write in an arm was lost (PR #141 review).
+                    let arms: Vec<&[StackVal]> = [
+                        (loop_stmts_reach_end(&then_stmts), &then_ctx.locals),
+                        (loop_stmts_reach_end(&else_stmts), &else_ctx.locals),
+                    ]
+                    .into_iter()
+                    .filter_map(|(reaches, locals)| reaches.then_some(locals.as_slice()))
+                    .collect();
+                    for (i, local) in self.locals.iter_mut().enumerate() {
+                        let mut values = arms.iter().filter_map(|arm| arm.get(i));
+                        let Some(first) = values.next() else { continue };
+                        let merged = if values.all(|v| v == first) {
+                            first.clone()
+                        } else {
+                            StackVal::Unknown
+                        };
+                        if merged != *local {
+                            cov_mark::hit!(loop_if_arm_locals_merged);
+                            *local = merged;
+                        }
+                    }
+
+                    // A binding an arm declares (`let var_n = call()`) goes
+                    // out of scope at the arm's end. After the `if`, `var_n`
+                    // names an outer binding of the same local, or nothing:
+                    // a value an arm left that reads it is a hole (PR #141
+                    // review). Local `n` itself was rebound by the arm even
+                    // where it reads `var_n` both before and after. A value
+                    // no arm touched still reads the outer binding.
+                    let mut scoped: Vec<u32> = Vec::new();
+                    for stmts in [&then_stmts, &else_stmts] {
+                        collect_let_names(stmts, &mut |name| {
+                            if let Some(n) = name.strip_prefix("var_").and_then(|n| n.parse().ok())
+                                && !scoped.contains(&n)
+                            {
+                                scoped.push(n);
+                            }
+                        });
+                    }
+                    if !scoped.is_empty() {
+                        let reads_scoped =
+                            |v: &StackVal| scoped.iter().any(|n| stack_val_mentions_binding(v, *n));
+                        for (i, local) in self.locals.iter_mut().enumerate() {
+                            let rebound =
+                                scoped.contains(&(i as u32)) || pre_locals.get(i) != Some(&*local);
+                            if rebound && reads_scoped(local) {
+                                cov_mark::hit!(loop_if_arm_binding_out_of_scope);
+                                *local = StackVal::Unknown;
+                            }
+                        }
+                        let written: Vec<(u32, i32)> = self
+                            .slot_write_log
+                            .borrow()
+                            .get(pre_wpos..)
+                            .unwrap_or(&[])
+                            .iter()
+                            .map(|w| w.key)
+                            .collect();
+                        let mut slots = self.frame_slots.borrow_mut();
+                        for k in written {
+                            if let Some(v) = slots.get_mut(&k)
+                                && reads_scoped(v)
+                            {
+                                cov_mark::hit!(loop_if_arm_binding_out_of_scope);
+                                *v = StackVal::Unknown;
+                            }
+                        }
+                    }
 
                     if !then_stmts.is_empty() || !else_stmts.is_empty() {
                         self.stmts.push(SorobanStmt::If {
@@ -28239,7 +28354,14 @@ fn reconcile_branch_locals(
         }
 
         // Divergent — need phi, but only for meaningful values
+        // Without a phi the local still holds one of two values after the
+        // `if`, and which one is not known here: keeping the value from
+        // before the `if` is a guess (fxdao-llp's pool getter leaves the
+        // `Option` tag `2` there, the decoded flag in the found arm, and
+        // the caller's `tag == 2` guard folded to `true` and was dropped).
         if !is_meaningful_for_phi(a) && !is_meaningful_for_phi(b) {
+            cov_mark::hit!(unphied_branch_local_unknown);
+            parent_locals[idx] = StackVal::Unknown;
             continue;
         }
 
@@ -29239,6 +29361,75 @@ fn drop_unreachable_fail_tails(
         blocks.truncate(i + 1);
         return;
     }
+}
+
+/// The value block `block (result t) { pre; if c { A; br 1 } rest }` as
+/// `block (result t) { pre; if c (result t) { A } else { rest } }`, the same
+/// program: the `br` leaves the block with `A`'s value, and `rest` runs only
+/// when it is not taken. `None` unless that `if` is the only branch in the
+/// block: `pre`, `A` and `rest` branch nowhere, and the `if` has no `else`.
+fn early_exit_value_block(
+    body: &[super::structurize::StructuredBlock],
+    block_type: &crate::wasm::ir::BlockType,
+) -> Option<super::structurize::StructuredBlock> {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::{BlockType, WasmInstr};
+    if !matches!(block_type, BlockType::Value(_)) {
+        return None;
+    }
+    let k = body.iter().position(|b| matches!(b, SB::IfElse { .. }))?;
+    let SB::IfElse {
+        then_body,
+        else_body,
+        block_type: if_type,
+    } = &body[k]
+    else {
+        return None;
+    };
+    let (Some(SB::Instruction(WasmInstr::Br(1))), arm) = (then_body.last(), {
+        let n = then_body.len().saturating_sub(1);
+        &then_body[..n]
+    }) else {
+        return None;
+    };
+    let (pre, rest) = (&body[..k], &body[k + 1..]);
+    if !else_body.is_empty()
+        || matches!(if_type, BlockType::Value(_))
+        || rest.is_empty()
+        || branch_escapes(pre, 0)
+        || branch_escapes(arm, 0)
+        || branch_escapes(rest, 0)
+        || !calls_nothing(arm)
+        || !calls_nothing(rest)
+    {
+        return None;
+    }
+    let mut new_body = pre.to_vec();
+    new_body.push(SB::IfElse {
+        then_body: arm.to_vec(),
+        else_body: rest.to_vec(),
+        block_type: block_type.clone(),
+    });
+    Some(SB::Block {
+        body: new_body,
+        block_type: block_type.clone(),
+    })
+}
+
+/// True when nothing in `blocks`, at any depth, is a call.
+fn calls_nothing(blocks: &[super::structurize::StructuredBlock]) -> bool {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr;
+    blocks.iter().all(|b| match b {
+        SB::Instruction(WasmInstr::Call(_) | WasmInstr::CallIndirect { .. }) => false,
+        SB::Block { body, .. } | SB::Loop { body, .. } => calls_nothing(body),
+        SB::IfElse {
+            then_body,
+            else_body,
+            ..
+        } => calls_nothing(then_body) && calls_nothing(else_body),
+        _ => true,
+    })
 }
 
 /// Does any branch inside `blocks` target `depth` or a label outside it,
@@ -31275,6 +31466,20 @@ fn is_param_tag_guard_composite(
 }
 
 /// Narrow I32Literal(0/1) to BoolLiteral when the function's return type is bool.
+/// A loop-body statement sequence whose end is reached: it does not end in
+/// a `break`, `continue`, `return` or panic.
+fn loop_stmts_reach_end(stmts: &[SorobanStmt]) -> bool {
+    !matches!(
+        stmts.last(),
+        Some(
+            SorobanStmt::Break
+                | SorobanStmt::Continue
+                | SorobanStmt::Return(_)
+                | SorobanStmt::Expr(SorobanExpr::Panic | SorobanExpr::PanicWithError(_))
+        )
+    )
+}
+
 fn narrow_to_bool(expr: SorobanExpr, return_type: &Option<ScSpecTypeDef>) -> SorobanExpr {
     if matches!(return_type, Some(ScSpecTypeDef::Bool)) {
         match &expr {
@@ -33502,6 +33707,206 @@ mod tests {
             ctx.frame_slots.borrow().get(&(0, 12)),
             Some(&StackVal::Param("b".to_string()))
         );
+    }
+
+    /// After an `if` in a loop body, a local holds what the arms that reach
+    /// the `if`'s end wrote (PR #141 review): `if c { continue } else { x = 7
+    /// }` leaves `x == 7`, and arms that write different values leave a hole.
+    #[test]
+    fn a_loop_if_keeps_the_writes_of_the_arms_that_reach_its_end() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let arms = |then_body: Vec<SB>, else_body: Vec<SB>| {
+            vec![
+                SB::Instruction(WI::LocalGet(0)),
+                SB::IfElse {
+                    block_type: BlockType::Empty,
+                    then_body,
+                    else_body,
+                },
+            ]
+        };
+        let set = |v: i32| {
+            vec![
+                SB::Instruction(WI::I32Const(v)),
+                SB::Instruction(WI::LocalSet(1)),
+            ]
+        };
+        let locals = vec![StackVal::Unknown, StackVal::I32(0)];
+
+        let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, locals.clone(), 0);
+        {
+            cov_mark::check!(loop_if_arm_locals_merged);
+            ctx.lift_structured_loop(&arms(vec![SB::Instruction(WI::Br(1))], set(7)));
+        }
+        assert_eq!(ctx.locals[1], StackVal::I32(7));
+
+        let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, locals.clone(), 0);
+        ctx.lift_structured_loop(&arms(set(7), set(8)));
+        assert_eq!(ctx.locals[1], StackVal::Unknown);
+
+        let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, locals.clone(), 0);
+        ctx.lift_structured_loop(&arms(set(7), vec![]));
+        assert_eq!(ctx.locals[1], StackVal::Unknown);
+
+        // `if c { x = 7; br_if 0 d; x = 0 } else { continue }`: the arm's end
+        // is reached with 7 (branch taken) or 0 (fall through) — a hole.
+        let mut then_body = set(7);
+        then_body.extend([
+            SB::Instruction(WI::LocalGet(0)),
+            SB::Instruction(WI::BrIf(0)),
+        ]);
+        then_body.extend(set(0));
+        let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, locals, 0);
+        {
+            cov_mark::check!(loop_arm_end_branch_locals_joined);
+            ctx.lift_structured_loop(&arms(then_body, vec![SB::Instruction(WI::Br(1))]));
+        }
+        assert_eq!(ctx.locals[1], StackVal::Unknown);
+    }
+
+    /// A call result an arm binds (`let var_1 = call()`) is out of scope after
+    /// the `if`: there `var_1` is the outer binding of the same local (PR #141
+    /// review). Local 1 reads a hole, even though it reads `var_1` before and
+    /// after; local 3, a copy of the outer binding no arm touched, keeps it.
+    #[test]
+    fn a_loop_if_arm_binding_is_not_read_after_the_if() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let call = StackVal::HostCallResult(Box::new(SorobanExpr::RawHostCall {
+            module: "l".into(),
+            function: "get_new".into(),
+            args: vec![],
+        }));
+        let locals = vec![
+            StackVal::Unknown,
+            StackVal::LetBinding(1),
+            call,
+            StackVal::LetBinding(1),
+        ];
+        let body = vec![
+            SB::Instruction(WI::LocalGet(0)),
+            SB::IfElse {
+                block_type: BlockType::Empty,
+                then_body: vec![
+                    SB::Instruction(WI::LocalGet(2)),
+                    SB::Instruction(WI::LocalSet(1)),
+                ],
+                else_body: vec![],
+            },
+        ];
+        let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, locals, 0);
+        {
+            cov_mark::check!(loop_if_arm_binding_out_of_scope);
+            ctx.lift_structured_loop(&body);
+        }
+        assert!(
+            matches!(&ctx.stmts[..], [SorobanStmt::If { then_body, .. }]
+                if matches!(&then_body[..], [SorobanStmt::Let { name, .. }] if name == "var_1")),
+            "{:?}",
+            ctx.stmts
+        );
+        assert_eq!(ctx.locals[1], StackVal::Unknown);
+        assert_eq!(ctx.locals[3], StackVal::LetBinding(1));
+    }
+
+    /// After an `if` whose arms leave a local different, with no variable to
+    /// hold it, the local is unknown: not the value from before the `if`.
+    #[test]
+    fn an_unjoined_branch_local_is_unknown_after_the_if() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let mut ctx = LiftContext::new(
+            &wasm,
+            &reg,
+            &[],
+            &rt,
+            vec![StackVal::Unknown, StackVal::I32(2)],
+            0,
+        );
+        {
+            cov_mark::check!(unphied_branch_local_unknown);
+            ctx.lift_structured(&[
+                SB::Instruction(WI::LocalGet(0)),
+                SB::IfElse {
+                    block_type: BlockType::Empty,
+                    then_body: vec![
+                        SB::Instruction(WI::I32Const(1)),
+                        SB::Instruction(WI::LocalSet(1)),
+                    ],
+                    else_body: vec![],
+                },
+            ]);
+        }
+        assert_eq!(ctx.locals[1], StackVal::Unknown);
+    }
+
+    /// `block (result t) { pre; if c { A; br 1 } rest }` lifts as `if c { A }
+    /// else { rest }`: `rest` is not run after `A`. Not where an arm calls.
+    #[test]
+    fn a_value_block_left_early_from_an_if_is_an_if_else() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::{BlockType, WasmInstr as WI, WasmType};
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let block = |rest: Vec<SB>| {
+            let mut body = vec![
+                SB::Instruction(WI::LocalGet(0)),
+                SB::IfElse {
+                    block_type: BlockType::Empty,
+                    then_body: vec![
+                        SB::Instruction(WI::I32Const(5)),
+                        SB::Instruction(WI::I32Const(1)),
+                        SB::Instruction(WI::LocalSet(1)),
+                        SB::Instruction(WI::Br(1)),
+                    ],
+                    else_body: vec![],
+                },
+            ];
+            body.extend(rest);
+            SB::Block {
+                block_type: BlockType::Value(WasmType::I32),
+                body,
+            }
+        };
+        let rest = vec![
+            SB::Instruction(WI::I32Const(9)),
+            SB::Instruction(WI::I32Const(3)),
+            SB::Instruction(WI::LocalSet(1)),
+        ];
+        let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![StackVal::Unknown; 2], 0);
+        {
+            cov_mark::check!(value_block_early_exit_made_if_else);
+            ctx.lift_structured(&[block(rest.clone())]);
+        }
+        // `5` or `9`, `1` or `3`: neither is the value.
+        assert_eq!(ctx.stack, vec![StackVal::Unknown]);
+        assert_eq!(ctx.locals[1], StackVal::Unknown);
+
+        let SB::Block { body, block_type } = block(rest.clone()) else {
+            unreachable!()
+        };
+        assert!(early_exit_value_block(&body, &block_type).is_some());
+        let mut calling = rest;
+        calling.insert(0, SB::Instruction(WI::Call(0)));
+        let SB::Block { body, block_type } = block(calling) else {
+            unreachable!()
+        };
+        assert!(early_exit_value_block(&body, &block_type).is_none());
+        let SB::Block { body, .. } = block(vec![SB::Instruction(WI::I32Const(9))]) else {
+            unreachable!()
+        };
+        assert!(early_exit_value_block(&body, &BlockType::Empty).is_none());
     }
 
     /// Inside a loop body's `if` arm, `br 1` returns to the loop header: a

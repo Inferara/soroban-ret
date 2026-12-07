@@ -7,6 +7,87 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — an `if` the lift cannot join leaves its locals unknown, not as they were before it (issue #80)
+
+After an `if` whose two arms leave a local with different values, the lift
+keeps a variable for the local only when one of the values is something
+it names (a parameter, a call's result, a comparison). For any other value
+it kept the local as it was before the `if`. fxdao-llp's pool getter starts
+its `Option` tag at `2` (no pool) and sets it to the pool's decoded flag
+where the pool exists. Every caller's `tag == 2` check read `2 == 2`, so
+the `PoolDoesntExist` guard was either dropped or folded into an
+unconditional panic. `withdraw` stopped there and lost the rest of its
+body, and blend-backstop wrote its `Backfill` flag on every path. The local
+is now unknown after such an `if`: the guards are honest holes, and
+`withdraw` keeps its deposit checks and its rewards transfer.
+
+Three smaller fixes come with it:
+
+- `r.is_ok() == 0`, which a `try_call` status test negated for a `br_if`
+  past the failure, is `!r.is_ok()`. `is_ok`/`is_err` are known to return
+  `bool`, like `contains_key`.
+- `if has(k) { get(k).unwrap() }` folds to `get(k).unwrap()` on the
+  assumption that a missing key traps. Where the next statement raises a
+  contract error, the missing path goes on to that check instead. The read
+  is no longer unwrapped there (fxdao-llp's `clone_pool`, aqua-amm's
+  `ok_or(ValueNotInitialized)` reads), so it cannot trap first.
+- `block (result t) { pre; if c { A; br 1 } rest }` is lifted as
+  `if c { A } else { rest }` when nothing in it calls and nothing else
+  branches. Lifted as written, the `br` was no exit and `rest` ran after
+  `A` on every path. fxdao-llp's `set_pool` now writes the pool under its
+  own asset rather than under a key read back from storage. soroswap's
+  `pair_for` returned an address built from the unsorted tokens; it is now a
+  hole.
+
+Four contracts change. The ratchet holds at 289, and equivalence is
+unchanged (0 divergences). Overall restoration does not change. Three
+contracts score lower because guards that were silently gone are now holes:
+fxdao-llp 88.7 → 87.4, soroswap-CAG5 86.8 → 86.3, blend-backstop 88.5 →
+88.4. `set_pool` still reads the stored pool unconditionally where the
+getter found none. Reading the getter's tag as `!has(key)` is what would
+fix that.
+
+### Fixed — a `block` in a loop body that returns to the loop header keeps the loop's labels (issue #139)
+
+Inside a loop body, a plain `block` is one more label for the branches in
+it. The loop lifter lifted the block as if its labels were the loop's own.
+band's relayer loops (`for r in relayers { remove(Relayer(r)) }`) jump
+back to the header from inside such a block, and they rendered as
+`loop { if .. { panic!() } break; ..remove(..); break }`. The per-element
+write sat behind the `break` and was unreachable, and in `add_relayers` it
+was keyed by the wrong slot (`DataKey::Admin`).
+
+A block that branches back to the loop header is now rewritten by the
+exact restructure pass into branch-free `if`s. A branch out of the block
+becomes a `br` that counts the labels from where it lands. The loop lifter
+takes the tree in the block's place. The rewrite is used only when the tree
+is flat, with no `block` or `loop` left in it, and only for blocks that
+continue the loop.
+
+Four contracts change: band (both relayer loops and `transfer_admin`), blend
+fixed and yieldblox (`new_auction` gains the bid map its sibling arm
+already had), and lightecho. lightecho's `remove_assets` was already wrong:
+a `return` in its loop body is dropped and the exit path's storage write is
+spliced in (issue #140). It used to render an unconditional
+`set("assets", Vec::new())` before the filter, and now renders only its
+reads. A loop-body `if` now passes on the local writes of the arms that
+reach its end, as one arm's value or the arms' common value, or as a hole
+where they differ. Before, it dropped them, so code after it read stale
+values. Overall restoration falls 88.5 → 88.4. band falls 84.8 → 83.4,
+since its loops are now visible with their holes. lightecho rises 93.9 → 94.2
+only because `remove_assets` lost code. Equivalence holds at 0 divergences.
+Corpus hard errors rise 286 → 289. band gains three `Option<Address>`
+mismatches where the loop's element read (`Vec::get`) is used as an
+`Address`, and loses one. lightecho's orphaned `Vec` binding can no longer
+be typed.
+
+A call result an arm binds (`let var_n = call()`) is out of scope after the
+`if`, where `var_n` names an outer binding of the same local. A local or
+frame slot an arm left reading such a binding is now a hole, as is the local
+the arm rebound. Blend's fixed and yieldblox pools read a map through such a
+binding (`map.set(..).len()`); those are holes now, and the ratchet falls
+289 → 283 (12 → 9 in each pool).
+
 ### Fixed — a wasm `loop` leaves at its end, and an `if` arm's branch back to its header continues (issue #136)
 
 A wasm `loop` repeats only when a branch returns to its label. When control
