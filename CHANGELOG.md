@@ -96,6 +96,22 @@ comet rises by one `E0282` because more of its body is lifted. Overall
 restoration falls 88.0 → 87.8, because wrong values became holes in fxdao,
 band, comet, blend and reflector. Equivalence holds at 0 divergences.
 
+A loop of only control flow, `loop { if c { continue } break }`, was deleted
+as unobservable. Deleting it also deleted the chance that it never ends, so
+a function that hangs or runs out of budget there rendered as one that goes
+on. Such a loop is now dropped only where the wasm proves it counts: a local
+stepped by a constant every pass and tested by the loop's branch (the
+compiler's copy, fill and power loops). Others stay as loops, among them
+character walks, symbol encoding and a Euclid step in aqua, fxdao, phoenix,
+reflector and blend-backstop. Overall restoration falls 88.5 → 88.2.
+
+blend-fixed-pool's and blend-yieldblox-pool's `flash_loan` lifted a counted
+decode loop followed by an unconditional `panic!()` that cut the rest of the
+body. Dropping the proven loop when it is lifted removes that panic, and the
+body after it is recovered: the `Positions` read and its TTL extension. Its
+unannotated `Map::new` adds one `E0283` in each, so corpus hard errors go
+284 → 286. Equivalence holds at 0 divergences.
+
 ### Fixed — a `try_*` call's status test is `.is_err()` (issue #80)
 
 The SDK's `try_*` helper for a contract call (a token's `try_transfer`)

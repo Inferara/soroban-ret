@@ -700,7 +700,14 @@ use std::process::Command;
 /// code: `.set` / `.get` on lost receivers (`()`, `Symbol`), the pre-existing
 /// lost-map class of issue #34. soroban-domains 30→28. Equivalence holds at 0
 /// divergences.
-const ERROR_CEILING: u32 = 284;
+/// → 286 (issue #80 review: a pure-control loop with a `continue` is dropped
+/// only where the wasm proves it counts to its test, so an unproven one stays.
+/// Blend's `flash_loan` (fixed and yieldblox pools) lifted a counted decode
+/// loop followed by an unconditional `panic!()` that cut the rest of the body.
+/// Dropping the proven loop at lift time removes that fabricated trap, and the
+/// recovered body's unannotated `Map::new` is the pre-existing E0283 class:
+/// +2, a deliberate honesty rise).
+const ERROR_CEILING: u32 = 286;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
