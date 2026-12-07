@@ -4198,3 +4198,29 @@ fn a_result_tuple_is_returned_as_a_tuple() {
         assert!(!body.contains("Ok(vec!["), "{body}");
     }
 }
+
+/// soroswap's library math (`quote`, `get_amount_out`, `get_amount_in`) and
+/// the router's copies of it return a validation error (`InsufficientAmount`
+/// for `amount <= 0`, `InsufficientLiquidity` for an empty reserve, ...) as
+/// well as the value. Their `Result` reaches the SDK encoder through an
+/// output pointer whose discriminant the lift loses, so the value alone is
+/// not what they return: a hole, never `Ok(<formula>)` (issue #80).
+#[test]
+fn a_result_whose_err_arm_is_lost_is_not_read_as_ok() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/soroswap-CAG5LRYQ.wasm"
+    ))
+    .expect("soroswap should decompile");
+    for sig in [
+        "pub fn quote(",
+        "pub fn get_amount_out(",
+        "pub fn get_amount_in(",
+        "pub fn router_quote(",
+        "pub fn router_get_amount_out(",
+        "pub fn router_get_amount_in(",
+    ] {
+        let body = body_after(&src, sig);
+        assert!(!body.contains("Ok("), "{sig}: {body}");
+        assert!(body.contains("todo!("), "{sig}: {body}");
+    }
+}

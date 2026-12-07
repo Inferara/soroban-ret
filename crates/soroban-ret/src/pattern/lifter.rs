@@ -3454,9 +3454,8 @@ impl<'a> LiftContext<'a> {
         // write `{lo@0, hi@8}`; checked `Result<i128,E>` helpers write `{lo@8, hi@16}`
         // with the success/Err discriminant at `+0`. The discriminant slot is left
         // unmodeled (Unknown) on purpose — its success polarity is inconsistent
-        // across helpers (some write `0` on Ok, some `1`); an Unknown branch
-        // condition is resolved by `fold_checked_result_branch` selecting the
-        // value-producing arm, so we recover the value without guessing the polarity.
+        // across helpers (some write `0` on Ok, some `1`), so the value is
+        // recovered without guessing which arm the caller takes.
         for (i, arg) in args.iter().enumerate() {
             if Some(i) == intr.overflow_flag_arg {
                 continue;
@@ -3641,6 +3640,74 @@ impl<'a> LiftContext<'a> {
             }
         }
         Some(true)
+    }
+
+    /// The SDK's `Result<i128, E>` `IntoVal`
+    /// ([`SdkHelper::ResultI128Encode`], known by exact shape) is the `Ok`
+    /// value or the `Err` code, by the discriminant the `Result` holds.
+    /// Walked, the `Err` arm leaves by a `br` the walk drops, and the
+    /// result was always the `Ok` value: soroswap's `quote` returned
+    /// `amount_a * reserve_b / reserve_a` where the library returns
+    /// `InsufficientAmount` for `amount_a <= 0` (issue #80). The result is
+    /// the `Ok` value only when the discriminant is a proven `0` and the
+    /// value's limbs are proven; otherwise it is unknown.
+    fn try_lower_result_encode(
+        &mut self,
+        target_idx: u32,
+        args: &[StackVal],
+        num_results: usize,
+    ) -> Option<bool> {
+        if num_results != 1
+            || sdk_helper_kind(self.wasm_module, target_idx)? != SdkHelper::ResultI128Encode
+        {
+            return None;
+        }
+        let [StackVal::FrameSlot(id, at), _, _] = args else {
+            return None;
+        };
+        let ok = at.is_static()
+            && self.slot_scalar(*id, at.base) == Some(0)
+            && [8, 16]
+                .iter()
+                .all(|o| !self.slot_join_tainted(*id, at.base + o));
+        match ok
+            .then(|| self.recover_clean_i128(*id, at.base, 8, 16))
+            .flatten()
+        {
+            Some(v) => {
+                cov_mark::hit!(result_encode_ok);
+                self.stack.push(StackVal::HostCallResult(Box::new(v)));
+            }
+            None => {
+                cov_mark::hit!(result_encode_unknown);
+                self.stack.push(StackVal::Unknown);
+            }
+        }
+        Some(true)
+    }
+
+    /// The constant a frame slot holds, when it holds one on every path
+    /// (see [`Self::slot_join_tainted`]).
+    fn slot_scalar(&self, id: u32, off: i32) -> Option<i64> {
+        if self.slot_join_tainted(id, off) {
+            return None;
+        }
+        match self.frame_slots.borrow().get(&(id, off))? {
+            StackVal::I32(v) => Some(*v as i64),
+            StackVal::I64(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// Whether a frame slot still holds the value one `if` arm or one loop
+    /// iteration left there ([`SlotTaint`]): a path that reaches here may
+    /// not have written it. A generic load reads such a value as unknown.
+    fn slot_join_tainted(&self, id: u32, off: i32) -> bool {
+        let slots = self.frame_slots.borrow();
+        self.slot_taints
+            .borrow()
+            .get(&(id, off))
+            .is_some_and(|t| slots.get(&(id, off)) == Some(&t.val))
     }
 
     /// `Symbol::new(&env, "name")` lowered as `call f(str_ptr, str_len) ->
@@ -6279,7 +6346,14 @@ impl<'a> LiftContext<'a> {
                     // LetBinding from the i128 decode. Resolve it to the original Param
                     // so the output shows `if amount < 0` rather than an unbound local.
                     let did_inline = did_key_construct
-                        || if let Some(check_local) =
+                        || if let Some(handled) =
+                            self.try_lower_result_encode(*target_idx, &args, num_results)
+                        {
+                            // The SDK's `Result<i128, E>` `IntoVal`, known by
+                            // exact shape: the arm its discriminant selects,
+                            // or unknown (issue #80).
+                            handled
+                        } else if let Some(check_local) =
                             detect_sign_check_function(self.wasm_module, *target_idx)
                         {
                             if let Some(checked_arg) = args.get(check_local as usize) {
@@ -7773,19 +7847,12 @@ impl<'a> LiftContext<'a> {
                                     && !result_defs.as_ref().is_some_and(|(_, nested)| *nested)
                                     && stmts_are_pure_arith_husks(&inlined_stmts);
                                 if dropped_husks {
-                                    // For the checked `Result<i128,E>` layout, seed the
-                                    // output discriminant `Ok(0)` so the consuming
-                                    // `Result::unwrap` (e.g. Soroswap's `call 98`) folds
-                                    // to its value-producing arm instead of emitting the
-                                    // Err husk. The composite writes `0` on success, which
-                                    // matches the unwrap's `if disc != 0 { Err }` guard.
-                                    if let (Some((id, base)), Some((8, _))) =
-                                        (output_frame_slot, result_layout)
-                                    {
-                                        self.frame_slots
-                                            .borrow_mut()
-                                            .insert((id, base), StackVal::I64(0));
-                                    }
+                                    // The checked `Result<i128,E>` layout's
+                                    // discriminant is left as the walk found
+                                    // it. Seeding it `Ok(0)` read every
+                                    // validation `Err` the helper returns as
+                                    // the value (issue #80: soroswap's
+                                    // `quote` for `amount_a <= 0`).
                                     // A binding the result slots read is the value
                                     // itself, not a husk: the read it names happened
                                     // inside the helper, and dropping it would leave
@@ -17921,6 +17988,13 @@ enum SdkHelper {
     /// (arithmetic), tag 69 the host's two halves, else an error;
     /// `out = [disc, lo, hi]`.
     I128Decode,
+    /// `(r, err, base) -> Val`: `Result<i128, E>`'s `IntoVal`, `r` the
+    /// `Result` as `[disc: u32, code: u32, lo@8, hi@16]`. `disc != 0` is
+    /// `Err`: the contract error `((code - base) << 32) + err` (an `E`
+    /// whose first code is `base`, encoded as `err = base << 32 | 3`).
+    /// Otherwise `Ok`: the `i128` `hi:lo` as [`SdkHelper::I128Encode`]
+    /// makes it.
+    ResultI128Encode,
 }
 
 /// No known SDK helper shape has a longer body (see [`sdk_helper_kind`]).
@@ -17932,6 +18006,8 @@ const SDK_U64_TRY_FROM_VAL_SHAPE: &str =
     include_str!("known_shapes/soroban_sdk_u64_try_from_val.txt");
 const SDK_I128_TRY_FROM_VAL_SHAPE: &str =
     include_str!("known_shapes/soroban_sdk_i128_try_from_val.txt");
+const SDK_RESULT_I128_INTO_VAL_SHAPE: &str =
+    include_str!("known_shapes/soroban_sdk_result_i128_into_val.txt");
 
 /// Which SDK value conversion `func_idx` is, by its exact compiled shape
 /// (see [`sdk_helper_shape`]): identical code, not similar behaviour. The
@@ -17948,7 +18024,9 @@ fn sdk_helper_kind(module: &WasmModule, func_idx: u32) -> Option<SdkHelper> {
     let ft = module.get_func_type(func_idx)?;
     let signature_fits = matches!(
         (ft.params.as_slice(), ft.results.as_slice()),
-        ([WT::I64, WT::I64], [WT::I64]) | ([WT::I32, WT::I64], [])
+        ([WT::I64, WT::I64], [WT::I64])
+            | ([WT::I32, WT::I64], [])
+            | ([WT::I32, WT::I64, WT::I32], [WT::I64])
     );
     if !signature_fits || module.get_function(func_idx)?.body.len() > SDK_HELPER_MAX_BODY {
         return None;
@@ -17963,6 +18041,8 @@ fn sdk_helper_kind(module: &WasmModule, func_idx: u32) -> Option<SdkHelper> {
         Some(SdkHelper::U64Decode)
     } else if is(SDK_I128_TRY_FROM_VAL_SHAPE) {
         Some(SdkHelper::I128Decode)
+    } else if is(SDK_RESULT_I128_INTO_VAL_SHAPE) {
+        Some(SdkHelper::ResultI128Encode)
     } else {
         None
     }
@@ -21037,7 +21117,7 @@ impl DkEval<'_> {
         }
         match kind {
             // Not modeled here: interpreted as before it was known.
-            SdkHelper::I128Encode => None,
+            SdkHelper::I128Encode | SdkHelper::ResultI128Encode => None,
             SdkHelper::U128Encode => {
                 let (DkVal::Sym(lo), DkVal::Sym(hi)) = (&stack[n - 2], &stack[n - 1]) else {
                     return None;

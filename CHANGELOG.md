@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a `Result` whose `Err` arm the lift loses is not read as `Ok` (issue #80)
+
+soroswap's library math (`quote`, `get_amount_out`, `get_amount_in`) and the
+router's copies of it return a validation error as well as a value:
+`InsufficientAmount` for `amount_a <= 0`, `InsufficientLiquidity` for an
+empty reserve, and so on. All six rendered as just the formula, for example
+`Ok(amount_a * reserve_b / reserve_a)`, with no `todo!()` anywhere. The
+helper writes its `Result` through an output pointer and the SDK's
+`Result<i128, E>` `IntoVal` encodes it. The walk dropped the encoder's `Err`
+branch, and the husk drop after the checked i128 helper seeded the
+discriminant as `Ok`. The encoder is now a known SDK shape: it is the `Ok`
+value only under a proven `0` discriminant, and otherwise unknown. The seed
+is gone. The six functions are holes until the out-pointer join (#149) can
+recover their guards. soroswap's restoration falls from 79.1% to 49.1%
+(overall 87.9% to 86.7%): the formulas were being scored as restored.
+
 ### Fixed — a `Result` of a tuple returns a tuple (issue #73)
 
 A contract returns a tuple as a `Vec` of its elements, and the decompiler
