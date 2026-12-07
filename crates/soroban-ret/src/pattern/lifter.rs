@@ -4522,7 +4522,8 @@ impl<'a> LiftContext<'a> {
     }
 
     /// The key an `(i32) -> i64` key constructor builds for a constant
-    /// variant index, by running its bytecode ([`DkEval`]): the name comes
+    /// variant index, by running its bytecode and the symbol builders it calls
+    /// ([`DkEval`], [`DkLimits::SYMBOL`]): the name comes
     /// from the data section through the arm the index selects. Matching the
     /// index against a spec union's variant list is a guess when the
     /// constructor's enum is not in the spec: aqua-amm's access-control
@@ -4550,7 +4551,10 @@ impl<'a> LiftContext<'a> {
             sp: DkVal::StackPtr(0),
             steps: 0,
             gap_zero: None,
-            limits: DkLimits::STANDARD,
+            // The symbol builders it calls are executed, not summarized from
+            // the `(ptr, len)` they are given: a builder may build a symbol
+            // of other bytes than those (a substring, a prefix).
+            limits: DkLimits::SYMBOL,
             proto: None,
         };
         let result = ev.eval_call(target_idx, vec![DkVal::I32(variant)], 0)??;
