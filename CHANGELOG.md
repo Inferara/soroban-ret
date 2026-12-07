@@ -33,9 +33,12 @@ fix it:
   slot is `select(c, then, else)` if `c` reads the same anywhere, and
   unknown otherwise. It used to keep the else arm's value, a guess on the
   then path. This includes a then arm that stores the slot's starting value
-  back, which counted as no write. A slot only the else arm writes keeps the
-  else value: its reads are the ones the else path guards (a payload read
-  where its decode succeeded).
+  back, which counted as no write. An arm that leaves its value on only
+  some of its paths (a store in a nested one-armed `if` or a loop, which
+  still carries that write's taint when the arm ends) makes the slot
+  unknown, even where the two values agree. A slot only the else arm writes
+  keeps the else value: its reads are the ones the else path guards (a
+  payload read where its decode succeeded).
 - The SDK's `Ord` for objects returns `select(r < 0, -1, r != 0)` of
   `r = obj_cmp(a, b)`. That byte is now kept as a value, and its tests
   against `255` and `0` read as `r < 0` and `r == 0`. `obj_cmp` of values
@@ -55,7 +58,7 @@ next statement, past nothing but call-free traps, still has the call
 folded into it.
 
 Four contracts change (soroswap ×2, aqua-amm, blend-backstop). Ratchet
-269 → 267 (aqua-amm 44 → 42); equivalence 0 divergences, holes unchanged.
+271 → 269 (aqua-amm 44 → 42); equivalence 0 divergences, holes unchanged.
 Restoration 88.7 → 88.4: the soroswap router 86.3 → 79.1 and factory
 86.1 → 85.5, holes where the token order was wrong.
 

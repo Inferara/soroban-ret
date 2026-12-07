@@ -1937,6 +1937,33 @@ impl<'a> LiftContext<'a> {
     /// taint in `store_frame_slot`, and the value-equality check at the load
     /// shields recognizer-adopted values. Net no-op rewrites (final value ==
     /// pre-loop value, e.g. save/restore) are dropped as sound.
+    /// What an `if` arm left in every slot it wrote at this inline depth,
+    /// read off the write log segment `from..to` as the arm ends, a re-store
+    /// of the slot's starting value included. The flag says the arm leaves
+    /// that value on all of its paths: false where the value still carries a
+    /// taint, i.e. a nested one-armed `if` or a loop wrote it and no later
+    /// store in the arm replaced it.
+    fn arm_slot_finals(&self, from: usize, to: usize) -> Vec<((u32, i32), StackVal, bool)> {
+        let log = self.slot_write_log.borrow();
+        let mut out: Vec<((u32, i32), StackVal)> = Vec::new();
+        for w in &log[from..to] {
+            if w.depth != self.inline_depth {
+                continue;
+            }
+            match out.iter_mut().find(|(k, _)| *k == w.key) {
+                Some((_, last)) => *last = w.new.clone(),
+                None => out.push((w.key, w.new.clone())),
+            }
+        }
+        let taints = self.slot_taints.borrow();
+        out.into_iter()
+            .map(|(k, v)| {
+                let sure = !taints.get(&k).is_some_and(|t| t.val == v);
+                (k, v, sure)
+            })
+            .collect()
+    }
+
     fn taint_loop_variant_slots(&self, pre_wpos: usize) {
         // Census probe: report body reads that a LATER body store overwrites
         // (back-edge use-before-def — the sim gave iteration-1 code the
@@ -10635,6 +10662,13 @@ impl<'a> LiftContext<'a> {
 
                     let then_slots = DBG_SLOTJOIN.then(|| self.frame_slots.borrow().clone());
 
+                    // What the then arm left in every slot it wrote, read as
+                    // the arm ends: a value a nested one-armed `if` or a loop
+                    // left carries that write's taint, and is what the arm
+                    // leaves only on some of its paths.
+                    let else_wpos = self.slot_write_log.borrow().len();
+                    let then_finals = self.arm_slot_finals(pre_wpos, else_wpos);
+
                     // Collapse the then segment of the write log to per-key
                     // `(pre_if_value, final_then_value)`: the FIRST entry's
                     // recorded previous value is what the slot held before the
@@ -10684,9 +10718,8 @@ impl<'a> LiftContext<'a> {
                         }
                     }
 
-                    // Write-log position before the else arm: the then
-                    // segment is `pre_wpos..else_wpos`.
-                    let else_wpos = self.slot_write_log.borrow().len();
+                    // The then segment of the write log is
+                    // `pre_wpos..else_wpos`.
 
                     // Lift else branch with child context
                     let mut else_ctx = self.child_context();
@@ -10699,6 +10732,9 @@ impl<'a> LiftContext<'a> {
                         &else_ctx,
                         &mut else_stmts,
                     );
+
+                    let else_end = self.slot_write_log.borrow().len();
+                    let else_finals = self.arm_slot_finals(else_wpos, else_end);
 
                     // Reclassify surviving `CrossArm` taints at the join. A
                     // taint an else-arm store already cleared stays cleared
@@ -10785,44 +10821,34 @@ impl<'a> LiftContext<'a> {
                             else_stmts.iter().any(is_terminator_stmt)
                         };
                         if !tt && !et {
-                            // What each arm left in every slot it wrote, a
-                            // re-store of the slot's starting value included:
-                            // `then_writes` drops those as no-ops, but an else
-                            // write over one still leaves two values.
-                            let arm_finals = |from: usize, to: usize| {
-                                let log = self.slot_write_log.borrow();
-                                let mut out: Vec<((u32, i32), StackVal)> = Vec::new();
-                                for w in &log[from..to] {
-                                    if w.depth != self.inline_depth {
-                                        continue;
-                                    }
-                                    match out.iter_mut().find(|(k, _)| *k == w.key) {
-                                        Some((_, last)) => *last = w.new.clone(),
-                                        None => out.push((w.key, w.new.clone())),
-                                    }
-                                }
-                                out
-                            };
-                            let then_finals = arm_finals(pre_wpos, else_wpos);
-                            let end = self.slot_write_log.borrow().len();
-                            let else_finals = arm_finals(else_wpos, end);
                             // A slot only the else arm wrote stays as it is:
                             // its reads are the ones the else path guards
                             // (a decoded payload read where the decode
                             // succeeded), like the then-only writes the join
                             // taint already covers.
                             let mut slots = self.frame_slots.borrow_mut();
-                            for (k, tv) in &then_finals {
-                                if !else_finals.iter().any(|(e, _)| e == k) {
+                            for (k, tv, then_sure) in &then_finals {
+                                let Some((_, _, else_sure)) =
+                                    else_finals.iter().find(|(e, _, _)| e == k)
+                                else {
                                     continue;
-                                }
+                                };
                                 let Some(ev) = slots.get(k).cloned() else {
                                     continue;
                                 };
-                                if ev == *tv {
+                                // An arm that left its value on only some of
+                                // its paths leaves the slot unknown, even
+                                // where the two values agree: on its other
+                                // paths the slot still holds what it held
+                                // before the `if`.
+                                let sure = *then_sure && *else_sure;
+                                if sure && ev == *tv {
                                     continue;
                                 }
-                                let v = if is_pure_condition(&cond_val) {
+                                let v = if !sure {
+                                    cov_mark::hit!(uncertain_arm_slot_join_unknown);
+                                    StackVal::Unknown
+                                } else if is_pure_condition(&cond_val) {
                                     cov_mark::hit!(divergent_slot_join_selected);
                                     StackVal::Select {
                                         cond: Box::new(cond_val.clone()),
@@ -39885,6 +39911,34 @@ mod tests {
                         local.get 1 i64.const 99 i64.store offset=8
                     end
                     local.get 1 i64.load offset=8)
+                (func (;8;) (param i64) (result i64)
+                    (local i32)
+                    global.get 0 i32.const 16 i32.sub local.tee 1 drop
+                    local.get 0 i64.const 7 i64.lt_u
+                    if
+                        local.get 0 i64.const 3 i64.lt_u
+                        if
+                            local.get 1 i64.const 42 i64.store offset=8
+                        end
+                        nop
+                    else
+                        local.get 1 i64.const 99 i64.store offset=8
+                    end
+                    local.get 1 i64.load offset=8)
+                (func (;9;) (param i64) (result i64)
+                    (local i32)
+                    global.get 0 i32.const 16 i32.sub local.tee 1 drop
+                    local.get 0 i64.const 7 i64.lt_u
+                    if
+                        local.get 0 i64.const 3 i64.lt_u
+                        if
+                            local.get 1 i64.const 42 i64.store offset=8
+                        end
+                        local.get 1 i64.const 5 i64.store offset=8
+                    else
+                        local.get 1 i64.const 99 i64.store offset=8
+                    end
+                    local.get 1 i64.load offset=8)
             )"#,
         )
         .expect("wat parses");
@@ -40296,6 +40350,25 @@ mod tests {
             "got {v:?}"
         );
         assert_eq!(join_poison_result(7), StackVal::Unknown);
+    }
+
+    /// The then arm writes the slot only inside a nested one-armed `if`, so
+    /// it leaves `42` on some of its paths and the slot's earlier value on
+    /// the rest: the join is unknown, not `select(c, 42, 99)`. A store after the
+    /// nested `if` is what the arm leaves on every path, and joins.
+    #[test]
+    fn a_nested_conditional_store_is_not_an_arm_value() {
+        let param = StackVal::Param("x".into());
+        {
+            cov_mark::check!(uncertain_arm_slot_join_unknown);
+            assert_eq!(join_poison_result_with(8, param.clone()), StackVal::Unknown);
+        }
+        let v = join_poison_result_with(9, param);
+        assert!(
+            matches!(&v, StackVal::Select { then_val, else_val, .. }
+                if **then_val == StackVal::I64(5) && **else_val == StackVal::I64(99)),
+            "got {v:?}"
+        );
     }
 
     /// The SDK's `Ord` for objects returns `select(r < 0, -1, r != 0)` of
