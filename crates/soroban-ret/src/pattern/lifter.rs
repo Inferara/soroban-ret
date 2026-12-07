@@ -25403,6 +25403,13 @@ fn detect_tryfromval_decode_helper(
 /// `val` is local 1 read before any write to it; a host result is a local
 /// set from `local.get 1; call <import>` with nothing but straight-line
 /// code between the set and the store's read.
+///
+/// A small-form limb is the number only on the small-value path, so it must
+/// be stored in the same straight-line run as the small form of the other
+/// limb, and with no host limb (Greptile P1 on PR #143: an object path
+/// storing the host's low limb and a `0` high limb would pass as the
+/// unsigned small form's high half). A host limb stands alone: the host's
+/// conversion traps on anything but an object.
 fn packed_limbs_proven(
     module: &WasmModule,
     func: &crate::wasm::ir::WasmFunction,
@@ -25463,7 +25470,20 @@ fn packed_limbs_proven(
         };
         shift_ok && k >= 2 && matches!(body[k - 1], W::I64Const(c) if c == n) && param_at(k - 2)
     };
+    #[derive(PartialEq)]
+    enum Limb {
+        Small,
+        Host,
+        Error,
+    }
+    // Each limb store: its straight-line run (the number of control
+    // instructions before it), its offset and its kind.
+    let mut limbs: Vec<(usize, u32, Limb)> = Vec::new();
+    let mut run = 0;
     for (pos, ins) in body.iter().enumerate() {
+        if is_control(ins) {
+            run += 1;
+        }
         let W::I64Store(o) = ins else { continue };
         let Some((0, k)) = address_operand(module, body, pos, 1) else {
             return false;
@@ -25477,32 +25497,31 @@ fn packed_limbs_proven(
         let Some(v) = operand_producer(module, body, pos, 0) else {
             return false;
         };
-        let ok = match off {
-            8 => {
-                host_limb(v, lo_name)
-                    || shifted_param(v, 8)
-                    || matches!(body[v], W::I64Const(c) if c & 0xFF == 3)
-            }
-            16 => {
-                host_limb(v, hi_name)
-                    || if signed {
-                        shifted_param(v, 63)
-                    } else {
-                        matches!(body[v], W::I64Const(0))
-                    }
-            }
-            _ => false,
+        let kind = match off {
+            8 if host_limb(v, lo_name) => Limb::Host,
+            8 if shifted_param(v, 8) => Limb::Small,
+            8 if matches!(body[v], W::I64Const(c) if c & 0xFF == 3) => Limb::Error,
+            16 if host_limb(v, hi_name) => Limb::Host,
+            16 if signed && shifted_param(v, 63) => Limb::Small,
+            16 if !signed && matches!(body[v], W::I64Const(0)) => Limb::Small,
+            _ => return false,
         };
-        if !ok {
-            return false;
-        }
+        limbs.push((run, off, kind));
     }
-    true
+    limbs.iter().all(|(run, off, kind)| {
+        let in_run = |o: u32, k: Limb| limbs.iter().any(|l| l.0 == *run && l.1 == o && l.2 == k);
+        match kind {
+            Limb::Small => in_run(24 - off, Limb::Small) && !in_run(24 - off, Limb::Host),
+            Limb::Host => !in_run(24 - off, Limb::Small),
+            Limb::Error => true,
+        }
+    })
 }
 
 /// The effective offset from the helper's out pointer (local 0) of every
 /// `i64.store` in `func`, or `None` when any store's address is not
-/// `local 0 [+ k]`, local 0 is ever written, or the body has an `i32` store.
+/// `local 0 [+ k]`, local 0 is ever written, or the body has an `i32` store
+/// or a narrow `i64` store.
 fn effective_i64_store_offsets(
     module: &WasmModule,
     func: &crate::wasm::ir::WasmFunction,
@@ -25512,7 +25531,16 @@ fn effective_i64_store_offsets(
     if body.iter().any(|i| {
         matches!(
             i,
-            W::LocalSet(0) | W::LocalTee(0) | W::I32Store(_) | W::I32Store8(_) | W::I32Store16(_)
+            W::LocalSet(0)
+                | W::LocalTee(0)
+                | W::I32Store(_)
+                | W::I32Store8(_)
+                | W::I32Store16(_)
+                // A narrow store would change part of a limb after it is
+                // written (Greptile P1 on PR #143).
+                | W::I64Store8(_)
+                | W::I64Store16(_)
+                | W::I64Store32(_)
         )
     }) {
         return None;
@@ -36734,6 +36762,60 @@ mod tests {
             detect_tryfromval_decode_helper(&wrong, 3),
             None,
             "an altered limb"
+        );
+        // Greptile P1s on PR #143: a narrow store over a stored limb; and the
+        // unsigned form, whose object path stores `0` for the high limb
+        // where only its small path may.
+        let narrow = decoder(16).replace(
+            "local.get 0 local.get 1 i64.store offset=8\n",
+            "local.get 0 local.get 1 i64.store offset=8\n\
+             local.get 0 i64.const 0 i64.store8 offset=8\n",
+        );
+        assert_ne!(narrow, decoder(16));
+        let unsigned = decoder(16)
+            .replace(
+                "local.get 1 i64.const 63 i64.shr_s i64.store",
+                "i64.const 0 i64.store",
+            )
+            .replace("i64.const 8 i64.shr_s", "i64.const 8 i64.shr_u")
+            .replace("i32.const 69 i32.ne", "i32.const 68 i32.ne")
+            .replace("i32.const 11 i32.eq", "i32.const 10 i32.eq");
+        let zero_high = unsigned.replace(
+            "i32.const 16 i32.add local.get 3 i64.store",
+            "i32.const 16 i32.add i64.const 0 i64.store",
+        );
+        assert_ne!(zero_high, unsigned);
+        let narrow = wat::parse_str(format!(
+            r#"(module
+                (import "i" "7" (func (param i64) (result i64)))
+                (import "i" "8" (func (param i64) (result i64)))
+                {narrow}
+            )"#
+        ))
+        .expect("wat parses");
+        let narrow = WasmModule::parse(&narrow).expect("module parses");
+        assert_eq!(
+            detect_tryfromval_decode_helper(&narrow, 2),
+            None,
+            "a narrow store"
+        );
+        let unsigned = wat::parse_str(format!(
+            r#"(module
+                (import "i" "4" (func (param i64) (result i64)))
+                (import "i" "5" (func (param i64) (result i64)))
+                {unsigned} {zero_high}
+            )"#
+        ))
+        .expect("wat parses");
+        let unsigned = WasmModule::parse(&unsigned).expect("module parses");
+        assert_eq!(
+            detect_tryfromval_decode_helper(&unsigned, 2),
+            Some(DecodeHelperClass::U128Packed)
+        );
+        assert_eq!(
+            detect_tryfromval_decode_helper(&unsigned, 3),
+            None,
+            "a zero high limb on the object path"
         );
         {
             cov_mark::check!(decode_failure_branches_to_trap);
