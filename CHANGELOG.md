@@ -7,6 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a sorted pair is not read unsorted; a call is not run twice for its value (issue #80)
+
+soroswap sorts a token pair through a helper that writes the pair one way
+where `token_a < token_b` and the other way where not:
+
+```
+block
+  if a > b { out.0 = b; out.1 = a; br 1 }
+  out.0 = a; out.1 = b
+end
+```
+
+The `br` out of a block with no value was dropped, so the second pair of
+writes ran on every path. Every reader saw the tokens in the order they
+were given: `sort_tokens` returned them unsorted, the router derived each
+pair's address from an unsorted salt, and the factory created pairs and
+published `NewPairEvent`s with `token_0`/`token_1` as given. Three changes
+fix it:
+
+- A block with no value left early from an `if` (`block { pre; if c { A;
+  br 1 } rest }`) is lifted as `if c { A } else { rest }`, as a block with
+  a value already was.
+- When both arms of an `if` write a frame slot and both fall through, the
+  slot is `select(c, then, else)` if `c` reads the same anywhere, and
+  unknown otherwise. It used to keep the else arm's value, a guess on the
+  then path.
+- The SDK's `Ord` for objects returns `select(r < 0, -1, r != 0)` of
+  `r = obj_cmp(a, b)`. That byte is now kept as a value, and its tests
+  against `255` and `0` read as `r < 0` and `r == 0`. `obj_cmp` of values
+  that read the same anywhere reads the same anywhere, like a comparison.
+
+The sorted pair is valid only where the tokens differ. A later read on the
+non-error path does not know that yet, so it is a hole (`sort_tokens` is
+`Ok(vec![todo!(), todo!()])`), not the wrong order.
+
+A call with a hole in its arguments is not given a name, since the hole
+may stand for different calls. Its later copies were left as written, so
+each one rendered as a second run of the call: aqua-amm invoked `deposit`
+again in its own result test, and soroswap's factory ran the new pair's
+`initialize` twice. Every copy reads a call that already ran (each run is
+a statement of its own), so the copies are now holes. A single use in the
+next statement, past nothing but call-free traps, still has the call
+folded into it.
+
+Four contracts change (soroswap ×2, aqua-amm, blend-backstop). Ratchet
+269 → 267 (aqua-amm 44 → 42); equivalence 0 divergences, holes unchanged.
+Restoration 88.7 → 88.4: the soroswap router 86.3 → 79.1 and factory
+86.1 → 85.5, holes where the token order was wrong.
+
 ### Fixed — ybx-claim compiles: `refund` returns the balance it moved (issue #73)
 
 `refund` read as "always panic with `DeadlineError`". Three things were

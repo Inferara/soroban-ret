@@ -8310,6 +8310,14 @@ impl<'a> LiftContext<'a> {
                     // writes exactly 0 or 1 there (issue #73, reflector's
                     // `decimals`).
                     (_, Some(1)) if is_option_getter_disc(&a) => self.stack.push(a),
+                    // The low byte of `select(c, k, b)` with `b` a 0/1 test:
+                    // the SDK's `Ordering` byte from `obj_cmp`
+                    // (`select(-1, r != 0, r < 0) & 255`). `b` is its own
+                    // low byte.
+                    (_, Some(m)) if let Some(v) = mask_bool_select(&a, m) => {
+                        cov_mark::hit!(select_byte_masked);
+                        self.stack.push(v);
+                    }
                     _ => self.stack.push(StackVal::Unknown),
                 }
             }
@@ -9531,13 +9539,14 @@ impl<'a> LiftContext<'a> {
                         break;
                     }
 
-                    // `block (result t) { pre; if c { A; br 1 } rest }` is
-                    // `block (result t) { pre; if c (result t) { A } else
-                    // { rest } }`. Lifted as it stands, the `br` is no exit
-                    // and `rest` runs after `A` on every path (fxdao-llp's
-                    // `set_pool` read the stored pool where its getter found
-                    // none). Only with no other branch in `pre`, `A` or
-                    // `rest`, so nothing else needs relabelling.
+                    // `block (result t) { pre; if c { A; br 1 } rest }` (or
+                    // the same block with no value) is `block (result t)
+                    // { pre; if c (result t) { A } else { rest } }`. Lifted
+                    // as it stands, the `br` is no exit and `rest` runs after
+                    // `A` on every path (fxdao-llp's `set_pool` read the
+                    // stored pool where its getter found none). Only with no
+                    // other branch in `pre`, `A` or `rest`, so nothing else
+                    // needs relabelling.
                     if let Some(rewritten) = early_exit_value_block(body, block_type) {
                         cov_mark::hit!(value_block_early_exit_made_if_else);
                         self.lift_structured(std::slice::from_ref(&rewritten));
@@ -10728,6 +10737,66 @@ impl<'a> LiftContext<'a> {
                             }
                         }
                         drop(post);
+                    }
+
+                    // Both arms fall through and wrote a slot differently:
+                    // after the `if` it holds the then value where `c` held
+                    // and the else value where it did not. The shared map
+                    // kept only the else value, a guess on the then path
+                    // (soroswap's `sort_tokens` returned its tokens unsorted).
+                    // Where `c` reads the same wherever it is read the slot
+                    // is `select(c, then, else)`; otherwise it is unknown.
+                    {
+                        let exact = super::restructure::is_exact_if(block_type);
+                        let tt = if exact {
+                            super::restructure::arm_terminates(then_body)
+                        } else {
+                            then_stmts.iter().any(is_terminator_stmt)
+                        };
+                        let et = if exact {
+                            super::restructure::arm_terminates(else_body)
+                        } else {
+                            else_stmts.iter().any(is_terminator_stmt)
+                        };
+                        if !tt && !et {
+                            let mut slots = self.frame_slots.borrow_mut();
+                            for (k, tv) in &then_writes {
+                                let Some(ev) = slots.get(k).cloned() else {
+                                    continue;
+                                };
+                                if ev == *tv {
+                                    continue;
+                                }
+                                let v = if is_pure_condition(&cond_val) {
+                                    cov_mark::hit!(divergent_slot_join_selected);
+                                    StackVal::Select {
+                                        cond: Box::new(cond_val.clone()),
+                                        then_val: Box::new(tv.clone()),
+                                        else_val: Box::new(ev.clone()),
+                                    }
+                                } else {
+                                    cov_mark::hit!(divergent_slot_join_unknown);
+                                    StackVal::Unknown
+                                };
+                                // Logged as a write of this `if`, so an
+                                // enclosing join sees the joined value as
+                                // what this arm left.
+                                let mut log = self.slot_write_log.borrow_mut();
+                                let width = log
+                                    .iter()
+                                    .rev()
+                                    .find(|w| w.key == *k)
+                                    .map_or(8, |w| w.width);
+                                log.push(SlotWrite {
+                                    key: *k,
+                                    prev: Some(ev.clone()),
+                                    new: v.clone(),
+                                    width,
+                                    depth: self.inline_depth,
+                                });
+                                slots.insert(*k, v);
+                            }
+                        }
                     }
 
                     // Merge memory stores and found_host_calls from both branches
@@ -15681,6 +15750,23 @@ fn lift_inline_call_in(
     // loop bodies cause the optimizer's dead-code removal to treat the Loop as
     // a terminator, stripping subsequent statements from the parent function.
     convert_loop_returns_to_breaks(&mut ctx.stmts);
+
+    // The SDK's `Ord` for an object: `select(-1, r != 0, r < 0)` of
+    // `r = obj_cmp(a, b)`, the `Ordering` as a byte. It is no expression
+    // (a select of a sign test), but it is a value the caller tests, so
+    // hand it back as one rather than as a hole.
+    if ctx.stmts.is_empty()
+        && return_expr.is_none()
+        && let Some(top) = ctx.stack.last()
+        && is_obj_cmp_ordering(top)
+    {
+        cov_mark::hit!(inline_obj_cmp_ordering_kept);
+        return InlineResult {
+            content: None,
+            memory_stores: ctx.memory_stores,
+            stack_result: Some(top.clone()),
+        };
+    }
 
     cov_mark::hit!(inline_content_some);
     InlineResult {
@@ -29725,18 +29811,21 @@ fn drop_unreachable_fail_tails(
     }
 }
 
-/// The value block `block (result t) { pre; if c { A; br 1 } rest }` as
+/// The block `block (result t) { pre; if c { A; br 1 } rest }` as
 /// `block (result t) { pre; if c (result t) { A } else { rest } }`, the same
-/// program: the `br` leaves the block with `A`'s value, and `rest` runs only
-/// when it is not taken. `None` unless that `if` is the only branch in the
-/// block: `pre`, `A` and `rest` branch nowhere, and the `if` has no `else`.
+/// program: the `br` leaves the block (with `A`'s value, if it has one), and
+/// `rest` runs only when it is not taken. A block with no value is the same
+/// with no `t` (soroswap's `sort_tokens` helper writes the sorted pair one
+/// way in `A` and the other in `rest`). `None` unless that `if` is the only
+/// branch in the block: `pre`, `A` and `rest` branch nowhere, and the `if`
+/// has no `else`.
 fn early_exit_value_block(
     body: &[super::structurize::StructuredBlock],
     block_type: &crate::wasm::ir::BlockType,
 ) -> Option<super::structurize::StructuredBlock> {
     use super::structurize::StructuredBlock as SB;
     use crate::wasm::ir::{BlockType, WasmInstr};
-    if !matches!(block_type, BlockType::Value(_)) {
+    if !matches!(block_type, BlockType::Value(_) | BlockType::Empty) {
         return None;
     }
     let k = body.iter().position(|b| matches!(b, SB::IfElse { .. }))?;
@@ -31194,10 +31283,11 @@ fn bind_rerendered_calls_in(
         // A call with a hole in it stands for every call that differs only
         // there: blend-emitter compares the token `balance` of two accounts
         // it lost, and both render as the same call. Binding would name two
-        // values as one (`balance <= balance`).
-        if expr_mentions(call, &SorobanExpr::UnknownVal) {
-            continue;
-        }
+        // values as one (`balance <= balance`). A later copy still reads a
+        // call that ran before, never a fresh one (each run is a statement
+        // of its own), so it is the hole it cannot be named as, not a second
+        // run of the call.
+        let holed = expr_mentions(call, &SorobanExpr::UnknownVal);
         let call = call.clone();
         let mut uses: Vec<usize> = Vec::new();
         for (j, stmt) in stmts.iter().enumerate().skip(i + 1) {
@@ -31214,6 +31304,31 @@ fn bind_rerendered_calls_in(
             }
         }
         if uses.is_empty() {
+            continue;
+        }
+        // The call's own value, used once by the next statement that only
+        // discards or returns it, past nothing but call-free traps (the
+        // SDK's type-tag check on it): later passes fold the call into that
+        // statement, so it stays the call's one run.
+        let folds_into_next = matches!(uses.as_slice(), [j]
+        if stmts[i + 1..*j].iter().all(is_call_free_trap)
+            && matches!(
+                &stmts[*j],
+                SorobanStmt::Expr(_) | SorobanStmt::Return(Some(_))
+            ));
+        if holed && folds_into_next {
+            continue;
+        }
+        if holed {
+            cov_mark::hit!(rerendered_holed_call_read_as_hole);
+            for j in uses {
+                let stmt = std::mem::replace(&mut stmts[j], SorobanStmt::Break);
+                stmts[j] = crate::ir::correctness::map_exprs_in_stmts(vec![stmt], &|e| {
+                    replace_expr(e, &call, &SorobanExpr::UnknownVal)
+                })
+                .pop()
+                .expect("one statement in, one out");
+            }
             continue;
         }
         let id = fresh();
@@ -31256,6 +31371,27 @@ fn bind_rerendered_calls_in(
             _ => {}
         }
     }
+}
+
+/// `if c { panic!() }` where `c` makes no contract call: the trap the SDK
+/// puts after a call whose value must carry one type tag.
+fn is_call_free_trap(stmt: &SorobanStmt) -> bool {
+    let SorobanStmt::If {
+        condition,
+        then_body,
+        else_body,
+    } = stmt
+    else {
+        return false;
+    };
+    let mut calls = Vec::new();
+    collect_contract_call_mentions(condition, &mut calls);
+    calls.is_empty()
+        && else_body.is_empty()
+        && matches!(
+            then_body.as_slice(),
+            [SorobanStmt::Expr(SorobanExpr::Panic)]
+        )
 }
 
 /// True when a statement in `stmts` (at any depth) may run `call` itself:
@@ -31689,6 +31825,9 @@ fn fold_constant_select_compare(a: &StackVal, b: &StackVal, ne: bool) -> Option<
             });
         }
     }
+    if let Some(f) = fold_bool_select_compare(a, b, ne) {
+        return Some(f);
+    }
     let ((cond, x, y), k) = match (constant_select(a), constant_select(b)) {
         (Some(sel), None) => (sel, b),
         (None, Some(sel)) => (sel, a),
@@ -31703,6 +31842,109 @@ fn fold_constant_select_compare(a: &StackVal, b: &StackVal, ne: bool) -> Option<
         (false, true) => StackVal::Eqz(Box::new(cond)),
         (t, _) => StackVal::I32(t as i32),
     })
+}
+
+/// `select(r < 0, -1, r != 0)` with `r` an `obj_cmp`: `Ordering` as a byte.
+fn is_obj_cmp_ordering(v: &StackVal) -> bool {
+    let StackVal::Select {
+        cond,
+        then_val,
+        else_val,
+    } = v
+    else {
+        return false;
+    };
+    let StackVal::Compare(r, CmpOp::LtS, _) = &**cond else {
+        return false;
+    };
+    matches!(&**r, StackVal::HostCallResult(e)
+        if matches!(&**e, SorobanExpr::RawHostCall { function, .. } if function == "obj_cmp"))
+        && as_i32_const(then_val) == Some(-1)
+        && sign_test_implies_nonzero(cond, else_val)
+}
+
+/// True when `v` is a test: its value is 0 or 1.
+fn is_zero_one(v: &StackVal) -> bool {
+    matches!(v, StackVal::Compare(..) | StackVal::Eqz(_))
+}
+
+/// `select(c, k, b) & m`, where `b` is a test (0 or 1) and `m` keeps its low
+/// bit: `select(c, k & m, b)`.
+fn mask_bool_select(v: &StackVal, mask: u64) -> Option<StackVal> {
+    let StackVal::Select {
+        cond,
+        then_val,
+        else_val,
+    } = v
+    else {
+        return None;
+    };
+    let k = as_i32_const(then_val)?;
+    if mask & 1 == 0 || !is_zero_one(else_val) {
+        return None;
+    }
+    Some(StackVal::Select {
+        cond: cond.clone(),
+        then_val: Box::new(StackVal::I32(((k as u32) & (mask as u32)) as i32)),
+        else_val: else_val.clone(),
+    })
+}
+
+/// `select(c, k, b) == j` (or `!=`), where `b` is a test (0 or 1):
+/// - `j == k` with `k` not 0 or 1 holds exactly when `c` does;
+/// - `j == 0` holds when `b` is 0, provided `c` implies `b` (the `obj_cmp`
+///   byte: `c` is `r < 0`, `b` is `r != 0`), which makes the `c` arm
+///   agree with `b`.
+///
+/// Anything else is left alone.
+fn fold_bool_select_compare(a: &StackVal, b: &StackVal, ne: bool) -> Option<StackVal> {
+    let (sel, other) = match (a, b) {
+        (StackVal::Select { .. }, _) => (a, b),
+        (_, StackVal::Select { .. }) => (b, a),
+        _ => return None,
+    };
+    let StackVal::Select {
+        cond,
+        then_val,
+        else_val,
+    } = sel
+    else {
+        return None;
+    };
+    let k = as_i32_const(then_val)?;
+    let j = as_i32_const(other)?;
+    if !is_zero_one(else_val) || k == 0 || k == 1 {
+        return None;
+    }
+    if j == k {
+        cov_mark::hit!(bool_select_compare_reads_cond);
+        return Some(if ne {
+            StackVal::Eqz(cond.clone())
+        } else {
+            (**cond).clone()
+        });
+    }
+    if j == 0 && sign_test_implies_nonzero(cond, else_val) {
+        cov_mark::hit!(bool_select_compare_reads_test);
+        return Some(if ne {
+            (**else_val).clone()
+        } else {
+            StackVal::Eqz(else_val.clone())
+        });
+    }
+    None
+}
+
+/// `c` is `r < 0` or `r > 0` (signed) and `t` is `r != 0`, of the same `r`:
+/// whenever `c` holds, so does `t`.
+fn sign_test_implies_nonzero(c: &StackVal, t: &StackVal) -> bool {
+    let (StackVal::Compare(r1, op, z1), StackVal::Compare(r2, CmpOp::Ne, z2)) = (c, t) else {
+        return false;
+    };
+    matches!(op, CmpOp::LtS | CmpOp::GtS)
+        && r1 == r2
+        && to_u64(z1) == Some(0)
+        && to_u64(z2) == Some(0)
 }
 
 /// A condition built only from bindings, parameters, constants and
@@ -31732,6 +31974,11 @@ fn is_pure_condition(v: &StackVal) -> bool {
             | E::And(a, b)
             | E::Or(a, b) => pure_expr(a) && pure_expr(b),
             E::Not(a) => pure_expr(a),
+            // Comparing two values reads nothing else: the same operands
+            // compare the same way wherever it runs.
+            E::RawHostCall { function, args, .. } if function == "obj_cmp" => {
+                args.iter().all(pure_expr)
+            }
             _ => false,
         }
     }
@@ -34467,7 +34714,13 @@ mod tests {
             unreachable!()
         };
         assert!(early_exit_value_block(&body, &block_type).is_none());
-        let SB::Block { body, .. } = block(vec![SB::Instruction(WI::I32Const(9))]) else {
+        // A block with no value is left early the same way.
+        let SB::Block { body, .. } = block(vec![SB::Instruction(WI::Nop)]) else {
+            unreachable!()
+        };
+        assert!(early_exit_value_block(&body, &BlockType::Empty).is_some());
+        // Nothing runs after the `if` in it: nothing to move into an `else`.
+        let SB::Block { body, .. } = block(vec![]) else {
             unreachable!()
         };
         assert!(early_exit_value_block(&body, &BlockType::Empty).is_none());
@@ -36089,9 +36342,9 @@ mod tests {
         );
     }
 
-    /// `bind_rerendered_calls`: a call's later copies read its binding;
-    /// two runs of the call, a hole in it, or a `return` that may run it
-    /// afresh leave the copies alone (issue #80).
+    /// `bind_rerendered_calls`: a call's later copies read its binding (a
+    /// hole, where the call has one); two runs of the call, or a `return`
+    /// that may run it afresh, leave the copies alone (issue #80).
     #[test]
     fn rerendered_call_reads_one_binding() {
         let call = |arg: SorobanExpr| SorobanExpr::InvokeContract {
@@ -36157,10 +36410,37 @@ mod tests {
         assert_eq!(read(&out[0]), me());
         assert!(matches!(out[1], SorobanStmt::Expr(_)), "{out:?}");
 
-        // A hole in the call stands for every call that differs there.
+        // A hole in the call stands for every call that differs there: it
+        // is not named, but a later copy reads a call that ran, so it is a
+        // hole, not a second run of the call.
         let lost = || call(SorobanExpr::UnknownVal);
-        let holed = vec![SorobanStmt::Expr(lost()), positive(lost())];
-        assert_eq!(format!("{:?}", bind(holed.clone())), format!("{holed:?}"));
+        {
+            cov_mark::check!(rerendered_holed_call_read_as_hole);
+            let out = bind(vec![
+                SorobanStmt::Expr(lost()),
+                positive(lost()),
+                positive(lost()),
+            ]);
+            assert!(matches!(&out[0], SorobanStmt::Expr(e) if *e == lost()));
+            assert_eq!(read(&out[1]), SorobanExpr::UnknownVal);
+            assert_eq!(read(&out[2]), SorobanExpr::UnknownVal);
+        }
+        // Its one use, the next statement past a call-free trap, discarding
+        // or returning it: the call folds into that statement later.
+        let tag_trap = SorobanStmt::If {
+            condition: SorobanExpr::Ne(
+                Box::new(SorobanExpr::UnknownVal),
+                Box::new(SorobanExpr::I64Literal(75)),
+            ),
+            then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+            else_body: Vec::new(),
+        };
+        let folded = vec![
+            SorobanStmt::Expr(lost()),
+            tag_trap,
+            SorobanStmt::Return(Some(lost())),
+        ];
+        assert_eq!(format!("{:?}", bind(folded.clone())), format!("{folded:?}"));
 
         // A `return` that mentions the call may run it afresh: it and every
         // statement after it are left alone.
@@ -39329,6 +39609,28 @@ mod tests {
                         unreachable
                     end
                     local.get 1 i64.load offset=8)
+                (func (;5;) (param i64) (result i64)
+                    (local i32)
+                    global.get 0 i32.const 16 i32.sub local.tee 1 drop
+                    block
+                        local.get 0 i64.eqz
+                        if
+                            local.get 1 i64.const 42 i64.store offset=8
+                            br 1
+                        end
+                        local.get 1 i64.const 99 i64.store offset=8
+                    end
+                    local.get 1 i64.load offset=8)
+                (func (;6;) (param i64) (result i64)
+                    (local i32)
+                    global.get 0 i32.const 16 i32.sub local.tee 1 drop
+                    local.get 0 i64.eqz
+                    if
+                        local.get 1 i64.const 42 i64.store offset=8
+                    else
+                        local.get 1 i64.const 99 i64.store offset=8
+                    end
+                    local.get 1 i64.load offset=8)
             )"#,
         )
         .expect("wat parses");
@@ -39338,13 +39640,18 @@ mod tests {
     /// Lift one `join_poison_module` function and return the raw post-join
     /// tail value.
     fn join_poison_result(idx: u32) -> StackVal {
+        join_poison_result_with(idx, StackVal::Unknown)
+    }
+
+    /// [`join_poison_result`] with `arg` for the function's parameter.
+    fn join_poison_result_with(idx: u32, arg: StackVal) -> StackVal {
         let m = join_poison_module();
         let reg = empty_registry();
         let result = lift_inline_call(
             &m,
             &reg,
             idx,
-            vec![StackVal::Unknown],
+            vec![arg],
             0,
             Rc::new(RefCell::new(HashMap::new())),
             Rc::new(RefCell::new(0)),
@@ -39692,15 +39999,102 @@ mod tests {
 
     #[test]
     fn join_sound_reads_not_poisoned() {
-        // Else overwrite: the else arm's store lifts the taint; the read
-        // observes the else value exactly as today (last-write-wins).
-        assert!(matches!(join_poison_result(2), StackVal::I64(99)));
         // Net no-op: the then arm re-stores the pre-if value, so observing
         // it is indistinguishable from the pre-state — never tainted.
         assert!(matches!(join_poison_result(3), StackVal::I64(7)));
         // Else terminates: fall-through implies the then path ran, so the
         // then value is unconditionally valid downstream.
         assert!(matches!(join_poison_result(4), StackVal::I64(42)));
+    }
+
+    /// Both arms write the slot, `42` and `99`: after the `if` it is
+    /// neither alone. With a condition that reads the same anywhere the
+    /// slot is `select(c, 42, 99)`; with one that may not, it is unknown.
+    #[test]
+    fn a_slot_both_arms_write_differently_is_joined() {
+        {
+            cov_mark::check!(divergent_slot_join_unknown);
+            assert_eq!(join_poison_result(2), StackVal::Unknown);
+        }
+        let param = StackVal::Param("x".into());
+        let selected = |v: &StackVal| {
+            matches!(v, StackVal::Select { then_val, else_val, .. }
+                if **then_val == StackVal::I64(42) && **else_val == StackVal::I64(99))
+        };
+        {
+            cov_mark::check!(divergent_slot_join_selected);
+            let v = join_poison_result_with(6, param.clone());
+            assert!(selected(&v), "got {v:?}");
+        }
+        // The same, written as a value-less block the `if` leaves early:
+        // `99` is stored only where the `br` is not taken.
+        {
+            cov_mark::check!(value_block_early_exit_made_if_else);
+            let v = join_poison_result_with(5, param);
+            assert!(selected(&v), "got {v:?}");
+        }
+    }
+
+    /// The SDK's `Ord` for objects returns `select(r < 0, -1, r != 0)` of
+    /// `r = obj_cmp(a, b)`. Its low byte against `255` is `r < 0`; against
+    /// `0` it is `r == 0`.
+    #[test]
+    fn an_obj_cmp_ordering_byte_reads_as_its_sign_tests() {
+        let r = StackVal::HostCallResult(Box::new(SorobanExpr::RawHostCall {
+            module: "Context".into(),
+            function: "obj_cmp".into(),
+            args: vec![
+                SorobanExpr::Param("a".into()),
+                SorobanExpr::Param("b".into()),
+            ],
+        }));
+        let less = StackVal::Compare(Box::new(r.clone()), CmpOp::LtS, Box::new(StackVal::I64(0)));
+        let ne = StackVal::Compare(Box::new(r.clone()), CmpOp::Ne, Box::new(StackVal::I64(0)));
+        let ordering = StackVal::Select {
+            cond: Box::new(less.clone()),
+            then_val: Box::new(StackVal::I32(-1)),
+            else_val: Box::new(ne.clone()),
+        };
+        assert!(is_obj_cmp_ordering(&ordering));
+        assert!(is_pure_condition(&less));
+        let byte = {
+            cov_mark::check!(select_byte_masked);
+            let wasm = empty_lift_module();
+            let reg = empty_registry();
+            let rt = None;
+            let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![], 0);
+            ctx.stack.push(ordering.clone());
+            ctx.stack.push(StackVal::I32(255));
+            ctx.lift_instruction(&crate::wasm::ir::WasmInstr::I32And);
+            ctx.stack.pop().expect("a value")
+        };
+        {
+            cov_mark::check!(bool_select_compare_reads_cond);
+            assert_eq!(
+                fold_constant_select_compare(&byte, &StackVal::I32(255), true),
+                Some(StackVal::Eqz(Box::new(less.clone())))
+            );
+        }
+        {
+            cov_mark::check!(bool_select_compare_reads_test);
+            assert_eq!(
+                fold_constant_select_compare(&byte, &StackVal::I32(0), false),
+                Some(StackVal::Eqz(Box::new(ne.clone())))
+            );
+        }
+        // `r > 0` does not follow from `r != 0`, so `!= 0` of a select whose
+        // else is `r > 0` stays unfolded.
+        let gt = StackVal::Compare(Box::new(r), CmpOp::GtS, Box::new(StackVal::I64(0)));
+        let other = StackVal::Select {
+            cond: Box::new(less),
+            then_val: Box::new(StackVal::I32(255)),
+            else_val: Box::new(gt),
+        };
+        assert_eq!(
+            fold_bool_select_compare(&other, &StackVal::I32(0), false),
+            None
+        );
+        assert!(!is_obj_cmp_ordering(&other));
     }
 
     /// Fixture for the frame-descriptor DataKey fold (issue #34 t10): the
