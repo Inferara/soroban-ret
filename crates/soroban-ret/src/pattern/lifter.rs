@@ -25261,6 +25261,11 @@ fn detect_tryfromval_decode_helper(
             {
                 return None;
             }
+            // Where it stores is not what it stores: each limb must be
+            // exactly the decoded limb, or the seed would change the number.
+            if !packed_limbs_proven(module, func, signed) {
+                return None;
+            }
             cov_mark::hit!(packed_int128_decode_helper);
             Some(if signed {
                 DecodeHelperClass::I128Packed
@@ -25270,6 +25275,118 @@ fn detect_tryfromval_decode_helper(
         }
         _ => None,
     }
+}
+
+/// Every store of a packed 128-bit decode helper (see
+/// [`DecodeHelperClass::I128Packed`]) writes exactly the limb its offset
+/// claims (Greptile P1 on PR #145: the layout check alone admits swapped or
+/// altered limbs, which the seed would then replace with the decoded value):
+///
+/// - `+8` (low): `val >> 8` of the small form (`shr_s` signed, `shr_u`
+///   unsigned), the `obj_to_*_lo64` result, or the conversion `Error` the
+///   failure path stores there (a constant `Val` tagged `Error`);
+/// - `+16` (high): `val >> 63` (signed) or `0` (unsigned) of the small form,
+///   or the `obj_to_*_hi64` result;
+/// - `+0`: the discriminant, which the seed leaves alone.
+///
+/// `val` is local 1 read before any write to it; a host result is a local
+/// set from `local.get 1; call <import>` with nothing but straight-line
+/// code between the set and the store's read.
+fn packed_limbs_proven(
+    module: &WasmModule,
+    func: &crate::wasm::ir::WasmFunction,
+    signed: bool,
+) -> bool {
+    use crate::wasm::ir::WasmInstr as W;
+    let body = &func.body;
+    let (lo_name, hi_name) = if signed {
+        ("obj_to_i128_lo64", "obj_to_i128_hi64")
+    } else {
+        ("obj_to_u128_lo64", "obj_to_u128_hi64")
+    };
+    let param_at = |k: usize| {
+        matches!(body[k], W::LocalGet(1))
+            && !body[..k]
+                .iter()
+                .any(|i| matches!(i, W::LocalSet(1) | W::LocalTee(1)))
+    };
+    let is_control = |i: &W| {
+        matches!(
+            i,
+            W::Block { .. }
+                | W::Loop { .. }
+                | W::If { .. }
+                | W::Else
+                | W::End
+                | W::Br(_)
+                | W::BrIf(_)
+                | W::BrTable { .. }
+                | W::Return
+                | W::Unreachable
+        )
+    };
+    // `local.get x` reading `local.get 1; call <name>; local.set x`.
+    let host_limb = |k: usize, name: &str| -> bool {
+        let W::LocalGet(x) = body[k] else {
+            return false;
+        };
+        let Some(j) = (0..k)
+            .rev()
+            .find(|&j| matches!(body[j], W::LocalSet(y) | W::LocalTee(y) if y == x))
+        else {
+            return false;
+        };
+        j >= 2
+            && matches!(body[j], W::LocalSet(_))
+            && !body[j + 1..k].iter().any(is_control)
+            && param_at(j - 2)
+            && matches!(body[j - 1], W::Call(t)
+                if module.imports.get_by_index(t).is_some_and(|hf| hf.module == HostModule::Int && hf.name == name))
+    };
+    // `local.get 1; i64.const n; <shift>` with the param unwritten.
+    let shifted_param = |k: usize, n: i64| -> bool {
+        let shift_ok = if signed {
+            matches!(body[k], W::I64ShrS)
+        } else {
+            matches!(body[k], W::I64ShrU)
+        };
+        shift_ok && k >= 2 && matches!(body[k - 1], W::I64Const(c) if c == n) && param_at(k - 2)
+    };
+    for (pos, ins) in body.iter().enumerate() {
+        let W::I64Store(o) = ins else { continue };
+        let Some((0, k)) = address_operand(module, body, pos, 1) else {
+            return false;
+        };
+        let Some(off) = u32::try_from(k).ok().and_then(|k| k.checked_add(*o)) else {
+            return false;
+        };
+        if off == 0 {
+            continue;
+        }
+        let Some(v) = operand_producer(module, body, pos, 0) else {
+            return false;
+        };
+        let ok = match off {
+            8 => {
+                host_limb(v, lo_name)
+                    || shifted_param(v, 8)
+                    || matches!(body[v], W::I64Const(c) if c & 0xFF == 3)
+            }
+            16 => {
+                host_limb(v, hi_name)
+                    || if signed {
+                        shifted_param(v, 63)
+                    } else {
+                        matches!(body[v], W::I64Const(0))
+                    }
+            }
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
 }
 
 /// The effective offset from the helper's out pointer (local 0) of every
@@ -36218,6 +36335,41 @@ mod tests {
             detect_tryfromval_decode_helper(&m, 3),
             None,
             "a high limb at +24 is neither layout"
+        );
+        // The right offsets with the wrong values (Greptile P1 on PR #145):
+        // limbs swapped, or one altered before it is stored.
+        let swapped = decoder(16)
+            .replace(
+                "local.get 1 call 1 local.set 3",
+                "local.get 1 call 0 local.set 3",
+            )
+            .replace(
+                "local.get 1 call 0 local.set 1",
+                "local.get 1 call 1 local.set 1",
+            );
+        let altered = decoder(16).replace(
+            "local.get 0 local.get 1 i64.store offset=8\n",
+            "local.get 0 local.get 1 i64.const 1 i64.add i64.store offset=8\n",
+        );
+        assert_ne!(altered, decoder(16));
+        let wrong = wat::parse_str(format!(
+            r#"(module
+                (import "i" "7" (func (param i64) (result i64)))
+                (import "i" "8" (func (param i64) (result i64)))
+                {swapped} {altered}
+            )"#
+        ))
+        .expect("wat parses");
+        let wrong = WasmModule::parse(&wrong).expect("module parses");
+        assert_eq!(
+            detect_tryfromval_decode_helper(&wrong, 2),
+            None,
+            "swapped limbs"
+        );
+        assert_eq!(
+            detect_tryfromval_decode_helper(&wrong, 3),
+            None,
+            "an altered limb"
         );
         {
             cov_mark::check!(decode_failure_branches_to_trap);
