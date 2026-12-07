@@ -3149,10 +3149,18 @@ impl TupleTypes<'_> {
                     args,
                 } if method == "get" && args.len() == 1 => match self.of(object)? {
                     ScSpecTypeDef::Vec(v) => Some(*v.element_type),
+                    ScSpecTypeDef::Tuple(t) => {
+                        t.value_types.get(constant_index(&args[0])?).cloned()
+                    }
                     _ => None,
                 },
                 _ => None,
             },
+            SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            } if method == "clone" && args.is_empty() => self.of(object),
             SorobanExpr::FieldAccess { object, field } => match self.of(object)? {
                 ScSpecTypeDef::Tuple(t) => t.value_types.get(field.parse::<usize>().ok()?).cloned(),
                 _ => None,
@@ -3219,24 +3227,98 @@ fn collect_let_types(
 
 fn rewrite_tuple_field_reads(e: SorobanExpr, types: &TupleTypes) -> SorobanExpr {
     let e = map_subexprs(e, &|c| rewrite_tuple_field_reads(c, types));
-    match e {
+    let target = match &e {
+        // `t.get_unchecked(N)`
         SorobanExpr::MethodCall {
             object,
             method,
             args,
-        } if method == "get_unchecked"
-            && args.len() == 1
-            && let Some(i) = constant_index(&args[0])
-            && let Some(ScSpecTypeDef::Tuple(t)) = types.of(&object)
-            && i < t.value_types.len() =>
-        {
-            SorobanExpr::FieldAccess {
-                object,
-                field: i.to_string(),
+        } if method == "get_unchecked" && args.len() == 1 => {
+            tuple_index(object, &args[0], types).map(|i| (object.clone(), i))
+        }
+        // `t.get(N).unwrap()`: a read the function returns keeps the
+        // `Option` form and its `unwrap`.
+        SorobanExpr::MethodCall {
+            object,
+            method,
+            args,
+        } if method == "unwrap" && args.is_empty() => match object.as_ref() {
+            SorobanExpr::MethodCall {
+                object: inner,
+                method: get,
+                args: index,
+            } if get == "get" && index.len() == 1 => {
+                tuple_index(inner, &index[0], types).map(|i| (inner.clone(), i))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some((object, i)) = target else {
+        return e;
+    };
+    let ty = match types.of(&object) {
+        Some(ScSpecTypeDef::Tuple(t)) => t.value_types[i].clone(),
+        _ => unreachable!("tuple_index proved a tuple"),
+    };
+    let field = SorobanExpr::FieldAccess {
+        object,
+        field: i.to_string(),
+    };
+    // `get_unchecked` hands back a value of its own. A field of a named
+    // tuple is moved out of it instead, and a second read of a field that
+    // is not `Copy` would not compile: that read is a clone. A field of a
+    // value the expression makes (an element just read) is its own.
+    let named = |mut e: &SorobanExpr| loop {
+        match e {
+            SorobanExpr::FieldAccess { object, .. } => e = object,
+            other => {
+                break matches!(
+                    other,
+                    SorobanExpr::Param(_) | SorobanExpr::Local(_) | SorobanExpr::NamedLocal(_)
+                );
             }
         }
-        other => other,
+    };
+    if !is_copy_type(&ty)
+        && let SorobanExpr::FieldAccess { object, .. } = &field
+        && named(object)
+    {
+        cov_mark::hit!(tuple_field_of_a_named_tuple_cloned);
+        SorobanExpr::MethodCall {
+            object: Box::new(field),
+            method: "clone".to_string(),
+            args: Vec::new(),
+        }
+    } else {
+        field
     }
+}
+
+/// The field a constant element read of a tuple names, when `object` is
+/// known to be a tuple that has it.
+fn tuple_index(object: &SorobanExpr, index: &SorobanExpr, types: &TupleTypes) -> Option<usize> {
+    let i = constant_index(index)?;
+    match types.of(object)? {
+        ScSpecTypeDef::Tuple(t) if i < t.value_types.len() => Some(i),
+        _ => None,
+    }
+}
+
+/// Whether the Rust type of a contract value of this spec type is `Copy`.
+fn is_copy_type(ty: &ScSpecTypeDef) -> bool {
+    matches!(
+        ty,
+        ScSpecTypeDef::Bool
+            | ScSpecTypeDef::Void
+            | ScSpecTypeDef::U32
+            | ScSpecTypeDef::I32
+            | ScSpecTypeDef::U64
+            | ScSpecTypeDef::I64
+            | ScSpecTypeDef::U128
+            | ScSpecTypeDef::I128
+            | ScSpecTypeDef::Val
+    )
 }
 
 /// A `vec.get(i)` / `map.get(k)` read is the host's `vec_get` / `map_get`,
@@ -3524,6 +3606,60 @@ mod tests {
                 SorobanExpr::NamedLocal("e".into()),
                 "1"
             )))
+        );
+    }
+
+    /// A non-`Copy` field of a named tuple is cloned, so a second read does
+    /// not move it twice; one of an element just read is not. A returned
+    /// read's `get(N).unwrap()` is the field too.
+    #[test]
+    fn clones_a_moved_field_and_reads_a_returned_one() {
+        let pair = tuple_of(vec![ScSpecTypeDef::Address, ScSpecTypeDef::I128]);
+        let params = vec![
+            FnParam {
+                name: "cfg".into(),
+                type_def: pair.clone(),
+            },
+            FnParam {
+                name: "list".into(),
+                type_def: ScSpecTypeDef::Vec(Box::new(stellar_xdr::curr::ScSpecTypeVec {
+                    element_type: Box::new(pair),
+                })),
+            },
+        ];
+        let cfg = || SorobanExpr::Param("cfg".into());
+        let elem = || {
+            read(
+                SorobanExpr::Param("list".into()),
+                "get_unchecked",
+                SorobanExpr::UnknownVal,
+            )
+        };
+        let cloned = |e| SorobanExpr::MethodCall {
+            object: Box::new(e),
+            method: "clone".into(),
+            args: vec![],
+        };
+        let unwrap = |e| SorobanExpr::MethodCall {
+            object: Box::new(e),
+            method: "unwrap".into(),
+            args: vec![],
+        };
+        let body = vec![
+            SorobanStmt::Expr(read(cfg(), "get_unchecked", SorobanExpr::U32Literal(0))),
+            SorobanStmt::Expr(read(elem(), "get_unchecked", SorobanExpr::U32Literal(0))),
+            SorobanStmt::Return(Some(unwrap(read(cfg(), "get", SorobanExpr::U32Literal(1))))),
+        ];
+        let out = tuple_field_reads(body, &params);
+        let dbg = |s: &SorobanStmt| format!("{s:?}");
+        assert_eq!(
+            dbg(&out[0]),
+            dbg(&SorobanStmt::Expr(cloned(tfield(cfg(), "0"))))
+        );
+        assert_eq!(dbg(&out[1]), dbg(&SorobanStmt::Expr(tfield(elem(), "0"))));
+        assert_eq!(
+            dbg(&out[2]),
+            dbg(&SorobanStmt::Return(Some(tfield(cfg(), "1"))))
         );
     }
 
