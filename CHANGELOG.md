@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a key variant chosen by a constant flag is the one the bytecode names (issue #73)
+
+aqua-rewards builds its unit `DataKey`s through one helper that picks the
+variant's name by a flag, with a symbol builder in each arm:
+
+```
+block
+  if flag & 1 { name = "TotalShares"; br 1 }
+  name = "TokenShare"
+end
+```
+
+Every call passes the flag as a constant. The block was not rewritten as an
+`if`/`else` (its arms call functions), so the walk ran both arms and kept
+the last name: every such key read `TokenShare`. `estimate_working_balance`
+read its total shares as a `u128` under the share token's key, and
+`gauges_claim` tested `RewardGaugesMap` where it checks its kill switch
+(`IsKilledGaugesClaim`).
+
+- A block left early from an `if` whose arms call only symbol builders is
+  rewritten as `if c { A } else { rest }`, but only when `c` tests a
+  parameter that every call in the module passes as a constant
+  (`param_always_literal`). That keeps the reads and writes of one key
+  consistent: they name the variant their bytecode names, or none of them
+  change.
+- After such an `if`, a constant condition picks its arm's symbol, both as
+  the `if`'s value and in a frame slot the arms wrote.
+
+21 keys in aqua-rewards now read `TotalShares`, and one reads
+`IsKilledGaugesClaim`. No other contract changes. soroban-domains' key
+encoder (`RecordKeys::Record` vs `SubRecord`) is not covered: its getter
+receives a decoded discriminant, so its keys keep the walked `SubRecord`.
+
 ### Fixed — a sorted pair is not read unsorted; a call is not run twice for its value (issue #80)
 
 soroswap sorts a token pair through a helper that writes the pair one way
