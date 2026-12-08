@@ -7271,49 +7271,90 @@ fn try_recover_event_expr(
         if inner_topics.is_empty() {
             return;
         }
-        let event_symbol = match &inner_topics[0] {
-            SorobanExpr::SymbolLiteral(s) => s.clone(),
-            _ => return,
-        };
+        // The leading symbol topics name the event.
+        let symbols: Vec<String> = inner_topics
+            .iter()
+            .map_while(|t| match t {
+                SorobanExpr::SymbolLiteral(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect();
+        if symbols.is_empty() {
+            return;
+        }
 
         // Look up the event in the registry
-        let (struct_name, topic_field_names) = match registry.find_event_by_symbol(&event_symbol) {
-            Some(info) => info,
-            None => return,
+        let Some((struct_name, prefix_len, topic_field_names)) =
+            registry.find_event_by_topics(&symbols)
+        else {
+            return;
         };
 
-        // Topic values are inner_topics[1..] (after the event name symbol)
-        let topic_values: Vec<&SorobanExpr> = inner_topics[1..].iter().collect();
+        // Topic values follow the event's prefix symbols
+        let topic_values: Vec<&SorobanExpr> = inner_topics[prefix_len..].iter().collect();
 
         // topic_field_names and topic_values should match in count
         if topic_field_names.len() != topic_values.len() {
             return;
         }
 
-        // Convert VecConstruct data to StructConstruct using event spec field names.
-        // Events with multiple data fields are encoded as Vecs at the WASM level
-        // (via vec_new_from_linear_memory), not as maps/structs.
-        if let SorobanExpr::VecConstruct(elements) = data.as_ref() {
-            // Get the event spec's non-topic field names
-            if let Some(event_spec) = registry.get_event(&struct_name) {
-                let data_field_names: Vec<String> = event_spec
-                    .params
-                    .iter()
-                    .filter(|p| p.location != stellar_xdr::ScSpecEventParamLocationV0::TopicList)
-                    .filter_map(|p| p.name.to_utf8_string().ok())
-                    .collect();
+        let Some(event_spec) = registry.get_event(&struct_name) else {
+            return;
+        };
+        let data_field_names: Vec<String> = event_spec
+            .params
+            .iter()
+            .filter(|p| p.location != stellar_xdr::ScSpecEventParamLocationV0::TopicList)
+            .filter_map(|p| p.name.to_utf8_string().ok())
+            .collect();
+        let single_value = matches!(
+            event_spec.data_format,
+            stellar_xdr::ScSpecEventDataFormat::SingleValue
+        );
 
-                if data_field_names.len() == elements.len() {
-                    let struct_fields: Vec<(String, SorobanExpr)> = data_field_names
-                        .iter()
-                        .zip(elements.iter())
-                        .map(|(name, val)| (name.clone(), val.clone()))
-                        .collect();
-                    **data = SorobanExpr::StructConstruct {
-                        type_name: struct_name.clone(),
-                        fields: struct_fields,
-                    };
+        if single_value {
+            // `data_format = "single-value"`: the data is the one data field's
+            // value itself, or `()` when the event has none.
+            let fields = match (data_field_names.as_slice(), data.as_ref()) {
+                ([], SorobanExpr::Void) => Some(vec![]),
+                ([name], value) if !matches!(value, SorobanExpr::Void) => {
+                    Some(vec![(name.clone(), value.clone())])
                 }
+                _ => None,
+            };
+            let Some(fields) = fields else {
+                return;
+            };
+            cov_mark::hit!(single_value_event_recovered);
+            **data = SorobanExpr::StructConstruct {
+                type_name: struct_name.clone(),
+                fields,
+            };
+        } else if let SorobanExpr::VecConstruct(elements) = data.as_ref() {
+            // Convert VecConstruct data to StructConstruct using event spec field names.
+            // Events with multiple data fields are encoded as Vecs at the WASM level
+            // (via vec_new_from_linear_memory), not as maps/structs.
+            if data_field_names.len() == elements.len() {
+                let struct_fields: Vec<(String, SorobanExpr)> = data_field_names
+                    .iter()
+                    .zip(elements.iter())
+                    .map(|(name, val)| (name.clone(), val.clone()))
+                    .collect();
+                **data = SorobanExpr::StructConstruct {
+                    type_name: struct_name.clone(),
+                    fields: struct_fields,
+                };
+            }
+        } else if let SorobanExpr::StructConstruct { fields, .. } = data.as_ref() {
+            // A map built from the data fields' names: it must name exactly the
+            // event's data fields (the struct lookup matched on names alone, and
+            // two events can share them).
+            let mut have: Vec<&String> = fields.iter().map(|(n, _)| n).collect();
+            let mut want: Vec<&String> = data_field_names.iter().collect();
+            have.sort();
+            want.sort();
+            if have != want {
+                return;
             }
         }
 

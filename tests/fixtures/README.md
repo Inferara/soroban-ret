@@ -130,3 +130,11 @@ For `soroban-examples`-origin fixtures, follow the same flow against
    generic `test_all_fixtures_decompile` / `test_all_fixtures_no_artifacts`
    sweeps to verify no panics and no `var_N` / `todo!(...)` placeholders
    leak into the output.
+
+## SDK 30 build of the SDK's own `events` test contract (issue #162)
+
+`sdk30/test_events.wasm` is rs-soroban-sdk v30.0.0's `tests/events` built with
+stellar-cli 30.0.1 (`stellar contract build --package test_events`). Its events
+are named by explicit `topics = [..]` and use all three data formats (map, vec,
+single value). `sdk30_events_are_matched_by_their_topics` checks that each
+publish is read back as its `#[contractevent]` struct.

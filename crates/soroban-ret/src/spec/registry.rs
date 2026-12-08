@@ -223,6 +223,45 @@ impl TypeRegistry {
         self.enums.contains_key(type_name)
     }
 
+    /// Find the event a publish's leading topic symbols name, by the spec's
+    /// own `prefix_topics` (`#[contractevent(topics = ["map_values"])]`, or the
+    /// struct name in snake case by default). Returns the struct name, how many
+    /// leading topics are that prefix, and the ordered `#[topic]` field names.
+    /// The match must be unique: two events with the same prefix are told
+    /// apart by nothing here. Falls back to `find_event_by_symbol` (one
+    /// symbol, compared against the struct name) for specs without prefixes.
+    pub fn find_event_by_topics(&self, symbols: &[String]) -> Option<(String, usize, Vec<String>)> {
+        let mut found: Option<(String, usize, Vec<String>)> = None;
+        for (name, spec) in &self.events {
+            let prefix: Vec<String> = spec
+                .prefix_topics
+                .iter()
+                .filter_map(|t| t.to_utf8_string().ok())
+                .collect();
+            if prefix.is_empty()
+                || prefix.len() != spec.prefix_topics.len()
+                || !symbols.starts_with(&prefix)
+            {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            let topic_fields: Vec<String> = spec
+                .params
+                .iter()
+                .filter(|p| p.location == ScSpecEventParamLocationV0::TopicList)
+                .filter_map(|p| p.name.to_utf8_string().ok())
+                .collect();
+            found = Some((name.clone(), prefix.len(), topic_fields));
+        }
+        if found.is_some() {
+            return found;
+        }
+        let (name, fields) = self.find_event_by_symbol(symbols.first()?)?;
+        Some((name, 1, fields))
+    }
+
     /// Find an event by its symbol name (typically snake_case event name matching
     /// the struct name). Returns the struct-style name and ordered topic field names.
     pub fn find_event_by_symbol(&self, symbol: &str) -> Option<(String, Vec<String>)> {

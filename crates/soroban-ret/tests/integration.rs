@@ -4826,3 +4826,31 @@ fn sdk30_sub_u64_names_its_own_error_enum() {
         "{source}"
     );
 }
+
+/// rs-soroban-sdk v30.0.0's `tests/events`, built with `stellar contract
+/// build`. Its events are named by `topics = ["map_values"]`, which is not the
+/// struct name in lower case, and two of them publish a single value instead of
+/// a map. Each publish is read back as the event it is, with its `#[topic]`
+/// field (issue #162).
+#[test]
+fn sdk30_events_are_matched_by_their_topics() {
+    cov_mark::check!(single_value_event_recovered);
+    let source = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30/test_events.wasm"
+    ))
+    .unwrap();
+    let squashed: String = source.split_whitespace().collect::<Vec<_>>().join(" ");
+    for publish in [
+        "MapValues { from, a, b }.publish(&env);",
+        "VecValues { from, a, b }.publish(&env);",
+        "SingleValue { from, amount }.publish(&env);",
+        "SingleValueVoid { from }.publish(&env);",
+    ] {
+        assert!(squashed.contains(publish), "{publish}\n{source}");
+    }
+    assert!(
+        squashed.contains(r#"#[contractevent(topics = ["vec_values"], data_format = "vec")]"#),
+        "{source}"
+    );
+    assert!(!source.contains("env.events().publish("), "{source}");
+}

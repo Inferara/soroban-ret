@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — events are matched by their spec topics; single-value events are read back (issue #162)
+
+- An event was found only by comparing a publish's first topic symbol with
+  the struct name in lower case. `#[contractevent(topics = ["map_values"])]`
+  on `MapValues` did not match, so the publish stayed in the legacy
+  `env.events().publish(topics, data)` form, and a map-format event's data
+  rendered as `MapValues { a, b }` without its `#[topic]` field (E0063). The
+  spec records each event's prefix topics, and those are now what a publish
+  is matched by; the match must be unique.
+- A `data_format = "single-value"` event publishes its one data field as the
+  data itself, or `()` when it has none. Those are now read back as the
+  event struct too, and a map-format publish must name exactly the event's
+  data fields.
+- `tests/fixtures/sdk30/test_events.wasm` is rs-soroban-sdk v30.0.0's
+  `tests/events`. Corpus and the other fixtures decompile byte-identically.
+
 ### Changed — soroban 30.0.0 (protocol 30); generated Rust targets SDK 30 (issues #76, #77)
 
 The decompiler now builds against soroban-spec, soroban-meta and
