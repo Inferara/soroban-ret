@@ -4645,6 +4645,7 @@ const MESSAGE_PANIC_PRELUDE: &str = r#"
   (import "l" "0" (func $has (param i64 i64) (result i64)))
   (import "l" "_" (func $put (param i64 i64 i64) (result i64)))
   (memory 17)
+  (data (i32.const 1048576) "already initialized")
   (func $unwind (param i32) unreachable)
   (func $panic_fmt (param i32 i32 i32)
     local.get 0

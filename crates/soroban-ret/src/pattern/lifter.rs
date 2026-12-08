@@ -30450,39 +30450,19 @@ fn is_trap_tail(
     is_fail_with_error_tail(tail, module) || message_panics && is_message_panic_tail(tail, module)
 }
 
-/// `panic!("msg")` lowered: the message's arguments pushed, one call to a
-/// helper that never returns (`core::panicking::panic_fmt`, see
-/// [`never_returns`]), then the trap. Nothing else: a tail that computes or
-/// calls anything more is not judged.
+/// A `panic!("msg")` ([`is_message_panic_seq`]) ending in its trap, as a
+/// branch target.
 fn is_message_panic_tail(
     tail: &[super::structurize::StructuredBlock],
     module: &WasmModule,
 ) -> bool {
     use super::structurize::StructuredBlock;
     use crate::wasm::ir::WasmInstr;
-    let Some((last, rest)) = tail.split_last() else {
-        return false;
-    };
-    if !matches!(
-        last,
-        StructuredBlock::Instruction(WasmInstr::Unreachable)
-            | StructuredBlock::SafetyNetUnreachable
-    ) {
-        return false;
-    }
-    let Some((StructuredBlock::Instruction(WasmInstr::Call(f)), args)) = rest.split_last() else {
-        return false;
-    };
-    args.len() <= 4
-        && args.iter().all(|b| {
-            matches!(
-                b,
-                StructuredBlock::Instruction(
-                    WasmInstr::I32Const(_) | WasmInstr::I64Const(_) | WasmInstr::LocalGet(_)
-                )
-            )
-        })
-        && never_returns(module, *f, 4)
+    matches!(
+        tail.last(),
+        Some(StructuredBlock::Instruction(WasmInstr::Unreachable))
+            | Some(StructuredBlock::SafetyNetUnreachable)
+    ) && is_message_panic_seq(module, tail)
 }
 
 fn rewrite_branch_seq(
@@ -30666,7 +30646,11 @@ fn recover_skipped_fail_with_error(
         return;
     }
     let mut fails = false;
-    for sb in tail {
+    if message_panics && is_message_panic_seq(module, tail) {
+        cov_mark::hit!(skipped_message_panic_guard_recovered);
+        fails = true;
+    }
+    for sb in if fails { &[][..] } else { tail } {
         match sb {
             // After the call: the dead end, plus the `drop` of the error
             // helper's own result. `Env::fail_with_error` is typed to return a
@@ -30693,12 +30677,6 @@ fn recover_skipped_fail_with_error(
                         FAIL_WRAPPER_CHAIN_DEPTH,
                     ) =>
             {
-                fails = true;
-            }
-            StructuredBlock::Instruction(WasmInstr::Call(idx))
-                if !fails && message_panics && never_returns(module, *idx, 4) =>
-            {
-                cov_mark::hit!(skipped_message_panic_guard_recovered);
                 fails = true;
             }
             // Operands of the error call. `i32.add` / `i32.sub` over those
@@ -31170,31 +31148,47 @@ fn is_guard_error_path(remaining: &[super::structurize::StructuredBlock]) -> boo
 
 /// [`is_guard_error_path`], or the error path a `panic!("msg")` leaves: the
 /// message's arguments pushed, then a call to `core::panicking::panic_fmt`
-/// (or another helper that never returns). The `unreachable` after it lies
-/// past the enclosing block's end, which the CFG analysis marks dead, so
-/// the sequence itself ends at the call (the `init` of a contract written
+/// ([`is_message_panic_seq`]). The `unreachable` after it lies past the
+/// enclosing block's end, which the CFG analysis marks dead, so the
+/// sequence itself ends at the call (the `init` of a contract written
 /// `if has(&Admin) { panic!("already initialized") }`).
 fn is_guard_error_path_in(
     module: &WasmModule,
     remaining: &[super::structurize::StructuredBlock],
 ) -> bool {
-    use super::structurize::StructuredBlock;
-    use crate::wasm::ir::WasmInstr;
-    if is_guard_error_path(remaining) {
-        return true;
-    }
-    let Some((StructuredBlock::Instruction(WasmInstr::Call(f)), args)) = remaining.split_last()
+    is_guard_error_path(remaining) || is_message_panic_seq(module, remaining)
+}
+
+/// `panic!("msg")` as rustc lowers it: `panic_fmt(msg, (len << 1) | 1,
+/// &LOCATION)` with all three constant, the message readable text in the
+/// data section, and the callee a helper that never returns
+/// ([`never_returns`]), optionally followed by the trap. rustc's own panics
+/// (overflow, division by zero, `unwrap`, bounds) pass only a location or
+/// runtime values, and are read by their own recognizers.
+fn is_message_panic_seq(module: &WasmModule, seq: &[super::structurize::StructuredBlock]) -> bool {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    let seq = match seq.split_last() {
+        Some((SB::Instruction(WI::Unreachable) | SB::SafetyNetUnreachable, rest)) => rest,
+        _ => seq,
+    };
+    let [
+        SB::Instruction(WI::I32Const(msg)),
+        SB::Instruction(WI::I32Const(len)),
+        SB::Instruction(WI::I32Const(_)),
+        SB::Instruction(WI::Call(f)),
+    ] = seq
     else {
         return false;
     };
-    args.iter().all(|b| {
-        matches!(
-            b,
-            StructuredBlock::Instruction(
-                WasmInstr::I32Const(_) | WasmInstr::I64Const(_) | WasmInstr::LocalGet(_)
-            )
-        )
-    }) && never_returns(module, *f, 4)
+    let len = *len as u32;
+    len & 1 == 1
+        && len > 1
+        && module
+            .data_sections
+            .read_string(*msg as u32, len >> 1)
+            .is_some_and(|m| !m.trim().is_empty())
+        && never_returns(module, *f, 4)
 }
 
 /// The function at `idx` cannot return: its body has no branch, block or

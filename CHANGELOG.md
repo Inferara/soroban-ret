@@ -15,15 +15,20 @@ and never returns. The lift took only a bare trap, a trap-only function or
 message panic vanished with no `todo!()`: an `init` written
 `if has(&Admin) { panic!("already initialized") }` could run twice, and
 `if !has(&Count) { panic!("no count") }` became an unconditional write. A
-call to a helper that never returns (no control flow, ending in a trap or in
-a call to such a helper) now ends a guard's failing path in the exported
-function: a `br_if` skipping it, a `br_if` several blocks out to it, and a
+call of that kind to a helper that never returns (no control flow, ending
+in a trap or in a call to such a helper) now ends a guard's failing path in
+the exported function: a `br_if` skipping it, a `br_if` several blocks out to it, and a
 block whose success path returns before it. Once kept, the optimizer read
 the bare `if has(k) { panic!() }` as `get(k).unwrap()`, the opposite check;
 it now folds such an `if` only when its body reads the key before the trap
-(the lift's cut-short read). New fixture `tests/fixtures/test_has_guard.wasm`.
-In the corpus only digicus changes: a correct, redundant `contains_key`
-check before a `get(..).unwrap()`.
+(the lift's cut-short read). Only the exact `panic!("msg")` call is taken:
+`panic_fmt(msg, (len << 1) | 1, &LOCATION)` with constant arguments and the
+message readable in the data section. rustc's own panics (overflow,
+division by zero, `unwrap`, bounds) go through such helpers too, but pass
+only a location or runtime values; taken as guards they turned the
+liquidity pool's recovered checked arithmetic into holes. New fixture
+`tests/fixtures/test_has_guard.wasm`. The mainnet corpus is unchanged: its
+contracts were built by a rustc that drops panic messages.
 
 ### Fixed — a collection mutated in place and stored stores the collection, not `()` (issue #80)
 
