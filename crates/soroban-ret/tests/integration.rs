@@ -4390,6 +4390,26 @@ fn a_nested_void_exit_keeps_its_return() {
     assert!(inner.trim_end().ends_with("return;"), "{src}");
 }
 
+/// An arm that leaves for an outer block before its `return` does not end
+/// the function: `block { if a { br_if 1 (b); w(1); return } } w(2)` runs
+/// `w(2)` when `b` holds. The lift drops that branch, so a `return;` there
+/// would skip `w(2)` on that path; the arm keeps none (PR #157 review).
+#[test]
+fn an_arm_that_branches_out_keeps_no_return() {
+    let wat = r#"(module
+      (import "env" "w" (func $w (param i64)))
+      (func (export "f") (param $a i64) (param $b i64)
+        (block
+          (if (i64.ne (local.get $a) (i64.const 0)) (then
+            (br_if 1 (i64.ne (local.get $b) (i64.const 0)))
+            (call $w (i64.const 1))
+            (return))))
+        (call $w (i64.const 2))))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    assert!(!src.contains("return;"), "{src}");
+}
+
 /// aqua-rewards builds its unit `DataKey`s through one helper that picks
 /// the variant's name by a flag: `if flag & 1 { "TotalShares" } else {
 /// "TokenShare" }`, the name written by an inlined symbol builder in either

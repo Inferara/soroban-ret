@@ -9136,10 +9136,12 @@ impl<'a> LiftContext<'a> {
         // here whatever follows the `if` runs on that path too: comet's
         // `gulp` is `if records.contains_key(t) { …; write; return }
         // panic_with_error!(ErrNotBound)`, which rendered as a function that
-        // always panics. A branch out of the arm that the lift drops is no
-        // obstacle unless it lands at the `if`'s own end, where what follows
-        // the `if` runs: one further out (gulp's failed decodes, to a trap)
-        // skips that too.
+        // always panics. A branch out of the arm, which the lift drops, may
+        // skip the `return`: to the `if`'s own end, what follows the `if`
+        // runs; further out, what follows that block runs (PR #157 review:
+        // `block { if a { br_if 1; return } } w()`). A branch is allowed
+        // only to a label that traps (gulp's failed decodes, to a `block`
+        // followed by `unreachable`).
         if self.inline_depth == 0
             && self.return_type.is_none()
             && matches!(
@@ -9149,7 +9151,11 @@ impl<'a> LiftContext<'a> {
                 ))
             )
             && !arm_stmts.last().is_some_and(is_terminator_stmt)
-            && !branch_targets_depth(arm, 0)
+            && !ARM_TRAP_LABELS.with(|t| {
+                t.borrow()
+                    .get(&(arm.as_ptr() as usize))
+                    .is_none_or(|labels| leaves_arm_but_to_trap(arm, 0, labels))
+            })
         {
             cov_mark::hit!(void_arm_return_made_explicit);
             // `Void`, not `None`: the optimizer strips the `return;` that
@@ -15086,6 +15092,13 @@ fn lift_function_body_once(
         trap_label_value_blocks(&structured, &mut t);
         trap_label_value_blocks(&unrewritten, &mut t);
     });
+    ARM_TRAP_LABELS.with(|t| {
+        let mut t = t.borrow_mut();
+        t.clear();
+        // The function's own label: a branch to it returns.
+        arm_trap_labels(&structured, &mut vec![LabelEnd::Returns], &mut t);
+        arm_trap_labels(&unrewritten, &mut vec![LabelEnd::Returns], &mut t);
+    });
     NICHE_PROOF_ARMS.with(|t| {
         let mut t = t.borrow_mut();
         t.clear();
@@ -17679,6 +17692,138 @@ fn niche_proof_arms(
     }
 }
 
+/// What a branch to a label leads to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LabelEnd {
+    /// A trap, which reverts whatever ran on the way.
+    Traps,
+    /// The function's return, with nothing run on the way.
+    Returns,
+    /// Code that runs and goes on.
+    Runs,
+}
+
+/// Record, for each non-empty `if` arm in `seq`, whether a branch to each
+/// label around it runs nothing that lasts, the `if`'s own label first. A
+/// `block` or `if` traps at its end when what follows it runs straight to
+/// `unreachable` (calls on the way may run, but the trap reverts them), or
+/// runs off the end of `seq` into a label that traps; with nothing after
+/// it, it ends where the label around it does (the function's own label
+/// returns). A `loop`'s label (its start) runs its body again.
+/// `enclosing` holds the labels around `seq`, innermost last.
+fn arm_trap_labels(
+    seq: &[super::structurize::StructuredBlock],
+    enclosing: &mut Vec<LabelEnd>,
+    out: &mut HashMap<usize, Vec<bool>>,
+) {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    for (j, b) in seq.iter().enumerate() {
+        // Off the end of `seq`, control reaches the label around it; past
+        // code that ran on the way, only a trap there still reverts it.
+        let rest = &seq[j + 1..];
+        let mut traps_after = match enclosing.last() {
+            Some(LabelEnd::Traps) => LabelEnd::Traps,
+            Some(LabelEnd::Returns) if rest.is_empty() => LabelEnd::Returns,
+            _ => LabelEnd::Runs,
+        };
+        for next in rest {
+            match next {
+                SB::Instruction(WI::Unreachable) | SB::SafetyNetUnreachable => {
+                    traps_after = LabelEnd::Traps;
+                    break;
+                }
+                SB::Instruction(
+                    WI::Br(_)
+                    | WI::BrIf(_)
+                    | WI::BrTable { .. }
+                    | WI::Return
+                    | WI::Block { .. }
+                    | WI::Loop { .. }
+                    | WI::If { .. },
+                )
+                | SB::Block { .. }
+                | SB::Loop { .. }
+                | SB::IfElse { .. } => {
+                    traps_after = LabelEnd::Runs;
+                    break;
+                }
+                SB::Instruction(_) => {}
+            }
+        }
+        match b {
+            SB::Block { body, .. } => {
+                enclosing.push(traps_after);
+                arm_trap_labels(body, enclosing, out);
+                enclosing.pop();
+            }
+            SB::Loop { body, .. } => {
+                enclosing.push(LabelEnd::Runs);
+                arm_trap_labels(body, enclosing, out);
+                enclosing.pop();
+            }
+            SB::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                enclosing.push(traps_after);
+                let labels: Vec<bool> = enclosing
+                    .iter()
+                    .rev()
+                    .map(|l| *l != LabelEnd::Runs)
+                    .collect();
+                for arm in [then_body, else_body] {
+                    // An empty `Vec`'s address names no one arm.
+                    if !arm.is_empty() {
+                        out.insert(arm.as_ptr() as usize, labels.clone());
+                    }
+                    arm_trap_labels(arm, enclosing, out);
+                }
+                enclosing.pop();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Does a branch in `seq`, code at nesting `depth` inside an `if` arm whose
+/// labels are `labels` (see [`arm_trap_labels`]), leave the arm for a label
+/// where code runs and goes on? A branch to the `if`'s own end continues after the
+/// `if`; one further out continues after that block. The trap on a failed
+/// decode of a typed call ([`escaping_branches_untraced`]) is allowed. A raw
+/// control-flow marker answers yes.
+fn leaves_arm_but_to_trap(
+    seq: &[super::structurize::StructuredBlock],
+    depth: u32,
+    labels: &[bool],
+) -> bool {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    let escapes =
+        |k: u32| k >= depth && !labels.get((k - depth) as usize).copied().unwrap_or(false);
+    seq.iter().enumerate().any(|(i, b)| match b {
+        SB::Instruction(WI::Br(k)) => escapes(*k),
+        SB::Instruction(WI::BrIf(k)) => escapes(*k) && !typed_decode_trap_at(seq, i),
+        SB::Instruction(WI::BrTable { targets, default }) => {
+            escapes(*default) || targets.iter().any(|t| escapes(*t))
+        }
+        SB::Instruction(WI::Block { .. } | WI::Loop { .. } | WI::If { .. }) => true,
+        SB::Block { body, .. } | SB::Loop { body, .. } => {
+            leaves_arm_but_to_trap(body, depth + 1, labels)
+        }
+        SB::IfElse {
+            then_body,
+            else_body,
+            ..
+        } => {
+            leaves_arm_but_to_trap(then_body, depth + 1, labels)
+                || leaves_arm_but_to_trap(else_body, depth + 1, labels)
+        }
+        _ => false,
+    })
+}
+
 /// Collect the value blocks whose label 1 only traps (see
 /// [`TRAP_LABEL_VALUE_BLOCKS`]): a value `block` at the top level of a
 /// `block` or `if` arm whose continuation is `unreachable`.
@@ -18485,6 +18630,10 @@ thread_local! {
     /// a `br_if 1` out of one is a trap (see [`trap_label_value_blocks`]).
     static TRAP_LABEL_VALUE_BLOCKS: RefCell<std::collections::HashSet<usize>> =
         RefCell::new(std::collections::HashSet::new());
+    /// For each `if` arm of the function being lifted, by the address of
+    /// the arm: whether a branch to each label around it, the `if`'s own
+    /// first, runs nothing that lasts (see [`arm_trap_labels`]).
+    static ARM_TRAP_LABELS: RefCell<HashMap<usize, Vec<bool>>> = RefCell::new(HashMap::new());
     /// The `if` arms of the function being lifted, inlined helpers
     /// included, that leave a local proven different from a constant, by
     /// the address of their `then_body` (see [`niche_proof_arms`]).
@@ -30653,20 +30802,7 @@ fn escaping_branches_untraced(blocks: &[super::structurize::StructuredBlock], de
     use crate::wasm::ir::WasmInstr as W;
     blocks.iter().enumerate().any(|(i, b)| match b {
         SB::Instruction(W::BrIf(k)) if *k >= depth => {
-            let typed_decode_trap = i >= 5
-                && matches!(
-                    &blocks[i - 4..i],
-                    [
-                        SB::Instruction(W::LocalGet(_)),
-                        SB::Instruction(W::I64Load(_)),
-                        SB::Instruction(W::I64Eqz),
-                        SB::Instruction(W::I32Eqz),
-                    ]
-                )
-                && matches!(&blocks[i - 5], SB::Instruction(call @ W::Call(_))
-                if TYPED_DECODE_CALLS.with(|t| {
-                    t.borrow().contains(&(call as *const W as usize))
-                }));
+            let typed_decode_trap = typed_decode_trap_at(blocks, i);
             if typed_decode_trap {
                 cov_mark::hit!(typed_decode_trap_branch_allowed);
             }
@@ -30685,6 +30821,28 @@ fn escaping_branches_untraced(blocks: &[super::structurize::StructuredBlock], de
         }
         _ => branch_escapes(std::slice::from_ref(b), depth),
     })
+}
+
+/// Is the `br_if` at `blocks[i]` the trap on a failed decode right after a
+/// call in [`TYPED_DECODE_CALLS`] (`local.get; i64.load; i64.eqz; i32.eqz;
+/// br_if`)?
+fn typed_decode_trap_at(blocks: &[super::structurize::StructuredBlock], i: usize) -> bool {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as W;
+    i >= 5
+        && matches!(
+            &blocks[i - 4..i],
+            [
+                SB::Instruction(W::LocalGet(_)),
+                SB::Instruction(W::I64Load(_)),
+                SB::Instruction(W::I64Eqz),
+                SB::Instruction(W::I32Eqz),
+            ]
+        )
+        && matches!(&blocks[i - 5], SB::Instruction(call @ W::Call(_))
+        if TYPED_DECODE_CALLS.with(|t| {
+            t.borrow().contains(&(call as *const W as usize))
+        }))
 }
 
 /// Does any branch inside `blocks` target `depth` or a label outside it,
