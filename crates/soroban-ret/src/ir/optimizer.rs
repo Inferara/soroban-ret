@@ -5829,6 +5829,9 @@ fn remove_redundant_lets(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
             // Dead store: never used and no side effects → drop it.
             if uses == 0 && !side_effect {
                 cov_mark::hit!(dead_let_removed);
+                // `stmts[i]` is removed below in either case; the `Let` that
+                // redefines the name then sits at `i + redef_limit`.
+                let redef_at = i + redef_limit;
                 if *mutable {
                     // Dead mutable variable: defined and possibly assigned in
                     // match/if arms, but never READ in any expression.
@@ -5839,16 +5842,19 @@ fn remove_redundant_lets(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
                 } else {
                     stmts.remove(i);
                 }
+                hole_redefining_let_read(&mut stmts, redef_at, idx);
                 continue;
             }
 
             // Dead store with side effects: never used but the expression
             // might have side effects → keep the expression, drop the binding.
             if uses == 0 && side_effect && !*mutable {
+                let redef_at = i + 1 + redef_limit;
                 let SorobanStmt::Let { value, .. } = stmts.remove(i) else {
                     unreachable!()
                 };
                 stmts.insert(i, SorobanStmt::Expr(value));
+                hole_redefining_let_read(&mut stmts, redef_at, idx);
                 i += 1;
                 continue;
             }
@@ -6093,6 +6099,25 @@ fn recurse_nested(stmt: SorobanStmt) -> SorobanStmt {
 /// Named lets (e.g. "key", "result") are never auto-inlined.
 fn let_name_to_local_idx(name: &str) -> Option<u32> {
     name.strip_prefix("var_").and_then(|s| s.parse().ok())
+}
+
+/// The `Let` at `at`, which redefines `var_{idx}`, evaluates its value before
+/// its new binding exists: a read of `var_{idx}` there is of the binding a
+/// dead-store pass just dropped, since uses are counted only before the
+/// redefinition (`let v = q.current + 1; let v = Quota { current: v, .. }`).
+/// Left as it is, the read names whatever else codegen calls that local
+/// (fxdao-oracle stored a `CoreData` as its quota count, issue #80). It is a
+/// hole: the dropped value is a lift-time value the passes here do not keep.
+fn hole_redefining_let_read(stmts: &mut [SorobanStmt], at: usize, idx: u32) {
+    if let Some(SorobanStmt::Let { value, .. }) = stmts.get_mut(at) {
+        let mut holed = false;
+        while substitute_local_in_expr(value, idx, &SorobanExpr::UnknownVal) {
+            holed = true;
+        }
+        if holed {
+            cov_mark::hit!(redefining_let_read_of_dead_binding_holed);
+        }
+    }
 }
 
 /// Find the index of the next `Let` statement that redefines the same variable.
@@ -9015,6 +9040,81 @@ fn stmt_refs_local(stmt: &SorobanStmt, idx: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `let v = q.current + 1; let v = Quota { current: v, .. }; set(k, v)`:
+    /// the second `let` reads the first. Where the first is dropped as dead,
+    /// that read is a hole (issue #80, fxdao-oracle's quota increment).
+    #[test]
+    fn a_let_read_by_the_let_that_shadows_it_is_a_hole() {
+        cov_mark::check!(redefining_let_read_of_dead_binding_holed);
+        let key = || SorobanExpr::EnumConstruct {
+            type_name: "K".into(),
+            variant: "Quota".into(),
+            fields: vec![SorobanExpr::Param("caller".into())],
+        };
+        let get = || SorobanExpr::StorageGet {
+            storage_type: StorageType::Temporary,
+            key: Box::new(key()),
+            unwrap: true,
+            on_missing: None,
+        };
+        let field = |f: &str| SorobanExpr::FieldAccess {
+            object: Box::new(get()),
+            field: f.into(),
+        };
+        let core = SorobanStmt::Let {
+            name: "var_9".into(),
+            mutable: false,
+            value: SorobanExpr::StorageGet {
+                storage_type: StorageType::Instance,
+                key: Box::new(SorobanExpr::Param("core".into())),
+                unwrap: false,
+                on_missing: None,
+            },
+        };
+        let body = vec![
+            core,
+            SorobanStmt::Let {
+                name: "var_2".into(),
+                mutable: false,
+                value: SorobanExpr::UnknownVal,
+            },
+            SorobanStmt::If {
+                condition: SorobanExpr::Lt(Box::new(field("exp")), Box::new(SorobanExpr::Local(2))),
+                then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+                else_body: vec![],
+            },
+            SorobanStmt::Let {
+                name: "var_2".into(),
+                mutable: false,
+                value: SorobanExpr::Add(
+                    Box::new(field("current")),
+                    Box::new(SorobanExpr::I64Literal(1)),
+                ),
+            },
+            SorobanStmt::Let {
+                name: "var_2".into(),
+                mutable: false,
+                value: SorobanExpr::StructConstruct {
+                    type_name: "Q".into(),
+                    fields: vec![
+                        ("current".into(), SorobanExpr::Local(2)),
+                        ("exp".into(), field("exp")),
+                    ],
+                },
+            },
+            SorobanStmt::Expr(SorobanExpr::StorageSet {
+                storage_type: StorageType::Temporary,
+                key: Box::new(key()),
+                value: Box::new(SorobanExpr::Local(2)),
+            }),
+        ];
+        let out = format!("{:?}", optimize_stmts(body));
+        // `current` is a hole, not a dangling `Local(2)` that codegen would
+        // name after another binding.
+        assert!(!out.contains("(\"current\", Local(2))"), "{out}");
+        assert!(out.contains("(\"current\", UnknownVal)"), "{out}");
+    }
 
     /// `if has(k) { get(k).unwrap() }` folds to the read; it stays unwrapped
     /// (the missing key traps) unless the next statement raises a contract
