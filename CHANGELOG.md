@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — arb-bot compiles; its `init` refuses a second call (issues #73, #80)
+
+- A read copied into another binding (`let b = a;`) was kept as the
+  `Option` of `get` whatever `b` was used as. It is one now only where `b`
+  is used as one, so `yeet`'s reads of its call tuples' fields are the
+  fields (`t.2`), not `t.get(2)`.
+- With that type error gone, the `u32` loop length `len` was seen assigned
+  a `Val` field of the call tuple: the lift wrote one wasm local's two uses
+  under one name. A local bound once to `.len()` and assigned a value the
+  function declares as no integer is now assigned a hole.
+- arb-bot then compiled, and the equivalence gate ran it: `init` set the
+  admin a second time where the contract refuses. With the guard kept
+  (above), its condition was a hole, as every trap-branch guard's is. The
+  one exact form, the host's `has(k)` tested against `true`, is now kept,
+  so `init` reads `if has(&ADMIN) { panic!() }`.
+
+Corpus errors 229 → 227 and arb-bot is the sixth contract that compiles,
+executed with 0 divergences (138 of 196 executed functions match on a
+value). Restoration 86.2 → 86.3.
+
 ### Fixed — `if has(&k) { panic!("..") }` is kept, and not read as `get(&k).unwrap()` (issue #80)
 
 `panic!("msg")` calls `core::panicking::panic_fmt`, which builds the message

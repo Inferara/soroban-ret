@@ -3114,6 +3114,140 @@ pub fn tuple_field_reads(stmts: Vec<SorobanStmt>, params: &[FnParam]) -> Vec<Sor
     map_exprs_in_stmts(stmts, &|e| rewrite_tuple_field_reads(e, &types))
 }
 
+/// A local bound to a length (`let mut len = calls.len();`, a `u32`) and
+/// later assigned a value the function declares as no integer at all (a
+/// `Val`, an `Address`, a tuple, ..) holds the wrong value: the lift wrote
+/// one wasm local's two uses into one name (issue #73: arb-bot's `yeet`
+/// stores a call tuple's `Val` field into the loop's `len`). The value is a
+/// hole. A value of another integer width is left alone: that may be the
+/// lift's typing, not a wrong value.
+pub fn hole_non_integer_length_writes(
+    stmts: Vec<SorobanStmt>,
+    params: &[FnParam],
+) -> Vec<SorobanStmt> {
+    let params: HashMap<&str, &ScSpecTypeDef> = params
+        .iter()
+        .map(|p| (p.name.as_str(), &p.type_def))
+        .collect();
+    let mut lets: HashMap<String, Option<ScSpecTypeDef>> = HashMap::new();
+    collect_let_types(&stmts, &params, &mut lets);
+    let types = TupleTypes {
+        params: &params,
+        lets: &lets,
+    };
+    let mut lengths: HashMap<String, bool> = HashMap::new();
+    collect_length_lets(&stmts, &mut lengths);
+    let lengths: HashSet<String> = lengths
+        .into_iter()
+        .filter_map(|(n, once)| once.then_some(n))
+        .collect();
+    hole_length_writes(stmts, &lengths, &types)
+}
+
+/// Locals each `let` binds, `true` for one bound exactly once to a `.len()`.
+fn collect_length_lets(stmts: &[SorobanStmt], out: &mut HashMap<String, bool>) {
+    for stmt in stmts {
+        match stmt {
+            SorobanStmt::Let { name, value, .. } => {
+                let len = matches!(
+                    value,
+                    SorobanExpr::MethodCall { method, args, .. }
+                        if method == "len" && args.is_empty()
+                );
+                out.entry(name.clone())
+                    .and_modify(|once| *once = false)
+                    .or_insert(len);
+            }
+            SorobanStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_length_lets(then_body, out);
+                collect_length_lets(else_body, out);
+            }
+            SorobanStmt::Match { arms, .. } => {
+                for a in arms {
+                    collect_length_lets(&a.body, out);
+                }
+            }
+            SorobanStmt::Loop { body }
+            | SorobanStmt::Block(body)
+            | SorobanStmt::For { body, .. } => collect_length_lets(body, out),
+            _ => {}
+        }
+    }
+}
+
+fn hole_length_writes(
+    stmts: Vec<SorobanStmt>,
+    lengths: &HashSet<String>,
+    types: &TupleTypes,
+) -> Vec<SorobanStmt> {
+    let is_integer = |t: &ScSpecTypeDef| {
+        matches!(
+            t,
+            ScSpecTypeDef::U32
+                | ScSpecTypeDef::I32
+                | ScSpecTypeDef::U64
+                | ScSpecTypeDef::I64
+                | ScSpecTypeDef::U128
+                | ScSpecTypeDef::I128
+        )
+    };
+    let rec = |b: Vec<SorobanStmt>| hole_length_writes(b, lengths, types);
+    stmts
+        .into_iter()
+        .map(|stmt| match stmt {
+            SorobanStmt::Assign { target, value }
+                if lengths.contains(&target)
+                    && types.of(&value).is_some_and(|t| !is_integer(&t)) =>
+            {
+                cov_mark::hit!(non_integer_length_write_holed);
+                SorobanStmt::Assign {
+                    target,
+                    value: SorobanExpr::UnknownVal,
+                }
+            }
+            SorobanStmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => SorobanStmt::If {
+                condition,
+                then_body: rec(then_body),
+                else_body: rec(else_body),
+            },
+            SorobanStmt::Match { scrutinee, arms } => SorobanStmt::Match {
+                scrutinee,
+                arms: arms
+                    .into_iter()
+                    .map(|a| MatchArm {
+                        pattern: a.pattern,
+                        body: rec(a.body),
+                    })
+                    .collect(),
+            },
+            SorobanStmt::Loop { body } => SorobanStmt::Loop { body: rec(body) },
+            SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body,
+            } => SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body: rec(body),
+            },
+            SorobanStmt::Block(body) => SorobanStmt::Block(rec(body)),
+            other => other,
+        })
+        .collect()
+}
+
 struct TupleTypes<'a> {
     params: &'a HashMap<&'a str, &'a ScSpecTypeDef>,
     lets: &'a HashMap<String, Option<ScSpecTypeDef>>,
@@ -3333,16 +3467,35 @@ fn is_copy_type(ty: &ScSpecTypeDef) -> bool {
 /// left alone.
 pub fn unchecked_element_reads(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
     let mut option_names = HashSet::new();
-    collect_option_uses(&stmts, &mut option_names);
+    let mut aliases = Vec::new();
+    collect_option_uses(&stmts, &mut option_names, &mut aliases);
     if let Some(SorobanStmt::Expr(tail)) = stmts.last()
         && let Some(n) = local_use_name(tail)
     {
         option_names.insert(n);
     }
+    // `let b = a;`: what `b` is used as, `a` is too. A copy into a name
+    // only read as the element is the element (issue #73: arb-bot's swap
+    // call names, copied out of the decoded call tuple).
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (b, a) in &aliases {
+            if option_names.contains(b) && option_names.insert(a.clone()) {
+                changed = true;
+            }
+        }
+    }
     rewrite_element_reads_stmts(stmts, &option_names)
 }
 
-fn collect_option_uses(stmts: &[SorobanStmt], out: &mut HashSet<String>) {
+/// Names used as an `Option` into `out`; each copy `b = a` of one name into
+/// another into `aliases` as `(b, a)`.
+fn collect_option_uses(
+    stmts: &[SorobanStmt],
+    out: &mut HashSet<String>,
+    aliases: &mut Vec<(String, String)>,
+) {
     let name_of = |e: &SorobanExpr, out: &mut HashSet<String>| {
         if let Some(n) = local_use_name(e) {
             out.insert(n);
@@ -3351,9 +3504,10 @@ fn collect_option_uses(stmts: &[SorobanStmt], out: &mut HashSet<String>) {
     for stmt in stmts {
         match stmt {
             SorobanStmt::Expr(e) => collect_option_uses_expr(e, out),
-            SorobanStmt::Let { value, .. } | SorobanStmt::Assign { value, .. } => {
-                // `let b = a;`: what `b` is used as, `a` is too.
-                name_of(value, out);
+            SorobanStmt::Let { name: b, value, .. } | SorobanStmt::Assign { target: b, value } => {
+                if let Some(a) = local_use_name(value) {
+                    aliases.push((b.clone(), a));
+                }
                 collect_option_uses_expr(value, out);
             }
             SorobanStmt::Return(v) => {
@@ -3369,23 +3523,25 @@ fn collect_option_uses(stmts: &[SorobanStmt], out: &mut HashSet<String>) {
             } => {
                 name_of(condition, out);
                 collect_option_uses_expr(condition, out);
-                collect_option_uses(then_body, out);
-                collect_option_uses(else_body, out);
+                collect_option_uses(then_body, out, aliases);
+                collect_option_uses(else_body, out, aliases);
             }
             SorobanStmt::Match { scrutinee, arms } => {
                 name_of(scrutinee, out);
                 collect_option_uses_expr(scrutinee, out);
                 for arm in arms {
-                    collect_option_uses(&arm.body, out);
+                    collect_option_uses(&arm.body, out, aliases);
                 }
             }
-            SorobanStmt::Loop { body } | SorobanStmt::Block(body) => collect_option_uses(body, out),
+            SorobanStmt::Loop { body } | SorobanStmt::Block(body) => {
+                collect_option_uses(body, out, aliases)
+            }
             SorobanStmt::For {
                 start, end, body, ..
             } => {
                 collect_option_uses_expr(start, out);
                 collect_option_uses_expr(end, out);
-                collect_option_uses(body, out);
+                collect_option_uses(body, out, aliases);
             }
             SorobanStmt::Comment(_) | SorobanStmt::Break | SorobanStmt::Continue => {}
         }
@@ -6416,5 +6572,81 @@ mod tests {
             format!("{then_body:?}"),
             format!("{:?}", vec![store(SorobanExpr::UnknownVal)]),
         );
+    }
+
+    /// A copy of a read is an `Option` only where the copy is used as one:
+    /// `let b = a;` with `b` only passed on as a value leaves `a` the
+    /// element, and with `b` unwrapped leaves `a` the `Option` (issue #73).
+    #[test]
+    fn a_read_copied_into_an_element_is_the_element() {
+        let copy = |from: &str, to: &str| SorobanStmt::Let {
+            name: to.into(),
+            mutable: false,
+            value: SorobanExpr::NamedLocal(from.into()),
+        };
+        let bind = |name: &str, i| SorobanStmt::Let {
+            name: name.into(),
+            mutable: false,
+            value: elem_get("v", i),
+        };
+        let used_as = |name: &str, method: &str| {
+            SorobanStmt::Expr(SorobanExpr::MethodCall {
+                object: Box::new(SorobanExpr::NamedLocal(name.into())),
+                method: method.into(),
+                args: vec![],
+            })
+        };
+        let out = unchecked_element_reads(vec![
+            bind("a", 0),
+            copy("a", "b"),
+            used_as("b", "require_auth"),
+            bind("c", 1),
+            copy("c", "d"),
+            copy("d", "e"),
+            used_as("e", "unwrap"),
+        ]);
+        let let_value = |i: usize| match &out[i] {
+            SorobanStmt::Let { value, .. } => method_of(value).to_string(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(let_value(0), "get_unchecked");
+        assert_eq!(let_value(3), "get");
+    }
+
+    /// `let mut len = calls.len();` then `len = <a Val field of a call
+    /// tuple>`: one wasm local's two uses under one name. The write is a
+    /// hole; a write of an integer, or one whose type is not known, stays.
+    #[test]
+    fn a_length_assigned_a_non_integer_is_a_hole() {
+        cov_mark::check!(non_integer_length_write_holed);
+        let call = tuple_of(vec![ScSpecTypeDef::Val, ScSpecTypeDef::U32]);
+        let params = vec![FnParam {
+            name: "call".into(),
+            type_def: call,
+        }];
+        let call = || SorobanExpr::Param("call".into());
+        let assign = |value| SorobanStmt::Assign {
+            target: "len".into(),
+            value,
+        };
+        let body = vec![
+            SorobanStmt::Let {
+                name: "len".into(),
+                mutable: true,
+                value: SorobanExpr::MethodCall {
+                    object: Box::new(SorobanExpr::Param("calls".into())),
+                    method: "len".into(),
+                    args: vec![],
+                },
+            },
+            assign(tfield(call(), "0")),
+            assign(tfield(call(), "1")),
+            assign(SorobanExpr::Param("n".into())),
+        ];
+        let out = hole_non_integer_length_writes(body, &params);
+        let dbg = |s: &SorobanStmt| format!("{s:?}");
+        assert_eq!(dbg(&out[1]), dbg(&assign(SorobanExpr::UnknownVal)));
+        assert_eq!(dbg(&out[2]), dbg(&assign(tfield(call(), "1"))));
+        assert_eq!(dbg(&out[3]), dbg(&assign(SorobanExpr::Param("n".into()))));
     }
 }

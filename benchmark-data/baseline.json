@@ -1,6 +1,6 @@
 {
   "corpus": "benchmark-data/mainnet",
-  "overall_restoration": 86.2,
+  "overall_restoration": 86.3,
   "contracts": [
     {
       "file": "aqua-amm-CBQDHNBF.wasm",
@@ -29,10 +29,10 @@
     {
       "file": "arb-bot-contract-CCBVCCNP.wasm",
       "entity": "ARB Bot Contract",
-      "restoration_pct": 91.5,
+      "restoration_pct": 94.9,
       "spec_functions": 5,
-      "fn_clean": 3,
-      "fn_partial": 2,
+      "fn_clean": 4,
+      "fn_partial": 1,
       "fn_logic_lost": 0,
       "artifacts_total": 20,
       "wasm_size": 7083,
