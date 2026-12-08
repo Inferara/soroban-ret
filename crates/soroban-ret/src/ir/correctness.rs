@@ -3792,68 +3792,72 @@ fn stmt_own_exprs(s: &SorobanStmt) -> Vec<&SorobanExpr> {
 pub fn materialize_in_place_mutation_values(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
     let mut bound = HashSet::new();
     collect_let_names(&stmts, &mut bound);
-    materialize_in(stmts, &bound, &HashSet::new(), false)
+    materialize_in(stmts, &bound, &HashSet::new(), false, &[])
+}
+
+/// Does `s` hold a body of statements?
+fn has_body(s: &SorobanStmt) -> bool {
+    matches!(
+        s,
+        SorobanStmt::If { .. }
+            | SorobanStmt::Match { .. }
+            | SorobanStmt::Loop { .. }
+            | SorobanStmt::Block(_)
+            | SorobanStmt::For { .. }
+    )
+}
+
+/// The expressions `stmts` run as statements of their own, at their top
+/// level.
+fn statement_exprs(stmts: &[SorobanStmt]) -> impl Iterator<Item = &SorobanExpr> {
+    stmts.iter().filter_map(|s| match s {
+        SorobanStmt::Expr(e) => Some(e),
+        _ => None,
+    })
 }
 
 /// `read_after` holds the names read by what runs after this body ends (the
 /// rest of every enclosing body); `in_loop` says this body may run again,
-/// so its own earlier statements may also run after it.
+/// so its own earlier statements may also run after it. `ran` holds the
+/// statements of enclosing bodies that may have run before this body
+/// (earlier in an enclosing body, or anywhere in an enclosing loop's body):
+/// the lift runs a host call as a statement and carries its result into the
+/// arms that follow, so a stored call may be one of those (PR #157 review).
+/// It is one slice per enclosing body, each body's statements copied once.
 fn materialize_in(
     stmts: Vec<SorobanStmt>,
     bound: &HashSet<String>,
     read_after: &HashSet<String>,
     in_loop: bool,
+    ran: &[&[SorobanExpr]],
 ) -> Vec<SorobanStmt> {
     let n = stmts.len();
-    let mut nested_after: Vec<HashSet<String>> = Vec::with_capacity(n);
+    // This body's own statements, once, and how many of them precede each
+    // index. Only a statement holding a body needs its history or what is
+    // read after it.
+    let history: Vec<SorobanExpr> = statement_exprs(&stmts).cloned().collect();
+    let mut nested: Vec<Option<(HashSet<String>, usize)>> = Vec::with_capacity(n);
+    let mut ran_before = 0;
     for i in 0..n {
-        let mut after = read_after.clone();
-        after.extend(collect_referenced_names(&stmts[i + 1..]));
-        nested_after.push(after);
+        nested.push(has_body(&stmts[i]).then(|| {
+            let mut after = read_after.clone();
+            after.extend(collect_referenced_names(&stmts[i + 1..]));
+            (after, ran_before)
+        }));
+        if matches!(stmts[i], SorobanStmt::Expr(_)) {
+            ran_before += 1;
+        }
     }
     let stmts: Vec<SorobanStmt> = stmts
         .into_iter()
-        .zip(nested_after)
-        .map(|(s, after)| match s {
-            SorobanStmt::If {
-                condition,
-                then_body,
-                else_body,
-            } => SorobanStmt::If {
-                condition,
-                then_body: materialize_in(then_body, bound, &after, in_loop),
-                else_body: materialize_in(else_body, bound, &after, in_loop),
-            },
-            SorobanStmt::Match { scrutinee, arms } => SorobanStmt::Match {
-                scrutinee,
-                arms: arms
-                    .into_iter()
-                    .map(|a| super::soroban_ir::MatchArm {
-                        pattern: a.pattern,
-                        body: materialize_in(a.body, bound, &after, in_loop),
-                    })
-                    .collect(),
-            },
-            SorobanStmt::Loop { body } => SorobanStmt::Loop {
-                body: materialize_in(body, bound, &after, true),
-            },
-            SorobanStmt::Block(body) => {
-                SorobanStmt::Block(materialize_in(body, bound, &after, in_loop))
-            }
-            SorobanStmt::For {
-                var,
-                start,
-                end,
-                step,
-                body,
-            } => SorobanStmt::For {
-                var,
-                start,
-                end,
-                step,
-                body: materialize_in(body, bound, &after, true),
-            },
-            other => other,
+        .zip(nested)
+        .map(|(s, nested)| {
+            let Some((after, k)) = nested else {
+                return s;
+            };
+            let mut before: Vec<&[SorobanExpr]> = ran.to_vec();
+            before.push(&history[..k]);
+            materialize_nested(s, bound, &after, in_loop, &before)
         })
         .collect();
 
@@ -3928,12 +3932,14 @@ fn materialize_in(
                 }
                 // The same call ran as a statement earlier, but it is not
                 // proven to be this one (a hole among its arguments, or the
-                // receiver changed since): this may be its value, or a
-                // second run. Neither is assumed (PR #158 review).
-                if out
-                    .iter()
-                    .any(|s| matches!(s, SorobanStmt::Expr(e) if *e == call))
-                {
+                // receiver changed since, or it ran in an enclosing body):
+                // this may be its value, or a second run. Neither is assumed
+                // (PR #158 and #157 reviews).
+                let ran_earlier = ran.iter().any(|body| body.contains(&call));
+                if statement_exprs(&out).any(|e| *e == call) || ran_earlier {
+                    if ran_earlier {
+                        cov_mark::hit!(in_place_mutation_ran_in_enclosing_body);
+                    }
                     cov_mark::hit!(in_place_mutation_value_ambiguous);
                     stmt = replace_in_stmt(stmt, &call, &SorobanExpr::UnknownVal);
                     progress = true;
@@ -3962,6 +3968,68 @@ fn materialize_in(
         out.push(stmt);
     }
     out
+}
+
+/// [`materialize_in`] for the bodies `s` holds: `after` is what is read after
+/// `s`, `before` the statements that may have run before it.
+fn materialize_nested(
+    s: SorobanStmt,
+    bound: &HashSet<String>,
+    after: &HashSet<String>,
+    in_loop: bool,
+    before: &[&[SorobanExpr]],
+) -> SorobanStmt {
+    match s {
+        SorobanStmt::If {
+            condition,
+            then_body,
+            else_body,
+        } => SorobanStmt::If {
+            condition,
+            then_body: materialize_in(then_body, bound, after, in_loop, before),
+            else_body: materialize_in(else_body, bound, after, in_loop, before),
+        },
+        SorobanStmt::Match { scrutinee, arms } => SorobanStmt::Match {
+            scrutinee,
+            arms: arms
+                .into_iter()
+                .map(|a| super::soroban_ir::MatchArm {
+                    pattern: a.pattern,
+                    body: materialize_in(a.body, bound, after, in_loop, before),
+                })
+                .collect(),
+        },
+        SorobanStmt::Loop { body } => {
+            let own: Vec<SorobanExpr> = statement_exprs(&body).cloned().collect();
+            let mut before = before.to_vec();
+            before.push(&own);
+            SorobanStmt::Loop {
+                body: materialize_in(body, bound, after, true, &before),
+            }
+        }
+        SorobanStmt::Block(body) => {
+            SorobanStmt::Block(materialize_in(body, bound, after, in_loop, before))
+        }
+        SorobanStmt::For {
+            var,
+            start,
+            end,
+            step,
+            body,
+        } => {
+            let own: Vec<SorobanExpr> = statement_exprs(&body).cloned().collect();
+            let mut before = before.to_vec();
+            before.push(&own);
+            SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body: materialize_in(body, bound, after, true, &before),
+            }
+        }
+        other => other,
+    }
 }
 
 #[cfg(test)]
@@ -6315,6 +6383,38 @@ mod tests {
         assert!(
             matches!(&body[2], SorobanStmt::Return(Some(SorobanExpr::NamedLocal(n))) if n == "vp"),
             "{out:?}"
+        );
+    }
+
+    /// The lift runs a host call as a statement and carries its result into
+    /// the arms after it: `v.set(t, x); if c { store(v.set(t, x)) }` may be
+    /// one call. Running it again in the arm would set twice; the stored
+    /// value is a hole (PR #157 review).
+    #[test]
+    fn a_call_run_in_an_enclosing_body_is_not_run_again() {
+        cov_mark::check!(in_place_mutation_ran_in_enclosing_body);
+        let call = m_set(
+            "vp",
+            SorobanExpr::Param("t".into()),
+            SorobanExpr::Param("x".into()),
+        );
+        let nested = |outer: Vec<SorobanStmt>| {
+            let mut body = vec![let_map("vp"), SorobanStmt::Expr(call.clone())];
+            body.extend(outer);
+            body
+        };
+        let arm = SorobanStmt::If {
+            condition: SorobanExpr::Param("c".into()),
+            then_body: vec![store(call.clone())],
+            else_body: vec![],
+        };
+        let out = materialize_in_place_mutation_values(nested(vec![arm]));
+        let SorobanStmt::If { then_body, .. } = &out[2] else {
+            panic!("{out:?}")
+        };
+        assert_eq!(
+            format!("{then_body:?}"),
+            format!("{:?}", vec![store(SorobanExpr::UnknownVal)]),
         );
     }
 }
