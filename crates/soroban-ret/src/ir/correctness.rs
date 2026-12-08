@@ -3585,11 +3585,48 @@ fn names_of(e: &SorobanExpr) -> HashSet<String> {
     out
 }
 
-/// Does any statement bind, assign or mutate in place one of `names`?
+/// Methods known to leave their receiver as it was. Any other method called
+/// on a collection (`pop_back`, `pop_front`, `set`, `truncate`, a method the
+/// lift names that is not listed) counts as a write to it.
+const READ_ONLY_METHODS: &[&str] = &[
+    "get",
+    "get_unchecked",
+    "try_get",
+    "try_get_unchecked",
+    "len",
+    "is_empty",
+    "contains_key",
+    "contains",
+    "keys",
+    "values",
+    "first",
+    "last",
+    "first_unchecked",
+    "last_unchecked",
+    "try_first",
+    "try_last",
+    "first_index_of",
+    "last_index_of",
+    "binary_search",
+    "iter",
+    "clone",
+    "slice",
+    "to_val",
+    "into_val",
+    "to_xdr",
+    "to_string",
+    "require_auth",
+    "require_auth_for_args",
+];
+
+/// Does any statement bind, assign or change one of `names`? A method call
+/// on one of them is a change unless the method is known to only read.
 fn stmts_write_any(stmts: &[SorobanStmt], names: &HashSet<String>) -> bool {
     let mutates = |e: &SorobanExpr| {
         expr_any(e, &|x| {
-            is_in_place_mutation(x) && receiver_name(x).is_some_and(|n| names.contains(&n))
+            matches!(x, SorobanExpr::MethodCall { method, .. }
+                if !READ_ONLY_METHODS.contains(&method.as_str()))
+                && receiver_name(x).is_some_and(|n| names.contains(&n))
         })
     };
     stmts.iter().any(|s| match s {
@@ -3725,21 +3762,37 @@ fn stmt_own_exprs(s: &SorobanStmt) -> Vec<&SorobanExpr> {
 pub fn materialize_in_place_mutation_values(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
     let mut bound = HashSet::new();
     collect_let_names(&stmts, &mut bound);
-    materialize_in(stmts, &bound)
+    materialize_in(stmts, &bound, &HashSet::new(), false)
 }
 
-fn materialize_in(stmts: Vec<SorobanStmt>, bound: &HashSet<String>) -> Vec<SorobanStmt> {
+/// `read_after` holds the names read by what runs after this body ends (the
+/// rest of every enclosing body); `in_loop` says this body may run again,
+/// so its own earlier statements may also run after it.
+fn materialize_in(
+    stmts: Vec<SorobanStmt>,
+    bound: &HashSet<String>,
+    read_after: &HashSet<String>,
+    in_loop: bool,
+) -> Vec<SorobanStmt> {
+    let n = stmts.len();
+    let mut nested_after: Vec<HashSet<String>> = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut after = read_after.clone();
+        after.extend(collect_referenced_names(&stmts[i + 1..]));
+        nested_after.push(after);
+    }
     let stmts: Vec<SorobanStmt> = stmts
         .into_iter()
-        .map(|s| match s {
+        .zip(nested_after)
+        .map(|(s, after)| match s {
             SorobanStmt::If {
                 condition,
                 then_body,
                 else_body,
             } => SorobanStmt::If {
                 condition,
-                then_body: materialize_in(then_body, bound),
-                else_body: materialize_in(else_body, bound),
+                then_body: materialize_in(then_body, bound, &after, in_loop),
+                else_body: materialize_in(else_body, bound, &after, in_loop),
             },
             SorobanStmt::Match { scrutinee, arms } => SorobanStmt::Match {
                 scrutinee,
@@ -3747,14 +3800,16 @@ fn materialize_in(stmts: Vec<SorobanStmt>, bound: &HashSet<String>) -> Vec<Sorob
                     .into_iter()
                     .map(|a| super::soroban_ir::MatchArm {
                         pattern: a.pattern,
-                        body: materialize_in(a.body, bound),
+                        body: materialize_in(a.body, bound, &after, in_loop),
                     })
                     .collect(),
             },
             SorobanStmt::Loop { body } => SorobanStmt::Loop {
-                body: materialize_in(body, bound),
+                body: materialize_in(body, bound, &after, true),
             },
-            SorobanStmt::Block(body) => SorobanStmt::Block(materialize_in(body, bound)),
+            SorobanStmt::Block(body) => {
+                SorobanStmt::Block(materialize_in(body, bound, &after, in_loop))
+            }
             SorobanStmt::For {
                 var,
                 start,
@@ -3766,7 +3821,7 @@ fn materialize_in(stmts: Vec<SorobanStmt>, bound: &HashSet<String>) -> Vec<Sorob
                 start,
                 end,
                 step,
-                body: materialize_in(body, bound),
+                body: materialize_in(body, bound, &after, true),
             },
             other => other,
         })
@@ -3828,13 +3883,18 @@ fn materialize_in(stmts: Vec<SorobanStmt>, bound: &HashSet<String>) -> Vec<Sorob
                 // exactly the call's value (where a `()` is accepted and so
                 // silently wrong; anywhere else it does not compile), and
                 // nothing reads the receiver after: not the statements that
-                // follow, and not the rest of this one.
-                let stored_or_returned = match &stmt {
-                    SorobanStmt::Expr(SorobanExpr::StorageSet { value, .. }) => **value == call,
-                    SorobanStmt::Return(Some(e)) => *e == call,
-                    _ => false,
+                // follow, not the rest of this one, and, for a store, not
+                // what follows the enclosing bodies nor a next iteration of
+                // an enclosing loop (a `return` leaves all of those behind).
+                let (stored, returned) = match &stmt {
+                    SorobanStmt::Expr(SorobanExpr::StorageSet { value, .. }) => {
+                        (**value == call, false)
+                    }
+                    SorobanStmt::Return(Some(e)) => (false, *e == call),
+                    _ => (false, false),
                 };
-                if !stored_or_returned {
+                if !(stored || returned) || (stored && (in_loop || read_after.contains(&recv_name)))
+                {
                     continue;
                 }
                 let mut later = stmts[i + 1..].to_vec();
@@ -6093,5 +6153,96 @@ mod tests {
         ];
         let out = materialize_in_place_mutation_values(body.clone());
         assert_eq!(format!("{out:?}"), format!("{body:?}"));
+    }
+
+    /// A `pop_back` between the earlier call and the store changes the
+    /// collection: the store is not the earlier statement's result, so the
+    /// call runs again right before it instead.
+    #[test]
+    fn a_pop_between_is_a_write() {
+        let call = SorobanExpr::MethodCall {
+            object: Box::new(SorobanExpr::NamedLocal("v".into())),
+            method: "push_back".into(),
+            args: vec![SorobanExpr::Param("x".into())],
+        };
+        let pop = SorobanStmt::Expr(SorobanExpr::MethodCall {
+            object: Box::new(SorobanExpr::NamedLocal("v".into())),
+            method: "pop_back".into(),
+            args: vec![],
+        });
+        let out = materialize_in_place_mutation_values(vec![
+            let_map("v"),
+            SorobanStmt::Expr(call.clone()),
+            pop,
+            store(call.clone()),
+        ]);
+        assert_eq!(out.len(), 5, "{out:?}");
+        assert!(
+            matches!(&out[3], SorobanStmt::Expr(e) if *e == call),
+            "{out:?}"
+        );
+        assert!(
+            matches!(&out[4], SorobanStmt::Expr(SorobanExpr::StorageSet { value, .. })
+                if **value == SorobanExpr::NamedLocal("v".into())),
+            "{out:?}"
+        );
+    }
+
+    /// A store nested in an `if` whose collection is read after the `if`,
+    /// or nested in a loop whose next iteration reads it, is not hoisted: the
+    /// read could mean the collection before the call. A `return` leaves
+    /// both behind, so it still is.
+    #[test]
+    fn a_nested_store_read_outside_is_left() {
+        let call = m_set(
+            "vp",
+            SorobanExpr::Param("t".into()),
+            SorobanExpr::UnknownVal,
+        );
+        let len = SorobanStmt::Expr(SorobanExpr::MethodCall {
+            object: Box::new(SorobanExpr::NamedLocal("vp".into())),
+            method: "len".into(),
+            args: vec![],
+        });
+        let read_after_if = vec![
+            let_map("vp"),
+            SorobanStmt::If {
+                condition: SorobanExpr::Param("c".into()),
+                then_body: vec![store(call.clone())],
+                else_body: vec![],
+            },
+            len.clone(),
+        ];
+        let out = materialize_in_place_mutation_values(read_after_if.clone());
+        assert_eq!(format!("{out:?}"), format!("{read_after_if:?}"));
+
+        let in_loop = vec![
+            let_map("vp"),
+            SorobanStmt::Loop {
+                body: vec![len.clone(), store(call.clone())],
+            },
+        ];
+        let out = materialize_in_place_mutation_values(in_loop.clone());
+        assert_eq!(format!("{out:?}"), format!("{in_loop:?}"));
+
+        let returned = vec![
+            let_map("vp"),
+            SorobanStmt::Loop {
+                body: vec![len.clone(), SorobanStmt::Return(Some(call.clone()))],
+            },
+            len,
+        ];
+        let out = materialize_in_place_mutation_values(returned);
+        let SorobanStmt::Loop { body } = &out[1] else {
+            panic!("{out:?}")
+        };
+        assert!(
+            matches!(&body[1], SorobanStmt::Expr(e) if *e == call),
+            "{out:?}"
+        );
+        assert!(
+            matches!(&body[2], SorobanStmt::Return(Some(SorobanExpr::NamedLocal(n))) if n == "vp"),
+            "{out:?}"
+        );
     }
 }
