@@ -4459,6 +4459,33 @@ fn an_arm_that_branches_out_keeps_no_return() {
     assert!(!src.contains("return;"), "{src}");
 }
 
+/// An arm that ends in `return` and branches out to a trap on the way:
+/// `block { if a { br_if 1 (b); w(1); return } } unreachable`. Its `return`
+/// is made explicit, so the trap the lift drops with the `br_if` must stay,
+/// or the path where `b` holds would return instead of trapping. Its
+/// condition is not proven, so the guard is a hole (PR #157 review).
+#[test]
+fn a_branch_to_a_trap_before_a_return_is_kept() {
+    let wat = r#"(module
+      (import "env" "w" (func $w (param i64)))
+      (func (export "f") (param $a i64) (param $b i64)
+        (block
+          (if (i64.ne (local.get $a) (i64.const 0)) (then
+            (br_if 1 (i64.ne (local.get $b) (i64.const 0)))
+            (call $w (i64.const 1))
+            (return))))
+        (unreachable)))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    let arm = src
+        .split("if arg0 != 0 {")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no arm:\n{src}"));
+    let guard = arm.find("if todo!(");
+    let ret = arm.find("return;");
+    assert!(guard.is_some() && guard < ret, "{src}");
+}
+
 /// aqua-rewards builds its unit `DataKey`s through one helper that picks
 /// the variant's name by a flag: `if flag & 1 { "TotalShares" } else {
 /// "TokenShare" }`, the name written by an inlined symbol builder in either

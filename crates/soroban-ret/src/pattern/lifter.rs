@@ -9596,6 +9596,40 @@ impl<'a> LiftContext<'a> {
                 pending_join = Some(self.stack.len());
             }
             match &blocks[i] {
+                // A `br_if` out of an `if` arm that ends in the function's
+                // `return`, to a label that traps (see `TRAP_BRANCH_GUARDS`):
+                // the arm's `return` is made explicit, so the trap is kept
+                // here, or that path would return instead (PR #157 review).
+                // A failed decode's trap after a call the lift typed is the
+                // typed call's own.
+                StructuredBlock::Instruction(instr @ crate::wasm::ir::WasmInstr::BrIf(_))
+                    if self.inline_depth == 0
+                        && self.return_type.is_none()
+                        && TRAP_BRANCH_GUARDS.with(|g| {
+                            g.borrow()
+                                .get(&(instr as *const crate::wasm::ir::WasmInstr as usize))
+                                .is_some_and(|call| {
+                                    !call.is_some_and(|c| {
+                                        TYPED_DECODE_CALLS.with(|t| t.borrow().contains(&c))
+                                    })
+                                })
+                        }) =>
+                {
+                    cov_mark::hit!(trap_branch_kept_as_guard);
+                    // The condition is a hole: the lift of such conditions is
+                    // not proven (a decode status read as a placeholder
+                    // constant, `2 != 69`), and `if has(k) { panic!() }` is
+                    // folded elsewhere into `get(k).unwrap()`, the opposite
+                    // test. A hole says only that the arm may trap here.
+                    self.stack.pop();
+                    self.stmts.push(SorobanStmt::If {
+                        condition: SorobanExpr::UnknownVal,
+                        then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+                        else_body: Vec::new(),
+                    });
+                    i += 1;
+                    continue;
+                }
                 // Flat BrIf(0) at the instruction level: these appear when a Block
                 // body has multiple BrIf(0) instructions and the Block handler only
                 // captured the first one. Subsequent BrIf(0) in the body become flat
@@ -15097,11 +15131,14 @@ fn lift_function_body_once(
         trap_label_value_blocks(&unrewritten, &mut t);
     });
     ARM_TRAP_LABELS.with(|t| {
-        let mut t = t.borrow_mut();
-        t.clear();
-        // The function's own label: a branch to it returns.
-        arm_trap_labels(&structured, &mut vec![LabelEnd::Returns], &mut t);
-        arm_trap_labels(&unrewritten, &mut vec![LabelEnd::Returns], &mut t);
+        TRAP_BRANCH_GUARDS.with(|g| {
+            let (mut t, mut g) = (t.borrow_mut(), g.borrow_mut());
+            t.clear();
+            g.clear();
+            // The function's own label: a branch to it returns.
+            arm_trap_labels(&structured, &mut vec![LabelEnd::Returns], &mut t, &mut g);
+            arm_trap_labels(&unrewritten, &mut vec![LabelEnd::Returns], &mut t, &mut g);
+        })
     });
     NICHE_PROOF_ARMS.with(|t| {
         let mut t = t.borrow_mut();
@@ -17719,6 +17756,7 @@ fn arm_trap_labels(
     seq: &[super::structurize::StructuredBlock],
     enclosing: &mut Vec<LabelEnd>,
     out: &mut HashMap<usize, Vec<bool>>,
+    guards: &mut HashMap<usize, Option<usize>>,
 ) {
     use super::structurize::StructuredBlock as SB;
     use crate::wasm::ir::WasmInstr as WI;
@@ -17758,12 +17796,12 @@ fn arm_trap_labels(
         match b {
             SB::Block { body, .. } => {
                 enclosing.push(traps_after);
-                arm_trap_labels(body, enclosing, out);
+                arm_trap_labels(body, enclosing, out, guards);
                 enclosing.pop();
             }
             SB::Loop { body, .. } => {
                 enclosing.push(LabelEnd::Runs);
-                arm_trap_labels(body, enclosing, out);
+                arm_trap_labels(body, enclosing, out, guards);
                 enclosing.pop();
             }
             SB::IfElse {
@@ -17772,19 +17810,68 @@ fn arm_trap_labels(
                 ..
             } => {
                 enclosing.push(traps_after);
-                let labels: Vec<bool> = enclosing
-                    .iter()
-                    .rev()
-                    .map(|l| *l != LabelEnd::Runs)
-                    .collect();
+                let ends: Vec<LabelEnd> = enclosing.iter().rev().copied().collect();
+                let labels: Vec<bool> = ends.iter().map(|l| *l != LabelEnd::Runs).collect();
                 for arm in [then_body, else_body] {
                     // An empty `Vec`'s address names no one arm.
                     if !arm.is_empty() {
                         out.insert(arm.as_ptr() as usize, labels.clone());
                     }
-                    arm_trap_labels(arm, enclosing, out);
+                    if matches!(arm.last(), Some(SB::Instruction(WI::Return))) {
+                        trap_branches(arm, 0, &ends, guards);
+                    }
+                    arm_trap_labels(arm, enclosing, out, guards);
                 }
                 enclosing.pop();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The `br_if`s in `seq`, code at nesting `depth` inside an `if` arm whose
+/// labels are `ends`, that leave the arm for a label that traps (see
+/// [`TRAP_BRANCH_GUARDS`]).
+fn trap_branches(
+    seq: &[super::structurize::StructuredBlock],
+    depth: u32,
+    ends: &[LabelEnd],
+    out: &mut HashMap<usize, Option<usize>>,
+) {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    for (i, b) in seq.iter().enumerate() {
+        match b {
+            SB::Instruction(ins @ WI::BrIf(k))
+                if *k >= depth && ends.get((k - depth) as usize) == Some(&LabelEnd::Traps) =>
+            {
+                let call = (i >= 5
+                    && matches!(
+                        &seq[i - 4..i],
+                        [
+                            SB::Instruction(WI::LocalGet(_)),
+                            SB::Instruction(WI::I64Load(_)),
+                            SB::Instruction(WI::I64Eqz),
+                            SB::Instruction(WI::I32Eqz),
+                        ]
+                    ))
+                .then(|| match &seq[i - 5] {
+                    SB::Instruction(c @ WI::Call(_)) => Some(c as *const WI as usize),
+                    _ => None,
+                })
+                .flatten();
+                out.insert(ins as *const WI as usize, call);
+            }
+            SB::Block { body, .. } | SB::Loop { body, .. } => {
+                trap_branches(body, depth + 1, ends, out)
+            }
+            SB::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                trap_branches(then_body, depth + 1, ends, out);
+                trap_branches(else_body, depth + 1, ends, out);
             }
             _ => {}
         }
@@ -18638,6 +18725,13 @@ thread_local! {
     /// the arm: whether a branch to each label around it, the `if`'s own
     /// first, runs nothing that lasts (see [`arm_trap_labels`]).
     static ARM_TRAP_LABELS: RefCell<HashMap<usize, Vec<bool>>> = RefCell::new(HashMap::new());
+    /// The `br_if`s, by address, that leave an `if` arm ending in `return`
+    /// for a label that traps (see [`arm_trap_labels`]), each with the
+    /// address of the call before it when it has the shape of a failed
+    /// decode's trap ([`typed_decode_trap_at`]). Lifted as `if c { panic!() }`
+    /// so the trap is kept where the arm's `return` is made explicit.
+    static TRAP_BRANCH_GUARDS: RefCell<HashMap<usize, Option<usize>>> =
+        RefCell::new(HashMap::new());
     /// The `if` arms of the function being lifted, inlined helpers
     /// included, that leave a local proven different from a constant, by
     /// the address of their `then_body` (see [`niche_proof_arms`]).
