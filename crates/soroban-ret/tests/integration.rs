@@ -4786,6 +4786,50 @@ fn arb_bot_init_refuses_a_second_call() {
     );
 }
 
+/// A guarded block in a loop overwrites a parameter-backed local with zero;
+/// a second block skips a host call where that local is zero. After the
+/// first block the local is unknown, not stale: the second guard is kept,
+/// with a hole for its condition, rather than spliced as always-pass (PR #166
+/// review).
+#[test]
+fn a_guard_on_a_join_holed_local_is_kept() {
+    cov_mark::check!(guard_on_holed_local_kept);
+    // The spec of `f(a: u64, b: u64) -> u64`, XDR.
+    let wat = r#"(module
+  (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\00\06")
+  (import "x" "4" (func $ts (result i64)))
+  (func (export "f") (param $a i64) (param $b i64) (result i64) (local $x i64)
+    local.get $a
+    local.set $x
+    loop
+      block
+        call $ts
+        i64.const 5
+        i64.lt_u
+        br_if 0
+        i64.const 0
+        local.set $x
+      end
+      block
+        local.get $x
+        i64.eqz
+        br_if 0
+        call $ts
+        drop
+      end
+    end
+    local.get $a
+    local.get $b
+    i64.add))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    let flat = squashed(&src);
+    assert!(
+        flat.contains("if todo!(\"unknown value\") { env.ledger().timestamp(); }"),
+        "the second guard is kept as a hole:\n{src}"
+    );
+}
+
 /// band's `relay` reads each rate inside a loop body guarded by a
 /// `block` + `br_if`. The body wrote the local the rate is read from, and
 /// after the guard the lift kept the local's value from before the body:
