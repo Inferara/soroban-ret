@@ -3700,6 +3700,10 @@ impl<'a> LiftContext<'a> {
             return None;
         }
         cov_mark::hit!(ledger_timestamp_helper_lowered);
+        // A host read, as when inlined: a caller whose only host call it is
+        // keeps its lifted body (the arithmetic-only shortcut would replace
+        // it, time checks included, by its return value).
+        self.found_host_calls = true;
         self.stack.push(StackVal::HostCallResult(Box::new(
             SorobanExpr::ValConvert {
                 value: Box::new(SorobanExpr::LedgerTimestamp),
