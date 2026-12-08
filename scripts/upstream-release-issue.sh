@@ -26,11 +26,16 @@ run() {
     fi
 }
 
-# The label may not exist yet in a fresh repository or fork.
-if ! gh label list --limit 200 --json name --jq '.[].name' | grep -qx "$LABEL"; then
-    run gh label create "$LABEL" --color "0366d6" \
-        --description "A newer upstream soroban-rs release than the pinned one exists"
-fi
+# Either label may not exist yet in a fresh repository or fork, and
+# `gh issue create --label` fails on a missing one.
+labels="$(gh label list --limit 500 --json name --jq '.[].name')"
+ensure_label() {
+    if ! grep -qx "$1" <<<"$labels"; then
+        run gh label create "$1" --color "0366d6" --description "$2"
+    fi
+}
+ensure_label "$LABEL" "A newer upstream soroban-rs release than the pinned one exists"
+ensure_label dependencies "Pull requests that update a dependency file"
 
 existing="$(gh issue list --state open --label "$LABEL" --limit 1 --json number --jq '.[0].number // empty')"
 

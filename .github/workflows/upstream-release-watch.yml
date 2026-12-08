@@ -6,28 +6,53 @@ name: Upstream release watch
 # this job also covers what it skips: pre-releases, and crates such as
 # soroban-env-host that are only locked transitively. It keeps ONE open issue,
 # labelled `upstream-release`, updated in place while a newer release exists
-# and closed once Cargo.lock catches up. Tracker: issue #75.
+# and closed once the default branch's Cargo.lock catches up. Tracker: #75.
 
 on:
   schedule:
     # Mondays 06:00 UTC.
     - cron: "0 6 * * 1"
   workflow_dispatch:
+  # Only the script tests run on a PR; the issue is never touched from one.
+  pull_request:
+    paths:
+      - scripts/check-upstream-soroban.py
+      - scripts/test_check_upstream_soroban.py
+      - scripts/upstream-release-issue.sh
+      - .github/workflows/upstream-release-watch.yml
 
 permissions:
   contents: read
-  issues: write
 
 concurrency:
-  group: upstream-release-watch
+  group: upstream-release-watch-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  watch:
-    name: Compare pinned soroban crates with crates.io
+  test:
+    name: Test the version comparison
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Unit tests
+        run: python3 -m unittest discover -s scripts -p 'test_check_upstream_soroban.py' -v
+      - name: Issue script parses
+        run: bash -n scripts/upstream-release-issue.sh
+
+  watch:
+    name: Compare pinned soroban crates with crates.io
+    needs: test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      # The issue tracks the default branch. A manual run started from another
+      # branch must not close it because that branch's pins are current.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
 
       - name: Compare with crates.io
         id: check
