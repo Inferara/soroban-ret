@@ -630,7 +630,9 @@ fn effects_json(e: &soroban_ret_equiv::EffectCoverage) -> serde_json::Value {
     })
 }
 
-/// Fixtures (`tests/fixtures/test_*.wasm`) plus every mainnet corpus contract.
+/// Fixtures (`tests/fixtures/test_*.wasm`), their rebuilds with newer SDKs
+/// (`tests/fixtures/sdk<major>/test_*.wasm`, named `sdk<major>/test_*`), plus
+/// every mainnet corpus contract.
 /// Corpus contracts whose decompiled output does not (yet) recompile are routed
 /// to the `not_recompilable` bucket by the harness rather than excluded here, so
 /// newly-recompilable contracts are picked up and executed automatically.
@@ -638,7 +640,28 @@ fn collect_targets(root: &std::path::Path) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
 
     let fixtures = root.join("tests/fixtures");
-    if let Ok(entries) = fs::read_dir(&fixtures) {
+    let fixture_dirs = std::iter::once((fixtures.clone(), String::new())).chain(
+        fs::read_dir(&fixtures)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("sdk"))
+            })
+            .map(|p| {
+                let prefix = format!("{}/", p.file_name().unwrap().to_string_lossy());
+                (p, prefix)
+            })
+            .collect::<Vec<_>>(),
+    );
+    for (dir, prefix) in fixture_dirs {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
         let mut fs_paths: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path())
@@ -651,7 +674,7 @@ fn collect_targets(root: &std::path::Path) -> Vec<(String, PathBuf)> {
             .collect();
         fs_paths.sort();
         for p in fs_paths {
-            let name = p.file_stem().unwrap().to_string_lossy().into_owned();
+            let name = format!("{prefix}{}", p.file_stem().unwrap().to_string_lossy());
             out.push((name, p));
         }
     }

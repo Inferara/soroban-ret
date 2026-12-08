@@ -52,7 +52,7 @@ pub fn detect_standard_interfaces(registry: &TypeRegistry) -> Vec<StandardInterf
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ::stellar_xdr::curr::{ScSpecFunctionInputV0, ScSpecFunctionV0, ScSpecTypeDef};
+    use ::stellar_xdr::{ScSpecFunctionInputV0, ScSpecFunctionV0, ScSpecTypeDef};
     use std::collections::BTreeMap;
 
     fn make_fn(name: &str) -> ScSpecFunctionV0 {

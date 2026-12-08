@@ -1,6 +1,6 @@
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
-use stellar_xdr::curr::ScSpecTypeDef;
+use stellar_xdr::ScSpecTypeDef;
 
 use super::functions::{
     generate_stmt, generate_stmt_result_wrapped, generate_stmts_with_tail,
@@ -274,7 +274,7 @@ fn generate_contract_fn(
         && func
             .return_type
             .as_ref()
-            .is_some_and(|t| !matches!(t, stellar_xdr::curr::ScSpecTypeDef::Void))
+            .is_some_and(|t| !matches!(t, stellar_xdr::ScSpecTypeDef::Void))
     {
         quote! { todo!("decompiled function body") }
     } else {
@@ -627,26 +627,53 @@ fn strip_contractevent_topics_ast(file: &mut syn::File) {
     use syn::visit_mut::VisitMut;
     struct V;
     impl VisitMut for V {
-        fn visit_attribute_mut(&mut self, attr: &mut syn::Attribute) {
-            if attr.path().is_ident("contractevent")
-                && let syn::Meta::List(list) = &attr.meta
-            {
-                // Collapse `#[contractevent(topics = [...])]` to bare
-                // `#[contractevent]`. We do this only when the attribute
-                // contains *only* a `topics = ...` clause; if other future
-                // parameters appear we preserve them.
-                let only_has_topics = syn::parse2::<TopicsOnly>(list.tokens.clone()).is_ok();
-                if only_has_topics {
-                    let path = list.path.clone();
-                    attr.meta = syn::Meta::Path(path);
+        fn visit_item_struct_mut(&mut self, item: &mut syn::ItemStruct) {
+            let default_topic = snake_case(&item.ident.to_string());
+            for attr in &mut item.attrs {
+                if attr.path().is_ident("contractevent")
+                    && let syn::Meta::List(list) = &attr.meta
+                {
+                    // Collapse `#[contractevent(topics = ["<name>"])]` to bare
+                    // `#[contractevent]` only when the one topic is the one the
+                    // SDK derives anyway (the struct name in snake_case). A
+                    // custom topic, or any other clause (`data_format`), keeps
+                    // the attribute as written.
+                    let is_default = syn::parse2::<TopicsOnly>(list.tokens.clone())
+                        .is_ok_and(|t| t.0 == [default_topic.clone()]);
+                    if is_default {
+                        let path = list.path.clone();
+                        attr.meta = syn::Meta::Path(path);
+                    }
                 }
             }
-            syn::visit_mut::visit_attribute_mut(self, attr);
+            syn::visit_mut::visit_item_struct_mut(self, item);
         }
     }
 
-    // Helper parse target: matches `topics = [...]` exactly.
-    struct TopicsOnly;
+    /// The struct name as the SDK's `#[contractevent]` derives its default
+    /// topic (`heck`'s snake case). Only the simple shapes are converted
+    /// exactly; anything else (acronyms) may differ, which only keeps the
+    /// explicit topic.
+    fn snake_case(s: &str) -> String {
+        let mut out = String::new();
+        let mut prev_lower_or_digit = false;
+        for c in s.chars() {
+            if c.is_uppercase() {
+                if prev_lower_or_digit {
+                    out.push('_');
+                }
+                out.extend(c.to_lowercase());
+                prev_lower_or_digit = false;
+            } else {
+                out.push(c);
+                prev_lower_or_digit = c.is_lowercase() || c.is_ascii_digit();
+            }
+        }
+        out
+    }
+
+    // Helper parse target: matches `topics = ["..", ..]` exactly.
+    struct TopicsOnly(Vec<String>);
     impl syn::parse::Parse for TopicsOnly {
         fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
             let ident: syn::Ident = input.parse()?;
@@ -654,11 +681,22 @@ fn strip_contractevent_topics_ast(file: &mut syn::File) {
                 return Err(input.error("expected `topics`"));
             }
             let _: syn::Token![=] = input.parse()?;
-            let _: syn::ExprArray = input.parse()?;
+            let arr: syn::ExprArray = input.parse()?;
             if !input.is_empty() {
                 return Err(input.error("unexpected trailing tokens"));
             }
-            Ok(TopicsOnly)
+            let topics = arr
+                .elems
+                .iter()
+                .map(|e| match e {
+                    syn::Expr::Lit(syn::ExprLit {
+                        lit: syn::Lit::Str(s),
+                        ..
+                    }) => Ok(s.value()),
+                    _ => Err(input.error("topic is not a string literal")),
+                })
+                .collect::<syn::Result<Vec<_>>>()?;
+            Ok(TopicsOnly(topics))
         }
     }
 
@@ -1044,6 +1082,26 @@ mod tests {
     }
 
     #[test]
+    fn strip_contractevent_topics_ast_keeps_custom_topic_and_data_format() {
+        // A topic that is not the struct name in snake case is not the SDK
+        // default, so dropping it would change the event the contract emits.
+        let mut file: syn::File = syn::parse2(quote! {
+            #[contractevent(topics = ["xfer"])]
+            pub struct Transfer { pub amount: i128 }
+            #[contractevent(topics = ["swap_done"], data_format = "vec")]
+            pub struct SwapDone { pub amount: i128 }
+            #[contractevent(topics = ["swap_done"])]
+            pub struct SwapDone2 { pub amount: i128 }
+        })
+        .unwrap();
+        super::strip_contractevent_topics_ast(&mut file);
+        let out = prettyplease::unparse(&file);
+        assert!(out.contains(r#"topics = ["xfer"]"#), "got: {out}");
+        assert!(out.contains(r#"data_format = "vec""#), "got: {out}");
+        assert_eq!(out.matches("#[contractevent]").count(), 0, "got: {out}");
+    }
+
+    #[test]
     fn assemble_generic_module_with_typed_signature() {
         let mut module = ContractModule::new("g".to_string());
         module.is_soroban = false;
@@ -1070,7 +1128,7 @@ mod tests {
     }
 
     use crate::ir::high_level_ir::FnParam;
-    use stellar_xdr::curr::{ScSpecTypeBytesN, ScSpecTypeDef, ScSpecTypeResult};
+    use stellar_xdr::{ScSpecTypeBytesN, ScSpecTypeDef, ScSpecTypeResult};
 
     #[test]
     fn assemble_generic_module_uses_spec_when_no_wasm_signature() {
@@ -1250,7 +1308,7 @@ mod tests {
         // The SDK encodes `Result<(), E>`'s ok-type as an *empty tuple*, not
         // `Void`. Both render as `()`, and both must get an `Ok(())` tail — a
         // non-unit ok-type (a lost value) must not.
-        use stellar_xdr::curr::ScSpecTypeTuple;
+        use stellar_xdr::ScSpecTypeTuple;
         let mut module = ContractModule::new("Contract".to_string());
         module.error_enums.push(crate::ir::high_level_ir::TypeDef {
             kind: crate::ir::high_level_ir::TypeDefKind::ErrorEnum,

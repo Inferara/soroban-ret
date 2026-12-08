@@ -7,6 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed — soroban 30.0.0 (protocol 30); generated Rust targets SDK 30 (issues #76, #77)
+
+The decompiler now builds against soroban-spec, soroban-meta and
+soroban-spec-rust 30.0.0 and stellar-xdr 30.0.0. The equivalence harness
+runs on soroban-sdk 30.0.0 (soroban-env-host 30.0.1).
+
+**Supported input:** contracts built with soroban-sdk 20 to 30, protocol 20
+to 30. Measured on 20.0.3 to 26.0.1 (the mainnet corpus and fixtures) and on
+30.0.0 (the new `tests/fixtures/sdk30/` rebuilds and the SDK's own test
+contracts).
+
+**Output:** the generated Rust compiles against soroban-sdk 30.0.0. The
+compile-back and equivalence verify crates pin `=30.0.0` and build with
+`STELLAR_CLI_VERSION` set, which the 30 SDK requires. SDK 28 changed how
+events and structs are encoded, and the output follows:
+
+- A map event from an SDK older than 28 is rendered with `sparse = false`,
+  so it keeps publishing every field; SDK 28+ map events are sparse by
+  default. Vec and single-value events carry their `data_format`.
+- `#[contractevent]` no longer takes `export`, so it is not emitted. A
+  `topics = ["x"]` is collapsed only when `x` is the default topic, the
+  snake_case struct name.
+- A struct decoded from a map reads a missing `Option` field as `None` and
+  ignores unknown keys under SDK 28+ (`sparse_map_unpack_to_linear_memory`).
+  There is no opt-out, so a
+  recompiled pre-28 contract can accept a map the original rejected. This
+  is a known semantic delta.
+
+**Protocol 27 to 30 in the lift:**
+
+- Every host function in the protocol 30 `env.json` now resolves by name.
+  33 were missing, 22 of them already in protocol 25/26: poseidon, BN254
+  field ops and MSM, on-curve checks, u256/i256 checked ops,
+  `extend_*_ttl_v2`, muxed-address strkeys. Those with no SDK method to
+  lower to (ML-DSA signature checks, delegated account auth, executable
+  tags and refs, and the others) render as a named hole that keeps every
+  operand.
+- The sparse map host functions decode like their non-sparse forms.
+- Val tag 79 (`ExecutableTagObject`) is a genuine type tag.
+- SDK 30 writes fully qualified spec type names. They are reduced the way
+  stellar-cli does before the spec is read.
+- SDK 28+ keeps a spec-shaking marker alive with a volatile `i32.load8_u`
+  of an `SpEcV1` record next to error panics and event publishes. The
+  parser drops those reads; left in, they cut guard conditions apart.
+
+There are no new spec entry kinds or type definitions. Spec consistency
+stays at 0 dropped or extra functions and 0 arity mismatches, on the
+fixtures and the corpus.
+
+The five `tests/fixtures-src` contracts rebuilt with SDK 30 decompile the
+same as their 26.x builds, and `test_sub_u64` now names its own error enum.
+`scripts/build-fixtures-sdk.sh` rebuilds them. The SDK's own v30.0.0 test
+contracts score 97.2% accuracy against 98.0% for their 26.x builds; the
+lifter gaps are tracked in #162.
+
 ### Fixed — `if has(&k) { panic!("..") }` is kept, and not read as `get(&k).unwrap()` (issue #80)
 
 `panic!("msg")` calls `core::panicking::panic_fmt`, which builds the message

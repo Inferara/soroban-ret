@@ -30,6 +30,22 @@ of it carry very different confidence:
   entries in [`CHANGELOG.md`](CHANGELOG.md). A hole is honest; a wrong value
   that compiles is not.
 
+**Supported SDKs.** Contracts built with soroban-sdk 20 through 30 (protocol
+up to 30) are read; the gates measure builds from SDK 20.0.3 to 26.0.1 (the
+mainnet corpus and fixtures) and 30.0.0 (the `tests/fixtures-src` rebuilds).
+The spec and meta parsers are soroban-spec/soroban-meta 30.0.0, every
+protocol-30 host function import is named, and SDK 28+ build artifacts
+(spec-shaking marker reads, sparse map host functions, fully qualified spec
+type names) are handled. The generated Rust targets
+**soroban-sdk 30** and is compile- and equivalence-checked against it; it
+needs `stellar contract build` (stellar-cli 30+) to build a deployable wasm.
+SDK 28 changed two behaviours the source cannot opt out of or that it must
+opt out of explicitly: a `#[contracttype]` struct now unpacks tolerantly
+(missing `Option` fields read as `None`, unknown keys are ignored), and a
+map-format `#[contractevent]` leaves void fields out unless declared
+`sparse = false`, which the output writes for contracts built with an SDK
+older than 28.
+
 Stages:
 
 - **Stage 1** — WASM parsing: sections, imports, exports, function bodies, data segments, custom sections (`contractspecv0`, `contractmetav0`, `contractenvmetav0`).

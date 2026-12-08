@@ -12,7 +12,6 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use stellar_xdr::ScSpecTypeDef;
-use stellar_xdr::curr as stellar_xdr;
 
 // Soroban Val tag constants (low byte of a 64-bit packed Val).
 // See: https://github.com/stellar/rs-soroban-env/blob/main/soroban-env-common/src/val.rs
@@ -52,6 +51,9 @@ const TAG_VEC_OBJECT: u64 = 75;
 const TAG_MAP_OBJECT: u64 = 76;
 const TAG_ADDRESS_OBJECT: u64 = 77;
 const TAG_MUXED_ADDRESS_OBJECT: u64 = 78;
+/// Protocol 28 (CAP-85): a host-side executable tag, keying an executable
+/// reference. The last object tag as of protocol 30.
+const TAG_EXECUTABLE_TAG_OBJECT: u64 = 79;
 
 use crate::codegen::types as codegen_types;
 use crate::ir::high_level_ir::{
@@ -406,7 +408,7 @@ fn generate_types(registry: &TypeRegistry, contract: &mut ContractModule) {
     // Events
     for spec in registry.events.values() {
         let name = spec.name.to_utf8_string().unwrap_or_default();
-        let tokens = codegen_types::generate_event(spec);
+        let tokens = codegen_types::generate_event(spec, registry.sdk_major());
         contract.events.push(TypeDef {
             kind: TypeDefKind::Event,
             name,
@@ -18210,7 +18212,7 @@ fn detect_storage_try_get_helper(module: &WasmModule, idx: u32) -> Option<Storag
     };
     if d1 != *d2
         || !(0..=2).contains(&d1)
-        || !(4..=14).contains(tag) && !(64..=78).contains(tag)
+        || !(4..=14).contains(tag) && !(64..=79).contains(tag)
         || !ledger(has, "has_contract_data")
         || !ledger(*get, "get_contract_data")
         || value_off == flag_off
@@ -28633,6 +28635,7 @@ fn val_tag_name(tag: u64) -> Option<&'static str> {
         TAG_MAP_OBJECT => "MapObject",
         TAG_ADDRESS_OBJECT => "AddressObject",
         TAG_MUXED_ADDRESS_OBJECT => "MuxedAddressObject",
+        TAG_EXECUTABLE_TAG_OBJECT => "ExecutableTagObject",
         _ => return None,
     })
 }
@@ -37263,6 +37266,7 @@ mod tests {
             (TAG_MAP_OBJECT, "MapObject"),
             (TAG_ADDRESS_OBJECT, "AddressObject"),
             (TAG_MUXED_ADDRESS_OBJECT, "MuxedAddressObject"),
+            (TAG_EXECUTABLE_TAG_OBJECT, "ExecutableTagObject"),
         ];
         for (tag, name) in expected {
             assert_eq!(val_tag_name(*tag), Some(*name), "tag {tag}");

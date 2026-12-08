@@ -41,7 +41,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use stellar_xdr::curr::ScSpecTypeDef;
+use stellar_xdr::ScSpecTypeDef;
 
 use super::correctness::{
     for_each_expr_in_stmts, for_each_subexpr, map_exprs_in_stmts, map_subexprs,
@@ -1068,7 +1068,7 @@ fn rewrite_region(stmts: Vec<SorobanStmt>, local: &str, plan: &Plan) -> Vec<Soro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stellar_xdr::curr::{ScSpecUdtStructFieldV0, ScSpecUdtStructV0, StringM, VecM};
+    use stellar_xdr::{ScSpecUdtStructFieldV0, ScSpecUdtStructV0, StringM, VecM};
 
     fn registry() -> TypeRegistry {
         let field = |name: &str| ScSpecUdtStructFieldV0 {
@@ -1372,7 +1372,7 @@ mod tests {
     fn a_decode_of_another_type_cancels_the_write() {
         let params = [param(
             "c",
-            ScSpecTypeDef::Udt(stellar_xdr::curr::ScSpecTypeUdt {
+            ScSpecTypeDef::Udt(stellar_xdr::ScSpecTypeUdt {
                 name: "Config".try_into().unwrap(),
             }),
         )];
@@ -1542,7 +1542,7 @@ mod tests {
             on_missing: None,
         };
         let body = vec![SorobanStmt::Expr(read)];
-        let option_u64 = ScSpecTypeDef::Option(Box::new(stellar_xdr::curr::ScSpecTypeOption {
+        let option_u64 = ScSpecTypeDef::Option(Box::new(stellar_xdr::ScSpecTypeOption {
             value_type: Box::new(ScSpecTypeDef::U64),
         }));
         let out = hole_reads_returned_as_another_type(body.clone(), Some(&option_u64));

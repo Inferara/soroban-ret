@@ -3794,11 +3794,12 @@ fn is_bare_panic_body(body: &[SorobanStmt]) -> bool {
 }
 
 /// A genuine `Val` *type* tag — the small-value tags (`U32`..`SymbolSmall`) and
-/// the object tags (`U64Object`..`MuxedAddressObject`). Excludes the ambiguous
+/// the object tags (`U64Object`..`ExecutableTagObject`, the last added in
+/// protocol 28). Excludes the ambiguous
 /// `False`/`True`/`Void`/`Error` tags (0..=3), whose small constants routinely
 /// appear in real comparisons and must not be mistaken for type checks.
 fn is_genuine_val_type_tag(tag: i64) -> bool {
-    matches!(tag, 4..=14 | 64..=78)
+    matches!(tag, 4..=14 | 64..=79)
 }
 
 /// The concrete Rust type the SDK decodes a `Val` type tag into, when it is
@@ -3998,8 +3999,8 @@ type TagMap<'a> = std::collections::HashMap<&'a str, &'static str>;
 /// `try_from_val` tag check against it is a tautology. Types with both a small
 /// and an object representation (`Symbol`, `u64`/`i128`/…) — and value-dependent
 /// `bool` — return `None`: their tag is not fixed, so the check is genuine.
-fn unique_val_tag(td: &stellar_xdr::curr::ScSpecTypeDef) -> Option<&'static str> {
-    use stellar_xdr::curr::ScSpecTypeDef as T;
+fn unique_val_tag(td: &stellar_xdr::ScSpecTypeDef) -> Option<&'static str> {
+    use stellar_xdr::ScSpecTypeDef as T;
     Some(match td {
         T::Address => "AddressObject",
         T::Vec(_) => "VecObject",
@@ -6943,7 +6944,7 @@ fn is_option_field(
     type_name: &str,
     field_name: &str,
 ) -> bool {
-    use stellar_xdr::curr::ScSpecTypeDef;
+    use stellar_xdr::ScSpecTypeDef;
     // Check structs
     if let Some(spec) = registry.structs.get(type_name) {
         for field in spec.fields.iter() {
@@ -9930,10 +9931,7 @@ mod tests {
         }
     }
 
-    fn fnparam(
-        name: &str,
-        td: stellar_xdr::curr::ScSpecTypeDef,
-    ) -> crate::ir::high_level_ir::FnParam {
+    fn fnparam(name: &str, td: stellar_xdr::ScSpecTypeDef) -> crate::ir::high_level_ir::FnParam {
         crate::ir::high_level_ir::FnParam {
             name: name.into(),
             type_def: td,
@@ -9943,7 +9941,7 @@ mod tests {
     #[test]
     fn folds_tautological_address_tag_guard() {
         // addr: Address  →  `addr.get_tag() == Tag::AddressObject` is always true.
-        use stellar_xdr::curr::ScSpecTypeDef;
+        use stellar_xdr::ScSpecTypeDef;
         let out = fold_tautological_tag_guards(
             vec![tag_guard("addr", "AddressObject")],
             &[fnparam("addr", ScSpecTypeDef::Address)],
@@ -9961,7 +9959,7 @@ mod tests {
     fn keeps_ambiguous_symbol_tag_guard() {
         // Symbol has both SymbolSmall and SymbolObject forms — the tag is value-
         // dependent, so the check is genuine and must be left untouched.
-        use stellar_xdr::curr::ScSpecTypeDef;
+        use stellar_xdr::ScSpecTypeDef;
         let out = fold_tautological_tag_guards(
             vec![tag_guard("s", "SymbolObject")],
             &[fnparam("s", ScSpecTypeDef::Symbol)],
@@ -9979,7 +9977,7 @@ mod tests {
     fn keeps_mismatched_tag_guard() {
         // addr: Address checked against VecObject — not a tautology (and a likely
         // lifter confusion); leave it visible rather than fold to a wrong constant.
-        use stellar_xdr::curr::ScSpecTypeDef;
+        use stellar_xdr::ScSpecTypeDef;
         let out = fold_tautological_tag_guards(
             vec![tag_guard("addr", "VecObject")],
             &[fnparam("addr", ScSpecTypeDef::Address)],

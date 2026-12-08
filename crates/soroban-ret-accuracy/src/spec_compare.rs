@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use soroban_ret::codegen::types::generate_type_ident;
 use soroban_ret::spec::TypeRegistry;
-use stellar_xdr::curr::{ScSpecTypeDef, ScSpecUdtUnionCaseV0};
+use stellar_xdr::{ScSpecTypeDef, ScSpecUdtUnionCaseV0};
 
 use crate::ast_compare::{
     ContractInterface, FunctionInfo, MemberInfo, ParamInfo, StructureInfo, TypeInfo, TypeKind,

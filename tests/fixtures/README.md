@@ -61,6 +61,28 @@ run `soroban-ret --info <fixture>` to read it back.
 | `test_contracttrait_path_self.wasm` | rs-soroban-sdk | Trait referenced via `self::` path |
 | `test_contracttrait_path_super.wasm` | rs-soroban-sdk | Trait referenced via `super::` path |
 | `test_workspace_contract.wasm` | rs-soroban-sdk | Multi-crate workspace contract |
+| `sdk30/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the five fixtures-src contracts rebuilt with soroban-sdk 30.0.0 (see below) |
+
+## Rebuilds with newer SDKs (`sdk30/`)
+
+`sdk30/` holds the five `tests/fixtures-src` contracts rebuilt with
+soroban-sdk **30.0.0** through `stellar contract build` (stellar-cli 30.0.1,
+rustc 1.95.0): `scripts/build-fixtures-sdk.sh 30.0.0`. The SDK 26.0.1 builds
+above stay as regression inputs. `integration.rs`
+(`sdk30_builds_decompile_like_their_sdk26_builds`) holds each rebuild to the
+same decompiled source as its 26 build; `sub_u64` differs only because SDK 30
+names the contract's own `Error` enum in the spec, so its variant is recovered.
+The compile-back, spec-consistency and equivalence gates sweep `sdk*/` too.
+
+SDK 30 builds differ from 26 builds in ways the decompiler has to absorb:
+
+- a volatile one-byte read of a 14-byte `SpEcV1…` spec marker on every
+  `panic_with_error!` path and every event publish (stripped at parse time,
+  `wasm/spec_markers.rs`);
+- `sparse_map_new_from_linear_memory` / `sparse_map_unpack_to_linear_memory`
+  for map-format events and `#[contracttype]` struct decodes;
+- spec type names reduced by the CLI from fully qualified paths (a raw cargo
+  build keeps the paths; the spec reader reduces them the same way).
 
 ## Reference sources for accuracy scoring
 

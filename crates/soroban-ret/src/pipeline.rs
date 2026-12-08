@@ -33,7 +33,7 @@ use crate::{
     DecompileError, DecompileHints, DecompileIR, DecompileMode, DecompileOptions, DecompileResult,
     FunctionHints, HintValue, ValidationReport,
 };
-use stellar_xdr::curr::ScSpecTypeDef;
+use stellar_xdr::ScSpecTypeDef;
 
 /// Run the full decompilation pipeline.
 pub fn run(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileResult, DecompileError> {
@@ -337,7 +337,7 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
             [SorobanStmt::Expr(SorobanExpr::Panic)]
         ) && matches!(
             &func.return_type,
-            None | Some(stellar_xdr::curr::ScSpecTypeDef::Void)
+            None | Some(stellar_xdr::ScSpecTypeDef::Void)
         ) {
             func.body.clear();
         }
@@ -352,7 +352,7 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
             let is_void_empty = func.body.is_empty()
                 && matches!(
                     &func.return_type,
-                    None | Some(stellar_xdr::curr::ScSpecTypeDef::Void)
+                    None | Some(stellar_xdr::ScSpecTypeDef::Void)
                 );
             if !is_void_empty {
                 let already_has_panic = func.body.iter().any(|s| {
@@ -435,9 +435,9 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
             if let Some(rt) = &func.return_type
                 && !matches!(
                     rt,
-                    stellar_xdr::curr::ScSpecTypeDef::Option(_)
-                        | stellar_xdr::curr::ScSpecTypeDef::Result(_)
-                        | stellar_xdr::curr::ScSpecTypeDef::Void
+                    stellar_xdr::ScSpecTypeDef::Option(_)
+                        | stellar_xdr::ScSpecTypeDef::Result(_)
+                        | stellar_xdr::ScSpecTypeDef::Void
                 )
             {
                 wrap_tail_vec_get_unwrap(&mut func.body);
@@ -569,8 +569,8 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
 
         // Stage 4d: Remove trailing orphan .len() from Result<(), E> functions.
         for func in &mut contract_module.functions {
-            if let Some(stellar_xdr::curr::ScSpecTypeDef::Result(r)) = &func.return_type
-                && matches!(*r.ok_type, stellar_xdr::curr::ScSpecTypeDef::Void)
+            if let Some(stellar_xdr::ScSpecTypeDef::Result(r)) = &func.return_type
+                && matches!(*r.ok_type, stellar_xdr::ScSpecTypeDef::Void)
                 && let Some(SorobanStmt::Expr(SorobanExpr::MethodCall { method, args, .. })) =
                     func.body.last()
                 && method == "len"
@@ -585,7 +585,7 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         for func in &mut contract_module.functions {
             if matches!(
                 &func.return_type,
-                Some(stellar_xdr::curr::ScSpecTypeDef::Option(_))
+                Some(stellar_xdr::ScSpecTypeDef::Option(_))
             ) {
                 remove_storage_unwrap(&mut func.body);
             }
@@ -2423,12 +2423,12 @@ fn is_param_get_index(expr: &SorobanExpr, param_name: &str, idx: u32) -> bool {
 /// bool validation wrappers to always resolve to `BoolLiteral(true)` instead of
 /// preserving the parameter. Since `find_identity_passthrough_param` already verified
 /// a param of matching type exists, this is a validate-and-return artifact.
-fn is_identity_bool_literal(expr: &SorobanExpr, ret_ty: &stellar_xdr::curr::ScSpecTypeDef) -> bool {
+fn is_identity_bool_literal(expr: &SorobanExpr, ret_ty: &stellar_xdr::ScSpecTypeDef) -> bool {
     matches!(
         (expr, ret_ty),
         (
             SorobanExpr::BoolLiteral(_),
-            stellar_xdr::curr::ScSpecTypeDef::Bool
+            stellar_xdr::ScSpecTypeDef::Bool
         )
     )
 }
@@ -2680,8 +2680,8 @@ fn unique_wasm_opt_temp_dir_path() -> std::path::PathBuf {
 
 /// Convert a ScSpecTypeDef to a Rust type string for invoke_contract type parameters.
 /// Returns None for types that can't be cleanly rendered as a string.
-pub(crate) fn spec_type_to_string(spec: &stellar_xdr::curr::ScSpecTypeDef) -> Option<String> {
-    use stellar_xdr::curr::ScSpecTypeDef;
+pub(crate) fn spec_type_to_string(spec: &stellar_xdr::ScSpecTypeDef) -> Option<String> {
+    use stellar_xdr::ScSpecTypeDef;
     match spec {
         ScSpecTypeDef::U32 => Some("u32".into()),
         ScSpecTypeDef::I32 => Some("i32".into()),
@@ -3387,7 +3387,7 @@ fn hole_mistyped_construct_fields(stmts: &mut [SorobanStmt], registry: &TypeRegi
                     return;
                 };
                 let Some(case_types) = spec.cases.iter().find_map(|c| match c {
-                    stellar_xdr::curr::ScSpecUdtUnionCaseV0::TupleV0(t)
+                    stellar_xdr::ScSpecUdtUnionCaseV0::TupleV0(t)
                         if t.name.to_utf8_string().as_deref() == Ok(variant) =>
                     {
                         Some(t.type_.to_vec())
@@ -4616,7 +4616,7 @@ fn recover_result_option_enum_match(
     };
 
     // Declared variant order: (name, has_data).
-    use stellar_xdr::curr::ScSpecUdtUnionCaseV0;
+    use stellar_xdr::ScSpecUdtUnionCaseV0;
     let declared: Vec<(String, bool)> = union
         .cases
         .iter()
@@ -4691,7 +4691,7 @@ fn recover_result_option_enum_match(
 fn set_invoke_return_type_in_tail(
     stmts: &mut [SorobanStmt],
     type_str: &str,
-    spec: &stellar_xdr::curr::ScSpecTypeDef,
+    spec: &stellar_xdr::ScSpecTypeDef,
 ) {
     let Some(last) = stmts.last_mut() else {
         return;
@@ -4724,18 +4724,18 @@ fn set_invoke_return_type_in_tail(
 fn set_invoke_return_type_in_expr(
     expr: &mut SorobanExpr,
     type_str: &str,
-    spec: &stellar_xdr::curr::ScSpecTypeDef,
+    spec: &stellar_xdr::ScSpecTypeDef,
 ) {
     match expr {
         // invoke_contract::<T> returns T, so use the function's return type directly
         SorobanExpr::InvokeContract { return_type, .. }
-            if !matches!(spec, stellar_xdr::curr::ScSpecTypeDef::Result(_)) =>
+            if !matches!(spec, stellar_xdr::ScSpecTypeDef::Result(_)) =>
         {
             *return_type = Some(type_str.to_string());
         }
         // try_invoke_contract::<T> returns Result<T, _>, so extract the ok type
         SorobanExpr::TryInvokeContract { return_type, .. } => {
-            if let stellar_xdr::curr::ScSpecTypeDef::Result(r) = spec
+            if let stellar_xdr::ScSpecTypeDef::Result(r) = spec
                 && let Some(ok_str) = spec_type_to_string(&r.ok_type)
             {
                 *return_type = Some(ok_str);
@@ -5940,8 +5940,8 @@ fn resolve_unused_invoke_params(body: &mut [SorobanStmt], params: &[FnParam]) {
 
 /// Types whose Val encoding uses branching (small vs object), producing
 /// artifact literals when the lifter's branch-sequential execution corrupts values.
-fn is_artifact_prone_type_def(spec: &stellar_xdr::curr::ScSpecTypeDef) -> bool {
-    use stellar_xdr::curr::ScSpecTypeDef;
+fn is_artifact_prone_type_def(spec: &stellar_xdr::ScSpecTypeDef) -> bool {
+    use stellar_xdr::ScSpecTypeDef;
     matches!(
         spec,
         ScSpecTypeDef::U64
@@ -6577,7 +6577,7 @@ fn fix_enum_unknown_to_void(expr: &mut SorobanExpr, registry: &TypeRegistry) {
 
         // Find the union's void variant
         if let Some(union_spec) = registry.get_union(type_name) {
-            use stellar_xdr::curr::ScSpecUdtUnionCaseV0;
+            use stellar_xdr::ScSpecUdtUnionCaseV0;
             let void_variant = union_spec.cases.iter().find_map(|case| {
                 if let ScSpecUdtUnionCaseV0::VoidV0(v) = case {
                     v.name.to_utf8_string().ok()
@@ -7154,7 +7154,7 @@ fn is_muxed_id_read(e: &SorobanExpr, params: &[crate::ir::high_level_ir::FnParam
         if method == "id" && args.is_empty()
             && matches!(object.as_ref(), SorobanExpr::Param(p)
                 if params.iter().any(|fp| fp.name == *p
-                    && matches!(fp.type_def, stellar_xdr::curr::ScSpecTypeDef::MuxedAddress))))
+                    && matches!(fp.type_def, stellar_xdr::ScSpecTypeDef::MuxedAddress))))
 }
 
 /// Does the function read the id of a `MuxedAddress` parameter?
@@ -7191,7 +7191,7 @@ fn hole_lost_muxed_id(func: &mut crate::ir::high_level_ir::ContractFn, registry:
         return;
     }
     fn hole(stmts: &mut [SorobanStmt], registry: &TypeRegistry) {
-        use stellar_xdr::curr::ScSpecTypeDef;
+        use stellar_xdr::ScSpecTypeDef;
         for stmt in stmts.iter_mut() {
             match stmt {
                 SorobanStmt::Expr(SorobanExpr::PublishEvent {
@@ -7299,9 +7299,7 @@ fn try_recover_event_expr(
                 let data_field_names: Vec<String> = event_spec
                     .params
                     .iter()
-                    .filter(|p| {
-                        p.location != stellar_xdr::curr::ScSpecEventParamLocationV0::TopicList
-                    })
+                    .filter(|p| p.location != stellar_xdr::ScSpecEventParamLocationV0::TopicList)
                     .filter_map(|p| p.name.to_utf8_string().ok())
                     .collect();
 
@@ -7342,15 +7340,12 @@ fn try_recover_event_expr(
                         // Check if the param type is MuxedAddress
                         let is_muxed_param = params.iter().any(|p| {
                             p.name == *param_name
-                                && matches!(
-                                    p.type_def,
-                                    stellar_xdr::curr::ScSpecTypeDef::MuxedAddress
-                                )
+                                && matches!(p.type_def, stellar_xdr::ScSpecTypeDef::MuxedAddress)
                         });
                         // Check if the event field type is Address
                         let is_address_field = event_spec.params.iter().any(|p| {
                             p.name.to_utf8_string().ok().as_deref() == Some(field_name.as_str())
-                                && matches!(p.type_, stellar_xdr::curr::ScSpecTypeDef::Address)
+                                && matches!(p.type_, stellar_xdr::ScSpecTypeDef::Address)
                         });
                         if is_muxed_param && is_address_field {
                             *field_val = SorobanExpr::MethodCall {
@@ -8723,7 +8718,7 @@ fn recover_broken_struct_getter(
     let ret_name = registry.resolve_type_name(&ret_type);
 
     // Look for a DataKey union with a variant matching the return type or function name
-    use stellar_xdr::curr::ScSpecUdtUnionCaseV0;
+    use stellar_xdr::ScSpecUdtUnionCaseV0;
     for (union_name, spec) in &registry.unions {
         for case in spec.cases.iter() {
             match case {
@@ -9481,8 +9476,7 @@ fn resolve_var_to_param(
                 && !topic_param_names.contains(&p.name)
                 && !matches!(
                     p.type_def,
-                    stellar_xdr::curr::ScSpecTypeDef::Address
-                        | stellar_xdr::curr::ScSpecTypeDef::Void
+                    stellar_xdr::ScSpecTypeDef::Address | stellar_xdr::ScSpecTypeDef::Void
                 )
         })
         .collect();
@@ -9686,7 +9680,7 @@ fn collect_param_names_from_expr(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stellar_xdr::curr::ScSpecTypeDef;
+    use stellar_xdr::ScSpecTypeDef;
 
     #[test]
     fn convert_vec_to_tuple_return_handles_return_before_trailing_stmt() {
@@ -11609,7 +11603,7 @@ mod tests {
 
     #[test]
     fn enum_construct_arity_pads_with_holes() {
-        use stellar_xdr::curr::{
+        use stellar_xdr::{
             ScSpecUdtUnionCaseTupleV0, ScSpecUdtUnionCaseV0, ScSpecUdtUnionCaseVoidV0,
             ScSpecUdtUnionV0, StringM, VecM,
         };
@@ -12061,7 +12055,7 @@ mod tests {
 
     #[test]
     fn mistyped_construct_fields_hole_and_coerce() {
-        use stellar_xdr::curr::{
+        use stellar_xdr::{
             ScSpecTypeBytesN, ScSpecUdtStructFieldV0, ScSpecUdtStructV0, StringM, VecM,
         };
         let field = |name: &str, ty: ScSpecTypeDef| ScSpecUdtStructFieldV0 {

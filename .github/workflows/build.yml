@@ -59,8 +59,9 @@ jobs:
       # calibrated against exact rustc diagnostics — all of which drift across
       # floating `stable` releases. RUSTUP_TOOLCHAIN overrides rust-toolchain.toml
       # so the gates are reproducible against the locally-measured baselines
-      # (corpus 303 errors / 4 clean, equiv 0 divergences, compile-back 38/39
-      # = 97%). Bump with the baselines.
+      # (corpus 229 errors / 5 clean, equiv 0 divergences, compile-back 100%).
+      # Bump with the baselines. The recompiled output builds against
+      # soroban-sdk 30.0.0; the gates set STELLAR_CLI_VERSION themselves.
       RUSTUP_TOOLCHAIN: "1.95.0"
     steps:
       - uses: actions/checkout@v4

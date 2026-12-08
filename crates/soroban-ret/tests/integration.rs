@@ -669,8 +669,10 @@ fn test_decompile_events() {
         &source,
         "test_events Transfer event",
         &[
-            "contractevent",
-            "topics = [\"transfer\"]",
+            // Built with SDK 26, whose map events write every field. The
+            // generated source targets SDK 30, where map events are sparse by
+            // default, so it opts out to publish the same data.
+            "#[contractevent(topics = [\"transfer\"], sparse = false)]",
             "pub struct Transfer",
             "#[topic]",
             "pub from: Address",
@@ -4756,5 +4758,71 @@ fn a_message_panic_after_a_returning_block_is_kept() {
              if env.storage().instance().has(&symbol_short!(\"admin\")) { panic!(); }"
         ),
         "setup refuses a second set-up:\n{src}"
+    );
+}
+
+/// The `tests/fixtures-src` contracts rebuilt with soroban-sdk 30 (`stellar
+/// contract build` from stellar-cli 30, `scripts/build-fixtures-sdk.sh 30.0.0`)
+/// decompile to the same source as their SDK 26 builds. SDK 30 puts a
+/// spec-marker read on every `panic_with_error!` path, which hid the guard from
+/// the lift until the reads were stripped; this pins that down.
+#[test]
+fn sdk30_builds_decompile_like_their_sdk26_builds() {
+    let pairs: &[(&str, &[u8], &[u8])] = &[
+        (
+            "guard_multi",
+            include_bytes!("../../../tests/fixtures/test_guard_multi.wasm"),
+            include_bytes!("../../../tests/fixtures/sdk30/test_guard_multi.wasm"),
+        ),
+        (
+            "guard_panic",
+            include_bytes!("../../../tests/fixtures/test_guard_panic.wasm"),
+            include_bytes!("../../../tests/fixtures/sdk30/test_guard_panic.wasm"),
+        ),
+        (
+            "has_guard",
+            include_bytes!("../../../tests/fixtures/test_has_guard.wasm"),
+            include_bytes!("../../../tests/fixtures/sdk30/test_has_guard.wasm"),
+        ),
+        (
+            "select_folds",
+            include_bytes!("../../../tests/fixtures/test_select_folds.wasm"),
+            include_bytes!("../../../tests/fixtures/sdk30/test_select_folds.wasm"),
+        ),
+    ];
+    for (name, sdk26, sdk30) in pairs {
+        let old = decompile(sdk26).expect("sdk26 decompile");
+        let new = decompile(sdk30).expect("sdk30 decompile");
+        assert_eq!(old, new, "{name}: SDK 30 build decompiles differently");
+    }
+    for name in ["guard_multi", "guard_panic", "select_folds"] {
+        let wasm = std::fs::read(format!(
+            "{}/../../tests/fixtures/sdk30/test_{name}.wasm",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let source = decompile(&wasm).unwrap();
+        assert!(
+            source.contains("panic_with_error!"),
+            "{name}: guard lost\n{source}"
+        );
+    }
+}
+
+/// SDK 30 names a contract's own error enum in the spec where SDK 26 wrote the
+/// built-in `Error`, so the SDK 30 build of `sub_u64` recovers the variant.
+#[test]
+fn sdk30_sub_u64_names_its_own_error_enum() {
+    let source = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30/test_sub_u64.wasm"
+    ))
+    .unwrap();
+    assert!(
+        source.contains("pub fn safe_sub(a: u64, b: u64) -> Result<u64, Error>"),
+        "{source}"
+    );
+    assert!(
+        source.contains("a.checked_sub(b).ok_or(Error::Underflow)"),
+        "{source}"
     );
 }

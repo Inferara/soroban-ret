@@ -1,6 +1,6 @@
 use proc_macro2::TokenStream;
 use quote::quote;
-use stellar_xdr::curr::ScSpecTypeDef;
+use stellar_xdr::ScSpecTypeDef;
 
 use crate::ir::high_level_ir::{ContractModule, CryptoUsage};
 use crate::ir::soroban_ir::{SorobanExpr, SorobanStmt};
@@ -66,7 +66,7 @@ pub fn compute_imports(module: &ContractModule, registry: &TypeRegistry) -> Toke
     }
     for u in registry.unions.values() {
         for case in u.cases.iter() {
-            if let stellar_xdr::curr::ScSpecUdtUnionCaseV0::TupleV0(t) = case {
+            if let stellar_xdr::ScSpecUdtUnionCaseV0::TupleV0(t) = case {
                 for ty in t.type_.iter() {
                     scan_type_def(ty, &mut needs, crypto);
                 }
@@ -744,7 +744,6 @@ mod tests {
 
     #[test]
     fn imports_param_type_address_pulls_address() {
-        use stellar_xdr::curr as stellar_xdr;
         let mut module = ContractModule::new("Contract".to_string());
         let mut f = empty_fn("with_addr");
         f.params.push(crate::ir::high_level_ir::FnParam {
@@ -758,7 +757,7 @@ mod tests {
 
     // ---------------- scan_type_def coverage ----------------
 
-    fn fn_with_param_type(ty: stellar_xdr::curr::ScSpecTypeDef) -> ContractFn {
+    fn fn_with_param_type(ty: stellar_xdr::ScSpecTypeDef) -> ContractFn {
         let mut f = empty_fn("g");
         f.params.push(crate::ir::high_level_ir::FnParam {
             name: "x".to_string(),
@@ -767,7 +766,7 @@ mod tests {
         f
     }
 
-    fn compute_with_param_type(ty: stellar_xdr::curr::ScSpecTypeDef) -> String {
+    fn compute_with_param_type(ty: stellar_xdr::ScSpecTypeDef) -> String {
         let mut module = ContractModule::new("Contract".to_string());
         module.functions.push(fn_with_param_type(ty));
         collapse(&compute_imports(&module, &empty_registry()).to_string())
@@ -775,19 +774,19 @@ mod tests {
 
     #[test]
     fn imports_param_bytes_pulls_bytes_import() {
-        let out = compute_with_param_type(stellar_xdr::curr::ScSpecTypeDef::Bytes);
+        let out = compute_with_param_type(stellar_xdr::ScSpecTypeDef::Bytes);
         assert!(out.contains("Bytes"), "got: {out}");
     }
 
     #[test]
     fn imports_param_string_pulls_string_import() {
-        let out = compute_with_param_type(stellar_xdr::curr::ScSpecTypeDef::String);
+        let out = compute_with_param_type(stellar_xdr::ScSpecTypeDef::String);
         assert!(out.contains("String"), "got: {out}");
     }
 
     #[test]
     fn imports_param_i256_timepoint_duration() {
-        use stellar_xdr::curr::ScSpecTypeDef;
+        use stellar_xdr::ScSpecTypeDef;
         for (ty, want) in [
             (ScSpecTypeDef::I256, "I256"),
             (ScSpecTypeDef::Timepoint, "Timepoint"),
@@ -800,7 +799,7 @@ mod tests {
 
     #[test]
     fn imports_param_map_pulls_map_and_recurses() {
-        use stellar_xdr::curr::{ScSpecTypeDef, ScSpecTypeMap};
+        use stellar_xdr::{ScSpecTypeDef, ScSpecTypeMap};
         let map = ScSpecTypeDef::Map(Box::new(ScSpecTypeMap {
             key_type: Box::new(ScSpecTypeDef::Bytes),
             value_type: Box::new(ScSpecTypeDef::Timepoint),
@@ -813,7 +812,7 @@ mod tests {
 
     #[test]
     fn imports_param_option_recurses() {
-        use stellar_xdr::curr::{ScSpecTypeDef, ScSpecTypeOption};
+        use stellar_xdr::{ScSpecTypeDef, ScSpecTypeOption};
         let o = ScSpecTypeDef::Option(Box::new(ScSpecTypeOption {
             value_type: Box::new(ScSpecTypeDef::Duration),
         }));
@@ -823,7 +822,7 @@ mod tests {
 
     #[test]
     fn imports_param_result_recurses_into_both_arms() {
-        use stellar_xdr::curr::{ScSpecTypeDef, ScSpecTypeResult};
+        use stellar_xdr::{ScSpecTypeDef, ScSpecTypeResult};
         let r = ScSpecTypeDef::Result(Box::new(ScSpecTypeResult {
             ok_type: Box::new(ScSpecTypeDef::Bytes),
             error_type: Box::new(ScSpecTypeDef::String),
@@ -835,7 +834,7 @@ mod tests {
 
     #[test]
     fn imports_param_tuple_recurses() {
-        use stellar_xdr::curr::{ScSpecTypeDef, ScSpecTypeTuple};
+        use stellar_xdr::{ScSpecTypeDef, ScSpecTypeTuple};
         let t = ScSpecTypeDef::Tuple(Box::new(ScSpecTypeTuple {
             value_types: vec![ScSpecTypeDef::Bytes, ScSpecTypeDef::Timepoint]
                 .try_into()
@@ -848,7 +847,7 @@ mod tests {
 
     #[test]
     fn imports_param_bytesn_pulls_bytesn_unless_crypto_aliased() {
-        use stellar_xdr::curr::{ScSpecTypeBytesN, ScSpecTypeDef};
+        use stellar_xdr::{ScSpecTypeBytesN, ScSpecTypeDef};
         // Without crypto: BytesN<32> should pull `BytesN`.
         let out = compute_with_param_type(ScSpecTypeDef::BytesN(ScSpecTypeBytesN { n: 32 }));
         assert!(out.contains("BytesN"), "got: {out}");
