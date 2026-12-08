@@ -692,6 +692,13 @@ struct LiftContext<'a> {
     stmts: Vec<SorobanStmt>,
     found_host_calls: bool,
     memory_stores: Vec<MemoryStore>,
+    /// The stack depth right after the last `call` this context lifted, until
+    /// the next instruction: that instruction's input on top is then the
+    /// call's own result (PR #163 review).
+    call_mark: Option<usize>,
+    /// Set for the instruction right after a `call` when the stack is as the
+    /// call left it: the top value is that call's result, not an equal one.
+    top_is_last_call: bool,
     /// Number of WASM-level parameters (env + contract params). Used to distinguish
     /// body-local slots (idx >= num_wasm_params) from parameter slots.
     num_wasm_params: u32,
@@ -893,6 +900,8 @@ impl<'a> LiftContext<'a> {
             stmts: Vec::new(),
             found_host_calls: false,
             memory_stores: Vec::new(),
+            call_mark: None,
+            top_is_last_call: false,
             num_wasm_params,
             inline_depth: 0,
             frame_slots: Rc::new(RefCell::new(HashMap::new())),
@@ -941,6 +950,8 @@ impl<'a> LiftContext<'a> {
             stmts: Vec::new(),
             found_host_calls: false,
             memory_stores: self.memory_stores.clone(),
+            call_mark: None,
+            top_is_last_call: false,
             num_wasm_params: self.num_wasm_params,
             inline_depth: self.inline_depth,
             frame_slots: Rc::clone(&self.frame_slots),
@@ -5991,6 +6002,17 @@ impl<'a> LiftContext<'a> {
     }
 
     fn lift_instruction(&mut self, instr: &crate::wasm::ir::WasmInstr) {
+        self.top_is_last_call = self.call_mark.take() == Some(self.stack.len());
+        self.lift_instruction_inner(instr);
+        if matches!(
+            instr,
+            crate::wasm::ir::WasmInstr::Call(_) | crate::wasm::ir::WasmInstr::CallIndirect(_)
+        ) {
+            self.call_mark = Some(self.stack.len());
+        }
+    }
+
+    fn lift_instruction_inner(&mut self, instr: &crate::wasm::ir::WasmInstr) {
         self.check_call_stores();
         use crate::wasm::ir::WasmInstr;
         if matches!(instr, WasmInstr::Call(_) | WasmInstr::CallIndirect(_)) {
@@ -9581,6 +9603,17 @@ impl<'a> LiftContext<'a> {
             return false;
         };
         if matches!(**expr, SorobanExpr::SymbolLiteral(_)) {
+            return false;
+        }
+        // The value is the last statement's call only when this write comes
+        // right after that call with the stack as it left it. Two equal
+        // calls (a second draw of the same PRNG range, dropped) give equal
+        // values, and the last statement need not be the one written here.
+        if !self.top_is_last_call {
+            cov_mark::hit!(merged_local_takes_unproven_call);
+            if let Some(local) = self.locals.get_mut(idx as usize) {
+                *local = StackVal::Unknown;
+            }
             return false;
         }
         // A call whose statement is not the last one (it ran inside an
