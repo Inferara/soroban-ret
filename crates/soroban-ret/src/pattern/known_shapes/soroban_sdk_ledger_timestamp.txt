@@ -1,0 +1,24 @@
+fn #0 [] -> [I64] locals [I64, I32]
+  Host(Context.get_ledger_timestamp)
+  LocalTee(0)
+  I32WrapI64
+  I32Const(255)
+  I32And
+  LocalTee(1)
+  I32Const(6)
+  I32Ne
+  If { block_type: Empty }
+  LocalGet(1)
+  I32Const(64)
+  I32Eq
+  If { block_type: Empty }
+  LocalGet(0)
+  Host(Int.obj_to_u64)
+  Return
+  End
+  Unreachable
+  End
+  LocalGet(0)
+  I64Const(8)
+  I64ShrU
+  End

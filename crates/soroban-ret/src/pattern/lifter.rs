@@ -2132,6 +2132,8 @@ impl<'a> LiftContext<'a> {
             gap_zero: None,
             limits: DkLimits::STANDARD,
             proto: None,
+            static_reads: Vec::new(),
+            unlisted_static: false,
         };
         if dk.run_instrs(&frag, &mut dk_locals, 0, 0).is_none() {
             if *DBG_LOOPGATE {
@@ -3686,6 +3688,31 @@ impl<'a> LiftContext<'a> {
         Some(true)
     }
 
+    /// The SDK's `env.ledger().timestamp()` ([`SdkHelper::LedgerTimestamp`],
+    /// known by exact shape) is the timestamp as a `u64`. Inlined, its
+    /// object-tag arm's `return` (the decode of a large timestamp) became
+    /// the caller's own: aqua-rewards' `u128` reward getters returned
+    /// `env.ledger().timestamp()` (issue #80).
+    fn try_lower_ledger_timestamp(&mut self, target_idx: u32, num_results: usize) -> Option<bool> {
+        if num_results != 1
+            || sdk_helper_kind(self.wasm_module, target_idx)? != SdkHelper::LedgerTimestamp
+        {
+            return None;
+        }
+        cov_mark::hit!(ledger_timestamp_helper_lowered);
+        // A host read, as when inlined: a caller whose only host call it is
+        // keeps its lifted body (the arithmetic-only shortcut would replace
+        // it, time checks included, by its return value).
+        self.found_host_calls = true;
+        self.stack.push(StackVal::HostCallResult(Box::new(
+            SorobanExpr::ValConvert {
+                value: Box::new(SorobanExpr::LedgerTimestamp),
+                target_type: "u64".to_string(),
+            },
+        )));
+        Some(true)
+    }
+
     /// The constant a frame slot holds, when it holds one on every path
     /// (see [`Self::slot_join_tainted`]).
     fn slot_scalar(&self, id: u32, off: i32) -> Option<i64> {
@@ -3753,6 +3780,8 @@ impl<'a> LiftContext<'a> {
             gap_zero: None,
             limits: DkLimits::SYMBOL,
             proto: None,
+            static_reads: Vec::new(),
+            unlisted_static: false,
         };
         let built =
             match ev.eval_call(target_idx, vec![DkVal::I32(*ptr), DkVal::I32(*len)], 0)?? {
@@ -4381,6 +4410,8 @@ impl<'a> LiftContext<'a> {
             gap_zero: None,
             limits: DkLimits::STANDARD,
             proto: None,
+            static_reads: Vec::new(),
+            unlisted_static: false,
         };
         let Some(Some(result)) = ev.eval_call(target_idx, vec![DkVal::StackPtr(DESC_BASE)], 0)
         else {
@@ -4473,6 +4504,8 @@ impl<'a> LiftContext<'a> {
             gap_zero: None,
             limits: DkLimits::STANDARD,
             proto: None,
+            static_reads: Vec::new(),
+            unlisted_static: false,
         };
         let Some(Some(result)) = ev.eval_call(target_idx, dk_args, 0) else {
             if dbg {
@@ -4498,6 +4531,56 @@ impl<'a> LiftContext<'a> {
         self.stack.push(StackVal::HostCallResult(Box::new(key)));
         self.found_host_calls = true;
         true
+    }
+
+    /// The key an `(i32) -> i64` key constructor builds for a constant
+    /// variant index, by running its bytecode and the symbol builders it calls
+    /// ([`DkEval`], [`DkLimits::SYMBOL`]): the name comes
+    /// from the data section through the arm the index selects. Matching the
+    /// index against a spec union's variant list is a guess when the
+    /// constructor's enum is not in the spec: aqua-amm's access-control
+    /// `Role` is not, and its `init_admin` stored the admin under
+    /// `WASMDataKey::TokenHash`, the one spec union long enough, where the
+    /// bytecode builds `"Admin"` (issue #80). `None` when the evaluation
+    /// bails or the result is no key; a hole when the module stores to the
+    /// bytes the run read ([`static_bytes_stored_to`]).
+    fn eval_immediate_key_ctor(
+        &self,
+        target_idx: u32,
+        variant: i32,
+        args: &[StackVal],
+    ) -> Option<SorobanExpr> {
+        use crate::wasm::ir::WasmType;
+        let ft = self.wasm_module.get_func_type(target_idx)?;
+        if ft.params.as_slice() != [WasmType::I32]
+            || ft.results.as_slice() != [WasmType::I64]
+            || !is_pure_key_ctor(self.wasm_module, target_idx)
+        {
+            return None;
+        }
+        let mut ev = DkEval {
+            module: self.wasm_module,
+            mem: HashMap::new(),
+            sp: DkVal::StackPtr(0),
+            steps: 0,
+            gap_zero: None,
+            // The symbol builders it calls are executed, not summarized from
+            // the `(ptr, len)` they are given: a builder may build a symbol
+            // of other bytes than those (a substring, a prefix).
+            limits: DkLimits::SYMBOL,
+            proto: None,
+            static_reads: Vec::new(),
+            unlisted_static: false,
+        };
+        let result = ev.eval_call(target_idx, vec![DkVal::I32(variant)], 0)??;
+        if ev.unlisted_static || static_bytes_stored_to(self.wasm_module, &ev.static_reads) {
+            // The run read bytes the module may overwrite: the key is not
+            // proven, and lifting the constructor walks every arm (the last
+            // name wins), so it is a hole.
+            cov_mark::hit!(immediate_key_ctor_bytes_may_change);
+            return Some(SorobanExpr::UnknownVal);
+        }
+        self.dk_result_to_key_expr(&result, args)
     }
 
     /// Convert a `DkEval` result into a storage-key expression. Accepts only
@@ -6219,7 +6302,15 @@ impl<'a> LiftContext<'a> {
                     // passes a constant i32, resolve the correct variant directly
                     // instead of inlining (which picks the wrong variant due to
                     // branch-sequential execution in the dispatch).
-                    let did_key_construct = if let Some(variant_idx) = first_arg_i32 {
+                    let evaluated_key = first_arg_i32
+                        .and_then(|v| self.eval_immediate_key_ctor(*target_idx, v, &args));
+                    let did_key_construct = if let Some(key) = evaluated_key {
+                        // The key the constructor's own bytecode builds for
+                        // this constant (issue #80).
+                        cov_mark::hit!(immediate_key_ctor_evaluated);
+                        self.stack.push(StackVal::HostCallResult(Box::new(key)));
+                        true
+                    } else if let Some(variant_idx) = first_arg_i32 {
                         let variant_idx = variant_idx as usize;
                         self.wasm_module
                             .get_func_type(*target_idx)
@@ -6274,30 +6365,10 @@ impl<'a> LiftContext<'a> {
                                         }
                                     }
 
-                                    // Fallback: if no string match, try unambiguous
-                                    if matched_variants.is_none() {
-                                        let mut candidates: Vec<Vec<String>> = Vec::new();
-                                        for spec in self.registry.unions.values() {
-                                            let variants: Vec<String> = spec
-                                                .cases
-                                                .iter()
-                                                .filter_map(|c| match c {
-                                                    stellar_xdr::ScSpecUdtUnionCaseV0::VoidV0(
-                                                        v,
-                                                    ) => v.name.to_utf8_string().ok(),
-                                                    stellar_xdr::ScSpecUdtUnionCaseV0::TupleV0(
-                                                        t,
-                                                    ) => t.name.to_utf8_string().ok(),
-                                                })
-                                                .collect();
-                                            if variant_idx < variants.len() {
-                                                candidates.push(variants);
-                                            }
-                                        }
-                                        if candidates.len() == 1 {
-                                            matched_variants = Some(candidates.remove(0));
-                                        }
-                                    }
+                                    // No spec union names all its variants: the constructor's enum
+                                    // is not in the spec (or its names are built another way), and
+                                    // picking the one union long enough is a guess (issue #80).
+                                    // Its bytecode was not evaluable either; lift it as usual.
 
                                     if let Some(variants) = matched_variants {
                                         let sym = SorobanExpr::SymbolLiteral(
@@ -6352,6 +6423,12 @@ impl<'a> LiftContext<'a> {
                             // The SDK's `Result<i128, E>` `IntoVal`, known by
                             // exact shape: the arm its discriminant selects,
                             // or unknown (issue #80).
+                            handled
+                        } else if let Some(handled) =
+                            self.try_lower_ledger_timestamp(*target_idx, num_results)
+                        {
+                            // `env.ledger().timestamp()`, known by exact
+                            // shape: one `u64` value (issue #80).
                             handled
                         } else if let Some(check_local) =
                             detect_sign_check_function(self.wasm_module, *target_idx)
@@ -16403,6 +16480,8 @@ fn descriptor_key_from_ptr(module: &WasmModule, target_idx: u32, ptr: i32) -> Op
         gap_zero: None,
         limits: DkLimits::STANDARD,
         proto: None,
+        static_reads: Vec::new(),
+        unlisted_static: false,
     };
     if let Some(Some(result)) = ev.eval_call(target_idx, vec![DkVal::I32(ptr)], 0)
         && let Some(key) = dk_result_to_const_key(&result)
@@ -17092,6 +17171,8 @@ fn eval_constant_export(
         gap_zero: None,
         limits: DkLimits::STANDARD,
         proto: None,
+        static_reads: Vec::new(),
+        unlisted_static: false,
     };
     let Some(Some(DkVal::I64(raw))) = ev.run_instrs(&func.body, &mut locals, 1, 0) else {
         return None;
@@ -17664,6 +17745,46 @@ fn is_pure_key_ctor(module: &WasmModule, idx: u32) -> bool {
     true
 }
 
+/// True when the module stores to any of the static bytes `[start, end)` a
+/// key constructor's run read (`reads`) at an address it names: `i32.const
+/// <addr>`, one instruction pushing the value, then the store (PR #154
+/// review). Such a store can run before the constructor is called, so the
+/// key the run built from the data section is not proven. The run itself
+/// wrote no static memory: [`DkEval`] stores only to its shadow stack and
+/// bails on any other address. The bytes are the variant names of a Rust
+/// enum, string literals that Rust code never writes.
+fn static_bytes_stored_to(module: &WasmModule, reads: &[(u32, u32)]) -> bool {
+    use crate::wasm::ir::WasmInstr as WI;
+    let store = |i: &WI| -> Option<(u32, u32)> {
+        Some(match i {
+            WI::I32Store(o) | WI::I64Store32(o) => (*o, 4),
+            WI::I64Store(o) => (*o, 8),
+            WI::I32Store8(o) | WI::I64Store8(o) => (*o, 1),
+            WI::I32Store16(o) | WI::I64Store16(o) => (*o, 2),
+            _ => return None,
+        })
+    };
+    let pushes_one = |i: &WI| {
+        matches!(
+            i,
+            WI::I32Const(_) | WI::I64Const(_) | WI::LocalGet(_) | WI::GlobalGet(_)
+        )
+    };
+    module.functions.iter().any(|func| {
+        func.body.windows(3).any(|w| {
+            let [WI::I32Const(c), v, st] = w else {
+                return false;
+            };
+            let Some((o, width)) = store(st) else {
+                return false;
+            };
+            let a = (*c as u32).saturating_add(o);
+            let e = a.saturating_add(width);
+            pushes_one(v) && reads.iter().any(|&(s, t)| a < t && e > s)
+        })
+    })
+}
+
 /// True if `idx` transitively (≤2 call levels) reaches the host function
 /// `host_module::name`. The generic sibling of `func_reaches_symbol_encoder`.
 fn func_reaches_host(
@@ -18076,6 +18197,10 @@ enum SdkHelper {
     /// Otherwise `Ok`: the `i128` `hi:lo` as [`SdkHelper::I128Encode`]
     /// makes it.
     ResultI128Encode,
+    /// `() -> u64`: `env.ledger().timestamp()`, the host's timestamp `Val`
+    /// decoded to a `u64` (tag 6 `v >> 8`, tag 64 `obj_to_u64(v)`, else a
+    /// trap). The host returns a `u64` `Val`, so the trap is never taken.
+    LedgerTimestamp,
 }
 
 /// No known SDK helper shape has a longer body (see [`sdk_helper_kind`]).
@@ -18089,6 +18214,8 @@ const SDK_I128_TRY_FROM_VAL_SHAPE: &str =
     include_str!("known_shapes/soroban_sdk_i128_try_from_val.txt");
 const SDK_RESULT_I128_INTO_VAL_SHAPE: &str =
     include_str!("known_shapes/soroban_sdk_result_i128_into_val.txt");
+const SDK_LEDGER_TIMESTAMP_SHAPE: &str =
+    include_str!("known_shapes/soroban_sdk_ledger_timestamp.txt");
 
 /// Which SDK value conversion `func_idx` is, by its exact compiled shape
 /// (see [`sdk_helper_shape`]): identical code, not similar behaviour. The
@@ -18108,6 +18235,7 @@ fn sdk_helper_kind(module: &WasmModule, func_idx: u32) -> Option<SdkHelper> {
         ([WT::I64, WT::I64], [WT::I64])
             | ([WT::I32, WT::I64], [])
             | ([WT::I32, WT::I64, WT::I32], [WT::I64])
+            | ([], [WT::I64])
     );
     if !signature_fits || module.get_function(func_idx)?.body.len() > SDK_HELPER_MAX_BODY {
         return None;
@@ -18124,6 +18252,8 @@ fn sdk_helper_kind(module: &WasmModule, func_idx: u32) -> Option<SdkHelper> {
         Some(SdkHelper::I128Decode)
     } else if is(SDK_RESULT_I128_INTO_VAL_SHAPE) {
         Some(SdkHelper::ResultI128Encode)
+    } else if is(SDK_LEDGER_TIMESTAMP_SHAPE) {
+        Some(SdkHelper::LedgerTimestamp)
     } else {
         None
     }
@@ -18442,6 +18572,8 @@ fn proto_enumerate_with(
                 nodes: seed.to_vec(),
                 ..ProtoRun::default()
             }),
+            static_reads: Vec::new(),
+            unlisted_static: false,
         };
         let result = ev.eval_call(func_idx, args.to_vec(), 0);
         let run = ev.proto.take()?;
@@ -19580,6 +19712,8 @@ fn union_encoder_proven(
             gap_zero: None,
             limits: DkLimits::PROOF,
             proto: None,
+            static_reads: Vec::new(),
+            unlisted_static: false,
         };
         let want = if has_data {
             vec![DkVal::I64(sym), DkVal::Arg(0)]
@@ -20927,6 +21061,10 @@ struct DkEval<'m> {
     /// `Some` = protocol mode (issue #67, see [`ProtoRun`]); `None` = the
     /// original concrete-only evaluator, behavior unchanged.
     proto: Option<ProtoRun>,
+    /// The static bytes `[start, end)` this run read from the data section.
+    static_reads: Vec<(u32, u32)>,
+    /// A static read whose bytes are not listed in `static_reads`.
+    unlisted_static: bool,
 }
 
 /// How far a [`DkEval`] run may go.
@@ -21095,10 +21233,9 @@ impl DkEval<'_> {
                 if ptr & 0xff != TAG_U32 || len & 0xff != TAG_U32 {
                     return None;
                 }
-                let s = self
-                    .module
-                    .data_sections
-                    .read_string((ptr >> 32) as u32, (len >> 32) as u32)?;
+                let (ptr, len) = ((ptr >> 32) as u32, (len >> 32) as u32);
+                let s = self.module.data_sections.read_string(ptr, len)?;
+                self.static_reads.push((ptr, ptr.saturating_add(len)));
                 stack.push(DkVal::StrObj(s));
                 Some(())
             }
@@ -21157,6 +21294,7 @@ impl DkEval<'_> {
                     .module
                     .data_sections
                     .read_string_slice_array((keys as u64 >> 32) as u32, n)?;
+                self.unlisted_static = true;
                 for (i, name) in names.into_iter().enumerate() {
                     let f = self.proto_node(ProtoNode::MapField { map, name })?;
                     self.store(off.checked_add(8 * i as i32)?, f, 8);
@@ -21202,7 +21340,9 @@ impl DkEval<'_> {
         }
         match kind {
             // Not modeled here: interpreted as before it was known.
-            SdkHelper::I128Encode | SdkHelper::ResultI128Encode => None,
+            SdkHelper::I128Encode | SdkHelper::ResultI128Encode | SdkHelper::LedgerTimestamp => {
+                None
+            }
             SdkHelper::U128Encode => {
                 let (DkVal::Sym(lo), DkVal::Sym(hi)) = (&stack[n - 2], &stack[n - 1]) else {
                     return None;
@@ -21469,6 +21609,7 @@ impl DkEval<'_> {
             // Static data reads (e.g. variant-name tables); never shadow-stack.
             DkVal::I32(a) if *a > 1024 => {
                 let start = (*a as u32).checked_add(offset)?;
+                self.static_reads.push((start, start.saturating_add(width)));
                 let bytes = match self
                     .module
                     .data_sections
@@ -21555,6 +21696,7 @@ impl DkEval<'_> {
                     return None;
                 }
                 let name = self.module.data_sections.read_string(ptr, len)?;
+                self.static_reads.push((ptr, ptr.saturating_add(len)));
                 if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
                     return None;
                 }
@@ -21609,6 +21751,8 @@ impl DkEval<'_> {
                         .module
                         .data_sections
                         .read_string(*ptr as u32, *len as u32)?;
+                    self.static_reads
+                        .push((*ptr as u32, (*ptr as u32).saturating_add(*len as u32)));
                     if name.is_empty()
                         || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                     {
@@ -21668,6 +21812,8 @@ impl DkEval<'_> {
                 .module
                 .data_sections
                 .read_string(*ptr as u32, *len as u32)?;
+            self.static_reads
+                .push((*ptr as u32, (*ptr as u32).saturating_add(*len as u32)));
             if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
                 return None;
             }
@@ -22350,6 +22496,8 @@ fn run_u128_helper(module: &WasmModule, func_idx: u32, x: u128) -> Option<u128> 
         gap_zero: None,
         limits: DkLimits::PROOF,
         proto: None,
+        static_reads: Vec::new(),
+        unlisted_static: false,
     };
     let args = vec![
         DkVal::StackPtr(OUT),
@@ -23433,6 +23581,8 @@ fn load_struct_const_key(
                     gap_zero,
                     limits: DkLimits::STANDARD,
                     proto: None,
+                    static_reads: Vec::new(),
+                    unlisted_static: false,
                 };
                 match ev.eval_call(*t, vec![DkVal::I32(*x)], 0) {
                     Some(Some(result)) => dk_result_to_const_key(&result),
@@ -33173,6 +33323,13 @@ fn stack_val_to_expr_inner(
                 pair
             } else {
                 match (a.as_ref(), b.as_ref()) {
+                    // A decoded scalar is compared with the constant as it
+                    // is (PR #154 review: `timestamp() <= 4294967295`, not
+                    // `<= 0`).
+                    (x, StackVal::I64(_)) | (StackVal::I64(_), x) if is_decoded_scalar(x) => (
+                        stack_val_to_arith_expr_inner(a, params, registry, frame_slots, visiting),
+                        stack_val_to_arith_expr_inner(b, params, registry, frame_slots, visiting),
+                    ),
                     (_, StackVal::I64(v)) if is_val_threshold_constant(*v as u64) => {
                         let decoded = (*v as u64) >> 32;
                         let a_e =
@@ -33202,6 +33359,28 @@ fn stack_val_to_expr_inner(
                         );
                         (a_e, b_e)
                     }
+                }
+            };
+            // An unsigned compare of a decoded `u64` against a negative
+            // constant compares the constant's unsigned value: aqua-rewards'
+            // `timestamp + 259_200` overflow check is `timestamp <=
+            // u64::MAX - 259_200`, which read as `timestamp <= -259201`
+            // (issue #80). Only a decoded `u64` operand: a `Val`-encoded
+            // compare's constant is rescaled later.
+            let (a_expr, b_expr) = {
+                let is_u64 = |e: &SorobanExpr| matches!(e, SorobanExpr::ValConvert { target_type, .. } if target_type == "u64");
+                let unsigned = |e: SorobanExpr| match e {
+                    SorobanExpr::I64Literal(v) if v < 0 => SorobanExpr::U64Literal(v as u64),
+                    e => e,
+                };
+                if !matches!(op, CmpOp::LtU | CmpOp::GtU | CmpOp::LeU | CmpOp::GeU) {
+                    (a_expr, b_expr)
+                } else if is_u64(&a_expr) {
+                    (a_expr, unsigned(b_expr))
+                } else if is_u64(&b_expr) {
+                    (unsigned(a_expr), b_expr)
+                } else {
+                    (a_expr, b_expr)
                 }
             };
             match op {
@@ -33815,6 +33994,15 @@ fn select_expr(
 /// U32(n+1) in unsigned ordering, so `val > threshold` iff `decoded_val > n`.
 ///
 /// Example: `vec_len(v) > 0x0AFFFFFFFF` checks if length > 10.
+/// A host result already decoded from its `Val` to a plain integer (the
+/// SDK's `env.ledger().timestamp()`, a `u64`): compared with a constant, the
+/// constant is that integer's, not a `Val` threshold.
+fn is_decoded_scalar(v: &StackVal) -> bool {
+    matches!(v, StackVal::HostCallResult(e) if matches!(e.as_ref(),
+        SorobanExpr::ValConvert { target_type, .. }
+            if matches!(target_type.as_str(), "u64" | "i64" | "u32" | "i32")))
+}
+
 fn is_val_threshold_constant(v: u64) -> bool {
     // Low 32 bits must be all 1s, and upper 32 bits must be a small number
     (v & 0xFFFFFFFF) == 0xFFFFFFFF && (v >> 32) <= 1000
@@ -38558,6 +38746,8 @@ mod tests {
                 gap_zero,
                 limits: DkLimits::STANDARD,
                 proto: None,
+                static_reads: Vec::new(),
+                unlisted_static: false,
             };
             ev.eval_call(target, vec![DkVal::I32(arg)], 0)
         };
@@ -40259,6 +40449,8 @@ mod tests {
                 gap_zero: None,
                 limits: DkLimits::STANDARD,
                 proto: None,
+                static_reads: Vec::new(),
+                unlisted_static: false,
             };
             ev.eval_call(disp, vec![sel, payload], 0)
         };
@@ -41263,6 +41455,8 @@ mod tests {
             gap_zero: None,
             limits: DkLimits::STANDARD,
             proto: None,
+            static_reads: Vec::new(),
+            unlisted_static: false,
         };
         ev.store(0, DkVal::I64(0x1122334455667788), 8);
         ev.store(16, DkVal::Arg(0), 8);
@@ -41638,6 +41832,8 @@ mod tests {
             gap_zero: None,
             limits: DkLimits::STANDARD,
             proto: None,
+            static_reads: Vec::new(),
+            unlisted_static: false,
         };
         assert!(ev.eval_call(9, vec![DkVal::I32(1)], 0).is_none());
     }
@@ -43820,5 +44016,27 @@ mod tests {
         let stmts = vec![option_getter_let(n)];
         let before = format!("{stmts:?}");
         assert_eq!(format!("{:?}", fold_checked_option_reads(stmts)), before);
+    }
+
+    /// A key constructor's run read static bytes the module overwrites at a
+    /// constant address: the key it built is not proven (PR #154 review).
+    #[test]
+    fn a_store_into_the_read_bytes_is_seen() {
+        let wasm = wat::parse_str(
+            r#"(module
+                (memory 17)
+                (data (i32.const 1048576) "AdminOwner")
+                (func (param i32)
+                    i32.const 1048576
+                    i32.const 79
+                    i32.store8 offset=2)
+                (func (result i32)
+                    i32.const 1048576
+                    i32.load8_u offset=2))"#,
+        )
+        .expect("valid WAT");
+        let module = WasmModule::parse(&wasm).expect("parse");
+        assert!(static_bytes_stored_to(&module, &[(1048576, 1048581)]));
+        assert!(!static_bytes_stored_to(&module, &[(1048581, 1048586)]));
     }
 }

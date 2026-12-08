@@ -4225,6 +4225,207 @@ fn a_result_whose_err_arm_is_lost_is_not_read_as_ok() {
     }
 }
 
+/// aqua-rewards reads the time through the SDK's `env.ledger().timestamp()`,
+/// a helper that decodes the host's `u64` `Val` and returns early on its
+/// object arm. Inlined, that early `return` was the caller's own, so six
+/// `u128` reward getters returned the timestamp. The helper is one `u64`
+/// value, and an unsigned compare of it against a negative constant is the
+/// constant's `u64` value (issue #80).
+#[test]
+fn the_ledger_timestamp_helper_is_one_value() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm"
+    ))
+    .expect("aqua-rewards should decompile");
+    assert!(
+        !src.contains("return env.ledger().timestamp()"),
+        "a timestamp is returned"
+    );
+    let body = body_after(&src, "pub fn commit_upgrade(");
+    assert!(
+        body.contains("env.ledger().timestamp() <= 18446744073709292415"),
+        "{body}"
+    );
+    // The deadline check the leaked return hid: an action applied before its
+    // deadline fails with `ActionNotReadyYet`.
+    let body = body_after(&src, "pub fn apply_transfer_ownership(");
+    let guard = body
+        .find("if env.ledger().timestamp() < ")
+        .unwrap_or_else(|| panic!("no deadline check\n{body}"));
+    let arm = &body[guard..];
+    let arm = &arm[..arm.find('}').unwrap_or(arm.len())];
+    assert!(
+        arm.contains("panic_with_error!(&env, AccessControlError::ActionNotReadyYet)"),
+        "{arm}"
+    );
+}
+
+/// A function whose only host read is the SDK's timestamp helper keeps its
+/// lifted body: with no host call seen, the arithmetic-only shortcut
+/// replaced the body by its return value, and the time check before it was
+/// gone (PR #154 review).
+#[test]
+fn a_time_check_before_arithmetic_is_kept() {
+    // The spec of `f(a: u64, b: u64) -> u64`, XDR.
+    let wat = r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\00\06")
+      (import "x" "4" (func $ts (result i64)))
+      (import "i" "0" (func $obj_to_u64 (param i64) (result i64)))
+      (func $timestamp (result i64) (local i64 i32)
+        call $ts
+        local.tee 0
+        i32.wrap_i64
+        i32.const 255
+        i32.and
+        local.tee 1
+        i32.const 6
+        i32.ne
+        if
+          local.get 1
+          i32.const 64
+          i32.eq
+          if
+            local.get 0
+            call $obj_to_u64
+            return
+          end
+          unreachable
+        end
+        local.get 0
+        i64.const 8
+        i64.shr_u)
+      (func (export "f") (param $a i64) (param $b i64) (result i64)
+        call $timestamp
+        i64.const 1000
+        i64.lt_u
+        if
+          unreachable
+        end
+        local.get $a
+        local.get $b
+        i64.add))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    assert!(src.contains("timestamp()"), "{src}");
+}
+
+/// The timestamp is a decoded `u64`: a constant it is compared with is that
+/// number, not a `Val` threshold (`(n << 32) | 0xFFFF_FFFF`, read as `n`).
+/// `timestamp() > 4294967295` read as `timestamp() > 0` (PR #154 review).
+#[test]
+fn a_constant_compared_with_the_timestamp_is_not_a_val_threshold() {
+    // The spec of `f(a: u64, b: u64) -> u64`, XDR.
+    let wat = r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\00\06")
+      (import "x" "4" (func $ts (result i64)))
+      (import "i" "0" (func $obj_to_u64 (param i64) (result i64)))
+      (func $timestamp (result i64) (local i64 i32)
+        call $ts
+        local.tee 0
+        i32.wrap_i64
+        i32.const 255
+        i32.and
+        local.tee 1
+        i32.const 6
+        i32.ne
+        if
+          local.get 1
+          i32.const 64
+          i32.eq
+          if
+            local.get 0
+            call $obj_to_u64
+            return
+          end
+          unreachable
+        end
+        local.get 0
+        i64.const 8
+        i64.shr_u)
+      (func (export "f") (param $a i64) (param $b i64) (result i64)
+        call $timestamp
+        i64.const 4294967295
+        i64.gt_u
+        if
+          unreachable
+        end
+        local.get $a
+        local.get $b
+        i64.add))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    assert!(src.contains("4294967295"), "{src}");
+    assert!(!src.contains("timestamp() > 0"), "{src}");
+}
+
+/// aqua-amm builds its access-control keys through a constructor that maps a
+/// `Role` index to a name by a `br_table` (`0` → `"Admin"`, `5` →
+/// `"EmPauseAdmins"`, …). `Role` is not in the contract spec, so matching the
+/// index against a spec union's variants picked the one union long enough:
+/// `init_admin` stored the admin under `WASMDataKey::TokenHash`, and the
+/// upgrade deadline read the same key. The key is what the constructor's own
+/// bytecode builds for the constant (issue #80).
+#[test]
+fn a_constant_role_key_is_the_one_its_constructor_builds() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/aqua-amm-CBQDHNBF.wasm"
+    ))
+    .expect("aqua-amm should decompile");
+    let body = body_after(&src, "pub fn init_admin(");
+    assert!(
+        body.contains(".set(&vec![&env, symbol_short!(\"Admin\")], &account)"),
+        "{body}"
+    );
+    assert!(
+        !src.contains("WASMDataKey::TokenHash)"),
+        "a role key reads TokenHash"
+    );
+    let body = body_after(&src, "pub fn apply_upgrade(");
+    assert!(
+        body.contains("Symbol::new(&env, \"UpgradeDeadline\")"),
+        "{body}"
+    );
+}
+
+/// A getter whose value is computed from a storage read (a default when the
+/// key is missing, a field of a stored struct, the read divided by 1000)
+/// must not return the bare read: `get(&key)` is an `Option`, and the lifter
+/// lost the computation. The read stays and the value is a hole (issue #80).
+#[test]
+fn a_bare_option_read_is_not_a_plain_return_value() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm"
+    ))
+    .expect("comet should decompile");
+    for f in [
+        "pub fn get_swap_fee(",
+        "pub fn get_spot_price(",
+        "pub fn decimals(",
+        "pub fn name(",
+        "pub fn symbol(",
+    ] {
+        let body = body_after(&src, f);
+        let tail = body
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && *l != "}")
+            .unwrap_or_default();
+        assert!(tail.starts_with("todo!("), "{f} returns the read: {body}");
+    }
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/reflector-CAFJZQWS.wasm"
+    ))
+    .expect("reflector should decompile");
+    let body = body_after(&src, "pub fn last_timestamp(");
+    assert!(body.contains("todo!("), "{body}");
+    let body = body_after(&src, "pub fn history_retention_period(");
+    assert!(
+        !body.contains("todo!("),
+        "an `Option<u64>` getter returns the read: {body}"
+    );
+}
+
 /// aqua-rewards builds its unit `DataKey`s through one helper that picks
 /// the variant's name by a flag: `if flag & 1 { "TotalShares" } else {
 /// "TokenShare" }`, the name written by an inlined symbol builder in either
