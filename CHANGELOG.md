@@ -14,9 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   binding exists, so a read of the name there is a read of the dropped
   binding (`let v = q.current; let v = Quota { current: v, .. }`). Once the
   first `let` was gone, the read named whatever else codegen called that
-  local. It is a hole now.
+  local. It is a hole now, unless the dropped value reads only parameters
+  (`quota.current`): nothing can change that, so the read is that value.
 - fxdao-oracle's `set_quota` stored `require_auth()`'s `()` as the quota
-  count; it now stores the `quota` it was given, as the contract does.
+  count; it now stores the `quota` it was given, field by field, as the
+  contract does.
   phoenix's token-symbol helpers called `push_back` on a `String`, band's
   `relay` pushed a datum built from the vector it was pushed onto, and
   blend's reserve-queue check read `unlock_time` off a `c_factor`. Those

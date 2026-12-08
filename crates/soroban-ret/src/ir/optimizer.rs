@@ -5832,6 +5832,9 @@ fn remove_redundant_lets(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
                 // `stmts[i]` is removed below in either case; the `Let` that
                 // redefines the name then sits at `i + redef_limit`.
                 let redef_at = i + redef_limit;
+                // An immutable binding of a parameter-only value is the same
+                // value wherever it is read; anything else is a hole there.
+                let dropped = (!*mutable && reads_only_params(value)).then(|| value.clone());
                 if *mutable {
                     // Dead mutable variable: defined and possibly assigned in
                     // match/if arms, but never READ in any expression.
@@ -5842,7 +5845,7 @@ fn remove_redundant_lets(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
                 } else {
                     stmts.remove(i);
                 }
-                hole_redefining_let_read(&mut stmts, redef_at, idx);
+                replace_redefining_let_read(&mut stmts, redef_at, idx, dropped);
                 continue;
             }
 
@@ -5854,7 +5857,7 @@ fn remove_redundant_lets(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
                     unreachable!()
                 };
                 stmts.insert(i, SorobanStmt::Expr(value));
-                hole_redefining_let_read(&mut stmts, redef_at, idx);
+                replace_redefining_let_read(&mut stmts, redef_at, idx, None);
                 i += 1;
                 continue;
             }
@@ -6104,19 +6107,48 @@ fn let_name_to_local_idx(name: &str) -> Option<u32> {
 /// The `Let` at `at`, which redefines `var_{idx}`, evaluates its value before
 /// its new binding exists: a read of `var_{idx}` there is of the binding a
 /// dead-store pass just dropped, since uses are counted only before the
-/// redefinition (`let v = q.current + 1; let v = Quota { current: v, .. }`).
+/// redefinition (`let v = q.current; let v = Quota { current: v, .. }`).
 /// Left as it is, the read names whatever else codegen calls that local
-/// (fxdao-oracle stored a `CoreData` as its quota count, issue #80). It is a
-/// hole: the dropped value is a lift-time value the passes here do not keep.
-fn hole_redefining_let_read(stmts: &mut [SorobanStmt], at: usize, idx: u32) {
+/// (fxdao-oracle stored a `CoreData` as its quota count, issue #80).
+///
+/// The read becomes `dropped`, the dropped binding's value, when that value
+/// reads only parameters: nothing between the two `let`s changes it. Any
+/// other value is a lift-time value the passes here do not keep, and the
+/// read is a hole.
+fn replace_redefining_let_read(
+    stmts: &mut [SorobanStmt],
+    at: usize,
+    idx: u32,
+    dropped: Option<SorobanExpr>,
+) {
     if let Some(SorobanStmt::Let { value, .. }) = stmts.get_mut(at) {
-        let mut holed = false;
-        while substitute_local_in_expr(value, idx, &SorobanExpr::UnknownVal) {
-            holed = true;
+        let with = dropped.clone().unwrap_or(SorobanExpr::UnknownVal);
+        let mut replaced = false;
+        while substitute_local_in_expr(value, idx, &with) {
+            replaced = true;
         }
-        if holed {
+        if replaced && dropped.is_some() {
+            cov_mark::hit!(redefining_let_read_of_param_value_inlined);
+        } else if replaced {
             cov_mark::hit!(redefining_let_read_of_dead_binding_holed);
         }
+    }
+}
+
+/// `e` is built from parameters and literals only (field reads and
+/// conversions of them): its value cannot change within a function.
+fn reads_only_params(e: &SorobanExpr) -> bool {
+    match e {
+        SorobanExpr::Param(_)
+        | SorobanExpr::BoolLiteral(_)
+        | SorobanExpr::I32Literal(_)
+        | SorobanExpr::I64Literal(_)
+        | SorobanExpr::U32Literal(_)
+        | SorobanExpr::U64Literal(_) => true,
+        SorobanExpr::FieldAccess { object: v, .. }
+        | SorobanExpr::ValConvert { value: v, .. }
+        | SorobanExpr::CastAs { value: v, .. } => reads_only_params(v),
+        _ => false,
     }
 }
 
@@ -9114,6 +9146,52 @@ mod tests {
         // name after another binding.
         assert!(!out.contains("(\"current\", Local(2))"), "{out}");
         assert!(out.contains("(\"current\", UnknownVal)"), "{out}");
+    }
+
+    /// `let v = quota.current; let v = Q { current: v, .. }`: the dropped
+    /// binding reads only a parameter, so the read in the shadowing `let` is
+    /// that read (fxdao-oracle's `set_quota` stores the `quota` it was given).
+    #[test]
+    fn a_shadowed_parameter_read_is_kept_in_the_let_that_reads_it() {
+        cov_mark::check!(redefining_let_read_of_param_value_inlined);
+        let field = |f: &str| SorobanExpr::ValConvert {
+            value: Box::new(SorobanExpr::FieldAccess {
+                object: Box::new(SorobanExpr::Param("quota".into())),
+                field: f.into(),
+            }),
+            target_type: "u64".into(),
+        };
+        let body = vec![
+            SorobanStmt::Let {
+                name: "var_2".into(),
+                mutable: false,
+                value: field("current"),
+            },
+            SorobanStmt::Let {
+                name: "var_3".into(),
+                mutable: false,
+                value: field("exp"),
+            },
+            SorobanStmt::Let {
+                name: "var_2".into(),
+                mutable: false,
+                value: SorobanExpr::StructConstruct {
+                    type_name: "Q".into(),
+                    fields: vec![
+                        ("current".into(), SorobanExpr::Local(2)),
+                        ("exp".into(), SorobanExpr::Local(3)),
+                    ],
+                },
+            },
+            SorobanStmt::Expr(SorobanExpr::StorageSet {
+                storage_type: StorageType::Temporary,
+                key: Box::new(SorobanExpr::Param("caller".into())),
+                value: Box::new(SorobanExpr::Local(2)),
+            }),
+        ];
+        let out = format!("{:?}", optimize_stmts(body));
+        assert!(!out.contains("UnknownVal"), "{out}");
+        assert!(out.contains("field: \"current\""), "{out}");
     }
 
     /// `if has(k) { get(k).unwrap() }` folds to the read; it stays unwrapped
