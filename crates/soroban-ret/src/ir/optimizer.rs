@@ -2814,6 +2814,20 @@ pub fn unwrap_reads_only_where_missing_traps(mut stmts: Vec<SorobanStmt>) -> Vec
         .collect()
 }
 
+/// `get(k)` itself, or a read of the stored value through it
+/// (`get(k).get(0)`, `.len()`, `.get_unchecked(1)`), for the key `k`.
+fn read_of_stored(e: &SorobanExpr, k: &SorobanExpr) -> bool {
+    match e {
+        SorobanExpr::StorageGet { key, .. } => key.as_ref() == k,
+        SorobanExpr::MethodCall { object, method, .. }
+            if matches!(method.as_str(), "get" | "len" | "get_unchecked") =>
+        {
+            read_of_stored(object, k)
+        }
+        _ => false,
+    }
+}
+
 fn fold_has_get_pattern(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
     let mut result = Vec::new();
     let mut i = 0;
@@ -2893,21 +2907,6 @@ fn fold_has_get_pattern(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
                     i += 1;
                     continue;
                 }
-                // Pattern 2: body is [Panic] — inverted unwrap check.
-                // The structurizer put the error path (panic) in the then-body
-                // and lost the success path (get). Replace with get().unwrap()
-                // which panics if key missing (same semantics).
-                if matches!(&then_body[0], SorobanStmt::Expr(SorobanExpr::Panic)) {
-                    cov_mark::hit!(fold_has_get_merged);
-                    result.push(SorobanStmt::Expr(SorobanExpr::StorageGet {
-                        storage_type: *storage_type,
-                        key: has_key.clone(),
-                        unwrap: true,
-                        on_missing: None,
-                    }));
-                    i += 1;
-                    continue;
-                }
             }
             // Pattern 3: body ends with Panic and contains StorageGet + artifact
             // host calls (map_unpack, etc.). This is the same inverted unwrap pattern
@@ -2922,18 +2921,33 @@ fn fold_has_get_pattern(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
             {
                 // Check that all non-Panic statements are either StorageGet or
                 // RawHostCall artifacts (map_unpack, etc.) — no real user logic.
-                let all_artifacts = then_body[..then_body.len() - 1].iter().all(|s| {
-                    matches!(
-                        s,
-                        SorobanStmt::Expr(SorobanExpr::StorageGet { .. })
-                            | SorobanStmt::Expr(SorobanExpr::RawHostCall { .. })
-                            | SorobanStmt::Let {
-                                value: SorobanExpr::StorageGet { .. },
-                                ..
-                            }
-                    )
+                let prefix = &then_body[..then_body.len() - 1];
+                let value_of = |s: &SorobanStmt| match s {
+                    SorobanStmt::Expr(e) | SorobanStmt::Let { value: e, .. } => Some(e.clone()),
+                    _ => None,
+                };
+                let all_artifacts = prefix.iter().all(|s| {
+                    value_of(s).is_some_and(|e| {
+                        matches!(
+                            e,
+                            SorobanExpr::StorageGet { .. } | SorobanExpr::RawHostCall { .. }
+                        ) || read_of_stored(&e, has_key)
+                    })
                 });
-                if all_artifacts {
+                // The read of the tested key is what says the success path
+                // was lost (`if has(k) { get(k); <decode>; panic }`, the
+                // decode cut short at its failure trap). A bare
+                // `if has(k) { panic!() }` is the contract refusing a
+                // present key (`panic!("already initialized")`): read as
+                // `get(k).unwrap()` it would refuse a missing one instead
+                // (issue #80).
+                let reads_key = prefix
+                    .iter()
+                    .any(|s| value_of(s).is_some_and(|e| read_of_stored(&e, has_key)));
+                if all_artifacts && !reads_key {
+                    cov_mark::hit!(bare_has_panic_guard_kept);
+                }
+                if all_artifacts && reads_key {
                     cov_mark::hit!(fold_has_get_merged);
                     result.push(SorobanStmt::Expr(SorobanExpr::StorageGet {
                         storage_type: *storage_type,
@@ -8886,6 +8900,52 @@ mod tests {
     /// (the missing key traps) unless the next statement raises a contract
     /// error, where the missing path goes on to that check. `r.is_ok() == 0`
     /// is `!r.is_ok()`.
+    /// `if has(k) { panic!() }` refuses a present key and stays as it is;
+    /// only a body that reads the key before its trap is the read whose
+    /// success path the lift lost (`get(k).unwrap()`), issue #80.
+    #[test]
+    fn a_bare_has_panic_guard_is_not_read_as_get_unwrap() {
+        let key = || Box::new(SorobanExpr::Param("k".into()));
+        let has = || SorobanExpr::StorageHas {
+            storage_type: StorageType::Instance,
+            key: key(),
+        };
+        let get = || SorobanExpr::StorageGet {
+            storage_type: StorageType::Instance,
+            key: key(),
+            unwrap: true,
+            on_missing: None,
+        };
+        let refusal = SorobanStmt::If {
+            condition: has(),
+            then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+            else_body: vec![],
+        };
+        {
+            cov_mark::check!(bare_has_panic_guard_kept);
+            assert_eq!(
+                format!("{:?}", fold_has_get_pattern(vec![refusal.clone()])),
+                format!("{:?}", vec![refusal])
+            );
+        }
+        let cut_short = SorobanStmt::If {
+            condition: has(),
+            then_body: vec![
+                SorobanStmt::Expr(SorobanExpr::MethodCall {
+                    object: Box::new(get()),
+                    method: "get".into(),
+                    args: vec![SorobanExpr::U32Literal(0)],
+                }),
+                SorobanStmt::Expr(SorobanExpr::Panic),
+            ],
+            else_body: vec![],
+        };
+        assert_eq!(
+            format!("{:?}", fold_has_get_pattern(vec![cut_short])),
+            format!("{:?}", vec![SorobanStmt::Expr(get())])
+        );
+    }
+
     #[test]
     fn a_has_guarded_read_is_unwrapped_only_where_a_missing_key_traps() {
         let key = || Box::new(SorobanExpr::Param("k".into()));

@@ -1533,6 +1533,10 @@ const ALL_FIXTURES: &[(&str, &[u8])] = &[
         include_bytes!("../../../tests/fixtures/test_select_folds.wasm"),
     ),
     (
+        "test_has_guard",
+        include_bytes!("../../../tests/fixtures/test_has_guard.wasm"),
+    ),
+    (
         "test_add_u128",
         include_bytes!("../../../tests/fixtures/test_add_u128.wasm"),
     ),
@@ -4588,4 +4592,168 @@ fn a_constant_flag_names_its_key_variant() {
     let killed = claim.find(r#"Symbol::new(&env, "IsKilledGaugesClaim")"#);
     let error = claim.find("GaugeError::ClaimKilled");
     assert!(killed.is_some() && killed < error, "{claim}");
+}
+
+/// `if has(&k) { panic!("already initialized") }`: the message panic calls
+/// `core::panicking::panic_fmt`, which builds the message and never returns.
+/// The `br_if` skipping it was dropped, so the check vanished, and once
+/// lifted the optimizer read the bare `if has(k) { panic!() }` as the
+/// opposite check, `get(k).unwrap()` (issue #80).
+#[test]
+fn a_message_panic_when_the_key_is_present_is_kept() {
+    cov_mark::check!(skipped_message_panic_guard_recovered);
+    cov_mark::check!(bare_has_panic_guard_kept);
+    let wasm = include_bytes!("../../../tests/fixtures/test_has_guard.wasm");
+    let src = decompile(wasm).expect("decompile test_has_guard");
+    let flat = squashed(&src);
+    assert!(
+        flat.contains(
+            "pub fn init(env: Env, admin: Address) { \
+             if env.storage().instance().has(&symbol_short!(\"admin\")) { panic!(); } \
+             env.storage() .instance() .set(&symbol_short!(\"admin\"), &admin); }"
+        ),
+        "init refuses a second initialisation:\n{src}"
+    );
+    assert!(
+        !src.contains(".unwrap()"),
+        "no check reads the key it refuses:\n{src}"
+    );
+}
+
+/// `if !has(&k) { panic!("no count") }`: a `br_if` over the message panic.
+/// The lift dropped it and wrote the key unconditionally (issue #80).
+#[test]
+fn a_message_panic_when_the_key_is_missing_is_kept() {
+    let wasm = include_bytes!("../../../tests/fixtures/test_has_guard.wasm");
+    let src = decompile(wasm).expect("decompile test_has_guard");
+    let flat = squashed(&src);
+    assert!(
+        flat.contains(
+            "pub fn require_count(env: Env) { \
+             if !env.storage().instance().has(&symbol_short!(\"count\")) { panic!(); } \
+             env.storage().instance().set(&symbol_short!(\"count\"), &1); }"
+        ),
+        "require_count refuses a missing count:\n{src}"
+    );
+}
+
+/// The spec of `f()`, XDR, and the helpers a `panic!("..")` lowers to: the
+/// message is built and handed to `core::panicking::panic_fmt`, which never
+/// returns. `symbol_short!("admin")` is the key.
+const MESSAGE_PANIC_PRELUDE: &str = r#"
+  (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\00\00\00\00\00")
+  (import "l" "0" (func $has (param i64 i64) (result i64)))
+  (import "l" "_" (func $put (param i64 i64 i64) (result i64)))
+  (memory 17)
+  (func $unwind (param i32) unreachable)
+  (func $panic_fmt (param i32 i32 i32)
+    local.get 0
+    call $unwind
+    unreachable)"#;
+
+/// `if !has(&k) { panic!("..") }` as small contracts with a `#[contracttype]`
+/// key lower it: a `br_if` two blocks out to the message panic, past the
+/// trap of the key's failed conversion. The flat lift dropped the branch and
+/// wrote the key unconditionally (issue #80).
+#[test]
+fn a_branch_two_blocks_out_to_a_message_panic_is_kept() {
+    cov_mark::check!(layer_b_brif_to_message_panic);
+    let wat = format!(
+        r#"(module {MESSAGE_PANIC_PRELUDE}
+      (func (export "f") (result i64)
+        block
+          block
+            block
+              i64.const 166013416206
+              i64.const 2
+              call $has
+              i64.const 1
+              i64.ne
+              br_if 1
+              br 2
+            end
+            unreachable
+          end
+          i32.const 1048576
+          i32.const 17
+          i32.const 1048600
+          call $panic_fmt
+          unreachable
+        end
+        i64.const 166013416206
+        i64.const 4294967300
+        i64.const 2
+        call $put
+        drop
+        i64.const 2))"#
+    );
+    let wasm = wat::parse_str(&wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    let flat = squashed(&src);
+    assert!(
+        flat.contains("if !env.storage().instance().has(&symbol_short!(\"admin\")) { panic!(); }"),
+        "the missing key is refused:\n{src}"
+    );
+}
+
+/// `if has(&k) { panic!("..") }` with the success path in a block that ends
+/// in the function's `return`, and the message panic after that block. The
+/// block-guard lift took only a bare trap (or a trap-only call) for the
+/// failing path, so the check vanished (issue #80).
+#[test]
+fn a_returning_block_before_a_message_panic_is_a_guard() {
+    cov_mark::check!(message_panic_is_a_guard_error_path);
+    let wat = format!(
+        r#"(module {MESSAGE_PANIC_PRELUDE}
+      (func (export "f") (result i64)
+        block
+          block
+            i64.const 166013416206
+            i64.const 2
+            call $has
+            i64.const 1
+            i64.eq
+            br_if 0
+            i64.const 166013416206
+            i64.const 4294967300
+            i64.const 2
+            call $put
+            drop
+            i64.const 2
+            return
+          end
+          i32.const 1048576
+          i32.const 39
+          i32.const 1048600
+          call $panic_fmt
+        end
+        unreachable))"#
+    );
+    let wasm = wat::parse_str(&wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    let flat = squashed(&src);
+    assert!(
+        flat.contains("panic!()"),
+        "the present key is refused:\n{src}"
+    );
+    assert!(
+        !flat.contains(".unwrap()"),
+        "not read as the opposite check:\n{src}"
+    );
+}
+
+/// The same refusal with more work after it: the guarded block ends in the
+/// function's `return` and the message panic follows the block.
+#[test]
+fn a_message_panic_after_a_returning_block_is_kept() {
+    let wasm = include_bytes!("../../../tests/fixtures/test_has_guard.wasm");
+    let src = decompile(wasm).expect("decompile test_has_guard");
+    let flat = squashed(&src);
+    assert!(
+        flat.contains(
+            "pub fn setup(env: Env, admin: Address, limit: u32) { \
+             if env.storage().instance().has(&symbol_short!(\"admin\")) { panic!(); }"
+        ),
+        "setup refuses a second set-up:\n{src}"
+    );
 }

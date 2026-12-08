@@ -9998,7 +9998,23 @@ impl<'a> LiftContext<'a> {
                                 then_stmts
                             };
                             self.stmts.extend(then_stmts);
-                        } else if is_guard_error_path(&blocks[i + 1..]) {
+                        } else if is_guard_error_path(&blocks[i + 1..])
+                            // `block { br_if c; ..; return }; panic!("msg")`
+                            // at the top level: the body leaves the function,
+                            // so the message panic is what runs when `c`
+                            // holds (issue #80).
+                            || (self.inline_depth == 0
+                                && matches!(
+                                    post.last(),
+                                    Some(StructuredBlock::Instruction(
+                                        crate::wasm::ir::WasmInstr::Return
+                                    ))
+                                )
+                                && is_guard_error_path_in(self.wasm_module, &blocks[i + 1..]))
+                        {
+                            if !is_guard_error_path(&blocks[i + 1..]) {
+                                cov_mark::hit!(message_panic_is_a_guard_error_path);
+                            }
                             // Guard pattern: the blocks after this one form an
                             // unconditional error path, so the body always
                             // executes on the success path.  Propagate body
@@ -15078,12 +15094,12 @@ fn lift_function_body_once(
     // Layer B (issue #12): rewrite multi-level `br_if` to a `fail_with_error`
     // tail into a nested `if cond { panic_with_error!(…) }` (see
     // `recover_fail_with_error_branches`).
-    recover_fail_with_error_branches(&mut structured, wasm_module);
-    recover_skipped_fail_with_error(&mut structured, wasm_module);
+    recover_fail_with_error_branches(&mut structured, wasm_module, true);
+    recover_skipped_fail_with_error(&mut structured, wasm_module, true);
     // Layer B leaves each inlined tail in place; drop the ones nothing can
     // reach any more, so they do not render as an unconditional panic after
     // the recovered body (issue #80).
-    drop_unreachable_fail_tails(&mut structured, wasm_module);
+    drop_unreachable_fail_tails(&mut structured, wasm_module, true);
     // Multi-level branches the walk below has no model for (issue #74).
     let mut restructured = false;
     let unrewritten = structured.clone();
@@ -15840,12 +15856,12 @@ fn lift_inline_call_in(
     // as `if cond { panic_with_error!(…) }` so the contract error survives
     // inlining instead of leaking as a stray (see
     // `recover_fail_with_error_branches`).
-    recover_fail_with_error_branches(&mut structured, wasm_module);
-    recover_skipped_fail_with_error(&mut structured, wasm_module);
+    recover_fail_with_error_branches(&mut structured, wasm_module, false);
+    recover_skipped_fail_with_error(&mut structured, wasm_module, false);
     // Layer B leaves each inlined tail in place; drop the ones nothing can
     // reach any more, so they do not render as an unconditional panic after
     // the recovered body (issue #80).
-    drop_unreachable_fail_tails(&mut structured, wasm_module);
+    drop_unreachable_fail_tails(&mut structured, wasm_module, false);
     // A join inside a helper doing `i128` arithmetic, called from a function
     // lifted exactly (issue #74: the liquidity pool's invariant closure): the
     // walk would run both paths one after the other, so lift it exactly too.
@@ -30324,6 +30340,10 @@ enum BranchExitTarget {
     /// calls `fail_with_error` (a contract-error panic). Holds the cloned tail
     /// instructions, inlined at the branch site.
     FailWithError(Vec<super::structurize::StructuredBlock>),
+    /// The same for a `panic!("msg")` tail (see [`is_message_panic_tail`]).
+    /// Rewritten only outside loops: inside one, such a tail is a bounds or
+    /// `unwrap` check the loop recognizers read in its original shape.
+    MessagePanic(Vec<super::structurize::StructuredBlock>),
     /// Any other exit (normal continuation, bare trap, nested control flow):
     /// left to the existing break/continue lifting.
     Plain,
@@ -30408,17 +30428,68 @@ fn is_fail_with_error_tail(
 /// Scope is deliberately narrow: only `BrIf` (not unconditional `Br`), only
 /// `fail_with_error` tails. Every other branch keeps its current break/continue
 /// lifting byte-for-byte.
+///
+/// `message_panics` (the exported function itself, not an inlined helper)
+/// also takes a `panic!("msg")` tail (see [`is_message_panic_tail`]): `if
+/// !has(&k) { panic!("..") }` branches to one exactly like this (issue #80).
 fn recover_fail_with_error_branches(
     blocks: &mut [super::structurize::StructuredBlock],
     module: &WasmModule,
+    message_panics: bool,
 ) {
-    rewrite_branch_seq(blocks, &mut Vec::new(), module);
+    rewrite_branch_seq(blocks, &mut Vec::new(), module, message_panics);
+}
+
+/// The trap tail a branch may be rewritten to: `panic_with_error!`, or with
+/// `message_panics` a `panic!("msg")`.
+fn is_trap_tail(
+    tail: &[super::structurize::StructuredBlock],
+    module: &WasmModule,
+    message_panics: bool,
+) -> bool {
+    is_fail_with_error_tail(tail, module) || message_panics && is_message_panic_tail(tail, module)
+}
+
+/// `panic!("msg")` lowered: the message's arguments pushed, one call to a
+/// helper that never returns (`core::panicking::panic_fmt`, see
+/// [`never_returns`]), then the trap. Nothing else: a tail that computes or
+/// calls anything more is not judged.
+fn is_message_panic_tail(
+    tail: &[super::structurize::StructuredBlock],
+    module: &WasmModule,
+) -> bool {
+    use super::structurize::StructuredBlock;
+    use crate::wasm::ir::WasmInstr;
+    let Some((last, rest)) = tail.split_last() else {
+        return false;
+    };
+    if !matches!(
+        last,
+        StructuredBlock::Instruction(WasmInstr::Unreachable)
+            | StructuredBlock::SafetyNetUnreachable
+    ) {
+        return false;
+    }
+    let Some((StructuredBlock::Instruction(WasmInstr::Call(f)), args)) = rest.split_last() else {
+        return false;
+    };
+    args.len() <= 4
+        && args.iter().all(|b| {
+            matches!(
+                b,
+                StructuredBlock::Instruction(
+                    WasmInstr::I32Const(_) | WasmInstr::I64Const(_) | WasmInstr::LocalGet(_)
+                )
+            )
+        })
+        && never_returns(module, *f, 4)
 }
 
 fn rewrite_branch_seq(
     blocks: &mut [super::structurize::StructuredBlock],
     enclosing: &mut Vec<BranchExitTarget>,
     module: &WasmModule,
+    message_panics: bool,
 ) {
     use super::structurize::StructuredBlock;
     use crate::wasm::ir::{BlockType, WasmInstr};
@@ -30435,6 +30506,8 @@ fn rewrite_branch_seq(
             StructuredBlock::Block { .. } | StructuredBlock::IfElse { .. } => {
                 if is_fail_with_error_tail(&blocks[i + 1..], module) {
                     Some(BranchExitTarget::FailWithError(blocks[i + 1..].to_vec()))
+                } else if message_panics && is_message_panic_tail(&blocks[i + 1..], module) {
+                    Some(BranchExitTarget::MessagePanic(blocks[i + 1..].to_vec()))
                 } else {
                     Some(BranchExitTarget::Plain)
                 }
@@ -30450,9 +30523,20 @@ fn rewrite_branch_seq(
     for block in blocks.iter_mut() {
         if let StructuredBlock::Instruction(WasmInstr::BrIf(k)) = block {
             let depth = *k as usize;
+            let tail = match enclosing.get(enclosing.len().wrapping_sub(1 + depth)) {
+                Some(BranchExitTarget::FailWithError(tail)) => Some(tail),
+                // `br_if 0` to the block's own end is the block-guard the
+                // lift already reads (`block { br_if c; .. }; panic`), the
+                // shape of a `get(&k).unwrap()` too; only a branch further
+                // out is dropped by the flat lift.
+                Some(BranchExitTarget::MessagePanic(tail)) if message_panics && depth >= 1 => {
+                    cov_mark::hit!(layer_b_brif_to_message_panic);
+                    Some(tail)
+                }
+                _ => None,
+            };
             if depth < enclosing.len()
-                && let BranchExitTarget::FailWithError(tail) =
-                    &enclosing[enclosing.len() - 1 - depth]
+                && let Some(tail) = tail
             {
                 cov_mark::hit!(layer_b_brif_to_fail_with_error);
                 *block = StructuredBlock::IfElse {
@@ -30471,9 +30555,14 @@ fn rewrite_branch_seq(
             continue;
         };
         match &mut blocks[i] {
-            StructuredBlock::Block { body, .. } | StructuredBlock::Loop { body, .. } => {
+            StructuredBlock::Block { body, .. } => {
                 enclosing.push(target);
-                rewrite_branch_seq(body, enclosing, module);
+                rewrite_branch_seq(body, enclosing, module, message_panics);
+                enclosing.pop();
+            }
+            StructuredBlock::Loop { body, .. } => {
+                enclosing.push(target);
+                rewrite_branch_seq(body, enclosing, module, false);
                 enclosing.pop();
             }
             StructuredBlock::IfElse {
@@ -30482,8 +30571,8 @@ fn rewrite_branch_seq(
                 ..
             } => {
                 enclosing.push(target);
-                rewrite_branch_seq(then_body, enclosing, module);
-                rewrite_branch_seq(else_body, enclosing, module);
+                rewrite_branch_seq(then_body, enclosing, module, message_panics);
+                rewrite_branch_seq(else_body, enclosing, module, message_panics);
                 enclosing.pop();
             }
             _ => {}
@@ -30526,16 +30615,24 @@ const FAIL_WRAPPER_CHAIN_DEPTH: u32 = 4;
 /// body is plain instructions (no nested control flow), at most a few: the
 /// operands of the error call, the call that reaches `fail_with_error`, then
 /// at most `unreachable`.
+///
+/// `message_panics` (the exported function, not an inlined helper) also takes
+/// a call to a helper that never returns ([`never_returns`]) as the error:
+/// `if has(&k) { panic!("..") }` lowers to `has; eqz; br_if <past>; panic`
+/// (issue #80).
 fn recover_skipped_fail_with_error(
     blocks: &mut Vec<super::structurize::StructuredBlock>,
     module: &WasmModule,
+    message_panics: bool,
 ) {
     use super::structurize::StructuredBlock;
     use crate::wasm::ir::{BlockType, WasmInstr};
 
     for b in blocks.iter_mut() {
         match b {
-            StructuredBlock::Block { body, .. } => recover_skipped_fail_with_error(body, module),
+            StructuredBlock::Block { body, .. } => {
+                recover_skipped_fail_with_error(body, module, message_panics)
+            }
             // Not inside a loop: there the skipping branch is usually the
             // loop's own exit, which the loop recognizers read in this exact
             // shape (digicus `add_repos`: `len < 256; br_if <after loop>`).
@@ -30545,8 +30642,8 @@ fn recover_skipped_fail_with_error(
                 else_body,
                 ..
             } => {
-                recover_skipped_fail_with_error(then_body, module);
-                recover_skipped_fail_with_error(else_body, module);
+                recover_skipped_fail_with_error(then_body, module, message_panics);
+                recover_skipped_fail_with_error(else_body, module, message_panics);
             }
             _ => {}
         }
@@ -30598,6 +30695,12 @@ fn recover_skipped_fail_with_error(
             {
                 fails = true;
             }
+            StructuredBlock::Instruction(WasmInstr::Call(idx))
+                if !fails && message_panics && never_returns(module, *idx, 4) =>
+            {
+                cov_mark::hit!(skipped_message_panic_guard_recovered);
+                fails = true;
+            }
             // Operands of the error call. `i32.add` / `i32.sub` over those
             // leaves is frame-pointer arithmetic: `Env::fail_with_error` takes
             // `&self`, so the receiver operand is computed as
@@ -30617,7 +30720,20 @@ fn recover_skipped_fail_with_error(
         return;
     }
     cov_mark::hit!(skipped_fail_with_error_guard_recovered);
-    let tail: Vec<StructuredBlock> = blocks.drain(pos + 1..).collect();
+    let mut tail: Vec<StructuredBlock> = blocks.drain(pos + 1..).collect();
+    // A message panic's trap lies past the block's end. The call never
+    // returns, so an `unreachable` after it changes nothing, and it is what
+    // the arm lifts to `panic!()` (inlined, the helper's own trap is taken
+    // for its safety net).
+    if !matches!(
+        tail.last(),
+        Some(StructuredBlock::Instruction(WasmInstr::Unreachable))
+            | Some(StructuredBlock::SafetyNetUnreachable)
+    ) && matches!(tail.last(), Some(StructuredBlock::Instruction(WasmInstr::Call(f)))
+        if never_returns(module, *f, 4))
+    {
+        tail.push(StructuredBlock::Instruction(WasmInstr::Unreachable));
+    }
     blocks.truncate(pos);
     blocks.push(StructuredBlock::Instruction(WasmInstr::I32Eqz));
     // The skipping branch moves into the `else`, one level deeper.
@@ -30660,6 +30776,7 @@ fn recover_skipped_fail_with_error(
 fn drop_unreachable_fail_tails(
     blocks: &mut Vec<super::structurize::StructuredBlock>,
     module: &WasmModule,
+    message_panics: bool,
 ) {
     use super::structurize::StructuredBlock;
 
@@ -30667,16 +30784,20 @@ fn drop_unreachable_fail_tails(
     // enclosing level see the inner block as diverging at its end.
     for b in blocks.iter_mut() {
         match b {
-            StructuredBlock::Block { body, .. } | StructuredBlock::Loop { body, .. } => {
-                drop_unreachable_fail_tails(body, module);
+            StructuredBlock::Block { body, .. } => {
+                drop_unreachable_fail_tails(body, module, message_panics);
+            }
+            // As in Layer B, a message panic is left alone inside a loop.
+            StructuredBlock::Loop { body, .. } => {
+                drop_unreachable_fail_tails(body, module, false);
             }
             StructuredBlock::IfElse {
                 then_body,
                 else_body,
                 ..
             } => {
-                drop_unreachable_fail_tails(then_body, module);
-                drop_unreachable_fail_tails(else_body, module);
+                drop_unreachable_fail_tails(then_body, module, message_panics);
+                drop_unreachable_fail_tails(else_body, module, message_panics);
             }
             _ => {}
         }
@@ -30690,7 +30811,7 @@ fn drop_unreachable_fail_tails(
         let StructuredBlock::Block { body, .. } = &blocks[i] else {
             continue;
         };
-        if !is_fail_with_error_tail(&blocks[i + 1..], module)
+        if !is_trap_tail(&blocks[i + 1..], module, message_panics)
             || branch_targets_depth(body, 0)
             || !diverges_at_end(body)
         {
@@ -31043,6 +31164,71 @@ fn is_guard_error_path(remaining: &[super::structurize::StructuredBlock]) -> boo
         [StructuredBlock::Instruction(WasmInstr::Call(_)), sb] if is_dead_end(sb) => true,
         // Single wrapper Block around an error path
         [StructuredBlock::Block { body, .. }] => is_guard_error_path(body),
+        _ => false,
+    }
+}
+
+/// [`is_guard_error_path`], or the error path a `panic!("msg")` leaves: the
+/// message's arguments pushed, then a call to `core::panicking::panic_fmt`
+/// (or another helper that never returns). The `unreachable` after it lies
+/// past the enclosing block's end, which the CFG analysis marks dead, so
+/// the sequence itself ends at the call (the `init` of a contract written
+/// `if has(&Admin) { panic!("already initialized") }`).
+fn is_guard_error_path_in(
+    module: &WasmModule,
+    remaining: &[super::structurize::StructuredBlock],
+) -> bool {
+    use super::structurize::StructuredBlock;
+    use crate::wasm::ir::WasmInstr;
+    if is_guard_error_path(remaining) {
+        return true;
+    }
+    let Some((StructuredBlock::Instruction(WasmInstr::Call(f)), args)) = remaining.split_last()
+    else {
+        return false;
+    };
+    args.iter().all(|b| {
+        matches!(
+            b,
+            StructuredBlock::Instruction(
+                WasmInstr::I32Const(_) | WasmInstr::I64Const(_) | WasmInstr::LocalGet(_)
+            )
+        )
+    }) && never_returns(module, *f, 4)
+}
+
+/// The function at `idx` cannot return: its body has no branch, block or
+/// `return` and ends in `unreachable` (whatever its calls do, control then
+/// reaches the trap), or it ends in a call to such a function. Imports and
+/// anything with control flow are not judged.
+fn never_returns(module: &WasmModule, idx: u32, fuel: u32) -> bool {
+    use crate::wasm::ir::WasmInstr;
+    let Some(func) = module.get_function(idx) else {
+        return false;
+    };
+    let body: Vec<_> = func
+        .body
+        .iter()
+        .filter(|i| !matches!(i, WasmInstr::End))
+        .collect();
+    if body.iter().any(|i| {
+        matches!(
+            i,
+            WasmInstr::Block { .. }
+                | WasmInstr::Loop { .. }
+                | WasmInstr::If { .. }
+                | WasmInstr::Else
+                | WasmInstr::Br(_)
+                | WasmInstr::BrIf(_)
+                | WasmInstr::BrTable { .. }
+                | WasmInstr::Return
+        )
+    }) {
+        return false;
+    }
+    match body.last() {
+        Some(WasmInstr::Unreachable) => true,
+        Some(WasmInstr::Call(g)) if fuel > 0 => never_returns(module, *g, fuel - 1),
         _ => false,
     }
 }
@@ -40914,7 +41100,7 @@ mod tests {
             1,
             "expected one depth-0 br_if pre-pass"
         );
-        recover_fail_with_error_branches(&mut tree, &module);
+        recover_fail_with_error_branches(&mut tree, &module, false);
         assert_eq!(
             count_brif(&tree, 0),
             0,
@@ -40960,7 +41146,7 @@ mod tests {
         let validate = module.get_function(0).expect("present");
         let mut tree = super::super::structurize::structurize(&validate.body);
         let before = format!("{tree:?}");
-        recover_fail_with_error_branches(&mut tree, &module);
+        recover_fail_with_error_branches(&mut tree, &module, false);
         assert_eq!(
             before,
             format!("{tree:?}"),

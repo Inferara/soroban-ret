@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — `if has(&k) { panic!("..") }` is kept, and not read as `get(&k).unwrap()` (issue #80)
+
+`panic!("msg")` calls `core::panicking::panic_fmt`, which builds the message
+and never returns. The lift took only a bare trap, a trap-only function or
+`fail_with_error` for a guard's failing path, so a check that ends in a
+message panic vanished with no `todo!()`: an `init` written
+`if has(&Admin) { panic!("already initialized") }` could run twice, and
+`if !has(&Count) { panic!("no count") }` became an unconditional write. A
+call to a helper that never returns (no control flow, ending in a trap or in
+a call to such a helper) now ends a guard's failing path in the exported
+function: a `br_if` skipping it, a `br_if` several blocks out to it, and a
+block whose success path returns before it. Once kept, the optimizer read
+the bare `if has(k) { panic!() }` as `get(k).unwrap()`, the opposite check;
+it now folds such an `if` only when its body reads the key before the trap
+(the lift's cut-short read). New fixture `tests/fixtures/test_has_guard.wasm`.
+In the corpus only digicus changes: a correct, redundant `contains_key`
+check before a `get(..).unwrap()`.
+
 ### Fixed — a collection mutated in place and stored stores the collection, not `()` (issue #80)
 
 The host's `map_put(m, k, v)` returns the new map, and the SDK's
