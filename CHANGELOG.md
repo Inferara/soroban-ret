@@ -40,6 +40,17 @@ read its total shares as a `u128` under the share token's key, and
 encoder (`RecordKeys::Record` vs `SubRecord`) is not covered: its getter
 receives a decoded discriminant, so its keys keep the walked `SubRecord`.
 
+### Fixed — an outer `else` is not taken by an inner one-armed `if`
+
+`if a { if b { x } } else { y }; z` puts the inner `if`'s `end` right
+before the outer `else`. When the structurizer finished an `if`'s then arm,
+it read any `else` that came next as that `if`'s own. The inner `if` took
+the outer `else`: `y` ran where `a && !b`, and the outer `if` got an empty
+else arm with `z` inside its then arm. An `if` now gets an else arm only
+where its then arm stopped at an `else`. None of the 24 mainnet contracts
+has this shape (LLVM emits `block`/`br_if`), so the corpus output does not
+change.
+
 ### Fixed — a sorted pair is not read unsorted; a call is not run twice for its value (issue #80)
 
 soroswap sorts a token pair through a helper that writes the pair one way
