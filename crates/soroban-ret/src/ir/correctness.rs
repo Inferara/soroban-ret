@@ -80,7 +80,7 @@ fn husk_integer_conditions(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
                 condition: if is_integer_constant(&condition) || condition.is_never_rooted() {
                     SorobanExpr::UnknownVal
                 } else {
-                    condition
+                    hole_constant_compares(condition)
                 },
                 then_body: husk_integer_conditions(then_body),
                 else_body: husk_integer_conditions(else_body),
@@ -115,6 +115,31 @@ fn husk_integer_conditions(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
             other => other,
         })
         .collect()
+}
+
+/// A comparison of two integer constants in a condition (`if 0 != 5`) is a
+/// hole (issue #80). Like an integer condition, it is no test the contract
+/// wrote: a constant `bool` is folded before this pass, so a compare that is
+/// still here stands where the lift lost an operand. In the corpus each one
+/// reads a decode status at a frame slot's value from before the helper that
+/// writes it ran (aqua's `if 0 != 5 { .. }` role and key decodes). Read as a
+/// constant it decides the branch for every call, with no `todo!()` showing.
+fn hole_constant_compares(e: SorobanExpr) -> SorobanExpr {
+    use SorobanExpr as E;
+    match e {
+        E::Eq(ref a, ref b)
+        | E::Ne(ref a, ref b)
+        | E::Lt(ref a, ref b)
+        | E::Le(ref a, ref b)
+        | E::Gt(ref a, ref b)
+        | E::Ge(ref a, ref b)
+            if is_integer_constant(a) && is_integer_constant(b) =>
+        {
+            cov_mark::hit!(constant_compare_condition_holed);
+            E::UnknownVal
+        }
+        other => map_subexprs(other, &hole_constant_compares),
+    }
 }
 
 /// An integer literal, or `!`/arithmetic over integer literals only.
@@ -6611,6 +6636,40 @@ mod tests {
         };
         assert_eq!(let_value(0), "get_unchecked");
         assert_eq!(let_value(3), "get");
+    }
+
+    /// `if 0 != 5 { .. }`: a compare of two constants is where the lift lost
+    /// an operand (a decode status read before it is written). It is a hole;
+    /// a compare with a variable side stays, and so does the rest of an `&&`.
+    #[test]
+    fn a_compare_of_two_constants_is_a_hole() {
+        cov_mark::check!(constant_compare_condition_holed);
+        let lit = |n| Box::new(SorobanExpr::I64Literal(n));
+        let x = || Box::new(SorobanExpr::Param("x".into()));
+        let if_ = |condition| SorobanStmt::If {
+            condition,
+            then_body: vec![SorobanStmt::Break],
+            else_body: vec![],
+        };
+        let body = vec![
+            if_(SorobanExpr::Ne(lit(0), lit(5))),
+            if_(SorobanExpr::Ne(x(), lit(5))),
+            if_(SorobanExpr::And(
+                x(),
+                Box::new(SorobanExpr::Le(lit(0), lit(10_000_000))),
+            )),
+        ];
+        let out = husk_integer_conditions(body);
+        let dbg = |s: &SorobanStmt| format!("{s:?}");
+        assert_eq!(dbg(&out[0]), dbg(&if_(SorobanExpr::UnknownVal)));
+        assert_eq!(dbg(&out[1]), dbg(&if_(SorobanExpr::Ne(x(), lit(5)))));
+        assert_eq!(
+            dbg(&out[2]),
+            dbg(&if_(SorobanExpr::And(
+                x(),
+                Box::new(SorobanExpr::UnknownVal)
+            )))
+        );
     }
 
     /// `let mut len = calls.len();` then `len = <a Val field of a call

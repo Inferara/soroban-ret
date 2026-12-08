@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a condition comparing two constants is a hole (issue #80)
+
+- 131 conditions in aqua-amm, aqua-rewards and soroban-domains compared
+  two constants (`if 0 != 5 { .. }`, `if 2 != 69`, `if 0 <= 10000000`).
+  None is a test the contract wrote: each reads a decode status at a frame
+  slot's value from before the helper that writes it ran. Read as a
+  constant, it decided the branch for every call with no `todo!()` showing.
+  Such a compare in a condition is now `todo!()`; a compare with a variable
+  side is kept, and so is the rest of an `&&` or `||`.
+
+Corpus errors 196 → 195. That is not a fix: a missing `mut` in
+aqua-rewards now sits behind `if todo!()`, which rustc does not
+borrow-check. Restoration 86.3 → 86.2 (aqua-amm 90.6 → 89.0, aqua-rewards
+89.1 → 87.4): holes now stand where constants did. Equivalence is
+unchanged (0 divergences, 2061 holes).
+
 ### Fixed — a call written into a merged local is the local's new value (issue #80)
 
 - After an `if` or `match` merges a local's values, the lift skipped every
