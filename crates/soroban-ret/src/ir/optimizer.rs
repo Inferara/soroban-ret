@@ -43,6 +43,10 @@ struct LiftedHasGuards {
     refusals: Vec<SorobanExpr>,
     /// Keys of every other `if has(k) { .. }`.
     others: Vec<SorobanExpr>,
+    /// Some key names a variable. The passes inline and rename variables,
+    /// so such a key may later read as another recorded key, or as none,
+    /// and no guard's shape can be told from its key (PR #159 review).
+    keys_rewritable: bool,
 }
 
 impl LiftedHasGuards {
@@ -55,6 +59,7 @@ impl LiftedHasGuards {
                     else_body,
                 } => {
                     if let Some(key) = tested_has_key(condition) {
+                        self.keys_rewritable |= names_a_variable(key);
                         let bare = else_body.is_empty()
                             && matches!(
                                 then_body.as_slice(),
@@ -81,6 +86,12 @@ impl LiftedHasGuards {
             }
         }
     }
+}
+
+/// Whether `e` reads a local, which a pass may inline or rename.
+fn names_a_variable(e: &SorobanExpr) -> bool {
+    matches!(e, SorobanExpr::Local(_) | SorobanExpr::NamedLocal(_))
+        || expr_children(e).into_iter().any(names_a_variable)
 }
 
 /// The key `k` of a condition that holds exactly when `has(k)` does, as the
@@ -114,15 +125,18 @@ thread_local! {
 
 /// What a bare `if has(k) { panic!() }` is: `Some(true)` the lift's own
 /// refusal of a present key, kept; `Some(false)` a read cut short by the
-/// passes, `get(k).unwrap()`; `None` when the key had both shapes in the
-/// lift's output, so either may be this one. Outside an optimizer run
-/// (unit tests) it is a refusal.
+/// passes, `get(k).unwrap()`; `None` when that can't be told: the key had
+/// both shapes in the lift's output, had neither (a pass rewrote it), or
+/// some recorded key names a variable a pass may have rewritten into this
+/// one. Outside an optimizer run (unit tests) it is a refusal.
 fn bare_has_panic_is_refusal(key: &SorobanExpr) -> Option<bool> {
     LIFTED_HAS_GUARDS.with(|g| match g.borrow().as_ref() {
         None => Some(true),
+        Some(l) if l.keys_rewritable => None,
         Some(l) => match (l.refusals.contains(key), l.others.contains(key)) {
-            (true, true) => None,
-            (refused, _) => Some(refused),
+            (true, false) => Some(true),
+            (false, true) => Some(false),
+            _ => None,
         },
     })
 }
@@ -9022,7 +9036,14 @@ mod tests {
             else_body: vec![],
         };
         let with_lifted = |refusals: Vec<SorobanExpr>, others: Vec<SorobanExpr>| {
-            LIFTED_HAS_GUARDS.with(|g| g.replace(Some(LiftedHasGuards { refusals, others })));
+            let keys_rewritable = refusals.iter().chain(&others).any(names_a_variable);
+            LIFTED_HAS_GUARDS.with(|g| {
+                g.replace(Some(LiftedHasGuards {
+                    refusals,
+                    others,
+                    keys_rewritable,
+                }))
+            });
             let out = format!("{:?}", fold_has_get_pattern(vec![refusal.clone()]));
             LIFTED_HAS_GUARDS.with(|g| g.replace(None));
             out
@@ -9052,6 +9073,19 @@ mod tests {
         };
         assert_eq!(
             with_lifted(vec![*key()], vec![*key()]),
+            format!("{:?}", vec![holed.clone()])
+        );
+        // A key the lift never tested was rewritten by a pass: it may have
+        // been either shape.
+        assert_eq!(
+            with_lifted(vec![SorobanExpr::Param("j".into())], vec![]),
+            format!("{:?}", vec![holed.clone()])
+        );
+        // `let var_1 = k; if has(var_1) { panic!() }`: inlining `var_1`
+        // turns the refusal's key into `k`, so `k` recorded as a read
+        // proves nothing.
+        assert_eq!(
+            with_lifted(vec![SorobanExpr::Local(1)], vec![*key()]),
             format!("{:?}", vec![holed])
         );
     }
