@@ -706,6 +706,12 @@ struct LiftContext<'a> {
     /// Set for the instruction right after a `call` when the stack is as the
     /// call left it: the top value is that call's result, not an equal one.
     top_is_last_call: bool,
+    /// The static frame slot the instruction just lifted read with an
+    /// `i64.load`, taken into `prev_wide_load` before the next one.
+    wide_load_mark: Option<(u32, i32)>,
+    /// Set while lifting the instruction right after an `i64.load` of a
+    /// static frame slot: an `i64.store` then copies those 8 bytes exactly.
+    prev_wide_load: Option<(u32, i32)>,
     /// Number of WASM-level parameters (env + contract params). Used to distinguish
     /// body-local slots (idx >= num_wasm_params) from parameter slots.
     num_wasm_params: u32,
@@ -909,6 +915,8 @@ impl<'a> LiftContext<'a> {
             memory_stores: Vec::new(),
             call_mark: None,
             top_is_last_call: false,
+            wide_load_mark: None,
+            prev_wide_load: None,
             guard_holed_locals: Rc::new(RefCell::new(HashSet::new())),
             reads_guard_holed: false,
             num_wasm_params,
@@ -961,6 +969,8 @@ impl<'a> LiftContext<'a> {
             memory_stores: self.memory_stores.clone(),
             call_mark: None,
             top_is_last_call: false,
+            wide_load_mark: None,
+            prev_wide_load: None,
             guard_holed_locals: Rc::clone(&self.guard_holed_locals),
             reads_guard_holed: false,
             num_wasm_params: self.num_wasm_params,
@@ -1945,6 +1955,38 @@ impl<'a> LiftContext<'a> {
                 .insert((id, slot), StackVal::LetBinding(var_idx));
         } else {
             self.frame_slots.borrow_mut().insert((id, slot), value);
+        }
+    }
+
+    /// After an 8-byte store at `(id, base)`, the narrower slots inside the
+    /// word hold what the store wrote, not what they held (issue #80). Where
+    /// the stored value is the `i64.load` lifted just before, the store copies
+    /// a word exactly, and each slot inside the source word is copied along:
+    /// a decoded struct's packed `u32` pair moves as one word (fxdao-oracle's
+    /// `CoreData { dp, tick }`), and only the low one is the loaded value.
+    /// Otherwise those slots become unknown.
+    fn copy_or_clear_word_tail(&mut self, id: u32, base: i32) {
+        let src = self
+            .prev_wide_load
+            .filter(|&(sid, s)| (sid, s) != (id, base));
+        for k in 1..8 {
+            let copied =
+                src.and_then(|(sid, s)| self.frame_slots.borrow().get(&(sid, s + k)).cloned());
+            match copied {
+                Some(v) => {
+                    cov_mark::hit!(word_copy_carries_inner_slot);
+                    self.store_frame_slot(id, base + k, v, 8 - k as u32);
+                }
+                // Stored as unknown, not removed: a missing slot can be
+                // refilled from its one journalled store, the stale value.
+                None => {
+                    let held = self.frame_slots.borrow().contains_key(&(id, base + k))
+                        || self.slot_defs.borrow().contains_key(&(id, base + k));
+                    if held {
+                        self.store_frame_slot(id, base + k, StackVal::Unknown, 8 - k as u32);
+                    }
+                }
+            }
         }
     }
 
@@ -6014,6 +6056,7 @@ impl<'a> LiftContext<'a> {
 
     fn lift_instruction(&mut self, instr: &crate::wasm::ir::WasmInstr) {
         self.top_is_last_call = self.call_mark.take() == Some(self.stack.len());
+        self.prev_wide_load = self.wide_load_mark.take();
         self.lift_instruction_inner(instr);
         if matches!(
             instr,
@@ -7042,19 +7085,71 @@ impl<'a> LiftContext<'a> {
                                 if let StackVal::FrameSlot(id, base) =
                                     args.first().unwrap_or(&StackVal::Unknown)
                                 {
+                                    // The call rewrites its whole result: what
+                                    // an earlier call left there is gone (a
+                                    // field read the trace leaves unproven
+                                    // must not see it).
+                                    // At least two words a field: a path the
+                                    // trace stopped on may write further.
+                                    let fields = unpack_info.field_names.len() as i32;
+                                    let extent = unpack_info
+                                        .field_offsets
+                                        .as_ref()
+                                        .map_or(0, |l| l.extent)
+                                        .max(16 * (fields + 1));
+                                    self.frame_slots.borrow_mut().retain(|(sid, off), _| {
+                                        *sid != *id
+                                            || *off < base.base
+                                            || *off >= base.base + extent
+                                    });
                                     // result_ptr + 0 = error flag (0 = success)
                                     self.frame_slots
                                         .borrow_mut()
                                         .insert((*id, base.base), StackVal::I64(0));
-                                    // result_ptr + 8*(i+1) = decoded native field value
                                     self.note_stored_type(&struct_expr, &unpack_info.field_names);
-                                    for (i, name) in unpack_info.field_names.iter().enumerate() {
+                                    // A parameter that is no user type (a
+                                    // `Vec`, a `Map`) is not the decoded
+                                    // struct: the element the lift lost was
+                                    // read from it (phoenix decodes each
+                                    // `Swap` of `operations: Vec<Swap>`, and
+                                    // the fields read as
+                                    // `operations.offer_asset`). Its fields are
+                                    // unknown. A union parameter stands for
+                                    // its variant's payload.
+                                    let other_param = matches!(&struct_expr,
+                                    SorobanExpr::Param(p) if self.params.iter().any(|fp| {
+                                        fp.name == *p && !matches!(&fp.type_def, ScSpecTypeDef::Udt(_))
+                                    }));
+                                    if other_param {
+                                        cov_mark::hit!(decode_wrapper_input_is_another_param);
+                                    }
+                                    // Each field at the offset the wrapper's
+                                    // own stores put it (issue #80): rustc
+                                    // packs `u32`s, 16-aligns an `i128` and
+                                    // reorders fields, so `8 * (i + 1)` named
+                                    // the wrong field at most offsets. A field
+                                    // whose store the trace does not find is
+                                    // left unwritten, and reads as unknown.
+                                    for (i, name) in unpack_info
+                                        .field_names
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|_| !other_param)
+                                    {
+                                        let Some(off) = unpack_info
+                                            .field_offsets
+                                            .as_ref()
+                                            .and_then(|l| l.offsets[i])
+                                        else {
+                                            cov_mark::hit!(decode_wrapper_field_offset_unproven);
+                                            continue;
+                                        };
                                         let field_expr = SorobanExpr::FieldAccess {
                                             object: Box::new(struct_expr.clone()),
                                             field: name.clone(),
                                         };
                                         self.frame_slots.borrow_mut().insert(
-                                            (*id, base.base + 8 * (i as i32 + 1)),
+                                            (*id, base.base + off),
                                             StackVal::HostCallResult(Box::new(field_expr)),
                                         );
                                     }
@@ -8720,6 +8815,12 @@ impl<'a> LiftContext<'a> {
             | WasmInstr::I64Load32S(off)
             | WasmInstr::I64Load32U(off) => {
                 let addr = self.stack.pop().unwrap_or(StackVal::Unknown);
+                if let (WasmInstr::I64Load(_), StackVal::FrameSlot(id, slot_off)) = (instr, &addr)
+                    && slot_off.term.is_none()
+                    && let Some(slot) = frame_slot_key(slot_off.base, *off)
+                {
+                    self.wide_load_mark = Some((*id, slot));
+                }
                 let loaded = if let StackVal::FrameSlot(id, slot_off) = addr {
                     match (slot_off.term, frame_slot_key(slot_off.base, *off)) {
                         // Issue #38 t23: a 4-byte read of the armed relay
@@ -8915,7 +9016,10 @@ impl<'a> LiftContext<'a> {
                     && let Some(base) = frame_slot_key(slot_off.base, *offset)
                 {
                     match slot_off.term {
-                        None => self.store_frame_slot(id, base, value, 8),
+                        None => {
+                            self.store_frame_slot(id, base, value, 8);
+                            self.copy_or_clear_word_tail(id, base);
+                        }
                         // Dynamic (loop-indexed) write: record it in the side table
                         // keyed by the symbolic term so a matching indexed load reads
                         // it back, and invalidate any static slot the write could
@@ -16048,10 +16152,18 @@ fn lift_inline_call_in(
     // A loop that leaves itself to a join, around a storage read (lightecho's
     // price history walk, issue #73): the walk would read the loop's exits
     // as unconditional, so lift that region exactly whatever the caller is.
+    // An `Option` storage getter: it reads contract data itself and writes
+    // its result's tag `0` (not stored) or `1` (read). Its join on whether
+    // the key is stored is the contract's own (issue #80: fxdao-oracle's
+    // `Option<CoreData>` getter read the value on both paths).
+    let getter = is_option_storage_getter(wasm_module, func);
     if std::env::var("DBG_NORESTRUCT").is_err() {
         let o = super::restructure::restructure_regions(
             &mut structured,
-            &|f| exact && detect_i128_intrinsic(wasm_module, f).is_some(),
+            &|f| {
+                (exact && detect_i128_intrinsic(wasm_module, f).is_some())
+                    || (getter && checks_contract_storage(wasm_module, f))
+            },
             &[],
             &[],
             &|f| LOOP_REGIONS.with(|c| c.get()) && reads_contract_storage(wasm_module, f),
@@ -16111,6 +16223,40 @@ fn lift_inline_call_in(
         let mut slots = ctx.frame_slots.borrow_mut();
         for k in keys {
             slots.insert(k, StackVal::Unknown);
+        }
+    }
+    // The walk runs a join's paths one after the other, so a slot of the
+    // caller's that the callee wrote with different values holds what the
+    // path walked last wrote, not what the call leaves there (issue #80:
+    // fxdao-oracle's `Option<CoreData>` getter stores `0` when the key is
+    // missing and `1` after decoding it, and the caller's "already
+    // initialized" check read `1` and always fired; phoenix's `Option<u64>`
+    // decoder stores the value on one path and the conversion error on the
+    // other, and the caller compared the timestamp with the error). When the
+    // value left is a constant, that constant is one path's, and the slot is
+    // unknown after the call. A value the paths compute (an `i128` decoder's
+    // small and object arms) is one value whichever path ran, so it is
+    // kept; two stores in a row to one slot are dead-store-eliminated by
+    // the compiler, so differing stores mean differing paths.
+    if !ctx.exact_function {
+        let mut first: HashMap<(u32, i32), (StackVal, bool)> = HashMap::new();
+        for w in &ctx.slot_write_log.borrow()[log_start..] {
+            if w.key.0 >= fid_start {
+                continue;
+            }
+            let e = first.entry(w.key).or_insert_with(|| (w.new.clone(), false));
+            e.1 |= e.0 != w.new;
+        }
+        let mut slots = ctx.frame_slots.borrow_mut();
+        for (k, (_, differ)) in first {
+            if differ
+                && slots
+                    .get(&k)
+                    .is_some_and(|s| matches!(s, StackVal::I32(_) | StackVal::I64(_)))
+            {
+                cov_mark::hit!(inlined_callee_path_constant_unknown);
+                slots.insert(k, StackVal::Unknown);
+            }
         }
     }
 
@@ -19547,6 +19693,40 @@ fn is_u64_expr(e: &SorobanExpr, params: &[FnParam]) -> bool {
 
 /// True when `f` (a local function) reads contract storage, itself or
 /// through the functions it calls: user code, not an SDK conversion helper.
+/// `func` reads contract data with the host call itself and stores the
+/// constants `0` and `1` as the tag word of the result its first parameter
+/// points to: an `Option<T>` storage getter.
+fn is_option_storage_getter(module: &WasmModule, func: &crate::wasm::ir::WasmFunction) -> bool {
+    use crate::wasm::ir::WasmInstr as W;
+    let reads = func.body.iter().any(|i| {
+        matches!(i, W::Call(t) if module.imports.get_by_index(*t).is_some_and(|h| {
+            h.module == HostModule::Ledger && h.name == "get_contract_data"
+        }))
+    });
+    let tag = |v: i64| {
+        func.body.windows(3).any(
+            |w| matches!(w, [W::LocalGet(0), W::I64Const(c), W::I64Store(m)] if *c == v && *m == 0),
+        )
+    };
+    reads && tag(0) && tag(1)
+}
+
+/// Whether `f` is, or calls, the host's `has_contract_data`: a region that
+/// branches on it is the contract's own "is it stored" join (issue #80:
+/// fxdao-oracle's `Option<CoreData>` getter read the value on both paths).
+fn checks_contract_storage(module: &WasmModule, f: u32) -> bool {
+    match module.imports.get_by_index(f) {
+        Some(host) => host.module == HostModule::Ledger && host.name == "has_contract_data",
+        None => function_calls_host_in_chain(
+            module,
+            f,
+            HostModule::Ledger,
+            "has_contract_data",
+            MAX_INLINE_CALL_DEPTH,
+        ),
+    }
+}
+
 fn reads_contract_storage(module: &WasmModule, f: u32) -> bool {
     f >= module.num_imported_functions
         && function_calls_host_in_chain(
@@ -24405,6 +24585,10 @@ struct MapUnpackDecodeInfo {
     type_name: Option<String>,
     /// Storage type detected from wrapper body (for multi-param wrappers)
     storage_type: Option<StorageType>,
+    /// Where the wrapper stores each field (in `field_names` order), read off
+    /// its own code by [`trace_decode_field_offsets`]. `None` for a field (or
+    /// all of them) whose store the walk does not find.
+    field_offsets: Option<DecodeLayout>,
 }
 
 /// Detect if a function is a "struct unpack + decode" wrapper that contains a call
@@ -24577,12 +24761,471 @@ fn detect_map_unpack_decode_wrapper(
         None
     };
 
+    let field_offsets = trace_decode_field_offsets(module, func, keys_ptr, field_names.len());
+
     cov_mark::hit!(detect_map_unpack_decode_wrapper_hit);
     Some(MapUnpackDecodeInfo {
         field_names,
         type_name,
         storage_type,
+        field_offsets,
     })
+}
+
+/// A value in [`trace_decode_field_offsets`]'s walk of a decode wrapper.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum DecodeSym {
+    /// The shadow-stack pointer before the wrapper's frame is carved off.
+    Sp,
+    /// Frame base + offset.
+    Frame(i32),
+    /// The result pointer (param 0) + offset.
+    Out(i32),
+    /// An integer constant.
+    Const(i64),
+    /// Frame base + offset, widened to 64 bits; shifted up by 32 it is the
+    /// offset as a `U32Val` (`ValFrame`), how host imports take pointers.
+    WideFrame(i32),
+    ValFrame(i32),
+    /// Unpacked field `i`, or a value computed from it and constants only.
+    Field(usize),
+    Other,
+}
+
+/// A binary integer op of two constants, for [`trace_decode_field_offsets`];
+/// `Other` for an op it does not fold.
+fn const_op(instr: &crate::wasm::ir::WasmInstr, x: i64, y: i64) -> DecodeSym {
+    use crate::wasm::ir::WasmInstr as I;
+    let v = match instr {
+        I::I32Add | I::I64Add => x.wrapping_add(y),
+        I::I32Sub | I::I64Sub => x.wrapping_sub(y),
+        I::I32And | I::I64And => x & y,
+        I::I32Or | I::I64Or => x | y,
+        I::I64Shl if (0..64).contains(&y) => x.wrapping_shl(y as u32),
+        _ => return DecodeSym::Other,
+    };
+    DecodeSym::Const(v)
+}
+
+/// Where a map-unpack decode wrapper stores each of its `n` fields in its
+/// result, read off its own code (issue #80).
+///
+/// The wrapper unpacks the map's values into a frame buffer, decodes each
+/// (shifts, tag checks, a decode call), and stores the results at the
+/// offsets rustc gave the struct's fields: packed `u32`s share a word, an
+/// `i128` is 16-aligned, fields are reordered. The walk follows each buffer
+/// slot through locals, frame memory and calls to the stores to the result
+/// pointer; a field's offset is its lowest store.
+///
+/// From the unpack on, the walk follows one path: past each `br_if` (a
+/// failed check), through each `br` to its block's end, into each `if`'s
+/// `then`. An enum decoder merges its variants' payloads into shared locals
+/// and stores them once; on this path those locals hold this struct's
+/// fields, so each store it sees is one this path makes. A loop back-edge,
+/// a `br_table`, a return or a trap ends the path. A call whose arguments
+/// carry one field is taken to write that field through each frame pointer
+/// it is given (a decode call's out-parameter: a tag word, then the value
+/// and its high word). A compare of a field is a flag, not the field.
+///
+/// A field is `None` when no store of it is found or another field is stored
+/// at its offset: some wrappers return one field, or build a flag from one.
+/// The whole result is `None` when the walk meets an instruction it does not
+/// model or the unpack call is not found.
+fn trace_decode_field_offsets(
+    module: &WasmModule,
+    func: &crate::wasm::ir::WasmFunction,
+    keys_ptr: u32,
+    n: usize,
+) -> Option<DecodeLayout> {
+    use crate::wasm::ir::{BlockType, WasmInstr as I};
+    use DecodeSym as D;
+
+    let field_of = |a: D, b: D| match (a, b) {
+        (D::Field(i), D::Const(_)) | (D::Const(_), D::Field(i)) => D::Field(i),
+        (D::Field(i), D::Field(j)) if i == j => D::Field(i),
+        _ => D::Other,
+    };
+    // Each block opener's matching `end` (and an `if`'s `else`).
+    let mut ends: Vec<usize> = vec![usize::MAX; func.body.len()];
+    let mut open: Vec<usize> = Vec::new();
+    for (pc, instr) in func.body.iter().enumerate() {
+        match instr {
+            I::Block { .. } | I::Loop { .. } | I::If { .. } => open.push(pc),
+            I::End => {
+                if let Some(o) = open.pop() {
+                    ends[o] = pc;
+                }
+            }
+            _ => {}
+        }
+    }
+    // One walk: a path through the code, with what it knows.
+    #[derive(Clone)]
+    struct Walk {
+        locals: HashMap<u32, DecodeSym>,
+        mem: HashMap<i32, DecodeSym>,
+        stack: Vec<DecodeSym>,
+        // (stack height, has a result, `end` index, is a loop)
+        ctrl: Vec<(usize, bool, usize, bool)>,
+        pc: usize,
+        stores: Vec<(usize, i32)>,
+        extent: i32,
+    }
+    // A branch to depth `d` takes the path to that block's end; a branch
+    // back to a loop is not followed.
+    fn branch_to(w: &mut Walk, d: usize) -> bool {
+        let Some(t) = w.ctrl.len().checked_sub(1 + d) else {
+            return false;
+        };
+        let (h, _, end, is_loop) = w.ctrl[t];
+        if is_loop {
+            return false;
+        }
+        w.ctrl.truncate(t + 1);
+        w.stack.truncate(h);
+        w.pc = end;
+        true
+    }
+    let mut first = Walk {
+        locals: HashMap::new(),
+        mem: HashMap::new(),
+        stack: Vec::new(),
+        ctrl: Vec::new(),
+        pc: 0,
+        stores: Vec::new(),
+        extent: 0,
+    };
+    first.locals.insert(0, D::Out(0));
+    let mut unpacked = false;
+    let pop = |stack: &mut Vec<D>| stack.pop().unwrap_or(D::Other);
+    let mut work = vec![first];
+    let mut done: Vec<Walk> = Vec::new();
+    let mut steps = 0usize;
+    'paths: while let Some(mut w) = work.pop() {
+        while let Some(instr) = func.body.get(w.pc) {
+            w.pc += 1;
+            steps += 1;
+            if steps > 100_000 {
+                return None;
+            }
+            match instr {
+                I::I32Const(c) => w.stack.push(D::Const(*c as i64)),
+                I::I64Const(c) => w.stack.push(D::Const(*c)),
+                I::LocalGet(l) => w.stack.push(w.locals.get(l).copied().unwrap_or(D::Other)),
+                I::LocalSet(l) => {
+                    let v = pop(&mut w.stack);
+                    w.locals.insert(*l, v);
+                }
+                I::LocalTee(l) => {
+                    let v = w.stack.last().copied().unwrap_or(D::Other);
+                    w.locals.insert(*l, v);
+                }
+                I::GlobalGet(g) => w.stack.push(if *g == 0 { D::Sp } else { D::Other }),
+                I::GlobalSet(_) | I::Drop => {
+                    pop(&mut w.stack);
+                }
+                I::I32Add | I::I32Sub => {
+                    let b = pop(&mut w.stack);
+                    let a = pop(&mut w.stack);
+                    let add = matches!(instr, I::I32Add);
+                    w.stack.push(match (a, b) {
+                        (D::Sp, D::Const(c)) if !add || c < 0 => D::Frame(0),
+                        (D::Frame(o), D::Const(c)) => {
+                            D::Frame(if add { o + c as i32 } else { o - c as i32 })
+                        }
+                        (D::Const(c), D::Frame(o)) if add => D::Frame(o + c as i32),
+                        (D::Out(o), D::Const(c)) if add => D::Out(o + c as i32),
+                        (a, b) => field_of(a, b),
+                    });
+                }
+                I::I32Mul
+                | I::I32DivS
+                | I::I32DivU
+                | I::I32RemS
+                | I::I32RemU
+                | I::I64Add
+                | I::I64Sub
+                | I::I64Mul
+                | I::I64DivS
+                | I::I64DivU
+                | I::I64RemS
+                | I::I64RemU
+                | I::I32And
+                | I::I32Or
+                | I::I32Xor
+                | I::I32Shl
+                | I::I32ShrS
+                | I::I32ShrU
+                | I::I64And
+                | I::I64Or
+                | I::I64Xor
+                | I::I64Shl
+                | I::I64ShrS
+                | I::I64ShrU => {
+                    let b = pop(&mut w.stack);
+                    let a = pop(&mut w.stack);
+                    w.stack.push(match (instr, a, b) {
+                        (_, D::Const(x), D::Const(y)) => const_op(instr, x, y),
+                        (I::I64Shl, D::WideFrame(o), D::Const(32)) => D::ValFrame(o),
+                        (I::I64Or, D::ValFrame(o), D::Const(4)) => D::ValFrame(o),
+                        (_, a, b) => field_of(a, b),
+                    });
+                }
+                // A compare of a field is a check on it (its tag, its range), and
+                // what it decides is a flag, not the field's value.
+                I::I32Eq
+                | I::I32Ne
+                | I::I32LtS
+                | I::I32LtU
+                | I::I32GtS
+                | I::I32GtU
+                | I::I32LeS
+                | I::I32LeU
+                | I::I32GeS
+                | I::I32GeU
+                | I::I64Eq
+                | I::I64Ne
+                | I::I64LtS
+                | I::I64LtU
+                | I::I64GtS
+                | I::I64GtU
+                | I::I64LeS
+                | I::I64LeU
+                | I::I64GeS
+                | I::I64GeU => {
+                    pop(&mut w.stack);
+                    pop(&mut w.stack);
+                    w.stack.push(D::Other);
+                }
+                I::I32Eqz | I::I64Eqz => {
+                    pop(&mut w.stack);
+                    w.stack.push(D::Other);
+                }
+                I::I32WrapI64 | I::I64ExtendI32S | I::I64ExtendI32U => {
+                    let a = pop(&mut w.stack);
+                    w.stack.push(match (instr, a) {
+                        (_, D::Field(i)) => D::Field(i),
+                        (I::I64ExtendI32U, D::Const(c)) => D::Const(c as u32 as i64),
+                        (I::I64ExtendI32S, D::Const(c)) => D::Const(c as i32 as i64),
+                        (I::I32WrapI64, D::Const(c)) => D::Const(c as i32 as i64),
+                        (I::I64ExtendI32U, D::Frame(o)) => D::WideFrame(o),
+                        _ => D::Other,
+                    });
+                }
+                I::I32Load(off)
+                | I::I64Load(off)
+                | I::I32Load8S(off)
+                | I::I32Load8U(off)
+                | I::I32Load16S(off)
+                | I::I32Load16U(off)
+                | I::I64Load8S(off)
+                | I::I64Load8U(off)
+                | I::I64Load16S(off)
+                | I::I64Load16U(off)
+                | I::I64Load32S(off)
+                | I::I64Load32U(off) => {
+                    let a = pop(&mut w.stack);
+                    w.stack.push(match a {
+                        D::Frame(o) => w.mem.get(&(o + *off as i32)).copied().unwrap_or(D::Other),
+                        _ => D::Other,
+                    });
+                }
+                I::I32Store(off)
+                | I::I64Store(off)
+                | I::I32Store8(off)
+                | I::I32Store16(off)
+                | I::I64Store8(off)
+                | I::I64Store16(off)
+                | I::I64Store32(off) => {
+                    let v = pop(&mut w.stack);
+                    let a = pop(&mut w.stack);
+                    match a {
+                        D::Frame(o) => {
+                            w.mem.insert(o + *off as i32, v);
+                        }
+                        D::Out(o) => {
+                            let width = match instr {
+                                I::I64Store(_) => 8,
+                                I::I32Store(_) | I::I64Store32(_) => 4,
+                                I::I32Store16(_) | I::I64Store16(_) => 2,
+                                _ => 1,
+                            };
+                            w.extent = w.extent.max(o + *off as i32 + width);
+                            if let D::Field(i) = v {
+                                w.stores.push((i, o + *off as i32));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                I::Call(idx) => {
+                    let ty = module.get_func_type(*idx)?;
+                    let mut args: Vec<D> =
+                        (0..ty.params.len()).map(|_| pop(&mut w.stack)).collect();
+                    args.reverse();
+                    let frames: Vec<i32> = args
+                        .iter()
+                        .filter_map(|a| match a {
+                            D::Frame(o) | D::ValFrame(o) => Some(*o),
+                            _ => None,
+                        })
+                        .collect();
+                    let names_keys = args.iter().any(|a| {
+                        matches!(a, D::Const(c) if *c == keys_ptr as i64
+                            || *c == ((keys_ptr as i64) << 32 | 4))
+                    });
+                    let mut fields: Vec<usize> = args
+                        .iter()
+                        .filter_map(|a| if let D::Field(i) = a { Some(*i) } else { None })
+                        .collect();
+                    fields.sort_unstable();
+                    fields.dedup();
+                    let result = if names_keys && !unpacked {
+                        // The unpack: field `k`'s value lands at vals + 8k.
+                        let [vals] = frames.as_slice() else {
+                            return None;
+                        };
+                        for k in 0..n {
+                            w.mem.insert(vals + 8 * k as i32, D::Field(k));
+                        }
+                        unpacked = true;
+                        D::Other
+                    } else {
+                        let written = match fields.as_slice() {
+                            [i] => D::Field(*i),
+                            _ => D::Other,
+                        };
+                        // A decode call's out-parameter: a tag word, then the
+                        // value (two words for a 128-bit one). The tag says
+                        // whether the decode failed; it is not the value.
+                        for o in &frames {
+                            w.mem.insert(*o, D::Other);
+                            w.mem.insert(o + 8, written);
+                            w.mem.insert(o + 16, written);
+                        }
+                        written
+                    };
+                    for _ in &ty.results {
+                        w.stack.push(result);
+                    }
+                }
+                I::Select => {
+                    let _c = pop(&mut w.stack);
+                    let b = pop(&mut w.stack);
+                    let a = pop(&mut w.stack);
+                    w.stack.push(if a == b { a } else { D::Other });
+                }
+                I::Block { block_type } | I::Loop { block_type } | I::If { block_type } => {
+                    if matches!(instr, I::If { .. }) {
+                        pop(&mut w.stack);
+                    }
+                    let has_result = !matches!(block_type, BlockType::Empty);
+                    let end = ends[w.pc - 1];
+                    w.ctrl.push((
+                        w.stack.len(),
+                        has_result,
+                        end,
+                        matches!(instr, I::Loop { .. }),
+                    ));
+                }
+                // Past the unpack the walk follows one path: an `if` runs its
+                // `then` arm, and reaching `else` leaves the `if`.
+                I::Else => match w.ctrl.last() {
+                    Some(&(_, _, end, _)) if unpacked => w.pc = end,
+                    Some(&(h, ..)) => w.stack.truncate(h),
+                    None => {}
+                },
+                I::End => {
+                    if let Some((h, has_result, ..)) = w.ctrl.pop() {
+                        w.stack.truncate(h);
+                        if has_result {
+                            w.stack.push(D::Other);
+                        }
+                    }
+                }
+                // A conditional branch is a failed check on the decode: the path
+                // goes on past it. Before the unpack the walk is a plain scan.
+                I::BrIf(_) => {
+                    pop(&mut w.stack);
+                }
+                // An unconditional branch takes the path to its block's end; a
+                // branch back to a loop, a `br_table`, a return or a trap ends it.
+                I::Br(d) if unpacked => {
+                    if !branch_to(&mut w, *d as usize) {
+                        break;
+                    }
+                }
+                // A `br_table` forks the path: each target is walked on its own.
+                I::BrTable { targets, default } if unpacked => {
+                    w.stack.pop();
+                    let mut ds: Vec<u32> = targets.clone();
+                    ds.push(*default);
+                    ds.sort_unstable();
+                    ds.dedup();
+                    for d in ds {
+                        let mut fork = w.clone();
+                        if branch_to(&mut fork, d as usize) {
+                            work.push(fork);
+                        }
+                    }
+                    if work.len() + done.len() > 64 {
+                        return None;
+                    }
+                    continue 'paths;
+                }
+                I::Return | I::Unreachable if unpacked => break,
+                I::BrTable { .. } => {
+                    pop(&mut w.stack);
+                }
+                I::Br(_) | I::Return | I::Unreachable | I::Nop => {}
+                I::MemorySize => w.stack.push(D::Other),
+                I::MemoryGrow => {
+                    pop(&mut w.stack);
+                    w.stack.push(D::Other);
+                }
+                I::CallIndirect(_) | I::Unknown(_) => return None,
+            }
+        }
+        done.push(w);
+    }
+    if !unpacked {
+        return None;
+    }
+    // On each path, a field's offset is its lowest store, if no other field
+    // is stored there. A field is placed where every path that stores it
+    // places it.
+    let mut offsets: Vec<Option<i32>> = vec![None; n];
+    let mut seen = vec![false; n];
+    for w in &done {
+        for (i, slot) in offsets.iter_mut().enumerate() {
+            let Some(o) = w
+                .stores
+                .iter()
+                .filter(|(f, _)| *f == i)
+                .map(|(_, o)| *o)
+                .min()
+            else {
+                continue;
+            };
+            let own = w.stores.iter().all(|(f, so)| *f == i || *so != o);
+            let here = own.then_some(o);
+            // A path that disagrees with an earlier one (or an earlier
+            // conflict) leaves the field unplaced.
+            *slot = if seen[i] && *slot != here { None } else { here };
+            seen[i] = true;
+        }
+    }
+    let extent = done.iter().map(|w| w.extent).max().unwrap_or(0);
+    Some(DecodeLayout { offsets, extent })
+}
+
+/// What [`trace_decode_field_offsets`] reads off a decode wrapper.
+#[derive(Debug)]
+struct DecodeLayout {
+    /// Each field's offset in the result, `None` where it is not proven.
+    offsets: Vec<Option<i32>>,
+    /// One past the last byte any store to the result writes.
+    extent: i32,
 }
 
 /// Info returned by `detect_struct_construct_wrapper`.

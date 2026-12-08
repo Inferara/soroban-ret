@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a decoded struct's fields are read where its decoder stored them (issue #80)
+
+- A contract-type struct decoded from a `Val` was read as if field `i` sat
+  at `8 * (i + 1)`. rustc packs `u32`s, 16-aligns an `i128` and reorders
+  fields, so most reads named the wrong field: reflector's `set_price`
+  checked the mask's length as the prices', fxdao-oracle's `init` stored the
+  base asset as the asset list, fxdao-vault's `evict` read the denomination
+  from another field. The lift now follows the decoder's own stores to find
+  each field. A field whose store it cannot find is a hole, not what an
+  earlier decode left in that memory.
+- A word copied with one 64-bit load and store carries both packed `u32`
+  fields it holds (fxdao-oracle's `set_core_data` stores the `core_data` it
+  was given).
+- An inlined helper's join is walked one path after the other, so a slot it
+  set to different values on its paths held the last-walked path's value.
+  When that is a constant, the slot is unknown after the call:
+  fxdao-oracle's `Option<CoreData>` getter made `init`'s "already
+  initialized" check always fire, and phoenix compared the ledger timestamp
+  with an `Option<u64>` decoder's conversion error. Such a getter's own
+  join on whether the key is stored is lifted exactly, so its read is no
+  longer an unconditional `unwrap()`.
+- A struct decoded from a `Vec` element the lift lost no longer reads its
+  fields off the `Vec` (phoenix's `operations.offer_asset`); they are holes.
+- A stored value written as a field of a value read from storage is typed
+  by that field (phoenix's `Admin`, written as `p_admin.new_admin`).
+
+Corpus errors 179 → 184: fxdao-oracle compiles (−4), aqua-amm −2,
+comet −1; aqua-rewards +7 (a dispatch on a now-unknown flag shows arms that
+mix `0` and `false`), reflector +1 ×2 (`expires` returns the list where its
+element goes, a pre-existing loss now visible), soroban-domains +3.
+Restoration 86.1 → 86.5. Equivalence: 0 divergences; holes 2061 → 2833,
+all in fxdao-oracle, executed for the first time.
+
 ### Fixed — a `let` that shadows a dead binding no longer reads a value that is gone (issue #80)
 
 - The optimizer drops a `let` nothing reads, counting reads up to the next

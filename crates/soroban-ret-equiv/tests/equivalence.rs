@@ -168,7 +168,15 @@ const EXECUTED_FN_FLOOR: usize = 140;
 /// `set_admin` / `set_manager`'s admin check) and the pool and deposit
 /// structs `set_pool`, `remove_pool`, `distribute` and `withdraw` write
 /// back, whose fields it does not bind.
-const HOLE_CASE_CEILING: usize = 2061;
+///
+/// 2833 at issue #80's decoded-struct layout, up from 2061: fxdao-oracle
+/// compiles and is executed for the first time (14 functions, 1256 cases,
+/// 0 divergences). Its holes are in 13 functions: the getters return a
+/// field of the stored struct the lift does not bind, and `init`'s
+/// "already initialized" flag comes from an `Option` getter the lift does
+/// not read (it read the getter's last-walked path, and `init` always
+/// failed).
+const HOLE_CASE_CEILING: usize = 2833;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
