@@ -427,7 +427,28 @@ pub fn hole_reads_returned_as_another_type(
 }
 
 fn mismatched(e: &SorobanExpr, want: &str) -> bool {
-    read_value_type(e).is_some_and(|have| have != want)
+    match read_value_type(e) {
+        Some(have) => have != want,
+        // An unannotated bare read is an `Option<_>` whatever it stores, so it
+        // cannot be the value of a function that returns anything else. It is
+        // what is left when the lifter loses the value a getter computed from
+        // the read: comet `get_swap_fee() -> i128` is `get(..).unwrap_or(0)`,
+        // reflector `last_timestamp() -> u64` divides the read by 1000, and
+        // both rendered as the bare `get(&key)`.
+        None => is_bare_option_read(e) && !want.starts_with("Option<"),
+    }
+}
+
+/// `get(&key)` with no `.unwrap()` and no recovered default or error.
+fn is_bare_option_read(e: &SorobanExpr) -> bool {
+    matches!(
+        e,
+        SorobanExpr::StorageGet {
+            unwrap: false,
+            on_missing: None,
+            ..
+        }
+    )
 }
 
 fn hole_in_stmts(stmts: Vec<SorobanStmt>, want: &str, is_tail: bool) -> Vec<SorobanStmt> {
@@ -1487,6 +1508,44 @@ mod tests {
         };
         let body = vec![SorobanStmt::Expr(read)];
         let out = hole_reads_returned_as_another_type(body.clone(), Some(&ScSpecTypeDef::U32));
+        assert_eq!(format!("{out:?}"), format!("{body:?}"));
+    }
+
+    #[test]
+    fn a_bare_option_read_returned_as_a_plain_value_becomes_a_hole() {
+        cov_mark::check!(read_returned_as_another_type_holed);
+        let read = SorobanExpr::StorageGet {
+            storage_type: StorageType::Instance,
+            key: Box::new(key("SwapFee")),
+            unwrap: false,
+            on_missing: None,
+        };
+        let out = hole_reads_returned_as_another_type(
+            vec![SorobanStmt::Expr(read.clone())],
+            Some(&ScSpecTypeDef::I128),
+        );
+        assert!(
+            matches!(
+                out.as_slice(),
+                [SorobanStmt::Expr(r), SorobanStmt::Expr(SorobanExpr::UnknownVal)] if *r == read
+            ),
+            "an `Option<_>` is not an `i128`: {out:?}"
+        );
+    }
+
+    #[test]
+    fn a_bare_option_read_returned_as_an_option_stays() {
+        let read = SorobanExpr::StorageGet {
+            storage_type: StorageType::Instance,
+            key: Box::new(key("Period")),
+            unwrap: false,
+            on_missing: None,
+        };
+        let body = vec![SorobanStmt::Expr(read)];
+        let option_u64 = ScSpecTypeDef::Option(Box::new(stellar_xdr::curr::ScSpecTypeOption {
+            value_type: Box::new(ScSpecTypeDef::U64),
+        }));
+        let out = hole_reads_returned_as_another_type(body.clone(), Some(&option_u64));
         assert_eq!(format!("{out:?}"), format!("{body:?}"));
     }
 
