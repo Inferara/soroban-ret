@@ -6022,7 +6022,7 @@ impl<'a> LiftContext<'a> {
                 // (udt::add's `a + b`), so let it write through.
                 if self.phi_protected_locals.contains(idx) && !stack_val_references_letbinding(&val)
                 {
-                    self.assign_fresh_call_to_merged_local(*idx, &val);
+                    self.assign_fresh_call_to_merged_local(*idx, &val, false);
                     return;
                 }
                 // Loop-carried locals: emit `var_idx = <value>` so the loop body
@@ -6094,7 +6094,7 @@ impl<'a> LiftContext<'a> {
                         .unwrap_or(false)
                 {
                     let val = self.stack.last().cloned().unwrap_or(StackVal::Unknown);
-                    if self.assign_fresh_call_to_merged_local(*idx, &val)
+                    if self.assign_fresh_call_to_merged_local(*idx, &val, true)
                         && let Some(top) = self.stack.last_mut()
                     {
                         *top = StackVal::LetBinding(*idx);
@@ -9576,7 +9576,7 @@ impl<'a> LiftContext<'a> {
     /// deploy again at each use of the address it returned). The statement
     /// becomes `var_N = call;` and reads of the local read `var_N`. Returns
     /// whether it did.
-    fn assign_fresh_call_to_merged_local(&mut self, idx: u32, val: &StackVal) -> bool {
+    fn assign_fresh_call_to_merged_local(&mut self, idx: u32, val: &StackVal, tee: bool) -> bool {
         let StackVal::HostCallResult(expr) = val else {
             return false;
         };
@@ -9607,15 +9607,31 @@ impl<'a> LiftContext<'a> {
                 *local = StackVal::Unknown;
             }
         }
+        // Only a `local.tee` leaves its input on the stack, as the top
+        // entry; a `local.set` popped it, so an equal entry below is an
+        // earlier copy that read the old value (PR #163 review).
         let n = self.stack.len();
         for (k, v) in self.stack.iter_mut().enumerate() {
-            if stale(v) && !(k + 1 == n && v == val) {
+            if stale(v) && !(tee && k + 1 == n && v == val) {
                 *v = StackVal::Unknown;
             }
         }
+        // Stored copies read the old value too, wherever the store went:
+        // a static frame slot, a loop-indexed one, or the store log that
+        // struct-field recovery reads (PR #163 review).
         for v in self.frame_slots.borrow_mut().values_mut() {
             if stale(v) {
                 *v = StackVal::Unknown;
+            }
+        }
+        for v in self.dynamic_slots.borrow_mut().values_mut() {
+            if stale(v) {
+                *v = StackVal::Unknown;
+            }
+        }
+        for st in &mut self.memory_stores {
+            if stale(&st.value) {
+                st.value = StackVal::Unknown;
             }
         }
         *self.stmts.last_mut().unwrap() = SorobanStmt::Assign {
