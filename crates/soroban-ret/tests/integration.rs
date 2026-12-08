@@ -4309,6 +4309,55 @@ fn a_time_check_before_arithmetic_is_kept() {
     assert!(src.contains("timestamp()"), "{src}");
 }
 
+/// The timestamp is a decoded `u64`: a constant it is compared with is that
+/// number, not a `Val` threshold (`(n << 32) | 0xFFFF_FFFF`, read as `n`).
+/// `timestamp() > 4294967295` read as `timestamp() > 0` (PR #154 review).
+#[test]
+fn a_constant_compared_with_the_timestamp_is_not_a_val_threshold() {
+    // The spec of `f(a: u64, b: u64) -> u64`, XDR.
+    let wat = r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\00\06")
+      (import "x" "4" (func $ts (result i64)))
+      (import "i" "0" (func $obj_to_u64 (param i64) (result i64)))
+      (func $timestamp (result i64) (local i64 i32)
+        call $ts
+        local.tee 0
+        i32.wrap_i64
+        i32.const 255
+        i32.and
+        local.tee 1
+        i32.const 6
+        i32.ne
+        if
+          local.get 1
+          i32.const 64
+          i32.eq
+          if
+            local.get 0
+            call $obj_to_u64
+            return
+          end
+          unreachable
+        end
+        local.get 0
+        i64.const 8
+        i64.shr_u)
+      (func (export "f") (param $a i64) (param $b i64) (result i64)
+        call $timestamp
+        i64.const 4294967295
+        i64.gt_u
+        if
+          unreachable
+        end
+        local.get $a
+        local.get $b
+        i64.add))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    assert!(src.contains("4294967295"), "{src}");
+    assert!(!src.contains("timestamp() > 0"), "{src}");
+}
+
 /// aqua-amm builds its access-control keys through a constructor that maps a
 /// `Role` index to a name by a `br_table` (`0` → `"Admin"`, `5` →
 /// `"EmPauseAdmins"`, …). `Role` is not in the contract spec, so matching the
