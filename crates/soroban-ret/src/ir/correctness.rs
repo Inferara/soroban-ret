@@ -3586,8 +3586,8 @@ fn names_of(e: &SorobanExpr) -> HashSet<String> {
 }
 
 /// Methods known to leave their receiver as it was. Any other method called
-/// on a collection (`pop_back`, `pop_front`, `set`, `truncate`, a method the
-/// lift names that is not listed) counts as a write to it.
+/// on a watched name (`pop_back`, `pop_front`, `set`, `truncate`, a method
+/// the lift names that is not listed) counts as a write to it.
 const READ_ONLY_METHODS: &[&str] = &[
     "get",
     "get_unchecked",
@@ -3617,6 +3617,35 @@ const READ_ONLY_METHODS: &[&str] = &[
     "to_string",
     "require_auth",
     "require_auth_for_args",
+    // Integer and `Option`/`Result` methods, which take their receiver by
+    // value (the lifter writes checked arithmetic as `checked_add`, ...).
+    "checked_add",
+    "checked_sub",
+    "checked_mul",
+    "checked_div",
+    "checked_rem",
+    "checked_pow",
+    "checked_neg",
+    "saturating_add",
+    "saturating_sub",
+    "saturating_mul",
+    "wrapping_add",
+    "wrapping_sub",
+    "wrapping_mul",
+    "pow",
+    "abs",
+    "min",
+    "max",
+    "unwrap",
+    "unwrap_or",
+    "unwrap_or_default",
+    "expect",
+    "is_some",
+    "is_none",
+    "is_ok",
+    "is_err",
+    "ok",
+    "ok_or",
 ];
 
 /// Does any statement bind, assign or change one of `names`? A method call
@@ -3751,9 +3780,10 @@ fn stmt_own_exprs(s: &SorobanStmt) -> Vec<&SorobanExpr> {
 ///   with no write to the receiver or the call's arguments in between and
 ///   no hole among the arguments (two holes are not provably one value);
 /// - otherwise, by running the call as a statement just before, when the
-///   statement stores or returns exactly that value and the receiver is not
-///   read afterwards (a later read could mean the collection before the
-///   call). Elsewhere a `()` does not compile, so it is not silently wrong,
+///   statement stores or returns exactly that value, the call did not run
+///   as a statement before (then the value is a hole: it may be that run's
+///   value or a second run), and the receiver is not read afterwards (a
+///   later read could mean the collection before the call). Elsewhere a `()` does not compile, so it is not silently wrong,
 ///   and the lift's receivers there are often mistyped already.
 ///
 /// A chain (`m.set(a, x).set(b, y)`) unfolds one call at a time. Only a
@@ -3893,8 +3923,23 @@ fn materialize_in(
                     SorobanStmt::Return(Some(e)) => (false, *e == call),
                     _ => (false, false),
                 };
-                if !(stored || returned) || (stored && (in_loop || read_after.contains(&recv_name)))
+                if !(stored || returned) {
+                    continue;
+                }
+                // The same call ran as a statement earlier, but it is not
+                // proven to be this one (a hole among its arguments, or the
+                // receiver changed since): this may be its value, or a
+                // second run. Neither is assumed (PR #158 review).
+                if out
+                    .iter()
+                    .any(|s| matches!(s, SorobanStmt::Expr(e) if *e == call))
                 {
+                    cov_mark::hit!(in_place_mutation_value_ambiguous);
+                    stmt = replace_in_stmt(stmt, &call, &SorobanExpr::UnknownVal);
+                    progress = true;
+                    continue;
+                }
+                if stored && (in_loop || read_after.contains(&recv_name)) {
                     continue;
                 }
                 let mut later = stmts[i + 1..].to_vec();
@@ -6156,10 +6201,11 @@ mod tests {
     }
 
     /// A `pop_back` between the earlier call and the store changes the
-    /// collection: the store is not the earlier statement's result, so the
-    /// call runs again right before it instead.
+    /// collection: the store is not proven to be the earlier statement's
+    /// result, nor a second run, so it is a hole.
     #[test]
     fn a_pop_between_is_a_write() {
+        cov_mark::check!(in_place_mutation_value_ambiguous);
         let call = SorobanExpr::MethodCall {
             object: Box::new(SorobanExpr::NamedLocal("v".into())),
             method: "push_back".into(),
@@ -6176,11 +6222,37 @@ mod tests {
             pop,
             store(call.clone()),
         ]);
-        assert_eq!(out.len(), 5, "{out:?}");
+        assert_eq!(out.len(), 4, "{out:?}");
         assert!(
-            matches!(&out[3], SorobanStmt::Expr(e) if *e == call),
+            matches!(&out[3], SorobanStmt::Expr(SorobanExpr::StorageSet { value, .. })
+                if **value == SorobanExpr::UnknownVal),
             "{out:?}"
         );
+    }
+
+    /// A read-only method on an argument of the call (`x.checked_add(y)`)
+    /// is no write: the store is the earlier push's result, not a second
+    /// push (PR #158 review).
+    #[test]
+    fn a_checked_add_between_is_no_write() {
+        let call = SorobanExpr::MethodCall {
+            object: Box::new(SorobanExpr::NamedLocal("v".into())),
+            method: "push_back".into(),
+            args: vec![SorobanExpr::NamedLocal("x".into())],
+        };
+        let check = SorobanStmt::Expr(SorobanExpr::MethodCall {
+            object: Box::new(SorobanExpr::NamedLocal("x".into())),
+            method: "checked_add".into(),
+            args: vec![SorobanExpr::Param("y".into())],
+        });
+        let out = materialize_in_place_mutation_values(vec![
+            let_map("v"),
+            let_map("x"),
+            SorobanStmt::Expr(call.clone()),
+            check,
+            store(call),
+        ]);
+        assert_eq!(out.len(), 5, "{out:?}");
         assert!(
             matches!(&out[4], SorobanStmt::Expr(SorobanExpr::StorageSet { value, .. })
                 if **value == SorobanExpr::NamedLocal("v".into())),
