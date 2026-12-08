@@ -9134,14 +9134,50 @@ impl<'a> LiftContext<'a> {
         arm: &[super::structurize::StructuredBlock],
         arm_ctx: &LiftContext<'a>,
         arm_stmts: &mut Vec<SorobanStmt>,
-    ) {
+    ) -> bool {
+        // A `()` function's arm that ends in its `return` ends the function
+        // there. The `return` emits no statement at depth 0, so without one
+        // here whatever follows the `if` runs on that path too: comet's
+        // `gulp` is `if records.contains_key(t) { …; write; return }
+        // panic_with_error!(ErrNotBound)`, which rendered as a function that
+        // always panics. A branch out of the arm, which the lift drops, may
+        // skip the `return`: to the `if`'s own end, what follows the `if`
+        // runs; further out, what follows that block runs (PR #157 review:
+        // `block { if a { br_if 1; return } } w()`). A branch is allowed
+        // only to a label that traps (gulp's failed decodes, to a `block`
+        // followed by `unreachable`).
+        if self.inline_depth == 0
+            && self.return_type.is_none()
+            && matches!(
+                arm.last(),
+                Some(super::structurize::StructuredBlock::Instruction(
+                    crate::wasm::ir::WasmInstr::Return
+                ))
+            )
+            && !arm_stmts.last().is_some_and(is_terminator_stmt)
+            && !ARM_TRAP_LABELS.with(|t| {
+                t.borrow()
+                    .get(&(arm.as_ptr() as usize))
+                    .is_none_or(|labels| leaves_arm_but_to_trap(arm, 0, labels))
+            })
+        {
+            cov_mark::hit!(void_arm_return_made_explicit);
+            // `Void`, not `None`: the optimizer strips the `return;` that
+            // ends any body, because an inlined helper's own `return` lands
+            // there and leaves only the helper. This one leaves the function,
+            // and must survive when the `if` is nested (`if a { if b { ..;
+            // return } .. } ..`: what follows the outer `if` is not moved).
+            // Stage 4o turns it into `return;`.
+            arm_stmts.push(SorobanStmt::Return(Some(SorobanExpr::Void)));
+            return true;
+        }
         // Outside an exact `if`, the generic lift drops a branch out of the
         // arm without a trace: an arm with one may not reach its `return`
         // at all (band's `is_relayer` traps first when it has no admin). The
         // one branch allowed is the trap on a failed decode of a call the
         // lift typed, which the typed call makes itself.
         if !exact && escaping_branches_untraced(arm, 0) {
-            return;
+            return false;
         }
         if self.inline_depth != 0
             || self.return_type.is_none()
@@ -9153,10 +9189,10 @@ impl<'a> LiftContext<'a> {
             )
             || matches!(arm_stmts.last(), Some(SorobanStmt::Return(_)))
         {
-            return;
+            return false;
         }
         let Some(top) = arm_ctx.stack.last() else {
-            return;
+            return false;
         };
         let value = if stack_val_contains_unknown(top) {
             SorobanExpr::UnknownVal
@@ -9170,7 +9206,7 @@ impl<'a> LiftContext<'a> {
             narrow_to_bool(host_get_unwrapped(e), self.return_type)
         };
         if matches!(value, SorobanExpr::Void) {
-            return;
+            return false;
         }
         cov_mark::hit!(exact_arm_return_made_explicit);
         // As at the function's own end: a call whose statement is the arm's
@@ -9183,6 +9219,7 @@ impl<'a> LiftContext<'a> {
             ARM_STACK_RETURNS.with(|m| m.borrow_mut().push(value.clone()));
         }
         arm_stmts.push(SorobanStmt::Return(Some(value)));
+        false
     }
 
     /// `eqz(l1 | l2 | …)` where the OR-ed leaves are exactly the `(lo, hi)`
@@ -9559,6 +9596,40 @@ impl<'a> LiftContext<'a> {
                 pending_join = Some(self.stack.len());
             }
             match &blocks[i] {
+                // A `br_if` out of an `if` arm that ends in the function's
+                // `return`, to a label that traps (see `TRAP_BRANCH_GUARDS`):
+                // the arm's `return` is made explicit, so the trap is kept
+                // here, or that path would return instead (PR #157 review).
+                // A failed decode's trap after a call the lift typed is the
+                // typed call's own.
+                StructuredBlock::Instruction(instr @ crate::wasm::ir::WasmInstr::BrIf(_))
+                    if self.inline_depth == 0
+                        && self.return_type.is_none()
+                        && TRAP_BRANCH_GUARDS.with(|g| {
+                            g.borrow()
+                                .get(&(instr as *const crate::wasm::ir::WasmInstr as usize))
+                                .is_some_and(|call| {
+                                    !call.is_some_and(|c| {
+                                        TYPED_DECODE_CALLS.with(|t| t.borrow().contains(&c))
+                                    })
+                                })
+                        }) =>
+                {
+                    cov_mark::hit!(trap_branch_kept_as_guard);
+                    // The condition is a hole: the lift of such conditions is
+                    // not proven (a decode status read as a placeholder
+                    // constant, `2 != 69`), and `if has(k) { panic!() }` is
+                    // folded elsewhere into `get(k).unwrap()`, the opposite
+                    // test. A hole says only that the arm may trap here.
+                    self.stack.pop();
+                    self.stmts.push(SorobanStmt::If {
+                        condition: SorobanExpr::UnknownVal,
+                        then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+                        else_body: Vec::new(),
+                    });
+                    i += 1;
+                    continue;
+                }
                 // Flat BrIf(0) at the instruction level: these appear when a Block
                 // body has multiple BrIf(0) instructions and the Block handler only
                 // captured the first one. Subsequent BrIf(0) in the body become flat
@@ -9927,7 +9998,23 @@ impl<'a> LiftContext<'a> {
                                 then_stmts
                             };
                             self.stmts.extend(then_stmts);
-                        } else if is_guard_error_path(&blocks[i + 1..]) {
+                        } else if is_guard_error_path(&blocks[i + 1..])
+                            // `block { br_if c; ..; return }; panic!("msg")`
+                            // at the top level: the body leaves the function,
+                            // so the message panic is what runs when `c`
+                            // holds (issue #80).
+                            || (self.inline_depth == 0
+                                && matches!(
+                                    post.last(),
+                                    Some(StructuredBlock::Instruction(
+                                        crate::wasm::ir::WasmInstr::Return
+                                    ))
+                                )
+                                && is_guard_error_path_in(self.wasm_module, &blocks[i + 1..]))
+                        {
+                            if !is_guard_error_path(&blocks[i + 1..]) {
+                                cov_mark::hit!(message_panic_is_a_guard_error_path);
+                            }
                             // Guard pattern: the blocks after this one form an
                             // unconditional error path, so the body always
                             // executes on the success path.  Propagate body
@@ -10865,7 +10952,7 @@ impl<'a> LiftContext<'a> {
                     then_ctx.refine_selects_on(&cond_val, true);
                     then_ctx.lift_structured(then_body);
                     let mut then_stmts = std::mem::take(&mut then_ctx.stmts);
-                    self.make_arm_return_explicit(
+                    let then_void_exit = self.make_arm_return_explicit(
                         super::restructure::is_exact_if(block_type),
                         then_body,
                         &then_ctx,
@@ -10938,7 +11025,7 @@ impl<'a> LiftContext<'a> {
                     else_ctx.refine_selects_on(&cond_val, false);
                     else_ctx.lift_structured(else_body);
                     let mut else_stmts = std::mem::take(&mut else_ctx.stmts);
-                    self.make_arm_return_explicit(
+                    let else_void_exit = self.make_arm_return_explicit(
                         super::restructure::is_exact_if(block_type),
                         else_body,
                         &else_ctx,
@@ -11319,6 +11406,39 @@ impl<'a> LiftContext<'a> {
                             // Past the `if` only the success path remains.
                             self.locals[l as usize] = then_ctx.locals[l as usize].clone();
                         }
+                    }
+
+                    // One arm ends the `()` function. What follows the `if`
+                    // in this block runs only on the other arm's path, so it
+                    // is that arm's: an optimizer pass strips a `return;`
+                    // that ends a body (an inlined helper's lands there), and
+                    // with the rest after the `if` the function would run it
+                    // on the returning path too. comet's `gulp` is
+                    // `if contains_key(t) { …; return } panic(ErrNotBound)`,
+                    // which rendered as always panicking (issue #80).
+                    if (then_void_exit && !else_terminates) || (else_void_exit && !then_terminates)
+                    {
+                        cov_mark::hit!(void_exit_rest_made_other_arm);
+                        let mut rest = self.child_context();
+                        rest.lift_structured(&blocks[i + 1..]);
+                        self.found_host_calls |= rest.found_host_calls;
+                        let (then_body, else_body) = if then_void_exit {
+                            else_stmts.extend(rest.stmts);
+                            (then_stmts, else_stmts)
+                        } else {
+                            then_stmts.extend(rest.stmts);
+                            (then_stmts, else_stmts)
+                        };
+                        self.stmts.push(SorobanStmt::If {
+                            condition,
+                            then_body,
+                            else_body,
+                        });
+                        // The block ends on the staying path.
+                        self.stack = rest.stack;
+                        self.locals = rest.locals;
+                        self.memory_stores = rest.memory_stores;
+                        break;
                     }
 
                     // An exact `if` with one arm that never falls through:
@@ -14974,12 +15094,12 @@ fn lift_function_body_once(
     // Layer B (issue #12): rewrite multi-level `br_if` to a `fail_with_error`
     // tail into a nested `if cond { panic_with_error!(…) }` (see
     // `recover_fail_with_error_branches`).
-    recover_fail_with_error_branches(&mut structured, wasm_module);
-    recover_skipped_fail_with_error(&mut structured, wasm_module);
+    recover_fail_with_error_branches(&mut structured, wasm_module, true);
+    recover_skipped_fail_with_error(&mut structured, wasm_module, true);
     // Layer B leaves each inlined tail in place; drop the ones nothing can
     // reach any more, so they do not render as an unconditional panic after
     // the recovered body (issue #80).
-    drop_unreachable_fail_tails(&mut structured, wasm_module);
+    drop_unreachable_fail_tails(&mut structured, wasm_module, true);
     // Multi-level branches the walk below has no model for (issue #74).
     let mut restructured = false;
     let unrewritten = structured.clone();
@@ -15025,6 +15145,16 @@ fn lift_function_body_once(
         t.clear();
         trap_label_value_blocks(&structured, &mut t);
         trap_label_value_blocks(&unrewritten, &mut t);
+    });
+    ARM_TRAP_LABELS.with(|t| {
+        TRAP_BRANCH_GUARDS.with(|g| {
+            let (mut t, mut g) = (t.borrow_mut(), g.borrow_mut());
+            t.clear();
+            g.clear();
+            // The function's own label: a branch to it returns.
+            arm_trap_labels(&structured, &mut vec![LabelEnd::Returns], &mut t, &mut g);
+            arm_trap_labels(&unrewritten, &mut vec![LabelEnd::Returns], &mut t, &mut g);
+        })
     });
     NICHE_PROOF_ARMS.with(|t| {
         let mut t = t.borrow_mut();
@@ -15726,12 +15856,12 @@ fn lift_inline_call_in(
     // as `if cond { panic_with_error!(…) }` so the contract error survives
     // inlining instead of leaking as a stray (see
     // `recover_fail_with_error_branches`).
-    recover_fail_with_error_branches(&mut structured, wasm_module);
-    recover_skipped_fail_with_error(&mut structured, wasm_module);
+    recover_fail_with_error_branches(&mut structured, wasm_module, false);
+    recover_skipped_fail_with_error(&mut structured, wasm_module, false);
     // Layer B leaves each inlined tail in place; drop the ones nothing can
     // reach any more, so they do not render as an unconditional panic after
     // the recovered body (issue #80).
-    drop_unreachable_fail_tails(&mut structured, wasm_module);
+    drop_unreachable_fail_tails(&mut structured, wasm_module, false);
     // A join inside a helper doing `i128` arithmetic, called from a function
     // lifted exactly (issue #74: the liquidity pool's invariant closure): the
     // walk would run both paths one after the other, so lift it exactly too.
@@ -17619,6 +17749,188 @@ fn niche_proof_arms(
     }
 }
 
+/// What a branch to a label leads to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LabelEnd {
+    /// A trap, which reverts whatever ran on the way.
+    Traps,
+    /// The function's return, with nothing run on the way.
+    Returns,
+    /// Code that runs and goes on.
+    Runs,
+}
+
+/// Record, for each non-empty `if` arm in `seq`, whether a branch to each
+/// label around it runs nothing that lasts, the `if`'s own label first. A
+/// `block` or `if` traps at its end when what follows it runs straight to
+/// `unreachable` (calls on the way may run, but the trap reverts them), or
+/// runs off the end of `seq` into a label that traps; with nothing after
+/// it, it ends where the label around it does (the function's own label
+/// returns). A `loop`'s label (its start) runs its body again.
+/// `enclosing` holds the labels around `seq`, innermost last.
+fn arm_trap_labels(
+    seq: &[super::structurize::StructuredBlock],
+    enclosing: &mut Vec<LabelEnd>,
+    out: &mut HashMap<usize, Vec<bool>>,
+    guards: &mut HashMap<usize, Option<usize>>,
+) {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    for (j, b) in seq.iter().enumerate() {
+        // Off the end of `seq`, control reaches the label around it; past
+        // code that ran on the way, only a trap there still reverts it.
+        let rest = &seq[j + 1..];
+        let mut traps_after = match enclosing.last() {
+            Some(LabelEnd::Traps) => LabelEnd::Traps,
+            Some(LabelEnd::Returns) if rest.is_empty() => LabelEnd::Returns,
+            _ => LabelEnd::Runs,
+        };
+        for next in rest {
+            match next {
+                SB::Instruction(WI::Unreachable) | SB::SafetyNetUnreachable => {
+                    traps_after = LabelEnd::Traps;
+                    break;
+                }
+                SB::Instruction(
+                    WI::Br(_)
+                    | WI::BrIf(_)
+                    | WI::BrTable { .. }
+                    | WI::Return
+                    | WI::Block { .. }
+                    | WI::Loop { .. }
+                    | WI::If { .. },
+                )
+                | SB::Block { .. }
+                | SB::Loop { .. }
+                | SB::IfElse { .. } => {
+                    traps_after = LabelEnd::Runs;
+                    break;
+                }
+                SB::Instruction(_) => {}
+            }
+        }
+        match b {
+            SB::Block { body, .. } => {
+                enclosing.push(traps_after);
+                arm_trap_labels(body, enclosing, out, guards);
+                enclosing.pop();
+            }
+            SB::Loop { body, .. } => {
+                enclosing.push(LabelEnd::Runs);
+                arm_trap_labels(body, enclosing, out, guards);
+                enclosing.pop();
+            }
+            SB::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                enclosing.push(traps_after);
+                let ends: Vec<LabelEnd> = enclosing.iter().rev().copied().collect();
+                let labels: Vec<bool> = ends.iter().map(|l| *l != LabelEnd::Runs).collect();
+                for arm in [then_body, else_body] {
+                    // An empty `Vec`'s address names no one arm.
+                    if !arm.is_empty() {
+                        out.insert(arm.as_ptr() as usize, labels.clone());
+                    }
+                    if matches!(arm.last(), Some(SB::Instruction(WI::Return))) {
+                        trap_branches(arm, 0, &ends, guards);
+                    }
+                    arm_trap_labels(arm, enclosing, out, guards);
+                }
+                enclosing.pop();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The `br_if`s in `seq`, code at nesting `depth` inside an `if` arm whose
+/// labels are `ends`, that leave the arm for a label that traps (see
+/// [`TRAP_BRANCH_GUARDS`]).
+fn trap_branches(
+    seq: &[super::structurize::StructuredBlock],
+    depth: u32,
+    ends: &[LabelEnd],
+    out: &mut HashMap<usize, Option<usize>>,
+) {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    for (i, b) in seq.iter().enumerate() {
+        match b {
+            SB::Instruction(ins @ WI::BrIf(k))
+                if *k >= depth && ends.get((k - depth) as usize) == Some(&LabelEnd::Traps) =>
+            {
+                let call = (i >= 5
+                    && matches!(
+                        &seq[i - 4..i],
+                        [
+                            SB::Instruction(WI::LocalGet(_)),
+                            SB::Instruction(WI::I64Load(_)),
+                            SB::Instruction(WI::I64Eqz),
+                            SB::Instruction(WI::I32Eqz),
+                        ]
+                    ))
+                .then(|| match &seq[i - 5] {
+                    SB::Instruction(c @ WI::Call(_)) => Some(c as *const WI as usize),
+                    _ => None,
+                })
+                .flatten();
+                out.insert(ins as *const WI as usize, call);
+            }
+            SB::Block { body, .. } | SB::Loop { body, .. } => {
+                trap_branches(body, depth + 1, ends, out)
+            }
+            SB::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                trap_branches(then_body, depth + 1, ends, out);
+                trap_branches(else_body, depth + 1, ends, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Does a branch in `seq`, code at nesting `depth` inside an `if` arm whose
+/// labels are `labels` (see [`arm_trap_labels`]), leave the arm for a label
+/// where code runs and goes on? A branch to the `if`'s own end continues after the
+/// `if`; one further out continues after that block. The trap on a failed
+/// decode of a typed call ([`escaping_branches_untraced`]) is allowed. A raw
+/// control-flow marker answers yes.
+fn leaves_arm_but_to_trap(
+    seq: &[super::structurize::StructuredBlock],
+    depth: u32,
+    labels: &[bool],
+) -> bool {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    let escapes =
+        |k: u32| k >= depth && !labels.get((k - depth) as usize).copied().unwrap_or(false);
+    seq.iter().enumerate().any(|(i, b)| match b {
+        SB::Instruction(WI::Br(k)) => escapes(*k),
+        SB::Instruction(WI::BrIf(k)) => escapes(*k) && !typed_decode_trap_at(seq, i),
+        SB::Instruction(WI::BrTable { targets, default }) => {
+            escapes(*default) || targets.iter().any(|t| escapes(*t))
+        }
+        SB::Instruction(WI::Block { .. } | WI::Loop { .. } | WI::If { .. }) => true,
+        SB::Block { body, .. } | SB::Loop { body, .. } => {
+            leaves_arm_but_to_trap(body, depth + 1, labels)
+        }
+        SB::IfElse {
+            then_body,
+            else_body,
+            ..
+        } => {
+            leaves_arm_but_to_trap(then_body, depth + 1, labels)
+                || leaves_arm_but_to_trap(else_body, depth + 1, labels)
+        }
+        _ => false,
+    })
+}
+
 /// Collect the value blocks whose label 1 only traps (see
 /// [`TRAP_LABEL_VALUE_BLOCKS`]): a value `block` at the top level of a
 /// `block` or `if` arm whose continuation is `unreachable`.
@@ -18425,6 +18737,17 @@ thread_local! {
     /// a `br_if 1` out of one is a trap (see [`trap_label_value_blocks`]).
     static TRAP_LABEL_VALUE_BLOCKS: RefCell<std::collections::HashSet<usize>> =
         RefCell::new(std::collections::HashSet::new());
+    /// For each `if` arm of the function being lifted, by the address of
+    /// the arm: whether a branch to each label around it, the `if`'s own
+    /// first, runs nothing that lasts (see [`arm_trap_labels`]).
+    static ARM_TRAP_LABELS: RefCell<HashMap<usize, Vec<bool>>> = RefCell::new(HashMap::new());
+    /// The `br_if`s, by address, that leave an `if` arm ending in `return`
+    /// for a label that traps (see [`arm_trap_labels`]), each with the
+    /// address of the call before it when it has the shape of a failed
+    /// decode's trap ([`typed_decode_trap_at`]). Lifted as `if c { panic!() }`
+    /// so the trap is kept where the arm's `return` is made explicit.
+    static TRAP_BRANCH_GUARDS: RefCell<HashMap<usize, Option<usize>>> =
+        RefCell::new(HashMap::new());
     /// The `if` arms of the function being lifted, inlined helpers
     /// included, that leave a local proven different from a constant, by
     /// the address of their `then_body` (see [`niche_proof_arms`]).
@@ -30017,6 +30340,10 @@ enum BranchExitTarget {
     /// calls `fail_with_error` (a contract-error panic). Holds the cloned tail
     /// instructions, inlined at the branch site.
     FailWithError(Vec<super::structurize::StructuredBlock>),
+    /// The same for a `panic!("msg")` tail (see [`is_message_panic_tail`]).
+    /// Rewritten only outside loops: inside one, such a tail is a bounds or
+    /// `unwrap` check the loop recognizers read in its original shape.
+    MessagePanic(Vec<super::structurize::StructuredBlock>),
     /// Any other exit (normal continuation, bare trap, nested control flow):
     /// left to the existing break/continue lifting.
     Plain,
@@ -30101,17 +30428,48 @@ fn is_fail_with_error_tail(
 /// Scope is deliberately narrow: only `BrIf` (not unconditional `Br`), only
 /// `fail_with_error` tails. Every other branch keeps its current break/continue
 /// lifting byte-for-byte.
+///
+/// `message_panics` (the exported function itself, not an inlined helper)
+/// also takes a `panic!("msg")` tail (see [`is_message_panic_tail`]): `if
+/// !has(&k) { panic!("..") }` branches to one exactly like this (issue #80).
 fn recover_fail_with_error_branches(
     blocks: &mut [super::structurize::StructuredBlock],
     module: &WasmModule,
+    message_panics: bool,
 ) {
-    rewrite_branch_seq(blocks, &mut Vec::new(), module);
+    rewrite_branch_seq(blocks, &mut Vec::new(), module, message_panics);
+}
+
+/// The trap tail a branch may be rewritten to: `panic_with_error!`, or with
+/// `message_panics` a `panic!("msg")`.
+fn is_trap_tail(
+    tail: &[super::structurize::StructuredBlock],
+    module: &WasmModule,
+    message_panics: bool,
+) -> bool {
+    is_fail_with_error_tail(tail, module) || message_panics && is_message_panic_tail(tail, module)
+}
+
+/// A `panic!("msg")` ([`is_message_panic_seq`]) ending in its trap, as a
+/// branch target.
+fn is_message_panic_tail(
+    tail: &[super::structurize::StructuredBlock],
+    module: &WasmModule,
+) -> bool {
+    use super::structurize::StructuredBlock;
+    use crate::wasm::ir::WasmInstr;
+    matches!(
+        tail.last(),
+        Some(StructuredBlock::Instruction(WasmInstr::Unreachable))
+            | Some(StructuredBlock::SafetyNetUnreachable)
+    ) && is_message_panic_seq(module, tail)
 }
 
 fn rewrite_branch_seq(
     blocks: &mut [super::structurize::StructuredBlock],
     enclosing: &mut Vec<BranchExitTarget>,
     module: &WasmModule,
+    message_panics: bool,
 ) {
     use super::structurize::StructuredBlock;
     use crate::wasm::ir::{BlockType, WasmInstr};
@@ -30128,6 +30486,8 @@ fn rewrite_branch_seq(
             StructuredBlock::Block { .. } | StructuredBlock::IfElse { .. } => {
                 if is_fail_with_error_tail(&blocks[i + 1..], module) {
                     Some(BranchExitTarget::FailWithError(blocks[i + 1..].to_vec()))
+                } else if message_panics && is_message_panic_tail(&blocks[i + 1..], module) {
+                    Some(BranchExitTarget::MessagePanic(blocks[i + 1..].to_vec()))
                 } else {
                     Some(BranchExitTarget::Plain)
                 }
@@ -30143,9 +30503,20 @@ fn rewrite_branch_seq(
     for block in blocks.iter_mut() {
         if let StructuredBlock::Instruction(WasmInstr::BrIf(k)) = block {
             let depth = *k as usize;
+            let tail = match enclosing.get(enclosing.len().wrapping_sub(1 + depth)) {
+                Some(BranchExitTarget::FailWithError(tail)) => Some(tail),
+                // `br_if 0` to the block's own end is the block-guard the
+                // lift already reads (`block { br_if c; .. }; panic`), the
+                // shape of a `get(&k).unwrap()` too; only a branch further
+                // out is dropped by the flat lift.
+                Some(BranchExitTarget::MessagePanic(tail)) if message_panics && depth >= 1 => {
+                    cov_mark::hit!(layer_b_brif_to_message_panic);
+                    Some(tail)
+                }
+                _ => None,
+            };
             if depth < enclosing.len()
-                && let BranchExitTarget::FailWithError(tail) =
-                    &enclosing[enclosing.len() - 1 - depth]
+                && let Some(tail) = tail
             {
                 cov_mark::hit!(layer_b_brif_to_fail_with_error);
                 *block = StructuredBlock::IfElse {
@@ -30164,9 +30535,14 @@ fn rewrite_branch_seq(
             continue;
         };
         match &mut blocks[i] {
-            StructuredBlock::Block { body, .. } | StructuredBlock::Loop { body, .. } => {
+            StructuredBlock::Block { body, .. } => {
                 enclosing.push(target);
-                rewrite_branch_seq(body, enclosing, module);
+                rewrite_branch_seq(body, enclosing, module, message_panics);
+                enclosing.pop();
+            }
+            StructuredBlock::Loop { body, .. } => {
+                enclosing.push(target);
+                rewrite_branch_seq(body, enclosing, module, false);
                 enclosing.pop();
             }
             StructuredBlock::IfElse {
@@ -30175,8 +30551,8 @@ fn rewrite_branch_seq(
                 ..
             } => {
                 enclosing.push(target);
-                rewrite_branch_seq(then_body, enclosing, module);
-                rewrite_branch_seq(else_body, enclosing, module);
+                rewrite_branch_seq(then_body, enclosing, module, message_panics);
+                rewrite_branch_seq(else_body, enclosing, module, message_panics);
                 enclosing.pop();
             }
             _ => {}
@@ -30219,16 +30595,24 @@ const FAIL_WRAPPER_CHAIN_DEPTH: u32 = 4;
 /// body is plain instructions (no nested control flow), at most a few: the
 /// operands of the error call, the call that reaches `fail_with_error`, then
 /// at most `unreachable`.
+///
+/// `message_panics` (the exported function, not an inlined helper) also takes
+/// a call to a helper that never returns ([`never_returns`]) as the error:
+/// `if has(&k) { panic!("..") }` lowers to `has; eqz; br_if <past>; panic`
+/// (issue #80).
 fn recover_skipped_fail_with_error(
     blocks: &mut Vec<super::structurize::StructuredBlock>,
     module: &WasmModule,
+    message_panics: bool,
 ) {
     use super::structurize::StructuredBlock;
     use crate::wasm::ir::{BlockType, WasmInstr};
 
     for b in blocks.iter_mut() {
         match b {
-            StructuredBlock::Block { body, .. } => recover_skipped_fail_with_error(body, module),
+            StructuredBlock::Block { body, .. } => {
+                recover_skipped_fail_with_error(body, module, message_panics)
+            }
             // Not inside a loop: there the skipping branch is usually the
             // loop's own exit, which the loop recognizers read in this exact
             // shape (digicus `add_repos`: `len < 256; br_if <after loop>`).
@@ -30238,8 +30622,8 @@ fn recover_skipped_fail_with_error(
                 else_body,
                 ..
             } => {
-                recover_skipped_fail_with_error(then_body, module);
-                recover_skipped_fail_with_error(else_body, module);
+                recover_skipped_fail_with_error(then_body, module, message_panics);
+                recover_skipped_fail_with_error(else_body, module, message_panics);
             }
             _ => {}
         }
@@ -30262,7 +30646,11 @@ fn recover_skipped_fail_with_error(
         return;
     }
     let mut fails = false;
-    for sb in tail {
+    if message_panics && is_message_panic_seq(module, tail) {
+        cov_mark::hit!(skipped_message_panic_guard_recovered);
+        fails = true;
+    }
+    for sb in if fails { &[][..] } else { tail } {
         match sb {
             // After the call: the dead end, plus the `drop` of the error
             // helper's own result. `Env::fail_with_error` is typed to return a
@@ -30310,7 +30698,20 @@ fn recover_skipped_fail_with_error(
         return;
     }
     cov_mark::hit!(skipped_fail_with_error_guard_recovered);
-    let tail: Vec<StructuredBlock> = blocks.drain(pos + 1..).collect();
+    let mut tail: Vec<StructuredBlock> = blocks.drain(pos + 1..).collect();
+    // A message panic's trap lies past the block's end. The call never
+    // returns, so an `unreachable` after it changes nothing, and it is what
+    // the arm lifts to `panic!()` (inlined, the helper's own trap is taken
+    // for its safety net).
+    if !matches!(
+        tail.last(),
+        Some(StructuredBlock::Instruction(WasmInstr::Unreachable))
+            | Some(StructuredBlock::SafetyNetUnreachable)
+    ) && matches!(tail.last(), Some(StructuredBlock::Instruction(WasmInstr::Call(f)))
+        if never_returns(module, *f, 4))
+    {
+        tail.push(StructuredBlock::Instruction(WasmInstr::Unreachable));
+    }
     blocks.truncate(pos);
     blocks.push(StructuredBlock::Instruction(WasmInstr::I32Eqz));
     // The skipping branch moves into the `else`, one level deeper.
@@ -30353,6 +30754,7 @@ fn recover_skipped_fail_with_error(
 fn drop_unreachable_fail_tails(
     blocks: &mut Vec<super::structurize::StructuredBlock>,
     module: &WasmModule,
+    message_panics: bool,
 ) {
     use super::structurize::StructuredBlock;
 
@@ -30360,16 +30762,20 @@ fn drop_unreachable_fail_tails(
     // enclosing level see the inner block as diverging at its end.
     for b in blocks.iter_mut() {
         match b {
-            StructuredBlock::Block { body, .. } | StructuredBlock::Loop { body, .. } => {
-                drop_unreachable_fail_tails(body, module);
+            StructuredBlock::Block { body, .. } => {
+                drop_unreachable_fail_tails(body, module, message_panics);
+            }
+            // As in Layer B, a message panic is left alone inside a loop.
+            StructuredBlock::Loop { body, .. } => {
+                drop_unreachable_fail_tails(body, module, false);
             }
             StructuredBlock::IfElse {
                 then_body,
                 else_body,
                 ..
             } => {
-                drop_unreachable_fail_tails(then_body, module);
-                drop_unreachable_fail_tails(else_body, module);
+                drop_unreachable_fail_tails(then_body, module, message_panics);
+                drop_unreachable_fail_tails(else_body, module, message_panics);
             }
             _ => {}
         }
@@ -30383,7 +30789,7 @@ fn drop_unreachable_fail_tails(
         let StructuredBlock::Block { body, .. } = &blocks[i] else {
             continue;
         };
-        if !is_fail_with_error_tail(&blocks[i + 1..], module)
+        if !is_trap_tail(&blocks[i + 1..], module, message_panics)
             || branch_targets_depth(body, 0)
             || !diverges_at_end(body)
         {
@@ -30593,20 +30999,7 @@ fn escaping_branches_untraced(blocks: &[super::structurize::StructuredBlock], de
     use crate::wasm::ir::WasmInstr as W;
     blocks.iter().enumerate().any(|(i, b)| match b {
         SB::Instruction(W::BrIf(k)) if *k >= depth => {
-            let typed_decode_trap = i >= 5
-                && matches!(
-                    &blocks[i - 4..i],
-                    [
-                        SB::Instruction(W::LocalGet(_)),
-                        SB::Instruction(W::I64Load(_)),
-                        SB::Instruction(W::I64Eqz),
-                        SB::Instruction(W::I32Eqz),
-                    ]
-                )
-                && matches!(&blocks[i - 5], SB::Instruction(call @ W::Call(_))
-                if TYPED_DECODE_CALLS.with(|t| {
-                    t.borrow().contains(&(call as *const W as usize))
-                }));
+            let typed_decode_trap = typed_decode_trap_at(blocks, i);
             if typed_decode_trap {
                 cov_mark::hit!(typed_decode_trap_branch_allowed);
             }
@@ -30625,6 +31018,28 @@ fn escaping_branches_untraced(blocks: &[super::structurize::StructuredBlock], de
         }
         _ => branch_escapes(std::slice::from_ref(b), depth),
     })
+}
+
+/// Is the `br_if` at `blocks[i]` the trap on a failed decode right after a
+/// call in [`TYPED_DECODE_CALLS`] (`local.get; i64.load; i64.eqz; i32.eqz;
+/// br_if`)?
+fn typed_decode_trap_at(blocks: &[super::structurize::StructuredBlock], i: usize) -> bool {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as W;
+    i >= 5
+        && matches!(
+            &blocks[i - 4..i],
+            [
+                SB::Instruction(W::LocalGet(_)),
+                SB::Instruction(W::I64Load(_)),
+                SB::Instruction(W::I64Eqz),
+                SB::Instruction(W::I32Eqz),
+            ]
+        )
+        && matches!(&blocks[i - 5], SB::Instruction(call @ W::Call(_))
+        if TYPED_DECODE_CALLS.with(|t| {
+            t.borrow().contains(&(call as *const W as usize))
+        }))
 }
 
 /// Does any branch inside `blocks` target `depth` or a label outside it,
@@ -30727,6 +31142,87 @@ fn is_guard_error_path(remaining: &[super::structurize::StructuredBlock]) -> boo
         [StructuredBlock::Instruction(WasmInstr::Call(_)), sb] if is_dead_end(sb) => true,
         // Single wrapper Block around an error path
         [StructuredBlock::Block { body, .. }] => is_guard_error_path(body),
+        _ => false,
+    }
+}
+
+/// [`is_guard_error_path`], or the error path a `panic!("msg")` leaves: the
+/// message's arguments pushed, then a call to `core::panicking::panic_fmt`
+/// ([`is_message_panic_seq`]). The `unreachable` after it lies past the
+/// enclosing block's end, which the CFG analysis marks dead, so the
+/// sequence itself ends at the call (the `init` of a contract written
+/// `if has(&Admin) { panic!("already initialized") }`).
+fn is_guard_error_path_in(
+    module: &WasmModule,
+    remaining: &[super::structurize::StructuredBlock],
+) -> bool {
+    is_guard_error_path(remaining) || is_message_panic_seq(module, remaining)
+}
+
+/// `panic!("msg")` as rustc lowers it: `panic_fmt(msg, (len << 1) | 1,
+/// &LOCATION)` with all three constant, the message readable text in the
+/// data section, and the callee a helper that never returns
+/// ([`never_returns`]), optionally followed by the trap. rustc's own panics
+/// (overflow, division by zero, `unwrap`, bounds) pass only a location or
+/// runtime values, and are read by their own recognizers.
+fn is_message_panic_seq(module: &WasmModule, seq: &[super::structurize::StructuredBlock]) -> bool {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    let seq = match seq.split_last() {
+        Some((SB::Instruction(WI::Unreachable) | SB::SafetyNetUnreachable, rest)) => rest,
+        _ => seq,
+    };
+    let [
+        SB::Instruction(WI::I32Const(msg)),
+        SB::Instruction(WI::I32Const(len)),
+        SB::Instruction(WI::I32Const(_)),
+        SB::Instruction(WI::Call(f)),
+    ] = seq
+    else {
+        return false;
+    };
+    let len = *len as u32;
+    len & 1 == 1
+        && len > 1
+        && module
+            .data_sections
+            .read_string(*msg as u32, len >> 1)
+            .is_some_and(|m| !m.trim().is_empty())
+        && never_returns(module, *f, 4)
+}
+
+/// The function at `idx` cannot return: its body has no branch, block or
+/// `return` and ends in `unreachable` (whatever its calls do, control then
+/// reaches the trap), or it ends in a call to such a function. Imports and
+/// anything with control flow are not judged.
+fn never_returns(module: &WasmModule, idx: u32, fuel: u32) -> bool {
+    use crate::wasm::ir::WasmInstr;
+    let Some(func) = module.get_function(idx) else {
+        return false;
+    };
+    let body: Vec<_> = func
+        .body
+        .iter()
+        .filter(|i| !matches!(i, WasmInstr::End))
+        .collect();
+    if body.iter().any(|i| {
+        matches!(
+            i,
+            WasmInstr::Block { .. }
+                | WasmInstr::Loop { .. }
+                | WasmInstr::If { .. }
+                | WasmInstr::Else
+                | WasmInstr::Br(_)
+                | WasmInstr::BrIf(_)
+                | WasmInstr::BrTable { .. }
+                | WasmInstr::Return
+        )
+    }) {
+        return false;
+    }
+    match body.last() {
+        Some(WasmInstr::Unreachable) => true,
+        Some(WasmInstr::Call(g)) if fuel > 0 => never_returns(module, *g, fuel - 1),
         _ => false,
     }
 }
@@ -40598,7 +41094,7 @@ mod tests {
             1,
             "expected one depth-0 br_if pre-pass"
         );
-        recover_fail_with_error_branches(&mut tree, &module);
+        recover_fail_with_error_branches(&mut tree, &module, false);
         assert_eq!(
             count_brif(&tree, 0),
             0,
@@ -40644,7 +41140,7 @@ mod tests {
         let validate = module.get_function(0).expect("present");
         let mut tree = super::super::structurize::structurize(&validate.body);
         let before = format!("{tree:?}");
-        recover_fail_with_error_branches(&mut tree, &module);
+        recover_fail_with_error_branches(&mut tree, &module, false);
         assert_eq!(
             before,
             format!("{tree:?}"),

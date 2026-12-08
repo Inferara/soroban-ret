@@ -1533,6 +1533,10 @@ const ALL_FIXTURES: &[(&str, &[u8])] = &[
         include_bytes!("../../../tests/fixtures/test_select_folds.wasm"),
     ),
     (
+        "test_has_guard",
+        include_bytes!("../../../tests/fixtures/test_has_guard.wasm"),
+    ),
+    (
         "test_add_u128",
         include_bytes!("../../../tests/fixtures/test_add_u128.wasm"),
     ),
@@ -4426,6 +4430,144 @@ fn a_bare_option_read_is_not_a_plain_return_value() {
     );
 }
 
+/// An `if` arm of a `()` function that ends in the function's `return`
+/// ends the function: what follows the `if` runs only when the arm is not
+/// taken. comet's `gulp` is `if records.contains_key(t) { …; write; return }
+/// panic_with_error!(ErrNotBound)`; with the `return` lost it rendered as a
+/// function that always panics. The failure now sits in the `else`
+/// (issue #80).
+#[test]
+fn a_void_arm_that_returns_keeps_the_rest_out_of_its_path() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm"
+    ))
+    .expect("comet should decompile");
+    for (f, err) in [
+        ("pub fn gulp(", "Error::ErrNotBound"),
+        ("pub fn join_pool(", "Error::ErrFreezeOnlyWithdrawals"),
+    ] {
+        let body = body_after(&src, f);
+        assert!(
+            body.contains(&format!(
+                "}} else {{\n            panic_with_error!(&env, {err});"
+            )),
+            "{f}: {body}"
+        );
+    }
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/blend-emitter-CCOQM6S7.wasm"
+    ))
+    .expect("blend-emitter should decompile");
+    let body = body_after(&src, "pub fn cancel_swap_backstop(");
+    assert!(
+        body.contains(
+            "} else {\n            panic_with_error!(&env, EmitterError::SwapNotQueued);"
+        ),
+        "{body}"
+    );
+}
+
+/// The same exit, one `if` deeper: `if a { if b { w(1); return; } w(2); }
+/// w(3)`. Moving `w(2)` into the inner `else` is not enough, since `w(3)`
+/// follows the outer `if`: the inner `return` itself must survive the
+/// optimizer, which strips the `return;` that ends a body because an inlined
+/// helper's `return` lands there (PR #157 review).
+#[test]
+fn a_nested_void_exit_keeps_its_return() {
+    let wat = r#"(module
+      (import "env" "w" (func $w (param i64)))
+      (func (export "f") (param $a i64) (param $b i64)
+        (if (i64.ne (local.get $a) (i64.const 0)) (then
+          (if (i64.ne (local.get $b) (i64.const 0)) (then
+            (call $w (i64.const 1)) (return)))
+          (call $w (i64.const 2))))
+        (call $w (i64.const 3))))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    let inner = src
+        .split("if arg1 != 0 {")
+        .nth(1)
+        .and_then(|r| r.split("} else {").next())
+        .unwrap_or_else(|| panic!("no inner if:\n{src}"));
+    assert!(inner.trim_end().ends_with("return;"), "{src}");
+}
+
+/// A collection mutated in place and stored in the same statement stores
+/// the collection, not the call's `()` (issue #80). The host's `map_put`
+/// returns the new map, the SDK's `Map::set` stores it back into the map,
+/// and the lift rendered the host's result as the call: comet's `gulp`
+/// stored `&vp.set(t, ..)`, which compiles (`()` is a `Val`) and writes void
+/// where the contract writes its records. aqua-rewards checked the gauge
+/// count on `gauges.set(..).len()` after running the same set.
+#[test]
+fn a_collection_mutated_in_place_is_stored_itself() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm"
+    ))
+    .expect("comet should decompile");
+    let body = body_after(&src, "pub fn gulp(");
+    assert!(body.contains("vp.set(t.clone(), "), "{body}");
+    assert!(
+        body.contains(".set(&DataKey::AllRecordData, &vp);"),
+        "{body}"
+    );
+    assert!(!body.contains("&vp.set("), "{body}");
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm"
+    ))
+    .expect("aqua-rewards should decompile");
+    assert!(src.contains("if reward_gauges_map.len() > 4 {"));
+    assert!(!src.contains("&reward_gauges_map.set("));
+    assert!(!src.contains("&reward_gauges_map.remove("));
+}
+
+/// An arm that leaves for an outer block before its `return` does not end
+/// the function: `block { if a { br_if 1 (b); w(1); return } } w(2)` runs
+/// `w(2)` when `b` holds. The lift drops that branch, so a `return;` there
+/// would skip `w(2)` on that path; the arm keeps none (PR #157 review).
+#[test]
+fn an_arm_that_branches_out_keeps_no_return() {
+    let wat = r#"(module
+      (import "env" "w" (func $w (param i64)))
+      (func (export "f") (param $a i64) (param $b i64)
+        (block
+          (if (i64.ne (local.get $a) (i64.const 0)) (then
+            (br_if 1 (i64.ne (local.get $b) (i64.const 0)))
+            (call $w (i64.const 1))
+            (return))))
+        (call $w (i64.const 2))))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    assert!(!src.contains("return;"), "{src}");
+}
+
+/// An arm that ends in `return` and branches out to a trap on the way:
+/// `block { if a { br_if 1 (b); w(1); return } } unreachable`. Its `return`
+/// is made explicit, so the trap the lift drops with the `br_if` must stay,
+/// or the path where `b` holds would return instead of trapping. Its
+/// condition is not proven, so the guard is a hole (PR #157 review).
+#[test]
+fn a_branch_to_a_trap_before_a_return_is_kept() {
+    let wat = r#"(module
+      (import "env" "w" (func $w (param i64)))
+      (func (export "f") (param $a i64) (param $b i64)
+        (block
+          (if (i64.ne (local.get $a) (i64.const 0)) (then
+            (br_if 1 (i64.ne (local.get $b) (i64.const 0)))
+            (call $w (i64.const 1))
+            (return))))
+        (unreachable)))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    let arm = src
+        .split("if arg0 != 0 {")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no arm:\n{src}"));
+    let guard = arm.find("if todo!(");
+    let ret = arm.find("return;");
+    assert!(guard.is_some() && guard < ret, "{src}");
+}
+
 /// aqua-rewards builds its unit `DataKey`s through one helper that picks
 /// the variant's name by a flag: `if flag & 1 { "TotalShares" } else {
 /// "TokenShare" }`, the name written by an inlined symbol builder in either
@@ -4450,4 +4592,169 @@ fn a_constant_flag_names_its_key_variant() {
     let killed = claim.find(r#"Symbol::new(&env, "IsKilledGaugesClaim")"#);
     let error = claim.find("GaugeError::ClaimKilled");
     assert!(killed.is_some() && killed < error, "{claim}");
+}
+
+/// `if has(&k) { panic!("already initialized") }`: the message panic calls
+/// `core::panicking::panic_fmt`, which builds the message and never returns.
+/// The `br_if` skipping it was dropped, so the check vanished, and once
+/// lifted the optimizer read the bare `if has(k) { panic!() }` as the
+/// opposite check, `get(k).unwrap()` (issue #80).
+#[test]
+fn a_message_panic_when_the_key_is_present_is_kept() {
+    cov_mark::check!(skipped_message_panic_guard_recovered);
+    cov_mark::check!(bare_has_panic_guard_kept);
+    let wasm = include_bytes!("../../../tests/fixtures/test_has_guard.wasm");
+    let src = decompile(wasm).expect("decompile test_has_guard");
+    let flat = squashed(&src);
+    assert!(
+        flat.contains(
+            "pub fn init(env: Env, admin: Address) { \
+             if env.storage().instance().has(&symbol_short!(\"admin\")) { panic!(); } \
+             env.storage() .instance() .set(&symbol_short!(\"admin\"), &admin); }"
+        ),
+        "init refuses a second initialisation:\n{src}"
+    );
+    assert!(
+        !src.contains(".unwrap()"),
+        "no check reads the key it refuses:\n{src}"
+    );
+}
+
+/// `if !has(&k) { panic!("no count") }`: a `br_if` over the message panic.
+/// The lift dropped it and wrote the key unconditionally (issue #80).
+#[test]
+fn a_message_panic_when_the_key_is_missing_is_kept() {
+    let wasm = include_bytes!("../../../tests/fixtures/test_has_guard.wasm");
+    let src = decompile(wasm).expect("decompile test_has_guard");
+    let flat = squashed(&src);
+    assert!(
+        flat.contains(
+            "pub fn require_count(env: Env) { \
+             if !env.storage().instance().has(&symbol_short!(\"count\")) { panic!(); } \
+             env.storage().instance().set(&symbol_short!(\"count\"), &1); }"
+        ),
+        "require_count refuses a missing count:\n{src}"
+    );
+}
+
+/// The spec of `f()`, XDR, and the helpers a `panic!("..")` lowers to: the
+/// message is built and handed to `core::panicking::panic_fmt`, which never
+/// returns. `symbol_short!("admin")` is the key.
+const MESSAGE_PANIC_PRELUDE: &str = r#"
+  (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\00\00\00\00\00")
+  (import "l" "0" (func $has (param i64 i64) (result i64)))
+  (import "l" "_" (func $put (param i64 i64 i64) (result i64)))
+  (memory 17)
+  (data (i32.const 1048576) "already initialized")
+  (func $unwind (param i32) unreachable)
+  (func $panic_fmt (param i32 i32 i32)
+    local.get 0
+    call $unwind
+    unreachable)"#;
+
+/// `if !has(&k) { panic!("..") }` as small contracts with a `#[contracttype]`
+/// key lower it: a `br_if` two blocks out to the message panic, past the
+/// trap of the key's failed conversion. The flat lift dropped the branch and
+/// wrote the key unconditionally (issue #80).
+#[test]
+fn a_branch_two_blocks_out_to_a_message_panic_is_kept() {
+    cov_mark::check!(layer_b_brif_to_message_panic);
+    let wat = format!(
+        r#"(module {MESSAGE_PANIC_PRELUDE}
+      (func (export "f") (result i64)
+        block
+          block
+            block
+              i64.const 166013416206
+              i64.const 2
+              call $has
+              i64.const 1
+              i64.ne
+              br_if 1
+              br 2
+            end
+            unreachable
+          end
+          i32.const 1048576
+          i32.const 17
+          i32.const 1048600
+          call $panic_fmt
+          unreachable
+        end
+        i64.const 166013416206
+        i64.const 4294967300
+        i64.const 2
+        call $put
+        drop
+        i64.const 2))"#
+    );
+    let wasm = wat::parse_str(&wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    let flat = squashed(&src);
+    assert!(
+        flat.contains("if !env.storage().instance().has(&symbol_short!(\"admin\")) { panic!(); }"),
+        "the missing key is refused:\n{src}"
+    );
+}
+
+/// `if has(&k) { panic!("..") }` with the success path in a block that ends
+/// in the function's `return`, and the message panic after that block. The
+/// block-guard lift took only a bare trap (or a trap-only call) for the
+/// failing path, so the check vanished (issue #80).
+#[test]
+fn a_returning_block_before_a_message_panic_is_a_guard() {
+    cov_mark::check!(message_panic_is_a_guard_error_path);
+    let wat = format!(
+        r#"(module {MESSAGE_PANIC_PRELUDE}
+      (func (export "f") (result i64)
+        block
+          block
+            i64.const 166013416206
+            i64.const 2
+            call $has
+            i64.const 1
+            i64.eq
+            br_if 0
+            i64.const 166013416206
+            i64.const 4294967300
+            i64.const 2
+            call $put
+            drop
+            i64.const 2
+            return
+          end
+          i32.const 1048576
+          i32.const 39
+          i32.const 1048600
+          call $panic_fmt
+        end
+        unreachable))"#
+    );
+    let wasm = wat::parse_str(&wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    let flat = squashed(&src);
+    assert!(
+        flat.contains("panic!()"),
+        "the present key is refused:\n{src}"
+    );
+    assert!(
+        !flat.contains(".unwrap()"),
+        "not read as the opposite check:\n{src}"
+    );
+}
+
+/// The same refusal with more work after it: the guarded block ends in the
+/// function's `return` and the message panic follows the block.
+#[test]
+fn a_message_panic_after_a_returning_block_is_kept() {
+    let wasm = include_bytes!("../../../tests/fixtures/test_has_guard.wasm");
+    let src = decompile(wasm).expect("decompile test_has_guard");
+    let flat = squashed(&src);
+    assert!(
+        flat.contains(
+            "pub fn setup(env: Env, admin: Address, limit: u32) { \
+             if env.storage().instance().has(&symbol_short!(\"admin\")) { panic!(); }"
+        ),
+        "setup refuses a second set-up:\n{src}"
+    );
 }

@@ -24,6 +24,127 @@ pub fn optimize_stmts(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
 /// unrolling already handles the common case). A debug_assert fires if the
 /// cap is hit, surfacing a regression to anyone touching the pass order.
 fn optimize_stmts_to_fixpoint(stmts: Vec<SorobanStmt>, preserve_orphans: bool) -> Vec<SorobanStmt> {
+    let mut lifted = LiftedHasGuards::default();
+    lifted.record(&stmts);
+    let previous = LIFTED_HAS_GUARDS.with(|g| g.replace(Some(lifted)));
+    let out = optimize_stmts_to_fixpoint_in(stmts, preserve_orphans);
+    LIFTED_HAS_GUARDS.with(|g| g.replace(previous));
+    out
+}
+
+/// The `if has(k) { .. }` statements of a body as the lift left them,
+/// before any pass ran: a bare `if has(k) { panic!() }` there is the
+/// contract refusing a present key, while one that turns bare later is a
+/// read whose success path the lift lost, cut short at its decode's trap
+/// (issue #80, PR #159 review).
+#[derive(Default)]
+struct LiftedHasGuards {
+    /// Keys of a bare `if has(k) { panic!() }`.
+    refusals: Vec<SorobanExpr>,
+    /// Keys of every other `if has(k) { .. }`.
+    others: Vec<SorobanExpr>,
+    /// Some key names a variable. The passes inline and rename variables,
+    /// so such a key may later read as another recorded key, or as none,
+    /// and no guard's shape can be told from its key (PR #159 review).
+    keys_rewritable: bool,
+}
+
+impl LiftedHasGuards {
+    fn record(&mut self, stmts: &[SorobanStmt]) {
+        for s in stmts {
+            match s {
+                SorobanStmt::If {
+                    condition,
+                    then_body,
+                    else_body,
+                } => {
+                    if let Some(key) = tested_has_key(condition) {
+                        self.keys_rewritable |= names_a_variable(key);
+                        let bare = else_body.is_empty()
+                            && matches!(
+                                then_body.as_slice(),
+                                [SorobanStmt::Expr(SorobanExpr::Panic)]
+                            );
+                        if bare {
+                            self.refusals.push(key.clone());
+                        } else {
+                            self.others.push(key.clone());
+                        }
+                    }
+                    self.record(then_body);
+                    self.record(else_body);
+                }
+                SorobanStmt::Match { arms, .. } => {
+                    for a in arms {
+                        self.record(&a.body);
+                    }
+                }
+                SorobanStmt::Loop { body }
+                | SorobanStmt::Block(body)
+                | SorobanStmt::For { body, .. } => self.record(body),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Whether `e` reads a local, which a pass may inline or rename.
+fn names_a_variable(e: &SorobanExpr) -> bool {
+    matches!(e, SorobanExpr::Local(_) | SorobanExpr::NamedLocal(_))
+        || expr_children(e).into_iter().any(names_a_variable)
+}
+
+/// The key `k` of a condition that holds exactly when `has(k)` does, as the
+/// lift writes it before the passes tidy it: `has(k)`, `has(k) == 1`, under
+/// pairs of `!`.
+fn tested_has_key(cond: &SorobanExpr) -> Option<&SorobanExpr> {
+    match cond {
+        SorobanExpr::StorageHas { key, .. } => Some(key),
+        SorobanExpr::Not(inner) => match inner.as_ref() {
+            SorobanExpr::Not(e) => tested_has_key(e),
+            _ => None,
+        },
+        SorobanExpr::Eq(a, b) => match (a.as_ref(), b.as_ref()) {
+            (
+                has @ SorobanExpr::StorageHas { .. },
+                SorobanExpr::I64Literal(1)
+                | SorobanExpr::I32Literal(1)
+                | SorobanExpr::BoolLiteral(true),
+            ) => tested_has_key(has),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+thread_local! {
+    /// The lifted `if has(k)` guards of the body being optimized.
+    static LIFTED_HAS_GUARDS: std::cell::RefCell<Option<LiftedHasGuards>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// What a bare `if has(k) { panic!() }` is: `Some(true)` the lift's own
+/// refusal of a present key, kept; `Some(false)` a read cut short by the
+/// passes, `get(k).unwrap()`; `None` when that can't be told: the key had
+/// both shapes in the lift's output, had neither (a pass rewrote it), or
+/// some recorded key names a variable a pass may have rewritten into this
+/// one. Outside an optimizer run (unit tests) it is a refusal.
+fn bare_has_panic_is_refusal(key: &SorobanExpr) -> Option<bool> {
+    LIFTED_HAS_GUARDS.with(|g| match g.borrow().as_ref() {
+        None => Some(true),
+        Some(l) if l.keys_rewritable => None,
+        Some(l) => match (l.refusals.contains(key), l.others.contains(key)) {
+            (true, false) => Some(true),
+            (false, true) => Some(false),
+            _ => None,
+        },
+    })
+}
+
+fn optimize_stmts_to_fixpoint_in(
+    stmts: Vec<SorobanStmt>,
+    preserve_orphans: bool,
+) -> Vec<SorobanStmt> {
     const MAX_ITERATIONS: usize = 4;
     let mut current = optimize_stmts_inner(stmts, preserve_orphans);
     let mut converged = false;
@@ -2893,21 +3014,6 @@ fn fold_has_get_pattern(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
                     i += 1;
                     continue;
                 }
-                // Pattern 2: body is [Panic] — inverted unwrap check.
-                // The structurizer put the error path (panic) in the then-body
-                // and lost the success path (get). Replace with get().unwrap()
-                // which panics if key missing (same semantics).
-                if matches!(&then_body[0], SorobanStmt::Expr(SorobanExpr::Panic)) {
-                    cov_mark::hit!(fold_has_get_merged);
-                    result.push(SorobanStmt::Expr(SorobanExpr::StorageGet {
-                        storage_type: *storage_type,
-                        key: has_key.clone(),
-                        unwrap: true,
-                        on_missing: None,
-                    }));
-                    i += 1;
-                    continue;
-                }
             }
             // Pattern 3: body ends with Panic and contains StorageGet + artifact
             // host calls (map_unpack, etc.). This is the same inverted unwrap pattern
@@ -2933,7 +3039,35 @@ fn fold_has_get_pattern(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
                             }
                     )
                 });
-                if all_artifacts {
+                // A bare `if has(k) { panic!() }` the lift emitted is the
+                // contract refusing a present key (`panic!("already
+                // initialized")`): read as `get(k).unwrap()` it would refuse
+                // a missing one instead. One the passes left bare is a read
+                // cut short at its decode's trap. When the lift emitted
+                // both for the key, the condition is a hole (issue #80).
+                let bare = then_body.len() == 1;
+                let fold = if bare {
+                    match bare_has_panic_is_refusal(has_key) {
+                        Some(true) => {
+                            cov_mark::hit!(bare_has_panic_guard_kept);
+                            false
+                        }
+                        Some(false) => true,
+                        None => {
+                            cov_mark::hit!(bare_has_panic_guard_ambiguous);
+                            result.push(SorobanStmt::If {
+                                condition: SorobanExpr::UnknownVal,
+                                then_body: then_body.clone(),
+                                else_body: Vec::new(),
+                            });
+                            i += 1;
+                            continue;
+                        }
+                    }
+                } else {
+                    true
+                };
+                if all_artifacts && fold {
                     cov_mark::hit!(fold_has_get_merged);
                     result.push(SorobanStmt::Expr(SorobanExpr::StorageGet {
                         storage_type: *storage_type,
@@ -8886,6 +9020,76 @@ mod tests {
     /// (the missing key traps) unless the next statement raises a contract
     /// error, where the missing path goes on to that check. `r.is_ok() == 0`
     /// is `!r.is_ok()`.
+    /// A bare `if has(k) { panic!() }` the lift emitted refuses a present
+    /// key and stays as it is; one only the passes left bare is a read cut
+    /// short (`get(k).unwrap()`); with both in the lift's output the
+    /// condition is a hole (issue #80, PR #159 review).
+    #[test]
+    fn a_bare_has_panic_guard_is_not_read_as_get_unwrap() {
+        let key = || Box::new(SorobanExpr::Param("k".into()));
+        let refusal = SorobanStmt::If {
+            condition: SorobanExpr::StorageHas {
+                storage_type: StorageType::Instance,
+                key: key(),
+            },
+            then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+            else_body: vec![],
+        };
+        let with_lifted = |refusals: Vec<SorobanExpr>, others: Vec<SorobanExpr>| {
+            let keys_rewritable = refusals.iter().chain(&others).any(names_a_variable);
+            LIFTED_HAS_GUARDS.with(|g| {
+                g.replace(Some(LiftedHasGuards {
+                    refusals,
+                    others,
+                    keys_rewritable,
+                }))
+            });
+            let out = format!("{:?}", fold_has_get_pattern(vec![refusal.clone()]));
+            LIFTED_HAS_GUARDS.with(|g| g.replace(None));
+            out
+        };
+        {
+            cov_mark::check!(bare_has_panic_guard_kept);
+            assert_eq!(
+                with_lifted(vec![*key()], vec![]),
+                format!("{:?}", vec![refusal.clone()])
+            );
+        }
+        let read = SorobanStmt::Expr(SorobanExpr::StorageGet {
+            storage_type: StorageType::Instance,
+            key: key(),
+            unwrap: true,
+            on_missing: None,
+        });
+        assert_eq!(
+            with_lifted(vec![], vec![*key()]),
+            format!("{:?}", vec![read])
+        );
+        cov_mark::check!(bare_has_panic_guard_ambiguous);
+        let holed = SorobanStmt::If {
+            condition: SorobanExpr::UnknownVal,
+            then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+            else_body: vec![],
+        };
+        assert_eq!(
+            with_lifted(vec![*key()], vec![*key()]),
+            format!("{:?}", vec![holed.clone()])
+        );
+        // A key the lift never tested was rewritten by a pass: it may have
+        // been either shape.
+        assert_eq!(
+            with_lifted(vec![SorobanExpr::Param("j".into())], vec![]),
+            format!("{:?}", vec![holed.clone()])
+        );
+        // `let var_1 = k; if has(var_1) { panic!() }`: inlining `var_1`
+        // turns the refusal's key into `k`, so `k` recorded as a read
+        // proves nothing.
+        assert_eq!(
+            with_lifted(vec![SorobanExpr::Local(1)], vec![*key()]),
+            format!("{:?}", vec![holed])
+        );
+    }
+
     #[test]
     fn a_has_guarded_read_is_unwrapped_only_where_a_missing_key_traps() {
         let key = || Box::new(SorobanExpr::Param("k".into()));

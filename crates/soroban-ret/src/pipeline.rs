@@ -788,6 +788,7 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
             if is_void {
                 cov_mark::hit!(stage_4o_void_return_stripped);
                 strip_returns_in_void_fn(&mut func.body);
+                strip_tail_void_returns(&mut func.body);
                 drop_dead_lets(&mut func.body);
             }
         }
@@ -944,6 +945,9 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
     for func in &mut contract_module.functions {
         let returns_value = !matches!(&func.return_type, None | Some(ScSpecTypeDef::Void));
         let body = std::mem::take(&mut func.body);
+        // A collection mutated in place used as a value is the collection
+        // after the call, not the call's `()` (issue #80).
+        let body = crate::ir::correctness::materialize_in_place_mutation_values(body);
         // Campaign stage 3d: a returned local every value of which is a
         // literal the return type cannot hold is wholly fabricated — each of
         // those values is a hole. Runs before Detector 4 below, so that pass
@@ -8166,12 +8170,45 @@ fn convert_vec_expr_to_tuple(expr: &mut SorobanExpr, expected_elements: usize) {
     }
 }
 
+/// A `return;` with nothing after it on its path: the last statement of the
+/// body, or of an arm of a last `if`/`match`/block. The function ends there
+/// anyway. Not inside a loop, where it leaves the loop.
+fn strip_tail_void_returns(stmts: &mut Vec<SorobanStmt>) {
+    if matches!(stmts.last(), Some(SorobanStmt::Return(None))) {
+        stmts.pop();
+    }
+    match stmts.last_mut() {
+        Some(SorobanStmt::If {
+            then_body,
+            else_body,
+            ..
+        }) => {
+            strip_tail_void_returns(then_body);
+            strip_tail_void_returns(else_body);
+        }
+        Some(SorobanStmt::Match { arms, .. }) => {
+            for arm in arms.iter_mut() {
+                strip_tail_void_returns(&mut arm.body);
+            }
+        }
+        Some(SorobanStmt::Block(body)) => strip_tail_void_returns(body),
+        _ => {}
+    }
+}
+
 /// from the lifter's parameter validation recovery. Preserves side-effectful returns
 /// as standalone `Expr(e)` statements.
 fn strip_returns_in_void_fn(stmts: &mut Vec<SorobanStmt>) {
     let mut i = 0;
     while i < stmts.len() {
         match &stmts[i] {
+            // The lifter's explicit exit of a `()` function (see
+            // `make_arm_return_explicit`): `Void` so that the optimizer's
+            // strip of a body's trailing `return;` (an inlined helper's) keeps
+            // it. It leaves the function, so it is a `return;`.
+            SorobanStmt::Return(Some(SorobanExpr::Void)) => {
+                stmts[i] = SorobanStmt::Return(None);
+            }
             // Remove pure return values (leftover from parameter validation)
             SorobanStmt::Return(Some(e)) if is_pure_value(e) => {
                 stmts.remove(i);

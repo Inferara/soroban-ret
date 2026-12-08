@@ -7,6 +7,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — `if has(&k) { panic!("..") }` is kept, and not read as `get(&k).unwrap()` (issue #80)
+
+`panic!("msg")` calls `core::panicking::panic_fmt`, which builds the message
+and never returns. The lift took only a bare trap, a trap-only function or
+`fail_with_error` for a guard's failing path, so a check that ends in a
+message panic vanished with no `todo!()`: an `init` written
+`if has(&Admin) { panic!("already initialized") }` could run twice, and
+`if !has(&Count) { panic!("no count") }` became an unconditional write. A
+call of that kind to a helper that never returns (no control flow, ending
+in a trap or in a call to such a helper) now ends a guard's failing path in
+the exported function: a `br_if` skipping it, a `br_if` several blocks out to it, and a
+block whose success path returns before it. Once kept, the optimizer read
+the bare `if has(k) { panic!() }` as `get(k).unwrap()`, the opposite check;
+it now keeps one the lift emitted, and folds only one that the passes left
+bare (a read cut short at its decode's trap); when the lift emitted both
+shapes for the key, the condition is a hole. Only the exact `panic!("msg")` call is taken:
+`panic_fmt(msg, (len << 1) | 1, &LOCATION)` with constant arguments and the
+message readable in the data section. rustc's own panics (overflow,
+division by zero, `unwrap`, bounds) go through such helpers too, but pass
+only a location or runtime values; taken as guards they turned the
+liquidity pool's recovered checked arithmetic into holes. New fixture
+`tests/fixtures/test_has_guard.wasm`. The mainnet corpus is unchanged: its
+contracts were built by a rustc that drops panic messages.
+
+### Fixed — a collection mutated in place and stored stores the collection, not `()` (issue #80)
+
+The host's `map_put(m, k, v)` returns the new map, and the SDK's
+`m.set(k, v)` stores it back into `m`. The lift rendered the host's result
+as the method call, so a statement that stores the updated collection
+stored the call: comet's `gulp` wrote `&vp.set(t, rec)`, which compiles
+(`()` is a `Val`) and writes void where the contract writes its records.
+aqua-rewards stored `&gauges.remove(token)` (the removed entry) and
+`&expired_at.set(..)`. Such a value is now the collection: the receiver,
+when the same call already ran as a statement with nothing written in
+between, or else the call runs as a statement just before, when the value
+is exactly what is stored or returned and the receiver is not read after.
+aqua-rewards' gauge-count check reads `gauges.len()`. The ratchet drops
+232 → 229.
+
+### Fixed — an arm that ends a `()` function keeps what follows the `if` off its path (issue #80)
+
+At a function's top level a wasm `return` emits no statement; the function's
+value is read off the final stack. In a `()` function nothing is, so an
+`if` arm ending in `return` fell through to the code after the `if`, and the
+usual shape `if ok { …; return } panic_with_error!(E)` rendered as a function
+that always panics. That was comet `gulp` and `join_pool`, blend-backstop
+`add_reward`, blend-emitter `queue_swap_backstop`, `cancel_swap_backstop` and
+`swap_backstop`, ybx-claim `initialize` and `set_distribution`, and the
+aqua-amm/aqua-rewards role and voting-share checks. The rest of the block now
+goes in the other arm. It is done when no branch the lift drops lands at the
+`if`'s own end: a branch out to a trap (comet's failed decodes) skips that
+code too. The ratchet holds at 232.
+
+
 ### Fixed — a bare `get(&key)` is not the plain value a getter returns (issue #80)
 
 A storage read without `.unwrap()` is an `Option`. Seven getters returned
