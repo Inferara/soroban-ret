@@ -4180,3 +4180,29 @@ fn a_sorted_pair_is_not_read_unsorted() {
     // The pair's `initialize` runs once: its value is read, not called again.
     assert_eq!(create.matches("invoke_contract").count(), 1, "{create}");
 }
+
+/// aqua-rewards builds its unit `DataKey`s through one helper that picks
+/// the variant's name by a flag: `if flag & 1 { "TotalShares" } else {
+/// "TokenShare" }`, the name written by an inlined symbol builder in either
+/// arm. Every call passes the flag as a constant, but the walk ran both
+/// arms and kept the last name, so every such key read `TokenShare`:
+/// `estimate_working_balance` read its total shares as a `u128` stored
+/// under the share token's address key, and `gauges_claim` tested
+/// `RewardGaugesMap` where it checks its kill switch (issue #73).
+#[test]
+fn a_constant_flag_names_its_key_variant() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm"
+    ))
+    .expect("aqua-rewards should decompile");
+    let shares = r#".get::<_, u128>(&vec![&env, Symbol::new(&env, "TotalShares")])"#;
+    let estimate = body_after(&src, "pub fn estimate_working_balance(");
+    assert!(estimate.contains(shares), "{estimate}");
+    // The share token is an address, and its reads still name it.
+    assert!(!src.contains(r#".get::<_, u128>(&vec![&env, Symbol::new(&env, "TokenShare")])"#));
+    assert!(!src.contains(r#".get::<_, Address>(&vec![&env, Symbol::new(&env, "TotalShares")])"#));
+    let claim = body_after(&src, "pub fn gauges_claim(");
+    let killed = claim.find(r#"Symbol::new(&env, "IsKilledGaugesClaim")"#);
+    let error = claim.find("GaugeError::ClaimKilled");
+    assert!(killed.is_some() && killed < error, "{claim}");
+}

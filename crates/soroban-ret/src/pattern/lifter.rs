@@ -9311,6 +9311,35 @@ impl<'a> LiftContext<'a> {
             .map(|(_, name)| name.clone())
     }
 
+    /// The condition of the `if` ending `pre` is a test of a literal local
+    /// alone: `local.get l` with an optional `eqz`, a compare against a
+    /// constant (`local.get l; i64.const k; i64.eq`) or a mask (`i32.and`).
+    fn literal_condition(&self, pre: &[super::structurize::StructuredBlock]) -> bool {
+        use super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::WasmInstr as W;
+        let ins: Vec<&W> = pre
+            .iter()
+            .rev()
+            .take(3)
+            .map_while(|b| match b {
+                SB::Instruction(w) => Some(w),
+                _ => None,
+            })
+            .collect();
+        let local = match ins.as_slice() {
+            [W::LocalGet(l), ..] => *l,
+            [W::I64Eqz | W::I32Eqz, W::LocalGet(l), ..] => *l,
+            [
+                W::I64Eq | W::I64Ne | W::I32Eq | W::I32Ne | W::I32And | W::I64And,
+                W::I64Const(_) | W::I32Const(_),
+                W::LocalGet(l),
+            ] => *l,
+            _ => return false,
+        };
+        self.func_index
+            .is_some_and(|f| param_always_literal(self.wasm_module, f, local, 0))
+    }
+
     /// Which operand of the unsigned order compare `instr` (at `blocks[i]`) is
     /// the raw `Val` of a `u32` parameter, if one provably is (issue #80 C4).
     ///
@@ -9596,9 +9625,46 @@ impl<'a> LiftContext<'a> {
                     // stored pool where its getter found none). Only with no
                     // other branch in `pre`, `A` or `rest`, so nothing else
                     // needs relabelling.
-                    if let Some(rewritten) = early_exit_value_block(body, block_type) {
+                    // With arms that build symbols, only where the condition
+                    // tests a constant written in the bytecode: a union
+                    // encoder's variant chosen by a literal discriminant (see
+                    // `constant_symbol_arm`). Elsewhere such a block is lifted
+                    // as before: holing its variant would lose the key's
+                    // stored type, and with it the guard on the walk that
+                    // decodes the value read under it (issue #73).
+                    let module = self.wasm_module;
+                    let literal_if = |b: &StructuredBlock| match b {
+                        StructuredBlock::Block { body: nb, .. } => match nb.split_last() {
+                            Some((StructuredBlock::IfElse { then_body, .. }, pre))
+                                if self.literal_condition(pre) =>
+                            {
+                                Some(then_body.as_ptr() as usize)
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    // The marked `if` is found once: its `then_body` keeps its
+                    // address when the block moves (PR #148 review).
+                    let rewrite = early_exit_value_block(body, block_type, &|_| false)
+                        .map(|b| (b, None))
+                        .or_else(|| {
+                            let b = early_exit_value_block(body, block_type, &|t| {
+                                is_symbol_builder(module, t)
+                            })?;
+                            let at = literal_if(&b)?;
+                            cov_mark::hit!(literal_symbol_value_block_made_if_else);
+                            Some((b, Some(at)))
+                        });
+                    if let Some((rewritten, marked)) = rewrite {
                         cov_mark::hit!(value_block_early_exit_made_if_else);
+                        if let Some(at) = marked {
+                            LITERAL_COND_IFS.with(|t| t.borrow_mut().insert(at));
+                        }
                         self.lift_structured(std::slice::from_ref(&rewritten));
+                        if let Some(at) = marked {
+                            LITERAL_COND_IFS.with(|t| t.borrow_mut().remove(&at));
+                        }
                         i += 1;
                         continue;
                     }
@@ -10545,6 +10611,8 @@ impl<'a> LiftContext<'a> {
                 } => {
                     // Pop condition from stack
                     let cond_val = self.stack.pop().unwrap_or(StackVal::Unknown);
+                    let literal_cond = LITERAL_COND_IFS
+                        .with(|t| t.borrow().contains(&(then_body.as_ptr() as usize)));
 
                     // A standalone guard (issue #74, see `EXACT_GUARD`) whose
                     // condition the lift cannot read is left out, as it was
@@ -10848,6 +10916,11 @@ impl<'a> LiftContext<'a> {
                                 let v = if !sure {
                                     cov_mark::hit!(uncertain_arm_slot_join_unknown);
                                     StackVal::Unknown
+                                } else if literal_cond
+                                    && let Some(v) = constant_symbol_arm(&cond_val, tv, &ev)
+                                {
+                                    cov_mark::hit!(constant_if_slot_join_takes_arm);
+                                    v
                                 } else if is_entry_condition(&cond_val) {
                                     cov_mark::hit!(divergent_slot_join_selected);
                                     StackVal::Select {
@@ -11003,7 +11076,15 @@ impl<'a> LiftContext<'a> {
                         let joined = match (arm_value(&then_ctx.stack), arm_value(&else_ctx.stack))
                         {
                             (Some(t), Some(e)) if !then_terminates && !else_terminates => {
-                                self.join_if_result_values(&t, &e)
+                                match constant_symbol_arm(&cond_val, &t, &e)
+                                    .filter(|_| literal_cond)
+                                {
+                                    Some(v) => {
+                                        cov_mark::hit!(constant_if_result_takes_arm);
+                                        Some(v)
+                                    }
+                                    None => self.join_if_result_values(&t, &e),
+                                }
                             }
                             _ => None,
                         };
@@ -18139,6 +18220,10 @@ thread_local! {
     /// the address of their `then_body` (see [`niche_proof_arms`]).
     static NICHE_PROOF_ARMS: RefCell<HashMap<usize, (u32, i32)>> =
         RefCell::new(HashMap::new());
+    /// The `if`s, by the address of their `then_body`, whose condition tests
+    /// a constant written in the bytecode (see `literal_condition`).
+    static LITERAL_COND_IFS: RefCell<std::collections::HashSet<usize>> =
+        RefCell::new(std::collections::HashSet::new());
     /// How many `call`s have been lifted, host and local alike: anything
     /// that can change storage is one. See [`StackVal::Niche`].
     static CALLS_LIFTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -30087,10 +30172,12 @@ fn drop_unreachable_fail_tails(
 /// with no `t` (soroswap's `sort_tokens` helper writes the sorted pair one
 /// way in `A` and the other in `rest`). `None` unless that `if` is the only
 /// branch in the block: `pre`, `A` and `rest` branch nowhere, and the `if`
-/// has no `else`.
+/// has no `else`, and `A` and `rest` call nothing but functions `call_ok`
+/// accepts.
 fn early_exit_value_block(
     body: &[super::structurize::StructuredBlock],
     block_type: &crate::wasm::ir::BlockType,
+    call_ok: &dyn Fn(u32) -> bool,
 ) -> Option<super::structurize::StructuredBlock> {
     use super::structurize::StructuredBlock as SB;
     use crate::wasm::ir::{BlockType, WasmInstr};
@@ -30119,8 +30206,8 @@ fn early_exit_value_block(
         || branch_escapes(pre, 0)
         || branch_escapes(arm, 0)
         || branch_escapes(rest, 0)
-        || !calls_nothing(arm)
-        || !calls_nothing(rest)
+        || !calls_only(arm, call_ok)
+        || !calls_only(rest, call_ok)
     {
         return None;
     }
@@ -30136,20 +30223,135 @@ fn early_exit_value_block(
     })
 }
 
-/// True when nothing in `blocks`, at any depth, is a call.
-fn calls_nothing(blocks: &[super::structurize::StructuredBlock]) -> bool {
+/// True when every call in `blocks`, at any depth, is a direct call that
+/// `ok` accepts.
+fn calls_only(blocks: &[super::structurize::StructuredBlock], ok: &dyn Fn(u32) -> bool) -> bool {
     use super::structurize::StructuredBlock as SB;
     use crate::wasm::ir::WasmInstr;
     blocks.iter().all(|b| match b {
-        SB::Instruction(WasmInstr::Call(_) | WasmInstr::CallIndirect { .. }) => false,
-        SB::Block { body, .. } | SB::Loop { body, .. } => calls_nothing(body),
+        SB::Instruction(WasmInstr::Call(t)) => ok(*t),
+        SB::Instruction(WasmInstr::CallIndirect { .. }) => false,
+        SB::Block { body, .. } | SB::Loop { body, .. } => calls_only(body, ok),
         SB::IfElse {
             then_body,
             else_body,
             ..
-        } => calls_nothing(then_body) && calls_nothing(else_body),
+        } => calls_only(then_body, ok) && calls_only(else_body, ok),
         _ => true,
     })
+}
+
+/// Parameter `param` of local function `func` holds a constant written in
+/// the bytecode wherever `func` is called: the function is not exported,
+/// never writes the parameter's local, is called at least once, and at every
+/// direct call the argument is pushed by `i32.const`/`i64.const`, or by
+/// `local.get` of a parameter of the caller that is itself such a parameter
+/// (at most [`MAX_INLINE_CALL_DEPTH`] callers up).
+///
+/// Every call then lifts with the constant its own bytecode passes, so a
+/// choice made on the parameter is made the same way at every site: the
+/// reads and the writes of a union key built from it all name the variant
+/// their bytecode names, or none of them do (issue #73). A constant the walk
+/// left in a local is not one: soroban-domains' key getter passes a
+/// discriminant its decoder's arms set one after another.
+fn param_always_literal(module: &WasmModule, func: u32, param: u32, depth: u32) -> bool {
+    param_always_literal_in(module, func, param, depth, &mut HashMap::new())
+}
+
+/// [`param_always_literal`], each `(function, parameter, depth)` proven at
+/// most once: callers shared by many forwarding calls are not searched again
+/// (PR #148 review).
+fn param_always_literal_in(
+    module: &WasmModule,
+    func: u32,
+    param: u32,
+    depth: u32,
+    memo: &mut HashMap<(u32, u32, u32), bool>,
+) -> bool {
+    if let Some(&known) = memo.get(&(func, param, depth)) {
+        return known;
+    }
+    let proven = param_always_literal_uncached(module, func, param, depth, memo);
+    memo.insert((func, param, depth), proven);
+    proven
+}
+
+fn param_always_literal_uncached(
+    module: &WasmModule,
+    func: u32,
+    param: u32,
+    depth: u32,
+    memo: &mut HashMap<(u32, u32, u32), bool>,
+) -> bool {
+    use crate::wasm::ir::WasmInstr as W;
+    if depth > MAX_INLINE_CALL_DEPTH
+        || func < module.num_imported_functions
+        || module
+            .exports
+            .functions
+            .iter()
+            .any(|e| e.func_index == func)
+    {
+        return false;
+    }
+    let (Some(ft), Some(f)) = (module.get_func_type(func), module.get_function(func)) else {
+        return false;
+    };
+    let n = ft.params.len();
+    if param as usize >= n
+        || f.body
+            .iter()
+            .any(|i| matches!(i, W::LocalSet(l) | W::LocalTee(l) if *l == param))
+    {
+        return false;
+    }
+    let mut calls = 0;
+    for (ci, caller) in module.functions.iter().enumerate() {
+        let caller_idx = ci as u32 + module.num_imported_functions;
+        for (j, ins) in caller.body.iter().enumerate() {
+            if !matches!(ins, W::Call(t) if *t == func) {
+                continue;
+            }
+            calls += 1;
+            // The last `n - param` instructions before the call push the
+            // arguments from `param` on, one instruction each.
+            let back = n - param as usize;
+            let Some(pushes) = j.checked_sub(back).map(|s| &caller.body[s..j]) else {
+                return false;
+            };
+            if !pushes
+                .iter()
+                .all(|i| matches!(i, W::LocalGet(_) | W::I32Const(_) | W::I64Const(_)))
+            {
+                return false;
+            }
+            let literal = match pushes[0] {
+                W::I32Const(_) | W::I64Const(_) => true,
+                W::LocalGet(l) => param_always_literal_in(module, caller_idx, l, depth + 1, memo),
+                _ => false,
+            };
+            if !literal {
+                return false;
+            }
+        }
+    }
+    calls > 0
+}
+
+/// A local function that builds a `Symbol` from static `(ptr, len)` bytes:
+/// `(ptr, len) -> Symbol`, or `(out, ptr, len)` writing the result to `out`
+/// ([`is_symbol_from_lm_builder`]). Either reaches the SDK's symbol encoder
+/// (see [`func_reaches_symbol_encoder`]).
+fn is_symbol_builder(module: &WasmModule, func_idx: u32) -> bool {
+    use crate::wasm::ir::WasmType;
+    if func_idx < module.num_imported_functions {
+        return false;
+    }
+    module.get_func_type(func_idx).is_some_and(|ft| {
+        ft.params.as_slice() == [WasmType::I32, WasmType::I32]
+            && ft.results.as_slice() == [WasmType::I64]
+    }) && func_reaches_symbol_encoder(module, func_idx, 0)
+        || is_symbol_from_lm_builder(module, func_idx)
 }
 
 /// As [`branch_escapes`], except a `br_if` that is the trap on a failed
@@ -33226,6 +33428,31 @@ fn fold_select(
     fold_limb_select(cond, then_val, else_val)
 }
 
+/// The value after `if c { t } else { e }` where `c` is a constant and both
+/// arms are symbols: the arm `c` takes. This is a union encoder's variant
+/// name chosen by a constant discriminant (issue #73: soroban-domains'
+/// `RecordKeys::Record(node)` read as `SubRecord(node)`, the arm walked
+/// last). The optimizer keeps only that arm's code too. Only symbols: an
+/// integer arm may be a raw `Val` encoding (`10` is `0u128` as a small
+/// value), which reads as a different number.
+fn constant_symbol_arm(c: &StackVal, t: &StackVal, e: &StackVal) -> Option<StackVal> {
+    let symbol = |v: &StackVal| matches!(v, StackVal::HostCallResult(x) if matches!(**x, SorobanExpr::SymbolLiteral(_)));
+    if !symbol(t) || !symbol(e) {
+        return None;
+    }
+    Some(if known_truth(c)? { t } else { e }.clone())
+}
+
+/// Truth of a constant condition: an integer literal (any nonzero value
+/// holds) or a comparison of two constants ([`const_truth`]).
+fn known_truth(cond: &StackVal) -> Option<bool> {
+    match cond {
+        StackVal::I32(n) => Some(*n != 0),
+        StackVal::I64(n) => Some(*n != 0),
+        _ => const_truth(cond),
+    }
+}
+
 /// Truth of a condition both operands of which are constants of one width.
 fn const_truth(cond: &StackVal) -> Option<bool> {
     let signed = |v: &StackVal| match v {
@@ -35181,23 +35408,23 @@ mod tests {
         let SB::Block { body, block_type } = block(rest.clone()) else {
             unreachable!()
         };
-        assert!(early_exit_value_block(&body, &block_type).is_some());
+        assert!(early_exit_value_block(&body, &block_type, &|_| false).is_some());
         let mut calling = rest;
         calling.insert(0, SB::Instruction(WI::Call(0)));
         let SB::Block { body, block_type } = block(calling) else {
             unreachable!()
         };
-        assert!(early_exit_value_block(&body, &block_type).is_none());
+        assert!(early_exit_value_block(&body, &block_type, &|_| false).is_none());
         // A block with no value is left early the same way.
         let SB::Block { body, .. } = block(vec![SB::Instruction(WI::Nop)]) else {
             unreachable!()
         };
-        assert!(early_exit_value_block(&body, &BlockType::Empty).is_some());
+        assert!(early_exit_value_block(&body, &BlockType::Empty, &|_| false).is_some());
         // Nothing runs after the `if` in it: nothing to move into an `else`.
         let SB::Block { body, .. } = block(vec![]) else {
             unreachable!()
         };
-        assert!(early_exit_value_block(&body, &BlockType::Empty).is_none());
+        assert!(early_exit_value_block(&body, &BlockType::Empty, &|_| false).is_none());
     }
 
     /// Inside a loop body's `if` arm, `br 1` returns to the loop header: a
@@ -39574,6 +39801,77 @@ mod tests {
                 true
             )),
             "constant +1 with Eqz carry rebuilds q + 1"
+        );
+    }
+
+    /// A parameter is a bytecode constant only where every call passes one,
+    /// directly or through a caller's own such parameter (issue #73).
+    #[test]
+    fn a_parameter_is_literal_only_where_every_call_passes_one() {
+        let wasm = wat::parse_str(
+            r#"(module
+                (func $enc (param i32 i32) (result i32) local.get 0)
+                (func $fwd (param i32) (result i32)
+                    local.get 0 i32.const 7 call $enc)
+                (func $a (export "a") (result i32)
+                    i32.const 1 i32.const 2 call $enc drop
+                    i32.const 0 call $fwd)
+                (func $mixed (param i32 i32) (result i32) local.get 0)
+                (func $b (export "b") (param i32) (result i32)
+                    i32.const 1 i32.const 0 call $mixed drop
+                    local.get 0 i32.const 0 call $mixed)
+                (func $written (param i32) (result i32)
+                    i32.const 3 local.set 0 local.get 0)
+                (func $c (export "c") (result i32) i32.const 1 call $written)
+                (func $uncalled (param i32) (result i32) local.get 0)
+                (func $computed (param i32 i32) (result i32) local.get 0)
+                (func $d (export "d") (result i32)
+                    i32.const 1 i32.const 2 i32.add i32.const 0 call $computed))
+            "#,
+        )
+        .expect("wat parses");
+        let m = crate::wasm::WasmModule::parse(&wasm).expect("module parses");
+        // Directly from `i32.const`, and through `$fwd`'s literal parameter.
+        assert!(param_always_literal(&m, 0, 0, 0));
+        assert!(param_always_literal(&m, 1, 0, 0));
+        assert!(param_always_literal(&m, 0, 1, 0));
+        // One call passes the export's own argument.
+        assert!(!param_always_literal(&m, 3, 0, 0));
+        assert!(param_always_literal(&m, 3, 1, 0));
+        // An export's parameter, a parameter the callee overwrites, one with
+        // no call, and an argument computed by more than one instruction.
+        assert!(!param_always_literal(&m, 4, 0, 0));
+        assert!(!param_always_literal(&m, 5, 0, 0));
+        assert!(!param_always_literal(&m, 7, 0, 0));
+        assert!(!param_always_literal(&m, 8, 0, 0));
+        assert!(param_always_literal(&m, 8, 1, 0));
+    }
+
+    /// A constant condition picks between two symbol arms; anything else
+    /// (an unknown condition, an integer arm that may be a raw `Val`) does
+    /// not.
+    #[test]
+    fn a_constant_condition_takes_its_symbol_arm() {
+        let sym =
+            |s: &str| StackVal::HostCallResult(Box::new(SorobanExpr::SymbolLiteral(s.to_string())));
+        let (t, e) = (sym("TotalShares"), sym("TokenShare"));
+        assert_eq!(
+            constant_symbol_arm(&StackVal::I32(1), &t, &e),
+            Some(t.clone())
+        );
+        assert_eq!(
+            constant_symbol_arm(&StackVal::I32(0), &t, &e),
+            Some(e.clone())
+        );
+        let zero = StackVal::Eqz(Box::new(StackVal::I64(0)));
+        assert_eq!(constant_symbol_arm(&zero, &t, &e), Some(t.clone()));
+        assert_eq!(
+            constant_symbol_arm(&StackVal::Param("f".into()), &t, &e),
+            None
+        );
+        assert_eq!(
+            constant_symbol_arm(&StackVal::I32(1), &StackVal::I64(10), &e),
+            None
         );
     }
 
