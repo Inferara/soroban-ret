@@ -14014,6 +14014,24 @@ impl<'a> LiftContext<'a> {
                             }
                         } else {
                             self.memory_stores = body_ctx.memory_stores;
+                            // After `if !c { body }` a local the body wrote
+                            // holds the body's value or, where `c` left the
+                            // block, its value from before: either one, so
+                            // neither is known. Keeping the value from before
+                            // read lightecho's decoded element as the status
+                            // its iterator returned (issue #149). Only a body
+                            // that always leaves the loop with no other branch
+                            // to this block's end leaves the old value sure.
+                            let only_exit_path = !loop_stmts_reach_end(&then_stmts)
+                                && !branch_targets_depth(post, 0);
+                            if !only_exit_path {
+                                for (i, local) in self.locals.iter_mut().enumerate() {
+                                    if body_ctx.locals.get(i).is_some_and(|v| v != local) {
+                                        cov_mark::hit!(loop_block_guarded_write_unknown);
+                                        *local = StackVal::Unknown;
+                                    }
+                                }
+                            }
                             let condition = stack_val_to_expr(
                                 &cond_val,
                                 self.params,

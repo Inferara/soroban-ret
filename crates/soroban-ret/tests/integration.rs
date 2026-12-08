@@ -4786,6 +4786,28 @@ fn arb_bot_init_refuses_a_second_call() {
     );
 }
 
+/// band's `relay` reads each rate inside a loop body guarded by a
+/// `block` + `br_if`. The body wrote the local the rate is read from, and
+/// after the guard the lift kept the local's value from before the body:
+/// the value on the path where the guard left the block. That is one of two
+/// values, so neither is known (issue #80, found under #149, where
+/// lightecho's decoded element read as its iterator's status the same way).
+#[test]
+fn a_loop_block_guard_leaves_body_writes_unknown() {
+    cov_mark::check!(loop_block_guarded_write_unknown);
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/band-protocol-CCQXWMZV.wasm");
+    let src = decompile(wasm).expect("decompile band");
+    let flat = squashed(&src);
+    assert!(
+        !flat.contains("rate: symbol_rates.get_unchecked("),
+        "the rate is not the stale pre-body read:\n{src}"
+    );
+    assert!(
+        flat.contains("rate: todo!(\"unknown value\")"),
+        "the rate is a hole:\n{src}"
+    );
+}
+
 /// soroswap's `create_pair` keeps the pair's salt, its wasm hash and the
 /// deployed address in one wasm local that an earlier `if` merges. Every
 /// write after the merge was skipped, so the deploy took the merged key as

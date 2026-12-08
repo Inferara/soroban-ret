@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a loop body's guarded block leaves the locals it wrote unknown (issue #80)
+
+- Inside a loop, a `block` whose `br_if` tests a real condition lifts as
+  `if !c { body }`. The locals the body wrote were then dropped: after the
+  `if`, each read as its value from before the body, which is its value
+  only on the path where `c` left the block. Such a local is now unknown,
+  unless the body always leaves the loop and nothing else in it branches to
+  the block's end.
+- band's `relay` read each rate that way: the whole `(Symbol, u64)` tuple
+  where the `u64` rate goes, and a pair read before its key was written.
+  They are holes now, and two loop exits that had folded to an
+  unconditional `break` are `if todo!() { break }`.
+- Found under #149: lightecho's iterator `next()` leaves its status and
+  its element in one local this way, so the element read as the status.
+
+Corpus errors 195 → 190 (band 13 → 8, the five wrong reads). Restoration
+86.2 → 86.1 (band 80.8 → 80.2). Equivalence unchanged (0 divergences, 2061
+holes).
+
 ### Fixed — a condition comparing two constants is a hole (issue #80)
 
 - 131 conditions in aqua-amm, aqua-rewards and soroban-domains compared

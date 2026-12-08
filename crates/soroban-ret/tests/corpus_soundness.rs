@@ -772,7 +772,12 @@ use std::process::Command;
 /// `reward_gauges_map` now sits behind `if todo!()`, which rustc does not
 /// borrow-check. The 131 conditions (`if 0 != 5`) decided each branch with
 /// no `todo!()` showing.
-const ERROR_CEILING: u32 = 195;
+/// → 190 (issue #80: a loop body's `block` + `br_if` guard leaves the
+/// locals the body wrote unknown, −5). After the guard the lift read each
+/// local at its value from before the body: band's `relay` stored the whole
+/// `(Symbol, u64)` rate tuple where its `u64` rate goes (E0308 ×5). Those
+/// reads are holes now.
+const ERROR_CEILING: u32 = 190;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
