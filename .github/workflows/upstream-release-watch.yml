@@ -1,0 +1,50 @@
+name: Upstream release watch
+
+# Notices new soroban-rs releases (soroban-spec, soroban-meta, soroban-sdk,
+# soroban-env-host) instead of leaving them to be discovered. Dependabot (see
+# .github/dependabot.yml) raises PRs for the cargo requirements it can bump;
+# this job also covers what it skips: pre-releases, and crates such as
+# soroban-env-host that are only locked transitively. It keeps ONE open issue,
+# labelled `upstream-release`, updated in place while a newer release exists
+# and closed once Cargo.lock catches up. Tracker: issue #75.
+
+on:
+  schedule:
+    # Mondays 06:00 UTC.
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: upstream-release-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    name: Compare pinned soroban crates with crates.io
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compare with crates.io
+        id: check
+        run: |
+          set +e
+          python3 scripts/check-upstream-soroban.py --body-file "$RUNNER_TEMP/body.md"
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/body.md"
+          case "$status" in
+            0)  echo "newer=false" >> "$GITHUB_OUTPUT" ;;
+            10) echo "newer=true" >> "$GITHUB_OUTPUT" ;;
+            *)  echo "check failed with status $status" >&2; exit "$status" ;;
+          esac
+
+      - name: Open, update or close the tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEWER: ${{ steps.check.outputs.newer }}
+        run: bash scripts/upstream-release-issue.sh "$NEWER" "$RUNNER_TEMP/body.md"
