@@ -761,7 +761,13 @@ use std::process::Command;
 /// `Option` though `b` is only used as the value. With the `Option` error
 /// gone, the `u32` loop length was seen assigned a `Val` field of the
 /// tuple: one wasm local's two uses under one name, now a hole.
-const ERROR_CEILING: u32 = 227;
+/// → 196 (issue #80: a host call written into a local that an `if` merges
+/// is assigned to it, −31). The lift skipped every later write to such a
+/// local, so reads after it saw the value from before the merge: aqua-
+/// rewards' `expired_at` vectors read as stale host copies (63 → 35),
+/// soroswap's `create_pair` deployed twice with the token pair as salt
+/// (13 → 10).
+const ERROR_CEILING: u32 = 196;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

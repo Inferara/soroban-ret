@@ -6022,6 +6022,7 @@ impl<'a> LiftContext<'a> {
                 // (udt::add's `a + b`), so let it write through.
                 if self.phi_protected_locals.contains(idx) && !stack_val_references_letbinding(&val)
                 {
+                    self.assign_fresh_call_to_merged_local(*idx, &val);
                     return;
                 }
                 // Loop-carried locals: emit `var_idx = <value>` so the loop body
@@ -6092,6 +6093,12 @@ impl<'a> LiftContext<'a> {
                         .map(stack_val_references_letbinding)
                         .unwrap_or(false)
                 {
+                    let val = self.stack.last().cloned().unwrap_or(StackVal::Unknown);
+                    if self.assign_fresh_call_to_merged_local(*idx, &val)
+                        && let Some(top) = self.stack.last_mut()
+                    {
+                        *top = StackVal::LetBinding(*idx);
+                    }
                     return;
                 }
                 // Loop-carried locals: emit `var_idx = <value>` and keep the
@@ -9560,6 +9567,67 @@ impl<'a> LiftContext<'a> {
     /// directions it reports, `v & MASK` compares exactly as `v` does (the
     /// answer is decided by the high half), and the mark is what lets the
     /// render read the compare in the `u32` domain.
+    /// A write to a merged local (see `phi_protected_locals`) is skipped:
+    /// the code after a merge recomputes the arms' values, and the last
+    /// arm's would overwrite the merge. A host call that just ran as its own
+    /// statement recomputes nothing: its result is the local's new value.
+    /// Skipped, every later read saw the merge instead (issue #80: soroswap's
+    /// `create_pair` deployed with the key's slot as its salt, then ran the
+    /// deploy again at each use of the address it returned). The statement
+    /// becomes `var_N = call;` and reads of the local read `var_N`. Returns
+    /// whether it did.
+    fn assign_fresh_call_to_merged_local(&mut self, idx: u32, val: &StackVal) -> bool {
+        let StackVal::HostCallResult(expr) = val else {
+            return false;
+        };
+        if matches!(**expr, SorobanExpr::SymbolLiteral(_)) {
+            return false;
+        }
+        // A call whose statement is not the last one (it ran inside an
+        // inlined helper, blend-backstop's ledger timestamp) cannot be
+        // named here without running it again. The local's new value is
+        // still not the merge's: later reads of it are holes.
+        if !matches!(self.stmts.last(), Some(SorobanStmt::Expr(e)) if e == &**expr) {
+            cov_mark::hit!(merged_local_takes_unnamed_call);
+            if let Some(local) = self.locals.get_mut(idx as usize) {
+                *local = StackVal::Unknown;
+            }
+            return false;
+        }
+        cov_mark::hit!(merged_local_takes_fresh_call);
+        // Whatever still reads `var_N` read its value before this write: a
+        // local copied from it (soroswap's wasm hash, read into the slot
+        // the salt now takes), a tag test of it, a stored copy. After the
+        // write the name means the new value, so those are holes (the call
+        // itself, on the stack of a `local.tee`, is set by the caller).
+        let stale = |v: &StackVal| stack_val_mentions_binding(v, idx);
+        for (j, local) in self.locals.iter_mut().enumerate() {
+            if j != idx as usize && stale(local) {
+                cov_mark::hit!(merged_local_alias_made_unknown);
+                *local = StackVal::Unknown;
+            }
+        }
+        let n = self.stack.len();
+        for (k, v) in self.stack.iter_mut().enumerate() {
+            if stale(v) && !(k + 1 == n && v == val) {
+                *v = StackVal::Unknown;
+            }
+        }
+        for v in self.frame_slots.borrow_mut().values_mut() {
+            if stale(v) {
+                *v = StackVal::Unknown;
+            }
+        }
+        *self.stmts.last_mut().unwrap() = SorobanStmt::Assign {
+            target: format!("var_{idx}"),
+            value: (**expr).clone(),
+        };
+        if let Some(local) = self.locals.get_mut(idx as usize) {
+            *local = StackVal::LetBinding(idx);
+        }
+        true
+    }
+
     fn pop_order_operands(&mut self) -> (StackVal, StackVal) {
         let b = self.stack.pop().unwrap_or(StackVal::Unknown);
         let a = self.stack.pop().unwrap_or(StackVal::Unknown);

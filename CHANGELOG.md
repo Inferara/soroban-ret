@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a call written into a merged local is the local's new value (issue #80)
+
+- After an `if` or `match` merges a local's values, the lift skipped every
+  later write to it, so reads after the write saw the value from before.
+  A host call whose result goes straight into such a local now assigns it
+  (`var = call(..)`), and copies that still name the old value become
+  holes.
+- soroswap's `create_pair` deployed the pair twice, the second time with
+  the token pair as the salt. It now deploys once, with the `sha256` salt,
+  and the `TotalPairs` increment is recovered. The deployed wasm hash is a
+  hole: its read is not recovered yet.
+- aqua-rewards' `expired_at` vectors are built with `Vec::new` and
+  `push_back` again, where they read as stale copies of other host values.
+  blend-backstop's stale timestamp comparison, soroban-domains' `SaleOffer`
+  built from the wrong fields, and a soroswap comparison of a vector
+  against `16` are holes now.
+- A call written into such a local whose result was not just emitted
+  leaves the local unknown, not stale.
+
+Corpus errors 227 → 196 (aqua-rewards 63 → 35, soroswap 13 → 10).
+Equivalence holds at 0 divergences and the hole count does not rise.
+Restoration 86.3, unchanged.
+
 ### Fixed — arb-bot compiles; its `init` refuses a second call (issues #73, #80)
 
 - A read copied into another binding (`let b = a;`) was kept as the
