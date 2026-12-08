@@ -736,7 +736,7 @@ use std::process::Command;
 /// second time inside their own result tests; those copies are holes. The
 /// soroswap pairs no longer read unsorted (their tokens are holes), with no
 /// change in either contract's count.
-const ERROR_CEILING: u32 = 263;
+const ERROR_CEILING: u32 = 235;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

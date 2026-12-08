@@ -7,6 +7,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — an event with one symbol topic publishes a one-element tuple (issue #73)
+
+The host takes an event's topics as a `Vec`. A contract that publishes one
+symbol topic builds that `Vec` from the symbol alone, and the lift folds the
+one-element vector to the symbol. Rendered as
+`env.events().publish(Symbol::new(&env, "kill_claim"), ())`, the symbol is
+no `Topics`: 17 hard errors in aqua-rewards and aqua-amm. A lone symbol topic
+now renders as the one-element tuple `(sym,)`. The ratchet falls from 250 to
+235. Two errors the type errors had hidden now show: a `() == i32` in
+aqua-amm and a map written through an immutable binding in aqua-rewards.
+
+### Fixed — a tuple's element read by a constant index is its field (issue #73)
+
+A tuple is a `Vec` of its elements to the host, and the SDK reads field `N`
+as `vec_get(t, N)`. Lifted, that rendered as `t.get_unchecked(N)`, which
+no Rust tuple has: 17 hard errors across aqua-amm's swap chains, aqua-rewards'
+reward config, arb-bot's calls, band's symbol rates and blend-emitter's list.
+Where the receiver is known to be a tuple (a parameter, the element of a
+`Vec` parameter, a tuple's field, or a `let` bound to one) and `N` is a
+constant within it, the read is now `t.N`. The ratchet falls from 261 to
+250. band's three reads now show what the lift compares them with (a
+`Symbol` against `0`), errors the missing method had hidden.
+
+
+### Fixed — a `Result` whose `Err` arm the lift loses is not read as `Ok` (issue #80)
+
+soroswap's library math (`quote`, `get_amount_out`, `get_amount_in`) and the
+router's copies of it return a validation error as well as a value:
+`InsufficientAmount` for `amount_a <= 0`, `InsufficientLiquidity` for an
+empty reserve, and so on. All six rendered as just the formula, for example
+`Ok(amount_a * reserve_b / reserve_a)`, with no `todo!()` anywhere. The
+helper writes its `Result` through an output pointer and the SDK's
+`Result<i128, E>` `IntoVal` encodes it. The walk dropped the encoder's `Err`
+branch, and the husk drop after the checked i128 helper seeded the
+discriminant as `Ok`. The encoder is now a known SDK shape: it is the `Ok`
+value only under a proven `0` discriminant, and otherwise unknown. The seed
+is gone. The six functions are holes until the out-pointer join (#149) can
+recover their guards. soroswap's restoration falls from 79.1% to 49.1%
+(overall 87.9% to 86.7%): the formulas were being scored as restored.
+
+### Fixed — a `Result` of a tuple returns a tuple (issue #73)
+
+A contract returns a tuple as a `Vec` of its elements, and the decompiler
+already renders that `Vec` as a tuple where the function returns one. It did
+not where the function returns a `Result` whose ok value is a tuple:
+soroswap's `remove_liquidity` and `sort_tokens` rendered
+`Ok(vec![&env, a, b])` under `Result<(i128, i128), _>` and
+`Result<(Address, Address), _>`, two hard errors. They now render
+`Ok((a, b))`.
+
 ### Fixed — a key variant chosen by a constant flag is the one the bytecode names (issue #73)
 
 aqua-rewards builds its unit `DataKey`s through one helper that picks the
