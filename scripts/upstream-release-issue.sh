@@ -37,7 +37,14 @@ ensure_label() {
 ensure_label "$LABEL" "A newer upstream soroban-rs release than the pinned one exists"
 ensure_label dependencies "Pull requests that update a dependency file"
 
-existing="$(gh issue list --state open --label "$LABEL" --limit 1 --json number --jq '.[0].number // empty')"
+# Oldest first. Should more than one be open (say, from before the workflow
+# serialised its runs), the oldest is kept and the rest are closed.
+open_issues="$(gh issue list --state open --label "$LABEL" --limit 100 --json number --jq 'sort_by(.number) | .[].number')"
+existing="$(head -n 1 <<<"$open_issues")"
+for dup in $(tail -n +2 <<<"$open_issues"); do
+    echo "Closing duplicate issue #$dup"
+    run gh issue close "$dup" --comment "Duplicate of #$existing. Closed by the upstream release watch."
+done
 
 if [ "$NEWER" = "true" ]; then
     if [ -n "$existing" ]; then

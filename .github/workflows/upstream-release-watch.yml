@@ -24,6 +24,7 @@ on:
 permissions:
   contents: read
 
+# PR test runs are grouped per branch; the `watch` job has its own group below.
 concurrency:
   group: upstream-release-watch-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: false
@@ -44,6 +45,11 @@ jobs:
     needs: test
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    # One group across events and branches: a scheduled and a manual run that
+    # both find no open issue would otherwise each open one.
+    concurrency:
+      group: upstream-release-watch-issue
+      cancel-in-progress: false
     permissions:
       contents: read
       issues: write
