@@ -6123,14 +6123,40 @@ fn replace_redefining_let_read(
 ) {
     if let Some(SorobanStmt::Let { value, .. }) = stmts.get_mut(at) {
         let with = dropped.clone().unwrap_or(SorobanExpr::UnknownVal);
-        let mut replaced = false;
-        while substitute_local_in_expr(value, idx, &with) {
-            replaced = true;
-        }
+        // Every read, however deeply wrapped (`Some(..)`, `..?`, a fold's
+        // seed): one left behind would name whatever else codegen calls
+        // the local (PR #167 review).
+        let hit = std::cell::Cell::new(false);
+        *value = replace_local_reads(
+            std::mem::replace(value, SorobanExpr::UnknownVal),
+            idx,
+            &with,
+            &hit,
+        );
+        let replaced = hit.get();
         if replaced && dropped.is_some() {
             cov_mark::hit!(redefining_let_read_of_param_value_inlined);
         } else if replaced {
             cov_mark::hit!(redefining_let_read_of_dead_binding_holed);
+        }
+    }
+}
+
+/// `e` with every read of local `idx` replaced by `with`; `hit` records
+/// whether there was one.
+fn replace_local_reads(
+    e: SorobanExpr,
+    idx: u32,
+    with: &SorobanExpr,
+    hit: &std::cell::Cell<bool>,
+) -> SorobanExpr {
+    match e {
+        SorobanExpr::Local(i) if i == idx => {
+            hit.set(true);
+            with.clone()
+        }
+        other => {
+            crate::ir::correctness::map_subexprs(other, &|x| replace_local_reads(x, idx, with, hit))
         }
     }
 }
@@ -9073,12 +9099,9 @@ fn stmt_refs_local(stmt: &SorobanStmt, idx: u32) -> bool {
 mod tests {
     use super::*;
 
-    /// `let v = q.current + 1; let v = Quota { current: v, .. }; set(k, v)`:
-    /// the second `let` reads the first. Where the first is dropped as dead,
-    /// that read is a hole (issue #80, fxdao-oracle's quota increment).
-    #[test]
-    fn a_let_read_by_the_let_that_shadows_it_is_a_hole() {
-        cov_mark::check!(redefining_let_read_of_dead_binding_holed);
+    /// The shape of fxdao-oracle's `set_quota`: a dead `let var_2` before a
+    /// `let var_2` whose value reads it, as `wrap(var_2)`.
+    fn shadowing_let_body(wrap: impl Fn(SorobanExpr) -> SorobanExpr) -> Vec<SorobanStmt> {
         let key = || SorobanExpr::EnumConstruct {
             type_name: "K".into(),
             variant: "Quota".into(),
@@ -9130,7 +9153,7 @@ mod tests {
                 value: SorobanExpr::StructConstruct {
                     type_name: "Q".into(),
                     fields: vec![
-                        ("current".into(), SorobanExpr::Local(2)),
+                        ("current".into(), wrap(SorobanExpr::Local(2))),
                         ("exp".into(), field("exp")),
                     ],
                 },
@@ -9141,11 +9164,34 @@ mod tests {
                 value: Box::new(SorobanExpr::Local(2)),
             }),
         ];
-        let out = format!("{:?}", optimize_stmts(body));
+        body
+    }
+
+    /// `let v = q.current + 1; let v = Quota { current: v, .. }; set(k, v)`:
+    /// the second `let` reads the first. Where the first is dropped as dead,
+    /// that read is a hole (issue #80, fxdao-oracle's quota increment).
+    #[test]
+    fn a_let_read_by_the_let_that_shadows_it_is_a_hole() {
+        cov_mark::check!(redefining_let_read_of_dead_binding_holed);
+        let out = format!("{:?}", optimize_stmts(shadowing_let_body(|e| e)));
         // `current` is a hole, not a dangling `Local(2)` that codegen would
         // name after another binding.
         assert!(!out.contains("(\"current\", Local(2))"), "{out}");
         assert!(out.contains("(\"current\", UnknownVal)"), "{out}");
+    }
+
+    /// A read wrapped in another expression is a read too (PR #167 review).
+    #[test]
+    fn a_wrapped_read_by_the_let_that_shadows_it_is_a_hole() {
+        for wrap in [
+            (|e| SorobanExpr::Some(Box::new(e))) as fn(SorobanExpr) -> SorobanExpr,
+            |e| SorobanExpr::Try(Box::new(e)),
+            |e| SorobanExpr::SretResult(Box::new(e)),
+        ] {
+            let out = format!("{:?}", optimize_stmts(shadowing_let_body(wrap)));
+            assert!(!out.contains("Local(2))"), "{out}");
+            assert!(out.contains("(UnknownVal)"), "{out}");
+        }
     }
 
     /// `let v = quota.current; let v = Q { current: v, .. }`: the dropped
