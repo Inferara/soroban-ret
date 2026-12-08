@@ -33639,6 +33639,13 @@ fn stack_val_to_expr_inner(
                 pair
             } else {
                 match (a.as_ref(), b.as_ref()) {
+                    // A decoded scalar is compared with the constant as it
+                    // is (PR #154 review: `timestamp() <= 4294967295`, not
+                    // `<= 0`).
+                    (x, StackVal::I64(_)) | (StackVal::I64(_), x) if is_decoded_scalar(x) => (
+                        stack_val_to_arith_expr_inner(a, params, registry, frame_slots, visiting),
+                        stack_val_to_arith_expr_inner(b, params, registry, frame_slots, visiting),
+                    ),
                     (_, StackVal::I64(v)) if is_val_threshold_constant(*v as u64) => {
                         let decoded = (*v as u64) >> 32;
                         let a_e =
@@ -34303,6 +34310,15 @@ fn select_expr(
 /// U32(n+1) in unsigned ordering, so `val > threshold` iff `decoded_val > n`.
 ///
 /// Example: `vec_len(v) > 0x0AFFFFFFFF` checks if length > 10.
+/// A host result already decoded from its `Val` to a plain integer (the
+/// SDK's `env.ledger().timestamp()`, a `u64`): compared with a constant, the
+/// constant is that integer's, not a `Val` threshold.
+fn is_decoded_scalar(v: &StackVal) -> bool {
+    matches!(v, StackVal::HostCallResult(e) if matches!(e.as_ref(),
+        SorobanExpr::ValConvert { target_type, .. }
+            if matches!(target_type.as_str(), "u64" | "i64" | "u32" | "i32")))
+}
+
 fn is_val_threshold_constant(v: u64) -> bool {
     // Low 32 bits must be all 1s, and upper 32 bits must be a small number
     (v & 0xFFFFFFFF) == 0xFFFFFFFF && (v >> 32) <= 1000
