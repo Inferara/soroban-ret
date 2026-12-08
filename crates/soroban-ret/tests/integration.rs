@@ -4260,6 +4260,55 @@ fn the_ledger_timestamp_helper_is_one_value() {
     );
 }
 
+/// A function whose only host read is the SDK's timestamp helper keeps its
+/// lifted body: with no host call seen, the arithmetic-only shortcut
+/// replaced the body by its return value, and the time check before it was
+/// gone (PR #154 review).
+#[test]
+fn a_time_check_before_arithmetic_is_kept() {
+    // The spec of `f(a: u64, b: u64) -> u64`, XDR.
+    let wat = r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\00\06")
+      (import "x" "4" (func $ts (result i64)))
+      (import "i" "0" (func $obj_to_u64 (param i64) (result i64)))
+      (func $timestamp (result i64) (local i64 i32)
+        call $ts
+        local.tee 0
+        i32.wrap_i64
+        i32.const 255
+        i32.and
+        local.tee 1
+        i32.const 6
+        i32.ne
+        if
+          local.get 1
+          i32.const 64
+          i32.eq
+          if
+            local.get 0
+            call $obj_to_u64
+            return
+          end
+          unreachable
+        end
+        local.get 0
+        i64.const 8
+        i64.shr_u)
+      (func (export "f") (param $a i64) (param $b i64) (result i64)
+        call $timestamp
+        i64.const 1000
+        i64.lt_u
+        if
+          unreachable
+        end
+        local.get $a
+        local.get $b
+        i64.add))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    assert!(src.contains("timestamp()"), "{src}");
+}
+
 /// aqua-amm builds its access-control keys through a constructor that maps a
 /// `Role` index to a name by a `br_table` (`0` → `"Admin"`, `5` →
 /// `"EmPauseAdmins"`, …). `Role` is not in the contract spec, so matching the
