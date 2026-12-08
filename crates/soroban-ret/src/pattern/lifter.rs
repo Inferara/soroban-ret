@@ -2132,6 +2132,8 @@ impl<'a> LiftContext<'a> {
             gap_zero: None,
             limits: DkLimits::STANDARD,
             proto: None,
+            static_reads: Vec::new(),
+            unlisted_static: false,
         };
         if dk.run_instrs(&frag, &mut dk_locals, 0, 0).is_none() {
             if *DBG_LOOPGATE {
@@ -3774,6 +3776,8 @@ impl<'a> LiftContext<'a> {
             gap_zero: None,
             limits: DkLimits::SYMBOL,
             proto: None,
+            static_reads: Vec::new(),
+            unlisted_static: false,
         };
         let built =
             match ev.eval_call(target_idx, vec![DkVal::I32(*ptr), DkVal::I32(*len)], 0)?? {
@@ -4402,6 +4406,8 @@ impl<'a> LiftContext<'a> {
             gap_zero: None,
             limits: DkLimits::STANDARD,
             proto: None,
+            static_reads: Vec::new(),
+            unlisted_static: false,
         };
         let Some(Some(result)) = ev.eval_call(target_idx, vec![DkVal::StackPtr(DESC_BASE)], 0)
         else {
@@ -4494,6 +4500,8 @@ impl<'a> LiftContext<'a> {
             gap_zero: None,
             limits: DkLimits::STANDARD,
             proto: None,
+            static_reads: Vec::new(),
+            unlisted_static: false,
         };
         let Some(Some(result)) = ev.eval_call(target_idx, dk_args, 0) else {
             if dbg {
@@ -4530,7 +4538,8 @@ impl<'a> LiftContext<'a> {
     /// `Role` is not, and its `init_admin` stored the admin under
     /// `WASMDataKey::TokenHash`, the one spec union long enough, where the
     /// bytecode builds `"Admin"` (issue #80). `None` when the evaluation
-    /// bails or the result is no key.
+    /// bails or the result is no key; a hole when the module stores to the
+    /// bytes the run read ([`static_bytes_stored_to`]).
     fn eval_immediate_key_ctor(
         &self,
         target_idx: u32,
@@ -4556,8 +4565,17 @@ impl<'a> LiftContext<'a> {
             // of other bytes than those (a substring, a prefix).
             limits: DkLimits::SYMBOL,
             proto: None,
+            static_reads: Vec::new(),
+            unlisted_static: false,
         };
         let result = ev.eval_call(target_idx, vec![DkVal::I32(variant)], 0)??;
+        if ev.unlisted_static || static_bytes_stored_to(self.wasm_module, &ev.static_reads) {
+            // The run read bytes the module may overwrite: the key is not
+            // proven, and lifting the constructor walks every arm (the last
+            // name wins), so it is a hole.
+            cov_mark::hit!(immediate_key_ctor_bytes_may_change);
+            return Some(SorobanExpr::UnknownVal);
+        }
         self.dk_result_to_key_expr(&result, args)
     }
 
@@ -16458,6 +16476,8 @@ fn descriptor_key_from_ptr(module: &WasmModule, target_idx: u32, ptr: i32) -> Op
         gap_zero: None,
         limits: DkLimits::STANDARD,
         proto: None,
+        static_reads: Vec::new(),
+        unlisted_static: false,
     };
     if let Some(Some(result)) = ev.eval_call(target_idx, vec![DkVal::I32(ptr)], 0)
         && let Some(key) = dk_result_to_const_key(&result)
@@ -17147,6 +17167,8 @@ fn eval_constant_export(
         gap_zero: None,
         limits: DkLimits::STANDARD,
         proto: None,
+        static_reads: Vec::new(),
+        unlisted_static: false,
     };
     let Some(Some(DkVal::I64(raw))) = ev.run_instrs(&func.body, &mut locals, 1, 0) else {
         return None;
@@ -17717,6 +17739,46 @@ fn is_pure_key_ctor(module: &WasmModule, idx: u32) -> bool {
         }
     }
     true
+}
+
+/// True when the module stores to any of the static bytes `[start, end)` a
+/// key constructor's run read (`reads`) at an address it names: `i32.const
+/// <addr>`, one instruction pushing the value, then the store (PR #154
+/// review). Such a store can run before the constructor is called, so the
+/// key the run built from the data section is not proven. The run itself
+/// wrote no static memory: [`DkEval`] stores only to its shadow stack and
+/// bails on any other address. The bytes are the variant names of a Rust
+/// enum, string literals that Rust code never writes.
+fn static_bytes_stored_to(module: &WasmModule, reads: &[(u32, u32)]) -> bool {
+    use crate::wasm::ir::WasmInstr as WI;
+    let store = |i: &WI| -> Option<(u32, u32)> {
+        Some(match i {
+            WI::I32Store(o) | WI::I64Store32(o) => (*o, 4),
+            WI::I64Store(o) => (*o, 8),
+            WI::I32Store8(o) | WI::I64Store8(o) => (*o, 1),
+            WI::I32Store16(o) | WI::I64Store16(o) => (*o, 2),
+            _ => return None,
+        })
+    };
+    let pushes_one = |i: &WI| {
+        matches!(
+            i,
+            WI::I32Const(_) | WI::I64Const(_) | WI::LocalGet(_) | WI::GlobalGet(_)
+        )
+    };
+    module.functions.iter().any(|func| {
+        func.body.windows(3).any(|w| {
+            let [WI::I32Const(c), v, st] = w else {
+                return false;
+            };
+            let Some((o, width)) = store(st) else {
+                return false;
+            };
+            let a = (*c as u32).saturating_add(o);
+            let e = a.saturating_add(width);
+            pushes_one(v) && reads.iter().any(|&(s, t)| a < t && e > s)
+        })
+    })
 }
 
 /// True if `idx` transitively (≤2 call levels) reaches the host function
@@ -18506,6 +18568,8 @@ fn proto_enumerate_with(
                 nodes: seed.to_vec(),
                 ..ProtoRun::default()
             }),
+            static_reads: Vec::new(),
+            unlisted_static: false,
         };
         let result = ev.eval_call(func_idx, args.to_vec(), 0);
         let run = ev.proto.take()?;
@@ -19644,6 +19708,8 @@ fn union_encoder_proven(
             gap_zero: None,
             limits: DkLimits::PROOF,
             proto: None,
+            static_reads: Vec::new(),
+            unlisted_static: false,
         };
         let want = if has_data {
             vec![DkVal::I64(sym), DkVal::Arg(0)]
@@ -20991,6 +21057,10 @@ struct DkEval<'m> {
     /// `Some` = protocol mode (issue #67, see [`ProtoRun`]); `None` = the
     /// original concrete-only evaluator, behavior unchanged.
     proto: Option<ProtoRun>,
+    /// The static bytes `[start, end)` this run read from the data section.
+    static_reads: Vec<(u32, u32)>,
+    /// A static read whose bytes are not listed in `static_reads`.
+    unlisted_static: bool,
 }
 
 /// How far a [`DkEval`] run may go.
@@ -21159,10 +21229,9 @@ impl DkEval<'_> {
                 if ptr & 0xff != TAG_U32 || len & 0xff != TAG_U32 {
                     return None;
                 }
-                let s = self
-                    .module
-                    .data_sections
-                    .read_string((ptr >> 32) as u32, (len >> 32) as u32)?;
+                let (ptr, len) = ((ptr >> 32) as u32, (len >> 32) as u32);
+                let s = self.module.data_sections.read_string(ptr, len)?;
+                self.static_reads.push((ptr, ptr.saturating_add(len)));
                 stack.push(DkVal::StrObj(s));
                 Some(())
             }
@@ -21221,6 +21290,7 @@ impl DkEval<'_> {
                     .module
                     .data_sections
                     .read_string_slice_array((keys as u64 >> 32) as u32, n)?;
+                self.unlisted_static = true;
                 for (i, name) in names.into_iter().enumerate() {
                     let f = self.proto_node(ProtoNode::MapField { map, name })?;
                     self.store(off.checked_add(8 * i as i32)?, f, 8);
@@ -21535,6 +21605,7 @@ impl DkEval<'_> {
             // Static data reads (e.g. variant-name tables); never shadow-stack.
             DkVal::I32(a) if *a > 1024 => {
                 let start = (*a as u32).checked_add(offset)?;
+                self.static_reads.push((start, start.saturating_add(width)));
                 let bytes = match self
                     .module
                     .data_sections
@@ -21621,6 +21692,7 @@ impl DkEval<'_> {
                     return None;
                 }
                 let name = self.module.data_sections.read_string(ptr, len)?;
+                self.static_reads.push((ptr, ptr.saturating_add(len)));
                 if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
                     return None;
                 }
@@ -21675,6 +21747,8 @@ impl DkEval<'_> {
                         .module
                         .data_sections
                         .read_string(*ptr as u32, *len as u32)?;
+                    self.static_reads
+                        .push((*ptr as u32, (*ptr as u32).saturating_add(*len as u32)));
                     if name.is_empty()
                         || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                     {
@@ -21734,6 +21808,8 @@ impl DkEval<'_> {
                 .module
                 .data_sections
                 .read_string(*ptr as u32, *len as u32)?;
+            self.static_reads
+                .push((*ptr as u32, (*ptr as u32).saturating_add(*len as u32)));
             if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
                 return None;
             }
@@ -22416,6 +22492,8 @@ fn run_u128_helper(module: &WasmModule, func_idx: u32, x: u128) -> Option<u128> 
         gap_zero: None,
         limits: DkLimits::PROOF,
         proto: None,
+        static_reads: Vec::new(),
+        unlisted_static: false,
     };
     let args = vec![
         DkVal::StackPtr(OUT),
@@ -23499,6 +23577,8 @@ fn load_struct_const_key(
                     gap_zero,
                     limits: DkLimits::STANDARD,
                     proto: None,
+                    static_reads: Vec::new(),
+                    unlisted_static: false,
                 };
                 match ev.eval_call(*t, vec![DkVal::I32(*x)], 0) {
                     Some(Some(result)) => dk_result_to_const_key(&result),
@@ -38646,6 +38726,8 @@ mod tests {
                 gap_zero,
                 limits: DkLimits::STANDARD,
                 proto: None,
+                static_reads: Vec::new(),
+                unlisted_static: false,
             };
             ev.eval_call(target, vec![DkVal::I32(arg)], 0)
         };
@@ -40347,6 +40429,8 @@ mod tests {
                 gap_zero: None,
                 limits: DkLimits::STANDARD,
                 proto: None,
+                static_reads: Vec::new(),
+                unlisted_static: false,
             };
             ev.eval_call(disp, vec![sel, payload], 0)
         };
@@ -41351,6 +41435,8 @@ mod tests {
             gap_zero: None,
             limits: DkLimits::STANDARD,
             proto: None,
+            static_reads: Vec::new(),
+            unlisted_static: false,
         };
         ev.store(0, DkVal::I64(0x1122334455667788), 8);
         ev.store(16, DkVal::Arg(0), 8);
@@ -41726,6 +41812,8 @@ mod tests {
             gap_zero: None,
             limits: DkLimits::STANDARD,
             proto: None,
+            static_reads: Vec::new(),
+            unlisted_static: false,
         };
         assert!(ev.eval_call(9, vec![DkVal::I32(1)], 0).is_none());
     }
@@ -43908,5 +43996,27 @@ mod tests {
         let stmts = vec![option_getter_let(n)];
         let before = format!("{stmts:?}");
         assert_eq!(format!("{:?}", fold_checked_option_reads(stmts)), before);
+    }
+
+    /// A key constructor's run read static bytes the module overwrites at a
+    /// constant address: the key it built is not proven (PR #154 review).
+    #[test]
+    fn a_store_into_the_read_bytes_is_seen() {
+        let wasm = wat::parse_str(
+            r#"(module
+                (memory 17)
+                (data (i32.const 1048576) "AdminOwner")
+                (func (param i32)
+                    i32.const 1048576
+                    i32.const 79
+                    i32.store8 offset=2)
+                (func (result i32)
+                    i32.const 1048576
+                    i32.load8_u offset=2))"#,
+        )
+        .expect("valid WAT");
+        let module = WasmModule::parse(&wasm).expect("parse");
+        assert!(static_bytes_stored_to(&module, &[(1048576, 1048581)]));
+        assert!(!static_bytes_stored_to(&module, &[(1048581, 1048586)]));
     }
 }
