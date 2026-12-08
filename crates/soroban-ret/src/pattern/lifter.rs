@@ -2132,6 +2132,8 @@ impl<'a> LiftContext<'a> {
             gap_zero: None,
             limits: DkLimits::STANDARD,
             proto: None,
+            static_reads: Vec::new(),
+            unlisted_static: false,
         };
         if dk.run_instrs(&frag, &mut dk_locals, 0, 0).is_none() {
             if *DBG_LOOPGATE {
@@ -3774,6 +3776,8 @@ impl<'a> LiftContext<'a> {
             gap_zero: None,
             limits: DkLimits::SYMBOL,
             proto: None,
+            static_reads: Vec::new(),
+            unlisted_static: false,
         };
         let built =
             match ev.eval_call(target_idx, vec![DkVal::I32(*ptr), DkVal::I32(*len)], 0)?? {
@@ -4402,6 +4406,8 @@ impl<'a> LiftContext<'a> {
             gap_zero: None,
             limits: DkLimits::STANDARD,
             proto: None,
+            static_reads: Vec::new(),
+            unlisted_static: false,
         };
         let Some(Some(result)) = ev.eval_call(target_idx, vec![DkVal::StackPtr(DESC_BASE)], 0)
         else {
@@ -4494,6 +4500,8 @@ impl<'a> LiftContext<'a> {
             gap_zero: None,
             limits: DkLimits::STANDARD,
             proto: None,
+            static_reads: Vec::new(),
+            unlisted_static: false,
         };
         let Some(Some(result)) = ev.eval_call(target_idx, dk_args, 0) else {
             if dbg {
@@ -4530,7 +4538,8 @@ impl<'a> LiftContext<'a> {
     /// `Role` is not, and its `init_admin` stored the admin under
     /// `WASMDataKey::TokenHash`, the one spec union long enough, where the
     /// bytecode builds `"Admin"` (issue #80). `None` when the evaluation
-    /// bails or the result is no key.
+    /// bails or the result is no key; a hole when the module stores to the
+    /// bytes the run read ([`static_bytes_stored_to`]).
     fn eval_immediate_key_ctor(
         &self,
         target_idx: u32,
@@ -4556,8 +4565,17 @@ impl<'a> LiftContext<'a> {
             // of other bytes than those (a substring, a prefix).
             limits: DkLimits::SYMBOL,
             proto: None,
+            static_reads: Vec::new(),
+            unlisted_static: false,
         };
         let result = ev.eval_call(target_idx, vec![DkVal::I32(variant)], 0)??;
+        if ev.unlisted_static || static_bytes_stored_to(self.wasm_module, &ev.static_reads) {
+            // The run read bytes the module may overwrite: the key is not
+            // proven, and lifting the constructor walks every arm (the last
+            // name wins), so it is a hole.
+            cov_mark::hit!(immediate_key_ctor_bytes_may_change);
+            return Some(SorobanExpr::UnknownVal);
+        }
         self.dk_result_to_key_expr(&result, args)
     }
 
@@ -9118,10 +9136,12 @@ impl<'a> LiftContext<'a> {
         // here whatever follows the `if` runs on that path too: comet's
         // `gulp` is `if records.contains_key(t) { …; write; return }
         // panic_with_error!(ErrNotBound)`, which rendered as a function that
-        // always panics. A branch out of the arm that the lift drops is no
-        // obstacle unless it lands at the `if`'s own end, where what follows
-        // the `if` runs: one further out (gulp's failed decodes, to a trap)
-        // skips that too.
+        // always panics. A branch out of the arm, which the lift drops, may
+        // skip the `return`: to the `if`'s own end, what follows the `if`
+        // runs; further out, what follows that block runs (PR #157 review:
+        // `block { if a { br_if 1; return } } w()`). A branch is allowed
+        // only to a label that traps (gulp's failed decodes, to a `block`
+        // followed by `unreachable`).
         if self.inline_depth == 0
             && self.return_type.is_none()
             && matches!(
@@ -9131,7 +9151,11 @@ impl<'a> LiftContext<'a> {
                 ))
             )
             && !arm_stmts.last().is_some_and(is_terminator_stmt)
-            && !branch_targets_depth(arm, 0)
+            && !ARM_TRAP_LABELS.with(|t| {
+                t.borrow()
+                    .get(&(arm.as_ptr() as usize))
+                    .is_none_or(|labels| leaves_arm_but_to_trap(arm, 0, labels))
+            })
         {
             cov_mark::hit!(void_arm_return_made_explicit);
             // `Void`, not `None`: the optimizer strips the `return;` that
@@ -9464,6 +9488,35 @@ impl<'a> LiftContext<'a> {
             .map(|(_, name)| name.clone())
     }
 
+    /// The condition of the `if` ending `pre` is a test of a literal local
+    /// alone: `local.get l` with an optional `eqz`, a compare against a
+    /// constant (`local.get l; i64.const k; i64.eq`) or a mask (`i32.and`).
+    fn literal_condition(&self, pre: &[super::structurize::StructuredBlock]) -> bool {
+        use super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::WasmInstr as W;
+        let ins: Vec<&W> = pre
+            .iter()
+            .rev()
+            .take(3)
+            .map_while(|b| match b {
+                SB::Instruction(w) => Some(w),
+                _ => None,
+            })
+            .collect();
+        let local = match ins.as_slice() {
+            [W::LocalGet(l), ..] => *l,
+            [W::I64Eqz | W::I32Eqz, W::LocalGet(l), ..] => *l,
+            [
+                W::I64Eq | W::I64Ne | W::I32Eq | W::I32Ne | W::I32And | W::I64And,
+                W::I64Const(_) | W::I32Const(_),
+                W::LocalGet(l),
+            ] => *l,
+            _ => return false,
+        };
+        self.func_index
+            .is_some_and(|f| param_always_literal(self.wasm_module, f, local, 0))
+    }
+
     /// Which operand of the unsigned order compare `instr` (at `blocks[i]`) is
     /// the raw `Val` of a `u32` parameter, if one provably is (issue #80 C4).
     ///
@@ -9749,9 +9802,46 @@ impl<'a> LiftContext<'a> {
                     // stored pool where its getter found none). Only with no
                     // other branch in `pre`, `A` or `rest`, so nothing else
                     // needs relabelling.
-                    if let Some(rewritten) = early_exit_value_block(body, block_type) {
+                    // With arms that build symbols, only where the condition
+                    // tests a constant written in the bytecode: a union
+                    // encoder's variant chosen by a literal discriminant (see
+                    // `constant_symbol_arm`). Elsewhere such a block is lifted
+                    // as before: holing its variant would lose the key's
+                    // stored type, and with it the guard on the walk that
+                    // decodes the value read under it (issue #73).
+                    let module = self.wasm_module;
+                    let literal_if = |b: &StructuredBlock| match b {
+                        StructuredBlock::Block { body: nb, .. } => match nb.split_last() {
+                            Some((StructuredBlock::IfElse { then_body, .. }, pre))
+                                if self.literal_condition(pre) =>
+                            {
+                                Some(then_body.as_ptr() as usize)
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    // The marked `if` is found once: its `then_body` keeps its
+                    // address when the block moves (PR #148 review).
+                    let rewrite = early_exit_value_block(body, block_type, &|_| false)
+                        .map(|b| (b, None))
+                        .or_else(|| {
+                            let b = early_exit_value_block(body, block_type, &|t| {
+                                is_symbol_builder(module, t)
+                            })?;
+                            let at = literal_if(&b)?;
+                            cov_mark::hit!(literal_symbol_value_block_made_if_else);
+                            Some((b, Some(at)))
+                        });
+                    if let Some((rewritten, marked)) = rewrite {
                         cov_mark::hit!(value_block_early_exit_made_if_else);
+                        if let Some(at) = marked {
+                            LITERAL_COND_IFS.with(|t| t.borrow_mut().insert(at));
+                        }
                         self.lift_structured(std::slice::from_ref(&rewritten));
+                        if let Some(at) = marked {
+                            LITERAL_COND_IFS.with(|t| t.borrow_mut().remove(&at));
+                        }
                         i += 1;
                         continue;
                     }
@@ -10698,6 +10788,8 @@ impl<'a> LiftContext<'a> {
                 } => {
                     // Pop condition from stack
                     let cond_val = self.stack.pop().unwrap_or(StackVal::Unknown);
+                    let literal_cond = LITERAL_COND_IFS
+                        .with(|t| t.borrow().contains(&(then_body.as_ptr() as usize)));
 
                     // A standalone guard (issue #74, see `EXACT_GUARD`) whose
                     // condition the lift cannot read is left out, as it was
@@ -11001,6 +11093,11 @@ impl<'a> LiftContext<'a> {
                                 let v = if !sure {
                                     cov_mark::hit!(uncertain_arm_slot_join_unknown);
                                     StackVal::Unknown
+                                } else if literal_cond
+                                    && let Some(v) = constant_symbol_arm(&cond_val, tv, &ev)
+                                {
+                                    cov_mark::hit!(constant_if_slot_join_takes_arm);
+                                    v
                                 } else if is_entry_condition(&cond_val) {
                                     cov_mark::hit!(divergent_slot_join_selected);
                                     StackVal::Select {
@@ -11156,7 +11253,15 @@ impl<'a> LiftContext<'a> {
                         let joined = match (arm_value(&then_ctx.stack), arm_value(&else_ctx.stack))
                         {
                             (Some(t), Some(e)) if !then_terminates && !else_terminates => {
-                                self.join_if_result_values(&t, &e)
+                                match constant_symbol_arm(&cond_val, &t, &e)
+                                    .filter(|_| literal_cond)
+                                {
+                                    Some(v) => {
+                                        cov_mark::hit!(constant_if_result_takes_arm);
+                                        Some(v)
+                                    }
+                                    None => self.join_if_result_values(&t, &e),
+                                }
                             }
                             _ => None,
                         };
@@ -14987,6 +15092,13 @@ fn lift_function_body_once(
         trap_label_value_blocks(&structured, &mut t);
         trap_label_value_blocks(&unrewritten, &mut t);
     });
+    ARM_TRAP_LABELS.with(|t| {
+        let mut t = t.borrow_mut();
+        t.clear();
+        // The function's own label: a branch to it returns.
+        arm_trap_labels(&structured, &mut vec![LabelEnd::Returns], &mut t);
+        arm_trap_labels(&unrewritten, &mut vec![LabelEnd::Returns], &mut t);
+    });
     NICHE_PROOF_ARMS.with(|t| {
         let mut t = t.borrow_mut();
         t.clear();
@@ -16441,6 +16553,8 @@ fn descriptor_key_from_ptr(module: &WasmModule, target_idx: u32, ptr: i32) -> Op
         gap_zero: None,
         limits: DkLimits::STANDARD,
         proto: None,
+        static_reads: Vec::new(),
+        unlisted_static: false,
     };
     if let Some(Some(result)) = ev.eval_call(target_idx, vec![DkVal::I32(ptr)], 0)
         && let Some(key) = dk_result_to_const_key(&result)
@@ -17130,6 +17244,8 @@ fn eval_constant_export(
         gap_zero: None,
         limits: DkLimits::STANDARD,
         proto: None,
+        static_reads: Vec::new(),
+        unlisted_static: false,
     };
     let Some(Some(DkVal::I64(raw))) = ev.run_instrs(&func.body, &mut locals, 1, 0) else {
         return None;
@@ -17576,6 +17692,138 @@ fn niche_proof_arms(
     }
 }
 
+/// What a branch to a label leads to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LabelEnd {
+    /// A trap, which reverts whatever ran on the way.
+    Traps,
+    /// The function's return, with nothing run on the way.
+    Returns,
+    /// Code that runs and goes on.
+    Runs,
+}
+
+/// Record, for each non-empty `if` arm in `seq`, whether a branch to each
+/// label around it runs nothing that lasts, the `if`'s own label first. A
+/// `block` or `if` traps at its end when what follows it runs straight to
+/// `unreachable` (calls on the way may run, but the trap reverts them), or
+/// runs off the end of `seq` into a label that traps; with nothing after
+/// it, it ends where the label around it does (the function's own label
+/// returns). A `loop`'s label (its start) runs its body again.
+/// `enclosing` holds the labels around `seq`, innermost last.
+fn arm_trap_labels(
+    seq: &[super::structurize::StructuredBlock],
+    enclosing: &mut Vec<LabelEnd>,
+    out: &mut HashMap<usize, Vec<bool>>,
+) {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    for (j, b) in seq.iter().enumerate() {
+        // Off the end of `seq`, control reaches the label around it; past
+        // code that ran on the way, only a trap there still reverts it.
+        let rest = &seq[j + 1..];
+        let mut traps_after = match enclosing.last() {
+            Some(LabelEnd::Traps) => LabelEnd::Traps,
+            Some(LabelEnd::Returns) if rest.is_empty() => LabelEnd::Returns,
+            _ => LabelEnd::Runs,
+        };
+        for next in rest {
+            match next {
+                SB::Instruction(WI::Unreachable) | SB::SafetyNetUnreachable => {
+                    traps_after = LabelEnd::Traps;
+                    break;
+                }
+                SB::Instruction(
+                    WI::Br(_)
+                    | WI::BrIf(_)
+                    | WI::BrTable { .. }
+                    | WI::Return
+                    | WI::Block { .. }
+                    | WI::Loop { .. }
+                    | WI::If { .. },
+                )
+                | SB::Block { .. }
+                | SB::Loop { .. }
+                | SB::IfElse { .. } => {
+                    traps_after = LabelEnd::Runs;
+                    break;
+                }
+                SB::Instruction(_) => {}
+            }
+        }
+        match b {
+            SB::Block { body, .. } => {
+                enclosing.push(traps_after);
+                arm_trap_labels(body, enclosing, out);
+                enclosing.pop();
+            }
+            SB::Loop { body, .. } => {
+                enclosing.push(LabelEnd::Runs);
+                arm_trap_labels(body, enclosing, out);
+                enclosing.pop();
+            }
+            SB::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                enclosing.push(traps_after);
+                let labels: Vec<bool> = enclosing
+                    .iter()
+                    .rev()
+                    .map(|l| *l != LabelEnd::Runs)
+                    .collect();
+                for arm in [then_body, else_body] {
+                    // An empty `Vec`'s address names no one arm.
+                    if !arm.is_empty() {
+                        out.insert(arm.as_ptr() as usize, labels.clone());
+                    }
+                    arm_trap_labels(arm, enclosing, out);
+                }
+                enclosing.pop();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Does a branch in `seq`, code at nesting `depth` inside an `if` arm whose
+/// labels are `labels` (see [`arm_trap_labels`]), leave the arm for a label
+/// where code runs and goes on? A branch to the `if`'s own end continues after the
+/// `if`; one further out continues after that block. The trap on a failed
+/// decode of a typed call ([`escaping_branches_untraced`]) is allowed. A raw
+/// control-flow marker answers yes.
+fn leaves_arm_but_to_trap(
+    seq: &[super::structurize::StructuredBlock],
+    depth: u32,
+    labels: &[bool],
+) -> bool {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    let escapes =
+        |k: u32| k >= depth && !labels.get((k - depth) as usize).copied().unwrap_or(false);
+    seq.iter().enumerate().any(|(i, b)| match b {
+        SB::Instruction(WI::Br(k)) => escapes(*k),
+        SB::Instruction(WI::BrIf(k)) => escapes(*k) && !typed_decode_trap_at(seq, i),
+        SB::Instruction(WI::BrTable { targets, default }) => {
+            escapes(*default) || targets.iter().any(|t| escapes(*t))
+        }
+        SB::Instruction(WI::Block { .. } | WI::Loop { .. } | WI::If { .. }) => true,
+        SB::Block { body, .. } | SB::Loop { body, .. } => {
+            leaves_arm_but_to_trap(body, depth + 1, labels)
+        }
+        SB::IfElse {
+            then_body,
+            else_body,
+            ..
+        } => {
+            leaves_arm_but_to_trap(then_body, depth + 1, labels)
+                || leaves_arm_but_to_trap(else_body, depth + 1, labels)
+        }
+        _ => false,
+    })
+}
+
 /// Collect the value blocks whose label 1 only traps (see
 /// [`TRAP_LABEL_VALUE_BLOCKS`]): a value `block` at the top level of a
 /// `block` or `if` arm whose continuation is `unreachable`.
@@ -17700,6 +17948,46 @@ fn is_pure_key_ctor(module: &WasmModule, idx: u32) -> bool {
         }
     }
     true
+}
+
+/// True when the module stores to any of the static bytes `[start, end)` a
+/// key constructor's run read (`reads`) at an address it names: `i32.const
+/// <addr>`, one instruction pushing the value, then the store (PR #154
+/// review). Such a store can run before the constructor is called, so the
+/// key the run built from the data section is not proven. The run itself
+/// wrote no static memory: [`DkEval`] stores only to its shadow stack and
+/// bails on any other address. The bytes are the variant names of a Rust
+/// enum, string literals that Rust code never writes.
+fn static_bytes_stored_to(module: &WasmModule, reads: &[(u32, u32)]) -> bool {
+    use crate::wasm::ir::WasmInstr as WI;
+    let store = |i: &WI| -> Option<(u32, u32)> {
+        Some(match i {
+            WI::I32Store(o) | WI::I64Store32(o) => (*o, 4),
+            WI::I64Store(o) => (*o, 8),
+            WI::I32Store8(o) | WI::I64Store8(o) => (*o, 1),
+            WI::I32Store16(o) | WI::I64Store16(o) => (*o, 2),
+            _ => return None,
+        })
+    };
+    let pushes_one = |i: &WI| {
+        matches!(
+            i,
+            WI::I32Const(_) | WI::I64Const(_) | WI::LocalGet(_) | WI::GlobalGet(_)
+        )
+    };
+    module.functions.iter().any(|func| {
+        func.body.windows(3).any(|w| {
+            let [WI::I32Const(c), v, st] = w else {
+                return false;
+            };
+            let Some((o, width)) = store(st) else {
+                return false;
+            };
+            let a = (*c as u32).saturating_add(o);
+            let e = a.saturating_add(width);
+            pushes_one(v) && reads.iter().any(|&(s, t)| a < t && e > s)
+        })
+    })
 }
 
 /// True if `idx` transitively (≤2 call levels) reaches the host function
@@ -18342,11 +18630,19 @@ thread_local! {
     /// a `br_if 1` out of one is a trap (see [`trap_label_value_blocks`]).
     static TRAP_LABEL_VALUE_BLOCKS: RefCell<std::collections::HashSet<usize>> =
         RefCell::new(std::collections::HashSet::new());
+    /// For each `if` arm of the function being lifted, by the address of
+    /// the arm: whether a branch to each label around it, the `if`'s own
+    /// first, runs nothing that lasts (see [`arm_trap_labels`]).
+    static ARM_TRAP_LABELS: RefCell<HashMap<usize, Vec<bool>>> = RefCell::new(HashMap::new());
     /// The `if` arms of the function being lifted, inlined helpers
     /// included, that leave a local proven different from a constant, by
     /// the address of their `then_body` (see [`niche_proof_arms`]).
     static NICHE_PROOF_ARMS: RefCell<HashMap<usize, (u32, i32)>> =
         RefCell::new(HashMap::new());
+    /// The `if`s, by the address of their `then_body`, whose condition tests
+    /// a constant written in the bytecode (see `literal_condition`).
+    static LITERAL_COND_IFS: RefCell<std::collections::HashSet<usize>> =
+        RefCell::new(std::collections::HashSet::new());
     /// How many `call`s have been lifted, host and local alike: anything
     /// that can change storage is one. See [`StackVal::Niche`].
     static CALLS_LIFTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -18485,6 +18781,8 @@ fn proto_enumerate_with(
                 nodes: seed.to_vec(),
                 ..ProtoRun::default()
             }),
+            static_reads: Vec::new(),
+            unlisted_static: false,
         };
         let result = ev.eval_call(func_idx, args.to_vec(), 0);
         let run = ev.proto.take()?;
@@ -19623,6 +19921,8 @@ fn union_encoder_proven(
             gap_zero: None,
             limits: DkLimits::PROOF,
             proto: None,
+            static_reads: Vec::new(),
+            unlisted_static: false,
         };
         let want = if has_data {
             vec![DkVal::I64(sym), DkVal::Arg(0)]
@@ -20970,6 +21270,10 @@ struct DkEval<'m> {
     /// `Some` = protocol mode (issue #67, see [`ProtoRun`]); `None` = the
     /// original concrete-only evaluator, behavior unchanged.
     proto: Option<ProtoRun>,
+    /// The static bytes `[start, end)` this run read from the data section.
+    static_reads: Vec<(u32, u32)>,
+    /// A static read whose bytes are not listed in `static_reads`.
+    unlisted_static: bool,
 }
 
 /// How far a [`DkEval`] run may go.
@@ -21138,10 +21442,9 @@ impl DkEval<'_> {
                 if ptr & 0xff != TAG_U32 || len & 0xff != TAG_U32 {
                     return None;
                 }
-                let s = self
-                    .module
-                    .data_sections
-                    .read_string((ptr >> 32) as u32, (len >> 32) as u32)?;
+                let (ptr, len) = ((ptr >> 32) as u32, (len >> 32) as u32);
+                let s = self.module.data_sections.read_string(ptr, len)?;
+                self.static_reads.push((ptr, ptr.saturating_add(len)));
                 stack.push(DkVal::StrObj(s));
                 Some(())
             }
@@ -21200,6 +21503,7 @@ impl DkEval<'_> {
                     .module
                     .data_sections
                     .read_string_slice_array((keys as u64 >> 32) as u32, n)?;
+                self.unlisted_static = true;
                 for (i, name) in names.into_iter().enumerate() {
                     let f = self.proto_node(ProtoNode::MapField { map, name })?;
                     self.store(off.checked_add(8 * i as i32)?, f, 8);
@@ -21514,6 +21818,7 @@ impl DkEval<'_> {
             // Static data reads (e.g. variant-name tables); never shadow-stack.
             DkVal::I32(a) if *a > 1024 => {
                 let start = (*a as u32).checked_add(offset)?;
+                self.static_reads.push((start, start.saturating_add(width)));
                 let bytes = match self
                     .module
                     .data_sections
@@ -21600,6 +21905,7 @@ impl DkEval<'_> {
                     return None;
                 }
                 let name = self.module.data_sections.read_string(ptr, len)?;
+                self.static_reads.push((ptr, ptr.saturating_add(len)));
                 if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
                     return None;
                 }
@@ -21654,6 +21960,8 @@ impl DkEval<'_> {
                         .module
                         .data_sections
                         .read_string(*ptr as u32, *len as u32)?;
+                    self.static_reads
+                        .push((*ptr as u32, (*ptr as u32).saturating_add(*len as u32)));
                     if name.is_empty()
                         || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                     {
@@ -21713,6 +22021,8 @@ impl DkEval<'_> {
                 .module
                 .data_sections
                 .read_string(*ptr as u32, *len as u32)?;
+            self.static_reads
+                .push((*ptr as u32, (*ptr as u32).saturating_add(*len as u32)));
             if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
                 return None;
             }
@@ -22395,6 +22705,8 @@ fn run_u128_helper(module: &WasmModule, func_idx: u32, x: u128) -> Option<u128> 
         gap_zero: None,
         limits: DkLimits::PROOF,
         proto: None,
+        static_reads: Vec::new(),
+        unlisted_static: false,
     };
     let args = vec![
         DkVal::StackPtr(OUT),
@@ -23478,6 +23790,8 @@ fn load_struct_const_key(
                     gap_zero,
                     limits: DkLimits::STANDARD,
                     proto: None,
+                    static_reads: Vec::new(),
+                    unlisted_static: false,
                 };
                 match ev.eval_call(*t, vec![DkVal::I32(*x)], 0) {
                     Some(Some(result)) => dk_result_to_const_key(&result),
@@ -30297,10 +30611,12 @@ fn drop_unreachable_fail_tails(
 /// with no `t` (soroswap's `sort_tokens` helper writes the sorted pair one
 /// way in `A` and the other in `rest`). `None` unless that `if` is the only
 /// branch in the block: `pre`, `A` and `rest` branch nowhere, and the `if`
-/// has no `else`.
+/// has no `else`, and `A` and `rest` call nothing but functions `call_ok`
+/// accepts.
 fn early_exit_value_block(
     body: &[super::structurize::StructuredBlock],
     block_type: &crate::wasm::ir::BlockType,
+    call_ok: &dyn Fn(u32) -> bool,
 ) -> Option<super::structurize::StructuredBlock> {
     use super::structurize::StructuredBlock as SB;
     use crate::wasm::ir::{BlockType, WasmInstr};
@@ -30329,8 +30645,8 @@ fn early_exit_value_block(
         || branch_escapes(pre, 0)
         || branch_escapes(arm, 0)
         || branch_escapes(rest, 0)
-        || !calls_nothing(arm)
-        || !calls_nothing(rest)
+        || !calls_only(arm, call_ok)
+        || !calls_only(rest, call_ok)
     {
         return None;
     }
@@ -30346,20 +30662,135 @@ fn early_exit_value_block(
     })
 }
 
-/// True when nothing in `blocks`, at any depth, is a call.
-fn calls_nothing(blocks: &[super::structurize::StructuredBlock]) -> bool {
+/// True when every call in `blocks`, at any depth, is a direct call that
+/// `ok` accepts.
+fn calls_only(blocks: &[super::structurize::StructuredBlock], ok: &dyn Fn(u32) -> bool) -> bool {
     use super::structurize::StructuredBlock as SB;
     use crate::wasm::ir::WasmInstr;
     blocks.iter().all(|b| match b {
-        SB::Instruction(WasmInstr::Call(_) | WasmInstr::CallIndirect { .. }) => false,
-        SB::Block { body, .. } | SB::Loop { body, .. } => calls_nothing(body),
+        SB::Instruction(WasmInstr::Call(t)) => ok(*t),
+        SB::Instruction(WasmInstr::CallIndirect { .. }) => false,
+        SB::Block { body, .. } | SB::Loop { body, .. } => calls_only(body, ok),
         SB::IfElse {
             then_body,
             else_body,
             ..
-        } => calls_nothing(then_body) && calls_nothing(else_body),
+        } => calls_only(then_body, ok) && calls_only(else_body, ok),
         _ => true,
     })
+}
+
+/// Parameter `param` of local function `func` holds a constant written in
+/// the bytecode wherever `func` is called: the function is not exported,
+/// never writes the parameter's local, is called at least once, and at every
+/// direct call the argument is pushed by `i32.const`/`i64.const`, or by
+/// `local.get` of a parameter of the caller that is itself such a parameter
+/// (at most [`MAX_INLINE_CALL_DEPTH`] callers up).
+///
+/// Every call then lifts with the constant its own bytecode passes, so a
+/// choice made on the parameter is made the same way at every site: the
+/// reads and the writes of a union key built from it all name the variant
+/// their bytecode names, or none of them do (issue #73). A constant the walk
+/// left in a local is not one: soroban-domains' key getter passes a
+/// discriminant its decoder's arms set one after another.
+fn param_always_literal(module: &WasmModule, func: u32, param: u32, depth: u32) -> bool {
+    param_always_literal_in(module, func, param, depth, &mut HashMap::new())
+}
+
+/// [`param_always_literal`], each `(function, parameter, depth)` proven at
+/// most once: callers shared by many forwarding calls are not searched again
+/// (PR #148 review).
+fn param_always_literal_in(
+    module: &WasmModule,
+    func: u32,
+    param: u32,
+    depth: u32,
+    memo: &mut HashMap<(u32, u32, u32), bool>,
+) -> bool {
+    if let Some(&known) = memo.get(&(func, param, depth)) {
+        return known;
+    }
+    let proven = param_always_literal_uncached(module, func, param, depth, memo);
+    memo.insert((func, param, depth), proven);
+    proven
+}
+
+fn param_always_literal_uncached(
+    module: &WasmModule,
+    func: u32,
+    param: u32,
+    depth: u32,
+    memo: &mut HashMap<(u32, u32, u32), bool>,
+) -> bool {
+    use crate::wasm::ir::WasmInstr as W;
+    if depth > MAX_INLINE_CALL_DEPTH
+        || func < module.num_imported_functions
+        || module
+            .exports
+            .functions
+            .iter()
+            .any(|e| e.func_index == func)
+    {
+        return false;
+    }
+    let (Some(ft), Some(f)) = (module.get_func_type(func), module.get_function(func)) else {
+        return false;
+    };
+    let n = ft.params.len();
+    if param as usize >= n
+        || f.body
+            .iter()
+            .any(|i| matches!(i, W::LocalSet(l) | W::LocalTee(l) if *l == param))
+    {
+        return false;
+    }
+    let mut calls = 0;
+    for (ci, caller) in module.functions.iter().enumerate() {
+        let caller_idx = ci as u32 + module.num_imported_functions;
+        for (j, ins) in caller.body.iter().enumerate() {
+            if !matches!(ins, W::Call(t) if *t == func) {
+                continue;
+            }
+            calls += 1;
+            // The last `n - param` instructions before the call push the
+            // arguments from `param` on, one instruction each.
+            let back = n - param as usize;
+            let Some(pushes) = j.checked_sub(back).map(|s| &caller.body[s..j]) else {
+                return false;
+            };
+            if !pushes
+                .iter()
+                .all(|i| matches!(i, W::LocalGet(_) | W::I32Const(_) | W::I64Const(_)))
+            {
+                return false;
+            }
+            let literal = match pushes[0] {
+                W::I32Const(_) | W::I64Const(_) => true,
+                W::LocalGet(l) => param_always_literal_in(module, caller_idx, l, depth + 1, memo),
+                _ => false,
+            };
+            if !literal {
+                return false;
+            }
+        }
+    }
+    calls > 0
+}
+
+/// A local function that builds a `Symbol` from static `(ptr, len)` bytes:
+/// `(ptr, len) -> Symbol`, or `(out, ptr, len)` writing the result to `out`
+/// ([`is_symbol_from_lm_builder`]). Either reaches the SDK's symbol encoder
+/// (see [`func_reaches_symbol_encoder`]).
+fn is_symbol_builder(module: &WasmModule, func_idx: u32) -> bool {
+    use crate::wasm::ir::WasmType;
+    if func_idx < module.num_imported_functions {
+        return false;
+    }
+    module.get_func_type(func_idx).is_some_and(|ft| {
+        ft.params.as_slice() == [WasmType::I32, WasmType::I32]
+            && ft.results.as_slice() == [WasmType::I64]
+    }) && func_reaches_symbol_encoder(module, func_idx, 0)
+        || is_symbol_from_lm_builder(module, func_idx)
 }
 
 /// As [`branch_escapes`], except a `br_if` that is the trap on a failed
@@ -30371,20 +30802,7 @@ fn escaping_branches_untraced(blocks: &[super::structurize::StructuredBlock], de
     use crate::wasm::ir::WasmInstr as W;
     blocks.iter().enumerate().any(|(i, b)| match b {
         SB::Instruction(W::BrIf(k)) if *k >= depth => {
-            let typed_decode_trap = i >= 5
-                && matches!(
-                    &blocks[i - 4..i],
-                    [
-                        SB::Instruction(W::LocalGet(_)),
-                        SB::Instruction(W::I64Load(_)),
-                        SB::Instruction(W::I64Eqz),
-                        SB::Instruction(W::I32Eqz),
-                    ]
-                )
-                && matches!(&blocks[i - 5], SB::Instruction(call @ W::Call(_))
-                if TYPED_DECODE_CALLS.with(|t| {
-                    t.borrow().contains(&(call as *const W as usize))
-                }));
+            let typed_decode_trap = typed_decode_trap_at(blocks, i);
             if typed_decode_trap {
                 cov_mark::hit!(typed_decode_trap_branch_allowed);
             }
@@ -30403,6 +30821,28 @@ fn escaping_branches_untraced(blocks: &[super::structurize::StructuredBlock], de
         }
         _ => branch_escapes(std::slice::from_ref(b), depth),
     })
+}
+
+/// Is the `br_if` at `blocks[i]` the trap on a failed decode right after a
+/// call in [`TYPED_DECODE_CALLS`] (`local.get; i64.load; i64.eqz; i32.eqz;
+/// br_if`)?
+fn typed_decode_trap_at(blocks: &[super::structurize::StructuredBlock], i: usize) -> bool {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as W;
+    i >= 5
+        && matches!(
+            &blocks[i - 4..i],
+            [
+                SB::Instruction(W::LocalGet(_)),
+                SB::Instruction(W::I64Load(_)),
+                SB::Instruction(W::I64Eqz),
+                SB::Instruction(W::I32Eqz),
+            ]
+        )
+        && matches!(&blocks[i - 5], SB::Instruction(call @ W::Call(_))
+        if TYPED_DECODE_CALLS.with(|t| {
+            t.borrow().contains(&(call as *const W as usize))
+        }))
 }
 
 /// Does any branch inside `blocks` target `depth` or a label outside it,
@@ -33458,6 +33898,31 @@ fn fold_select(
     fold_limb_select(cond, then_val, else_val)
 }
 
+/// The value after `if c { t } else { e }` where `c` is a constant and both
+/// arms are symbols: the arm `c` takes. This is a union encoder's variant
+/// name chosen by a constant discriminant (issue #73: soroban-domains'
+/// `RecordKeys::Record(node)` read as `SubRecord(node)`, the arm walked
+/// last). The optimizer keeps only that arm's code too. Only symbols: an
+/// integer arm may be a raw `Val` encoding (`10` is `0u128` as a small
+/// value), which reads as a different number.
+fn constant_symbol_arm(c: &StackVal, t: &StackVal, e: &StackVal) -> Option<StackVal> {
+    let symbol = |v: &StackVal| matches!(v, StackVal::HostCallResult(x) if matches!(**x, SorobanExpr::SymbolLiteral(_)));
+    if !symbol(t) || !symbol(e) {
+        return None;
+    }
+    Some(if known_truth(c)? { t } else { e }.clone())
+}
+
+/// Truth of a constant condition: an integer literal (any nonzero value
+/// holds) or a comparison of two constants ([`const_truth`]).
+fn known_truth(cond: &StackVal) -> Option<bool> {
+    match cond {
+        StackVal::I32(n) => Some(*n != 0),
+        StackVal::I64(n) => Some(*n != 0),
+        _ => const_truth(cond),
+    }
+}
+
 /// Truth of a condition both operands of which are constants of one width.
 fn const_truth(cond: &StackVal) -> Option<bool> {
     let signed = |v: &StackVal| match v {
@@ -35413,23 +35878,23 @@ mod tests {
         let SB::Block { body, block_type } = block(rest.clone()) else {
             unreachable!()
         };
-        assert!(early_exit_value_block(&body, &block_type).is_some());
+        assert!(early_exit_value_block(&body, &block_type, &|_| false).is_some());
         let mut calling = rest;
         calling.insert(0, SB::Instruction(WI::Call(0)));
         let SB::Block { body, block_type } = block(calling) else {
             unreachable!()
         };
-        assert!(early_exit_value_block(&body, &block_type).is_none());
+        assert!(early_exit_value_block(&body, &block_type, &|_| false).is_none());
         // A block with no value is left early the same way.
         let SB::Block { body, .. } = block(vec![SB::Instruction(WI::Nop)]) else {
             unreachable!()
         };
-        assert!(early_exit_value_block(&body, &BlockType::Empty).is_some());
+        assert!(early_exit_value_block(&body, &BlockType::Empty, &|_| false).is_some());
         // Nothing runs after the `if` in it: nothing to move into an `else`.
         let SB::Block { body, .. } = block(vec![]) else {
             unreachable!()
         };
-        assert!(early_exit_value_block(&body, &BlockType::Empty).is_none());
+        assert!(early_exit_value_block(&body, &BlockType::Empty, &|_| false).is_none());
     }
 
     /// Inside a loop body's `if` arm, `br 1` returns to the loop header: a
@@ -38483,6 +38948,8 @@ mod tests {
                 gap_zero,
                 limits: DkLimits::STANDARD,
                 proto: None,
+                static_reads: Vec::new(),
+                unlisted_static: false,
             };
             ev.eval_call(target, vec![DkVal::I32(arg)], 0)
         };
@@ -39809,6 +40276,77 @@ mod tests {
         );
     }
 
+    /// A parameter is a bytecode constant only where every call passes one,
+    /// directly or through a caller's own such parameter (issue #73).
+    #[test]
+    fn a_parameter_is_literal_only_where_every_call_passes_one() {
+        let wasm = wat::parse_str(
+            r#"(module
+                (func $enc (param i32 i32) (result i32) local.get 0)
+                (func $fwd (param i32) (result i32)
+                    local.get 0 i32.const 7 call $enc)
+                (func $a (export "a") (result i32)
+                    i32.const 1 i32.const 2 call $enc drop
+                    i32.const 0 call $fwd)
+                (func $mixed (param i32 i32) (result i32) local.get 0)
+                (func $b (export "b") (param i32) (result i32)
+                    i32.const 1 i32.const 0 call $mixed drop
+                    local.get 0 i32.const 0 call $mixed)
+                (func $written (param i32) (result i32)
+                    i32.const 3 local.set 0 local.get 0)
+                (func $c (export "c") (result i32) i32.const 1 call $written)
+                (func $uncalled (param i32) (result i32) local.get 0)
+                (func $computed (param i32 i32) (result i32) local.get 0)
+                (func $d (export "d") (result i32)
+                    i32.const 1 i32.const 2 i32.add i32.const 0 call $computed))
+            "#,
+        )
+        .expect("wat parses");
+        let m = crate::wasm::WasmModule::parse(&wasm).expect("module parses");
+        // Directly from `i32.const`, and through `$fwd`'s literal parameter.
+        assert!(param_always_literal(&m, 0, 0, 0));
+        assert!(param_always_literal(&m, 1, 0, 0));
+        assert!(param_always_literal(&m, 0, 1, 0));
+        // One call passes the export's own argument.
+        assert!(!param_always_literal(&m, 3, 0, 0));
+        assert!(param_always_literal(&m, 3, 1, 0));
+        // An export's parameter, a parameter the callee overwrites, one with
+        // no call, and an argument computed by more than one instruction.
+        assert!(!param_always_literal(&m, 4, 0, 0));
+        assert!(!param_always_literal(&m, 5, 0, 0));
+        assert!(!param_always_literal(&m, 7, 0, 0));
+        assert!(!param_always_literal(&m, 8, 0, 0));
+        assert!(param_always_literal(&m, 8, 1, 0));
+    }
+
+    /// A constant condition picks between two symbol arms; anything else
+    /// (an unknown condition, an integer arm that may be a raw `Val`) does
+    /// not.
+    #[test]
+    fn a_constant_condition_takes_its_symbol_arm() {
+        let sym =
+            |s: &str| StackVal::HostCallResult(Box::new(SorobanExpr::SymbolLiteral(s.to_string())));
+        let (t, e) = (sym("TotalShares"), sym("TokenShare"));
+        assert_eq!(
+            constant_symbol_arm(&StackVal::I32(1), &t, &e),
+            Some(t.clone())
+        );
+        assert_eq!(
+            constant_symbol_arm(&StackVal::I32(0), &t, &e),
+            Some(e.clone())
+        );
+        let zero = StackVal::Eqz(Box::new(StackVal::I64(0)));
+        assert_eq!(constant_symbol_arm(&zero, &t, &e), Some(t.clone()));
+        assert_eq!(
+            constant_symbol_arm(&StackVal::Param("f".into()), &t, &e),
+            None
+        );
+        assert_eq!(
+            constant_symbol_arm(&StackVal::I32(1), &StackVal::I64(10), &e),
+            None
+        );
+    }
+
     #[test]
     fn is_symbol_from_lm_builder_classifies_wrappers() {
         // $enc = the small-symbol encoder (carries the _/0/A/a byte boundaries).
@@ -40113,6 +40651,8 @@ mod tests {
                 gap_zero: None,
                 limits: DkLimits::STANDARD,
                 proto: None,
+                static_reads: Vec::new(),
+                unlisted_static: false,
             };
             ev.eval_call(disp, vec![sel, payload], 0)
         };
@@ -41117,6 +41657,8 @@ mod tests {
             gap_zero: None,
             limits: DkLimits::STANDARD,
             proto: None,
+            static_reads: Vec::new(),
+            unlisted_static: false,
         };
         ev.store(0, DkVal::I64(0x1122334455667788), 8);
         ev.store(16, DkVal::Arg(0), 8);
@@ -41492,6 +42034,8 @@ mod tests {
             gap_zero: None,
             limits: DkLimits::STANDARD,
             proto: None,
+            static_reads: Vec::new(),
+            unlisted_static: false,
         };
         assert!(ev.eval_call(9, vec![DkVal::I32(1)], 0).is_none());
     }
@@ -43674,5 +44218,27 @@ mod tests {
         let stmts = vec![option_getter_let(n)];
         let before = format!("{stmts:?}");
         assert_eq!(format!("{:?}", fold_checked_option_reads(stmts)), before);
+    }
+
+    /// A key constructor's run read static bytes the module overwrites at a
+    /// constant address: the key it built is not proven (PR #154 review).
+    #[test]
+    fn a_store_into_the_read_bytes_is_seen() {
+        let wasm = wat::parse_str(
+            r#"(module
+                (memory 17)
+                (data (i32.const 1048576) "AdminOwner")
+                (func (param i32)
+                    i32.const 1048576
+                    i32.const 79
+                    i32.store8 offset=2)
+                (func (result i32)
+                    i32.const 1048576
+                    i32.load8_u offset=2))"#,
+        )
+        .expect("valid WAT");
+        let module = WasmModule::parse(&wasm).expect("parse");
+        assert!(static_bytes_stored_to(&module, &[(1048576, 1048581)]));
+        assert!(!static_bytes_stored_to(&module, &[(1048581, 1048586)]));
     }
 }
