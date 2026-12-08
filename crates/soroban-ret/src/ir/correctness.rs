@@ -3531,6 +3531,334 @@ fn rewrite_element_reads(e: SorobanExpr, as_element: bool) -> SorobanExpr {
     }
 }
 
+/// Collection methods that mutate their receiver in place in the SDK, while
+/// the host function under them (`map_put`, `vec_push_back`, `map_del`, …)
+/// returns the new collection. The lift writes the host's result as the
+/// method call, so `x.set(k, v)` in value position means "`x` after the
+/// set". In Rust it is `()` (or, for `remove`, the removed `Option`).
+const IN_PLACE_MUTATORS: &[&str] = &[
+    "set",
+    "push_back",
+    "push_front",
+    "remove",
+    "append",
+    "insert",
+];
+
+fn is_in_place_mutation(e: &SorobanExpr) -> bool {
+    matches!(
+        e,
+        SorobanExpr::MethodCall { object, method, .. }
+            if IN_PLACE_MUTATORS.contains(&method.as_str())
+                && matches!(object.as_ref(), SorobanExpr::NamedLocal(_) | SorobanExpr::Local(_))
+    )
+}
+
+fn receiver_name(e: &SorobanExpr) -> Option<String> {
+    match e {
+        SorobanExpr::MethodCall { object, .. } => match object.as_ref() {
+            SorobanExpr::NamedLocal(n) => Some(n.clone()),
+            SorobanExpr::Local(i) => Some(format!("var_{i}")),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn expr_any(e: &SorobanExpr, pred: &dyn Fn(&SorobanExpr) -> bool) -> bool {
+    if pred(e) {
+        return true;
+    }
+    let found = std::cell::Cell::new(false);
+    map_subexprs(e.clone(), &|x| {
+        if !found.get() && expr_any(&x, pred) {
+            found.set(true);
+        }
+        x
+    });
+    found.get()
+}
+
+fn names_of(e: &SorobanExpr) -> HashSet<String> {
+    let mut out = HashSet::new();
+    visit_expr_names(e, &mut out);
+    out
+}
+
+/// Does any statement bind, assign or mutate in place one of `names`?
+fn stmts_write_any(stmts: &[SorobanStmt], names: &HashSet<String>) -> bool {
+    let mutates = |e: &SorobanExpr| {
+        expr_any(e, &|x| {
+            is_in_place_mutation(x) && receiver_name(x).is_some_and(|n| names.contains(&n))
+        })
+    };
+    stmts.iter().any(|s| match s {
+        SorobanStmt::Let { name, value, .. }
+        | SorobanStmt::Assign {
+            target: name,
+            value,
+        } => names.contains(name) || mutates(value),
+        SorobanStmt::Expr(e) | SorobanStmt::Return(Some(e)) => mutates(e),
+        SorobanStmt::If {
+            condition,
+            then_body,
+            else_body,
+        } => {
+            mutates(condition)
+                || stmts_write_any(then_body, names)
+                || stmts_write_any(else_body, names)
+        }
+        SorobanStmt::Match { scrutinee, arms } => {
+            mutates(scrutinee) || arms.iter().any(|a| stmts_write_any(&a.body, names))
+        }
+        SorobanStmt::Loop { body } | SorobanStmt::Block(body) => stmts_write_any(body, names),
+        SorobanStmt::For {
+            var,
+            start,
+            end,
+            body,
+            ..
+        } => names.contains(var) || mutates(start) || mutates(end) || stmts_write_any(body, names),
+        SorobanStmt::Return(None)
+        | SorobanStmt::Comment(_)
+        | SorobanStmt::Break
+        | SorobanStmt::Continue => false,
+    })
+}
+
+/// The in-place mutations a statement uses as values, outside any operand
+/// that is evaluated only on some paths (`&&`, `||`, a `select`).
+fn unconditional_mutation_values(e: &SorobanExpr, out: &mut Vec<SorobanExpr>) {
+    if is_in_place_mutation(e) {
+        if !out.contains(e) {
+            out.push(e.clone());
+        }
+        return;
+    }
+    if matches!(
+        e,
+        SorobanExpr::And(..) | SorobanExpr::Or(..) | SorobanExpr::Select { .. }
+    ) {
+        return;
+    }
+    let found = std::cell::RefCell::new(Vec::new());
+    map_subexprs(e.clone(), &|x| {
+        unconditional_mutation_values(&x, &mut found.borrow_mut());
+        x
+    });
+    for x in found.into_inner() {
+        if !out.contains(&x) {
+            out.push(x);
+        }
+    }
+}
+
+fn replace_expr(e: SorobanExpr, from: &SorobanExpr, to: &SorobanExpr) -> SorobanExpr {
+    if &e == from {
+        return to.clone();
+    }
+    map_subexprs(e, &|x| replace_expr(x, from, to))
+}
+
+fn replace_in_stmt(s: SorobanStmt, from: &SorobanExpr, to: &SorobanExpr) -> SorobanStmt {
+    match s {
+        SorobanStmt::Expr(e) => SorobanStmt::Expr(replace_expr(e, from, to)),
+        SorobanStmt::Return(Some(e)) => SorobanStmt::Return(Some(replace_expr(e, from, to))),
+        SorobanStmt::Let {
+            name,
+            mutable,
+            value,
+        } => SorobanStmt::Let {
+            name,
+            mutable,
+            value: replace_expr(value, from, to),
+        },
+        SorobanStmt::Assign { target, value } => SorobanStmt::Assign {
+            target,
+            value: replace_expr(value, from, to),
+        },
+        SorobanStmt::If {
+            condition,
+            then_body,
+            else_body,
+        } => SorobanStmt::If {
+            condition: replace_expr(condition, from, to),
+            then_body,
+            else_body,
+        },
+        other => other,
+    }
+}
+
+/// The value expressions of a statement itself (not of the bodies it holds).
+fn stmt_own_exprs(s: &SorobanStmt) -> Vec<&SorobanExpr> {
+    match s {
+        SorobanStmt::Expr(e)
+        | SorobanStmt::Return(Some(e))
+        | SorobanStmt::Let { value: e, .. }
+        | SorobanStmt::Assign { value: e, .. } => vec![e],
+        SorobanStmt::If { condition, .. } => vec![condition],
+        _ => vec![],
+    }
+}
+
+/// A collection mutated in place and used as a value in the same breath
+/// (issue #80). The host's `map_put(m, k, v)` returns the new map and the
+/// SDK's `m.set(k, v)` stores it back into `m`; the lift renders the host
+/// result as the call, so comet's `gulp` stored `&records.set(t, rec)`.
+/// That compiles (`()` is a `Val`) and stores void where the contract
+/// stores the map, and `&gauges.remove(token)` stores the removed entry.
+///
+/// The value is the receiver after the call. It becomes the receiver:
+/// - when the same call already ran as a statement earlier in this body,
+///   with no write to the receiver or the call's arguments in between and
+///   no hole among the arguments (two holes are not provably one value);
+/// - otherwise, by running the call as a statement just before, when the
+///   statement stores or returns exactly that value and the receiver is not
+///   read afterwards (a later read could mean the collection before the
+///   call). Elsewhere a `()` does not compile, so it is not silently wrong,
+///   and the lift's receivers there are often mistyped already.
+///
+/// A chain (`m.set(a, x).set(b, y)`) unfolds one call at a time. Only a
+/// receiver the function binds is taken: an unbound one becomes a hole
+/// later, and so would the statement made from it.
+pub fn materialize_in_place_mutation_values(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    let mut bound = HashSet::new();
+    collect_let_names(&stmts, &mut bound);
+    materialize_in(stmts, &bound)
+}
+
+fn materialize_in(stmts: Vec<SorobanStmt>, bound: &HashSet<String>) -> Vec<SorobanStmt> {
+    let stmts: Vec<SorobanStmt> = stmts
+        .into_iter()
+        .map(|s| match s {
+            SorobanStmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => SorobanStmt::If {
+                condition,
+                then_body: materialize_in(then_body, bound),
+                else_body: materialize_in(else_body, bound),
+            },
+            SorobanStmt::Match { scrutinee, arms } => SorobanStmt::Match {
+                scrutinee,
+                arms: arms
+                    .into_iter()
+                    .map(|a| super::soroban_ir::MatchArm {
+                        pattern: a.pattern,
+                        body: materialize_in(a.body, bound),
+                    })
+                    .collect(),
+            },
+            SorobanStmt::Loop { body } => SorobanStmt::Loop {
+                body: materialize_in(body, bound),
+            },
+            SorobanStmt::Block(body) => SorobanStmt::Block(materialize_in(body, bound)),
+            SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body,
+            } => SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body: materialize_in(body, bound),
+            },
+            other => other,
+        })
+        .collect();
+
+    let mut out: Vec<SorobanStmt> = Vec::with_capacity(stmts.len());
+    for i in 0..stmts.len() {
+        let mut stmt = stmts[i].clone();
+        // Each pass takes the innermost calls of a chain; the next sees the
+        // call that was on top of them.
+        for _ in 0..32 {
+            let mut progress = false;
+            // A statement that is itself the call is the mutation, not a
+            // value: only its arguments are looked at. So is a statement
+            // chain `m.set(a, x).set(b, y);`: it is no value anyone stores,
+            // and it does not compile as it stands (`().set`), so it is not
+            // silently wrong; unfolding it would only show rustc each link
+            // of a receiver the lift mistyped.
+            let own_call = matches!(&stmt, SorobanStmt::Expr(SorobanExpr::MethodCall { method, .. })
+                if IN_PLACE_MUTATORS.contains(&method.as_str()));
+            let mut calls = Vec::new();
+            for e in stmt_own_exprs(&stmt) {
+                match e {
+                    SorobanExpr::MethodCall { args, .. } if own_call => {
+                        for a in args {
+                            unconditional_mutation_values(a, &mut calls);
+                        }
+                    }
+                    _ => unconditional_mutation_values(e, &mut calls),
+                }
+            }
+            for call in calls {
+                let Some(recv_name) = receiver_name(&call).filter(|n| bound.contains(n)) else {
+                    continue;
+                };
+                let SorobanExpr::MethodCall { object, args, .. } = &call else {
+                    continue;
+                };
+                let receiver = object.as_ref().clone();
+                let mut watched = names_of(&call);
+                watched.insert(recv_name.clone());
+                // Case 1: the same call ran as a statement earlier.
+                let holed = args.iter().any(|a| expr_any(a, &|x| x.is_never_rooted()));
+                let earlier = (!holed)
+                    .then(|| {
+                        out.iter()
+                            .rposition(|s| matches!(s, SorobanStmt::Expr(e) if *e == call))
+                    })
+                    .flatten();
+                if let Some(j) = earlier
+                    && !stmts_write_any(&out[j + 1..], &watched)
+                {
+                    cov_mark::hit!(in_place_mutation_value_is_receiver);
+                    stmt = replace_in_stmt(stmt, &call, &receiver);
+                    progress = true;
+                    continue;
+                }
+                // Case 2: run it first, when the statement stores or returns
+                // exactly the call's value (where a `()` is accepted and so
+                // silently wrong; anywhere else it does not compile), and
+                // nothing reads the receiver after: not the statements that
+                // follow, and not the rest of this one.
+                let stored_or_returned = match &stmt {
+                    SorobanStmt::Expr(SorobanExpr::StorageSet { value, .. }) => **value == call,
+                    SorobanStmt::Return(Some(e)) => *e == call,
+                    _ => false,
+                };
+                if !stored_or_returned {
+                    continue;
+                }
+                let mut later = stmts[i + 1..].to_vec();
+                later.push(replace_in_stmt(
+                    stmt.clone(),
+                    &call,
+                    &SorobanExpr::UnknownVal,
+                ));
+                if !collect_referenced_names(&later).contains(&recv_name) {
+                    cov_mark::hit!(in_place_mutation_value_hoisted);
+                    out.push(SorobanStmt::Expr(call.clone()));
+                    stmt = replace_in_stmt(stmt, &call, &receiver);
+                    progress = true;
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+        out.push(stmt);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5619,5 +5947,151 @@ mod tests {
             panic!("{:?}", out[7]);
         };
         assert_eq!(method_of(discarded), "get");
+    }
+
+    fn m_set(recv: &str, k: SorobanExpr, v: SorobanExpr) -> SorobanExpr {
+        SorobanExpr::MethodCall {
+            object: Box::new(SorobanExpr::NamedLocal(recv.into())),
+            method: "set".into(),
+            args: vec![k, v],
+        }
+    }
+
+    fn store(value: SorobanExpr) -> SorobanStmt {
+        SorobanStmt::Expr(SorobanExpr::StorageSet {
+            storage_type: StorageType::Persistent,
+            key: Box::new(SorobanExpr::SymbolLiteral("Records".into())),
+            value: Box::new(value),
+        })
+    }
+
+    fn let_map(name: &str) -> SorobanStmt {
+        SorobanStmt::Let {
+            name: name.into(),
+            mutable: true,
+            value: SorobanExpr::UnknownVal,
+        }
+    }
+
+    /// comet `gulp`: `set(&K, &records.set(t, rec))` stores `()`. The set
+    /// runs first and the map itself is stored.
+    #[test]
+    fn a_stored_in_place_mutation_stores_the_collection() {
+        cov_mark::check!(in_place_mutation_value_hoisted);
+        let call = m_set(
+            "vp",
+            SorobanExpr::Param("t".into()),
+            SorobanExpr::UnknownVal,
+        );
+        let out = materialize_in_place_mutation_values(vec![let_map("vp"), store(call.clone())]);
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert!(
+            matches!(&out[1], SorobanStmt::Expr(e) if *e == call),
+            "{out:?}"
+        );
+        assert!(
+            matches!(&out[2], SorobanStmt::Expr(SorobanExpr::StorageSet { value, .. })
+                if **value == SorobanExpr::NamedLocal("vp".into())),
+            "{out:?}"
+        );
+    }
+
+    /// The same call already ran as a statement: the value is the receiver,
+    /// with nothing run twice.
+    #[test]
+    fn a_mutation_that_already_ran_is_its_receiver() {
+        cov_mark::check!(in_place_mutation_value_is_receiver);
+        let call = m_set(
+            "gauges",
+            SorobanExpr::Param("token".into()),
+            SorobanExpr::Param("gauge".into()),
+        );
+        let len = SorobanExpr::MethodCall {
+            object: Box::new(call.clone()),
+            method: "len".into(),
+            args: vec![],
+        };
+        let out = materialize_in_place_mutation_values(vec![
+            let_map("gauges"),
+            SorobanStmt::Expr(call.clone()),
+            SorobanStmt::Expr(len),
+            store(call),
+        ]);
+        assert_eq!(out.len(), 4, "{out:?}");
+        let gauges = SorobanExpr::NamedLocal("gauges".into());
+        assert!(
+            matches!(&out[2], SorobanStmt::Expr(SorobanExpr::MethodCall { object, .. }) if **object == gauges),
+            "{out:?}"
+        );
+        assert!(
+            matches!(&out[3], SorobanStmt::Expr(SorobanExpr::StorageSet { value, .. }) if **value == gauges),
+            "{out:?}"
+        );
+    }
+
+    /// A later read of the receiver could mean the collection before the
+    /// call, and a write in between makes the earlier statement another
+    /// value: neither is rewritten.
+    #[test]
+    fn a_mutation_value_is_left_when_the_receiver_is_read_or_written() {
+        let call = m_set(
+            "vp",
+            SorobanExpr::Param("t".into()),
+            SorobanExpr::UnknownVal,
+        );
+        let read_after = vec![
+            let_map("vp"),
+            store(call.clone()),
+            SorobanStmt::Expr(SorobanExpr::MethodCall {
+                object: Box::new(SorobanExpr::NamedLocal("vp".into())),
+                method: "len".into(),
+                args: vec![],
+            }),
+        ];
+        let out = materialize_in_place_mutation_values(read_after.clone());
+        assert_eq!(format!("{out:?}"), format!("{read_after:?}"));
+
+        let exact = m_set(
+            "vp",
+            SorobanExpr::Param("t".into()),
+            SorobanExpr::Param("r".into()),
+        );
+        let written_between = vec![
+            let_map("vp"),
+            SorobanStmt::Expr(exact.clone()),
+            SorobanStmt::Assign {
+                target: "vp".into(),
+                value: SorobanExpr::UnknownVal,
+            },
+            SorobanStmt::Expr(SorobanExpr::MethodCall {
+                object: Box::new(exact),
+                method: "len".into(),
+                args: vec![],
+            }),
+            SorobanStmt::Expr(SorobanExpr::NamedLocal("vp".into())),
+        ];
+        let out = materialize_in_place_mutation_values(written_between.clone());
+        assert_eq!(format!("{out:?}"), format!("{written_between:?}"));
+    }
+
+    /// Only a value that is stored or returned is hoisted: elsewhere the
+    /// `()` does not compile, and a conditional operand may not run.
+    #[test]
+    fn a_mutation_value_that_is_not_stored_is_left() {
+        let call = m_set(
+            "vp",
+            SorobanExpr::Param("t".into()),
+            SorobanExpr::UnknownVal,
+        );
+        let body = vec![
+            let_map("vp"),
+            SorobanStmt::Let {
+                name: "x".into(),
+                mutable: false,
+                value: call,
+            },
+        ];
+        let out = materialize_in_place_mutation_values(body.clone());
+        assert_eq!(format!("{out:?}"), format!("{body:?}"));
     }
 }

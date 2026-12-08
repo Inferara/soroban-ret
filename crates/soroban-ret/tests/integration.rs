@@ -4389,3 +4389,32 @@ fn a_nested_void_exit_keeps_its_return() {
         .unwrap_or_else(|| panic!("no inner if:\n{src}"));
     assert!(inner.trim_end().ends_with("return;"), "{src}");
 }
+
+/// A collection mutated in place and stored in the same statement stores
+/// the collection, not the call's `()` (issue #80). The host's `map_put`
+/// returns the new map, the SDK's `Map::set` stores it back into the map,
+/// and the lift rendered the host's result as the call: comet's `gulp`
+/// stored `&vp.set(t, ..)`, which compiles (`()` is a `Val`) and writes void
+/// where the contract writes its records. aqua-rewards checked the gauge
+/// count on `gauges.set(..).len()` after running the same set.
+#[test]
+fn a_collection_mutated_in_place_is_stored_itself() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm"
+    ))
+    .expect("comet should decompile");
+    let body = body_after(&src, "pub fn gulp(");
+    assert!(body.contains("vp.set(t.clone(), "), "{body}");
+    assert!(
+        body.contains(".set(&DataKey::AllRecordData, &vp);"),
+        "{body}"
+    );
+    assert!(!body.contains("&vp.set("), "{body}");
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm"
+    ))
+    .expect("aqua-rewards should decompile");
+    assert!(src.contains("if reward_gauges_map.len() > 4 {"));
+    assert!(!src.contains("&reward_gauges_map.set("));
+    assert!(!src.contains("&reward_gauges_map.remove("));
+}
