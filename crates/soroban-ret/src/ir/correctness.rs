@@ -3469,11 +3469,7 @@ pub fn unchecked_element_reads(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
     let mut option_names = HashSet::new();
     let mut aliases = Vec::new();
     collect_option_uses(&stmts, &mut option_names, &mut aliases);
-    if let Some(SorobanStmt::Expr(tail)) = stmts.last()
-        && let Some(n) = local_use_name(tail)
-    {
-        option_names.insert(n);
-    }
+    tail_value_names(&stmts, &mut option_names);
     // `let b = a;`: what `b` is used as, `a` is too. A copy into a name
     // only read as the element is the element (issue #73: arb-bot's swap
     // call names, copied out of the decoded call tuple).
@@ -3487,6 +3483,35 @@ pub fn unchecked_element_reads(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
         }
     }
     rewrite_element_reads_stmts(stmts, &option_names)
+}
+
+/// Names a body returns as its value into `out`: a tail `Expr`, and the
+/// tails of a final `if`, `match` or block, at any depth (PR #160 review).
+/// Their type is the function's, which may be the `Option` itself:
+/// `let b = a; if c { b } else { None }` returns `b`, so `a` stays `get`.
+fn tail_value_names(stmts: &[SorobanStmt], out: &mut HashSet<String>) {
+    match stmts.last() {
+        Some(SorobanStmt::Expr(tail)) => {
+            if let Some(n) = local_use_name(tail) {
+                out.insert(n);
+            }
+        }
+        Some(SorobanStmt::If {
+            then_body,
+            else_body,
+            ..
+        }) => {
+            tail_value_names(then_body, out);
+            tail_value_names(else_body, out);
+        }
+        Some(SorobanStmt::Match { arms, .. }) => {
+            for arm in arms {
+                tail_value_names(&arm.body, out);
+            }
+        }
+        Some(SorobanStmt::Block(body)) => tail_value_names(body, out),
+        _ => {}
+    }
 }
 
 /// Names used as an `Option` into `out`; each copy `b = a` of one name into
@@ -6611,6 +6636,34 @@ mod tests {
         };
         assert_eq!(let_value(0), "get_unchecked");
         assert_eq!(let_value(3), "get");
+    }
+
+    /// `let a = v.get(0); let b = a; if c { b } else { None }`: `b` is the
+    /// function's value through the tail `if`, so it may be the `Option`
+    /// itself and `a` stays `get` (PR #160 review).
+    #[test]
+    fn a_copy_returned_through_a_tail_if_stays_an_option() {
+        let out = unchecked_element_reads(vec![
+            SorobanStmt::Let {
+                name: "a".into(),
+                mutable: false,
+                value: elem_get("v", 0),
+            },
+            SorobanStmt::Let {
+                name: "b".into(),
+                mutable: false,
+                value: SorobanExpr::NamedLocal("a".into()),
+            },
+            SorobanStmt::If {
+                condition: SorobanExpr::Param("c".into()),
+                then_body: vec![SorobanStmt::Expr(SorobanExpr::NamedLocal("b".into()))],
+                else_body: vec![SorobanStmt::Expr(SorobanExpr::UnknownVal)],
+            },
+        ]);
+        match &out[0] {
+            SorobanStmt::Let { value, .. } => assert_eq!(method_of(value), "get"),
+            other => panic!("{other:?}"),
+        }
     }
 
     /// `let mut len = calls.len();` then `len = <a Val field of a call
