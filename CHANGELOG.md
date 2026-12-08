@@ -20,6 +20,7 @@ and returns `todo!()`. A getter that does return an `Option`
 (`history_retention_period -> Option<u64>`) keeps the read as its value.
 The ratchet drops 239 → 232.
 
+
 ### Fixed — a constant key index builds the key its constructor's bytecode builds (issue #80)
 
 aqua-amm builds its access-control keys through a constructor that maps a
@@ -49,6 +50,7 @@ the constant's `u64` value (`timestamp <= 18446744073709292415`, not
 `<= -259201`). The ratchet rises from 235 to 239: an honest unmask of errors
 already in those functions, which the fake returns' type errors had hidden.
 
+
 ### Fixed — an event with one symbol topic publishes a one-element tuple (issue #73)
 
 The host takes an event's topics as a `Vec`. A contract that publishes one
@@ -71,6 +73,7 @@ Where the receiver is known to be a tuple (a parameter, the element of a
 constant within it, the read is now `t.N`. The ratchet falls from 261 to
 250. band's three reads now show what the lift compares them with (a
 `Symbol` against `0`), errors the missing method had hidden.
+
 
 ### Fixed — a `Result` whose `Err` arm the lift loses is not read as `Ok` (issue #80)
 
@@ -97,6 +100,17 @@ soroswap's `remove_liquidity` and `sort_tokens` rendered
 `Ok(vec![&env, a, b])` under `Result<(i128, i128), _>` and
 `Result<(Address, Address), _>`, two hard errors. They now render
 `Ok((a, b))`.
+
+### Fixed — an outer `else` is not taken by an inner one-armed `if`
+
+`if a { if b { x } } else { y }; z` puts the inner `if`'s `end` right
+before the outer `else`. When the structurizer finished an `if`'s then arm,
+it read any `else` that came next as that `if`'s own. The inner `if` took
+the outer `else`: `y` ran where `a && !b`, and the outer `if` got an empty
+else arm with `z` inside its then arm. An `if` now gets an else arm only
+where its then arm stopped at an `else`. None of the 24 mainnet contracts
+has this shape (LLVM emits `block`/`br_if`), so the corpus output does not
+change.
 
 ### Fixed — a sorted pair is not read unsorted; a call is not run twice for its value (issue #80)
 
