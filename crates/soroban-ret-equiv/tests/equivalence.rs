@@ -121,6 +121,7 @@ const MUST_EXECUTE_CONTRACTS: &[&str] = &[
     "fxdao-liquidity-locking-pool-CDCART6W",
     "ybx-claim-contract-CBBM3WOK",
     "arb-bot-contract-CCBVCCNP",
+    "fxdao-oracle-CB5OTV4G",
 ];
 
 /// Minimum functions differentially executed. Guards against silent coverage
@@ -203,7 +204,11 @@ const HOLE_CASE_CEILING: usize = 2833;
 ///
 /// 24 at issue #73's unchecked element reads, up from 17: seven fxdao-llp
 /// functions (see [`HOLE_CASE_CEILING`]).
-const HOLE_FN_CEILING: usize = 24;
+///
+/// 37 at issue #80's decoded-struct layout, up from 24: thirteen
+/// fxdao-oracle functions, executed for the first time (see
+/// [`HOLE_CASE_CEILING`]).
+const HOLE_FN_CEILING: usize = 37;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against

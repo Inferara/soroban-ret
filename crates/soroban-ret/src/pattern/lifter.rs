@@ -1966,9 +1966,13 @@ impl<'a> LiftContext<'a> {
     /// `CoreData { dp, tick }`), and only the low one is the loaded value.
     /// Otherwise those slots become unknown.
     fn copy_or_clear_word_tail(&mut self, id: u32, base: i32) {
+        // A copy onto an overlapping word is not carried: the store has
+        // already replaced part of the source the loop would read (a copy
+        // from `s` to `s + 4` would give both fields the lower one's value;
+        // PR #168 review).
         let src = self
             .prev_wide_load
-            .filter(|&(sid, s)| (sid, s) != (id, base));
+            .filter(|&(sid, s)| sid != id || (s - base).abs() >= 8);
         for k in 1..8 {
             let copied =
                 src.and_then(|(sid, s)| self.frame_slots.borrow().get(&(sid, s + k)).cloned());
@@ -7097,11 +7101,28 @@ impl<'a> LiftContext<'a> {
                                         .as_ref()
                                         .map_or(0, |l| l.extent)
                                         .max(16 * (fields + 1));
-                                    self.frame_slots.borrow_mut().retain(|(sid, off), _| {
-                                        *sid != *id
-                                            || *off < base.base
-                                            || *off >= base.base + extent
-                                    });
+                                    // Stored as unknown, not removed: a
+                                    // missing slot is refilled from its one
+                                    // journalled store, the stale value
+                                    // (PR #168 review).
+                                    let in_result = |(sid, off): &(u32, i32)| {
+                                        *sid == *id
+                                            && *off >= base.base
+                                            && *off < base.base + extent
+                                    };
+                                    let stale: Vec<(u32, i32)> = self
+                                        .frame_slots
+                                        .borrow()
+                                        .keys()
+                                        .chain(self.slot_defs.borrow().keys())
+                                        .filter(|k| in_result(k))
+                                        .copied()
+                                        .collect();
+                                    let mut slots = self.frame_slots.borrow_mut();
+                                    for k in stale {
+                                        slots.insert(k, StackVal::Unknown);
+                                    }
+                                    drop(slots);
                                     // result_ptr + 0 = error flag (0 = success)
                                     self.frame_slots
                                         .borrow_mut()
