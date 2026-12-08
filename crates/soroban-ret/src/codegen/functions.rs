@@ -550,6 +550,19 @@ fn generate_expr_base(expr: &SorobanExpr) -> TokenStream {
                     topics.iter().collect()
                 };
                 let topic_exprs: Vec<_> = topic_list.iter().map(|t| generate_expr(t)).collect();
+                // The host takes the topics as a `Vec`, so a lone symbol
+                // there is its one element (the lift folds a one-element
+                // topics vector to that element: aqua's `kill_claim`).
+                // `(sym)` is the symbol itself, which is no `Topics`; the
+                // one-element tuple `(sym,)` is (issue #73).
+                if let [SorobanExpr::SymbolLiteral(_)] = topic_list.as_slice() {
+                    let topic = &topic_exprs[0];
+                    return if never_data {
+                        quote! { env.events().publish::<_, ()>((#topic,), #data) }
+                    } else {
+                        quote! { env.events().publish((#topic,), #data) }
+                    };
+                }
                 // A lost topic tuple / lost data renders as a bare `todo!()`
                 // (`!`). `publish<T: Topics, D: IntoVal<..>>` cannot infer a
                 // type from `!`, so rustc falls back to `()` — which the
@@ -2683,6 +2696,32 @@ mod generate_expr_tests {
         let out = collapse(&s(generate_expr(&e)));
         assert!(out.contains("env . events () . publish"));
         assert!(out.contains("symbol_short ! (\"t\")"));
+    }
+
+    /// A lone symbol topic is the one element of the topics vector: a
+    /// one-element tuple, not the bare symbol (no `Topics`; issue #73).
+    #[test]
+    fn publish_event_single_symbol_topic_is_a_one_tuple() {
+        let e = SorobanExpr::PublishEvent {
+            event_name: None,
+            topics: vec![SorobanExpr::SymbolLiteral("kill_claim".into())],
+            data: boxed(SorobanExpr::Void),
+        };
+        let out = collapse(&s(generate_expr(&e)));
+        assert!(
+            out.contains("publish ((Symbol :: new (& env , \"kill_claim\") ,) ,"),
+            "{out}"
+        );
+        let lost_data = SorobanExpr::PublishEvent {
+            event_name: None,
+            topics: vec![SorobanExpr::SymbolLiteral("t".into())],
+            data: boxed(SorobanExpr::UnknownVal),
+        };
+        let out = collapse(&s(generate_expr(&lost_data)));
+        assert!(
+            out.contains("publish :: < _ , () > ((symbol_short ! (\"t\") ,) ,"),
+            "{out}"
+        );
     }
 
     #[test]
