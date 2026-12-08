@@ -750,7 +750,13 @@ use std::process::Command;
 /// read itself where the bytecode returns a value computed from it (a
 /// default, a struct field, the read divided by 1000). Those values are
 /// holes now, with no unmasking.
-const ERROR_CEILING: u32 = 232;
+/// → 229 (issue #80: a collection mutated in place and used as a value is
+/// the collection, −3). `x.set(k, v)` in value position is the host's new
+/// map, which Rust spells `x` after `x.set(k, v);`. aqua-rewards
+/// `gauges.set(..).len()` (E0599 on `()`) and aqua-amm's tail `map.set(..)`
+/// returned as the map now type-check; comet's `gulp` stores `&vp` where it
+/// silently stored `&()`.
+const ERROR_CEILING: u32 = 229;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

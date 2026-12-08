@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a collection mutated in place and stored stores the collection, not `()` (issue #80)
+
+The host's `map_put(m, k, v)` returns the new map, and the SDK's
+`m.set(k, v)` stores it back into `m`. The lift rendered the host's result
+as the method call, so a statement that stores the updated collection
+stored the call: comet's `gulp` wrote `&vp.set(t, rec)`, which compiles
+(`()` is a `Val`) and writes void where the contract writes its records.
+aqua-rewards stored `&gauges.remove(token)` (the removed entry) and
+`&expired_at.set(..)`. Such a value is now the collection: the receiver,
+when the same call already ran as a statement with nothing written in
+between, or else the call runs as a statement just before, when the value
+is exactly what is stored or returned and the receiver is not read after.
+aqua-rewards' gauge-count check reads `gauges.len()`. The ratchet drops
+232 → 229.
+
 ### Fixed — an arm that ends a `()` function keeps what follows the `if` off its path (issue #80)
 
 At a function's top level a wasm `return` emits no statement; the function's
