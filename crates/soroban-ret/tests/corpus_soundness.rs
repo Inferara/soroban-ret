@@ -756,7 +756,12 @@ use std::process::Command;
 /// `gauges.set(..).len()` (E0599 on `()`) and aqua-amm's tail `map.set(..)`
 /// returned as the map now type-check; comet's `gulp` stores `&vp` where it
 /// silently stored `&()`.
-const ERROR_CEILING: u32 = 229;
+/// → 227 (issue #73: arb-bot compiles, −2). `yeet` reads its call tuples'
+/// fields as `t.2` where a copy of the read (`let b = a;`) was kept as an
+/// `Option` though `b` is only used as the value. With the `Option` error
+/// gone, the `u32` loop length was seen assigned a `Val` field of the
+/// tuple: one wasm local's two uses under one name, now a hole.
+const ERROR_CEILING: u32 = 227;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

@@ -1,0 +1,24 @@
+version: 2
+updates:
+  # The upstream soroban-rs line (issue #75). Limited to the crates that define
+  # what soroban-ret can read and run, and grouped so the spec/meta/SDK/XDR
+  # crates, which must move together, arrive as one PR. Dependabot does not
+  # offer pre-releases for a stable requirement and does not touch crates that
+  # are only locked transitively (soroban-env-host): the weekly
+  # upstream-release-watch workflow reports those.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    labels:
+      - dependencies
+    allow:
+      - dependency-name: "soroban-*"
+      - dependency-name: "stellar-xdr"
+    groups:
+      soroban:
+        patterns:
+          - "soroban-*"
+          - "stellar-xdr"
+    open-pull-requests-limit: 5

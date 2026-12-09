@@ -9631,12 +9631,27 @@ impl<'a> LiftContext<'a> {
                     cov_mark::hit!(trap_branch_kept_as_guard);
                     // The condition is a hole: the lift of such conditions is
                     // not proven (a decode status read as a placeholder
-                    // constant, `2 != 69`), and `if has(k) { panic!() }` is
-                    // folded elsewhere into `get(k).unwrap()`, the opposite
-                    // test. A hole says only that the arm may trap here.
-                    self.stack.pop();
+                    // constant, `2 != 69`). A hole says only that the arm may
+                    // trap here. The one exact form is the host's `has(k)`
+                    // tested against `true` (arb-bot's `init` refuses a
+                    // second call): its `Bool` is `1` exactly when the key
+                    // is present, and the optimizer keeps a bare `if has(k)
+                    // { panic!() }` the lift emits as it is (issue #80).
+                    let condition = match self.stack.pop() {
+                        Some(StackVal::HostCallResult(e)) => match *e {
+                            SorobanExpr::Eq(has, one)
+                                if matches!(*has, SorobanExpr::StorageHas { .. })
+                                    && matches!(*one, SorobanExpr::I64Literal(1)) =>
+                            {
+                                cov_mark::hit!(trap_branch_has_test_kept);
+                                *has
+                            }
+                            _ => SorobanExpr::UnknownVal,
+                        },
+                        _ => SorobanExpr::UnknownVal,
+                    };
                     self.stmts.push(SorobanStmt::If {
-                        condition: SorobanExpr::UnknownVal,
+                        condition,
                         then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
                         else_body: Vec::new(),
                     });
