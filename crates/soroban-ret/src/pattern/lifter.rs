@@ -25345,18 +25345,18 @@ fn const_op(instr: &crate::wasm::ir::WasmInstr, x: i64, y: i64) -> DecodeSym {
 /// slot through locals, frame memory and calls to the stores to the result
 /// pointer; a field's offset is its lowest store.
 ///
-/// From the unpack on, the walk follows one path: past each `br_if` (a
-/// failed check), through each `br` to its block's end, into each `if`'s
-/// `then`. An enum decoder merges its variants' payloads into shared locals
-/// and stores them once; on this path those locals hold this struct's
-/// fields, so each store it sees is one this path makes. A loop back-edge,
-/// a `br_table`, a return or a trap ends the path. A call whose arguments
+/// From the unpack on, the walk follows the paths: past each `br_if` (a
+/// failed check), through each `br` to its block's end, into both arms of
+/// each `if` and each target of a `br_table`. A loop back-edge, a return or
+/// a trap ends a path. A call whose arguments
 /// carry one field is taken to write that field through each frame pointer
 /// it is given (a decode call's out-parameter: a tag word, then the value
 /// and its high word). A compare of a field is a flag, not the field.
 ///
-/// A field is `None` when no store of it is found or another field is stored
-/// at its offset: some wrappers return one field, or build a flag from one.
+/// A field is `None` when no store of it is found, another field is stored
+/// at its offset, paths place it differently, or a path that does not trap
+/// leaves anything else there: some wrappers return one field, or build a
+/// flag from one, or return a zero on one arm.
 /// The whole result is `None` when the walk meets an instruction it does not
 /// model or the unpack call is not found.
 fn trace_decode_field_offsets(
@@ -25379,12 +25379,18 @@ fn trace_decode_field_offsets(
         }
         _ => D::Other,
     };
-    // Each block opener's matching `end` (and an `if`'s `else`).
+    // Each block opener's matching `end`, and each `if`'s `else`.
     let mut ends: Vec<usize> = vec![usize::MAX; func.body.len()];
+    let mut elses: Vec<usize> = vec![usize::MAX; func.body.len()];
     let mut open: Vec<usize> = Vec::new();
     for (pc, instr) in func.body.iter().enumerate() {
         match instr {
             I::Block { .. } | I::Loop { .. } | I::If { .. } => open.push(pc),
+            I::Else => {
+                if let Some(&o) = open.last() {
+                    elses[o] = pc;
+                }
+            }
             I::End => {
                 if let Some(o) = open.pop() {
                     ends[o] = pc;
@@ -25403,10 +25409,12 @@ fn trace_decode_field_offsets(
         // (stack height, has a result, `end` index, is a loop)
         ctrl: Vec<(usize, bool, usize, bool)>,
         pc: usize,
-        // (field, offset, width) of each field store to the result that
-        // no later store has overwritten.
-        stores: Vec<(usize, i32, i32)>,
+        // (field, offset, width) of each store to the result that no later
+        // store has overwritten; the field is `None` for any other value.
+        stores: Vec<(Option<usize>, i32, i32)>,
         extent: i32,
+        // The path ended in a trap: the wrapper returns nothing on it.
+        trapped: bool,
     }
     // A store replaces whatever it overlaps (Greptile P1 on PR #168: a
     // field overwritten by a constant stayed the field).
@@ -25437,6 +25445,7 @@ fn trace_decode_field_offsets(
         pc: 0,
         stores: Vec::new(),
         extent: 0,
+        trapped: false,
     };
     first.locals.insert(0, D::Out(0));
     let mut unpacked = false;
@@ -25601,9 +25610,8 @@ fn trace_decode_field_offsets(
                             w.extent = w.extent.max(at + width);
                             w.stores
                                 .retain(|(_, so, sw)| *so + *sw <= at || at + width <= *so);
-                            if let D::Field(i) = v {
-                                w.stores.push((i, at, width));
-                            }
+                            let field = if let D::Field(i) = v { Some(i) } else { None };
+                            w.stores.push((field, at, width));
                         }
                         _ => {}
                     }
@@ -25710,9 +25718,21 @@ fn trace_decode_field_offsets(
                         end,
                         matches!(instr, I::Loop { .. }),
                     ));
+                    // Past the unpack an `if` forks the path: this walk runs
+                    // its `then` arm, a copy its `else` arm or nothing
+                    // (Greptile P1 on PR #168: an `else` that stores zero
+                    // where `then` stores the field was never seen).
+                    if unpacked && matches!(instr, I::If { .. }) {
+                        let mut other = w.clone();
+                        let e = elses[w.pc - 1];
+                        other.pc = if e == usize::MAX { end } else { e + 1 };
+                        work.push(other);
+                        if work.len() + done.len() > 256 {
+                            return None;
+                        }
+                    }
                 }
-                // Past the unpack the walk follows one path: an `if` runs its
-                // `then` arm, and reaching `else` leaves the `if`.
+                // A walk in a `then` arm that reaches `else` leaves the `if`.
                 I::Else => match w.ctrl.last() {
                     Some(&(_, _, end, _)) if unpacked => w.pc = end,
                     Some(&(h, ..)) => w.stack.truncate(h),
@@ -25756,7 +25776,11 @@ fn trace_decode_field_offsets(
                     }
                     continue 'paths;
                 }
-                I::Return | I::Unreachable if unpacked => break,
+                I::Return if unpacked => break,
+                I::Unreachable if unpacked => {
+                    w.trapped = true;
+                    break;
+                }
                 I::BrTable { .. } => {
                     pop(&mut w.stack);
                 }
@@ -25774,28 +25798,43 @@ fn trace_decode_field_offsets(
     if !unpacked {
         return None;
     }
-    // On each path, a field's offset is its lowest store, if no other field
+    // On each path, a field's offset is its lowest store, if nothing else
     // is stored there. A field is placed where every path that stores it
-    // places it.
+    // places it, and where no path that returns stores anything else.
     let mut offsets: Vec<Option<i32>> = vec![None; n];
+    let mut widths = vec![0i32; n];
     let mut seen = vec![false; n];
     for w in &done {
         for (i, slot) in offsets.iter_mut().enumerate() {
-            let Some(o) = w
+            let Some((o, fw)) = w
                 .stores
                 .iter()
-                .filter(|(f, ..)| *f == i)
-                .map(|(_, o, _)| *o)
+                .filter(|(f, ..)| *f == Some(i))
+                .map(|(_, o, fw)| (*o, *fw))
                 .min()
             else {
                 continue;
             };
-            let own = w.stores.iter().all(|(f, so, _)| *f == i || *so != o);
+            widths[i] = widths[i].max(fw);
+            let own = w.stores.iter().all(|(f, so, _)| *f == Some(i) || *so != o);
             let here = own.then_some(o);
             // A path that disagrees with an earlier one (or an earlier
             // conflict) leaves the field unplaced.
             *slot = if seen[i] && *slot != here { None } else { here };
             seen[i] = true;
+        }
+    }
+    for (i, slot) in offsets.iter_mut().enumerate() {
+        let Some(o) = *slot else { continue };
+        let other_value = done.iter().any(|w| {
+            !w.trapped
+                && w.stores
+                    .iter()
+                    .any(|(f, so, sw)| *f != Some(i) && *so < o + widths[i] && o < *so + *sw)
+        });
+        if other_value {
+            cov_mark::hit!(decode_trace_arm_stores_another_value);
+            *slot = None;
         }
     }
     let extent = done.iter().map(|w| w.extent).max().unwrap_or(0);
@@ -40431,6 +40470,62 @@ mod tests {
         let f = m.get_function(1).expect("wrapper");
         let layout = trace_decode_field_offsets(&m, f, keys as u32, 2).expect("traced");
         assert_eq!(layout.offsets, vec![None, Some(16)]);
+    }
+
+    /// An `if` whose `then` stores a field and whose `else` stores a zero
+    /// there does not place the field: the wrapper returns zero on one path
+    /// (Greptile P1 on PR #168). An arm that traps does not count, and a field
+    /// both arms store is still placed.
+    #[test]
+    fn trace_decode_field_offsets_walks_both_arms() {
+        let keys: u64 = 1_048_576;
+        let wrapper = |arms: &str| {
+            let wat = format!(
+                r#"(module
+                    (import "m" "a" (func $unpack (param i64 i64 i64 i64) (result i64)))
+                    (global $sp (mut i32) (i32.const 4096))
+                    (func $wrap (param i32 i64) (local i32)
+                        global.get $sp i32.const 32 i32.sub local.set 2
+                        local.get 1
+                        i64.const {keys_val}
+                        local.get 2 i64.extend_i32_u i64.const 32 i64.shl i64.const 4 i64.or
+                        i64.const {len_val}
+                        call $unpack drop
+                        local.get 0 local.get 2 i64.load i64.const 32 i64.shr_u i64.store offset=8
+                        local.get 1 i64.eqz
+                        {arms})
+                )"#,
+                keys_val = (keys << 32) | 4,
+                len_val = (2u64 << 32) | 4,
+            );
+            let m = WasmModule::parse(&wat::parse_str(&wat).expect("wat parses"))
+                .expect("module parses");
+            let f = m.get_function(1).expect("wrapper");
+            trace_decode_field_offsets(&m, f, keys as u32, 2)
+                .expect("traced")
+                .offsets
+        };
+        let field1 = "local.get 0 local.get 2 i64.load offset=8 i64.const 32 i64.shr_u \
+                      i64.store offset=16";
+        {
+            cov_mark::check!(decode_trace_arm_stores_another_value);
+            assert_eq!(
+                wrapper(&format!(
+                    "if {field1} else local.get 0 i64.const 0 i64.store offset=16 end"
+                )),
+                vec![Some(8), None]
+            );
+        }
+        assert_eq!(
+            wrapper(&format!(
+                "if {field1} else local.get 0 i64.const 0 i64.store offset=16 unreachable end"
+            )),
+            vec![Some(8), Some(16)]
+        );
+        assert_eq!(
+            wrapper(&format!("if {field1} else {field1} end")),
+            vec![Some(8), Some(16)]
+        );
     }
 
     /// A `u64` decoder writes its tag and value words and nothing past them,
