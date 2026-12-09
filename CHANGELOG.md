@@ -29,8 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that call.
 
 45 lost guards removed: aqua-amm 10, aqua-rewards 12, blend-backstop 10,
-blend-emitter 6, arb-bot 2, the two blend pools 3 each. Corpus errors 195 →
-192 (blend-emitter 9 → 6). Restoration 86.2 → 86.3 (blend pools 91.9 →
+blend-emitter 6, arb-bot 2, the two blend pools 3 each. Corpus errors 179 →
+176 (blend-emitter 9 → 6). Restoration 86.1 → 86.2 (blend pools 91.9 →
 93.0, blend-emitter 88.9 → 89.7, arb-bot 94.9 → 95.3). Equivalence
 unchanged (0 divergences, 2157 holes).
 
