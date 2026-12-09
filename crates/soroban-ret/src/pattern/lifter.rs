@@ -16699,12 +16699,22 @@ fn lift_inline_call_in(
 /// same with the `return` ending the `else` arm), through each arm's own
 /// sequence: in a function with no result the two are the same.
 fn fold_void_early_returns(stmts: &mut Vec<SorobanStmt>) {
+    fold_void_early_returns_in(stmts, true);
+}
+
+/// [`fold_void_early_returns`] over a sequence whose end is the helper's
+/// end (`at_end`) or not. A `return` leaves the whole helper, so it can be
+/// dropped only where what follows its arm is the helper's end on every
+/// enclosing level: in `if outer { if c { A; return } fail(E) } B`, dropping
+/// it would run `B` after `A` (Greptile P1 on PR #173).
+fn fold_void_early_returns_in(stmts: &mut Vec<SorobanStmt>, at_end: bool) {
     let mut i = 0;
     while i < stmts.len() {
         // Only a rest that is the helper's contract error and nothing else:
         // any other rest holds the helper's own decode traps, which the
         // optimizer drops as strays when they follow work.
-        let rest_here = i + 2 == stmts.len()
+        let rest_here = at_end
+            && i + 2 == stmts.len()
             && matches!(
                 stmts[i + 1],
                 SorobanStmt::Expr(SorobanExpr::PanicWithError(_))
@@ -16714,49 +16724,57 @@ fn fold_void_early_returns(stmts: &mut Vec<SorobanStmt>) {
             else_body,
             ..
         } = &mut stmts[i]
+            && rest_here
         {
-            fold_void_early_returns(then_body);
-            fold_void_early_returns(else_body);
             let ends = |b: &[SorobanStmt]| matches!(b.last(), Some(SorobanStmt::Return(None)));
             let falls = |b: &[SorobanStmt]| !b.last().is_some_and(is_terminator_stmt);
-            if rest_here {
-                let (then_ret, else_ret) = (ends(then_body), ends(else_body));
-                let target = if then_ret && falls(else_body) {
-                    Some(false)
-                } else if else_ret && falls(then_body) && !else_body.is_empty() {
-                    Some(true)
-                } else {
-                    None
+            let (then_ret, else_ret) = (ends(then_body), ends(else_body));
+            let target = if then_ret && falls(else_body) {
+                Some(false)
+            } else if else_ret && falls(then_body) && !else_body.is_empty() {
+                Some(true)
+            } else {
+                None
+            };
+            if let Some(into_then) = target {
+                cov_mark::hit!(void_helper_early_return_folded);
+                let rest: Vec<SorobanStmt> = stmts.drain(i + 1..).collect();
+                let SorobanStmt::If {
+                    condition,
+                    then_body,
+                    else_body,
+                } = &mut stmts[i]
+                else {
+                    unreachable!()
                 };
-                if let Some(into_then) = target {
-                    cov_mark::hit!(void_helper_early_return_folded);
-                    let rest: Vec<SorobanStmt> = stmts.drain(i + 1..).collect();
-                    let SorobanStmt::If {
+                let (ret_arm, run_arm) = if into_then {
+                    (&mut *else_body, &mut *then_body)
+                } else {
+                    (&mut *then_body, &mut *else_body)
+                };
+                ret_arm.pop();
+                run_arm.extend(rest);
+                // `if c {} else { B }` reads as `if !c { B }`.
+                if then_body.is_empty() {
+                    *condition = SorobanExpr::Not(Box::new(std::mem::replace(
                         condition,
-                        then_body,
-                        else_body,
-                    } = &mut stmts[i]
-                    else {
-                        unreachable!()
-                    };
-                    let (ret_arm, run_arm) = if into_then {
-                        (&mut *else_body, &mut *then_body)
-                    } else {
-                        (&mut *then_body, &mut *else_body)
-                    };
-                    ret_arm.pop();
-                    run_arm.extend(rest);
-                    fold_void_early_returns(run_arm);
-                    // `if c {} else { B }` reads as `if !c { B }`.
-                    if then_body.is_empty() {
-                        *condition = SorobanExpr::Not(Box::new(std::mem::replace(
-                            condition,
-                            SorobanExpr::UnknownVal,
-                        )));
-                        std::mem::swap(then_body, else_body);
-                    }
+                        SorobanExpr::UnknownVal,
+                    )));
+                    std::mem::swap(then_body, else_body);
                 }
             }
+        }
+        // An arm's end is the helper's end only for the sequence's last
+        // statement, in a sequence that ends the helper.
+        let arm_at_end = at_end && i + 1 == stmts.len();
+        if let SorobanStmt::If {
+            then_body,
+            else_body,
+            ..
+        } = &mut stmts[i]
+        {
+            fold_void_early_returns_in(then_body, arm_at_end);
+            fold_void_early_returns_in(else_body, arm_at_end);
         }
         i += 1;
     }
@@ -39521,6 +39539,41 @@ mod tests {
                 vec![SorobanStmt::If {
                     condition: SorobanExpr::Not(Box::new(SorobanExpr::Param("c".into()))),
                     then_body: vec![fail()],
+                    else_body: vec![],
+                }]
+            )
+        );
+        // Nested, with work after the outer `if`: the inner `return` also
+        // skips that work, so it stays (Greptile P1 on PR #173).
+        let nested = vec![
+            SorobanStmt::If {
+                condition: SorobanExpr::Param("outer".into()),
+                then_body: vec![guard(vec![work(), SorobanStmt::Return(None)]), fail()],
+                else_body: vec![],
+            },
+            work(),
+        ];
+        let mut stmts = nested.clone();
+        fold_void_early_returns(&mut stmts);
+        assert_eq!(format!("{stmts:?}"), format!("{nested:?}"));
+        // The same nested `if` as the helper's last statement folds.
+        let mut stmts = vec![SorobanStmt::If {
+            condition: SorobanExpr::Param("outer".into()),
+            then_body: vec![guard(vec![work(), SorobanStmt::Return(None)]), fail()],
+            else_body: vec![],
+        }];
+        fold_void_early_returns(&mut stmts);
+        assert_eq!(
+            format!("{stmts:?}"),
+            format!(
+                "{:?}",
+                vec![SorobanStmt::If {
+                    condition: SorobanExpr::Param("outer".into()),
+                    then_body: vec![SorobanStmt::If {
+                        condition: SorobanExpr::Param("c".into()),
+                        then_body: vec![work()],
+                        else_body: vec![fail()],
+                    }],
                     else_body: vec![],
                 }]
             )
