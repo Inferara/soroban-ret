@@ -9700,6 +9700,13 @@ impl<'a> LiftContext<'a> {
                     self.loop_entry_index_hole(blocks, i, instr);
                 }
                 StructuredBlock::Block { body, block_type } => {
+                    // SDK 30's `v.first()` as an `Option<T>` return (issue #162).
+                    if let Some(ret) =
+                        self.try_recognize_option_front_set(&blocks[..i], body, &blocks[i + 1..])
+                    {
+                        self.stmts.push(ret);
+                        break;
+                    }
                     // A loop the restructure pass kept whole (issue #73).
                     if super::restructure::is_exact_loop(block_type)
                         && let [StructuredBlock::Loop { body: lb, .. }] = body.as_slice()
@@ -12196,6 +12203,243 @@ impl<'a> LiftContext<'a> {
             else_body: vec![SorobanStmt::Return(Some(SorobanExpr::Some(Box::new(
                 first,
             ))))],
+        })
+    }
+
+    /// soroban-sdk 30's layout of `v.first()` returned as `Option<T>`, `T` a
+    /// `#[contracttype]` struct (issue #162):
+    ///
+    /// ```text
+    /// i64.const 2 ; local.set r                 ;; None
+    /// block
+    ///   <v> ; call vec_len ; i64.const 1<<32 ; i64.lt_u ; br_if 0   ;; empty
+    ///   <v> ; call vec_front ; call decode_T    ;; the front element as T
+    ///   <decode failed> ; br_if 1                ;; to a trap
+    ///   <field moves> ; call encode_T ; local.set r                ;; Some
+    /// end
+    /// <epilogue> ; local.get r ; return
+    /// ```
+    ///
+    /// SDK 26 laid the same source out as `try_recognize_option_front_if`'s
+    /// shape. The walk keeps neither arm's write to `r`, so the return was a
+    /// hole. Accepted only when every piece is proven: the function's own
+    /// (not inlined) code returns `Option<T>`; `r` is written only by the
+    /// `None` before the block and by the encoder's result at the block's
+    /// end; the block calls `vec_len` and `vec_front` on the same vec and
+    /// otherwise only a decoder and an encoder whose bodies name `T`'s field
+    /// keys (map unpack and map new); between them it only moves words in
+    /// memory; and its one other branch leaves for a trap. It is then
+    /// `return v.first()`.
+    fn try_recognize_option_front_set(
+        &mut self,
+        before: &[super::structurize::StructuredBlock],
+        inner: &[super::structurize::StructuredBlock],
+        tail: &[super::structurize::StructuredBlock],
+    ) -> Option<SorobanStmt> {
+        use super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::WasmInstr as W;
+
+        if self.inline_depth != 0 {
+            return None;
+        }
+        let Some(ScSpecTypeDef::Option(opt)) = &self.return_type else {
+            return None;
+        };
+        let ScSpecTypeDef::Udt(udt) = opt.value_type.as_ref() else {
+            return None;
+        };
+        let names: Vec<String> = self
+            .registry
+            .structs
+            .get(&udt.name.to_utf8_string().ok()?)?
+            .fields
+            .iter()
+            .map(|f| f.name.to_utf8_string().ok())
+            .collect::<Option<_>>()?;
+        if names.is_empty() {
+            return None;
+        }
+
+        // `i64.const 2 ; local.set r` right before the block.
+        let r = match before {
+            [
+                ..,
+                SB::Instruction(W::I64Const(2)),
+                SB::Instruction(W::LocalSet(r)),
+            ] => *r,
+            _ => return None,
+        };
+        // The block's body: flat instructions ending in `local.set r`.
+        let instrs: Vec<&W> = inner
+            .iter()
+            .map(|b| match b {
+                SB::Instruction(i) => Some(i),
+                _ => None,
+            })
+            .collect::<Option<_>>()?;
+        if !matches!(instrs.last(), Some(W::LocalSet(l)) if *l == r) {
+            return None;
+        }
+        // After the block: a call-free epilogue, then `local.get r ; return`.
+        let tail_instrs: Vec<&W> = tail
+            .iter()
+            .map(|b| match b {
+                SB::Instruction(i) => Some(i),
+                _ => None,
+            })
+            .collect::<Option<_>>()?;
+        let [epilogue @ .., W::LocalGet(g), W::Return] = tail_instrs.as_slice() else {
+            return None;
+        };
+        if *g != r
+            || !epilogue.iter().all(|i| {
+                matches!(
+                    i,
+                    W::LocalGet(_) | W::I32Const(_) | W::I32Add | W::GlobalSet(_)
+                )
+            })
+        {
+            return None;
+        }
+        // `<len check> ; br_if 0` first, then the `Some` path. The check
+        // leaves `r` as it is (the `None`); the `Some` path is straight-line,
+        // so its last write of `r` is the one returned.
+        let p = instrs.iter().position(|i| matches!(i, W::BrIf(0)))?;
+        if instrs[..p]
+            .iter()
+            .any(|i| matches!(i, W::LocalSet(l) | W::LocalTee(l) if *l == r))
+        {
+            return None;
+        }
+        let host = |i: &W, name: &str| {
+            matches!(i, W::Call(f) if self.wasm_module.imports.get_by_index(*f)
+                .is_some_and(|hf| hf.module == HostModule::Vec && hf.name == name))
+        };
+        let is_lt_len = matches!(
+            &instrs[..p],
+            [.., W::LocalTee(_) | W::LocalGet(_), len, W::I64Const(0x1_0000_0000), W::I64LtU]
+                if host(len, "vec_len")
+        );
+        if !is_lt_len {
+            return None;
+        }
+        let some = &instrs[p + 1..instrs.len() - 1];
+        let front = some.iter().position(|i| host(i, "vec_front"))?;
+        // The vec `vec_front` takes is the one `vec_len` measured.
+        let vec_local = |w: &[&W]| match w {
+            [.., W::LocalGet(l) | W::LocalTee(l), _] => Some(*l),
+            _ => None,
+        };
+        let measured = vec_local(&instrs[..p - 2])?;
+        if vec_local(&some[..=front])? != measured {
+            return None;
+        }
+        let rest = &some[front + 1..];
+        let [W::Call(decode), moves @ .., W::Call(encode)] = rest else {
+            return None;
+        };
+        let decodes = self.helper_names_struct_keys(*decode, &names, false, 2);
+        let encodes = self.helper_names_struct_keys(*encode, &names, true, 2);
+        if !decodes || !encodes {
+            return None;
+        }
+        // Between them: word moves within the frame and the trap branch.
+        let mut trap_branches = 0;
+        for i in moves {
+            match i {
+                W::BrIf(1) => trap_branches += 1,
+                W::LocalGet(_)
+                | W::LocalSet(_)
+                | W::LocalTee(_)
+                | W::I32Const(_)
+                | W::I32Add
+                | W::I64Const(_)
+                | W::I64Eq
+                | W::I64Load(_)
+                | W::I64Store(_) => {}
+                _ => return None,
+            }
+        }
+        if trap_branches != 1
+            || some[..front]
+                .iter()
+                .any(|i| matches!(i, W::Call(_) | W::Br(_) | W::BrIf(_) | W::BrTable { .. }))
+        {
+            return None;
+        }
+        // That branch leaves for a trap: find it in the function's own body.
+        let body = &self.wasm_module.get_function(self.func_index?)?.body;
+        let fronts: Vec<usize> = body
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| host(i, "vec_front"))
+            .map(|(k, _)| k)
+            .collect();
+        let [at_front] = fronts.as_slice() else {
+            return None;
+        };
+        let at = (*at_front..body.len()).find(|&k| matches!(body[k], W::BrIf(1)))?;
+        if !branch_target_traps(body, at, 1) {
+            return None;
+        }
+
+        // The vec, as the condition names it.
+        let mut cctx = self.child_context();
+        cctx.lift_structured(&inner[..p]);
+        let cond_top = cctx.stack.last().cloned()?;
+        let cond_expr = {
+            let slots = self.frame_slots.borrow();
+            stack_val_to_expr(&cond_top, self.params, self.registry, Some(&slots))
+        };
+        let vec = find_vec_len_object(&cond_expr)?;
+        if matches!(vec, SorobanExpr::UnknownVal) {
+            return None;
+        }
+        cov_mark::hit!(option_front_set_recovered);
+        Some(SorobanStmt::Return(Some(SorobanExpr::MethodCall {
+            object: Box::new(vec),
+            method: "first".to_string(),
+            args: Vec::new(),
+        })))
+    }
+
+    /// Does the call tree under `func` (to `depth` levels) both name the field
+    /// keys `names` (a `(ptr, len)` slice array in the data section) and call
+    /// `map_new_from_linear_memory` (`new`) or `map_unpack_to_linear_memory`?
+    fn helper_names_struct_keys(&self, func: u32, names: &[String], new: bool, depth: u32) -> bool {
+        use crate::wasm::ir::WasmInstr as W;
+        let want = if new {
+            "map_new_from_linear_memory"
+        } else {
+            "map_unpack_to_linear_memory"
+        };
+        let calls_map = |i: &W| {
+            matches!(i, W::Call(c) if self.wasm_module.imports.get_by_index(*c)
+                .is_some_and(|hf| hf.module == HostModule::Map && hf.name == want))
+        };
+        let names_keys = |i: &W| {
+            matches!(i, W::I32Const(k) if self.wasm_module.data_sections
+                .read_string_slice_array(*k as u32, names.len() as u32)
+                .is_some_and(|got| got == names))
+        };
+        self.call_tree_any(func, depth, &calls_map) && self.call_tree_any(func, depth, &names_keys)
+    }
+
+    /// Does an instruction of `func`, or of a function it calls (to `depth`
+    /// levels), satisfy `pred`?
+    fn call_tree_any(
+        &self,
+        func: u32,
+        depth: u32,
+        pred: &dyn Fn(&crate::wasm::ir::WasmInstr) -> bool,
+    ) -> bool {
+        use crate::wasm::ir::WasmInstr as W;
+        let Some(f) = self.wasm_module.get_function(func) else {
+            return false;
+        };
+        f.body.iter().any(|i| {
+            pred(i)
+                || (depth > 0 && matches!(i, W::Call(c) if self.call_tree_any(*c, depth - 1, pred)))
         })
     }
 

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — SDK 30's `v.first()` returned as an `Option` is recovered (issue #162)
+
+- soroban-sdk 30 lays out `Vec<T>::first()` returned as `Option<T>` by
+  setting `None` first, then, when the vec is not empty, overwriting it with
+  the front element decoded as `T` and encoded again. The SDK 26 recognizer
+  took the other layout, so the return was a `todo!()`. It is now
+  `a.b.first()`. Accepted only when the decoder and encoder name `T`'s field
+  keys, only words move between them, and a failed decode traps.
+- `tests/fixtures/sdk30/test_udt.wasm` is rs-soroban-sdk v30.0.0's
+  `tests/udt`; it decompiles with no holes and compiles against SDK 30.
+  Corpus and the other fixtures decompile byte-identically.
+
 ### Fixed — events are matched by their spec topics; single-value events are read back (issue #162)
 
 - An event was found only by comparing a publish's first topic symbol with

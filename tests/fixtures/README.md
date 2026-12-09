@@ -131,10 +131,14 @@ For `soroban-examples`-origin fixtures, follow the same flow against
    sweeps to verify no panics and no `var_N` / `todo!(...)` placeholders
    leak into the output.
 
-## SDK 30 build of the SDK's own `events` test contract (issue #162)
+## SDK 30 builds of the SDK's own `events` and `udt` test contracts (issue #162)
 
 `sdk30/test_events.wasm` is rs-soroban-sdk v30.0.0's `tests/events` built with
 stellar-cli 30.0.1 (`stellar contract build --package test_events`). Its events
 are named by explicit `topics = [..]` and use all three data formats (map, vec,
 single value). `sdk30_events_are_matched_by_their_topics` checks that each
 publish is read back as its `#[contractevent]` struct.
+
+`sdk30/test_udt.wasm` is the same SDK's `tests/udt`, built the same way. SDK 30
+lays out `recursive`'s `a.b.first()` (an `Option` return) differently from
+SDK 26; `sdk30_vec_first_returned_as_option_is_recovered` checks it.

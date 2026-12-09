@@ -4854,3 +4854,23 @@ fn sdk30_events_are_matched_by_their_topics() {
     );
     assert!(!source.contains("env.events().publish("), "{source}");
 }
+
+/// rs-soroban-sdk v30.0.0's `tests/udt`: `recursive` returns `a.b.first()`.
+/// SDK 30 sets the `None` first and overwrites it with the re-encoded front
+/// element under a length check, a layout the SDK 26 recognizer does not
+/// match, so the return was a hole (issue #162).
+#[test]
+fn sdk30_vec_first_returned_as_option_is_recovered() {
+    cov_mark::check!(option_front_set_recovered);
+    let source = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30/test_udt.wasm"
+    ))
+    .unwrap();
+    let squashed: String = source.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        squashed
+            .contains("pub fn recursive(a: UdtRecursive) -> Option<UdtRecursive> { a.b.first() }"),
+        "{source}"
+    );
+    assert!(!source.contains("todo!"), "{source}");
+}
