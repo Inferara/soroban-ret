@@ -23486,6 +23486,83 @@ fn run_u128_helper(module: &WasmModule, func_idx: u32, x: u128) -> Option<u128> 
     Some(limb(0)? | (limb(8)? << 64))
 }
 
+/// The exact compiled shape of compiler-rt's `__muloti4` (signed 128-bit
+/// multiply that reports overflow through its sixth argument) and the
+/// helper it calls, as the Blend, Comet and Soroswap builds carry it.
+const COMPILER_RT_MULOTI4_SHAPE: &str = include_str!("known_shapes/compiler_rt_muloti4.txt");
+
+/// Operands [`is_proven_muloti4`] runs the helper on: zero, units, the
+/// 64-bit limb boundaries, and the extremes, so every pair crosses the
+/// overflow edge from both sides.
+const MULOTI4_PROOF_OPERANDS: [i128; 14] = [
+    0,
+    1,
+    -1,
+    2,
+    -2,
+    i64::MAX as i128,
+    i64::MIN as i128,
+    1 << 63,
+    1 << 64,
+    -(1 << 64),
+    1 << 100,
+    -(1 << 100),
+    i128::MAX,
+    i128::MIN,
+];
+
+/// Whether `func_idx` is compiler-rt's `__muloti4` (issue #66): its code is
+/// [`COMPILER_RT_MULOTI4_SHAPE`] exactly, and run on every pair of
+/// [`MULOTI4_PROOF_OPERANDS`] it writes `a.wrapping_mul(b)` to its result
+/// and `a.checked_mul(b).is_none()` to its flag. Identical code is the
+/// proof; the run checks the reading of it. Its flag is then exactly the
+/// product's overflow, however the helper computes the store (comet writes
+/// it from a value-`if`, not the window `detect_i128_intrinsic` reads).
+fn is_proven_muloti4(module: &WasmModule, func_idx: u32) -> bool {
+    if helper_closure_shape(module, func_idx) != Some(COMPILER_RT_MULOTI4_SHAPE.replace('\r', "")) {
+        return false;
+    }
+    let run = |a: i128, b: i128| -> Option<(i128, i32)> {
+        const OUT: i32 = 16;
+        const FLAG: i32 = 48;
+        let mut ev = DkEval {
+            module,
+            mem: HashMap::new(),
+            sp: DkVal::StackPtr(0),
+            steps: 0,
+            gap_zero: None,
+            limits: DkLimits::PROOF,
+            proto: None,
+            static_reads: Vec::new(),
+            unlisted_static: false,
+        };
+        let args = vec![
+            DkVal::StackPtr(OUT),
+            DkVal::I64(a as u64 as i64),
+            DkVal::I64((a >> 64) as u64 as i64),
+            DkVal::I64(b as u64 as i64),
+            DkVal::I64((b >> 64) as u64 as i64),
+            DkVal::StackPtr(FLAG),
+        ];
+        ev.eval_call(func_idx, args, 0)?;
+        let limb = |off: i32| match ev.mem.get(&(OUT + off)) {
+            Some((DkVal::I64(v), 8)) => Some(*v as u64 as u128),
+            _ => None,
+        };
+        let product = (limb(0)? | (limb(8)? << 64)) as i128;
+        let flag = match ev.mem.get(&FLAG) {
+            Some((DkVal::I32(v), 4)) => *v,
+            _ => return None,
+        };
+        Some((product, flag))
+    };
+    MULOTI4_PROOF_OPERANDS.iter().all(|&a| {
+        MULOTI4_PROOF_OPERANDS
+            .iter()
+            .all(|&b| run(a, b) == Some((a.wrapping_mul(b), a.checked_mul(b).is_none() as i32)))
+    })
+}
+
 fn detect_i128_intrinsic(module: &WasmModule, func_idx: u32) -> Option<I128Intrinsic> {
     detect_i128_intrinsic_inner(module, func_idx, 0)
 }
@@ -23521,7 +23598,9 @@ fn detect_i128_intrinsic_inner(
         b_hi: 4,
         res_lo_off,
         res_hi_off,
-        overflow_flag_arg: (op == I128Op::Mul && flag_store).then_some(5),
+        overflow_flag_arg: (op == I128Op::Mul
+            && (flag_store || is_proven_muloti4(module, func_idx)))
+        .then_some(5),
     };
 
     // Leaf unsigned multiply: schoolbook 32-bit limb products, two stores, no calls.
@@ -39535,6 +39614,22 @@ mod tests {
     /// backstop func 72, out pointer `fp + 8`) or `disc == 1` (aqua-rewards
     /// funcs 85 and 217). An `if` that does anything but trap is a handled
     /// failure.
+    /// comet's `__muloti4` (func 148) is the known compiler-rt build and
+    /// agrees with `checked_mul` on every proof pair; its `__multi3` helper
+    /// (func 147) is not it (issue #66).
+    #[test]
+    fn muloti4_is_proven_by_shape_and_run() {
+        let wasm =
+            include_bytes!("../../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm");
+        let m = WasmModule::parse(wasm).expect("module parses");
+        assert!(is_proven_muloti4(&m, 148));
+        assert!(!is_proven_muloti4(&m, 147));
+        assert_eq!(
+            detect_i128_intrinsic(&m, 148).and_then(|i| i.overflow_flag_arg),
+            Some(5)
+        );
+    }
+
     /// The SDK's `u64` decoder fails only on a wrong tag; one that also
     /// range-checks a decoded number, or traps on one, does not (PR #178
     /// review).

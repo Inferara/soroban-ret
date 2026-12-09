@@ -113,12 +113,12 @@
     {
       "file": "comet-blnd-usdc-amm-CAS3FL6T.wasm",
       "entity": "Comet BLND-USDC AMM",
-      "restoration_pct": 89.4,
+      "restoration_pct": 89.5,
       "spec_functions": 30,
       "fn_clean": 5,
       "fn_partial": 25,
       "fn_logic_lost": 0,
-      "artifacts_total": 145,
+      "artifacts_total": 142,
       "wasm_size": 29046,
       "error": null
     },

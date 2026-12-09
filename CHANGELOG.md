@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a checked `i128` multiply's overflow trap keeps its test when compiler-rt computes the flag (issue #66)
+
+- An `i128` multiply with overflow checks calls compiler-rt's `__muloti4`,
+  which writes the overflow flag through its sixth argument. The flag was
+  read as `a.checked_mul(b).is_none()` only when its store matched one exact
+  window. Comet's build (the same one Blend and Soroswap carry) computes it
+  in a value-`if`, so the trap on it stayed `if todo!() { panic!() }`.
+- `is_proven_muloti4` proves that build: its code matches the known
+  compiler-rt shape exactly, and run on 196 operand pairs across the
+  overflow edges it writes `a.wrapping_mul(b)` and `a.checked_mul(b).is_none()`.
+
+3 lost guards recovered in comet (`if pool_amount_out.checked_mul(100000000000).is_none()`).
+Corpus errors unchanged (176). Restoration: comet 89.4 → 89.5. Equivalence
+unchanged (0 divergences, 2157 holes).
+
 ### Fixed — a parameter decoded to its declared type leaves no trap guard (issue #66)
 
 - A proven decode helper's status was kept unknown, so a trap on a failed
