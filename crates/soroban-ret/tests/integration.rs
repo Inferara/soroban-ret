@@ -2177,6 +2177,36 @@ fn xycloans_calls_carry_their_bytecode_arguments() {
     );
 }
 
+/// Issue #66: the SDK's `invoke_contract::<()>` wrapper tests the call's
+/// result for `Void` with `i64.ne; if; unreachable`, often inside a stack
+/// frame. Its trap lifted as `if todo!() { panic!() }` after an
+/// `invoke_contract::<Val>`; the call is now `invoke_contract::<()>` and the
+/// trap is gone. A `()` call at the end of a value-returning function whose
+/// value is lost is not that value (aqua-amm's `swap_chained`).
+#[test]
+fn unit_invoke_traps_fold_into_the_call() {
+    cov_mark::check!(unit_invoke_check_folded);
+    let backstop = include_bytes!("../../../benchmark-data/mainnet/blend-backstop-CAQQR5SW.wasm");
+    let src = decompile(backstop).expect("blend-backstop should decompile");
+    assert_in_fn(
+        &src,
+        "pub fn drop(",
+        &["env.invoke_contract::<()>(", "&symbol_short!(\"drop\"),"],
+    );
+    let amm = include_bytes!("../../../benchmark-data/mainnet/aqua-amm-CBQDHNBF.wasm");
+    let src = decompile(amm).expect("aqua-amm should decompile");
+    assert_in_fn(
+        &src,
+        "pub fn swap_chained(",
+        &[
+            "env.invoke_contract::<()>(",
+            "&symbol_short!(\"transfer\"),",
+            "        );\n        todo!(\"decompiled return value\")\n",
+        ],
+    );
+    assert!(!src.contains("invoke_contract::<u128>(\n            todo!"));
+}
+
 /// Issue #73: xycloans's `i128` reads default to `0` and its `Result`
 /// exits come from a table of `Val`s indexed by a code each path writes. The
 /// reads were `get::<_, Val>(..).unwrap()` (a trap where the contract reads

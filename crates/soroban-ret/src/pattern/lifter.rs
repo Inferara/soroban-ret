@@ -17514,59 +17514,145 @@ fn copy_return_tail_into_exact_arms(
 ///   unreachable
 /// end
 /// ```
+///
+/// or the same test as `i64.ne; if; unreachable; end` (issue #66), either
+/// one optionally inside a stack frame the function takes and gives back
+/// and does nothing else with (`global.get sp; i32.const n; i32.sub;
+/// local.tee fp; global.set sp` … `local.get fp; i32.const n; i32.add;
+/// global.set sp`).
 fn is_unit_invoke_wrapper(module: &WasmModule, f: u32) -> bool {
     use crate::wasm::ir::{BlockType, WasmInstr as WI, WasmType};
     let (Some(func), Some(ft)) = (module.get_function(f), module.get_func_type(f)) else {
         return false;
     };
-    if ft.params[..] != [WasmType::I64, WasmType::I64, WasmType::I64]
-        || !ft.results.is_empty()
-        || !func.locals.is_empty()
-    {
+    if ft.params[..] != [WasmType::I64, WasmType::I64, WasmType::I64] || !ft.results.is_empty() {
         return false;
     }
-    let [
-        WI::Block {
-            block_type: BlockType::Empty,
-        },
-        WI::LocalGet(0),
-        WI::LocalGet(1),
-        WI::LocalGet(2),
-        WI::Call(call),
-        WI::I64Const(255),
-        WI::I64And,
-        WI::I64Const(2),
-        WI::I64Eq,
-        WI::BrIf(0),
-        WI::Unreachable,
-        rest @ ..,
-    ] = &func.body[..]
-    else {
+    let Some((WI::End, mut body)) = func.body.split_last() else {
         return false;
     };
-    let tail_ok = matches!(
-        rest,
-        [WI::End, WI::End] | [WI::Unreachable, WI::End, WI::End]
-    );
-    tail_ok
-        && module
-            .imports
-            .get_by_index(*call)
-            .is_some_and(|h| h.module == HostModule::Call && h.name == "call")
+    // The frame: taken, then given back unchanged, its pointer unused.
+    let mut frame_local = None;
+    if let [
+        WI::GlobalGet(g),
+        WI::I32Const(n),
+        WI::I32Sub,
+        WI::LocalTee(fp),
+        WI::GlobalSet(g2),
+        inner @ ..,
+    ] = body
+        && let [
+            inner @ ..,
+            WI::LocalGet(fp2),
+            WI::I32Const(n2),
+            WI::I32Add,
+            WI::GlobalSet(g3),
+        ] = inner
+        && g == g2
+        && g == g3
+        && fp == fp2
+        && n == n2
+    {
+        frame_local = Some(*fp);
+        body = inner;
+    }
+    // Its only local is the frame pointer, if there is a frame.
+    let locals_ok = match frame_local {
+        None => func.locals.is_empty(),
+        Some(fp) => fp == 3 && func.locals.as_slice() == [WasmType::I32],
+    };
+    if !locals_ok {
+        return false;
+    }
+    let call = match body {
+        [
+            WI::Block {
+                block_type: BlockType::Empty,
+            },
+            WI::LocalGet(0),
+            WI::LocalGet(1),
+            WI::LocalGet(2),
+            WI::Call(call),
+            WI::I64Const(255),
+            WI::I64And,
+            WI::I64Const(2),
+            WI::I64Eq,
+            WI::BrIf(0),
+            WI::Unreachable,
+            WI::End,
+        ]
+        | [
+            WI::Block {
+                block_type: BlockType::Empty,
+            },
+            WI::LocalGet(0),
+            WI::LocalGet(1),
+            WI::LocalGet(2),
+            WI::Call(call),
+            WI::I64Const(255),
+            WI::I64And,
+            WI::I64Const(2),
+            WI::I64Eq,
+            WI::BrIf(0),
+            WI::Unreachable,
+            WI::Unreachable,
+            WI::End,
+        ] => call,
+        [
+            WI::LocalGet(0),
+            WI::LocalGet(1),
+            WI::LocalGet(2),
+            WI::Call(call),
+            WI::I64Const(255),
+            WI::I64And,
+            WI::I64Const(2),
+            WI::I64Ne,
+            WI::If {
+                block_type: BlockType::Empty,
+            },
+            WI::Unreachable,
+            WI::End,
+        ] => call,
+        _ => return false,
+    };
+    module
+        .imports
+        .get_by_index(*call)
+        .is_some_and(|h| h.module == HostModule::Call && h.name == "call")
 }
 
 /// The lift of an inlined [`is_unit_invoke_wrapper`]: the call, then the trap
-/// of its result check as a bare `panic!()`. The call becomes
-/// `invoke_contract::<()>`, which makes that same check, and the panic goes.
+/// of its result check, as a bare `panic!()` or as `if c { panic!() }` with
+/// `c` however it lifted (often lost: issue #66). The call becomes
+/// `invoke_contract::<()>`, which makes that same check, and the trap goes.
+/// The wrapper's bytecode is the proof; `c` is not read.
 fn fold_unit_invoke_check(stmts: &mut Vec<SorobanStmt>) {
+    let trap = |s: &SorobanStmt| match s {
+        SorobanStmt::Expr(SorobanExpr::Panic) => true,
+        SorobanStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => {
+            else_body.is_empty()
+                && matches!(
+                    then_body.as_slice(),
+                    [SorobanStmt::Expr(SorobanExpr::Panic)]
+                )
+        }
+        _ => false,
+    };
     let [
         ..,
         SorobanStmt::Expr(SorobanExpr::InvokeContract { return_type, .. }),
-        SorobanStmt::Expr(SorobanExpr::Panic),
+        last,
     ] = &mut stmts[..]
     else {
         return;
     };
+    if !trap(last) {
+        return;
+    }
     if return_type.is_some() {
         return;
     }
@@ -44106,6 +44192,20 @@ mod tests {
             (0..m.functions.len() as u32 + m.num_imported_functions)
                 .all(|f| !is_unit_invoke_wrapper(&m, f) || f >= m.num_imported_functions)
         );
+        // Issue #66: `i64.ne; if; unreachable`, bare (aqua-rewards func 102)
+        // or inside a stack frame (comet func 94); the `i128` invoke wrapper
+        // beside it (func 85, a decoder and an out pointer) is not.
+        let aqr = WasmModule::parse(include_bytes!(
+            "../../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm"
+        ))
+        .expect("module parses");
+        assert!(is_unit_invoke_wrapper(&aqr, 102));
+        assert!(!is_unit_invoke_wrapper(&aqr, 85));
+        let comet = WasmModule::parse(include_bytes!(
+            "../../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm"
+        ))
+        .expect("module parses");
+        assert!(is_unit_invoke_wrapper(&comet, 94));
     }
 
     /// The SDK's `Result` return through a constant table of `Val`s: entry

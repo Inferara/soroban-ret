@@ -4728,9 +4728,13 @@ fn set_invoke_return_type_in_expr(
     spec: &stellar_xdr::ScSpecTypeDef,
 ) {
     match expr {
-        // invoke_contract::<T> returns T, so use the function's return type directly
+        // invoke_contract::<T> returns T, so use the function's return type
+        // directly. A type the call already has is proven from its own
+        // decode (`()`, `i128`, ...): a call proven to return `()` is not the
+        // function's value, so it keeps its type (issue #66).
         SorobanExpr::InvokeContract { return_type, .. }
-            if !matches!(spec, stellar_xdr::ScSpecTypeDef::Result(_)) =>
+            if !matches!(spec, stellar_xdr::ScSpecTypeDef::Result(_))
+                && return_type.as_deref().is_none_or(|t| t != "()") =>
         {
             *return_type = Some(type_str.to_string());
         }

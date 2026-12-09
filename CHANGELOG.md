@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a contract call that returns `()` no longer leaves its result check as `if todo!() { panic!() }` (issue #66)
+
+- The SDK's `invoke_contract::<()>` wrapper traps unless the call returned
+  `Void`. Its recognizer accepted only the `block; ..; i64.eq; br_if 0;
+  unreachable` form. Mainnet contracts test with `i64.ne; if; unreachable`,
+  often inside a stack frame the wrapper takes and gives back. Those
+  wrappers are now recognized as well: the call renders as
+  `invoke_contract::<()>`, which makes the same check, and the trap is gone.
+- A call proven to return `()` at the end of a value-returning function is
+  no longer given the function's return type. Without this, aqua-amm's
+  `swap_chained` would have returned its `transfer` call as a `u128`. The
+  function keeps its `todo!("decompiled return value")`.
+
+21 lost guards removed: aqua-amm 5, aqua-rewards 7, soroswap 5, and one
+each in blend-backstop and the two blend pools. Restoration 88.8 → 88.9.
+Corpus errors unchanged (195). Equivalence unchanged (0 divergences, 2157
+holes).
+
 ### Fixed — SDK 30's `v.first()` returned as an `Option` is recovered (issue #162)
 
 - soroban-sdk 30 lays out `Vec<T>::first()` returned as `Option<T>` by
