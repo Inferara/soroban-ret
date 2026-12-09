@@ -21,8 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   function keeps its `todo!("decompiled return value")`.
 
 21 lost guards removed: aqua-amm 5, aqua-rewards 7, soroswap 5, and one
-each in blend-backstop and the two blend pools. Restoration 88.8 → 88.9.
-Corpus errors unchanged (195). Equivalence unchanged (0 divergences, 2157
+each in blend-backstop and the two blend pools. Corpus errors unchanged
+(179). Equivalence unchanged (0 divergences, 2157 holes).
 
 ### Fixed — a `let` that shadows a dead binding no longer reads a value that is gone (issue #80)
 
