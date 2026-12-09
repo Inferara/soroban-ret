@@ -692,6 +692,13 @@ struct LiftContext<'a> {
     stmts: Vec<SorobanStmt>,
     found_host_calls: bool,
     memory_stores: Vec<MemoryStore>,
+    /// The stack depth right after the last `call` this context lifted, until
+    /// the next instruction: that instruction's input on top is then the
+    /// call's own result (PR #163 review).
+    call_mark: Option<usize>,
+    /// Set for the instruction right after a `call` when the stack is as the
+    /// call left it: the top value is that call's result, not an equal one.
+    top_is_last_call: bool,
     /// Number of WASM-level parameters (env + contract params). Used to distinguish
     /// body-local slots (idx >= num_wasm_params) from parameter slots.
     num_wasm_params: u32,
@@ -893,6 +900,8 @@ impl<'a> LiftContext<'a> {
             stmts: Vec::new(),
             found_host_calls: false,
             memory_stores: Vec::new(),
+            call_mark: None,
+            top_is_last_call: false,
             num_wasm_params,
             inline_depth: 0,
             frame_slots: Rc::new(RefCell::new(HashMap::new())),
@@ -941,6 +950,8 @@ impl<'a> LiftContext<'a> {
             stmts: Vec::new(),
             found_host_calls: false,
             memory_stores: self.memory_stores.clone(),
+            call_mark: None,
+            top_is_last_call: false,
             num_wasm_params: self.num_wasm_params,
             inline_depth: self.inline_depth,
             frame_slots: Rc::clone(&self.frame_slots),
@@ -5991,6 +6002,17 @@ impl<'a> LiftContext<'a> {
     }
 
     fn lift_instruction(&mut self, instr: &crate::wasm::ir::WasmInstr) {
+        self.top_is_last_call = self.call_mark.take() == Some(self.stack.len());
+        self.lift_instruction_inner(instr);
+        if matches!(
+            instr,
+            crate::wasm::ir::WasmInstr::Call(_) | crate::wasm::ir::WasmInstr::CallIndirect(_)
+        ) {
+            self.call_mark = Some(self.stack.len());
+        }
+    }
+
+    fn lift_instruction_inner(&mut self, instr: &crate::wasm::ir::WasmInstr) {
         self.check_call_stores();
         use crate::wasm::ir::WasmInstr;
         if matches!(instr, WasmInstr::Call(_) | WasmInstr::CallIndirect(_)) {
@@ -6022,6 +6044,7 @@ impl<'a> LiftContext<'a> {
                 // (udt::add's `a + b`), so let it write through.
                 if self.phi_protected_locals.contains(idx) && !stack_val_references_letbinding(&val)
                 {
+                    self.assign_fresh_call_to_merged_local(*idx, &val, false);
                     return;
                 }
                 // Loop-carried locals: emit `var_idx = <value>` so the loop body
@@ -6092,6 +6115,12 @@ impl<'a> LiftContext<'a> {
                         .map(stack_val_references_letbinding)
                         .unwrap_or(false)
                 {
+                    let val = self.stack.last().cloned().unwrap_or(StackVal::Unknown);
+                    if self.assign_fresh_call_to_merged_local(*idx, &val, true)
+                        && let Some(top) = self.stack.last_mut()
+                    {
+                        *top = StackVal::LetBinding(*idx);
+                    }
                     return;
                 }
                 // Loop-carried locals: emit `var_idx = <value>` and keep the
@@ -9560,6 +9589,94 @@ impl<'a> LiftContext<'a> {
     /// directions it reports, `v & MASK` compares exactly as `v` does (the
     /// answer is decided by the high half), and the mark is what lets the
     /// render read the compare in the `u32` domain.
+    /// A write to a merged local (see `phi_protected_locals`) is skipped:
+    /// the code after a merge recomputes the arms' values, and the last
+    /// arm's would overwrite the merge. A host call that just ran as its own
+    /// statement recomputes nothing: its result is the local's new value.
+    /// Skipped, every later read saw the merge instead (issue #80: soroswap's
+    /// `create_pair` deployed with the key's slot as its salt, then ran the
+    /// deploy again at each use of the address it returned). The statement
+    /// becomes `var_N = call;` and reads of the local read `var_N`. Returns
+    /// whether it did.
+    fn assign_fresh_call_to_merged_local(&mut self, idx: u32, val: &StackVal, tee: bool) -> bool {
+        let StackVal::HostCallResult(expr) = val else {
+            return false;
+        };
+        if matches!(**expr, SorobanExpr::SymbolLiteral(_)) {
+            return false;
+        }
+        // The value is the last statement's call only when this write comes
+        // right after that call with the stack as it left it. Two equal
+        // calls (a second draw of the same PRNG range, dropped) give equal
+        // values, and the last statement need not be the one written here.
+        if !self.top_is_last_call {
+            cov_mark::hit!(merged_local_takes_unproven_call);
+            if let Some(local) = self.locals.get_mut(idx as usize) {
+                *local = StackVal::Unknown;
+            }
+            return false;
+        }
+        // A call whose statement is not the last one (it ran inside an
+        // inlined helper, blend-backstop's ledger timestamp) cannot be
+        // named here without running it again. The local's new value is
+        // still not the merge's: later reads of it are holes.
+        if !matches!(self.stmts.last(), Some(SorobanStmt::Expr(e)) if e == &**expr) {
+            cov_mark::hit!(merged_local_takes_unnamed_call);
+            if let Some(local) = self.locals.get_mut(idx as usize) {
+                *local = StackVal::Unknown;
+            }
+            return false;
+        }
+        cov_mark::hit!(merged_local_takes_fresh_call);
+        // Whatever still reads `var_N` read its value before this write: a
+        // local copied from it (soroswap's wasm hash, read into the slot
+        // the salt now takes), a tag test of it, a stored copy. After the
+        // write the name means the new value, so those are holes (the call
+        // itself, on the stack of a `local.tee`, is set by the caller).
+        let stale = |v: &StackVal| stack_val_mentions_binding(v, idx);
+        for (j, local) in self.locals.iter_mut().enumerate() {
+            if j != idx as usize && stale(local) {
+                cov_mark::hit!(merged_local_alias_made_unknown);
+                *local = StackVal::Unknown;
+            }
+        }
+        // Only a `local.tee` leaves its input on the stack, as the top
+        // entry; a `local.set` popped it, so an equal entry below is an
+        // earlier copy that read the old value (PR #163 review).
+        let n = self.stack.len();
+        for (k, v) in self.stack.iter_mut().enumerate() {
+            if stale(v) && !(tee && k + 1 == n && v == val) {
+                *v = StackVal::Unknown;
+            }
+        }
+        // Stored copies read the old value too, wherever the store went:
+        // a static frame slot, a loop-indexed one, or the store log that
+        // struct-field recovery reads (PR #163 review).
+        for v in self.frame_slots.borrow_mut().values_mut() {
+            if stale(v) {
+                *v = StackVal::Unknown;
+            }
+        }
+        for v in self.dynamic_slots.borrow_mut().values_mut() {
+            if stale(v) {
+                *v = StackVal::Unknown;
+            }
+        }
+        for st in &mut self.memory_stores {
+            if stale(&st.value) {
+                st.value = StackVal::Unknown;
+            }
+        }
+        *self.stmts.last_mut().unwrap() = SorobanStmt::Assign {
+            target: format!("var_{idx}"),
+            value: (**expr).clone(),
+        };
+        if let Some(local) = self.locals.get_mut(idx as usize) {
+            *local = StackVal::LetBinding(idx);
+        }
+        true
+    }
+
     fn pop_order_operands(&mut self) -> (StackVal, StackVal) {
         let b = self.stack.pop().unwrap_or(StackVal::Unknown);
         let a = self.stack.pop().unwrap_or(StackVal::Unknown);
