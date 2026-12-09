@@ -26,7 +26,7 @@ stellar-xdr = { workspace = true }
 # soroban-env-host transitively. The contract (recompiled) side is built by
 # shelling out to a separate verify crate (see src/lib.rs), mirroring
 # scripts/check-compilable.sh.
-soroban-sdk = { version = "=26.0.1", features = ["testutils"] }
+soroban-sdk = { version = "=29.0.1", features = ["testutils"] }
 
 [dev-dependencies]
 # The opt-in JSON report of the equivalence gate (`SOROBAN_RET_EQUIV_REPORT`).
