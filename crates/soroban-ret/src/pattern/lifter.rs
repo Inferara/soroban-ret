@@ -25211,13 +25211,22 @@ fn trace_decode_field_offsets(
     #[derive(Clone)]
     struct Walk {
         locals: HashMap<u32, DecodeSym>,
-        mem: HashMap<i32, DecodeSym>,
+        // What the frame holds: value and width at each address.
+        mem: HashMap<i32, (DecodeSym, i32)>,
         stack: Vec<DecodeSym>,
         // (stack height, has a result, `end` index, is a loop)
         ctrl: Vec<(usize, bool, usize, bool)>,
         pc: usize,
-        stores: Vec<(usize, i32)>,
+        // (field, offset, width) of each field store to the result that
+        // no later store has overwritten.
+        stores: Vec<(usize, i32, i32)>,
         extent: i32,
+    }
+    // A store replaces whatever it overlaps (Greptile P1 on PR #168: a
+    // field overwritten by a constant stayed the field).
+    fn put(mem: &mut HashMap<i32, (DecodeSym, i32)>, at: i32, width: i32, v: DecodeSym) {
+        mem.retain(|k, (_, kw)| *k + *kw <= at || at + width <= *k);
+        mem.insert(at, (v, width));
     }
     // A branch to depth `d` takes the path to that block's end; a branch
     // back to a loop is not followed.
@@ -25373,8 +25382,14 @@ fn trace_decode_field_offsets(
                 | I::I64Load32S(off)
                 | I::I64Load32U(off) => {
                     let a = pop(&mut w.stack);
+                    let width = load_width(instr);
+                    // A load reads what was stored there only if it reads all
+                    // of it, or the low word of an eight-byte value (a wrap).
                     w.stack.push(match a {
-                        D::Frame(o) => w.mem.get(&(o + *off as i32)).copied().unwrap_or(D::Other),
+                        D::Frame(o) => match w.mem.get(&(o + *off as i32)) {
+                            Some(&(v, sw)) if sw == width || (sw == 8 && width == 4) => v,
+                            _ => D::Other,
+                        },
                         _ => D::Other,
                     });
                 }
@@ -25387,20 +25402,21 @@ fn trace_decode_field_offsets(
                 | I::I64Store32(off) => {
                     let v = pop(&mut w.stack);
                     let a = pop(&mut w.stack);
+                    let width = match instr {
+                        I::I64Store(_) => 8,
+                        I::I32Store(_) | I::I64Store32(_) => 4,
+                        I::I32Store16(_) | I::I64Store16(_) => 2,
+                        _ => 1,
+                    };
                     match a {
-                        D::Frame(o) => {
-                            w.mem.insert(o + *off as i32, v);
-                        }
+                        D::Frame(o) => put(&mut w.mem, o + *off as i32, width, v),
                         D::Out(o) => {
-                            let width = match instr {
-                                I::I64Store(_) => 8,
-                                I::I32Store(_) | I::I64Store32(_) => 4,
-                                I::I32Store16(_) | I::I64Store16(_) => 2,
-                                _ => 1,
-                            };
-                            w.extent = w.extent.max(o + *off as i32 + width);
+                            let at = o + *off as i32;
+                            w.extent = w.extent.max(at + width);
+                            w.stores
+                                .retain(|(_, so, sw)| *so + *sw <= at || at + width <= *so);
                             if let D::Field(i) = v {
-                                w.stores.push((i, o + *off as i32));
+                                w.stores.push((i, at, width));
                             }
                         }
                         _ => {}
@@ -25434,22 +25450,27 @@ fn trace_decode_field_offsets(
                             return None;
                         };
                         for k in 0..n {
-                            w.mem.insert(vals + 8 * k as i32, D::Field(k));
+                            put(&mut w.mem, vals + 8 * k as i32, 8, D::Field(k));
                         }
                         unpacked = true;
                         D::Other
                     } else {
-                        let written = match fields.as_slice() {
-                            [i] => D::Field(*i),
-                            _ => D::Other,
-                        };
                         // A decode call's out-parameter: a tag word, then the
-                        // value (two words for a 128-bit one). The tag says
-                        // whether the decode failed; it is not the value.
-                        // Only the words the callee is seen to store are
-                        // marked, so a live neighbour keeps its identity
-                        // (Greptile P1 on PR #168); where its stores can't be
-                        // read, the words it may write are unknown.
+                        // value (two words for a 128-bit one). The value words
+                        // are the field only where the callee is proven to
+                        // decode its argument into them (Greptile P1 on PR
+                        // #168: a helper that computes a new value is not a
+                        // decoder); every other word it stores is unknown, so
+                        // a live neighbour keeps its identity. Where its
+                        // stores can't be read, the words it may write are
+                        // unknown. What a call returns is never the field.
+                        let decoded: Option<(usize, i32, Vec<i32>)> =
+                            match (fields.as_slice(), args.as_slice()) {
+                                ([i], [D::Frame(o), D::Field(j)]) if i == j => {
+                                    decoder_value_slots(module, *idx).map(|s| (*i, *o, s))
+                                }
+                                _ => None,
+                            };
                         let callee = module.get_function(*idx);
                         for (ai, a) in args.iter().enumerate() {
                             let (D::Frame(o) | D::ValFrame(o)) = *a else {
@@ -25460,23 +25481,26 @@ fn trace_decode_field_offsets(
                             match stores {
                                 Some(offs) => {
                                     for (off, width) in offs {
-                                        let v = if off != 0 && width == 8 {
-                                            written
-                                        } else {
-                                            D::Other
+                                        let v = match &decoded {
+                                            Some((i, out, slots))
+                                                if *out == o && slots.contains(&off) =>
+                                            {
+                                                D::Field(*i)
+                                            }
+                                            _ => D::Other,
                                         };
-                                        w.mem.insert(o + off, v);
+                                        put(&mut w.mem, o + off, width, v);
                                     }
                                 }
                                 None => {
                                     for k in 0..3 {
-                                        w.mem.insert(o + 8 * k, D::Other);
+                                        put(&mut w.mem, o + 8 * k, 8, D::Other);
                                     }
                                     cov_mark::hit!(decode_trace_unread_callee_stores);
                                 }
                             }
                         }
-                        written
+                        D::Other
                     };
                     for _ in &ty.results {
                         w.stack.push(result);
@@ -25574,13 +25598,13 @@ fn trace_decode_field_offsets(
             let Some(o) = w
                 .stores
                 .iter()
-                .filter(|(f, _)| *f == i)
-                .map(|(_, o)| *o)
+                .filter(|(f, ..)| *f == i)
+                .map(|(_, o, _)| *o)
                 .min()
             else {
                 continue;
             };
-            let own = w.stores.iter().all(|(f, so)| *f == i || *so != o);
+            let own = w.stores.iter().all(|(f, so, _)| *f == i || *so != o);
             let here = own.then_some(o);
             // A path that disagrees with an earlier one (or an earlier
             // conflict) leaves the field unplaced.
@@ -25590,6 +25614,273 @@ fn trace_decode_field_offsets(
     }
     let extent = done.iter().map(|w| w.extent).max().unwrap_or(0);
     Some(DecodeLayout { offsets, extent })
+}
+
+/// Bytes a load instruction reads.
+fn load_width(instr: &crate::wasm::ir::WasmInstr) -> i32 {
+    use crate::wasm::ir::WasmInstr as I;
+    match instr {
+        I::I64Load(_) => 8,
+        I::I32Load(_) | I::I64Load32S(_) | I::I64Load32U(_) => 4,
+        I::I32Load16S(_) | I::I32Load16U(_) | I::I64Load16S(_) | I::I64Load16U(_) => 2,
+        _ => 1,
+    }
+}
+
+/// The out-pointer offsets where the helper `idx`, `(out: i32, v: i64)`,
+/// stores `v` decoded, for [`trace_decode_field_offsets`]. `None` unless
+/// every path through it is read and each one either
+///
+/// - stores a zero tag at `out + 0` and, at every other offset it stores,
+///   `v` decoded: shifted right by a constant (`>> 8`, `>> 32`, `>> 63` for
+///   a small value's high word), wrapped or extended after that, or the
+///   result of a host `obj_to_*` conversion of `v` itself; or
+/// - stores a nonzero tag at `out + 0` (the decode failed), or traps.
+///
+/// Every successful path must store the same offsets. A helper that
+/// computes anything else from `v`, calls a function of the contract, or
+/// loops is not a decoder (Greptile P1 on PR #168: a helper's calculation
+/// was read back as the field).
+fn decoder_value_slots(module: &WasmModule, idx: u32) -> Option<Vec<i32>> {
+    use crate::wasm::ir::{BlockType, WasmInstr as I, WasmType};
+    use std::collections::BTreeMap;
+    #[derive(Clone, Copy, PartialEq)]
+    enum V {
+        /// The raw argument.
+        Arg,
+        /// The argument decoded.
+        Dec,
+        /// The out pointer plus an offset.
+        Out(i32),
+        Const(i64),
+        Other,
+    }
+    #[derive(Clone)]
+    struct Path {
+        locals: HashMap<u32, V>,
+        stack: Vec<V>,
+        // (stack height, result count, `end` index)
+        ctrl: Vec<(usize, usize, usize)>,
+        pc: usize,
+        // offset -> (value, width) of what the path left at `out`.
+        out: BTreeMap<i32, (V, i32)>,
+    }
+    let ty = module.get_func_type(idx)?;
+    if !ty.results.is_empty() || ty.params.as_slice() != [WasmType::I32, WasmType::I64] {
+        return None;
+    }
+    let func = module.get_function(idx)?;
+    let body = &func.body;
+    if body
+        .iter()
+        .any(|i| matches!(i, I::Loop { .. } | I::BrTable { .. }))
+    {
+        return None;
+    }
+    // Each opener's `end`, and an `if`'s `else`.
+    let mut ends = vec![usize::MAX; body.len()];
+    let mut elses = vec![usize::MAX; body.len()];
+    let mut open: Vec<usize> = Vec::new();
+    for (pc, instr) in body.iter().enumerate() {
+        match instr {
+            I::Block { .. } | I::If { .. } => open.push(pc),
+            I::Else => elses[*open.last()?] = pc,
+            I::End => {
+                if let Some(o) = open.pop() {
+                    ends[o] = pc;
+                }
+            }
+            _ => {}
+        }
+    }
+    let arity = |bt: &BlockType| usize::from(!matches!(bt, BlockType::Empty));
+    // Leave to the block `d` levels out: its results stay on the stack and
+    // the path goes on at its `end`. `false` when that is the function.
+    fn branch(p: &mut Path, d: usize) -> bool {
+        let Some(t) = p.ctrl.len().checked_sub(1 + d) else {
+            return false;
+        };
+        let (h, n, end) = p.ctrl[t];
+        let keep = p.stack.split_off(p.stack.len().saturating_sub(n));
+        p.stack.truncate(h);
+        p.stack.extend(keep);
+        p.ctrl.truncate(t + 1);
+        p.pc = end;
+        true
+    }
+    let mut locals = HashMap::new();
+    locals.insert(0, V::Out(0));
+    locals.insert(1, V::Arg);
+    let mut work = vec![Path {
+        locals,
+        stack: Vec::new(),
+        ctrl: Vec::new(),
+        pc: 0,
+        out: BTreeMap::new(),
+    }];
+    let mut finished: Vec<BTreeMap<i32, (V, i32)>> = Vec::new();
+    let mut steps = 0usize;
+    'paths: while let Some(mut p) = work.pop() {
+        loop {
+            steps += 1;
+            if steps > 20_000 || work.len() > 64 {
+                return None;
+            }
+            let Some(instr) = body.get(p.pc) else {
+                break;
+            };
+            p.pc += 1;
+            let pop = |p: &mut Path| p.stack.pop().unwrap_or(V::Other);
+            match instr {
+                I::I32Const(c) => p.stack.push(V::Const(*c as i64)),
+                I::I64Const(c) => p.stack.push(V::Const(*c)),
+                I::LocalGet(l) => p
+                    .stack
+                    .push(p.locals.get(l).copied().unwrap_or(V::Const(0))),
+                I::LocalSet(l) => {
+                    let v = pop(&mut p);
+                    p.locals.insert(*l, v);
+                }
+                I::LocalTee(l) => {
+                    let v = pop(&mut p);
+                    p.locals.insert(*l, v);
+                    p.stack.push(v);
+                }
+                I::I32Add => {
+                    let b = pop(&mut p);
+                    let a = pop(&mut p);
+                    p.stack.push(match (a, b) {
+                        (V::Out(o), V::Const(c)) | (V::Const(c), V::Out(o)) => V::Out(o + c as i32),
+                        _ => V::Other,
+                    });
+                }
+                I::I64ShrU | I::I64ShrS => {
+                    let b = pop(&mut p);
+                    let a = pop(&mut p);
+                    p.stack.push(match (a, b) {
+                        (V::Arg | V::Dec, V::Const(_)) => V::Dec,
+                        _ => V::Other,
+                    });
+                }
+                I::I32WrapI64 | I::I64ExtendI32S | I::I64ExtendI32U => {
+                    let a = pop(&mut p);
+                    p.stack.push(if a == V::Dec { V::Dec } else { V::Other });
+                }
+                I::I32Store(off)
+                | I::I64Store(off)
+                | I::I32Store8(off)
+                | I::I32Store16(off)
+                | I::I64Store8(off)
+                | I::I64Store16(off)
+                | I::I64Store32(off) => {
+                    let v = pop(&mut p);
+                    let V::Out(o) = pop(&mut p) else {
+                        return None;
+                    };
+                    let width = match instr {
+                        I::I64Store(_) => 8,
+                        I::I32Store(_) | I::I64Store32(_) => 4,
+                        I::I32Store16(_) | I::I64Store16(_) => 2,
+                        _ => 1,
+                    };
+                    let at = o + *off as i32;
+                    p.out
+                        .retain(|k, (_, kw)| *k + *kw <= at || at + width <= *k);
+                    p.out.insert(at, (v, width));
+                }
+                I::Call(t) => {
+                    let host = module.imports.get_by_index(*t)?;
+                    let cty = module.get_func_type(*t)?;
+                    let args: Vec<V> = (0..cty.params.len()).map(|_| pop(&mut p)).collect();
+                    if args.iter().any(|a| matches!(a, V::Out(_))) {
+                        return None;
+                    }
+                    let decodes = host.module == HostModule::Int
+                        && host.name.starts_with("obj_to_")
+                        && args.as_slice() == [V::Arg];
+                    for _ in &cty.results {
+                        p.stack.push(if decodes { V::Dec } else { V::Other });
+                    }
+                }
+                I::Block { block_type } => {
+                    let end = ends[p.pc - 1];
+                    p.ctrl.push((p.stack.len(), arity(block_type), end));
+                }
+                I::If { block_type } => {
+                    pop(&mut p);
+                    let at = p.pc - 1;
+                    let end = ends[at];
+                    p.ctrl.push((p.stack.len(), arity(block_type), end));
+                    // The other arm: past the `else`, or (none) to the `end`.
+                    let mut other = p.clone();
+                    if elses[at] != usize::MAX {
+                        other.pc = elses[at] + 1;
+                    } else {
+                        other.pc = end;
+                    }
+                    work.push(other);
+                }
+                // The `then` arm reached its `else`: leave the `if`.
+                I::Else => {
+                    if !branch(&mut p, 0) {
+                        return None;
+                    }
+                }
+                I::End => {
+                    if p.ctrl.pop().is_none() {
+                        break;
+                    }
+                }
+                I::Br(d) => {
+                    if !branch(&mut p, *d as usize) {
+                        break;
+                    }
+                }
+                I::BrIf(d) => {
+                    pop(&mut p);
+                    let mut taken = p.clone();
+                    if branch(&mut taken, *d as usize) {
+                        work.push(taken);
+                    } else {
+                        finished.push(taken.out);
+                    }
+                }
+                I::Return => break,
+                // A trapping path decodes nothing.
+                I::Unreachable => continue 'paths,
+                other => {
+                    let (pops, pushes) = instr_stack_effect(module, other)?;
+                    for _ in 0..pops {
+                        pop(&mut p);
+                    }
+                    for _ in 0..pushes {
+                        p.stack.push(V::Other);
+                    }
+                }
+            }
+        }
+        finished.push(p.out);
+    }
+    let mut slots: Option<Vec<i32>> = None;
+    for out in &finished {
+        match out.get(&0) {
+            Some((V::Const(0), _)) => {}
+            Some((V::Const(_), _)) => continue,
+            _ => return None,
+        }
+        let mut here = Vec::new();
+        for (&at, &(v, _)) in out.range(1..) {
+            if v != V::Dec {
+                return None;
+            }
+            here.push(at);
+        }
+        if here.is_empty() || slots.as_ref().is_some_and(|s| *s != here) {
+            return None;
+        }
+        slots = Some(here);
+    }
+    slots
 }
 
 /// What [`trace_decode_field_offsets`] reads off a decode wrapper.
@@ -39786,6 +40077,81 @@ mod tests {
         let f = m.get_function(1).expect("wrapper");
         let layout = trace_decode_field_offsets(&m, f, keys as u32, 2).expect("traced");
         assert_eq!(layout.offsets, vec![Some(8), None]);
+    }
+
+    /// A helper is a decoder only when every successful path stores its
+    /// argument decoded (a shift, or a host `obj_to_*` of it) under a zero
+    /// tag; one that computes a new value is not (Greptile P1 on PR #168).
+    #[test]
+    fn decoder_value_slots_needs_the_argument_decoded() {
+        let wasm = wat::parse_str(
+            r#"(module
+                (import "i" "0" (func $obj_to_u64 (param i64) (result i64)))
+                (func $u64 (param i32 i64) (local i32 i64)
+                    block
+                      block
+                        local.get 1 i32.wrap_i64 i32.const 255 i32.and local.tee 2
+                        i32.const 64 i32.eq br_if 0
+                        block
+                          local.get 2 i32.const 6 i32.eq br_if 0
+                          i64.const 1 local.set 3
+                          i64.const 34359740419 local.set 1
+                          br 2
+                        end
+                        local.get 1 i64.const 8 i64.shr_u local.set 1
+                        i64.const 0 local.set 3
+                        br 1
+                      end
+                      i64.const 0 local.set 3
+                      local.get 1 call $obj_to_u64 local.set 1
+                    end
+                    local.get 0 local.get 1 i64.store offset=8
+                    local.get 0 local.get 3 i64.store)
+                (func $doubles (param i32 i64)
+                    local.get 0 local.get 1 i64.const 8 i64.shr_u i64.const 1 i64.shl
+                    i64.store offset=8
+                    local.get 0 i64.const 0 i64.store)
+                (func $zeroed (param i32 i64)
+                    local.get 0 local.get 1 i64.const 8 i64.shr_u i64.store offset=8
+                    local.get 0 i64.const 0 i64.store offset=8
+                    local.get 0 i64.const 0 i64.store)
+            )"#,
+        )
+        .expect("wat parses");
+        let m = WasmModule::parse(&wasm).expect("module parses");
+        assert_eq!(decoder_value_slots(&m, 1), Some(vec![8]));
+        assert_eq!(decoder_value_slots(&m, 2), None);
+        assert_eq!(decoder_value_slots(&m, 3), None);
+    }
+
+    /// A field stored into the result and then overwritten is not placed
+    /// there (Greptile P1 on PR #168).
+    #[test]
+    fn trace_decode_field_offsets_drops_an_overwritten_field() {
+        let keys: u64 = 1_048_576;
+        let wat = format!(
+            r#"(module
+                (import "m" "a" (func $unpack (param i64 i64 i64 i64) (result i64)))
+                (global $sp (mut i32) (i32.const 4096))
+                (func $wrap (param i32 i64) (local i32)
+                    global.get $sp i32.const 32 i32.sub local.set 2
+                    local.get 1
+                    i64.const {keys_val}
+                    local.get 2 i64.extend_i32_u i64.const 32 i64.shl i64.const 4 i64.or
+                    i64.const {len_val}
+                    call $unpack drop
+                    local.get 0 local.get 2 i64.load i64.const 32 i64.shr_u i64.store offset=8
+                    local.get 0 local.get 2 i64.load offset=8 i64.const 32 i64.shr_u i64.store offset=16
+                    local.get 0 i64.const 0 i64.store offset=8)
+            )"#,
+            keys_val = (keys << 32) | 4,
+            len_val = (2u64 << 32) | 4,
+        );
+        let wasm = wat::parse_str(&wat).expect("wat parses");
+        let m = WasmModule::parse(&wasm).expect("module parses");
+        let f = m.get_function(1).expect("wrapper");
+        let layout = trace_decode_field_offsets(&m, f, keys as u32, 2).expect("traced");
+        assert_eq!(layout.offsets, vec![None, Some(16)]);
     }
 
     /// A `u64` decoder writes its tag and value words and nothing past them,
