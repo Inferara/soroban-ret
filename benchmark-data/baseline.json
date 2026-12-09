@@ -1,6 +1,6 @@
 {
   "corpus": "benchmark-data/mainnet",
-  "overall_restoration": 86.2,
+  "overall_restoration": 86.1,
   "contracts": [
     {
       "file": "aqua-amm-CBQDHNBF.wasm",
@@ -22,7 +22,7 @@
       "fn_clean": 17,
       "fn_partial": 55,
       "fn_logic_lost": 4,
-      "artifacts_total": 1631,
+      "artifacts_total": 1634,
       "wasm_size": 54833,
       "error": null
     },
@@ -41,12 +41,12 @@
     {
       "file": "band-protocol-CCQXWMZV.wasm",
       "entity": "Band Protocol",
-      "restoration_pct": 80.8,
+      "restoration_pct": 79.8,
       "spec_functions": 15,
       "fn_clean": 4,
       "fn_partial": 10,
       "fn_logic_lost": 1,
-      "artifacts_total": 137,
+      "artifacts_total": 138,
       "wasm_size": 13616,
       "error": null
     },
@@ -77,12 +77,12 @@
     {
       "file": "blend-fixed-pool-CAJJZSGM.wasm",
       "entity": "Blend Fixed Pool",
-      "restoration_pct": 84.0,
+      "restoration_pct": 83.9,
       "spec_functions": 27,
       "fn_clean": 4,
       "fn_partial": 20,
       "fn_logic_lost": 3,
-      "artifacts_total": 585,
+      "artifacts_total": 587,
       "wasm_size": 57328,
       "error": null
     },
@@ -101,12 +101,12 @@
     {
       "file": "blend-yieldblox-pool-CCCCIQSD.wasm",
       "entity": "Blend Yieldblox Pool",
-      "restoration_pct": 84.0,
+      "restoration_pct": 83.9,
       "spec_functions": 27,
       "fn_clean": 4,
       "fn_partial": 20,
       "fn_logic_lost": 3,
-      "artifacts_total": 585,
+      "artifacts_total": 587,
       "wasm_size": 57328,
       "error": null
     },
@@ -161,7 +161,7 @@
     {
       "file": "fxdao-vault-CCUN4RXU.wasm",
       "entity": "FxDAO Vault",
-      "restoration_pct": 85.2,
+      "restoration_pct": 85.6,
       "spec_functions": 2,
       "fn_clean": 0,
       "fn_partial": 2,
@@ -185,7 +185,7 @@
     {
       "file": "phoenix-amm-CCLZRD4E.wasm",
       "entity": "Phoenix AMM",
-      "restoration_pct": 87.9,
+      "restoration_pct": 87.4,
       "spec_functions": 12,
       "fn_clean": 5,
       "fn_partial": 7,
@@ -197,24 +197,24 @@
     {
       "file": "reflector-CAFJZQWS.wasm",
       "entity": "Reflector",
-      "restoration_pct": 81.5,
+      "restoration_pct": 81.4,
       "spec_functions": 23,
       "fn_clean": 10,
       "fn_partial": 11,
       "fn_logic_lost": 2,
-      "artifacts_total": 90,
+      "artifacts_total": 91,
       "wasm_size": 19418,
       "error": null
     },
     {
       "file": "reflector-CALI2BYU.wasm",
       "entity": "Reflector",
-      "restoration_pct": 81.5,
+      "restoration_pct": 81.4,
       "spec_functions": 23,
       "fn_clean": 10,
       "fn_partial": 11,
       "fn_logic_lost": 2,
-      "artifacts_total": 90,
+      "artifacts_total": 91,
       "wasm_size": 19418,
       "error": null
     },

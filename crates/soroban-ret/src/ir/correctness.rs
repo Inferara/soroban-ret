@@ -1882,6 +1882,8 @@ pub(crate) fn map_subexprs(
         E::Or(a, c) => E::Or(b(a, f), b(c, f)),
         E::Not(a) => E::Not(b(a, f)),
         E::Some(a) => E::Some(b(a, f)),
+        E::Shl(a, c) => E::Shl(b(a, f), b(c, f)),
+        E::Try(a) => E::Try(b(a, f)),
         E::StorageGet {
             storage_type,
             key,

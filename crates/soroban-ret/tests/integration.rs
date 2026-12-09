@@ -4946,6 +4946,72 @@ fn arb_bot_init_refuses_a_second_call() {
     );
 }
 
+/// A guarded block in a loop overwrites a parameter-backed local with zero;
+/// a second block skips a host call where that local is zero. After the
+/// first block the local is unknown, not stale: the second guard is kept,
+/// with a hole for its condition, rather than spliced as always-pass (PR #166
+/// review).
+#[test]
+fn a_guard_on_a_join_holed_local_is_kept() {
+    cov_mark::check!(guard_on_holed_local_kept);
+    // The spec of `f(a: u64, b: u64) -> u64`, XDR.
+    let wat = r#"(module
+  (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\00\06")
+  (import "x" "4" (func $ts (result i64)))
+  (func (export "f") (param $a i64) (param $b i64) (result i64) (local $x i64)
+    local.get $a
+    local.set $x
+    loop
+      block
+        call $ts
+        i64.const 5
+        i64.lt_u
+        br_if 0
+        i64.const 0
+        local.set $x
+      end
+      block
+        local.get $x
+        i64.eqz
+        br_if 0
+        call $ts
+        drop
+      end
+    end
+    local.get $a
+    local.get $b
+    i64.add))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    let flat = squashed(&src);
+    assert!(
+        flat.contains("if todo!(\"unknown value\") { env.ledger().timestamp(); }"),
+        "the second guard is kept as a hole:\n{src}"
+    );
+}
+
+/// band's `relay` reads each rate inside a loop body guarded by a
+/// `block` + `br_if`. The body wrote the local the rate is read from, and
+/// after the guard the lift kept the local's value from before the body:
+/// the value on the path where the guard left the block. That is one of two
+/// values, so neither is known (issue #80, found under #149, where
+/// lightecho's decoded element read as its iterator's status the same way).
+#[test]
+fn a_loop_block_guard_leaves_body_writes_unknown() {
+    cov_mark::check!(loop_block_guarded_write_unknown);
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/band-protocol-CCQXWMZV.wasm");
+    let src = decompile(wasm).expect("decompile band");
+    let flat = squashed(&src);
+    assert!(
+        !flat.contains("rate: symbol_rates.get_unchecked("),
+        "the rate is not the stale pre-body read:\n{src}"
+    );
+    assert!(
+        flat.contains("rate: todo!(\"unknown value\")"),
+        "the rate is a hole:\n{src}"
+    );
+}
+
 /// soroswap's `create_pair` keeps the pair's salt, its wasm hash and the
 /// deployed address in one wasm local that an earlier `if` merges. Every
 /// write after the merge was skipped, so the deploy took the merged key as
