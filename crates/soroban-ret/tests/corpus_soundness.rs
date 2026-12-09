@@ -772,10 +772,22 @@ use std::process::Command;
 /// `reward_gauges_map` now sits behind `if todo!()`, which rustc does not
 /// borrow-check. The 131 conditions (`if 0 != 5`) decided each branch with
 /// no `todo!()` showing.
-/// → 192 (issue #66: a typed invoke wrapper's decode-failure trap is proven,
+/// → 190 (issue #80: a loop body's `block` + `br_if` guard leaves the
+/// locals the body wrote unknown, −5). After the guard the lift read each
+/// local at its value from before the body: band's `relay` stored the whole
+/// `(Symbol, u64)` rate tuple where its `u64` rate goes (E0308 ×5). Those
+/// reads are holes now.
+/// → 179 (issue #80: a `let` that shadows a dead binding no longer reads a
+/// value that is gone, −11). The dead-store pass counts a binding's uses up
+/// to the `let` that redefines its name, but that `let`'s own value is read
+/// before the new binding exists. The dropped read then named whatever
+/// codegen called the local: fxdao-oracle stored `require_auth()`'s `()` as
+/// a quota count, phoenix pushed onto a `String`, band put a `Vec` where a
+/// `u64` rate goes. Those reads are holes now.
+/// → 176 (issue #66: a typed invoke wrapper's decode-failure trap is proven,
 /// −3). blend-emitter 9 → 6: its `balance` reads compared two untyped `Val`s
 /// rendered twice each; they are one `invoke_contract::<i128>` each now.
-const ERROR_CEILING: u32 = 192;
+const ERROR_CEILING: u32 = 176;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

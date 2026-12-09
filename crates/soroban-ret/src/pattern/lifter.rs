@@ -8,7 +8,7 @@
 /// For Phase 1-2: produces spec-only output (signatures without bodies).
 /// Function body lifting will be enhanced in Phase 3.
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use stellar_xdr::ScSpecTypeDef;
@@ -709,6 +709,13 @@ struct LiftContext<'a> {
     /// the next instruction: that instruction's input on top is then the
     /// call's own result (PR #163 review).
     call_mark: Option<usize>,
+    /// Locals a guarded block's join left unknown because the body wrote
+    /// them (issue #80): unknown, but not stale. A guard that reads one is
+    /// kept, with a hole for its condition (PR #166 review).
+    guard_holed_locals: Rc<RefCell<HashSet<u32>>>,
+    /// This context read a [`Self::guard_holed_locals`] local while it was
+    /// still unknown.
+    reads_guard_holed: bool,
     /// Set for the instruction right after a `call` when the stack is as the
     /// call left it: the top value is that call's result, not an equal one.
     top_is_last_call: bool,
@@ -915,6 +922,8 @@ impl<'a> LiftContext<'a> {
             memory_stores: Vec::new(),
             call_mark: None,
             top_is_last_call: false,
+            guard_holed_locals: Rc::new(RefCell::new(HashSet::new())),
+            reads_guard_holed: false,
             num_wasm_params,
             inline_depth: 0,
             frame_slots: Rc::new(RefCell::new(HashMap::new())),
@@ -965,6 +974,8 @@ impl<'a> LiftContext<'a> {
             memory_stores: self.memory_stores.clone(),
             call_mark: None,
             top_is_last_call: false,
+            guard_holed_locals: Rc::clone(&self.guard_holed_locals),
+            reads_guard_holed: false,
             num_wasm_params: self.num_wasm_params,
             inline_depth: self.inline_depth,
             frame_slots: Rc::clone(&self.frame_slots),
@@ -6044,6 +6055,9 @@ impl<'a> LiftContext<'a> {
                     .get(*idx as usize)
                     .cloned()
                     .unwrap_or(StackVal::Unknown);
+                if val == StackVal::Unknown && self.guard_holed_locals.borrow().contains(idx) {
+                    self.reads_guard_holed = true;
+                }
                 self.stack.push(val);
             }
             WasmInstr::LocalSet(idx) => {
@@ -10143,8 +10157,12 @@ impl<'a> LiftContext<'a> {
                         // way: wrapping a value-returning body in `if tag == X { ... }`
                         // would drop its tail/return. Multi-guard validation preambles
                         // (process_guard_brif_chain) still surface tag checks explicitly.
-                        if stack_val_contains_unknown(&cond_val)
-                            || is_tag_check_condition(&cond_val)
+                        // Unless the condition reads a local a guarded
+                        // block's join left unknown: that one may hold or
+                        // not, so the guard is kept (PR #166 review).
+                        if !pre_ctx.reads_guard_holed
+                            && (stack_val_contains_unknown(&cond_val)
+                                || is_tag_check_condition(&cond_val))
                         {
                             self.stack = body_ctx.stack;
                             self.locals = body_ctx.locals;
@@ -14338,9 +14356,17 @@ impl<'a> LiftContext<'a> {
                         //
                         // Only emit an if-statement when the condition involves
                         // parameters or host call results (non-stale values).
-                        let is_stale_loop_cond = matches!(&cond_val, StackVal::I32(_))
-                            || stack_val_contains_unknown(&cond_val)
-                            || stack_val_is_concrete_compare(&cond_val);
+                        // A condition that reads a local a guarded block's
+                        // join left unknown is not stale: it may hold or not,
+                        // so the body stays behind a hole (PR #166 review).
+                        let reads_holed = pre_ctx.reads_guard_holed;
+                        if reads_holed {
+                            cov_mark::hit!(guard_on_holed_local_kept);
+                        }
+                        let is_stale_loop_cond = !reads_holed
+                            && (matches!(&cond_val, StackVal::I32(_))
+                                || stack_val_contains_unknown(&cond_val)
+                                || stack_val_is_concrete_compare(&cond_val));
 
                         if is_stale_loop_cond {
                             self.stack = body_ctx.stack.clone();
@@ -14376,6 +14402,25 @@ impl<'a> LiftContext<'a> {
                             }
                         } else {
                             self.memory_stores = body_ctx.memory_stores;
+                            // After `if !c { body }` a local the body wrote
+                            // holds the body's value or, where `c` left the
+                            // block, its value from before: either one, so
+                            // neither is known. Keeping the value from before
+                            // read lightecho's decoded element as the status
+                            // its iterator returned (issue #149). Only a body
+                            // that always leaves the loop with no other branch
+                            // to this block's end leaves the old value sure.
+                            let only_exit_path = !loop_stmts_reach_end(&then_stmts)
+                                && !branch_targets_depth(post, 0);
+                            if !only_exit_path {
+                                for (i, local) in self.locals.iter_mut().enumerate() {
+                                    if body_ctx.locals.get(i).is_some_and(|v| v != local) {
+                                        cov_mark::hit!(loop_block_guarded_write_unknown);
+                                        *local = StackVal::Unknown;
+                                        self.guard_holed_locals.borrow_mut().insert(i as u32);
+                                    }
+                                }
+                            }
                             let condition = stack_val_to_expr(
                                 &cond_val,
                                 self.params,
