@@ -27059,13 +27059,25 @@ fn decode_fails_only_on_wrong_tag(
                     pop(&mut p.stack);
                     p.stack.push(V::Other);
                 }
+                // A store to an address the walk does not resolve could be
+                // the status: the helper is not read (PR #178 review). One
+                // that overlaps the status word without starting at it
+                // leaves the status unknown.
                 I::I64Store(off) | I::I32Store(off) => {
                     let v = pop(&mut p.stack);
-                    let a = pop(&mut p.stack);
-                    if let V::Out(o) = a
-                        && o + *off as i32 == 0
-                    {
+                    let V::Out(o) = pop(&mut p.stack) else {
+                        return false;
+                    };
+                    let at = o + *off as i32;
+                    let width = if matches!(instr, I::I64Store(_)) {
+                        8
+                    } else {
+                        4
+                    };
+                    if at == 0 {
                         p.status = Some(v);
+                    } else if at < 8 && 0 < at + width {
+                        p.status = Some(V::Other);
                     }
                 }
                 I::Call(idx) => {
@@ -39563,6 +39575,13 @@ mod tests {
         ));
         assert!(!helper(
             "local.get 1 call $obj_to_u64 local.tee 1 i64.eqz if unreachable end local.get 1"
+        ));
+        // A failure status written through an address the walk does not
+        // resolve.
+        assert!(!helper(
+            "local.get 1 call $obj_to_u64 local.tee 1 i64.eqz \
+             if local.get 0 i32.const 8 i32.add i32.const 8 i32.sub i64.const 1 i64.store end \
+             local.get 1"
         ));
     }
 
