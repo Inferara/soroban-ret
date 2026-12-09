@@ -258,8 +258,29 @@ impl TypeRegistry {
         if found.is_some() {
             return found;
         }
-        let (name, fields) = self.find_event_by_symbol(symbols.first()?)?;
-        Some((name, 1, fields))
+        // Fallback: an event whose spec has no prefix, named by the struct.
+        // An event that declares a prefix publishes under it and nothing
+        // else, so a publish under its bare name is not that event.
+        let symbol = symbols.first()?;
+        let mut by_name: Option<(String, usize, Vec<String>)> = None;
+        for (name, spec) in &self.events {
+            if !spec.prefix_topics.is_empty()
+                || !(name.eq_ignore_ascii_case(symbol) || camel_to_lower(name) == *symbol)
+            {
+                continue;
+            }
+            if by_name.is_some() {
+                return None;
+            }
+            let topic_fields: Vec<String> = spec
+                .params
+                .iter()
+                .filter(|p| p.location == ScSpecEventParamLocationV0::TopicList)
+                .filter_map(|p| p.name.to_utf8_string().ok())
+                .collect();
+            by_name = Some((name.clone(), 1, topic_fields));
+        }
+        by_name
     }
 
     /// Find an event by its symbol name (typically snake_case event name matching

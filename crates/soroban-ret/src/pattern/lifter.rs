@@ -12248,15 +12248,37 @@ impl<'a> LiftContext<'a> {
         let ScSpecTypeDef::Udt(udt) = opt.value_type.as_ref() else {
             return None;
         };
-        let names: Vec<String> = self
+        let fields = &self
             .registry
             .structs
             .get(&udt.name.to_utf8_string().ok()?)?
-            .fields
+            .fields;
+        let names: Vec<String> = fields
             .iter()
             .map(|f| f.name.to_utf8_string().ok())
             .collect::<Option<_>>()?;
-        if names.is_empty() {
+        // Every field one 64-bit word in memory (a `Val` or a 64-bit
+        // integer), so the struct is `names.len()` words that the moves below
+        // can be followed word by word.
+        let all_words = fields.iter().all(|f| {
+            matches!(
+                f.type_,
+                ScSpecTypeDef::U64
+                    | ScSpecTypeDef::I64
+                    | ScSpecTypeDef::Timepoint
+                    | ScSpecTypeDef::Duration
+                    | ScSpecTypeDef::Val
+                    | ScSpecTypeDef::Address
+                    | ScSpecTypeDef::MuxedAddress
+                    | ScSpecTypeDef::Symbol
+                    | ScSpecTypeDef::String
+                    | ScSpecTypeDef::Bytes
+                    | ScSpecTypeDef::BytesN(_)
+                    | ScSpecTypeDef::Vec(_)
+                    | ScSpecTypeDef::Map(_)
+            )
+        });
+        if names.is_empty() || !all_words {
             return None;
         }
 
@@ -12365,6 +12387,12 @@ impl<'a> LiftContext<'a> {
                 .iter()
                 .any(|i| matches!(i, W::Call(_) | W::Br(_) | W::BrIf(_) | W::BrTable { .. }))
         {
+            return None;
+        }
+        // The encoder must be handed the decoded struct unchanged: follow the
+        // moves word by word (a `first().map(..)` that changes a field would
+        // be read as plain `first()` otherwise).
+        if !encodes_decoded_words(&some[..front], moves, names.len()) {
             return None;
         }
         // That branch leaves for a trap: find it in the function's own body.
@@ -32163,6 +32191,108 @@ fn decode_failure_traps(module: &WasmModule, func: u32, decode: u32) -> bool {
     seen
 }
 
+/// The word moves between a struct decoder and its encoder hand the encoder
+/// the decoded struct unchanged. `prefix` pushes the decoder's out pointer
+/// (`local.get fp [; i32.const k ; i32.add]`, then the value it decodes);
+/// the decoder writes its `Result` there, the status word first and the
+/// struct's `words` words after it. `moves` is then run over abstract
+/// values (frame addresses, the decoded words, anything else) and must
+/// leave exactly the encoder's pointer on the stack, at which the struct's
+/// words sit in their decoded order. A load or store through any other
+/// pointer, or a write of `fp`, fails the proof.
+fn encodes_decoded_words(
+    prefix: &[&crate::wasm::ir::WasmInstr],
+    moves: &[&crate::wasm::ir::WasmInstr],
+    words: usize,
+) -> bool {
+    use crate::wasm::ir::WasmInstr as W;
+    #[derive(Clone, PartialEq)]
+    enum A {
+        Addr(i32),
+        Word(i32),
+        Const(i64),
+        Other,
+    }
+    let (fp, base) = match prefix {
+        [W::LocalGet(fp), W::I32Const(k), W::I32Add, W::LocalGet(_)] => (*fp, *k),
+        [W::LocalGet(fp), W::LocalGet(_)] => (*fp, 0),
+        _ => return false,
+    };
+    let mut mem: HashMap<i32, A> = HashMap::new();
+    for j in 0..words as i32 {
+        let at = base + 8 + 8 * j;
+        mem.insert(at, A::Word(at));
+    }
+    let mut locals: HashMap<u32, A> = HashMap::new();
+    let mut stack: Vec<A> = Vec::new();
+    for ins in moves {
+        match ins {
+            W::LocalGet(l) if *l == fp => stack.push(A::Addr(0)),
+            W::LocalGet(l) => stack.push(locals.get(l).cloned().unwrap_or(A::Other)),
+            W::LocalSet(l) | W::LocalTee(l) => {
+                if *l == fp {
+                    return false;
+                }
+                let Some(v) = stack.pop() else { return false };
+                if matches!(ins, W::LocalTee(_)) {
+                    stack.push(v.clone());
+                }
+                locals.insert(*l, v);
+            }
+            W::I32Const(c) => stack.push(A::Const(i64::from(*c))),
+            W::I64Const(c) => stack.push(A::Const(*c)),
+            W::I32Add => {
+                let (Some(b), Some(a)) = (stack.pop(), stack.pop()) else {
+                    return false;
+                };
+                stack.push(match (a, b) {
+                    (A::Addr(o), A::Const(c)) | (A::Const(c), A::Addr(o)) => {
+                        match i32::try_from(c).ok().and_then(|c| o.checked_add(c)) {
+                            Some(o) => A::Addr(o),
+                            None => return false,
+                        }
+                    }
+                    _ => A::Other,
+                });
+            }
+            W::I64Eq => {
+                if stack.pop().is_none() || stack.pop().is_none() {
+                    return false;
+                }
+                stack.push(A::Other);
+            }
+            W::BrIf(_) => {
+                if stack.pop().is_none() {
+                    return false;
+                }
+            }
+            W::I64Load(o) => {
+                let Some(A::Addr(a)) = stack.pop() else {
+                    return false;
+                };
+                let Some(at) = i32::try_from(*o).ok().and_then(|o| a.checked_add(o)) else {
+                    return false;
+                };
+                stack.push(mem.get(&at).cloned().unwrap_or(A::Other));
+            }
+            W::I64Store(o) => {
+                let (Some(v), Some(A::Addr(a))) = (stack.pop(), stack.pop()) else {
+                    return false;
+                };
+                let Some(at) = i32::try_from(*o).ok().and_then(|o| a.checked_add(o)) else {
+                    return false;
+                };
+                mem.insert(at, v);
+            }
+            _ => return false,
+        }
+    }
+    let [A::Addr(enc)] = stack.as_slice() else {
+        return false;
+    };
+    (0..words as i32).all(|j| mem.get(&(enc + 8 * j)) == Some(&A::Word(base + 8 + 8 * j)))
+}
+
 /// True when `br_if d` at `body[at]` leaves a `block` (not a `loop`) whose
 /// `end` is followed straight away by a trap (`unreachable`, or a call and
 /// `unreachable`).
@@ -38551,6 +38681,69 @@ mod tests {
             result_bindings_defined_in(&stmts, &[StackVal::I64(0)]),
             (vec![], false)
         );
+    }
+
+    /// The SDK 30 `udt` `first()` moves (decoded `Result` at fp+8, the two
+    /// fields at +16/+24, handed to the encoder at fp+8) keep the struct; a
+    /// swap or an overwritten field does not.
+    #[test]
+    fn encodes_decoded_words_follows_the_struct_through_its_moves() {
+        use crate::wasm::ir::WasmInstr as W;
+        let prefix = [W::LocalGet(1), W::I32Const(8), W::I32Add, W::LocalGet(2)];
+        let prefix: Vec<&W> = prefix.iter().collect();
+        let tail = [W::LocalGet(1), W::I32Const(8), W::I32Add];
+        let run = |body: &[W]| {
+            let all: Vec<W> = body.iter().chain(tail.iter()).cloned().collect();
+            let moves: Vec<&W> = all.iter().collect();
+            encodes_decoded_words(&prefix, &moves, 2)
+        };
+        let check = [
+            W::LocalGet(1),
+            W::I64Load(8),
+            W::I64Const(1),
+            W::I64Eq,
+            W::BrIf(1),
+        ];
+        // The SDK's own: field 0 down to +8, field 1 down to +16.
+        let identity: Vec<W> = check
+            .iter()
+            .cloned()
+            .chain([
+                W::LocalGet(1),
+                W::I64Load(16),
+                W::LocalSet(0),
+                W::LocalGet(1),
+                W::LocalGet(1),
+                W::I64Load(24),
+                W::I64Store(16),
+                W::LocalGet(1),
+                W::LocalGet(0),
+                W::I64Store(8),
+            ])
+            .collect();
+        assert!(run(&identity));
+        // The fields swapped.
+        let swapped: Vec<W> = check
+            .iter()
+            .cloned()
+            .chain([
+                W::LocalGet(1),
+                W::I64Load(16),
+                W::LocalSet(0),
+                W::LocalGet(1),
+                W::LocalGet(1),
+                W::I64Load(24),
+                W::I64Store(8),
+                W::LocalGet(1),
+                W::LocalGet(0),
+                W::I64Store(16),
+            ])
+            .collect();
+        assert!(!run(&swapped));
+        // A field overwritten with a constant.
+        let mut changed = identity.clone();
+        changed.extend([W::LocalGet(1), W::I64Const(7), W::I64Store(16)]);
+        assert!(!run(&changed));
     }
 
     #[test]
