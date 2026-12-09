@@ -25246,9 +25246,9 @@ fn const_op(instr: &crate::wasm::ir::WasmInstr, x: i64, y: i64) -> DecodeSym {
 /// slot through locals, frame memory and calls to the stores to the result
 /// pointer; a field's offset is its lowest store.
 ///
-/// From the unpack on, the walk follows the paths: past each `br_if` (a
-/// failed check), through each `br` to its block's end, into both arms of
-/// each `if` and each target of a `br_table`. A loop back-edge, a return or
+/// From the unpack on, the walk follows the paths: both ways at each
+/// `br_if`, through each `br` to its block's end, into both arms of each
+/// `if` and each target of a `br_table`. A loop back-edge, a return or
 /// a trap ends a path. A call whose arguments
 /// carry one field is taken to write that field through each frame pointer
 /// it is given (a decode call's out-parameter: a tag word, then the value
@@ -25310,9 +25310,9 @@ fn trace_decode_field_offsets(
         // (stack height, has a result, `end` index, is a loop)
         ctrl: Vec<(usize, bool, usize, bool)>,
         pc: usize,
-        // (field, offset, width) of each store to the result that no later
-        // store has overwritten; the field is `None` for any other value.
-        stores: Vec<(Option<usize>, i32, i32)>,
+        // (value, offset, width) of each store to the result that no later
+        // store has overwritten.
+        stores: Vec<(DecodeSym, i32, i32)>,
         extent: i32,
         // The path ended in a trap: the wrapper returns nothing on it.
         trapped: bool,
@@ -25511,8 +25511,7 @@ fn trace_decode_field_offsets(
                             w.extent = w.extent.max(at + width);
                             w.stores
                                 .retain(|(_, so, sw)| *so + *sw <= at || at + width <= *so);
-                            let field = if let D::Field(i) = v { Some(i) } else { None };
-                            w.stores.push((field, at, width));
+                            w.stores.push((v, at, width));
                         }
                         _ => {}
                     }
@@ -25647,10 +25646,22 @@ fn trace_decode_field_offsets(
                         }
                     }
                 }
-                // A conditional branch is a failed check on the decode: the path
-                // goes on past it. Before the unpack the walk is a plain scan.
-                I::BrIf(_) => {
+                // Past the unpack a conditional branch forks the path: this
+                // walk goes on past it, a copy takes it (Greptile P1 on PR
+                // #168: a branch past a field's store returned what was
+                // stored before it). Before the unpack the walk is a plain
+                // scan.
+                I::BrIf(d) => {
                     pop(&mut w.stack);
+                    if unpacked {
+                        let mut taken = w.clone();
+                        if branch_to(&mut taken, *d as usize) {
+                            work.push(taken);
+                            if work.len() + done.len() > 256 {
+                                return None;
+                            }
+                        }
+                    }
                 }
                 // An unconditional branch takes the path to its block's end; a
                 // branch back to a loop, a `br_table`, a return or a trap ends it.
@@ -25710,14 +25721,17 @@ fn trace_decode_field_offsets(
             let Some((o, fw)) = w
                 .stores
                 .iter()
-                .filter(|(f, ..)| *f == Some(i))
+                .filter(|(f, ..)| *f == D::Field(i))
                 .map(|(_, o, fw)| (*o, *fw))
                 .min()
             else {
                 continue;
             };
             widths[i] = widths[i].max(fw);
-            let own = w.stores.iter().all(|(f, so, _)| *f == Some(i) || *so != o);
+            let own = w
+                .stores
+                .iter()
+                .all(|(f, so, _)| *f == D::Field(i) || *so != o);
             let here = own.then_some(o);
             // A path that disagrees with an earlier one (or an earlier
             // conflict) leaves the field unplaced.
@@ -25731,7 +25745,7 @@ fn trace_decode_field_offsets(
             !w.trapped
                 && w.stores
                     .iter()
-                    .any(|(f, so, sw)| *f != Some(i) && *so < o + widths[i] && o < *so + *sw)
+                    .any(|(f, so, sw)| *f != D::Field(i) && *so < o + widths[i] && o < *so + *sw)
         });
         if other_value {
             cov_mark::hit!(decode_trace_arm_stores_another_value);
@@ -40281,9 +40295,10 @@ mod tests {
     }
 
     /// An `if` whose `then` stores a field and whose `else` stores a zero
-    /// there does not place the field: the wrapper returns zero on one path
-    /// (Greptile P1 on PR #168). An arm that traps does not count, and a field
-    /// both arms store is still placed.
+    /// there does not place the field, nor does a `br_if` past the field's
+    /// store: the wrapper returns zero on one path (Greptile P1s on PR #168).
+    /// A path that traps does not count, and a field both arms store is
+    /// still placed.
     #[test]
     fn trace_decode_field_offsets_walks_both_arms() {
         let keys: u64 = 1_048_576;
@@ -40332,6 +40347,22 @@ mod tests {
         );
         assert_eq!(
             wrapper(&format!("if {field1} else {field1} end")),
+            vec![Some(8), Some(16)]
+        );
+        // A `br_if` past the field's store returns the zero stored before
+        // it; a `br_if` to a trap does not count.
+        assert_eq!(
+            wrapper(&format!(
+                "drop block local.get 0 i64.const 0 i64.store offset=16 \
+                 local.get 1 i64.eqz br_if 0 {field1} end"
+            )),
+            vec![Some(8), None]
+        );
+        assert_eq!(
+            wrapper(&format!(
+                "drop block block local.get 0 i64.const 0 i64.store offset=16 \
+                 local.get 1 i64.eqz br_if 0 {field1} br 1 end unreachable end"
+            )),
             vec![Some(8), Some(16)]
         );
     }
