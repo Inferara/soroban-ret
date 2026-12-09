@@ -4,7 +4,7 @@ expression: source
 ---
 #![no_std]
 use soroban_sdk::{contract, contractevent, contractimpl, Address, Env, MuxedAddress};
-#[contractevent(export = false, topics = ["transfer"])]
+#[contractevent(topics = ["transfer"], sparse = false)]
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Transfer {
     #[topic]

@@ -105,6 +105,95 @@ Corpus errors 195 → 190 (band 13 → 8, the five wrong reads). Restoration
 86.2 → 86.1 (band 80.8 → 80.2). Equivalence unchanged (0 divergences, 2061
 holes).
 
+### Fixed — SDK 30's `v.first()` returned as an `Option` is recovered (issue #162)
+
+- soroban-sdk 30 lays out `Vec<T>::first()` returned as `Option<T>` by
+  setting `None` first, then, when the vec is not empty, overwriting it with
+  the front element decoded as `T` and encoded again. The SDK 26 recognizer
+  took the other layout, so the return was a `todo!()`. It is now
+  `a.b.first()`. Accepted only when the decoder and encoder name `T`'s field
+  keys, only words move between them, and a failed decode traps.
+- `tests/fixtures/sdk30/test_udt.wasm` is rs-soroban-sdk v30.0.0's
+  `tests/udt`; it decompiles with no holes and compiles against SDK 30.
+  Corpus and the other fixtures decompile byte-identically.
+
+### Fixed — events are matched by their spec topics; single-value events are read back (issue #162)
+
+- An event was found only by comparing a publish's first topic symbol with
+  the struct name in lower case. `#[contractevent(topics = ["map_values"])]`
+  on `MapValues` did not match, so the publish stayed in the legacy
+  `env.events().publish(topics, data)` form, and a map-format event's data
+  rendered as `MapValues { a, b }` without its `#[topic]` field (E0063). The
+  spec records each event's prefix topics, and those are now what a publish
+  is matched by; the match must be unique.
+- A `data_format = "single-value"` event publishes its one data field as the
+  data itself, or `()` when it has none. Those are now read back as the
+  event struct too, and a map-format publish must name exactly the event's
+  data fields.
+- `tests/fixtures/sdk30/test_events.wasm` is rs-soroban-sdk v30.0.0's
+  `tests/events`. Corpus and the other fixtures decompile byte-identically.
+
+### Changed — soroban 30.0.0 (protocol 30); generated Rust targets SDK 30 (issues #76, #77)
+
+The decompiler now builds against soroban-spec, soroban-meta and
+soroban-spec-rust 30.0.0 and stellar-xdr 30.0.0. The equivalence harness
+runs on soroban-sdk 30.0.0 (soroban-env-host 30.0.1).
+
+**Supported input:** contracts built with soroban-sdk 20 to 30, protocol 20
+to 30. Measured on 20.0.3 to 26.0.1 (the mainnet corpus and fixtures) and on
+30.0.0 (the new `tests/fixtures/sdk30/` rebuilds and the SDK's own test
+contracts).
+
+**Output:** the generated Rust compiles against soroban-sdk 30.0.0. The
+compile-back and equivalence verify crates pin `=30.0.0` and build with
+`STELLAR_CLI_VERSION` set, which the 30 SDK requires. SDK 28 changed how
+events and structs are encoded, and the output follows:
+
+- SDK 28+ map events leave a `None` field out of their data unless declared
+  `sparse = false`, and the spec does not say which. The SDK calls
+  `sparse_map_new_from_linear_memory` only for sparse map events, so a
+  contract that never imports it (every contract from an SDK before 28
+  included) gets `sparse = false` on each map event. One that imports it and
+  has one map event keeps the default. With more than one, an event with an
+  `Option` data field carries a doc line saying its packing was not
+  recovered. Vec and single-value events carry their `data_format`.
+- `#[contractevent]` no longer takes `export`, so it is not emitted. A
+  `topics = ["x"]` is collapsed only when `x` is the default topic, the
+  snake_case struct name.
+- A struct decoded from a map reads a missing `Option` field as `None` and
+  ignores unknown keys under SDK 28+ (`sparse_map_unpack_to_linear_memory`).
+  There is no opt-out, so a
+  recompiled pre-28 contract can accept a map the original rejected. This
+  is a known semantic delta.
+
+**Protocol 27 to 30 in the lift:**
+
+- Every host function in the protocol 30 `env.json` now resolves by name.
+  33 were missing, 22 of them already in protocol 25/26: poseidon, BN254
+  field ops and MSM, on-curve checks, u256/i256 checked ops,
+  `extend_*_ttl_v2`, muxed-address strkeys. Those with no SDK method to
+  lower to (ML-DSA signature checks, delegated account auth, executable
+  tags and refs, and the others) render as a named hole that keeps every
+  operand.
+- The sparse map host functions decode like their non-sparse forms.
+- Val tag 79 (`ExecutableTagObject`) is a genuine type tag.
+- SDK 30 writes fully qualified spec type names. They are reduced the way
+  stellar-cli does before the spec is read.
+- SDK 28+ keeps a spec-shaking marker alive with a volatile `i32.load8_u`
+  of an `SpEcV1` record next to error panics and event publishes. The
+  parser drops those reads; left in, they cut guard conditions apart.
+
+There are no new spec entry kinds or type definitions. Spec consistency
+stays at 0 dropped or extra functions and 0 arity mismatches, on the
+fixtures and the corpus.
+
+The five `tests/fixtures-src` contracts rebuilt with SDK 30 decompile the
+same as their 26.x builds, and `test_sub_u64` now names its own error enum.
+`scripts/build-fixtures-sdk.sh` rebuilds them. The SDK's own v30.0.0 test
+contracts scored 97.2% accuracy against 98.0% for their 26.x builds; the
+lifter gaps are tracked in #162, and the events and `first()` ones are fixed
+by the entries above.
+
 ### Fixed — a condition comparing two constants is a hole (issue #80)
 
 - 131 conditions in aqua-amm, aqua-rewards and soroban-domains compared

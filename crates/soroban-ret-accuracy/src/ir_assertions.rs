@@ -17,7 +17,7 @@ use soroban_ret::codegen::types::generate_type_ident;
 use soroban_ret::ir::high_level_ir::TypeDefKind;
 use soroban_ret::ir::{ContractFn, ContractModule, MatchArm, SorobanExpr, SorobanStmt};
 use soroban_ret::spec::TypeRegistry;
-use stellar_xdr::curr::{ScSpecTypeDef, ScSpecUdtUnionCaseV0};
+use stellar_xdr::{ScSpecTypeDef, ScSpecUdtUnionCaseV0};
 
 /// Convert a ScSpecTypeDef to a human-readable type string for assertions.
 fn type_to_string(spec: &ScSpecTypeDef) -> String {

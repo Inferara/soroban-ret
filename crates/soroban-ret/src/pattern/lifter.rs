@@ -12,7 +12,6 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use stellar_xdr::ScSpecTypeDef;
-use stellar_xdr::curr as stellar_xdr;
 
 // Soroban Val tag constants (low byte of a 64-bit packed Val).
 // See: https://github.com/stellar/rs-soroban-env/blob/main/soroban-env-common/src/val.rs
@@ -52,6 +51,9 @@ const TAG_VEC_OBJECT: u64 = 75;
 const TAG_MAP_OBJECT: u64 = 76;
 const TAG_ADDRESS_OBJECT: u64 = 77;
 const TAG_MUXED_ADDRESS_OBJECT: u64 = 78;
+/// Protocol 28 (CAP-85): a host-side executable tag, keying an executable
+/// reference. The last object tag as of protocol 30.
+const TAG_EXECUTABLE_TAG_OBJECT: u64 = 79;
 
 use crate::codegen::types as codegen_types;
 use crate::ir::high_level_ir::{
@@ -187,7 +189,7 @@ pub fn lift_functions(
 
     if is_soroban {
         // Generate type definitions from spec
-        generate_types(registry, &mut contract);
+        generate_types(registry, &wasm_module.imports, &mut contract);
 
         // Detect standard interfaces
         let interfaces = detect_standard_interfaces(registry);
@@ -348,7 +350,11 @@ pub fn lift_functions(
 }
 
 /// Generate type definitions from the type registry.
-fn generate_types(registry: &TypeRegistry, contract: &mut ContractModule) {
+fn generate_types(
+    registry: &TypeRegistry,
+    imports: &crate::wasm::imports::ImportTable,
+    contract: &mut ContractModule,
+) {
     // Structs
     for spec in registry.structs.values() {
         let name = spec.name.to_utf8_string().unwrap_or_default();
@@ -404,9 +410,16 @@ fn generate_types(registry: &TypeRegistry, contract: &mut ContractModule) {
     }
 
     // Events
+    let map_events = registry
+        .events
+        .values()
+        .filter(|e| e.data_format == stellar_xdr::ScSpecEventDataFormat::Map)
+        .count();
+    let packing =
+        codegen_types::MapEventPacking::for_contract(imports.imports_sparse_map_new, map_events);
     for spec in registry.events.values() {
         let name = spec.name.to_utf8_string().unwrap_or_default();
-        let tokens = codegen_types::generate_event(spec);
+        let tokens = codegen_types::generate_event(spec, packing);
         contract.events.push(TypeDef {
             kind: TypeDefKind::Event,
             name,
@@ -10044,6 +10057,13 @@ impl<'a> LiftContext<'a> {
                     self.loop_entry_index_hole(blocks, i, instr);
                 }
                 StructuredBlock::Block { body, block_type } => {
+                    // SDK 30's `v.first()` as an `Option<T>` return (issue #162).
+                    if let Some(ret) =
+                        self.try_recognize_option_front_set(&blocks[..i], body, &blocks[i + 1..])
+                    {
+                        self.stmts.push(ret);
+                        break;
+                    }
                     // A loop the restructure pass kept whole (issue #73).
                     if super::restructure::is_exact_loop(block_type)
                         && let [StructuredBlock::Loop { body: lb, .. }] = body.as_slice()
@@ -12546,6 +12566,307 @@ impl<'a> LiftContext<'a> {
                 first,
             ))))],
         })
+    }
+
+    /// soroban-sdk 30's layout of `v.first()` returned as `Option<T>`, `T` a
+    /// `#[contracttype]` struct (issue #162):
+    ///
+    /// ```text
+    /// i64.const 2 ; local.set r                 ;; None
+    /// block
+    ///   <v> ; call vec_len ; i64.const 1<<32 ; i64.lt_u ; br_if 0   ;; empty
+    ///   <v> ; call vec_front ; call decode_T    ;; the front element as T
+    ///   <decode failed> ; br_if 1                ;; to a trap
+    ///   <field moves> ; call encode_T ; local.set r                ;; Some
+    /// end
+    /// <epilogue> ; local.get r ; return
+    /// ```
+    ///
+    /// SDK 26 laid the same source out as `try_recognize_option_front_if`'s
+    /// shape. The walk keeps neither arm's write to `r`, so the return was a
+    /// hole. Accepted only when every piece is proven: the function's own
+    /// (not inlined) code returns `Option<T>`; `r` is written only by the
+    /// `None` before the block and by the encoder's result at the block's
+    /// end; the block calls `vec_len` and `vec_front` on the same vec and
+    /// otherwise only a decoder and an encoder whose bodies name `T`'s field
+    /// keys (map unpack and map new); between them it only moves words in
+    /// memory; and its one other branch leaves for a trap. It is then
+    /// `return v.first()`.
+    fn try_recognize_option_front_set(
+        &mut self,
+        before: &[super::structurize::StructuredBlock],
+        inner: &[super::structurize::StructuredBlock],
+        tail: &[super::structurize::StructuredBlock],
+    ) -> Option<SorobanStmt> {
+        use super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::WasmInstr as W;
+
+        if self.inline_depth != 0 {
+            return None;
+        }
+        let Some(ScSpecTypeDef::Option(opt)) = &self.return_type else {
+            return None;
+        };
+        let ScSpecTypeDef::Udt(udt) = opt.value_type.as_ref() else {
+            return None;
+        };
+        let fields = &self
+            .registry
+            .structs
+            .get(&udt.name.to_utf8_string().ok()?)?
+            .fields;
+        let names: Vec<String> = fields
+            .iter()
+            .map(|f| f.name.to_utf8_string().ok())
+            .collect::<Option<_>>()?;
+        // Every field one 64-bit word in memory (a `Val` or a 64-bit
+        // integer), so the struct is `names.len()` words that the moves below
+        // can be followed word by word.
+        let all_words = fields.iter().all(|f| {
+            matches!(
+                f.type_,
+                ScSpecTypeDef::U64
+                    | ScSpecTypeDef::I64
+                    | ScSpecTypeDef::Timepoint
+                    | ScSpecTypeDef::Duration
+                    | ScSpecTypeDef::Val
+                    | ScSpecTypeDef::Address
+                    | ScSpecTypeDef::MuxedAddress
+                    | ScSpecTypeDef::Symbol
+                    | ScSpecTypeDef::String
+                    | ScSpecTypeDef::Bytes
+                    | ScSpecTypeDef::BytesN(_)
+                    | ScSpecTypeDef::Vec(_)
+                    | ScSpecTypeDef::Map(_)
+            )
+        });
+        if names.is_empty() || !all_words {
+            return None;
+        }
+
+        // `i64.const 2 ; local.set r` right before the block.
+        let r = match before {
+            [
+                ..,
+                SB::Instruction(W::I64Const(2)),
+                SB::Instruction(W::LocalSet(r)),
+            ] => *r,
+            _ => return None,
+        };
+        // The block's body: flat instructions ending in `local.set r`.
+        let instrs: Vec<&W> = inner
+            .iter()
+            .map(|b| match b {
+                SB::Instruction(i) => Some(i),
+                _ => None,
+            })
+            .collect::<Option<_>>()?;
+        if !matches!(instrs.last(), Some(W::LocalSet(l)) if *l == r) {
+            return None;
+        }
+        // After the block: a call-free epilogue, then `local.get r ; return`.
+        let tail_instrs: Vec<&W> = tail
+            .iter()
+            .map(|b| match b {
+                SB::Instruction(i) => Some(i),
+                _ => None,
+            })
+            .collect::<Option<_>>()?;
+        let [epilogue @ .., W::LocalGet(g), W::Return] = tail_instrs.as_slice() else {
+            return None;
+        };
+        if *g != r
+            || !epilogue.iter().all(|i| {
+                matches!(
+                    i,
+                    W::LocalGet(_) | W::I32Const(_) | W::I32Add | W::GlobalSet(_)
+                )
+            })
+        {
+            return None;
+        }
+        // `<len check> ; br_if 0` first, then the `Some` path. The check
+        // leaves `r` as it is (the `None`); the `Some` path is straight-line,
+        // so its last write of `r` is the one returned.
+        let p = instrs.iter().position(|i| matches!(i, W::BrIf(0)))?;
+        if instrs[..p]
+            .iter()
+            .any(|i| matches!(i, W::LocalSet(l) | W::LocalTee(l) if *l == r))
+        {
+            return None;
+        }
+        let host = |i: &W, name: &str| {
+            matches!(i, W::Call(f) if self.wasm_module.imports.get_by_index(*f)
+                .is_some_and(|hf| hf.module == HostModule::Vec && hf.name == name))
+        };
+        let is_lt_len = matches!(
+            &instrs[..p],
+            [.., W::LocalTee(_) | W::LocalGet(_), len, W::I64Const(0x1_0000_0000), W::I64LtU]
+                if host(len, "vec_len")
+        );
+        if !is_lt_len {
+            return None;
+        }
+        let some = &instrs[p + 1..instrs.len() - 1];
+        let front = some.iter().position(|i| host(i, "vec_front"))?;
+        // The vec `vec_front` takes is the one `vec_len` measured.
+        let vec_local = |w: &[&W]| match w {
+            [.., W::LocalGet(l) | W::LocalTee(l), _] => Some(*l),
+            _ => None,
+        };
+        let measured = vec_local(&instrs[..p - 2])?;
+        if vec_local(&some[..=front])? != measured {
+            return None;
+        }
+        let rest = &some[front + 1..];
+        let [W::Call(decode), moves @ .., W::Call(encode)] = rest else {
+            return None;
+        };
+        // The decoder is the one the wrapper runs on a parameter of type `T`
+        // (the SDK's `T::try_from_val`); the encoder is nothing but one
+        // `map_new_from_linear_memory` of `T`'s keys over the words it is
+        // handed.
+        let udt_name = udt.name.to_utf8_string().ok()?;
+        if !self.decodes_a_param_of(*decode, &udt_name)
+            || !self.is_struct_map_encoder(*encode, &names)
+        {
+            return None;
+        }
+        // Between them: word moves within the frame and the trap branch.
+        let mut trap_branches = 0;
+        for i in moves {
+            match i {
+                W::BrIf(1) => trap_branches += 1,
+                W::LocalGet(_)
+                | W::LocalSet(_)
+                | W::LocalTee(_)
+                | W::I32Const(_)
+                | W::I32Add
+                | W::I64Const(_)
+                | W::I64Eq
+                | W::I64Load(_)
+                | W::I64Store(_) => {}
+                _ => return None,
+            }
+        }
+        if trap_branches != 1
+            || some[..front]
+                .iter()
+                .any(|i| matches!(i, W::Call(_) | W::Br(_) | W::BrIf(_) | W::BrTable { .. }))
+        {
+            return None;
+        }
+        // The encoder must be handed the decoded struct unchanged: follow the
+        // moves word by word (a `first().map(..)` that changes a field would
+        // be read as plain `first()` otherwise).
+        if !encodes_decoded_words(&some[..front], moves, names.len()) {
+            return None;
+        }
+        // That branch leaves for a trap: find it in the function's own body.
+        let body = &self.wasm_module.get_function(self.func_index?)?.body;
+        let fronts: Vec<usize> = body
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| host(i, "vec_front"))
+            .map(|(k, _)| k)
+            .collect();
+        let [at_front] = fronts.as_slice() else {
+            return None;
+        };
+        let at = (*at_front..body.len()).find(|&k| matches!(body[k], W::BrIf(1)))?;
+        if !branch_target_traps(body, at, 1) {
+            return None;
+        }
+
+        // The vec, as the condition names it.
+        let mut cctx = self.child_context();
+        cctx.lift_structured(&inner[..p]);
+        let cond_top = cctx.stack.last().cloned()?;
+        let cond_expr = {
+            let slots = self.frame_slots.borrow();
+            stack_val_to_expr(&cond_top, self.params, self.registry, Some(&slots))
+        };
+        let vec = find_vec_len_object(&cond_expr)?;
+        if matches!(vec, SorobanExpr::UnknownVal) {
+            return None;
+        }
+        cov_mark::hit!(option_front_set_recovered);
+        Some(SorobanStmt::Return(Some(SorobanExpr::MethodCall {
+            object: Box::new(vec),
+            method: "first".to_string(),
+            args: Vec::new(),
+        })))
+    }
+
+    /// Is `decode` the helper this function's own code runs on a parameter
+    /// whose spec type is the struct `udt` (`local.get p ; call decode`)? The
+    /// wrapper decodes its parameters with the SDK's generated `TryFromVal`,
+    /// so that helper is `udt`'s decoder and nothing else.
+    fn decodes_a_param_of(&self, decode: u32, udt: &str) -> bool {
+        use crate::wasm::ir::WasmInstr as W;
+        let Some(f) = self
+            .func_index
+            .and_then(|f| self.wasm_module.get_function(f))
+        else {
+            return false;
+        };
+        f.body.windows(2).any(|w| match w {
+            [W::LocalGet(p), W::Call(d)] if *d == decode => {
+                self.params.get(*p as usize).is_some_and(|fp| {
+                    matches!(&fp.type_def, ScSpecTypeDef::Udt(u)
+                        if u.name.to_utf8_string().ok().as_deref() == Some(udt))
+                })
+            }
+            _ => false,
+        })
+    }
+
+    /// Is `encode`'s whole body `map_new_from_linear_memory(keys, ptr, n)`
+    /// with `keys` the struct's field names and `ptr` its one parameter, each
+    /// as a `U32Val`? It then encodes the `n` words it is pointed at under the
+    /// struct's keys, and does nothing else.
+    fn is_struct_map_encoder(&self, encode: u32, names: &[String]) -> bool {
+        use crate::wasm::ir::WasmInstr as W;
+        let Some(f) = self.wasm_module.get_function(encode) else {
+            return false;
+        };
+        let body = match f.body.as_slice() {
+            [b @ .., W::End] => b,
+            b => b,
+        };
+        let [
+            W::I32Const(keys),
+            W::I64ExtendI32U,
+            W::I64Const(32),
+            W::I64Shl,
+            W::I64Const(4),
+            W::I64Or,
+            W::LocalGet(0),
+            W::I64ExtendI32U,
+            W::I64Const(32),
+            W::I64Shl,
+            W::I64Const(4),
+            W::I64Or,
+            W::I64Const(len),
+            W::Call(map_new),
+        ] = body
+        else {
+            return false;
+        };
+        let n = names.len() as i64;
+        *len == (n << 32) | 4
+            && self
+                .wasm_module
+                .imports
+                .get_by_index(*map_new)
+                .is_some_and(|hf| {
+                    hf.module == HostModule::Map && hf.name == "map_new_from_linear_memory"
+                })
+            && self
+                .wasm_module
+                .data_sections
+                .read_string_slice_array(*keys as u32, names.len() as u32)
+                .is_some_and(|got| got == names)
     }
 
     /// Absorb the `#[contractimpl]` wrapper's decode of a `contracttype`
@@ -18641,7 +18962,7 @@ fn detect_storage_try_get_helper(module: &WasmModule, idx: u32) -> Option<Storag
     };
     if d1 != *d2
         || !(0..=2).contains(&d1)
-        || !(4..=14).contains(tag) && !(64..=78).contains(tag)
+        || !(4..=14).contains(tag) && !(64..=79).contains(tag)
         || !ledger(has, "has_contract_data")
         || !ledger(*get, "get_contract_data")
         || value_off == flag_off
@@ -29707,6 +30028,7 @@ fn val_tag_name(tag: u64) -> Option<&'static str> {
         TAG_MAP_OBJECT => "MapObject",
         TAG_ADDRESS_OBJECT => "AddressObject",
         TAG_MUXED_ADDRESS_OBJECT => "MuxedAddressObject",
+        TAG_EXECUTABLE_TAG_OBJECT => "ExecutableTagObject",
         _ => return None,
     })
 }
@@ -33020,6 +33342,118 @@ fn decode_failure_traps(module: &WasmModule, func: u32, decode: u32) -> bool {
         seen = true;
     }
     seen
+}
+
+/// The word moves between a struct decoder and its encoder hand the encoder
+/// the decoded struct unchanged. `prefix` pushes the decoder's out pointer
+/// (`local.get fp [; i32.const k ; i32.add]`, then the value it decodes);
+/// the decoder writes its `Result` there, the status word first and the
+/// struct's `words` words after it. `moves` is then run over abstract
+/// values (frame addresses, the decoded words, anything else) and must
+/// leave exactly the encoder's pointer on the stack, at which the struct's
+/// words sit in their decoded order. A load or store through any other
+/// pointer, or a write of `fp`, fails the proof, and so does a branch
+/// taken on anything but `status == 1` (the failed decode, which traps).
+fn encodes_decoded_words(
+    prefix: &[&crate::wasm::ir::WasmInstr],
+    moves: &[&crate::wasm::ir::WasmInstr],
+    words: usize,
+) -> bool {
+    use crate::wasm::ir::WasmInstr as W;
+    #[derive(Clone, PartialEq)]
+    enum A {
+        Addr(i32),
+        Word(i32),
+        Const(i64),
+        /// The decoder's status word (0 = `Ok`, 1 = `Err`).
+        Status,
+        /// `status == 1`: the decode failed.
+        Failed,
+        Other,
+    }
+    let (fp, base) = match prefix {
+        [W::LocalGet(fp), W::I32Const(k), W::I32Add, W::LocalGet(_)] => (*fp, *k),
+        [W::LocalGet(fp), W::LocalGet(_)] => (*fp, 0),
+        _ => return false,
+    };
+    let mut mem: HashMap<i32, A> = HashMap::new();
+    mem.insert(base, A::Status);
+    for j in 0..words as i32 {
+        let at = base + 8 + 8 * j;
+        mem.insert(at, A::Word(at));
+    }
+    let mut locals: HashMap<u32, A> = HashMap::new();
+    let mut stack: Vec<A> = Vec::new();
+    for ins in moves {
+        match ins {
+            W::LocalGet(l) if *l == fp => stack.push(A::Addr(0)),
+            W::LocalGet(l) => stack.push(locals.get(l).cloned().unwrap_or(A::Other)),
+            W::LocalSet(l) | W::LocalTee(l) => {
+                if *l == fp {
+                    return false;
+                }
+                let Some(v) = stack.pop() else { return false };
+                if matches!(ins, W::LocalTee(_)) {
+                    stack.push(v.clone());
+                }
+                locals.insert(*l, v);
+            }
+            W::I32Const(c) => stack.push(A::Const(i64::from(*c))),
+            W::I64Const(c) => stack.push(A::Const(*c)),
+            W::I32Add => {
+                let (Some(b), Some(a)) = (stack.pop(), stack.pop()) else {
+                    return false;
+                };
+                stack.push(match (a, b) {
+                    (A::Addr(o), A::Const(c)) | (A::Const(c), A::Addr(o)) => {
+                        match i32::try_from(c).ok().and_then(|c| o.checked_add(c)) {
+                            Some(o) => A::Addr(o),
+                            None => return false,
+                        }
+                    }
+                    _ => A::Other,
+                });
+            }
+            W::I64Eq => {
+                let (Some(b), Some(a)) = (stack.pop(), stack.pop()) else {
+                    return false;
+                };
+                stack.push(match (a, b) {
+                    (A::Status, A::Const(1)) | (A::Const(1), A::Status) => A::Failed,
+                    _ => A::Other,
+                });
+            }
+            // The one branch is taken on a failed decode, and on nothing else.
+            W::BrIf(_) => {
+                if stack.pop() != Some(A::Failed) {
+                    return false;
+                }
+            }
+            W::I64Load(o) => {
+                let Some(A::Addr(a)) = stack.pop() else {
+                    return false;
+                };
+                let Some(at) = i32::try_from(*o).ok().and_then(|o| a.checked_add(o)) else {
+                    return false;
+                };
+                stack.push(mem.get(&at).cloned().unwrap_or(A::Other));
+            }
+            W::I64Store(o) => {
+                let (Some(v), Some(A::Addr(a))) = (stack.pop(), stack.pop()) else {
+                    return false;
+                };
+                let Some(at) = i32::try_from(*o).ok().and_then(|o| a.checked_add(o)) else {
+                    return false;
+                };
+                mem.insert(at, v);
+            }
+            _ => return false,
+        }
+    }
+    let [A::Addr(enc)] = stack.as_slice() else {
+        return false;
+    };
+    (0..words as i32).all(|j| mem.get(&(enc + 8 * j)) == Some(&A::Word(base + 8 + 8 * j)))
 }
 
 /// True when `br_if d` at `body[at]` leaves a `block` (not a `loop`) whose
@@ -38368,6 +38802,7 @@ mod tests {
             (TAG_MAP_OBJECT, "MapObject"),
             (TAG_ADDRESS_OBJECT, "AddressObject"),
             (TAG_MUXED_ADDRESS_OBJECT, "MuxedAddressObject"),
+            (TAG_EXECUTABLE_TAG_OBJECT, "ExecutableTagObject"),
         ];
         for (tag, name) in expected {
             assert_eq!(val_tag_name(*tag), Some(*name), "tag {tag}");
@@ -39483,6 +39918,73 @@ mod tests {
             pointer_param_store_offsets(&m, m.get_function(4).unwrap(), 0),
             None
         );
+    }
+
+    /// The SDK 30 `udt` `first()` moves (decoded `Result` at fp+8, the two
+    /// fields at +16/+24, handed to the encoder at fp+8) keep the struct; a
+    /// swap or an overwritten field does not.
+    #[test]
+    fn encodes_decoded_words_follows_the_struct_through_its_moves() {
+        use crate::wasm::ir::WasmInstr as W;
+        let prefix = [W::LocalGet(1), W::I32Const(8), W::I32Add, W::LocalGet(2)];
+        let prefix: Vec<&W> = prefix.iter().collect();
+        let tail = [W::LocalGet(1), W::I32Const(8), W::I32Add];
+        let run = |body: &[W]| {
+            let all: Vec<W> = body.iter().chain(tail.iter()).cloned().collect();
+            let moves: Vec<&W> = all.iter().collect();
+            encodes_decoded_words(&prefix, &moves, 2)
+        };
+        let check = [
+            W::LocalGet(1),
+            W::I64Load(8),
+            W::I64Const(1),
+            W::I64Eq,
+            W::BrIf(1),
+        ];
+        // The SDK's own: field 0 down to +8, field 1 down to +16.
+        let identity: Vec<W> = check
+            .iter()
+            .cloned()
+            .chain([
+                W::LocalGet(1),
+                W::I64Load(16),
+                W::LocalSet(0),
+                W::LocalGet(1),
+                W::LocalGet(1),
+                W::I64Load(24),
+                W::I64Store(16),
+                W::LocalGet(1),
+                W::LocalGet(0),
+                W::I64Store(8),
+            ])
+            .collect();
+        assert!(run(&identity));
+        // The fields swapped.
+        let swapped: Vec<W> = check
+            .iter()
+            .cloned()
+            .chain([
+                W::LocalGet(1),
+                W::I64Load(16),
+                W::LocalSet(0),
+                W::LocalGet(1),
+                W::LocalGet(1),
+                W::I64Load(24),
+                W::I64Store(8),
+                W::LocalGet(1),
+                W::LocalGet(0),
+                W::I64Store(16),
+            ])
+            .collect();
+        assert!(!run(&swapped));
+        // A field overwritten with a constant.
+        let mut changed = identity.clone();
+        changed.extend([W::LocalGet(1), W::I64Const(7), W::I64Store(16)]);
+        assert!(!run(&changed));
+        // The trap taken on a field's value, not on a failed decode.
+        let mut field_check = identity.clone();
+        field_check[1] = W::I64Load(16);
+        assert!(!run(&field_check));
     }
 
     #[test]

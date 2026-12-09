@@ -1,6 +1,5 @@
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
-use stellar_xdr::curr as stellar_xdr;
 use stellar_xdr::{
     ScSpecEventV0, ScSpecTypeDef, ScSpecUdtEnumV0, ScSpecUdtErrorEnumV0, ScSpecUdtStructV0,
     ScSpecUdtUnionV0,
@@ -8,34 +7,261 @@ use stellar_xdr::{
 
 use crate::ir::high_level_ir::CryptoUsage;
 
-/// Generate a struct type definition, stripping `export = false` from soroban-spec-rust output
+// soroban-spec-rust 30 made its per-type generators crate-private: the only
+// public entry points generate a whole contract client from a whole spec, and
+// they validate that every referenced type is defined in the slice they are
+// given, so they cannot generate one type at a time. The generators below
+// mirror soroban-spec-rust 30.0.0's `types.rs` (Apache-2.0) and return an
+// empty token stream where upstream returns an error (an identifier that is
+// not valid Rust), which is what `unwrap_or_default()` on the old public API
+// did.
+//
+// Two upstream changes between 26 and 30 carry over:
+// - a type whose spec names a `lib` is generated in full, where 26 emitted
+//   `type X = ::lib::X;`, a path the decompiled crate cannot resolve;
+// - an event records its `data_format`. 26 dropped it, so a `vec` or
+//   `single-value` event was rendered as a `map` one. The format is written
+//   out only when it is not `map`, the `#[contractevent]` default, so map
+//   events render exactly as before.
+
+fn spec_ident<const N: u32>(name: &stellar_xdr::StringM<N>) -> Option<proc_macro2::Ident> {
+    let s = name.to_utf8_string().ok()?;
+    syn::parse_str::<proc_macro2::Ident>(&s).ok()
+}
+
+fn upstream_type_ident(spec: &ScSpecTypeDef) -> Option<TokenStream> {
+    Some(match spec {
+        ScSpecTypeDef::U64 => quote! { u64 },
+        ScSpecTypeDef::I64 => quote! { i64 },
+        ScSpecTypeDef::U32 => quote! { u32 },
+        ScSpecTypeDef::I32 => quote! { i32 },
+        ScSpecTypeDef::U128 => quote! { u128 },
+        ScSpecTypeDef::I128 => quote! { i128 },
+        ScSpecTypeDef::Bool => quote! { bool },
+        ScSpecTypeDef::Void => quote! { () },
+        ScSpecTypeDef::Udt(u) => {
+            let ident = spec_ident(&u.name)?;
+            quote! { #ident }
+        }
+        // Every other kind is rendered by `generate_type_ident` itself.
+        other => generate_type_ident(other),
+    })
+}
+
+/// Field/variant type as the upstream generator writes it (SDK types
+/// `soroban_sdk::`-qualified, which `strip_export_false` then unqualifies).
+fn field_type(spec: &ScSpecTypeDef) -> Option<TokenStream> {
+    upstream_type_ident(spec)
+}
+
+fn struct_tokens(spec: &ScSpecUdtStructV0) -> Option<TokenStream> {
+    let ident = spec_ident(&spec.name)?;
+    let all_numeric = spec.fields.iter().all(|f| {
+        f.name
+            .to_utf8_string()
+            .is_ok_and(|n| n.parse::<usize>().is_ok())
+    });
+    if spec.fields.iter().any(|f| f.name.to_utf8_string().is_err()) {
+        return None;
+    }
+    if all_numeric {
+        let fields = spec
+            .fields
+            .iter()
+            .map(|f| {
+                let t = field_type(&f.type_)?;
+                Some(quote! { pub #t })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(quote! {
+            #[soroban_sdk::contracttype]
+            #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]
+            pub struct #ident ( #(#fields),* );
+        })
+    } else {
+        let fields = spec
+            .fields
+            .iter()
+            .map(|f| {
+                let f_ident = spec_ident(&f.name)?;
+                let t = field_type(&f.type_)?;
+                Some(quote! { pub #f_ident: #t })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(quote! {
+            #[soroban_sdk::contracttype]
+            #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]
+            pub struct #ident { #(#fields,)* }
+        })
+    }
+}
+
+fn union_tokens(spec: &ScSpecUdtUnionV0) -> Option<TokenStream> {
+    use stellar_xdr::ScSpecUdtUnionCaseV0;
+    let ident = spec_ident(&spec.name)?;
+    let variants = spec
+        .cases
+        .iter()
+        .map(|c| match c {
+            ScSpecUdtUnionCaseV0::VoidV0(v) => {
+                let v_ident = spec_ident(&v.name)?;
+                Some(quote! { #v_ident })
+            }
+            ScSpecUdtUnionCaseV0::TupleV0(t) => {
+                let v_ident = spec_ident(&t.name)?;
+                let v_type = t.type_.iter().map(field_type).collect::<Option<Vec<_>>>()?;
+                Some(quote! { #v_ident ( #(#v_type),* ) })
+            }
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(quote! {
+        #[soroban_sdk::contracttype]
+        #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]
+        pub enum #ident { #(#variants,)* }
+    })
+}
+
+fn int_enum_variants<'a>(
+    cases: impl Iterator<Item = (&'a stellar_xdr::StringM<60>, u32)>,
+) -> Option<Vec<TokenStream>> {
+    cases
+        .map(|(name, value)| {
+            let v_ident = spec_ident(name)?;
+            let v_value = proc_macro2::Literal::u32_unsuffixed(value);
+            Some(quote! { #v_ident = #v_value })
+        })
+        .collect()
+}
+
+fn enum_tokens(spec: &ScSpecUdtEnumV0) -> Option<TokenStream> {
+    let ident = spec_ident(&spec.name)?;
+    let variants = int_enum_variants(spec.cases.iter().map(|c| (&c.name, c.value)))?;
+    Some(quote! {
+        #[soroban_sdk::contracttype]
+        #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
+        pub enum #ident { #(#variants,)* }
+    })
+}
+
+fn error_enum_tokens(spec: &ScSpecUdtErrorEnumV0) -> Option<TokenStream> {
+    let ident = spec_ident(&spec.name)?;
+    let variants = int_enum_variants(spec.cases.iter().map(|c| (&c.name, c.value)))?;
+    Some(quote! {
+        #[soroban_sdk::contracterror]
+        #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
+        pub enum #ident { #(#variants,)* }
+    })
+}
+
+fn event_tokens(spec: &ScSpecEventV0, packing: MapEventPacking) -> Option<TokenStream> {
+    use stellar_xdr::{ScSpecEventDataFormat, ScSpecEventParamLocationV0};
+    let ident = spec_ident(&spec.name)?;
+    let topics = spec.prefix_topics.iter().map(|t| t.to_string());
+    // A data field that can hold void is the only one the packing changes.
+    let has_voidable_data = spec.params.iter().any(|p| {
+        p.location == ScSpecEventParamLocationV0::Data
+            && matches!(p.type_, ScSpecTypeDef::Option(_) | ScSpecTypeDef::Void)
+    });
+    let mut doc = quote! {};
+    let data_format = match spec.data_format {
+        ScSpecEventDataFormat::Map => match packing {
+            // The generated source targets SDK 30, where a map event is
+            // sparse unless declared otherwise.
+            MapEventPacking::Full => quote! { , sparse = false },
+            MapEventPacking::Sparse => quote! {},
+            MapEventPacking::Unknown => {
+                if has_voidable_data {
+                    doc = quote! {
+                        #[doc = " soroban-ret: not recovered whether this event leaves a `None` field out of its data (the SDK 28+ default, used here) or writes it (`sparse = false`). The contract has a sparse map event, and more than one map event."]
+                    };
+                }
+                quote! {}
+            }
+        },
+        ScSpecEventDataFormat::Vec => quote! { , data_format = "vec" },
+        ScSpecEventDataFormat::SingleValue => quote! { , data_format = "single-value" },
+    };
+    let fields = spec
+        .params
+        .iter()
+        .map(|p| {
+            let p_ident = spec_ident(&p.name)?;
+            let p_type = field_type(&p.type_)?;
+            Some(match p.location {
+                ScSpecEventParamLocationV0::TopicList => quote! {
+                    #[topic]
+                    pub #p_ident: #p_type
+                },
+                ScSpecEventParamLocationV0::Data => quote! {
+                    pub #p_ident: #p_type
+                },
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(quote! {
+        #doc
+        #[soroban_sdk::contractevent(topics = [#(#topics,)*] #data_format)]
+        #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]
+        pub struct #ident { #(#fields,)* }
+    })
+}
+
+/// Generate a struct type definition, stripping the `soroban_sdk::` paths.
 pub fn generate_struct(spec: &ScSpecUdtStructV0) -> TokenStream {
-    let tokens = soroban_spec_rust::types::generate_struct(spec).unwrap_or_default();
-    strip_export_false(tokens)
+    strip_export_false(struct_tokens(spec).unwrap_or_default())
 }
 
 /// Generate a union (complex enum) type definition
 pub fn generate_union(spec: &ScSpecUdtUnionV0) -> TokenStream {
-    let tokens = soroban_spec_rust::types::generate_union(spec).unwrap_or_default();
-    strip_export_false(tokens)
+    strip_export_false(union_tokens(spec).unwrap_or_default())
 }
 
 /// Generate an integer enum type definition
 pub fn generate_enum(spec: &ScSpecUdtEnumV0) -> TokenStream {
-    let tokens = soroban_spec_rust::types::generate_enum(spec).unwrap_or_default();
-    strip_export_false(tokens)
+    strip_export_false(enum_tokens(spec).unwrap_or_default())
 }
 
 /// Generate an error enum type definition
 pub fn generate_error_enum(spec: &ScSpecUdtErrorEnumV0) -> TokenStream {
-    let tokens = soroban_spec_rust::types::generate_error_enum(spec).unwrap_or_default();
-    strip_export_false(tokens)
+    strip_export_false(error_enum_tokens(spec).unwrap_or_default())
 }
 
-/// Generate an event type definition
-pub fn generate_event(spec: &ScSpecEventV0) -> TokenStream {
-    let tokens = soroban_spec_rust::types::generate_event(spec).unwrap_or_default();
-    strip_export_false(tokens)
+/// How a contract packs the data map of its map-format `#[contractevent]`s.
+///
+/// soroban-sdk 28 made map events sparse by default: a field whose value is
+/// void (an `Option` that is `None`) is left out of the data map, and only
+/// `#[contractevent(sparse = false)]` writes every field. Events from an
+/// earlier SDK always write every field. The spec does not record which; the
+/// imports do: the SDK calls `sparse_map_new_from_linear_memory` for sparse
+/// map events and for nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapEventPacking {
+    /// Every field is written: the contract never imports the sparse map
+    /// constructor (any SDK before 28, or 28+ with only `sparse = false`).
+    Full,
+    /// Void fields are left out: the contract imports the sparse constructor
+    /// and this is its only map event.
+    Sparse,
+    /// The contract has a sparse map event, but more than one map event.
+    Unknown,
+}
+
+impl MapEventPacking {
+    /// The packing of each map event in a contract with `map_events` of them,
+    /// given whether it imports `sparse_map_new_from_linear_memory`.
+    pub fn for_contract(imports_sparse_map_new: bool, map_events: usize) -> Self {
+        match (imports_sparse_map_new, map_events) {
+            (false, _) => Self::Full,
+            (true, 1) => Self::Sparse,
+            (true, _) => Self::Unknown,
+        }
+    }
+}
+
+/// Generate an event type definition. `packing` says how the contract packs
+/// map-format event data; it is ignored for vec and single-value events.
+pub fn generate_event(spec: &ScSpecEventV0, packing: MapEventPacking) -> TokenStream {
+    strip_export_false(event_tokens(spec, packing).unwrap_or_default())
 }
 
 /// Generate a Rust type identifier from a spec type definition.
@@ -84,8 +310,8 @@ pub fn generate_type_ident(spec: &ScSpecTypeDef) -> TokenStream {
                 quote! { (#(#elems),*) }
             }
         }
-        // Primitives, Void, Udt — delegate to upstream
-        other => soroban_spec_rust::types::generate_type_ident(other).unwrap_or_default(),
+        // Primitives, Void, Udt
+        other => upstream_type_ident(other).unwrap_or_default(),
     }
 }
 
@@ -247,11 +473,11 @@ pub fn generate_struct_with_crypto(spec: &ScSpecUdtStructV0, crypto: &CryptoUsag
 
 #[cfg(test)]
 mod tests {
-    use super::stellar_xdr::{
+    use super::*;
+    use stellar_xdr::{
         ScSpecTypeBytesN, ScSpecTypeMap, ScSpecTypeOption, ScSpecTypeResult, ScSpecTypeTuple,
         ScSpecTypeUdt, ScSpecTypeVec,
     };
-    use super::*;
 
     fn render(spec: &ScSpecTypeDef) -> String {
         generate_type_ident(spec).to_string().replace(' ', "")
@@ -387,6 +613,115 @@ mod tests {
         let out = strip_export_false(input).to_string();
         assert!(out.contains("# [contracterror]"));
         assert!(!out.contains("export = false"));
+    }
+
+    fn event_spec(format: stellar_xdr::ScSpecEventDataFormat) -> ScSpecEventV0 {
+        use stellar_xdr::{ScSpecEventParamLocationV0, ScSpecEventParamV0};
+        ScSpecEventV0 {
+            doc: "".try_into().unwrap(),
+            lib: "".try_into().unwrap(),
+            name: "Transfer".try_into().unwrap(),
+            prefix_topics: vec!["transfer".try_into().unwrap()].try_into().unwrap(),
+            params: vec![ScSpecEventParamV0 {
+                doc: "".try_into().unwrap(),
+                name: "amount".try_into().unwrap(),
+                type_: ScSpecTypeDef::I128,
+                location: ScSpecEventParamLocationV0::Data,
+            }]
+            .try_into()
+            .unwrap(),
+            data_format: format,
+        }
+    }
+
+    #[test]
+    fn map_event_packing_follows_the_sparse_constructor_import() {
+        use MapEventPacking::*;
+        assert_eq!(MapEventPacking::for_contract(false, 0), Full);
+        assert_eq!(MapEventPacking::for_contract(false, 3), Full);
+        assert_eq!(MapEventPacking::for_contract(true, 1), Sparse);
+        assert_eq!(MapEventPacking::for_contract(true, 2), Unknown);
+    }
+
+    #[test]
+    fn map_event_writes_every_field_unless_the_contract_packs_sparse() {
+        use stellar_xdr::ScSpecEventDataFormat;
+        let spec = event_spec(ScSpecEventDataFormat::Map);
+        let full = generate_event(&spec, MapEventPacking::Full).to_string();
+        assert!(full.contains("sparse = false"), "{full}");
+        assert!(!full.contains("data_format"), "{full}");
+        for packing in [MapEventPacking::Sparse, MapEventPacking::Unknown] {
+            let out = generate_event(&spec, packing).to_string();
+            assert!(!out.contains("sparse"), "{packing:?}: {out}");
+            // `amount: i128` is never void, so the packing cannot show.
+            assert!(!out.contains("soroban-ret"), "{packing:?}: {out}");
+        }
+    }
+
+    #[test]
+    fn unknown_packing_of_an_event_with_a_void_field_is_marked() {
+        use stellar_xdr::{ScSpecEventDataFormat, ScSpecEventParamLocationV0, ScSpecEventParamV0};
+        let mut spec = event_spec(ScSpecEventDataFormat::Map);
+        let mut params = spec.params.to_vec();
+        params.push(ScSpecEventParamV0 {
+            doc: "".try_into().unwrap(),
+            name: "memo".try_into().unwrap(),
+            type_: ScSpecTypeDef::Option(Box::new(stellar_xdr::ScSpecTypeOption {
+                value_type: Box::new(ScSpecTypeDef::U64),
+            })),
+            location: ScSpecEventParamLocationV0::Data,
+        });
+        spec.params = params.try_into().unwrap();
+        let unknown = generate_event(&spec, MapEventPacking::Unknown).to_string();
+        assert!(unknown.contains("not recovered"), "{unknown}");
+        // The doc line quotes `sparse = false`; the attribute must not carry it.
+        assert!(!unknown.contains(", sparse = false"), "{unknown}");
+        let sparse = generate_event(&spec, MapEventPacking::Sparse).to_string();
+        assert!(
+            !sparse.contains("sparse") && !sparse.contains("soroban-ret"),
+            "{sparse}"
+        );
+        let full = generate_event(&spec, MapEventPacking::Full).to_string();
+        assert!(
+            full.contains("sparse = false") && !full.contains("soroban-ret"),
+            "{full}"
+        );
+    }
+
+    #[test]
+    fn non_map_event_keeps_its_data_format() {
+        use stellar_xdr::ScSpecEventDataFormat;
+        let vec = generate_event(
+            &event_spec(ScSpecEventDataFormat::Vec),
+            MapEventPacking::Full,
+        )
+        .to_string();
+        assert!(vec.contains(r#"data_format = "vec""#), "{vec}");
+        assert!(!vec.contains("sparse"), "{vec}");
+        let single = generate_event(
+            &event_spec(ScSpecEventDataFormat::SingleValue),
+            MapEventPacking::Sparse,
+        )
+        .to_string();
+        assert!(
+            single.contains(r#"data_format = "single-value""#),
+            "{single}"
+        );
+    }
+
+    #[test]
+    fn type_with_a_lib_is_generated_in_full() {
+        // soroban-spec-rust 26 rendered `type X = ::lib::X;` for a type whose
+        // spec names a `lib`, a path the decompiled crate cannot resolve.
+        let spec = ScSpecUdtStructV0 {
+            doc: "".try_into().unwrap(),
+            lib: "otherlib".try_into().unwrap(),
+            name: "Point".try_into().unwrap(),
+            fields: Default::default(),
+        };
+        let out = generate_struct(&spec).to_string();
+        assert!(out.contains("struct Point"), "{out}");
+        assert!(!out.contains("otherlib"), "{out}");
     }
 
     #[test]

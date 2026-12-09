@@ -41,7 +41,13 @@ const TYPES_SCORE_FLOOR: f64 = 98.0;
 fn spec_consistency_within_floor() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../");
 
-    let fixtures = collect(&root.join("tests/fixtures"), "test_", ".wasm");
+    let mut fixtures = collect(&root.join("tests/fixtures"), "test_", ".wasm");
+    // The tests/fixtures-src contracts rebuilt with soroban-sdk 30.
+    fixtures.extend(
+        collect(&root.join("tests/fixtures/sdk30"), "test_", ".wasm")
+            .into_iter()
+            .map(|(name, path)| (format!("sdk30/{name}"), path)),
+    );
     let corpus = collect(&root.join("benchmark-data/mainnet"), "", ".wasm");
     assert!(!fixtures.is_empty(), "no fixtures found");
     assert!(!corpus.is_empty(), "no corpus contracts found");

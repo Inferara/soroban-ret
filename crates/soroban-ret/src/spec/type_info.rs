@@ -1,5 +1,4 @@
 use stellar_xdr::ScSpecTypeDef;
-use stellar_xdr::curr as stellar_xdr;
 
 /// Returns true if this type requires the Env to be passed
 pub fn type_needs_env(type_def: &ScSpecTypeDef) -> bool {
@@ -71,7 +70,7 @@ mod tests {
         ScSpecTypeDef, function_takes_env, is_primitive, is_udt, storage_type_name, type_needs_env,
         udt_name,
     };
-    use ::stellar_xdr::curr::{
+    use ::stellar_xdr::{
         ScSpecFunctionInputV0, ScSpecFunctionV0, ScSpecTypeBytesN, ScSpecTypeMap, ScSpecTypeUdt,
         ScSpecTypeVec,
     };

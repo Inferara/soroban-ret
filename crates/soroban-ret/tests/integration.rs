@@ -669,8 +669,10 @@ fn test_decompile_events() {
         &source,
         "test_events Transfer event",
         &[
-            "contractevent",
-            "topics = [\"transfer\"]",
+            // Built with SDK 26, whose map events write every field. The
+            // generated source targets SDK 30, where map events are sparse by
+            // default, so it opts out to publish the same data.
+            "#[contractevent(topics = [\"transfer\"], sparse = false)]",
             "pub struct Transfer",
             "#[topic]",
             "pub from: Address",
@@ -4761,6 +4763,134 @@ fn a_message_panic_after_a_returning_block_is_kept() {
         ),
         "setup refuses a second set-up:\n{src}"
     );
+}
+
+/// The `tests/fixtures-src` contracts rebuilt with soroban-sdk 30 (`stellar
+/// contract build` from stellar-cli 30, `scripts/build-fixtures-sdk.sh 30.0.0`)
+/// decompile to the same source as their SDK 26 builds. SDK 30 puts a
+/// spec-marker read on every `panic_with_error!` path, which hid the guard from
+/// the lift until the reads were stripped; this pins that down.
+#[test]
+fn sdk30_builds_decompile_like_their_sdk26_builds() {
+    let pairs: &[(&str, &[u8], &[u8])] = &[
+        (
+            "guard_multi",
+            include_bytes!("../../../tests/fixtures/test_guard_multi.wasm"),
+            include_bytes!("../../../tests/fixtures/sdk30/test_guard_multi.wasm"),
+        ),
+        (
+            "guard_panic",
+            include_bytes!("../../../tests/fixtures/test_guard_panic.wasm"),
+            include_bytes!("../../../tests/fixtures/sdk30/test_guard_panic.wasm"),
+        ),
+        (
+            "has_guard",
+            include_bytes!("../../../tests/fixtures/test_has_guard.wasm"),
+            include_bytes!("../../../tests/fixtures/sdk30/test_has_guard.wasm"),
+        ),
+        (
+            "select_folds",
+            include_bytes!("../../../tests/fixtures/test_select_folds.wasm"),
+            include_bytes!("../../../tests/fixtures/sdk30/test_select_folds.wasm"),
+        ),
+    ];
+    for (name, sdk26, sdk30) in pairs {
+        let old = decompile(sdk26).expect("sdk26 decompile");
+        let new = decompile(sdk30).expect("sdk30 decompile");
+        assert_eq!(old, new, "{name}: SDK 30 build decompiles differently");
+    }
+    for name in ["guard_multi", "guard_panic", "select_folds"] {
+        let wasm = std::fs::read(format!(
+            "{}/../../tests/fixtures/sdk30/test_{name}.wasm",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let source = decompile(&wasm).unwrap();
+        assert!(
+            source.contains("panic_with_error!"),
+            "{name}: guard lost\n{source}"
+        );
+    }
+}
+
+/// SDK 30 names a contract's own error enum in the spec where SDK 26 wrote the
+/// built-in `Error`, so the SDK 30 build of `sub_u64` recovers the variant.
+#[test]
+fn sdk30_sub_u64_names_its_own_error_enum() {
+    let source = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30/test_sub_u64.wasm"
+    ))
+    .unwrap();
+    assert!(
+        source.contains("pub fn safe_sub(a: u64, b: u64) -> Result<u64, Error>"),
+        "{source}"
+    );
+    assert!(
+        source.contains("a.checked_sub(b).ok_or(Error::Underflow)"),
+        "{source}"
+    );
+}
+
+/// rs-soroban-sdk v30.0.0's `tests/events`, built with `stellar contract
+/// build`. Its events are named by `topics = ["map_values"]`, which is not the
+/// struct name in lower case, and two of them publish a single value instead of
+/// a map. Each publish is read back as the event it is, with its `#[topic]`
+/// field (issue #162).
+#[test]
+fn sdk30_events_are_matched_by_their_topics() {
+    cov_mark::check!(single_value_event_recovered);
+    let source = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30/test_events.wasm"
+    ))
+    .unwrap();
+    let squashed: String = source.split_whitespace().collect::<Vec<_>>().join(" ");
+    for publish in [
+        "MapValues { from, a, b }.publish(&env);",
+        "VecValues { from, a, b }.publish(&env);",
+        "SingleValue { from, amount }.publish(&env);",
+        "SingleValueVoid { from }.publish(&env);",
+    ] {
+        assert!(squashed.contains(publish), "{publish}\n{source}");
+    }
+    assert!(
+        squashed.contains(r#"#[contractevent(topics = ["vec_values"], data_format = "vec")]"#),
+        "{source}"
+    );
+    assert!(!source.contains("env.events().publish("), "{source}");
+    // The contract imports the sparse map constructor and has two map events,
+    // so neither is declared `sparse = false`, and `Transfer`, whose
+    // `to_muxed_id` can be `None`, says its packing was not recovered.
+    assert!(!source.contains(", sparse = false)]"), "{source}");
+    let transfer = source.find("pub struct Transfer").unwrap();
+    assert!(
+        source[..transfer].contains("/// soroban-ret: not recovered whether this event"),
+        "{source}"
+    );
+    let map_values = source.find("pub struct MapValues").unwrap();
+    assert!(
+        !source[..map_values].contains("not recovered whether"),
+        "{source}"
+    );
+}
+
+/// rs-soroban-sdk v30.0.0's `tests/udt`: `recursive` returns `a.b.first()`.
+/// SDK 30 sets the `None` first and overwrites it with the re-encoded front
+/// element under a length check, a layout the SDK 26 recognizer does not
+/// match, so the return was a hole (issue #162).
+#[test]
+fn sdk30_vec_first_returned_as_option_is_recovered() {
+    cov_mark::check!(option_front_set_recovered);
+    let source = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30/test_udt.wasm"
+    ))
+    .unwrap();
+    let squashed: String = source.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        squashed
+            .contains("pub fn recursive(a: UdtRecursive) -> Option<UdtRecursive> { a.b.first() }"),
+        "{source}"
+    );
+    assert!(!source.contains("todo!"), "{source}");
 }
 
 /// arb-bot's `init` refuses a second call: `if has(ADMIN) { trap }` with the

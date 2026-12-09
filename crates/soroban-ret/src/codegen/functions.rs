@@ -943,7 +943,9 @@ fn generate_expr_base(expr: &SorobanExpr) -> TokenStream {
             // `*_linear_memory` host functions (`map_new_from_linear_memory`,
             // `vec_unpack_to_linear_memory`, …) take guest pointers and have
             // no SDK method: an unlowered one is a hole, not a call.
-            let has_sdk_method = !function.contains("linear_memory");
+            // Nor do the host functions this tool names without lowering.
+            let has_sdk_method = !function.contains("linear_memory")
+                && !crate::wasm::imports::is_unlowered_host_function(function);
             if has_sdk_method && is_valid_ident(&module.to_lowercase()) && is_valid_ident(function)
             {
                 let arg_exprs: Vec<_> = args.iter().map(generate_expr).collect();
