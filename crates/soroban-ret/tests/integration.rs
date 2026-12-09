@@ -1984,16 +1984,19 @@ fn aquarius_recovers_invoke_return_types_and_drops_tag_assert_husks() {
         !body.contains("!= 69 {") && !body.contains("!= 75 {"),
         "SDK Val->T type-assertion husks should be dropped, got:\n{body}"
     );
-    // ...but the ambiguous `== 1` guard (Tag::True, not a type assertion) stays
-    // as an `if` with its `panic!()` body: dropping it would be a wrong
-    // recovery, not noise removal. Since t14 the condition itself renders as
-    // `todo!()` (comparing an unknown value against 1 is unknown, and
-    // `todo!() == 1` is a guaranteed E0277 — `!` falls back to `()` in operator
-    // traits), so the preserved guard reads `if todo!("unknown value") { panic!(); }`.
+    // The `== 1` guards after the reward invokes are not ambiguous: they are
+    // the typed invoke wrapper's test of its decoder's status (`i64.load;
+    // i64.const 1; i64.eq; if unreachable`), which `decode_failure_traps`
+    // proves is a failed decode's trap (issue #66). The calls are
+    // `invoke_contract::<u128>`, which traps on that failure itself, and no
+    // guard is left behind as a hole.
     assert!(
-        body.contains("if todo!(\"unknown value\") {\n            panic!();"),
-        "ambiguous non-type-tag guards must be preserved (as an if-with-panic \
-         whose condition is an honest hole), got:\n{body}"
+        body.contains("invoke_contract::<u128>"),
+        "the decoded u128 invoke results should be typed, got:\n{body}"
+    );
+    assert!(
+        !body.contains("if todo!(\"unknown value\") {\n            panic!();"),
+        "a proven decode-failure trap should not be left as a hole, got:\n{body}"
     );
 }
 
@@ -2204,7 +2207,34 @@ fn unit_invoke_traps_fold_into_the_call() {
             "        );\n        todo!(\"decompiled return value\")\n",
         ],
     );
-    assert!(!src.contains("invoke_contract::<u128>(\n            todo!"));
+}
+
+/// Issue #66: a typed invoke wrapper decodes the call's `Val` through a
+/// separate decoder and traps when its status says the decode failed, with
+/// an `if` around the trap. The call is now `invoke_contract::<i128>`, the
+/// trap goes, and the decoded value reaches its readers (blend pools'
+/// `gulp_emissions` threshold). Two calls in a row stay two calls, and a
+/// typed call whose binding nothing reads is not the function's value.
+#[test]
+fn typed_invoke_decode_traps_fold_into_the_call() {
+    cov_mark::check!(decode_failure_if_traps);
+    cov_mark::check!(lost_value_kept_after_typed_call);
+    let backstop = include_bytes!("../../../benchmark-data/mainnet/blend-backstop-CAQQR5SW.wasm");
+    let src = decompile(backstop).expect("blend-backstop should decompile");
+    assert_in_fn(
+        &src,
+        "pub fn pool_data(",
+        &[
+            "env.invoke_contract::<i128>(&b_token, &Symbol::new(&env, \"get_total_supply\"), vec![&env]);",
+            "env.invoke_contract::<i128>(\n            &b_token,\n            &Symbol::new(&env, \"get_balance\"),",
+            "        );\n        env.invoke_contract::<i128>(\n            &b_token,\n            &Symbol::new(&env, \"get_balance\"),",
+            "        );\n        todo!(\"unknown value\")\n",
+        ],
+    );
+    let pool = include_bytes!("../../../benchmark-data/mainnet/blend-fixed-pool-CAJJZSGM.wasm");
+    let src = decompile(pool).expect("blend-fixed-pool should decompile");
+    assert!(src.contains("let gulp_emissions = env.invoke_contract::<i128>("));
+    assert!(src.contains("if gulp_emissions >= 10000000 {"));
 }
 
 /// Issue #73: xycloans's `i128` reads default to `0` and its `Result`
@@ -3343,7 +3373,8 @@ fn wrong_values_exposed_by_compile_errors_are_gone() {
     assert!(emitter.contains(
         r#"letb_token=env.storage().instance().get::<_,Address>(&symbol_short!("BToken"));"#
     ));
-    assert!(emitter.contains(r#"invoke_contract::<soroban_sdk::Val>(&b_token.clone().unwrap()"#));
+    // The call's decoded `i128` result is typed (issue #66).
+    assert!(emitter.contains(r#"invoke_contract::<i128>(&b_token.clone().unwrap()"#));
 
     // An `Address` compared with an integer: a tag check on a lost operand.
     let pool = source(include_bytes!(

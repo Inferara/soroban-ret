@@ -772,7 +772,10 @@ use std::process::Command;
 /// `reward_gauges_map` now sits behind `if todo!()`, which rustc does not
 /// borrow-check. The 131 conditions (`if 0 != 5`) decided each branch with
 /// no `todo!()` showing.
-const ERROR_CEILING: u32 = 195;
+/// → 192 (issue #66: a typed invoke wrapper's decode-failure trap is proven,
+/// −3). blend-emitter 9 → 6: its `balance` reads compared two untyped `Val`s
+/// rendered twice each; they are one `invoke_contract::<i128>` each now.
+const ERROR_CEILING: u32 = 192;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

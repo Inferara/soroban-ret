@@ -2305,8 +2305,21 @@ fn remove_duplicate_exprs(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
             SorobanStmt::Let { value: e, .. } => Some(e),
             _ => None,
         };
+        // Two typed contract calls in a row are two calls the contract makes:
+        // the lift types a call where it ran, so neither is an artifact copy
+        // of the other (issue #66: blend-backstop's two `get_balance` reads).
+        let typed_call = |s: &SorobanStmt| {
+            matches!(
+                s,
+                SorobanStmt::Expr(SorobanExpr::InvokeContract {
+                    return_type: Some(_),
+                    ..
+                })
+            )
+        };
         if let Some(curr) = curr_expr
             && let Some(SorobanStmt::Expr(prev)) = result.last()
+            && !(typed_call(&stmt) && result.last().is_some_and(typed_call))
         {
             // Remove previous standalone Expr if:
             // 1. It's identical to current expression, OR
