@@ -10,7 +10,7 @@
       "fn_clean": 13,
       "fn_partial": 61,
       "fn_logic_lost": 1,
-      "artifacts_total": 521,
+      "artifacts_total": 520,
       "wasm_size": 44514,
       "error": null
     },
@@ -197,24 +197,24 @@
     {
       "file": "reflector-CAFJZQWS.wasm",
       "entity": "Reflector",
-      "restoration_pct": 81.4,
+      "restoration_pct": 81.6,
       "spec_functions": 23,
       "fn_clean": 10,
       "fn_partial": 11,
       "fn_logic_lost": 2,
-      "artifacts_total": 91,
+      "artifacts_total": 90,
       "wasm_size": 19418,
       "error": null
     },
     {
       "file": "reflector-CALI2BYU.wasm",
       "entity": "Reflector",
-      "restoration_pct": 81.4,
+      "restoration_pct": 81.6,
       "spec_functions": 23,
       "fn_clean": 10,
       "fn_partial": 11,
       "fn_logic_lost": 2,
-      "artifacts_total": 91,
+      "artifacts_total": 90,
       "wasm_size": 19418,
       "error": null
     },

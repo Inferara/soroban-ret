@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a parameter decoded to its declared type leaves no trap guard (issue #66)
+
+- A proven decode helper's status was kept unknown, so a trap on a failed
+  decode stayed as `if todo!() { panic!() }`. When the operand is a
+  parameter declared as the helper's type (`u64`, `u128`, `i128`), the
+  decode cannot fail in the recompiled contract: its SDK wrapper decodes
+  the parameter before the body runs and traps on failure. The status now
+  reads `Ok` and the guard folds away (reflector's
+  `set_history_retention_period(period: u64)`, aqua-amm's
+  `get_tokens(index: u128)`).
+
+3 guards removed: aqua-amm 1, reflector 1 each. Corpus errors unchanged
+(176). Restoration: both reflectors 81.4 → 81.6. Equivalence unchanged (0
+divergences, 2157 holes).
+
 ### Fixed — a trap on a missing storage key keeps its test, `if !has(k) { panic!() }` (issue #66)
 
 - A guard whose branch leads to a trap was kept as `if todo!() { panic!() }`

@@ -5390,6 +5390,26 @@ impl<'a> LiftContext<'a> {
         (forget(a), forget(b))
     }
 
+    /// Whether `operand` is a parameter whose declared type is the one the
+    /// decode helper of class `class` decodes to.
+    fn param_declared_as(&self, operand: &StackVal, class: DecodeHelperClass) -> bool {
+        let StackVal::Param(name) = operand else {
+            return false;
+        };
+        self.params.iter().any(|p| {
+            p.name == *name
+                && match class {
+                    DecodeHelperClass::U64 => matches!(p.type_def, ScSpecTypeDef::U64),
+                    DecodeHelperClass::U128 | DecodeHelperClass::U128Packed => {
+                        matches!(p.type_def, ScSpecTypeDef::U128)
+                    }
+                    DecodeHelperClass::I128 | DecodeHelperClass::I128Packed => {
+                        matches!(p.type_def, ScSpecTypeDef::I128)
+                    }
+                }
+        })
+    }
+
     /// Seed the payload slots of a proven `TryFromVal` decode helper (issue
     /// #34 tranche 2) with the conversion of its operand. The helper's
     /// small/object tag split collapsed the payload stores at the lifter's
@@ -7883,6 +7903,20 @@ impl<'a> LiftContext<'a> {
                                     // decode itself, so every path past it
                                     // reads the status `Ok` (issue #66).
                                     if bound.is_some() {
+                                        self.frame_slots
+                                            .borrow_mut()
+                                            .insert((id, base), StackVal::I64(0));
+                                    }
+                                    // A parameter declared as the decoder's
+                                    // own type always decodes: the contract's
+                                    // SDK wrapper decodes it before the body
+                                    // runs, and traps on failure. The status
+                                    // reads `Ok`, and a trap on its failure
+                                    // folds away (issue #66: reflector's
+                                    // `set_history_retention_period(period:
+                                    // u64)`).
+                                    if bound.is_none() && self.param_declared_as(operand, class) {
+                                        cov_mark::hit!(param_decode_status_ok);
                                         self.frame_slots
                                             .borrow_mut()
                                             .insert((id, base), StackVal::I64(0));
