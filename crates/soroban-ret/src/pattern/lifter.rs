@@ -9450,6 +9450,18 @@ impl<'a> LiftContext<'a> {
             return;
         }
         cov_mark::hit!(block_return_made_explicit);
+        // As `make_arm_return_explicit`: a call whose statement is the
+        // block's last is taken back and runs in the `return`, once; any
+        // other returned call reads the call that ran earlier, and is
+        // recorded so the return is not read as a second call (Greptile P1
+        // on PR #172).
+        if matches!(top, StackVal::HostCallResult(_))
+            && matches!(stmts.last(), Some(SorobanStmt::Expr(e)) if *e == value)
+        {
+            stmts.pop();
+        } else {
+            ARM_STACK_RETURNS.with(|m| m.borrow_mut().push(value.clone()));
+        }
         stmts.push(SorobanStmt::Return(Some(value)));
     }
 
