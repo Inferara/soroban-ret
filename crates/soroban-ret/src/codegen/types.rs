@@ -153,20 +153,31 @@ fn error_enum_tokens(spec: &ScSpecUdtErrorEnumV0) -> Option<TokenStream> {
     })
 }
 
-fn event_tokens(spec: &ScSpecEventV0, sdk_major: Option<u32>) -> Option<TokenStream> {
+fn event_tokens(spec: &ScSpecEventV0, packing: MapEventPacking) -> Option<TokenStream> {
     use stellar_xdr::{ScSpecEventDataFormat, ScSpecEventParamLocationV0};
     let ident = spec_ident(&spec.name)?;
     let topics = spec.prefix_topics.iter().map(|t| t.to_string());
+    // A data field that can hold void is the only one the packing changes.
+    let has_voidable_data = spec.params.iter().any(|p| {
+        p.location == ScSpecEventParamLocationV0::Data
+            && matches!(p.type_, ScSpecTypeDef::Option(_) | ScSpecTypeDef::Void)
+    });
+    let mut doc = quote! {};
     let data_format = match spec.data_format {
-        // soroban-sdk 28 made map-format events sparse by default: a field whose
-        // value is void (an `Option` that is `None`) is left out of the data
-        // map. A contract built with an earlier SDK writes every field, and the
-        // generated source targets SDK 30, so it opts back out to publish the
-        // same event.
-        ScSpecEventDataFormat::Map if sdk_major.is_some_and(|v| v < SPARSE_EVENTS_SDK_MAJOR) => {
-            quote! { , sparse = false }
-        }
-        ScSpecEventDataFormat::Map => quote! {},
+        ScSpecEventDataFormat::Map => match packing {
+            // The generated source targets SDK 30, where a map event is
+            // sparse unless declared otherwise.
+            MapEventPacking::Full => quote! { , sparse = false },
+            MapEventPacking::Sparse => quote! {},
+            MapEventPacking::Unknown => {
+                if has_voidable_data {
+                    doc = quote! {
+                        #[doc = " soroban-ret: not recovered whether this event leaves a `None` field out of its data (the SDK 28+ default, used here) or writes it (`sparse = false`). The contract has a sparse map event, and more than one map event."]
+                    };
+                }
+                quote! {}
+            }
+        },
         ScSpecEventDataFormat::Vec => quote! { , data_format = "vec" },
         ScSpecEventDataFormat::SingleValue => quote! { , data_format = "single-value" },
     };
@@ -188,6 +199,7 @@ fn event_tokens(spec: &ScSpecEventV0, sdk_major: Option<u32>) -> Option<TokenStr
         })
         .collect::<Option<Vec<_>>>()?;
     Some(quote! {
+        #doc
         #[soroban_sdk::contractevent(topics = [#(#topics,)*] #data_format)]
         #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]
         pub struct #ident { #(#fields,)* }
@@ -214,14 +226,42 @@ pub fn generate_error_enum(spec: &ScSpecUdtErrorEnumV0) -> TokenStream {
     strip_export_false(error_enum_tokens(spec).unwrap_or_default())
 }
 
-/// The first soroban-sdk major whose map-format `#[contractevent]`s are sparse
-/// unless declared `sparse = false`.
-const SPARSE_EVENTS_SDK_MAJOR: u32 = 28;
+/// How a contract packs the data map of its map-format `#[contractevent]`s.
+///
+/// soroban-sdk 28 made map events sparse by default: a field whose value is
+/// void (an `Option` that is `None`) is left out of the data map, and only
+/// `#[contractevent(sparse = false)]` writes every field. Events from an
+/// earlier SDK always write every field. The spec does not record which; the
+/// imports do: the SDK calls `sparse_map_new_from_linear_memory` for sparse
+/// map events and for nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapEventPacking {
+    /// Every field is written: the contract never imports the sparse map
+    /// constructor (any SDK before 28, or 28+ with only `sparse = false`).
+    Full,
+    /// Void fields are left out: the contract imports the sparse constructor
+    /// and this is its only map event.
+    Sparse,
+    /// The contract has a sparse map event, but more than one map event.
+    Unknown,
+}
 
-/// Generate an event type definition. `sdk_major` is the major version of the
-/// soroban-sdk that built the contract (its `rssdkver`), if known.
-pub fn generate_event(spec: &ScSpecEventV0, sdk_major: Option<u32>) -> TokenStream {
-    strip_export_false(event_tokens(spec, sdk_major).unwrap_or_default())
+impl MapEventPacking {
+    /// The packing of each map event in a contract with `map_events` of them,
+    /// given whether it imports `sparse_map_new_from_linear_memory`.
+    pub fn for_contract(imports_sparse_map_new: bool, map_events: usize) -> Self {
+        match (imports_sparse_map_new, map_events) {
+            (false, _) => Self::Full,
+            (true, 1) => Self::Sparse,
+            (true, _) => Self::Unknown,
+        }
+    }
+}
+
+/// Generate an event type definition. `packing` says how the contract packs
+/// map-format event data; it is ignored for vec and single-value events.
+pub fn generate_event(spec: &ScSpecEventV0, packing: MapEventPacking) -> TokenStream {
+    strip_export_false(event_tokens(spec, packing).unwrap_or_default())
 }
 
 /// Generate a Rust type identifier from a spec type definition.
@@ -595,26 +635,74 @@ mod tests {
     }
 
     #[test]
-    fn map_event_from_a_pre_28_sdk_opts_out_of_sparse_data() {
+    fn map_event_packing_follows_the_sparse_constructor_import() {
+        use MapEventPacking::*;
+        assert_eq!(MapEventPacking::for_contract(false, 0), Full);
+        assert_eq!(MapEventPacking::for_contract(false, 3), Full);
+        assert_eq!(MapEventPacking::for_contract(true, 1), Sparse);
+        assert_eq!(MapEventPacking::for_contract(true, 2), Unknown);
+    }
+
+    #[test]
+    fn map_event_writes_every_field_unless_the_contract_packs_sparse() {
         use stellar_xdr::ScSpecEventDataFormat;
         let spec = event_spec(ScSpecEventDataFormat::Map);
-        let old = generate_event(&spec, Some(26)).to_string();
-        assert!(old.contains("sparse = false"), "{old}");
-        assert!(!old.contains("data_format"), "{old}");
-        for sdk in [Some(28), Some(30), None] {
-            let new = generate_event(&spec, sdk).to_string();
-            assert!(!new.contains("sparse"), "{sdk:?}: {new}");
+        let full = generate_event(&spec, MapEventPacking::Full).to_string();
+        assert!(full.contains("sparse = false"), "{full}");
+        assert!(!full.contains("data_format"), "{full}");
+        for packing in [MapEventPacking::Sparse, MapEventPacking::Unknown] {
+            let out = generate_event(&spec, packing).to_string();
+            assert!(!out.contains("sparse"), "{packing:?}: {out}");
+            // `amount: i128` is never void, so the packing cannot show.
+            assert!(!out.contains("soroban-ret"), "{packing:?}: {out}");
         }
+    }
+
+    #[test]
+    fn unknown_packing_of_an_event_with_a_void_field_is_marked() {
+        use stellar_xdr::{ScSpecEventDataFormat, ScSpecEventParamLocationV0, ScSpecEventParamV0};
+        let mut spec = event_spec(ScSpecEventDataFormat::Map);
+        let mut params = spec.params.to_vec();
+        params.push(ScSpecEventParamV0 {
+            doc: "".try_into().unwrap(),
+            name: "memo".try_into().unwrap(),
+            type_: ScSpecTypeDef::Option(Box::new(stellar_xdr::ScSpecTypeOption {
+                value_type: Box::new(ScSpecTypeDef::U64),
+            })),
+            location: ScSpecEventParamLocationV0::Data,
+        });
+        spec.params = params.try_into().unwrap();
+        let unknown = generate_event(&spec, MapEventPacking::Unknown).to_string();
+        assert!(unknown.contains("not recovered"), "{unknown}");
+        // The doc line quotes `sparse = false`; the attribute must not carry it.
+        assert!(!unknown.contains(", sparse = false"), "{unknown}");
+        let sparse = generate_event(&spec, MapEventPacking::Sparse).to_string();
+        assert!(
+            !sparse.contains("sparse") && !sparse.contains("soroban-ret"),
+            "{sparse}"
+        );
+        let full = generate_event(&spec, MapEventPacking::Full).to_string();
+        assert!(
+            full.contains("sparse = false") && !full.contains("soroban-ret"),
+            "{full}"
+        );
     }
 
     #[test]
     fn non_map_event_keeps_its_data_format() {
         use stellar_xdr::ScSpecEventDataFormat;
-        let vec = generate_event(&event_spec(ScSpecEventDataFormat::Vec), Some(26)).to_string();
+        let vec = generate_event(
+            &event_spec(ScSpecEventDataFormat::Vec),
+            MapEventPacking::Full,
+        )
+        .to_string();
         assert!(vec.contains(r#"data_format = "vec""#), "{vec}");
         assert!(!vec.contains("sparse"), "{vec}");
-        let single =
-            generate_event(&event_spec(ScSpecEventDataFormat::SingleValue), Some(30)).to_string();
+        let single = generate_event(
+            &event_spec(ScSpecEventDataFormat::SingleValue),
+            MapEventPacking::Sparse,
+        )
+        .to_string();
         assert!(
             single.contains(r#"data_format = "single-value""#),
             "{single}"

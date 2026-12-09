@@ -31,17 +31,26 @@ pub struct HostFunction {
 #[derive(Debug, Default)]
 pub struct ImportTable {
     pub functions: Vec<HostFunction>,
+    /// The contract imports `sparse_map_new_from_linear_memory` (`m.b`), which
+    /// resolves to the non-sparse name in `functions`. soroban-sdk calls it
+    /// only for sparse map-format `#[contractevent]` data; see
+    /// `codegen::types::MapEventPacking`.
+    pub imports_sparse_map_new: bool,
 }
 
 impl ImportTable {
     pub fn new() -> Self {
         Self {
             functions: Vec::new(),
+            imports_sparse_map_new: false,
         }
     }
 
     pub fn add(&mut self, module_name: &str, fn_name: &str, type_index: u32) {
         let import_index = self.functions.len() as u32;
+        if module_name == "m" && fn_name == "b" {
+            self.imports_sparse_map_new = true;
+        }
         let (module, resolved_name) =
             resolve_host_function(module_name, fn_name).unwrap_or((HostModule::Unknown, fn_name));
         self.functions.push(HostFunction {
@@ -237,8 +246,8 @@ fn resolve_map(code: &str) -> Option<(HostModule, &'static str)> {
         // `#[contractevent]` data, from the same Rust source that earlier SDKs
         // compiled to the non-sparse calls. They lift to that same source, so
         // they resolve to the non-sparse names every recognizer matches. (Which
-        // of the two an event uses is decided in codegen from the contract's
-        // SDK version; see `codegen::types::generate_event`.)
+        // of the two an event uses is recorded in `imports_sparse_map_new` for
+        // codegen; see `codegen::types::MapEventPacking`.)
         "b" => "map_new_from_linear_memory",
         "c" => "map_unpack_to_linear_memory",
         _ => return None,
@@ -1003,5 +1012,16 @@ mod tests {
             resolve_host_function("m", "c"),
             Some((HostModule::Map, "map_unpack_to_linear_memory"))
         );
+    }
+
+    #[test]
+    fn import_table_records_the_sparse_map_constructor() {
+        let mut table = ImportTable::new();
+        table.add("m", "9", 0);
+        table.add("m", "c", 0);
+        assert!(!table.imports_sparse_map_new);
+        table.add("m", "b", 0);
+        assert!(table.imports_sparse_map_new);
+        assert_eq!(table.functions[2].name, "map_new_from_linear_memory");
     }
 }

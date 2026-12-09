@@ -189,7 +189,7 @@ pub fn lift_functions(
 
     if is_soroban {
         // Generate type definitions from spec
-        generate_types(registry, &mut contract);
+        generate_types(registry, &wasm_module.imports, &mut contract);
 
         // Detect standard interfaces
         let interfaces = detect_standard_interfaces(registry);
@@ -350,7 +350,11 @@ pub fn lift_functions(
 }
 
 /// Generate type definitions from the type registry.
-fn generate_types(registry: &TypeRegistry, contract: &mut ContractModule) {
+fn generate_types(
+    registry: &TypeRegistry,
+    imports: &crate::wasm::imports::ImportTable,
+    contract: &mut ContractModule,
+) {
     // Structs
     for spec in registry.structs.values() {
         let name = spec.name.to_utf8_string().unwrap_or_default();
@@ -406,9 +410,16 @@ fn generate_types(registry: &TypeRegistry, contract: &mut ContractModule) {
     }
 
     // Events
+    let map_events = registry
+        .events
+        .values()
+        .filter(|e| e.data_format == stellar_xdr::ScSpecEventDataFormat::Map)
+        .count();
+    let packing =
+        codegen_types::MapEventPacking::for_contract(imports.imports_sparse_map_new, map_events);
     for spec in registry.events.values() {
         let name = spec.name.to_utf8_string().unwrap_or_default();
-        let tokens = codegen_types::generate_event(spec, registry.sdk_major());
+        let tokens = codegen_types::generate_event(spec, packing);
         contract.events.push(TypeDef {
             kind: TypeDefKind::Event,
             name,

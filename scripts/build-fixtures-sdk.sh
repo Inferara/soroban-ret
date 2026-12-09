@@ -21,7 +21,10 @@ REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 STELLAR="${STELLAR:-stellar}"
 MAJOR="${SDK%%.*}"
 OUT="$REPO_DIR/tests/fixtures/sdk$MAJOR"
-WORK="${TMPDIR:-/tmp}/soroban-ret-fixtures-sdk$MAJOR"
+# A fresh private directory, so nothing another user put under a shared /tmp
+# decides where the crates are copied or what `rm -rf` removes.
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/soroban-ret-fixtures-sdk$MAJOR.XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
 
 if [ "$#" -gt 0 ]; then
     FIXTURES=("$@")
@@ -33,13 +36,12 @@ else
 fi
 
 "$STELLAR" --version
-mkdir -p "$OUT" "$WORK"
+mkdir -p "$OUT"
 
 for name in "${FIXTURES[@]}"; do
     src="$REPO_DIR/tests/fixtures-src/$name"
     dst="$WORK/$name"
-    rm -rf "$dst"
-    mkdir -p "$dst"
+    mkdir "$dst"
     cp -r "$src/Cargo.toml" "$src/src" "$dst/"
     sed -i.bak -E "s/^soroban-sdk = \"=?[^\"]+\"/soroban-sdk = \"=$SDK\"/" "$dst/Cargo.toml"
     rm -f "$dst/Cargo.toml.bak"

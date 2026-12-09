@@ -23,9 +23,14 @@ compile-back and equivalence verify crates pin `=30.0.0` and build with
 `STELLAR_CLI_VERSION` set, which the 30 SDK requires. SDK 28 changed how
 events and structs are encoded, and the output follows:
 
-- A map event from an SDK older than 28 is rendered with `sparse = false`,
-  so it keeps publishing every field; SDK 28+ map events are sparse by
-  default. Vec and single-value events carry their `data_format`.
+- SDK 28+ map events leave a `None` field out of their data unless declared
+  `sparse = false`, and the spec does not say which. The SDK calls
+  `sparse_map_new_from_linear_memory` only for sparse map events, so a
+  contract that never imports it (every contract from an SDK before 28
+  included) gets `sparse = false` on each map event. One that imports it and
+  has one map event keeps the default. With more than one, an event with an
+  `Option` data field carries a doc line saying its packing was not
+  recovered. Vec and single-value events carry their `data_format`.
 - `#[contractevent]` no longer takes `export`, so it is not emitted. A
   `topics = ["x"]` is collapsed only when `x` is the default topic, the
   snake_case struct name.

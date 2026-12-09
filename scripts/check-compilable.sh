@@ -54,7 +54,16 @@ cargo build -q -p soroban-ret-cli --manifest-path "$REPO_DIR/Cargo.toml" || exit
 PASS=0; FAIL=0; SKIP=0
 FAILED_NAMES=()
 
-for wasm in $(for g in "${GLOBS[@]}"; do printf '%s\n' "$REPO_DIR"/$g; done); do
+# Collect into an array so a checkout path with spaces stays one word: only
+# the glob itself is left unquoted, to expand.
+WASMS=()
+for g in "${GLOBS[@]}"; do
+    for wasm in "$REPO_DIR"/$g; do
+        WASMS+=("$wasm")
+    done
+done
+
+for wasm in "${WASMS[@]}"; do
     [ -e "$wasm" ] || continue
     name=$(basename "$wasm" .wasm)
     case "$wasm" in */fixtures/sdk*/*) name="$(basename "$(dirname "$wasm")")/$name" ;; esac

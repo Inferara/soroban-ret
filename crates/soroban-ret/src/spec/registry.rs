@@ -170,12 +170,6 @@ impl TypeRegistry {
         None
     }
 
-    /// The major version of the soroban-sdk that built the contract, read from
-    /// its `rssdkver` meta (`26.0.1#<rev>` → 26), or `None` without one.
-    pub fn sdk_major(&self) -> Option<u32> {
-        self.sdk_version()?.split('.').next()?.parse().ok()
-    }
-
     /// Look up a contract error code across all `#[contracterror]` enums.
     /// Returns `(enum_name, variant_name)` if found.
     pub fn lookup_error_variant(&self, code: u32) -> Option<(String, String)> {

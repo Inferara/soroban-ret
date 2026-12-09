@@ -43,8 +43,10 @@ SDK 28 changed two behaviours the source cannot opt out of or that it must
 opt out of explicitly: a `#[contracttype]` struct now unpacks tolerantly
 (missing `Option` fields read as `None`, unknown keys are ignored), and a
 map-format `#[contractevent]` leaves void fields out unless declared
-`sparse = false`, which the output writes for contracts built with an SDK
-older than 28.
+`sparse = false`. The output writes `sparse = false` when the contract never
+imports the sparse map constructor (every SDK before 28 included), keeps the
+default when it does and has one map event, and otherwise marks an event with
+an `Option` field as not recovered.
 
 Stages:
 
