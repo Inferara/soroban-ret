@@ -27170,8 +27170,9 @@ fn packed_limbs_proven(
 /// `(offset, width)` of every store `func` makes through its pointer
 /// parameter `param` (`local.get param [; i32.const k ; i32.add]`), or
 /// `None` when that can't be read off its body: the parameter is written,
-/// handed to a call (the callee could store through it), or a store's
-/// address is not resolved.
+/// handed to a call (the callee could store through it), read as anything
+/// but a load or store address (a copy in another local could be stored
+/// through; Greptile P1 on PR #168), or a store's address is not resolved.
 fn pointer_param_store_offsets(
     module: &WasmModule,
     func: &crate::wasm::ir::WasmFunction,
@@ -27218,6 +27219,64 @@ fn pointer_param_store_offsets(
         if !offs.contains(&(off, width)) {
             offs.push((off, width));
         }
+    }
+    // Every read of the parameter must be a load or store address,
+    // `param` or `param + k`, so no copy of it is stored through unseen.
+    let mut addressed: HashSet<usize> = HashSet::new();
+    for (pos, ins) in body.iter().enumerate() {
+        let depth = match ins {
+            W::I64Store(_)
+            | W::I32Store(_)
+            | W::I64Store32(_)
+            | W::I32Store16(_)
+            | W::I64Store16(_)
+            | W::I32Store8(_)
+            | W::I64Store8(_) => 1,
+            W::I32Load(_)
+            | W::I64Load(_)
+            | W::I32Load8S(_)
+            | W::I32Load8U(_)
+            | W::I32Load16S(_)
+            | W::I32Load16U(_)
+            | W::I64Load8S(_)
+            | W::I64Load8U(_)
+            | W::I64Load16S(_)
+            | W::I64Load16U(_)
+            | W::I64Load32S(_)
+            | W::I64Load32U(_) => 0,
+            _ => continue,
+        };
+        let Some(j) = operand_producer(module, body, pos, depth) else {
+            continue;
+        };
+        match body[j] {
+            W::LocalGet(l) if l == param => {
+                addressed.insert(j);
+            }
+            W::I32Add => {
+                let a = operand_producer(module, body, j, 1);
+                let b = operand_producer(module, body, j, 0);
+                if let (Some(a), Some(b)) = (a, b) {
+                    match (&body[a], &body[b]) {
+                        (W::LocalGet(l), W::I32Const(_)) if *l == param => {
+                            addressed.insert(a);
+                        }
+                        (W::I32Const(_), W::LocalGet(l)) if *l == param => {
+                            addressed.insert(b);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let stray_read = body
+        .iter()
+        .enumerate()
+        .any(|(j, i)| matches!(i, W::LocalGet(l) if *l == param) && !addressed.contains(&j));
+    if stray_read {
+        return None;
     }
     offs.sort_unstable();
     Some(offs)
@@ -39276,6 +39335,10 @@ mod tests {
                 (func $rewritten (param i32 i64)
                     local.get 0 i32.const 8 i32.add local.set 0
                     local.get 0 local.get 1 i64.store)
+                (func $copied (param i32 i64) (local i32)
+                    local.get 0 i64.const 0 i64.store
+                    local.get 0 local.set 2
+                    local.get 2 local.get 1 i64.store offset=16)
             )"#,
         )
         .expect("wat parses");
@@ -39290,6 +39353,11 @@ mod tests {
         );
         assert_eq!(
             pointer_param_store_offsets(&m, m.get_function(3).unwrap(), 0),
+            None
+        );
+        // Stored through a copy of the pointer.
+        assert_eq!(
+            pointer_param_store_offsets(&m, m.get_function(4).unwrap(), 0),
             None
         );
     }
