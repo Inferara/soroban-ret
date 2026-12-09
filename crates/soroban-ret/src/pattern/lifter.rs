@@ -23511,6 +23511,15 @@ const MULOTI4_PROOF_OPERANDS: [i128; 14] = [
     i128::MIN,
 ];
 
+thread_local! {
+    /// The outcome of [`is_proven_muloti4`]'s runs of
+    /// [`COMPILER_RT_MULOTI4_SHAPE`], once they read no static data: the
+    /// runs then depend on the helper's code alone, which the shape fixes,
+    /// so every module carrying it gets the same outcome (PR #179 review).
+    static MULOTI4_RUNS_AGREE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Whether `func_idx` is compiler-rt's `__muloti4` (issue #66): its code is
 /// [`COMPILER_RT_MULOTI4_SHAPE`] exactly, and run on every pair of
 /// [`MULOTI4_PROOF_OPERANDS`] it writes `a.wrapping_mul(b)` to its result
@@ -23522,7 +23531,13 @@ fn is_proven_muloti4(module: &WasmModule, func_idx: u32) -> bool {
     if helper_closure_shape(module, func_idx) != Some(COMPILER_RT_MULOTI4_SHAPE.replace('\r', "")) {
         return false;
     }
-    let run = |a: i128, b: i128| -> Option<(i128, i32)> {
+    if let Some(agree) = MULOTI4_RUNS_AGREE.get() {
+        return agree;
+    }
+    // Whether some run read the module's data section, which the shape
+    // does not fix.
+    let mut read_static = false;
+    let mut run = |a: i128, b: i128| -> Option<(i128, i32)> {
         const OUT: i32 = 16;
         const FLAG: i32 = 48;
         let mut ev = DkEval {
@@ -23544,7 +23559,9 @@ fn is_proven_muloti4(module: &WasmModule, func_idx: u32) -> bool {
             DkVal::I64((b >> 64) as u64 as i64),
             DkVal::StackPtr(FLAG),
         ];
-        ev.eval_call(func_idx, args, 0)?;
+        let ran = ev.eval_call(func_idx, args, 0);
+        read_static |= !ev.static_reads.is_empty() || ev.unlisted_static;
+        ran?;
         let limb = |off: i32| match ev.mem.get(&(OUT + off)) {
             Some((DkVal::I64(v), 8)) => Some(*v as u64 as u128),
             _ => None,
@@ -23556,11 +23573,15 @@ fn is_proven_muloti4(module: &WasmModule, func_idx: u32) -> bool {
         };
         Some((product, flag))
     };
-    MULOTI4_PROOF_OPERANDS.iter().all(|&a| {
+    let agree = MULOTI4_PROOF_OPERANDS.iter().all(|&a| {
         MULOTI4_PROOF_OPERANDS
             .iter()
             .all(|&b| run(a, b) == Some((a.wrapping_mul(b), a.checked_mul(b).is_none() as i32)))
-    })
+    });
+    if !read_static {
+        MULOTI4_RUNS_AGREE.set(Some(agree));
+    }
+    agree
 }
 
 fn detect_i128_intrinsic(module: &WasmModule, func_idx: u32) -> Option<I128Intrinsic> {
@@ -39622,6 +39643,10 @@ mod tests {
         let wasm =
             include_bytes!("../../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm");
         let m = WasmModule::parse(wasm).expect("module parses");
+        assert!(is_proven_muloti4(&m, 148));
+        // The runs read no static data, so their outcome is kept and a
+        // second helper of the same code is not run again.
+        assert_eq!(MULOTI4_RUNS_AGREE.get(), Some(true));
         assert!(is_proven_muloti4(&m, 148));
         assert!(!is_proven_muloti4(&m, 147));
         assert_eq!(
