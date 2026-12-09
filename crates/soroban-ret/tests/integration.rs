@@ -4915,3 +4915,26 @@ fn arb_bot_init_refuses_a_second_call() {
         "yeet reads tuple fields, and holes the conflated length:\n{src}"
     );
 }
+
+/// soroswap's `create_pair` keeps the pair's salt, its wasm hash and the
+/// deployed address in one wasm local that an earlier `if` merges. Every
+/// write after the merge was skipped, so the deploy took the merged key as
+/// its salt and its hash, and each use of the address ran the deploy again
+/// (issue #80). The salt is the `sha256` written there, the hash the local
+/// held before (now a hole), and the deploy runs once.
+#[test]
+fn a_merged_local_takes_the_call_written_into_it() {
+    cov_mark::check!(merged_local_takes_fresh_call);
+    cov_mark::check!(merged_local_alias_made_unknown);
+    let factory = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/soroswap-CA4HEQTL.wasm"
+    ))
+    .expect("soroswap factory should decompile");
+    let create = squashed(body_after(&factory, "pub fn create_pair("));
+    assert_eq!(create.matches(".deploy(").count(), 1, "{create}");
+    assert!(
+        create.contains("vp = env.crypto().sha256(")
+            && create.contains(".with_address(env.current_contract_address(), vp) .deploy(todo!(\"unknown value\"))"),
+        "{create}"
+    );
+}
