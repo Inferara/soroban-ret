@@ -177,7 +177,13 @@ const EXECUTED_FN_FLOOR: usize = 140;
 /// "already initialized" flag comes from an `Option` getter the lift does
 /// not read (it read the getter's last-walked path, and `init` always
 /// failed).
-const HOLE_CASE_CEILING: usize = 2833;
+///
+/// 2929 with issue #162's SDK 30 fixtures on top: `sdk30/test_events`
+/// (rs-soroban-sdk v30.0.0's `tests/events`) is executed for the first time
+/// (6 functions, 440 cases, 0 divergences). Its `transfer` reaches the same
+/// `to_muxed_id` hole as `transfer` in the two SDK 26 events fixtures (96
+/// cases): the muxed id is not tracked to the field it is published in.
+const HOLE_CASE_CEILING: usize = 2929;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -208,7 +214,10 @@ const HOLE_CASE_CEILING: usize = 2833;
 /// 37 at issue #80's decoded-struct layout, up from 24: thirteen
 /// fxdao-oracle functions, executed for the first time (see
 /// [`HOLE_CASE_CEILING`]).
-const HOLE_FN_CEILING: usize = 37;
+///
+/// 38 with issue #162's SDK 30 fixtures on top: `sdk30/test_events`'s
+/// `transfer` (see [`HOLE_CASE_CEILING`]).
+const HOLE_FN_CEILING: usize = 38;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against
@@ -644,7 +653,9 @@ fn effects_json(e: &soroban_ret_equiv::EffectCoverage) -> serde_json::Value {
     })
 }
 
-/// Fixtures (`tests/fixtures/test_*.wasm`) plus every mainnet corpus contract.
+/// Fixtures (`tests/fixtures/test_*.wasm`), their rebuilds with newer SDKs
+/// (`tests/fixtures/sdk<major>/test_*.wasm`, named `sdk<major>/test_*`), plus
+/// every mainnet corpus contract.
 /// Corpus contracts whose decompiled output does not (yet) recompile are routed
 /// to the `not_recompilable` bucket by the harness rather than excluded here, so
 /// newly-recompilable contracts are picked up and executed automatically.
@@ -652,7 +663,28 @@ fn collect_targets(root: &std::path::Path) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
 
     let fixtures = root.join("tests/fixtures");
-    if let Ok(entries) = fs::read_dir(&fixtures) {
+    let fixture_dirs = std::iter::once((fixtures.clone(), String::new())).chain(
+        fs::read_dir(&fixtures)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("sdk"))
+            })
+            .map(|p| {
+                let prefix = format!("{}/", p.file_name().unwrap().to_string_lossy());
+                (p, prefix)
+            })
+            .collect::<Vec<_>>(),
+    );
+    for (dir, prefix) in fixture_dirs {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
         let mut fs_paths: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path())
@@ -665,7 +697,7 @@ fn collect_targets(root: &std::path::Path) -> Vec<(String, PathBuf)> {
             .collect();
         fs_paths.sort();
         for p in fs_paths {
-            let name = p.file_stem().unwrap().to_string_lossy().into_owned();
+            let name = format!("{prefix}{}", p.file_stem().unwrap().to_string_lossy());
             out.push((name, p));
         }
     }

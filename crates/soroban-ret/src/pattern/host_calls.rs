@@ -10,6 +10,16 @@ use crate::wasm::imports::{HostFunction, HostModule};
 /// Given a resolved host function and its arguments (as already-lifted expressions),
 /// produce the equivalent Soroban SDK expression.
 pub fn lift_host_call(func: &HostFunction, args: Vec<SorobanExpr>) -> SorobanExpr {
+    // A host function with no SDK lowering here stays a named raw call, which
+    // codegen renders as a hole; the per-module fallbacks below would guess
+    // (the `Int` one keeps only the first operand).
+    if crate::wasm::imports::is_unlowered_host_function(&func.name) {
+        return SorobanExpr::RawHostCall {
+            module: format!("{:?}", func.module),
+            function: func.name.clone(),
+            args,
+        };
+    }
     match func.module {
         HostModule::Ledger => lift_ledger_call(&func.name, args),
         HostModule::Address => lift_address_call(&func.name, args),
@@ -1220,6 +1230,39 @@ mod tests {
             SorobanExpr::MethodCall { method, .. } => assert_eq!(method, "id"),
             other => panic!("expected MethodCall, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn unlowered_host_function_keeps_every_operand_and_renders_as_a_named_hole() {
+        // Before, the `Int` fallback kept only the first operand of
+        // `u256_checked_add` and rendered it as a conversion.
+        let e = lift_host_call(&hf(HostModule::Int, "u256_checked_add"), vec![key(), val()]);
+        match &e {
+            SorobanExpr::RawHostCall {
+                module,
+                function,
+                args,
+            } => {
+                assert_eq!(module, "Int");
+                assert_eq!(function, "u256_checked_add");
+                assert_eq!(args.len(), 2);
+            }
+            other => panic!("expected RawHostCall, got {other:?}"),
+        }
+        let rendered = crate::codegen::functions::generate_expr(&e).to_string();
+        assert!(
+            rendered.contains("todo !") && rendered.contains("host call: Int.u256_checked_add"),
+            "{rendered}"
+        );
+        let ml_dsa = lift_host_call(
+            &hf(HostModule::Crypto, "verify_sig_ml_dsa_44"),
+            vec![obj(), obj(), obj(), obj()],
+        );
+        let rendered = crate::codegen::functions::generate_expr(&ml_dsa).to_string();
+        assert!(
+            rendered.contains("host call: Crypto.verify_sig_ml_dsa_44"),
+            "{rendered}"
+        );
     }
 
     #[test]

@@ -43,7 +43,7 @@
 
 use std::collections::BTreeMap;
 
-use stellar_xdr::curr::ScSpecTypeDef;
+use stellar_xdr::ScSpecTypeDef;
 
 use crate::codegen::module::needs_todo_value_tail_for;
 use crate::ir::high_level_ir::{ContractFn, ContractModule};
@@ -931,7 +931,7 @@ mod tests {
 
     fn result_u32() -> Option<ScSpecTypeDef> {
         Some(ScSpecTypeDef::Result(Box::new(
-            stellar_xdr::curr::ScSpecTypeResult {
+            stellar_xdr::ScSpecTypeResult {
                 ok_type: Box::new(ScSpecTypeDef::U32),
                 error_type: Box::new(ScSpecTypeDef::Error),
             },

@@ -10,7 +10,7 @@
 //! function name, so a divergence reproduces on every run.
 
 use soroban_ret::TypeRegistry;
-use stellar_xdr::curr::{
+use stellar_xdr::{
     AccountId, ContractId, Duration, Hash, Int128Parts, Int256Parts, MuxedEd25519Account,
     PublicKey, ScAddress, ScBytes, ScError, ScMap, ScMapEntry, ScSpecTypeDef, ScSpecUdtUnionCaseV0,
     ScString, ScSymbol, ScVal, ScVec, TimePoint, UInt128Parts, UInt256Parts, Uint256,
@@ -622,7 +622,7 @@ mod tests {
     #[test]
     fn remembered_values_are_offered_first() {
         let reg = plain_registry();
-        let strings = ScSpecTypeDef::Vec(Box::new(stellar_xdr::curr::ScSpecTypeVec {
+        let strings = ScSpecTypeDef::Vec(Box::new(stellar_xdr::ScSpecTypeVec {
             element_type: Box::new(ScSpecTypeDef::String),
         }));
         let stored = ScVal::String(ScString("stored-repo".try_into().unwrap()));
@@ -643,7 +643,7 @@ mod tests {
     #[test]
     fn generation_is_deterministic_per_seed() {
         let reg = plain_registry();
-        let td = ScSpecTypeDef::Vec(Box::new(stellar_xdr::curr::ScSpecTypeVec {
+        let td = ScSpecTypeDef::Vec(Box::new(stellar_xdr::ScSpecTypeVec {
             element_type: Box::new(ScSpecTypeDef::U256),
         }));
         let a = Generator::new(&reg, 42).values(&td);
@@ -656,12 +656,12 @@ mod tests {
     #[test]
     fn unknown_user_type_and_result_are_not_generated() {
         let reg = plain_registry();
-        let udt = ScSpecTypeDef::Udt(stellar_xdr::curr::ScSpecTypeUdt {
+        let udt = ScSpecTypeDef::Udt(stellar_xdr::ScSpecTypeUdt {
             name: "Missing".try_into().unwrap(),
         });
         assert_eq!(Generator::new(&reg, 1).values(&udt), None);
         // An aggregate of an unbuildable type is unbuildable too.
-        let vec_of = ScSpecTypeDef::Vec(Box::new(stellar_xdr::curr::ScSpecTypeVec {
+        let vec_of = ScSpecTypeDef::Vec(Box::new(stellar_xdr::ScSpecTypeVec {
             element_type: Box::new(udt),
         }));
         assert_eq!(Generator::new(&reg, 1).values(&vec_of), None);

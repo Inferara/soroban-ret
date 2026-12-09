@@ -148,7 +148,9 @@ root; refresh it via an explicit PR when output changes intentionally.
 
 The accuracy metric is interface/fingerprint-based and does **not** check that
 output compiles. `scripts/check-compilable.sh` decompiles every fixture and runs
-`cargo check --target wasm32v1-none` against `soroban-sdk` (pin `=26.0.1`); the
+`cargo check --target wasm32v1-none` against `soroban-sdk` (pin `=30.0.0`, the
+SDK the generated code targets; the fixtures under `tests/fixtures/sdk30/` are
+the `tests/fixtures-src` contracts rebuilt with it); the
 `compile_back` test gate (`SOROBAN_RET_COMPILE_BACK=1`) wraps it with a 95 %
 floor.
 
