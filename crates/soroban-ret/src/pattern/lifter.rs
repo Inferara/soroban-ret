@@ -7915,7 +7915,14 @@ impl<'a> LiftContext<'a> {
                                     // folds away (issue #66: reflector's
                                     // `set_history_retention_period(period:
                                     // u64)`).
-                                    if bound.is_none() && self.param_declared_as(operand, class) {
+                                    if bound.is_none()
+                                        && self.param_declared_as(operand, class)
+                                        && decode_fails_only_on_wrong_tag(
+                                            self.wasm_module,
+                                            *target_idx,
+                                            class,
+                                        )
+                                    {
                                         cov_mark::hit!(param_decode_status_ok);
                                         self.frame_slots
                                             .borrow_mut()
@@ -26815,6 +26822,352 @@ fn detect_tryfromval_decode_helper(
     }
 }
 
+/// Whether the decode helper `func_idx` of class `class` fails only on an
+/// operand of the wrong type (PR #178 review): every path through it that
+/// stores anything but `0` at `out + 0`, stores nothing there, or traps, is
+/// reached only when the operand's tag is neither of the type's tags (small
+/// and object). A helper that checks a correctly typed number further (a
+/// range check) has a failing path the declared type does not rule out.
+///
+/// Read off the helper's own code: `local 1` is the operand, `(v & 255)`
+/// its tag, and the paths fork at each `if` and `br_if` on the tests of it.
+/// A loop, a call into the contract, or an instruction the walk does not
+/// model rejects the helper.
+fn decode_fails_only_on_wrong_tag(
+    module: &WasmModule,
+    func_idx: u32,
+    class: DecodeHelperClass,
+) -> bool {
+    use crate::wasm::ir::{BlockType, WasmInstr as I};
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum V {
+        C(i64),
+        Out(i32),
+        Arg,
+        Tag,
+        /// `tag == c` (`true`) or `tag != c` (`false`).
+        Test(bool, i64),
+        Other,
+    }
+    let tags: [i64; 2] = match class {
+        DecodeHelperClass::U64 => [TAG_U64_SMALL as i64, TAG_U64_OBJECT as i64],
+        DecodeHelperClass::U128 | DecodeHelperClass::U128Packed => {
+            [TAG_U128_SMALL as i64, TAG_U128_OBJECT as i64]
+        }
+        DecodeHelperClass::I128 | DecodeHelperClass::I128Packed => {
+            [TAG_I128_SMALL as i64, TAG_I128_OBJECT as i64]
+        }
+    };
+    let Some(func) = module.get_function(func_idx) else {
+        return false;
+    };
+    if func.body.iter().any(|i| matches!(i, I::Loop { .. })) {
+        return false;
+    }
+    let mut ends: Vec<usize> = vec![usize::MAX; func.body.len()];
+    let mut elses: Vec<usize> = vec![usize::MAX; func.body.len()];
+    let mut open: Vec<usize> = Vec::new();
+    for (pc, instr) in func.body.iter().enumerate() {
+        match instr {
+            I::Block { .. } | I::Loop { .. } | I::If { .. } => open.push(pc),
+            I::Else => {
+                if let Some(&o) = open.last() {
+                    elses[o] = pc;
+                }
+            }
+            I::End => {
+                if let Some(o) = open.pop() {
+                    ends[o] = pc;
+                }
+            }
+            _ => {}
+        }
+    }
+    #[derive(Clone)]
+    struct Path {
+        pc: usize,
+        stack: Vec<V>,
+        locals: HashMap<u32, V>,
+        // (stack height, has a result, `end` index)
+        ctrl: Vec<(usize, bool, usize)>,
+        // What the operand's tag is known to be (`==`) or not to be.
+        facts: Vec<(bool, i64)>,
+        status: Option<V>,
+    }
+    // The walk's view of a tested condition: `Some(true)`/`Some(false)` when
+    // decided, else the fact it adds on its `true` side.
+    fn take(p: &mut Path, cond: V, holds: bool) -> bool {
+        match cond {
+            V::C(c) => (c != 0) == holds,
+            V::Test(eq, c) => {
+                p.facts.push((eq == holds, c));
+                true
+            }
+            _ => true,
+        }
+    }
+    fn branch(p: &mut Path, d: usize) -> bool {
+        let Some(t) = p.ctrl.len().checked_sub(1 + d) else {
+            return false;
+        };
+        let (h, has_result, end) = p.ctrl[t];
+        let top = p.stack.last().copied();
+        p.ctrl.truncate(t + 1);
+        p.stack.truncate(h);
+        if has_result {
+            p.stack.push(top.unwrap_or(V::Other));
+            // The `end` re-pushes it after truncating.
+        }
+        p.pc = end;
+        true
+    }
+    let wrong_type = |facts: &[(bool, i64)]| {
+        facts.iter().any(|&(eq, c)| eq && !tags.contains(&c))
+            || tags.iter().all(|t| facts.contains(&(false, *t)))
+    };
+    let mut first = Path {
+        pc: 0,
+        stack: Vec::new(),
+        locals: HashMap::new(),
+        ctrl: Vec::new(),
+        facts: Vec::new(),
+        status: None,
+    };
+    first.locals.insert(0, V::Out(0));
+    first.locals.insert(1, V::Arg);
+    let mut work = vec![first];
+    let mut steps = 0usize;
+    let mut paths = 0usize;
+    let pop = |st: &mut Vec<V>| st.pop().unwrap_or(V::Other);
+    'paths: while let Some(mut p) = work.pop() {
+        paths += 1;
+        if paths > 64 {
+            return false;
+        }
+        let mut trapped = false;
+        while let Some(instr) = func.body.get(p.pc) {
+            p.pc += 1;
+            steps += 1;
+            if steps > 20_000 {
+                return false;
+            }
+            match instr {
+                I::I32Const(c) => p.stack.push(V::C(*c as i64)),
+                I::I64Const(c) => p.stack.push(V::C(*c)),
+                I::LocalGet(l) => {
+                    let v =
+                        p.locals
+                            .get(l)
+                            .copied()
+                            .unwrap_or(if *l < 2 { V::Other } else { V::C(0) });
+                    p.stack.push(v);
+                }
+                I::LocalSet(l) => {
+                    let v = pop(&mut p.stack);
+                    p.locals.insert(*l, v);
+                }
+                I::LocalTee(l) => {
+                    let v = p.stack.last().copied().unwrap_or(V::Other);
+                    p.locals.insert(*l, v);
+                }
+                I::Drop => {
+                    pop(&mut p.stack);
+                }
+                I::I32WrapI64 | I::I64ExtendI32U | I::I64ExtendI32S => {
+                    let a = pop(&mut p.stack);
+                    p.stack.push(match (instr, a) {
+                        (I::I32WrapI64, V::Arg) => V::Arg,
+                        (I::I32WrapI64, V::C(c)) => V::C(c as i32 as i64),
+                        (I::I64ExtendI32U, V::C(c)) => V::C(c as u32 as i64),
+                        (I::I64ExtendI32S, V::C(c)) => V::C(c as i32 as i64),
+                        (_, V::Tag) => V::Tag,
+                        _ => V::Other,
+                    });
+                }
+                I::I32Eqz | I::I64Eqz => {
+                    let a = pop(&mut p.stack);
+                    p.stack.push(match a {
+                        V::C(c) => V::C((c == 0) as i64),
+                        V::Test(eq, c) => V::Test(!eq, c),
+                        _ => V::Other,
+                    });
+                }
+                I::I32Eq | I::I32Ne | I::I64Eq | I::I64Ne => {
+                    let b = pop(&mut p.stack);
+                    let a = pop(&mut p.stack);
+                    let eq = matches!(instr, I::I32Eq | I::I64Eq);
+                    p.stack.push(match (a, b) {
+                        (V::Tag, V::C(c)) | (V::C(c), V::Tag) => V::Test(eq, c),
+                        (V::C(x), V::C(y)) => V::C(((x == y) == eq) as i64),
+                        _ => V::Other,
+                    });
+                }
+                I::I32And | I::I64And => {
+                    let b = pop(&mut p.stack);
+                    let a = pop(&mut p.stack);
+                    p.stack.push(match (a, b) {
+                        (V::Arg, V::C(255)) | (V::C(255), V::Arg) => V::Tag,
+                        (V::C(x), V::C(y)) => V::C(x & y),
+                        _ => V::Other,
+                    });
+                }
+                I::I32Add => {
+                    let b = pop(&mut p.stack);
+                    let a = pop(&mut p.stack);
+                    p.stack.push(match (a, b) {
+                        (V::Out(o), V::C(c)) | (V::C(c), V::Out(o)) => V::Out(o + c as i32),
+                        (V::C(x), V::C(y)) => V::C(x.wrapping_add(y)),
+                        _ => V::Other,
+                    });
+                }
+                I::I32Sub
+                | I::I32Mul
+                | I::I32Or
+                | I::I32Xor
+                | I::I32Shl
+                | I::I32ShrS
+                | I::I32ShrU
+                | I::I64Add
+                | I::I64Sub
+                | I::I64Mul
+                | I::I64Or
+                | I::I64Xor
+                | I::I64Shl
+                | I::I64ShrS
+                | I::I64ShrU
+                | I::I32LtS
+                | I::I32LtU
+                | I::I32GtS
+                | I::I32GtU
+                | I::I32LeS
+                | I::I32LeU
+                | I::I32GeS
+                | I::I32GeU
+                | I::I64LtS
+                | I::I64LtU
+                | I::I64GtS
+                | I::I64GtU
+                | I::I64LeS
+                | I::I64LeU
+                | I::I64GeS
+                | I::I64GeU => {
+                    pop(&mut p.stack);
+                    pop(&mut p.stack);
+                    p.stack.push(V::Other);
+                }
+                I::I32Load(_) | I::I64Load(_) => {
+                    pop(&mut p.stack);
+                    p.stack.push(V::Other);
+                }
+                I::I64Store(off) | I::I32Store(off) => {
+                    let v = pop(&mut p.stack);
+                    let a = pop(&mut p.stack);
+                    if let V::Out(o) = a
+                        && o + *off as i32 == 0
+                    {
+                        p.status = Some(v);
+                    }
+                }
+                I::Call(idx) => {
+                    if module.imports.get_by_index(*idx).is_none() {
+                        return false;
+                    }
+                    let Some(ty) = module.get_func_type(*idx) else {
+                        return false;
+                    };
+                    for _ in &ty.params {
+                        pop(&mut p.stack);
+                    }
+                    for _ in &ty.results {
+                        p.stack.push(V::Other);
+                    }
+                }
+                I::Select => {
+                    let c = pop(&mut p.stack);
+                    let b = pop(&mut p.stack);
+                    let a = pop(&mut p.stack);
+                    p.stack.push(match c {
+                        V::C(c) => {
+                            if c != 0 {
+                                a
+                            } else {
+                                b
+                            }
+                        }
+                        _ if a == b => a,
+                        _ => V::Other,
+                    });
+                }
+                I::Block { block_type } | I::If { block_type } => {
+                    let cond = if matches!(instr, I::If { .. }) {
+                        Some(pop(&mut p.stack))
+                    } else {
+                        None
+                    };
+                    let has_result = !matches!(block_type, BlockType::Empty);
+                    let end = ends[p.pc - 1];
+                    p.ctrl.push((p.stack.len(), has_result, end));
+                    if let Some(cond) = cond {
+                        let e = elses[p.pc - 1];
+                        let mut other = p.clone();
+                        other.pc = if e == usize::MAX { end } else { e + 1 };
+                        if take(&mut other, cond, false) {
+                            work.push(other);
+                        }
+                        if !take(&mut p, cond, true) {
+                            continue 'paths;
+                        }
+                    }
+                }
+                I::Else => {
+                    if let Some(&(_, _, end)) = p.ctrl.last() {
+                        p.pc = end;
+                    }
+                }
+                I::End => {
+                    if let Some((h, has_result, _)) = p.ctrl.pop() {
+                        let top = p.stack.last().copied();
+                        p.stack.truncate(h);
+                        if has_result {
+                            p.stack.push(top.unwrap_or(V::Other));
+                        }
+                    }
+                }
+                I::BrIf(d) => {
+                    let cond = pop(&mut p.stack);
+                    let mut taken = p.clone();
+                    if take(&mut taken, cond, true) {
+                        if !branch(&mut taken, *d as usize) {
+                            return false;
+                        }
+                        work.push(taken);
+                    }
+                    if !take(&mut p, cond, false) {
+                        continue 'paths;
+                    }
+                }
+                I::Br(d) => {
+                    if !branch(&mut p, *d as usize) {
+                        return false;
+                    }
+                }
+                I::Return => break,
+                I::Unreachable => {
+                    trapped = true;
+                    break;
+                }
+                I::Nop => {}
+                _ => return false,
+            }
+        }
+        let fails = trapped || p.status != Some(V::C(0));
+        if fails && !wrong_type(&p.facts) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Every store of a packed 128-bit decode helper (see
 /// [`DecodeHelperClass::I128Packed`]) writes exactly the limb its offset
 /// claims (Greptile P1 on PR #145: the layout check alone admits swapped or
@@ -39170,6 +39523,49 @@ mod tests {
     /// backstop func 72, out pointer `fp + 8`) or `disc == 1` (aqua-rewards
     /// funcs 85 and 217). An `if` that does anything but trap is a handled
     /// failure.
+    /// The SDK's `u64` decoder fails only on a wrong tag; one that also
+    /// range-checks a decoded number, or traps on one, does not (PR #178
+    /// review).
+    #[test]
+    fn decode_fails_only_on_wrong_tag_reads_the_paths() {
+        let helper = |object_path: &str| {
+            let wat = format!(
+                r#"(module
+                    (import "i" "0" (func $obj_to_u64 (param i64) (result i64)))
+                    (func $dec (param i32 i64) (local i32 i64)
+                        block (result i64)
+                            local.get 1 i32.wrap_i64 i32.const 255 i32.and local.tee 2
+                            i32.const 64 i32.ne
+                            if
+                                local.get 2 i32.const 6 i32.ne
+                                if
+                                    i64.const 1 local.set 3
+                                    i64.const 34359740419
+                                    br 2
+                                end
+                                local.get 1 i64.const 8 i64.shr_u
+                                br 1
+                            end
+                            {object_path}
+                        end
+                        local.set 1
+                        local.get 0 local.get 3 i64.store
+                        local.get 0 local.get 1 i64.store offset=8))"#
+            );
+            let m = WasmModule::parse(&wat::parse_str(&wat).expect("wat parses"))
+                .expect("module parses");
+            decode_fails_only_on_wrong_tag(&m, 1, DecodeHelperClass::U64)
+        };
+        assert!(helper("local.get 1 call $obj_to_u64"));
+        assert!(!helper(
+            "local.get 1 call $obj_to_u64 local.tee 1 i64.const 100 i64.gt_u \
+             if i64.const 1 local.set 3 end local.get 1"
+        ));
+        assert!(!helper(
+            "local.get 1 call $obj_to_u64 local.tee 1 i64.eqz if unreachable end local.get 1"
+        ));
+    }
+
     #[test]
     fn decode_failure_traps_reads_the_if_forms() {
         let backstop = WasmModule::parse(include_bytes!(
