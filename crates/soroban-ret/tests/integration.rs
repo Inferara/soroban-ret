@@ -4853,6 +4853,20 @@ fn sdk30_events_are_matched_by_their_topics() {
         "{source}"
     );
     assert!(!source.contains("env.events().publish("), "{source}");
+    // The contract imports the sparse map constructor and has two map events,
+    // so neither is declared `sparse = false`, and `Transfer`, whose
+    // `to_muxed_id` can be `None`, says its packing was not recovered.
+    assert!(!source.contains(", sparse = false)]"), "{source}");
+    let transfer = source.find("pub struct Transfer").unwrap();
+    assert!(
+        source[..transfer].contains("/// soroban-ret: not recovered whether this event"),
+        "{source}"
+    );
+    let map_values = source.find("pub struct MapValues").unwrap();
+    assert!(
+        !source[..map_values].contains("not recovered whether"),
+        "{source}"
+    );
 }
 
 /// rs-soroban-sdk v30.0.0's `tests/udt`: `recursive` returns `a.b.first()`.
