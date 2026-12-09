@@ -17194,6 +17194,9 @@ fn descriptor_key_from_ptr(module: &WasmModule, target_idx: u32, ptr: i32) -> Op
 ///   LLVM materializes each static object's address directly and never
 ///   assembles it from another object's relocation.
 ///
+/// The ctor must take the pointer and nothing else (`(i32) -> i64`), so
+/// every call of it runs the same trace.
+///
 /// What the ctor itself does with the pointer is NOT assumed: the caller
 /// evaluates the ctor's real bytecode under [`DkEval`], whose stores
 /// REQUIRE shadow-stack addresses — an absolute store anywhere in the
@@ -17201,7 +17204,17 @@ fn descriptor_key_from_ptr(module: &WasmModule, target_idx: u32, ptr: i32) -> Op
 /// never writes the row, and (its trace being input-determined) that no
 /// call of it ever will.
 fn gap_row_proven_zero(module: &WasmModule, ctor: u32, x: u32, end: u32) -> bool {
-    use crate::wasm::ir::WasmInstr as WI;
+    use crate::wasm::ir::{WasmInstr as WI, WasmType};
+    // The ctor's run is determined by the row pointer alone only when that
+    // is all it takes: a ctor with another parameter can write through the
+    // pointer on a call this proof never runs (PR #180 review).
+    if module.imports.get_by_index(ctor).is_some()
+        || !module.get_func_type(ctor).is_some_and(|ft| {
+            ft.params.as_slice() == [WasmType::I32] && ft.results.as_slice() == [WasmType::I64]
+        })
+    {
+        return false;
+    }
     let lo = x.saturating_sub(15);
     let band_lo = x.saturating_sub(4096);
     let band_hi = end.saturating_add(4096);
@@ -40038,6 +40051,35 @@ mod tests {
         .expect("wat parses");
         let bulk = WasmModule::parse(&bulk).expect("module parses");
         assert!(!gap_row_proven_zero(&bulk, 1, 3016, 3032));
+    }
+
+    /// A wrapper's callee that takes a second argument is no key ctor:
+    /// `c(1, ptr)` from a setter can write the row that `c(0, ptr)` from a
+    /// getter reads, and the proof only runs the getter's call (PR #180
+    /// review).
+    #[test]
+    fn gap_row_refuses_a_ctor_with_another_parameter() {
+        let wasm = wat::parse_str(
+            r#"(module
+                (memory 1)
+                (data (i32.const 3000) "\01")
+                (data (i32.const 3100) "\02")
+                (func (;0;) (param i32 i32) (result i64)
+                    local.get 0
+                    if local.get 1 i32.const 1 i32.store end
+                    local.get 1 i32.load i64.extend_i32_u)
+                (func (;1;) (param i32) (result i64)
+                    i32.const 0 local.get 0 call 0)
+                (func (;2;) (param i32) (result i64)
+                    i32.const 1 local.get 0 call 0)
+                (func (;3;) (result i64) i32.const 3016 call 1)
+                (func (;4;) (result i64) i32.const 3016 call 2)
+            )"#,
+        )
+        .expect("wat parses");
+        let m = WasmModule::parse(&wasm).expect("module parses");
+        assert_eq!(gap_row_for_wrapper(&m, 1, 3016), None);
+        assert_eq!(proven_zero_gap_row(&m, 0, 3016), None);
     }
 
     #[test]
