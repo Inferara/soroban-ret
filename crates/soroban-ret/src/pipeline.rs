@@ -7271,49 +7271,117 @@ fn try_recover_event_expr(
         if inner_topics.is_empty() {
             return;
         }
-        let event_symbol = match &inner_topics[0] {
-            SorobanExpr::SymbolLiteral(s) => s.clone(),
-            _ => return,
-        };
+        // The leading symbol topics name the event.
+        let symbols: Vec<String> = inner_topics
+            .iter()
+            .map_while(|t| match t {
+                SorobanExpr::SymbolLiteral(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect();
+        if symbols.is_empty() {
+            return;
+        }
 
         // Look up the event in the registry
-        let (struct_name, topic_field_names) = match registry.find_event_by_symbol(&event_symbol) {
-            Some(info) => info,
-            None => return,
+        let Some((struct_name, prefix_len, topic_field_names)) =
+            registry.find_event_by_topics(&symbols)
+        else {
+            return;
         };
 
-        // Topic values are inner_topics[1..] (after the event name symbol)
-        let topic_values: Vec<&SorobanExpr> = inner_topics[1..].iter().collect();
+        // Topic values follow the event's prefix symbols
+        let topic_values: Vec<&SorobanExpr> = inner_topics[prefix_len..].iter().collect();
 
         // topic_field_names and topic_values should match in count
         if topic_field_names.len() != topic_values.len() {
             return;
         }
 
-        // Convert VecConstruct data to StructConstruct using event spec field names.
-        // Events with multiple data fields are encoded as Vecs at the WASM level
-        // (via vec_new_from_linear_memory), not as maps/structs.
-        if let SorobanExpr::VecConstruct(elements) = data.as_ref() {
-            // Get the event spec's non-topic field names
-            if let Some(event_spec) = registry.get_event(&struct_name) {
-                let data_field_names: Vec<String> = event_spec
-                    .params
-                    .iter()
-                    .filter(|p| p.location != stellar_xdr::ScSpecEventParamLocationV0::TopicList)
-                    .filter_map(|p| p.name.to_utf8_string().ok())
-                    .collect();
+        let Some(event_spec) = registry.get_event(&struct_name) else {
+            return;
+        };
+        let data_field_names: Vec<String> = event_spec
+            .params
+            .iter()
+            .filter(|p| p.location != stellar_xdr::ScSpecEventParamLocationV0::TopicList)
+            .filter_map(|p| p.name.to_utf8_string().ok())
+            .collect();
+        let single_value = matches!(
+            event_spec.data_format,
+            stellar_xdr::ScSpecEventDataFormat::SingleValue
+        );
 
-                if data_field_names.len() == elements.len() {
-                    let struct_fields: Vec<(String, SorobanExpr)> = data_field_names
+        if single_value {
+            // `data_format = "single-value"`: the data is the one data field's
+            // value itself, or `()` when the event has none.
+            let fields = match (data_field_names.as_slice(), data.as_ref()) {
+                ([], SorobanExpr::Void) => Some(vec![]),
+                ([name], value) if !matches!(value, SorobanExpr::Void) => {
+                    // A tuple field is encoded as a vec: rebuild the tuple, and
+                    // take a `vec![..]` as-is only for a `Vec` field.
+                    let field_type = event_spec
+                        .params
                         .iter()
-                        .zip(elements.iter())
-                        .map(|(name, val)| (name.clone(), val.clone()))
-                        .collect();
-                    **data = SorobanExpr::StructConstruct {
-                        type_name: struct_name.clone(),
-                        fields: struct_fields,
-                    };
+                        .find(|p| p.name.to_utf8_string().ok().as_deref() == Some(name))
+                        .map(|p| &p.type_);
+                    match (value, field_type) {
+                        (SorobanExpr::VecConstruct(items), Some(ScSpecTypeDef::Tuple(t)))
+                            if t.value_types.len() == items.len() =>
+                        {
+                            Some(vec![(
+                                name.clone(),
+                                SorobanExpr::TupleConstruct(items.clone()),
+                            )])
+                        }
+                        (SorobanExpr::TupleConstruct(items), Some(ScSpecTypeDef::Tuple(t)))
+                            if t.value_types.len() == items.len() =>
+                        {
+                            Some(vec![(name.clone(), value.clone())])
+                        }
+                        (SorobanExpr::VecConstruct(_), Some(ScSpecTypeDef::Vec(_))) => {
+                            Some(vec![(name.clone(), value.clone())])
+                        }
+                        (SorobanExpr::VecConstruct(_) | SorobanExpr::TupleConstruct(_), _) => None,
+                        (_, Some(_)) => Some(vec![(name.clone(), value.clone())]),
+                        (_, None) => None,
+                    }
                 }
+                _ => None,
+            };
+            let Some(fields) = fields else {
+                return;
+            };
+            cov_mark::hit!(single_value_event_recovered);
+            **data = SorobanExpr::StructConstruct {
+                type_name: struct_name.clone(),
+                fields,
+            };
+        } else if let SorobanExpr::VecConstruct(elements) = data.as_ref() {
+            // Convert VecConstruct data to StructConstruct using event spec field names.
+            // Events with multiple data fields are encoded as Vecs at the WASM level
+            // (via vec_new_from_linear_memory), not as maps/structs.
+            if data_field_names.len() == elements.len() {
+                let struct_fields: Vec<(String, SorobanExpr)> = data_field_names
+                    .iter()
+                    .zip(elements.iter())
+                    .map(|(name, val)| (name.clone(), val.clone()))
+                    .collect();
+                **data = SorobanExpr::StructConstruct {
+                    type_name: struct_name.clone(),
+                    fields: struct_fields,
+                };
+            }
+        } else if let SorobanExpr::StructConstruct { fields, .. } = data.as_ref() {
+            // A map built from the data fields' names: it must name exactly the
+            // event's data fields (the struct lookup matched on names alone, and
+            // two events can share them).
+            let mut have: Vec<&String> = fields.iter().map(|(n, _)| n).collect();
+            let mut want: Vec<&String> = data_field_names.iter().collect();
+            have.sort();
+            want.sort();
+            if have != want {
+                return;
             }
         }
 
@@ -9681,6 +9749,163 @@ fn collect_param_names_from_expr(
 mod tests {
     use super::*;
     use stellar_xdr::ScSpecTypeDef;
+
+    /// A single-value event registry: `Pair { #[topic] from: Address, pair:
+    /// (u32, u32) }` (or a `Vec<u32>` field), plus `Changed { from }` that
+    /// publishes under the prefix `actual`.
+    fn single_value_events(field: ScSpecTypeDef) -> TypeRegistry {
+        use stellar_xdr::{
+            ScSpecEventDataFormat, ScSpecEventParamLocationV0, ScSpecEventParamV0, ScSpecEventV0,
+        };
+        let param = |name: &str, type_: ScSpecTypeDef, location| ScSpecEventParamV0 {
+            doc: "".try_into().unwrap(),
+            name: name.try_into().unwrap(),
+            type_,
+            location,
+        };
+        let event = |name: &str, prefix: &str, params: Vec<ScSpecEventParamV0>| ScSpecEventV0 {
+            doc: "".try_into().unwrap(),
+            lib: "".try_into().unwrap(),
+            name: name.try_into().unwrap(),
+            prefix_topics: vec![prefix.try_into().unwrap()].try_into().unwrap(),
+            params: params.try_into().unwrap(),
+            data_format: ScSpecEventDataFormat::SingleValue,
+        };
+        let mut registry = TypeRegistry {
+            functions: Default::default(),
+            structs: Default::default(),
+            unions: Default::default(),
+            enums: Default::default(),
+            error_enums: Default::default(),
+            events: Default::default(),
+            meta: Vec::new(),
+            spec_entries: Vec::new(),
+        };
+        registry.events.insert(
+            "Pair".into(),
+            event(
+                "Pair",
+                "pair",
+                vec![
+                    param(
+                        "from",
+                        ScSpecTypeDef::Address,
+                        ScSpecEventParamLocationV0::TopicList,
+                    ),
+                    param("pair", field, ScSpecEventParamLocationV0::Data),
+                ],
+            ),
+        );
+        registry.events.insert(
+            "Changed".into(),
+            event(
+                "Changed",
+                "actual",
+                vec![param(
+                    "from",
+                    ScSpecTypeDef::Address,
+                    ScSpecEventParamLocationV0::TopicList,
+                )],
+            ),
+        );
+        registry
+    }
+
+    fn publish(symbol: &str, data: SorobanExpr) -> SorobanExpr {
+        SorobanExpr::PublishEvent {
+            event_name: None,
+            topics: vec![SorobanExpr::VecConstruct(vec![
+                SorobanExpr::SymbolLiteral(symbol.into()),
+                SorobanExpr::Param("from".into()),
+            ])],
+            data: Box::new(data),
+        }
+    }
+
+    /// A single-value event's tuple field is published as a vec: it is read
+    /// back as the tuple, and a vec for a field that is neither stays raw.
+    #[test]
+    fn single_value_event_rebuilds_a_tuple_field() {
+        use stellar_xdr::{ScSpecTypeTuple, ScSpecTypeVec};
+        let pair = || {
+            SorobanExpr::VecConstruct(vec![
+                SorobanExpr::Param("a".into()),
+                SorobanExpr::Param("b".into()),
+            ])
+        };
+        let tuple = ScSpecTypeDef::Tuple(Box::new(ScSpecTypeTuple {
+            value_types: vec![ScSpecTypeDef::U32, ScSpecTypeDef::U32]
+                .try_into()
+                .unwrap(),
+        }));
+        let mut e = publish("pair", pair());
+        try_recover_event_expr(&mut e, &single_value_events(tuple), &[]);
+        let SorobanExpr::PublishEvent {
+            event_name, data, ..
+        } = &e
+        else {
+            unreachable!()
+        };
+        assert_eq!(event_name.as_deref(), Some("Pair"));
+        let SorobanExpr::StructConstruct { fields, .. } = data.as_ref() else {
+            panic!("{data:?}")
+        };
+        assert!(
+            matches!(&fields[1], (n, SorobanExpr::TupleConstruct(items)) if n == "pair" && items.len() == 2),
+            "{fields:?}"
+        );
+
+        let vec_field = ScSpecTypeDef::Vec(Box::new(ScSpecTypeVec {
+            element_type: Box::new(ScSpecTypeDef::U32),
+        }));
+        let mut e = publish("pair", pair());
+        try_recover_event_expr(&mut e, &single_value_events(vec_field), &[]);
+        assert!(matches!(
+            &e,
+            SorobanExpr::PublishEvent {
+                event_name: Some(_),
+                ..
+            }
+        ));
+
+        let mut e = publish("pair", pair());
+        try_recover_event_expr(&mut e, &single_value_events(ScSpecTypeDef::U64), &[]);
+        assert!(
+            matches!(
+                &e,
+                SorobanExpr::PublishEvent {
+                    event_name: None,
+                    ..
+                }
+            ),
+            "{e:?}"
+        );
+    }
+
+    /// An event that declares a prefix is not matched by its bare name: a
+    /// publish under `changed` is not `Changed` (which publishes under
+    /// `actual`).
+    #[test]
+    fn an_event_with_a_prefix_is_not_matched_by_its_name() {
+        let mut e = publish("changed", SorobanExpr::Void);
+        try_recover_event_expr(&mut e, &single_value_events(ScSpecTypeDef::U64), &[]);
+        assert!(
+            matches!(
+                &e,
+                SorobanExpr::PublishEvent {
+                    event_name: None,
+                    ..
+                }
+            ),
+            "{e:?}"
+        );
+        let mut e = publish("actual", SorobanExpr::Void);
+        try_recover_event_expr(&mut e, &single_value_events(ScSpecTypeDef::U64), &[]);
+        assert!(
+            matches!(&e, SorobanExpr::PublishEvent { event_name: Some(n), .. } if n == "Changed"),
+            "{e:?}"
+        );
+    }
 
     #[test]
     fn convert_vec_to_tuple_return_handles_return_before_trailing_stmt() {
