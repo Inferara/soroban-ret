@@ -9403,6 +9403,81 @@ impl<'a> LiftContext<'a> {
         false
     }
 
+    /// A `block` whose tested branch was taken as always passing (a `Val`
+    /// tag check) and whose rest ends in the function's own `return`: at
+    /// depth 0 that `return` emits no statement, so the body, spliced in
+    /// place, runs on into whatever follows the block. phoenix's
+    /// `accept_admin` is `if has(p_admin) { block { decode; ..; return
+    /// Ok(new_admin) } unreachable } fail(NoAdminChangeInPlace)`: the success
+    /// path ran on into the error and returned it. Make the `return`
+    /// explicit, with the value on the stack (a hole when it is not known),
+    /// when every branch out of the rest goes to a label that traps, so no
+    /// path that leaves it runs on (issue #80).
+    fn make_block_return_explicit(
+        &self,
+        body: &[super::structurize::StructuredBlock],
+        stmts: &mut Vec<SorobanStmt>,
+    ) {
+        use super::structurize::StructuredBlock as SB;
+        // Only a `Result`: its `Ok` value renders as returned. An `Option`'s
+        // encoding (a `select` over `Void`) is read at the function's end.
+        if self.inline_depth != 0
+            || self.exact_function
+            || !matches!(self.return_type, Some(ScSpecTypeDef::Result(_)))
+            || !matches!(
+                body.last(),
+                Some(SB::Instruction(crate::wasm::ir::WasmInstr::Return))
+            )
+            || stmts.last().is_some_and(is_terminator_stmt)
+        {
+            return;
+        }
+        let traps_out = ARM_TRAP_LABELS.with(|t| {
+            t.borrow()
+                .get(&(body.as_ptr() as usize))
+                .is_some_and(|labels| {
+                    labels.first() == Some(&true) && !leaves_arm_but_to_trap(body, 0, labels)
+                })
+        });
+        if !traps_out {
+            return;
+        }
+        let Some(top) = self.stack.last() else {
+            return;
+        };
+        if stack_val_contains_unknown(top) {
+            return;
+        }
+        let value = narrow_to_bool(
+            host_get_unwrapped(stack_val_to_expr(
+                top,
+                self.params,
+                self.registry,
+                Some(&self.frame_slots.borrow()),
+            )),
+            self.return_type,
+        );
+        if matches!(value, SorobanExpr::Void | SorobanExpr::Select { .. })
+            || expr_contains_unknown(&value)
+        {
+            return;
+        }
+        cov_mark::hit!(block_return_made_explicit);
+        // As `make_arm_return_explicit`: a call whose statement is the
+        // block's last is taken back and runs in the `return`, once; any
+        // other returned call reads the call that ran earlier, and is
+        // recorded so the return is not read as a second call (Greptile P1
+        // on PR #172).
+        if matches!(top, StackVal::HostCallResult(_))
+            && matches!(stmts.last(), Some(SorobanStmt::Expr(e)) if *e == value)
+        {
+            stmts.pop();
+        } else {
+            ARM_STACK_RETURNS.with(|m| m.borrow_mut().push(value.clone()));
+        }
+        stmts.push(SorobanStmt::Return(Some(value)));
+    }
+
     /// `eqz(l1 | l2 | …)` where the OR-ed leaves are exactly the `(lo, hi)`
     /// limbs of one or more `i128`s: every one of those values is zero
     /// (issue #74 — the liquidity pool's `reserve_a == 0 && reserve_b == 0`,
@@ -10287,11 +10362,12 @@ impl<'a> LiftContext<'a> {
                             // Filter Return(None)+Panic pairs when the outer
                             // block has a guard error path — these are block-exit
                             // artifacts that would become function-level terminators.
-                            let then_stmts = if is_guard_error_path(&blocks[i + 1..]) {
+                            let mut then_stmts = if is_guard_error_path(&blocks[i + 1..]) {
                                 strip_return_panic_pairs_in_guard(then_stmts)
                             } else {
                                 then_stmts
                             };
+                            self.make_block_return_explicit(body, &mut then_stmts);
                             self.stmts.extend(then_stmts);
                         } else if is_guard_error_path(&blocks[i + 1..])
                             // `block { br_if c; ..; return }; panic!("msg")`
@@ -14250,10 +14326,11 @@ impl<'a> LiftContext<'a> {
             tail_ctx.guard_block_depth += 1;
             tail_ctx.lift_structured(tail);
             let tail_stmts = strip_return_panic_pairs_in_guard(tail_ctx.stmts);
-            let tail_stmts = strip_nonfinal_void_returns(tail_stmts);
+            let mut tail_stmts = strip_nonfinal_void_returns(tail_stmts);
             self.stack = tail_ctx.stack;
             self.locals = tail_ctx.locals;
             self.memory_stores = tail_ctx.memory_stores;
+            self.make_block_return_explicit(body, &mut tail_stmts);
             self.stmts.extend(tail_stmts);
             self.found_host_calls |= tail_ctx.found_host_calls;
         }
@@ -18477,6 +18554,16 @@ fn arm_trap_labels(
         match b {
             SB::Block { body, .. } => {
                 enclosing.push(traps_after);
+                // A block's body, read like an arm: its label 0 is its own
+                // end (see `make_block_return_explicit`).
+                if !body.is_empty() {
+                    let labels: Vec<bool> = enclosing
+                        .iter()
+                        .rev()
+                        .map(|l| *l != LabelEnd::Runs)
+                        .collect();
+                    out.insert(body.as_ptr() as usize, labels);
+                }
                 arm_trap_labels(body, enclosing, out, guards);
                 enclosing.pop();
             }

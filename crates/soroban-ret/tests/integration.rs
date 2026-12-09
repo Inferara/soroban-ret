@@ -5145,3 +5145,23 @@ fn a_word_copy_carries_both_packed_fields() {
         "{set}"
     );
 }
+
+#[test]
+fn a_block_ending_in_the_function_return_ends_the_success_path() {
+    // Issue #80: phoenix's `accept_admin` is `if has(p_admin) { block {
+    // decode; checks; writes; return Ok(new_admin) } unreachable }
+    // fail(NoAdminChangeInPlace)`. The block's `return` emitted nothing at
+    // the top level, so the success path ran on into the error and the
+    // function returned `Err(NoAdminChangeInPlace)` after accepting.
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/phoenix-amm-CCLZRD4E.wasm");
+    let source = decompile(wasm).expect("decompilation failed");
+    let start = source.find("pub fn accept_admin").expect("accept_admin");
+    let body = &source[start..];
+    let body = &body[..body[1..].find("    pub fn ").map_or(body.len(), |e| e + 1)];
+    let ok = body.find("return Ok(p_admin.new_admin);");
+    let err = body.find("Err(ContractError::NoAdminChangeInPlace)");
+    assert!(
+        matches!((ok, err), (Some(o), Some(e)) if o < e),
+        "the accepted change must return Ok before the no-change error:\n{body}"
+    );
+}

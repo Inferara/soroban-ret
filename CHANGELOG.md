@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a success path that returns from inside a block no longer runs on into the error after it (issue #80)
+
+- phoenix's `accept_admin` decodes the pending change, checks it, writes
+  the new admin and returns `Ok(new_admin)` from inside a block, with the
+  "no change in place" error after it. That `return` emitted nothing, so
+  the accepted change fell through and the function returned
+  `Err(NoAdminChangeInPlace)`. It now returns `Ok(p_admin.new_admin)`.
+  Only for a `Result` function, a known value, and a block every branch
+  out of which goes to a trap.
+
 ### Fixed — SDK 30 builds keep their `checked_add` and `panic!` guards (issue #162)
 
 - soroban-sdk 30 tests `checked_add`'s overflow as `sum >= b` and branches

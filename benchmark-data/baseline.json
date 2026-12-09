@@ -185,12 +185,12 @@
     {
       "file": "phoenix-amm-CCLZRD4E.wasm",
       "entity": "Phoenix AMM",
-      "restoration_pct": 88.5,
+      "restoration_pct": 89.1,
       "spec_functions": 12,
       "fn_clean": 5,
       "fn_partial": 7,
       "fn_logic_lost": 0,
-      "artifacts_total": 40,
+      "artifacts_total": 39,
       "wasm_size": 18492,
       "error": null
     },
