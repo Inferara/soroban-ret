@@ -2078,7 +2078,7 @@ dependencies = [
 
 [[package]]
 name = "soroban-ret"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "cov-mark",
  "insta",
@@ -2100,7 +2100,7 @@ dependencies = [
 
 [[package]]
 name = "soroban-ret-accuracy"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "clap",
  "dirs",
@@ -2115,7 +2115,7 @@ dependencies = [
 
 [[package]]
 name = "soroban-ret-bench"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "clap",
  "serde",
@@ -2125,7 +2125,7 @@ dependencies = [
 
 [[package]]
 name = "soroban-ret-cli"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -2138,7 +2138,7 @@ dependencies = [
 
 [[package]]
 name = "soroban-ret-equiv"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "serde_json",
  "soroban-ret",
