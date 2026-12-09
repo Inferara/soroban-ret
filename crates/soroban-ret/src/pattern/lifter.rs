@@ -25119,10 +25119,35 @@ fn trace_decode_field_offsets(
                         // A decode call's out-parameter: a tag word, then the
                         // value (two words for a 128-bit one). The tag says
                         // whether the decode failed; it is not the value.
-                        for o in &frames {
-                            w.mem.insert(*o, D::Other);
-                            w.mem.insert(o + 8, written);
-                            w.mem.insert(o + 16, written);
+                        // Only the words the callee is seen to store are
+                        // marked, so a live neighbour keeps its identity
+                        // (Greptile P1 on PR #168); where its stores can't be
+                        // read, the words it may write are unknown.
+                        let callee = module.get_function(*idx);
+                        for (ai, a) in args.iter().enumerate() {
+                            let (D::Frame(o) | D::ValFrame(o)) = *a else {
+                                continue;
+                            };
+                            let stores = callee
+                                .and_then(|f| pointer_param_store_offsets(module, f, ai as u32));
+                            match stores {
+                                Some(offs) => {
+                                    for (off, width) in offs {
+                                        let v = if off != 0 && width == 8 {
+                                            written
+                                        } else {
+                                            D::Other
+                                        };
+                                        w.mem.insert(o + off, v);
+                                    }
+                                }
+                                None => {
+                                    for k in 0..3 {
+                                        w.mem.insert(o + 8 * k, D::Other);
+                                    }
+                                    cov_mark::hit!(decode_trace_unread_callee_stores);
+                                }
+                            }
                         }
                         written
                     };
@@ -27140,6 +27165,62 @@ fn packed_limbs_proven(
             Limb::Error => true,
         }
     })
+}
+
+/// `(offset, width)` of every store `func` makes through its pointer
+/// parameter `param` (`local.get param [; i32.const k ; i32.add]`), or
+/// `None` when that can't be read off its body: the parameter is written,
+/// handed to a call (the callee could store through it), or a store's
+/// address is not resolved.
+fn pointer_param_store_offsets(
+    module: &WasmModule,
+    func: &crate::wasm::ir::WasmFunction,
+    param: u32,
+) -> Option<Vec<(i32, i32)>> {
+    use crate::wasm::ir::WasmInstr as W;
+    let body = &func.body;
+    let mut offs: Vec<(i32, i32)> = Vec::new();
+    for (pos, ins) in body.iter().enumerate() {
+        let (o, width) = match ins {
+            W::LocalSet(l) | W::LocalTee(l) if *l == param => return None,
+            W::Call(c) => {
+                let n = module.get_func_type(*c)?.params.len();
+                for d in 0..n {
+                    match operand_producer(module, body, pos, d).map(|j| &body[j]) {
+                        Some(W::LocalGet(l)) if *l == param => return None,
+                        Some(W::I32Add | W::LocalTee(_))
+                            if address_operand(module, body, pos, d)
+                                .is_none_or(|(l, _)| l == param) =>
+                        {
+                            return None;
+                        }
+                        None => return None,
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+            W::CallIndirect(_) => return None,
+            W::I64Store(o) => (*o, 8),
+            W::I32Store(o) | W::I64Store32(o) => (*o, 4),
+            W::I32Store16(o) | W::I64Store16(o) => (*o, 2),
+            W::I32Store8(o) | W::I64Store8(o) => (*o, 1),
+            _ => continue,
+        };
+        let Some((local, k)) = address_operand(module, body, pos, 1) else {
+            // A store through an address not read: it could be this pointer.
+            return None;
+        };
+        if local != param {
+            continue;
+        }
+        let off = k.checked_add(i32::try_from(o).ok()?)?;
+        if !offs.contains(&(off, width)) {
+            offs.push((off, width));
+        }
+    }
+    offs.sort_unstable();
+    Some(offs)
 }
 
 /// The effective offset from the helper's out pointer (local 0) of every
@@ -39174,6 +39255,42 @@ mod tests {
         assert_eq!(
             result_bindings_defined_in(&stmts, &[StackVal::I64(0)]),
             (vec![], false)
+        );
+    }
+
+    /// A `u64` decoder writes its tag and value words and nothing past them,
+    /// so the word after the value keeps its identity; a decoder that hands
+    /// its out pointer to another call, or writes it, can't be read (Greptile
+    /// P1 on PR #168).
+    #[test]
+    fn pointer_param_store_offsets_reads_only_what_is_stored() {
+        let wasm = wat::parse_str(
+            r#"(module
+                (func $sink (param i32))
+                (func $u64 (param i32 i64)
+                    local.get 0 i64.const 0 i64.store
+                    local.get 0 local.get 1 i64.store offset=8)
+                (func $handed_on (param i32 i64)
+                    local.get 0 i64.const 0 i64.store
+                    local.get 0 i32.const 8 i32.add call $sink)
+                (func $rewritten (param i32 i64)
+                    local.get 0 i32.const 8 i32.add local.set 0
+                    local.get 0 local.get 1 i64.store)
+            )"#,
+        )
+        .expect("wat parses");
+        let m = WasmModule::parse(&wasm).expect("module parses");
+        assert_eq!(
+            pointer_param_store_offsets(&m, m.get_function(1).unwrap(), 0),
+            Some(vec![(0, 8), (8, 8)])
+        );
+        assert_eq!(
+            pointer_param_store_offsets(&m, m.get_function(2).unwrap(), 0),
+            None
+        );
+        assert_eq!(
+            pointer_param_store_offsets(&m, m.get_function(3).unwrap(), 0),
+            None
         );
     }
 
