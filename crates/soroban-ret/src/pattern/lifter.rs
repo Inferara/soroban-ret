@@ -24861,9 +24861,15 @@ fn trace_decode_field_offsets(
     use crate::wasm::ir::{BlockType, WasmInstr as I};
     use DecodeSym as D;
 
-    let field_of = |a: D, b: D| match (a, b) {
-        (D::Field(i), D::Const(_)) | (D::Const(_), D::Field(i)) => D::Field(i),
-        (D::Field(i), D::Field(j)) if i == j => D::Field(i),
+    // A field keeps its identity only through the SDK's decode of it: a
+    // shift right by a constant (`>> 32` for a `u32`/`i32`, `>> 8` for a
+    // small `u64`/`i64`), or a wrap or extend. Any other arithmetic on it
+    // computes a new value, which is not the field (Greptile P1 on PR #168:
+    // a helper that doubles a field read back as the field).
+    let decoded_field = |instr: &I, a: D, b: D| match (instr, a, b) {
+        (I::I64ShrS | I::I64ShrU | I::I32ShrS | I::I32ShrU, D::Field(i), D::Const(_)) => {
+            D::Field(i)
+        }
         _ => D::Other,
     };
     // Each block opener's matching `end` (and an `if`'s `else`).
@@ -24956,7 +24962,7 @@ fn trace_decode_field_offsets(
                         }
                         (D::Const(c), D::Frame(o)) if add => D::Frame(o + c as i32),
                         (D::Out(o), D::Const(c)) if add => D::Out(o + c as i32),
-                        (a, b) => field_of(a, b),
+                        _ => D::Other,
                     });
                 }
                 I::I32Mul
@@ -24989,7 +24995,7 @@ fn trace_decode_field_offsets(
                         (_, D::Const(x), D::Const(y)) => const_op(instr, x, y),
                         (I::I64Shl, D::WideFrame(o), D::Const(32)) => D::ValFrame(o),
                         (I::I64Or, D::ValFrame(o), D::Const(4)) => D::ValFrame(o),
-                        (_, a, b) => field_of(a, b),
+                        (_, a, b) => decoded_field(instr, a, b),
                     });
                 }
                 // A compare of a field is a check on it (its tag, its range), and
@@ -39321,6 +39327,36 @@ mod tests {
     /// so the word after the value keeps its identity; a decoder that hands
     /// its out pointer to another call, or writes it, can't be read (Greptile
     /// P1 on PR #168).
+    /// A decode wrapper's field keeps its identity only through the SDK's
+    /// decode (`>> 32`): a field the wrapper doubles is a new value, and its
+    /// offset is unproven (Greptile P1 on PR #168).
+    #[test]
+    fn trace_decode_field_offsets_drops_a_computed_field() {
+        let keys: u64 = 1_048_576;
+        let wat = format!(
+            r#"(module
+                (import "m" "a" (func $unpack (param i64 i64 i64 i64) (result i64)))
+                (global $sp (mut i32) (i32.const 4096))
+                (func $wrap (param i32 i64) (local i32)
+                    global.get $sp i32.const 32 i32.sub local.set 2
+                    local.get 1
+                    i64.const {keys_val}
+                    local.get 2 i64.extend_i32_u i64.const 32 i64.shl i64.const 4 i64.or
+                    i64.const {len_val}
+                    call $unpack drop
+                    local.get 0 local.get 2 i64.load i64.const 32 i64.shr_u i64.store offset=8
+                    local.get 0 local.get 2 i64.load offset=8 i64.const 1 i64.shl i64.store offset=16)
+            )"#,
+            keys_val = (keys << 32) | 4,
+            len_val = (2u64 << 32) | 4,
+        );
+        let wasm = wat::parse_str(&wat).expect("wat parses");
+        let m = WasmModule::parse(&wasm).expect("module parses");
+        let f = m.get_function(1).expect("wrapper");
+        let layout = trace_decode_field_offsets(&m, f, keys as u32, 2).expect("traced");
+        assert_eq!(layout.offsets, vec![Some(8), None]);
+    }
+
     #[test]
     fn pointer_param_store_offsets_reads_only_what_is_stored() {
         let wasm = wat::parse_str(
