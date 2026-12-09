@@ -4927,6 +4927,40 @@ fn a_decoded_struct_field_is_read_where_the_decoder_stored_it() {
     );
 }
 
+/// rs-soroban-sdk v30.0.0's own test contracts built with `stellar contract
+/// build` (issue #162). SDK 30 tests `checked_add`'s overflow as `sum >= b`
+/// and branches over the error arm, so `safe_add` read as `Ok(a + b)`, which
+/// traps where the contract returns `Err(Overflow)`. The CLI strips panic
+/// messages, so `panic!("unexpected")` is a call to a handler that is only
+/// `unreachable`, and `fuzz`'s guard was dropped.
+#[test]
+fn sdk30_upstream_builds_keep_their_guards() {
+    cov_mark::check!(bare_panic_handler_guard);
+    let add = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30/test_add_u64.wasm"
+    ))
+    .expect("add_u64 should decompile");
+    let add = squashed(&add);
+    assert!(
+        add.contains("a.checked_add(b).ok_or(Error::Overflow)"),
+        "{add}"
+    );
+    assert!(
+        add.contains("a.checked_add(b).ok_or(MyError::Overflow)"),
+        "{add}"
+    );
+    assert!(!add.contains("Ok(a + b)"), "{add}");
+
+    let fuzz = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30/test_fuzz.wasm"
+    ))
+    .expect("fuzz should decompile");
+    assert!(
+        squashed(&fuzz).contains("pub fn run(a: U256, b: U256) { if a < b { panic!(); } }"),
+        "{fuzz}"
+    );
+}
+
 /// An inlined helper's join is walked one path after the other, so a flag
 /// the helper sets to `0` on one path and `1` on the other read as whichever
 /// path was walked last (issue #80). fxdao-oracle's `Option<CoreData>`

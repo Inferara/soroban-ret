@@ -32013,6 +32013,18 @@ fn is_message_panic_seq(module: &WasmModule, seq: &[super::structurize::Structur
         Some((SB::Instruction(WI::Unreachable) | SB::SafetyNetUnreachable, rest)) => rest,
         _ => seq,
     };
+    // A build that strips panic messages (`stellar contract build`) calls a
+    // panic handler that takes nothing and is only the trap: every panic of
+    // the contract's own code goes through it, and the SDK's argument
+    // checks trap in place (issue #162: `if a < b { panic!("..") }` in the
+    // SDK's fuzz test lost its guard).
+    if let [SB::Instruction(WI::Call(f))] = seq {
+        let bare = is_bare_panic_handler(module, *f);
+        if bare {
+            cov_mark::hit!(bare_panic_handler_guard);
+        }
+        return bare;
+    }
     let [
         SB::Instruction(WI::I32Const(msg)),
         SB::Instruction(WI::I32Const(len)),
@@ -32030,6 +32042,26 @@ fn is_message_panic_seq(module: &WasmModule, seq: &[super::structurize::Structur
             .read_string(*msg as u32, len >> 1)
             .is_some_and(|m| !m.trim().is_empty())
         && never_returns(module, *f, 4)
+}
+
+/// The function at `idx` takes and returns nothing, and its body is only
+/// `unreachable`: a panic handler with the message stripped.
+fn is_bare_panic_handler(module: &WasmModule, idx: u32) -> bool {
+    use crate::wasm::ir::WasmInstr;
+    let Some(func) = module.get_function(idx) else {
+        return false;
+    };
+    module
+        .get_func_type(idx)
+        .is_some_and(|t| t.params.is_empty() && t.results.is_empty())
+        && matches!(
+            func.body
+                .iter()
+                .filter(|i| !matches!(i, WasmInstr::End))
+                .collect::<Vec<_>>()
+                .as_slice(),
+            [WasmInstr::Unreachable]
+        )
 }
 
 /// The function at `idx` cannot return: its body has no branch, block or
@@ -35605,17 +35637,21 @@ fn find_checked_error_code(body: &[crate::wasm::ir::WasmInstr]) -> Option<u32> {
     found
 }
 
-/// True if the body contains the width-appropriate unsigned-`<` the SDK emits for
-/// an overflow/underflow guard.
+/// True if the body contains the width-appropriate unsigned compare the SDK
+/// emits for an overflow/underflow guard: `<` testing for the overflow
+/// (SDK 26: `sum < a` branches to the error), or `>=` testing for its
+/// absence (SDK 30: `sum >= b` branches over the error arm; issue #162).
 fn has_unsigned_lt(body: &[crate::wasm::ir::WasmInstr], width: u32) -> bool {
+    body.iter().any(|i| is_unsigned_guard(i, width))
+}
+
+fn is_unsigned_guard(i: &crate::wasm::ir::WasmInstr, width: u32) -> bool {
     use crate::wasm::ir::WasmInstr;
-    body.iter().any(|i| {
-        if width == 64 {
-            matches!(i, WasmInstr::I64LtU)
-        } else {
-            matches!(i, WasmInstr::I32LtU)
-        }
-    })
+    if width == 64 {
+        matches!(i, WasmInstr::I64LtU | WasmInstr::I64GeU)
+    } else {
+        matches!(i, WasmInstr::I32LtU | WasmInstr::I32GeU)
+    }
 }
 
 /// Contract-error expression for a recovered `.ok_or(..)`, rendered to match the
@@ -35717,13 +35753,8 @@ fn recover_checked_arith_from_body(
             matches!(o, WasmInstr::I32Add)
         }
     };
-    let is_lt = |o: &WasmInstr| {
-        if width == 64 {
-            matches!(o, WasmInstr::I64LtU)
-        } else {
-            matches!(o, WasmInstr::I32LtU)
-        }
-    };
+    // `a < b` borrows; `a >= b` does not (the SDK 30 layout, issue #162).
+    let is_lt = |o: &WasmInstr| is_unsigned_guard(o, width);
 
     // Subtraction: read operands + order from the bytecode (non-commutative).
     if let Some((i, j)) = body.windows(3).find_map(|w| match w {

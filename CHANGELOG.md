@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — SDK 30 builds keep their `checked_add` and `panic!` guards (issue #162)
+
+- soroban-sdk 30 tests `checked_add`'s overflow as `sum >= b` and branches
+  over the error arm, where SDK 26 set the error first and tested
+  `sum < a`. The recognizer took only the second shape, so `safe_add` read
+  as `Ok(a + b)`, which traps where the contract returns `Err(Overflow)`.
+  Both shapes now give `a.checked_add(b).ok_or(Error::Overflow)`.
+- `stellar contract build` strips panic messages: `panic!("..")` is a call
+  to a handler that takes nothing and is only `unreachable`. A branch to
+  that call is the contract's own panic, so `if a < b { panic!() }` keeps
+  its guard (it decompiled to an empty body).
+- `tests/fixtures/sdk30/` gains rs-soroban-sdk v30.0.0's `test_add_u64` and
+  `test_fuzz` built through the CLI. Corpus output is unchanged.
+
 ### Fixed — a decoded struct's fields are read where its decoder stored them (issue #80)
 
 - A contract-type struct decoded from a `Val` was read as if field `i` sat
