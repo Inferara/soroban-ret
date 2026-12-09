@@ -39323,10 +39323,6 @@ mod tests {
         );
     }
 
-    /// A `u64` decoder writes its tag and value words and nothing past them,
-    /// so the word after the value keeps its identity; a decoder that hands
-    /// its out pointer to another call, or writes it, can't be read (Greptile
-    /// P1 on PR #168).
     /// A decode wrapper's field keeps its identity only through the SDK's
     /// decode (`>> 32`): a field the wrapper doubles is a new value, and its
     /// offset is unproven (Greptile P1 on PR #168).
@@ -39357,6 +39353,10 @@ mod tests {
         assert_eq!(layout.offsets, vec![Some(8), None]);
     }
 
+    /// A `u64` decoder writes its tag and value words and nothing past them,
+    /// so the word after the value keeps its identity; a decoder that hands
+    /// its out pointer to another call, or writes it, can't be read (Greptile
+    /// P1 on PR #168).
     #[test]
     fn pointer_param_store_offsets_reads_only_what_is_stored() {
         let wasm = wat::parse_str(
