@@ -60,7 +60,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use soroban_sdk::xdr::ScVal;
-use stellar_xdr::curr::ScSpecTypeDef;
+use stellar_xdr::ScSpecTypeDef;
 
 mod args;
 mod state;
@@ -391,8 +391,16 @@ fn fn_seed(fn_name: &str) -> u64 {
 ///
 /// Mirrors `scripts/check-compilable.sh` but `cargo build`s (not `check`s) for
 /// `wasm32v1-none` so a real artifact is produced. The verify crate lives in
-/// `$HOME/.cache/soroban-ret-equiv-verify` so the heavy `soroban-sdk` build is
-/// cached across runs; only the tiny `lib.rs` recompiles each call.
+/// `$HOME/.cache/soroban-ret-equiv-verify-sdk<major>` so the heavy `soroban-sdk`
+/// build is cached across runs; only the tiny `lib.rs` recompiles each call.
+/// The directory is named after the SDK pin, so a checkout on another pin never
+/// rewrites this one's `Cargo.toml` under it.
+///
+/// soroban-sdk 30's build script refuses a wasm build that `stellar contract
+/// build` did not start: it reads the CLI's version from `STELLAR_CLI_VERSION`.
+/// The CLI's part of a build is shaking and renaming the spec, which the host
+/// never reads, so the recompile sets the variable to the SDK's own version and
+/// builds with cargo.
 ///
 /// NOTE: the cache dir is shared to preserve that dependency-build cache, so
 /// callers must recompile **sequentially**. The sole caller is the single
@@ -424,13 +432,14 @@ pub fn recompile_to_wasm(source: &str) -> Result<Vec<u8>, EquivError> {
 
     std::fs::write(
         dir.join("Cargo.toml"),
-        r#"[package]
+        format!(
+            r#"[package]
 name = "equiv-verify"
 version = "0.0.0"
 edition = "2021"
 
 [dependencies]
-soroban-sdk = "=26.0.1"
+soroban-sdk = "={VERIFY_SDK}"
 
 [lib]
 crate-type = ["cdylib"]
@@ -442,7 +451,8 @@ crate-type = ["cdylib"]
 overflow-checks = true
 
 [workspace]
-"#,
+"#
+        ),
     )
     .map_err(|e| EquivError::NotRecompilable(format!("write Cargo.toml: {e}")))?;
 
@@ -454,6 +464,7 @@ overflow-checks = true
         // Decompiled output legitimately carries warnings (unused vars/imports).
         // Clear any inherited `-D warnings` so they don't fail the recompile.
         .env_remove("RUSTFLAGS")
+        .env("STELLAR_CLI_VERSION", VERIFY_SDK)
         .args(["build", "--target", "wasm32v1-none", "--release", "--quiet"])
         .output()
         .map_err(|e| EquivError::NotRecompilable(format!("spawn cargo: {e}")))?;
@@ -474,8 +485,13 @@ fn cache_dir() -> PathBuf {
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".cache/soroban-ret-equiv-verify")
+    let major = VERIFY_SDK.split('.').next().unwrap_or(VERIFY_SDK);
+    PathBuf::from(home).join(format!(".cache/soroban-ret-equiv-verify-sdk{major}"))
 }
+
+/// The `soroban-sdk` the decompiled source is recompiled against: the version
+/// the generated code targets, and the one this crate's host comes from.
+pub const VERIFY_SDK: &str = "30.0.0";
 
 /// How many states beyond the freshly registered one are built per contract.
 const MAX_STATES: usize = 3;
@@ -842,7 +858,7 @@ fn describe(outcome: &Outcome, difference: Option<&EffectDifference>, original: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stellar_xdr::curr::{
+    use stellar_xdr::{
         ScSpecTypeBytesN, ScSpecTypeMap, ScSpecTypeOption, ScSpecTypeTuple, ScSpecTypeUdt,
         ScSpecTypeVec,
     };

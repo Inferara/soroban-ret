@@ -1,4 +1,4 @@
-use stellar_xdr::curr::ScSpecTypeDef;
+use stellar_xdr::ScSpecTypeDef;
 
 use super::soroban_ir::SorobanStmt;
 use crate::wasm::WasmType;

@@ -3,6 +3,7 @@ pub mod exports;
 pub mod imports;
 pub mod ir;
 pub mod parser;
+pub mod spec_markers;
 pub mod validate;
 
 pub use data::{DataSection, DataSegment};
