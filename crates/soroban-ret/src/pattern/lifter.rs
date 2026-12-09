@@ -12386,9 +12386,14 @@ impl<'a> LiftContext<'a> {
         let [W::Call(decode), moves @ .., W::Call(encode)] = rest else {
             return None;
         };
-        let decodes = self.helper_names_struct_keys(*decode, &names, false, 2);
-        let encodes = self.helper_names_struct_keys(*encode, &names, true, 2);
-        if !decodes || !encodes {
+        // The decoder is the one the wrapper runs on a parameter of type `T`
+        // (the SDK's `T::try_from_val`); the encoder is nothing but one
+        // `map_new_from_linear_memory` of `T`'s keys over the words it is
+        // handed.
+        let udt_name = udt.name.to_utf8_string().ok()?;
+        if !self.decodes_a_param_of(*decode, &udt_name)
+            || !self.is_struct_map_encoder(*encode, &names)
+        {
             return None;
         }
         // Between them: word moves within the frame and the trap branch.
@@ -12457,44 +12462,75 @@ impl<'a> LiftContext<'a> {
         })))
     }
 
-    /// Does the call tree under `func` (to `depth` levels) both name the field
-    /// keys `names` (a `(ptr, len)` slice array in the data section) and call
-    /// `map_new_from_linear_memory` (`new`) or `map_unpack_to_linear_memory`?
-    fn helper_names_struct_keys(&self, func: u32, names: &[String], new: bool, depth: u32) -> bool {
+    /// Is `decode` the helper this function's own code runs on a parameter
+    /// whose spec type is the struct `udt` (`local.get p ; call decode`)? The
+    /// wrapper decodes its parameters with the SDK's generated `TryFromVal`,
+    /// so that helper is `udt`'s decoder and nothing else.
+    fn decodes_a_param_of(&self, decode: u32, udt: &str) -> bool {
         use crate::wasm::ir::WasmInstr as W;
-        let want = if new {
-            "map_new_from_linear_memory"
-        } else {
-            "map_unpack_to_linear_memory"
-        };
-        let calls_map = |i: &W| {
-            matches!(i, W::Call(c) if self.wasm_module.imports.get_by_index(*c)
-                .is_some_and(|hf| hf.module == HostModule::Map && hf.name == want))
-        };
-        let names_keys = |i: &W| {
-            matches!(i, W::I32Const(k) if self.wasm_module.data_sections
-                .read_string_slice_array(*k as u32, names.len() as u32)
-                .is_some_and(|got| got == names))
-        };
-        self.call_tree_any(func, depth, &calls_map) && self.call_tree_any(func, depth, &names_keys)
-    }
-
-    /// Does an instruction of `func`, or of a function it calls (to `depth`
-    /// levels), satisfy `pred`?
-    fn call_tree_any(
-        &self,
-        func: u32,
-        depth: u32,
-        pred: &dyn Fn(&crate::wasm::ir::WasmInstr) -> bool,
-    ) -> bool {
-        use crate::wasm::ir::WasmInstr as W;
-        let Some(f) = self.wasm_module.get_function(func) else {
+        let Some(f) = self
+            .func_index
+            .and_then(|f| self.wasm_module.get_function(f))
+        else {
             return false;
         };
-        f.body.iter().any(|i| {
-            pred(i)
-                || (depth > 0 && matches!(i, W::Call(c) if self.call_tree_any(*c, depth - 1, pred)))
+        f.body.windows(2).any(|w| match w {
+            [W::LocalGet(p), W::Call(d)] if *d == decode => {
+                self.params.get(*p as usize).is_some_and(|fp| {
+                    matches!(&fp.type_def, ScSpecTypeDef::Udt(u)
+                        if u.name.to_utf8_string().ok().as_deref() == Some(udt))
+                })
+            }
+            _ => false,
         })
+    }
+
+    /// Is `encode`'s whole body `map_new_from_linear_memory(keys, ptr, n)`
+    /// with `keys` the struct's field names and `ptr` its one parameter, each
+    /// as a `U32Val`? It then encodes the `n` words it is pointed at under the
+    /// struct's keys, and does nothing else.
+    fn is_struct_map_encoder(&self, encode: u32, names: &[String]) -> bool {
+        use crate::wasm::ir::WasmInstr as W;
+        let Some(f) = self.wasm_module.get_function(encode) else {
+            return false;
+        };
+        let body = match f.body.as_slice() {
+            [b @ .., W::End] => b,
+            b => b,
+        };
+        let [
+            W::I32Const(keys),
+            W::I64ExtendI32U,
+            W::I64Const(32),
+            W::I64Shl,
+            W::I64Const(4),
+            W::I64Or,
+            W::LocalGet(0),
+            W::I64ExtendI32U,
+            W::I64Const(32),
+            W::I64Shl,
+            W::I64Const(4),
+            W::I64Or,
+            W::I64Const(len),
+            W::Call(map_new),
+        ] = body
+        else {
+            return false;
+        };
+        let n = names.len() as i64;
+        *len == (n << 32) | 4
+            && self
+                .wasm_module
+                .imports
+                .get_by_index(*map_new)
+                .is_some_and(|hf| {
+                    hf.module == HostModule::Map && hf.name == "map_new_from_linear_memory"
+                })
+            && self
+                .wasm_module
+                .data_sections
+                .read_string_slice_array(*keys as u32, names.len() as u32)
+                .is_some_and(|got| got == names)
     }
 
     /// Absorb the `#[contractimpl]` wrapper's decode of a `contracttype`
@@ -32225,7 +32261,8 @@ fn decode_failure_traps(module: &WasmModule, func: u32, decode: u32) -> bool {
 /// values (frame addresses, the decoded words, anything else) and must
 /// leave exactly the encoder's pointer on the stack, at which the struct's
 /// words sit in their decoded order. A load or store through any other
-/// pointer, or a write of `fp`, fails the proof.
+/// pointer, or a write of `fp`, fails the proof, and so does a branch
+/// taken on anything but `status == 1` (the failed decode, which traps).
 fn encodes_decoded_words(
     prefix: &[&crate::wasm::ir::WasmInstr],
     moves: &[&crate::wasm::ir::WasmInstr],
@@ -32237,6 +32274,10 @@ fn encodes_decoded_words(
         Addr(i32),
         Word(i32),
         Const(i64),
+        /// The decoder's status word (0 = `Ok`, 1 = `Err`).
+        Status,
+        /// `status == 1`: the decode failed.
+        Failed,
         Other,
     }
     let (fp, base) = match prefix {
@@ -32245,6 +32286,7 @@ fn encodes_decoded_words(
         _ => return false,
     };
     let mut mem: HashMap<i32, A> = HashMap::new();
+    mem.insert(base, A::Status);
     for j in 0..words as i32 {
         let at = base + 8 + 8 * j;
         mem.insert(at, A::Word(at));
@@ -32282,13 +32324,17 @@ fn encodes_decoded_words(
                 });
             }
             W::I64Eq => {
-                if stack.pop().is_none() || stack.pop().is_none() {
+                let (Some(b), Some(a)) = (stack.pop(), stack.pop()) else {
                     return false;
-                }
-                stack.push(A::Other);
+                };
+                stack.push(match (a, b) {
+                    (A::Status, A::Const(1)) | (A::Const(1), A::Status) => A::Failed,
+                    _ => A::Other,
+                });
             }
+            // The one branch is taken on a failed decode, and on nothing else.
             W::BrIf(_) => {
-                if stack.pop().is_none() {
+                if stack.pop() != Some(A::Failed) {
                     return false;
                 }
             }
@@ -38770,6 +38816,10 @@ mod tests {
         let mut changed = identity.clone();
         changed.extend([W::LocalGet(1), W::I64Const(7), W::I64Store(16)]);
         assert!(!run(&changed));
+        // The trap taken on a field's value, not on a failed decode.
+        let mut field_check = identity.clone();
+        field_check[1] = W::I64Load(16);
+        assert!(!run(&field_check));
     }
 
     #[test]

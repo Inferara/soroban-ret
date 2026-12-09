@@ -7359,9 +7359,15 @@ fn try_recover_event_expr(
                 fields,
             };
         } else if let SorobanExpr::VecConstruct(elements) = data.as_ref() {
-            // Convert VecConstruct data to StructConstruct using event spec field names.
-            // Events with multiple data fields are encoded as Vecs at the WASM level
-            // (via vec_new_from_linear_memory), not as maps/structs.
+            // A `vec`-format event publishes its data fields as a vec. A vec
+            // published under a map-format event's topics is not that event:
+            // naming it would re-encode the data as a map.
+            if !matches!(
+                event_spec.data_format,
+                stellar_xdr::ScSpecEventDataFormat::Vec
+            ) {
+                return;
+            }
             if data_field_names.len() == elements.len() {
                 let struct_fields: Vec<(String, SorobanExpr)> = data_field_names
                     .iter()
@@ -7374,9 +7380,15 @@ fn try_recover_event_expr(
                 };
             }
         } else if let SorobanExpr::StructConstruct { fields, .. } = data.as_ref() {
-            // A map built from the data fields' names: it must name exactly the
-            // event's data fields (the struct lookup matched on names alone, and
-            // two events can share them).
+            // A map built from the data fields' names, for a map-format event
+            // only: it must name exactly the event's data fields (the struct
+            // lookup matched on names alone, and two events can share them).
+            if !matches!(
+                event_spec.data_format,
+                stellar_xdr::ScSpecEventDataFormat::Map
+            ) {
+                return;
+            }
             let mut have: Vec<&String> = fields.iter().map(|(n, _)| n).collect();
             let mut want: Vec<&String> = data_field_names.iter().collect();
             have.sort();
@@ -9755,9 +9767,14 @@ mod tests {
     /// (u32, u32) }` (or a `Vec<u32>` field), plus `Changed { from }` that
     /// publishes under the prefix `actual`.
     fn single_value_events(field: ScSpecTypeDef) -> TypeRegistry {
-        use stellar_xdr::{
-            ScSpecEventDataFormat, ScSpecEventParamLocationV0, ScSpecEventParamV0, ScSpecEventV0,
-        };
+        events_in_format(field, stellar_xdr::ScSpecEventDataFormat::SingleValue)
+    }
+
+    fn events_in_format(
+        field: ScSpecTypeDef,
+        format: stellar_xdr::ScSpecEventDataFormat,
+    ) -> TypeRegistry {
+        use stellar_xdr::{ScSpecEventParamLocationV0, ScSpecEventParamV0, ScSpecEventV0};
         let param = |name: &str, type_: ScSpecTypeDef, location| ScSpecEventParamV0 {
             doc: "".try_into().unwrap(),
             name: name.try_into().unwrap(),
@@ -9770,7 +9787,7 @@ mod tests {
             name: name.try_into().unwrap(),
             prefix_topics: vec![prefix.try_into().unwrap()].try_into().unwrap(),
             params: params.try_into().unwrap(),
-            data_format: ScSpecEventDataFormat::SingleValue,
+            data_format: format,
         };
         let mut registry = TypeRegistry {
             functions: Default::default(),
@@ -9881,6 +9898,34 @@ mod tests {
             ),
             "{e:?}"
         );
+    }
+
+    /// A publish's data must have the shape its event's `data_format`
+    /// declares: a vec is not a map-format event, a map is not a vec-format
+    /// one. Either stays a raw publish.
+    #[test]
+    fn event_data_must_match_its_declared_format() {
+        use stellar_xdr::ScSpecEventDataFormat;
+        let vec_data = || SorobanExpr::VecConstruct(vec![SorobanExpr::Param("a".into())]);
+        let map_data = || SorobanExpr::StructConstruct {
+            type_name: "Pair".into(),
+            fields: vec![("pair".into(), SorobanExpr::Param("a".into()))],
+        };
+        let named = |data: SorobanExpr, format| {
+            let mut e = publish("pair", data);
+            try_recover_event_expr(&mut e, &events_in_format(ScSpecTypeDef::U64, format), &[]);
+            matches!(
+                &e,
+                SorobanExpr::PublishEvent {
+                    event_name: Some(_),
+                    ..
+                }
+            )
+        };
+        assert!(named(vec_data(), ScSpecEventDataFormat::Vec));
+        assert!(!named(vec_data(), ScSpecEventDataFormat::Map));
+        assert!(named(map_data(), ScSpecEventDataFormat::Map));
+        assert!(!named(map_data(), ScSpecEventDataFormat::Vec));
     }
 
     /// An event that declares a prefix is not matched by its bare name: a
