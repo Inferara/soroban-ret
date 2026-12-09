@@ -4977,6 +4977,27 @@ fn arb_bot_init_refuses_a_second_call() {
     );
 }
 
+/// band's admin-gated functions trap unless the admin is stored: `has(Admin)
+/// == 1` tested with `eqz` before a branch to a trap. That test is
+/// `!has(Admin)` exactly, so the guard keeps it rather than a hole
+/// (issue #66).
+#[test]
+fn band_admin_guard_refuses_a_missing_admin() {
+    cov_mark::check!(trap_branch_missing_key_kept);
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/band-protocol-CCQXWMZV.wasm");
+    let src = decompile(wasm).expect("decompile band");
+    let flat = squashed(&src);
+    assert!(
+        flat.contains(
+            "pub fn transfer_admin(env: Env, new_admin: Address) { \
+             if !env.storage().instance().has(&DataKey::Admin) { panic!(); } \
+             env.storage() .instance() .get::<_, Address>(&DataKey::Admin) .unwrap() \
+             .require_auth();"
+        ),
+        "transfer_admin refuses a missing admin:\n{src}"
+    );
+}
+
 /// A guarded block in a loop overwrites a parameter-backed local with zero;
 /// a second block skips a host call where that local is zero. After the
 /// first block the local is unknown, not stale: the second guard is kept,

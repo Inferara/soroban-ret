@@ -9776,15 +9776,33 @@ impl<'a> LiftContext<'a> {
                     // second call): its `Bool` is `1` exactly when the key
                     // is present, and the optimizer keeps a bare `if has(k)
                     // { panic!() }` the lift emits as it is (issue #80).
+                    // Its `eqz` is `!has(k)`, a read of a key that must be
+                    // there (issue #66: soroban-domains' `CoreData`).
+                    let has_test = |e: SorobanExpr| match e {
+                        SorobanExpr::Eq(has, one)
+                            if matches!(*has, SorobanExpr::StorageHas { .. })
+                                && matches!(*one, SorobanExpr::I64Literal(1)) =>
+                        {
+                            Some(*has)
+                        }
+                        _ => None,
+                    };
                     let condition = match self.stack.pop() {
-                        Some(StackVal::HostCallResult(e)) => match *e {
-                            SorobanExpr::Eq(has, one)
-                                if matches!(*has, SorobanExpr::StorageHas { .. })
-                                    && matches!(*one, SorobanExpr::I64Literal(1)) =>
-                            {
+                        Some(StackVal::HostCallResult(e)) => match has_test(*e) {
+                            Some(has) => {
                                 cov_mark::hit!(trap_branch_has_test_kept);
-                                *has
+                                has
                             }
+                            None => SorobanExpr::UnknownVal,
+                        },
+                        Some(StackVal::Eqz(inner)) => match *inner {
+                            StackVal::HostCallResult(e) => match has_test(*e) {
+                                Some(has) => {
+                                    cov_mark::hit!(trap_branch_missing_key_kept);
+                                    SorobanExpr::Not(Box::new(has))
+                                }
+                                None => SorobanExpr::UnknownVal,
+                            },
                             _ => SorobanExpr::UnknownVal,
                         },
                         _ => SorobanExpr::UnknownVal,
