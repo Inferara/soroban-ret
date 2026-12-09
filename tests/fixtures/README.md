@@ -61,6 +61,28 @@ run `soroban-ret --info <fixture>` to read it back.
 | `test_contracttrait_path_self.wasm` | rs-soroban-sdk | Trait referenced via `self::` path |
 | `test_contracttrait_path_super.wasm` | rs-soroban-sdk | Trait referenced via `super::` path |
 | `test_workspace_contract.wasm` | rs-soroban-sdk | Multi-crate workspace contract |
+| `sdk30/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the five fixtures-src contracts rebuilt with soroban-sdk 30.0.0 (see below) |
+
+## Rebuilds with newer SDKs (`sdk30/`)
+
+`sdk30/` holds the five `tests/fixtures-src` contracts rebuilt with
+soroban-sdk **30.0.0** through `stellar contract build` (stellar-cli 30.0.1,
+rustc 1.95.0): `scripts/build-fixtures-sdk.sh 30.0.0`. The SDK 26.0.1 builds
+above stay as regression inputs. `integration.rs`
+(`sdk30_builds_decompile_like_their_sdk26_builds`) holds each rebuild to the
+same decompiled source as its 26 build; `sub_u64` differs only because SDK 30
+names the contract's own `Error` enum in the spec, so its variant is recovered.
+The compile-back, spec-consistency and equivalence gates sweep `sdk*/` too.
+
+SDK 30 builds differ from 26 builds in ways the decompiler has to absorb:
+
+- a volatile one-byte read of a 14-byte `SpEcV1…` spec marker on every
+  `panic_with_error!` path and every event publish (stripped at parse time,
+  `wasm/spec_markers.rs`);
+- `sparse_map_new_from_linear_memory` / `sparse_map_unpack_to_linear_memory`
+  for map-format events and `#[contracttype]` struct decodes;
+- spec type names reduced by the CLI from fully qualified paths (a raw cargo
+  build keeps the paths; the spec reader reduces them the same way).
 
 ## Reference sources for accuracy scoring
 
@@ -108,3 +130,15 @@ For `soroban-examples`-origin fixtures, follow the same flow against
    generic `test_all_fixtures_decompile` / `test_all_fixtures_no_artifacts`
    sweeps to verify no panics and no `var_N` / `todo!(...)` placeholders
    leak into the output.
+
+## SDK 30 builds of the SDK's own `events` and `udt` test contracts (issue #162)
+
+`sdk30/test_events.wasm` is rs-soroban-sdk v30.0.0's `tests/events` built with
+stellar-cli 30.0.1 (`stellar contract build --package test_events`). Its events
+are named by explicit `topics = [..]` and use all three data formats (map, vec,
+single value). `sdk30_events_are_matched_by_their_topics` checks that each
+publish is read back as its `#[contractevent]` struct.
+
+`sdk30/test_udt.wasm` is the same SDK's `tests/udt`, built the same way. SDK 30
+lays out `recursive`'s `a.b.first()` (an `Option` return) differently from
+SDK 26; `sdk30_vec_first_returned_as_option_is_recovered` checks it.

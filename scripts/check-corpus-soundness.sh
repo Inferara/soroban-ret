@@ -29,7 +29,14 @@ set -u
 set -o pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-VERIFY_DIR="$HOME/.cache/soroban-ret-verify"
+# The soroban-sdk the generated code targets. The verify directory is named
+# after it, so a checkout on another pin never rewrites this one's Cargo.toml.
+VERIFY_SDK="30.0.0"
+VERIFY_DIR="$HOME/.cache/soroban-ret-verify-sdk${VERIFY_SDK%%.*}"
+# soroban-sdk 30's build script refuses a wasm build that `stellar contract
+# build` did not start, which it reads from STELLAR_CLI_VERSION. The CLI's part
+# of a build is shaking and renaming the spec, which a type check never needs.
+export STELLAR_CLI_VERSION="$VERIFY_SDK"
 GLOB="${1:-benchmark-data/mainnet/*.wasm}"
 BIN="$REPO_DIR/target/debug/soroban-ret"
 TARGET="wasm32v1-none"
@@ -44,14 +51,14 @@ if ! rustup target list --installed 2>/dev/null | grep -qx "$TARGET"; then
 fi
 
 mkdir -p "$VERIFY_DIR/src"
-cat > "$VERIFY_DIR/Cargo.toml" << 'TOML'
+cat > "$VERIFY_DIR/Cargo.toml" << TOML
 [package]
 name = "soroban-ret-verify"
 version = "0.0.0"
 edition = "2021"
 
 [dependencies]
-soroban-sdk = "=26.0.1"
+soroban-sdk = "=${VERIFY_SDK}"
 
 [lib]
 crate-type = ["cdylib"]

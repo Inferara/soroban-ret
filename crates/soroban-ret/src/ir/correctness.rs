@@ -18,7 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use stellar_xdr::curr::ScSpecTypeDef;
+use stellar_xdr::ScSpecTypeDef;
 
 use super::high_level_ir::FnParam;
 use super::soroban_ir::{MatchArm, SorobanExpr, SorobanStmt, StorageType};
@@ -4243,7 +4243,7 @@ mod tests {
     use super::*;
 
     fn tuple_of(types: Vec<ScSpecTypeDef>) -> ScSpecTypeDef {
-        ScSpecTypeDef::Tuple(Box::new(stellar_xdr::curr::ScSpecTypeTuple {
+        ScSpecTypeDef::Tuple(Box::new(stellar_xdr::ScSpecTypeTuple {
             value_types: types.try_into().unwrap(),
         }))
     }
@@ -4276,7 +4276,7 @@ mod tests {
             },
             FnParam {
                 name: "list".into(),
-                type_def: ScSpecTypeDef::Vec(Box::new(stellar_xdr::curr::ScSpecTypeVec {
+                type_def: ScSpecTypeDef::Vec(Box::new(stellar_xdr::ScSpecTypeVec {
                     element_type: Box::new(pair),
                 })),
             },
@@ -4329,7 +4329,7 @@ mod tests {
             },
             FnParam {
                 name: "list".into(),
-                type_def: ScSpecTypeDef::Vec(Box::new(stellar_xdr::curr::ScSpecTypeVec {
+                type_def: ScSpecTypeDef::Vec(Box::new(stellar_xdr::ScSpecTypeVec {
                     element_type: Box::new(pair),
                 })),
             },
@@ -4382,7 +4382,7 @@ mod tests {
             },
             FnParam {
                 name: "v".into(),
-                type_def: ScSpecTypeDef::Vec(Box::new(stellar_xdr::curr::ScSpecTypeVec {
+                type_def: ScSpecTypeDef::Vec(Box::new(stellar_xdr::ScSpecTypeVec {
                     element_type: Box::new(ScSpecTypeDef::Address),
                 })),
             },
@@ -5135,7 +5135,7 @@ mod tests {
     // --- annotate_gets_by_field_reads -----------------------------------
 
     fn field_registry() -> crate::spec::registry::TypeRegistry {
-        use stellar_xdr::curr::{ScSpecUdtStructFieldV0, ScSpecUdtStructV0, StringM, VecM};
+        use stellar_xdr::{ScSpecUdtStructFieldV0, ScSpecUdtStructV0, StringM, VecM};
         let mut registry = crate::spec::registry::TypeRegistry {
             functions: Default::default(),
             structs: Default::default(),
@@ -5835,7 +5835,7 @@ mod tests {
     // --- Lever 2: type-mismatched Ok-literal husking ---
 
     fn result_of(ok: ScSpecTypeDef) -> ScSpecTypeDef {
-        use stellar_xdr::curr::ScSpecTypeResult;
+        use stellar_xdr::ScSpecTypeResult;
         ScSpecTypeDef::Result(Box::new(ScSpecTypeResult {
             ok_type: Box::new(ok),
             error_type: Box::new(ScSpecTypeDef::Error),
@@ -5938,7 +5938,7 @@ mod tests {
             ),
             "{out:?}"
         );
-        let option = ScSpecTypeDef::Option(Box::new(stellar_xdr::curr::ScSpecTypeOption {
+        let option = ScSpecTypeDef::Option(Box::new(stellar_xdr::ScSpecTypeOption {
             value_type: Box::new(ScSpecTypeDef::Address),
         }));
         let out = husk_type_mismatched_ok_literal(
@@ -6072,7 +6072,7 @@ mod tests {
         ];
         let out = husk_wholly_fabricated_returned_locals(
             stmts,
-            Some(&ScSpecTypeDef::Udt(stellar_xdr::curr::ScSpecTypeUdt {
+            Some(&ScSpecTypeDef::Udt(stellar_xdr::ScSpecTypeUdt {
                 name: "Asset".try_into().unwrap(),
             })),
         );
@@ -6178,7 +6178,7 @@ mod tests {
         ];
         let out = husk_wholly_fabricated_returned_locals(
             stmts.clone(),
-            Some(&ScSpecTypeDef::Udt(stellar_xdr::curr::ScSpecTypeUdt {
+            Some(&ScSpecTypeDef::Udt(stellar_xdr::ScSpecTypeUdt {
                 name: "Asset".try_into().unwrap(),
             })),
         );
@@ -6225,7 +6225,7 @@ mod tests {
         let out = husk_wholly_fabricated_returned_locals(
             stmts.clone(),
             Some(&ScSpecTypeDef::Option(Box::new(
-                stellar_xdr::curr::ScSpecTypeOption {
+                stellar_xdr::ScSpecTypeOption {
                     value_type: Box::new(ScSpecTypeDef::Address),
                 },
             ))),
