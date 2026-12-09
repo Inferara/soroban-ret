@@ -4758,3 +4758,30 @@ fn a_message_panic_after_a_returning_block_is_kept() {
         "setup refuses a second set-up:\n{src}"
     );
 }
+
+/// arb-bot's `init` refuses a second call: `if has(ADMIN) { trap }` with the
+/// test in an inlined helper (`has(ADMIN) == 1`) and the branch two labels
+/// out of a type-check `if`. The host's `Bool` is `1` exactly when the key
+/// is present, so the guard keeps that test rather than a hole, and it stays
+/// a refusal, not `get(ADMIN).unwrap()` (issue #80). `yeet` reads its call
+/// tuples' fields as fields, and the loop length the lift wrote a `Val`
+/// field into is a hole (issue #73).
+#[test]
+fn arb_bot_init_refuses_a_second_call() {
+    cov_mark::check!(trap_branch_has_test_kept);
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/arb-bot-contract-CCBVCCNP.wasm");
+    let src = decompile(wasm).expect("decompile arb-bot");
+    let flat = squashed(&src);
+    assert!(
+        flat.contains(
+            "pub fn init(env: Env, admin: Address) { \
+             if env.storage().instance().has(&symbol_short!(\"ADMIN\")) { panic!(); } \
+             env.storage() .instance() .set(&symbol_short!(\"ADMIN\"), &admin); }"
+        ),
+        "init refuses a second call:\n{src}"
+    );
+    assert!(
+        flat.contains(".0 .2;") && flat.contains("len = todo!(\"unknown value\");"),
+        "yeet reads tuple fields, and holes the conflated length:\n{src}"
+    );
+}
