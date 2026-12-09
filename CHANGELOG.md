@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a `let` that shadows a dead binding no longer reads a value that is gone (issue #80)
+
+- The optimizer drops a `let` nothing reads, counting reads up to the next
+  `let` of the same name. That `let`'s own value is evaluated before its
+  binding exists, so a read of the name there is a read of the dropped
+  binding (`let v = q.current; let v = Quota { current: v, .. }`). Once the
+  first `let` was gone, the read named whatever else codegen called that
+  local. It is a hole now, unless the dropped value reads only parameters
+  (`quota.current`): nothing can change that, so the read is that value.
+- fxdao-oracle's `set_quota` stored `require_auth()`'s `()` as the quota
+  count; it now stores the `quota` it was given, field by field, as the
+  contract does.
+  phoenix's token-symbol helpers called `push_back` on a `String`, band's
+  `relay` pushed a datum built from the vector it was pushed onto, and
+  blend's reserve-queue check read `unlock_time` off a `c_factor`. Those
+  values are holes.
+
+Corpus errors 190 → 179 (aqua-amm −2, aqua-rewards −3, band −1, blend ×2
+−1 each, fxdao-oracle −1, phoenix −2). Restoration 86.1 → 86.1 (phoenix
+87.9 → 87.4, band 80.2 → 79.8, fxdao-vault 85.2 → 85.6). Equivalence
+unchanged (0 divergences, 2061 holes).
+
+### Fixed — a loop body's guarded block leaves the locals it wrote unknown (issue #80)
+
+- Inside a loop, a `block` whose `br_if` tests a real condition lifts as
+  `if !c { body }`. The locals the body wrote were then dropped: after the
+  `if`, each read as its value from before the body, which is its value
+  only on the path where `c` left the block. Such a local is now unknown,
+  unless the body always leaves the loop and nothing else in it branches to
+  the block's end.
+- band's `relay` read each rate that way: the whole `(Symbol, u64)` tuple
+  where the `u64` rate goes, and a pair read before its key was written.
+  They are holes now, and two loop exits that had folded to an
+  unconditional `break` are `if todo!() { break }`.
+- Found under #149: lightecho's iterator `next()` leaves its status and
+  its element in one local this way, so the element read as the status.
+
+Corpus errors 195 → 190 (band 13 → 8, the five wrong reads). Restoration
+86.2 → 86.1 (band 80.8 → 80.2). Equivalence unchanged (0 divergences, 2061
+holes).
+
 ### Fixed — SDK 30's `v.first()` returned as an `Option` is recovered (issue #162)
 
 - soroban-sdk 30 lays out `Vec<T>::first()` returned as `Option<T>` by
