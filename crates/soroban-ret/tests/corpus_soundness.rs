@@ -767,7 +767,12 @@ use std::process::Command;
 /// rewards' `expired_at` vectors read as stale host copies (63 → 35),
 /// soroswap's `create_pair` deployed twice with the token pair as salt
 /// (13 → 10).
-const ERROR_CEILING: u32 = 196;
+/// → 195 (issue #80: a compare of two constants in a condition is a hole,
+/// −1). The −1 is no fix: aqua-rewards' missing `mut` on
+/// `reward_gauges_map` now sits behind `if todo!()`, which rustc does not
+/// borrow-check. The 131 conditions (`if 0 != 5`) decided each branch with
+/// no `todo!()` showing.
+const ERROR_CEILING: u32 = 195;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
