@@ -21,10 +21,10 @@ categories = ["development-tools", "command-line-utilities", "wasm"]
 
 [workspace.dependencies]
 soroban-ret = { version = "0.0.4", path = "crates/soroban-ret" }
-soroban-spec = "26.0.0-rc.1"
-soroban-meta = "26.0.0-rc.1"
-soroban-spec-rust = "26.0.0-rc.1"
-stellar-xdr = { version = "26.0.1", default-features = false, features = ["curr", "std", "base64"] }
+soroban-spec = "30.0.0"
+soroban-meta = "30.0.0"
+soroban-spec-rust = "30.0.0"
+stellar-xdr = { version = "30.0.0", default-features = false, features = ["std", "base64"] }
 thiserror = "2.0.18"
 clap = { version = "4.6.1", features = ["derive"] }
 wasmparser = "0.250.0"

@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 fn camel_to_lower(s: &str) -> String {
     s.to_lowercase()
 }
-use stellar_xdr::curr as stellar_xdr;
 use stellar_xdr::{
     ScMetaEntry, ScMetaV0, ScSpecEntry, ScSpecEventParamLocationV0, ScSpecEventV0,
     ScSpecFunctionV0, ScSpecTypeDef, ScSpecUdtEnumV0, ScSpecUdtErrorEnumV0, ScSpecUdtStructV0,
@@ -17,6 +16,44 @@ pub enum RegistryError {
     SpecExtraction(#[from] soroban_spec::read::FromWasmError),
     #[error("failed to extract meta: {0}")]
     MetaExtraction(#[from] soroban_meta::read::FromWasmError),
+}
+
+/// Contracts built with soroban-sdk 30 or later name each user-defined type in
+/// their spec by its fully qualified Rust path (`mycrate::types::DataKey`),
+/// and refer to a contract's own error enum by that path rather than by the
+/// built-in `ScSpecTypeDef::Error`. Earlier SDKs wrote the bare name. The
+/// generated source declares every type at the crate root, so the names are
+/// reduced to simple identifiers with upstream's own reduction
+/// (`soroban_spec::reduce`), which renames a type only where two simple names
+/// collide or a name is reserved, and rewrites every reference to match.
+///
+/// A spec with no qualified name (every pre-30 contract) is returned as is,
+/// so its output does not change. A spec the reduction rejects (a reference
+/// to a type it does not define, a duplicate name) is also returned as is:
+/// its qualified names fail to parse as identifiers downstream and those types
+/// are left out, rather than guessed.
+fn reduce_qualified_names(entries: Vec<ScSpecEntry>) -> Vec<ScSpecEntry> {
+    let qualified = entries.iter().any(|e| {
+        let name = match e {
+            ScSpecEntry::UdtStructV0(s) => s.name.as_slice(),
+            ScSpecEntry::UdtUnionV0(u) => u.name.as_slice(),
+            ScSpecEntry::UdtEnumV0(x) => x.name.as_slice(),
+            ScSpecEntry::UdtErrorEnumV0(x) => x.name.as_slice(),
+            ScSpecEntry::EventV0(x) => x.name.as_slice(),
+            ScSpecEntry::FunctionV0(_) => return false,
+        };
+        name.windows(2).any(|w| w == b"::")
+    });
+    if !qualified {
+        return entries;
+    }
+    match soroban_spec::reduce::reduce(&entries) {
+        Ok(reduced) => reduced.into_entries().collect(),
+        Err(err) => {
+            log::warn!("contract spec names could not be reduced: {err}");
+            entries
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -33,7 +70,8 @@ pub struct TypeRegistry {
 
 impl TypeRegistry {
     pub fn from_wasm(wasm: &[u8]) -> Result<Self, RegistryError> {
-        let spec_entries = soroban_spec::read::from_wasm(wasm).unwrap_or_default();
+        let spec_entries =
+            reduce_qualified_names(soroban_spec::read::from_wasm(wasm).unwrap_or_default());
         let meta = soroban_meta::read::from_wasm(wasm).unwrap_or_default();
 
         let mut functions = BTreeMap::new();
@@ -177,6 +215,66 @@ impl TypeRegistry {
     /// Check if a type name refers to an integer enum (not a union/struct).
     pub fn is_integer_enum(&self, type_name: &str) -> bool {
         self.enums.contains_key(type_name)
+    }
+
+    /// Find the event a publish's leading topic symbols name, by the spec's
+    /// own `prefix_topics` (`#[contractevent(topics = ["map_values"])]`, or the
+    /// struct name in snake case by default). Returns the struct name, how many
+    /// leading topics are that prefix, and the ordered `#[topic]` field names.
+    /// The match must be unique: two events with the same prefix are told
+    /// apart by nothing here. Falls back to `find_event_by_symbol` (one
+    /// symbol, compared against the struct name) for specs without prefixes.
+    pub fn find_event_by_topics(&self, symbols: &[String]) -> Option<(String, usize, Vec<String>)> {
+        let mut found: Option<(String, usize, Vec<String>)> = None;
+        for (name, spec) in &self.events {
+            let prefix: Vec<String> = spec
+                .prefix_topics
+                .iter()
+                .filter_map(|t| t.to_utf8_string().ok())
+                .collect();
+            if prefix.is_empty()
+                || prefix.len() != spec.prefix_topics.len()
+                || !symbols.starts_with(&prefix)
+            {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            let topic_fields: Vec<String> = spec
+                .params
+                .iter()
+                .filter(|p| p.location == ScSpecEventParamLocationV0::TopicList)
+                .filter_map(|p| p.name.to_utf8_string().ok())
+                .collect();
+            found = Some((name.clone(), prefix.len(), topic_fields));
+        }
+        if found.is_some() {
+            return found;
+        }
+        // Fallback: an event whose spec has no prefix, named by the struct.
+        // An event that declares a prefix publishes under it and nothing
+        // else, so a publish under its bare name is not that event.
+        let symbol = symbols.first()?;
+        let mut by_name: Option<(String, usize, Vec<String>)> = None;
+        for (name, spec) in &self.events {
+            if !spec.prefix_topics.is_empty()
+                || !(name.eq_ignore_ascii_case(symbol) || camel_to_lower(name) == *symbol)
+            {
+                continue;
+            }
+            if by_name.is_some() {
+                return None;
+            }
+            let topic_fields: Vec<String> = spec
+                .params
+                .iter()
+                .filter(|p| p.location == ScSpecEventParamLocationV0::TopicList)
+                .filter_map(|p| p.name.to_utf8_string().ok())
+                .collect();
+            by_name = Some((name.clone(), 1, topic_fields));
+        }
+        by_name
     }
 
     /// Find an event by its symbol name (typically snake_case event name matching

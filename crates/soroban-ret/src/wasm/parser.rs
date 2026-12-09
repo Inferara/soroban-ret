@@ -267,6 +267,10 @@ impl WasmModule {
             });
         }
 
+        // soroban-sdk 28+ spec-shaking marker reads carry no behaviour and sit
+        // inside the shapes the lift recognizes.
+        super::spec_markers::strip_spec_marker_reads(&mut functions, &data_sections);
+
         let dwarf_names = HashMap::new();
 
         Ok(WasmModule {
