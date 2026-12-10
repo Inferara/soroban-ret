@@ -4106,7 +4106,20 @@ impl<'a> LiftContext<'a> {
         if !reads("get_contract_data") || !reads("has_contract_data") {
             return None;
         }
-        let paths = proto_enumerate(self.wasm_module, target_idx, &dk_args);
+        // A constant pointer into a gap row proven to stay zero (the
+        // linker-elided all-zero `DataKey` row, issue #80) is read as zeros.
+        let gap_zero = match dk_args.as_slice() {
+            [DkVal::I32(ptr)] => gap_row_for_wrapper(self.wasm_module, target_idx, *ptr),
+            _ => None,
+        };
+        let paths = proto_enumerate_in(
+            self.wasm_module,
+            target_idx,
+            &dk_args,
+            &[],
+            DkLimits::STANDARD,
+            gap_zero,
+        );
         let getter = paths.as_deref().and_then(classify_fallible_getter);
         if *DBG_PROTO {
             match &paths {
@@ -17508,10 +17521,31 @@ fn descriptor_key_from_ptr(module: &WasmModule, target_idx: u32, ptr: i32) -> Op
     // (The PROVEN gap case — a linker-elided all-zero descriptor row — is
     // handled by executing the ctor's real bytecode instead:
     // [`gap_row_proven_zero`] + `DkEval.gap_zero`.)
-    let disc = module
+    let Some(disc) = module
         .data_sections
         .read_bytes_zero_extended(ptr as u32, 1)
-        .map(|b| b[0] as usize)?;
+        .map(|b| b[0] as usize)
+    else {
+        // A gap row proven to stay zero is read by running the ctor over
+        // zero bytes; no string-table shortcut (issue #80: soroswap
+        // factory's `DataKey::FeeTo`, whose all-zero row the linker elided).
+        let gap_zero = proven_zero_gap_row(module, target_idx, ptr)?;
+        let mut ev = DkEval {
+            module,
+            mem: HashMap::new(),
+            sp: DkVal::StackPtr(0),
+            steps: 0,
+            gap_zero: Some(gap_zero),
+            limits: DkLimits::STANDARD,
+            proto: None,
+            static_reads: Vec::new(),
+            unlisted_static: false,
+        };
+        let key =
+            dk_result_to_const_key(&ev.eval_call(target_idx, vec![DkVal::I32(ptr)], 0)??)?;
+        cov_mark::hit!(descriptor_key_proven_gap_row);
+        return Some(key);
+    };
     // EXECUTE the constructor when the evaluator can: the string-table
     // shortcut below pairs the discriminant with the variant strings in BODY
     // order, which is only right when the `br_table` arms are laid out in
@@ -17568,10 +17602,11 @@ fn descriptor_key_from_ptr(module: &WasmModule, target_idx: u32, ptr: i32) -> Op
 ///   address past the constant scan;
 /// - every module-wide `I32Const(c)` with `c` in `[x - 15, end)` — the
 ///   row itself plus the widest store-immediate slop that could still land
-///   in it from below — is EXACTLY `x` and immediately followed by
-///   `Call(ctor)`: the address is only ever materialized as this one
-///   ctor's argument, never as a store base, an arithmetic seed, or
-///   another function's argument;
+///   in it from below — is EXACTLY `x` and the first argument of a call to
+///   the ctor, or to a wrapper that only passes it on to the ctor
+///   ([`gap_row_passed_to_ctor`]): the address is only ever materialized
+///   as this one ctor's argument, never as a store base, an arithmetic
+///   seed, or another function's argument;
 /// - no `I32Const(c)` within ±4096 of the row feeds an `i32.add`/`i32.sub`
 ///   within its next two instructions — the derived-pointer shape
 ///   (`i32.const base; … ; i32.add` reaching the row from a farther
@@ -17580,6 +17615,9 @@ fn descriptor_key_from_ptr(module: &WasmModule, target_idx: u32, ptr: i32) -> Op
 ///   LLVM materializes each static object's address directly and never
 ///   assembles it from another object's relocation.
 ///
+/// The ctor must take the pointer and nothing else (`(i32) -> i64`), so
+/// every call of it runs the same trace.
+///
 /// What the ctor itself does with the pointer is NOT assumed: the caller
 /// evaluates the ctor's real bytecode under [`DkEval`], whose stores
 /// REQUIRE shadow-stack addresses — an absolute store anywhere in the
@@ -17587,7 +17625,17 @@ fn descriptor_key_from_ptr(module: &WasmModule, target_idx: u32, ptr: i32) -> Op
 /// never writes the row, and (its trace being input-determined) that no
 /// call of it ever will.
 fn gap_row_proven_zero(module: &WasmModule, ctor: u32, x: u32, end: u32) -> bool {
-    use crate::wasm::ir::WasmInstr as WI;
+    use crate::wasm::ir::{WasmInstr as WI, WasmType};
+    // The ctor's run is determined by the row pointer alone only when that
+    // is all it takes: a ctor with another parameter can write through the
+    // pointer on a call this proof never runs (PR #180 review).
+    if module.imports.get_by_index(ctor).is_some()
+        || !module.get_func_type(ctor).is_some_and(|ft| {
+            ft.params.as_slice() == [WasmType::I32] && ft.results.as_slice() == [WasmType::I64]
+        })
+    {
+        return false;
+    }
     let lo = x.saturating_sub(15);
     let band_lo = x.saturating_sub(4096);
     let band_hi = end.saturating_add(4096);
@@ -17603,7 +17651,7 @@ fn gap_row_proven_zero(module: &WasmModule, ctor: u32, x: u32, end: u32) -> bool
                 WI::I32Const(c)
                     if (lo..end).contains(&(*c as u32))
                         && (*c as u32 != x
-                            || !matches!(func.body.get(i + 1), Some(WI::Call(t)) if *t == ctor)) =>
+                            || !gap_row_passed_to_ctor(module, &func.body, i, ctor)) =>
                 {
                     return false;
                 }
@@ -17627,6 +17675,106 @@ fn gap_row_proven_zero(module: &WasmModule, ctor: u32, x: u32, end: u32) -> bool
     }
     cov_mark::hit!(gap_row_proven_zero);
     true
+}
+
+/// Whether the `i32.const` at `body[i]` is the first argument of a call
+/// that hands it to `ctor` and nothing else: either `i32.const x; call
+/// ctor`, or `i32.const x; <k plain pushes>; call w` where `w` takes `1 + k`
+/// parameters and its first parameter is only ever read as `local.get 0;
+/// call ctor` (soroswap factory's `get(&DataKey::FeeTo)` and `set` wrappers,
+/// issue #80). The plain pushes (`local.get`, constants other than the row)
+/// cannot consume the address, so it reaches `w` as its first argument.
+fn gap_row_passed_to_ctor(
+    module: &WasmModule,
+    body: &[crate::wasm::ir::WasmInstr],
+    i: usize,
+    ctor: u32,
+) -> bool {
+    use crate::wasm::ir::WasmInstr as WI;
+    let Some(WI::I32Const(x)) = body.get(i) else {
+        return false;
+    };
+    let mut j = i + 1;
+    while matches!(body.get(j), Some(WI::LocalGet(_) | WI::I64Const(_)))
+        || matches!(body.get(j), Some(WI::I32Const(c)) if c != x)
+    {
+        j += 1;
+    }
+    let Some(WI::Call(t)) = body.get(j) else {
+        return false;
+    };
+    let pushes = j - i;
+    if *t == ctor {
+        return pushes == 1;
+    }
+    if module.imports.get_by_index(*t).is_some() {
+        return false;
+    }
+    let (Some(ft), Some(w)) = (module.get_func_type(*t), module.get_function(*t)) else {
+        return false;
+    };
+    if ft.params.len() != pushes || ft.params.first() != Some(&crate::wasm::ir::WasmType::I32) {
+        return false;
+    }
+    let mut read = false;
+    for (k, ins) in w.body.iter().enumerate() {
+        match ins {
+            WI::LocalGet(0) => {
+                if !matches!(w.body.get(k + 1), Some(WI::Call(c)) if *c == ctor) {
+                    return false;
+                }
+                read = true;
+            }
+            WI::LocalSet(0) | WI::LocalTee(0) => return false,
+            _ => {}
+        }
+    }
+    read
+}
+
+/// [`proven_zero_gap_row`] for a call `w(x)` where `w` passes its only
+/// parameter to one key constructor and nowhere else (soroswap factory's
+/// getter wrappers, issue #80).
+fn gap_row_for_wrapper(module: &WasmModule, w: u32, x: i32) -> Option<(u32, u32)> {
+    use crate::wasm::ir::WasmInstr as WI;
+    let body = &module.get_function(w)?.body;
+    let mut ctor = None;
+    for (k, ins) in body.iter().enumerate() {
+        match ins {
+            WI::LocalGet(0) => match body.get(k + 1) {
+                Some(WI::Call(c)) if ctor.is_none_or(|p| p == *c) => ctor = Some(*c),
+                _ => return None,
+            },
+            WI::LocalSet(0) | WI::LocalTee(0) => return None,
+            _ => {}
+        }
+    }
+    proven_zero_gap_row(module, ctor?, x)
+}
+
+/// The zero-filled gap row at `x` that [`gap_row_proven_zero`] proves `ctor`
+/// alone reads: `[x, end)`, up to the next data segment or 32 bytes. `None`
+/// when `x` lies in a data segment or the proof fails.
+fn proven_zero_gap_row(module: &WasmModule, ctor: u32, x: i32) -> Option<(u32, u32)> {
+    if x <= 1024
+        || module
+            .data_sections
+            .read_bytes_zero_extended(x as u32, 1)
+            .is_some()
+    {
+        return None;
+    }
+    let x = x as u32;
+    let next_seg = module
+        .data_sections
+        .segments
+        .iter()
+        .map(|s| s.offset)
+        .filter(|o| *o > x)
+        .min()
+        .unwrap_or(u32::MAX);
+    let end = next_seg.min(x.saturating_add(32));
+    (end > x && gap_row_proven_zero(module, ctor, x, end)).then_some((x, end))
 }
 
 fn is_symbol_from_lm_builder(module: &WasmModule, func_idx: u32) -> bool {
@@ -19858,6 +20006,7 @@ struct ProtoPath {
 /// any path leaves the model (unsupported instruction or host call, budget,
 /// a write outside the callee's own shadow-stack frame, a stack pointer not
 /// restored on return, too many paths) — a partial path set proves nothing.
+#[cfg(test)]
 fn proto_enumerate(module: &WasmModule, func_idx: u32, args: &[DkVal]) -> Option<Vec<ProtoPath>> {
     proto_enumerate_seeded(module, func_idx, args, &[])
 }
@@ -19891,6 +20040,19 @@ fn proto_enumerate_with(
     seed: &[ProtoNode],
     limits: DkLimits,
 ) -> Option<Vec<ProtoPath>> {
+    proto_enumerate_in(module, func_idx, args, seed, limits, None)
+}
+
+/// [`proto_enumerate_with`], reading the proven zero gap row `gap_zero`
+/// ([`DkEval::gap_zero`]) as zeros.
+fn proto_enumerate_in(
+    module: &WasmModule,
+    func_idx: u32,
+    args: &[DkVal],
+    seed: &[ProtoNode],
+    limits: DkLimits,
+    gap_zero: Option<(u32, u32)>,
+) -> Option<Vec<ProtoPath>> {
     let mut pending: Vec<Vec<bool>> = vec![Vec::new()];
     let mut out = Vec::new();
     while let Some(script) = pending.pop() {
@@ -19903,7 +20065,7 @@ fn proto_enumerate_with(
             mem: HashMap::new(),
             sp: DkVal::StackPtr(0),
             steps: 0,
-            gap_zero: None,
+            gap_zero,
             limits,
             proto: Some(ProtoRun {
                 script,
@@ -24926,25 +25088,7 @@ fn load_struct_const_key(
                 // ctor's REAL bytecode over zero bytes — no descriptor-shape
                 // assumption — and DkEval's stores refusing absolute
                 // addresses proves the row is never written.
-                let gap_zero = (*x > 1024
-                    && module
-                        .data_sections
-                        .read_bytes_zero_extended(*x as u32, 1)
-                        .is_none())
-                .then(|| {
-                    let next_seg = module
-                        .data_sections
-                        .segments
-                        .iter()
-                        .map(|s| s.offset)
-                        .filter(|o| *o > *x as u32)
-                        .min()
-                        .unwrap_or(u32::MAX);
-                    let end = next_seg.min((*x as u32).saturating_add(32));
-                    (end > *x as u32 && gap_row_proven_zero(module, *t, *x as u32, end))
-                        .then_some((*x as u32, end))
-                })
-                .flatten();
+                let gap_zero = proven_zero_gap_row(module, *t, *x);
                 let mut ev = DkEval {
                     module,
                     mem: HashMap::new(),
@@ -42205,6 +42349,35 @@ mod tests {
         .expect("wat parses");
         let bulk = WasmModule::parse(&bulk).expect("module parses");
         assert!(!gap_row_proven_zero(&bulk, 1, 3016, 3032));
+    }
+
+    /// A wrapper's callee that takes a second argument is no key ctor:
+    /// `c(1, ptr)` from a setter can write the row that `c(0, ptr)` from a
+    /// getter reads, and the proof only runs the getter's call (PR #180
+    /// review).
+    #[test]
+    fn gap_row_refuses_a_ctor_with_another_parameter() {
+        let wasm = wat::parse_str(
+            r#"(module
+                (memory 1)
+                (data (i32.const 3000) "\01")
+                (data (i32.const 3100) "\02")
+                (func (;0;) (param i32 i32) (result i64)
+                    local.get 0
+                    if local.get 1 i32.const 1 i32.store end
+                    local.get 1 i32.load i64.extend_i32_u)
+                (func (;1;) (param i32) (result i64)
+                    i32.const 0 local.get 0 call 0)
+                (func (;2;) (param i32) (result i64)
+                    i32.const 1 local.get 0 call 0)
+                (func (;3;) (result i64) i32.const 3016 call 1)
+                (func (;4;) (result i64) i32.const 3016 call 2)
+            )"#,
+        )
+        .expect("wat parses");
+        let m = WasmModule::parse(&wasm).expect("module parses");
+        assert_eq!(gap_row_for_wrapper(&m, 1, 3016), None);
+        assert_eq!(proven_zero_gap_row(&m, 0, 3016), None);
     }
 
     #[test]

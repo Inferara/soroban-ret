@@ -83,6 +83,26 @@ unchanged (0 divergences, 2157 holes).
 21 lost guards removed: aqua-amm 5, aqua-rewards 7, soroswap 5, and one
 each in blend-backstop and the two blend pools. Corpus errors unchanged. Equivalence unchanged (0 divergences, 2157 holes).
 
+### Fixed — a key whose all-zero row the linker elided is read through getter and setter wrappers (issue #80)
+
+- soroswap factory keeps `DataKey::FeeTo` (variant 0) in a row of zeros
+  the linker left out of the data section. Reading such a gap is only safe
+  once `gap_row_proven_zero` proves nothing writes it, and that proof
+  accepted the row's address only as the direct argument of the key
+  constructor. Soroswap passes it through its `get` and `set` wrappers, so
+  `fee_to`, `set_fee_to` and `initialize` lost the key, and `fee_to`
+  returned a hole behind a `todo!()` guard.
+- The proof now also accepts a call to a wrapper whose first parameter is
+  only ever passed on to the key constructor (`gap_row_passed_to_ctor`).
+  The descriptor-key fold and the fallible-getter protocol run then read
+  the proven row as zeros.
+
+soroswap factory: `fee_to` returns `get::<_, Address>(&DataKey::FeeTo)`, and
+`set_fee_to` rebuilds its `FeeToSettedEvent`; 2 trap guards and 7 holes
+gone. aqua-rewards: one more `PoolRewardConfig` write keyed. Corpus errors
+unchanged (205 after #173). Restoration: soroswap 85.1 → 89.1, aqua-rewards
+87.3 → 87.4. Equivalence unchanged (0 divergences).
+
 ### Fixed — an inlined helper's early return no longer runs its error after the work (issue #80)
 
 - A helper with no result that does `if ok { work; return } fail(E)` lost
