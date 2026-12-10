@@ -6147,10 +6147,36 @@ impl<'a> LiftContext<'a> {
                     // `Symbol::new(&env, "WorkingBalance")` took the place of
                     // aqua-rewards's `extend_ttl`).
                     let is_symbol = matches!(**expr, SorobanExpr::SymbolLiteral(_));
-                    if matches!(self.stmts.last(), Some(SorobanStmt::Expr(e)) if !is_symbol || e == &**expr)
+                    // Only the call's own statement is replaced: the last
+                    // statement may be another effect (a `require_auth`, a
+                    // storage write) whose value nothing stores (issue #80).
+                    // The call's statement is the last one, or one before
+                    // effects emitted after it (a map `set`, then the
+                    // storage write of another value): it becomes the `let`
+                    // where it stands.
+                    let own = if matches!(self.stmts.last(), Some(SorobanStmt::Expr(e)) if e == &**expr)
                     {
-                        *self.stmts.last_mut().unwrap() = let_stmt;
+                        Some(self.stmts.len() - 1)
+                    } else if is_symbol {
+                        None
                     } else {
+                        self.stmts
+                            .iter()
+                            .rev()
+                            .take_while(|s| matches!(s, SorobanStmt::Expr(_)))
+                            .enumerate()
+                            .position(|(back, s)| {
+                                matches!(s, SorobanStmt::Expr(e) if is_statement_of_value(e, expr)
+                                    && (back == 0 || !matches!(e, SorobanExpr::Panic)))
+                            })
+                            .map(|back| self.stmts.len() - 1 - back)
+                    };
+                    if let Some(at) = own {
+                        self.stmts[at] = let_stmt;
+                    } else {
+                        if matches!(self.stmts.last(), Some(SorobanStmt::Expr(_))) {
+                            cov_mark::hit!(host_result_let_keeps_other_effect);
+                        }
                         // No preceding Expr (e.g., call was in a nested scope), add Let.
                         self.stmts.push(let_stmt);
                     }
@@ -34620,6 +34646,69 @@ fn stmt_mentions_expr(stmt: &SorobanStmt, target: &SorobanExpr) -> bool {
         e
     });
     found.get()
+}
+
+/// True when the statement `stmt`, emitted for a call, is the call whose
+/// value `value` is: the same call, possibly wrapped (a decode or a field
+/// of its result) and with arguments the lift has since lost to holes
+/// (`v.get(0)` → `v.get(todo!())`). A lone `panic!()` is the trap path of
+/// an inlined decode flattened into the body; the code after it runs, so it
+/// is no unconditional panic.
+fn is_statement_of_value(stmt: &SorobanExpr, value: &SorobanExpr) -> bool {
+    if matches!(stmt, SorobanExpr::Panic) {
+        return true;
+    }
+    fn any_sub(e: &SorobanExpr, stmt: &SorobanExpr) -> bool {
+        // A hole stands for a lost operand of the call, never the call.
+        if !matches!(e, SorobanExpr::UnknownVal) && same_call_refined(stmt, e) {
+            return true;
+        }
+        let found = std::cell::Cell::new(false);
+        let _ = crate::ir::correctness::map_subexprs(e.clone(), &|c| {
+            if !found.get() && any_sub(&c, stmt) {
+                found.set(true);
+            }
+            c
+        });
+        found.get()
+    }
+    any_sub(value, stmt)
+}
+
+/// `b` is `a` with some of its call operands lost to holes since.
+fn same_call_refined(a: &SorobanExpr, b: &SorobanExpr) -> bool {
+    fn all(a: &[SorobanExpr], b: &[SorobanExpr]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_call_refined(x, y))
+    }
+    match (a, b) {
+        _ if a == b => true,
+        (_, SorobanExpr::UnknownVal) => true,
+        (
+            SorobanExpr::MethodCall {
+                object: oa,
+                method: ma,
+                args: aa,
+            },
+            SorobanExpr::MethodCall {
+                object: ob,
+                method: mb,
+                args: ab,
+            },
+        ) => ma == mb && same_call_refined(oa, ob) && all(aa, ab),
+        (
+            SorobanExpr::RawHostCall {
+                module: ma,
+                function: fa,
+                args: aa,
+            },
+            SorobanExpr::RawHostCall {
+                module: mb,
+                function: fb,
+                args: ab,
+            },
+        ) => ma == mb && fa == fb && all(aa, ab),
+        _ => false,
+    }
 }
 
 /// True when `e` is or contains `target`.

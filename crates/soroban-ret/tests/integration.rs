@@ -5183,3 +5183,19 @@ fn a_void_helper_early_return_puts_its_error_in_the_else() {
         ],
     );
 }
+
+/// aqua-amm's `apply_upgrade` stores the result of reading `FutureWASM`,
+/// after `update_current_contract_wasm` with it. The store of the read's
+/// value turned the last statement into its `let` whatever that statement
+/// was: the upgrade itself vanished (issue #80).
+#[test]
+fn aqua_amm_apply_upgrade_keeps_the_upgrade() {
+    cov_mark::check!(host_result_let_keeps_other_effect);
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/aqua-amm-CBQDHNBF.wasm");
+    let src = decompile(wasm).expect("decompile aqua-amm");
+    assert_in_fn(
+        &src,
+        "pub fn apply_upgrade",
+        &["env.deployer().update_current_contract_wasm("],
+    );
+}
