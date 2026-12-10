@@ -20,7 +20,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   call whose function is a small symbol, a map unpack of its result under
   the field names (the unpack's own keys and count, in a struct's sorted
   order), each field handed to one decoder of proven type and stored at one
-  offset, and no type of the spec with these fields.
+  offset, and no type of the spec with these fields. Every path through the
+  helper is walked: each one that returns has tested every decode as
+  succeeded and stores every field and nothing else, so a failed decode
+  traps, as the typed call's does. A helper that handles a failure (an
+  error, a default) is not the typed call.
+- The struct is found only through the helpers proven to decode into it,
+  never by its field names: a result with the same field names but other
+  types, decoded elsewhere, is another struct.
 - The call becomes `invoke_contract::<PoolDataResult>`, which decodes and
   traps exactly as the helper does, and each field's decode reads as `Ok`,
   so its trap folds away. Where the call statement cannot be matched one
