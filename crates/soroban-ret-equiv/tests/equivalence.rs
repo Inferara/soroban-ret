@@ -121,6 +121,7 @@ const MUST_EXECUTE_CONTRACTS: &[&str] = &[
     "fxdao-liquidity-locking-pool-CDCART6W",
     "ybx-claim-contract-CBBM3WOK",
     "arb-bot-contract-CCBVCCNP",
+    "fxdao-oracle-CB5OTV4G",
 ];
 
 /// Minimum functions differentially executed. Guards against silent coverage
@@ -169,12 +170,20 @@ const EXECUTED_FN_FLOOR: usize = 140;
 /// structs `set_pool`, `remove_pool`, `distribute` and `withdraw` write
 /// back, whose fields it does not bind.
 ///
-/// 2157 at issue #162's SDK 30 fixtures, up from 2061: `sdk30/test_events`
+/// 2833 at issue #80's decoded-struct layout, up from 2061: fxdao-oracle
+/// compiles and is executed for the first time (14 functions, 1256 cases,
+/// 0 divergences). Its holes are in 13 functions: the getters return a
+/// field of the stored struct the lift does not bind, and `init`'s
+/// "already initialized" flag comes from an `Option` getter the lift does
+/// not read (it read the getter's last-walked path, and `init` always
+/// failed).
+///
+/// 2929 with issue #162's SDK 30 fixtures on top: `sdk30/test_events`
 /// (rs-soroban-sdk v30.0.0's `tests/events`) is executed for the first time
 /// (6 functions, 440 cases, 0 divergences). Its `transfer` reaches the same
 /// `to_muxed_id` hole as `transfer` in the two SDK 26 events fixtures (96
 /// cases): the muxed id is not tracked to the field it is published in.
-const HOLE_CASE_CEILING: usize = 2157;
+const HOLE_CASE_CEILING: usize = 2929;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -202,9 +211,13 @@ const HOLE_CASE_CEILING: usize = 2157;
 /// 24 at issue #73's unchecked element reads, up from 17: seven fxdao-llp
 /// functions (see [`HOLE_CASE_CEILING`]).
 ///
-/// 25 at issue #162's SDK 30 fixtures, up from 24: `sdk30/test_events`'s
+/// 37 at issue #80's decoded-struct layout, up from 24: thirteen
+/// fxdao-oracle functions, executed for the first time (see
+/// [`HOLE_CASE_CEILING`]).
+///
+/// 38 with issue #162's SDK 30 fixtures on top: `sdk30/test_events`'s
 /// `transfer` (see [`HOLE_CASE_CEILING`]).
-const HOLE_FN_CEILING: usize = 25;
+const HOLE_FN_CEILING: usize = 38;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against

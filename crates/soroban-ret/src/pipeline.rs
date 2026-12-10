@@ -8421,18 +8421,31 @@ fn is_pure_value(expr: &SorobanExpr) -> bool {
 // Stage 4q: Replace incomplete struct reconstructions with parameter references
 // ---------------------------------------------------------------------------
 
-/// Check if a struct construction has artifact fields (UnknownVal, Local(N), or unresolved var_N).
-fn struct_has_artifacts(fields: &[(String, SorobanExpr)]) -> bool {
-    fields.iter().any(|(_, v)| {
-        matches!(v, SorobanExpr::UnknownVal)
-            || matches!(v, SorobanExpr::Local(_))
-            || matches!(v, SorobanExpr::NamedLocal(n) if n.starts_with("var_"))
-    })
+/// The parameter `p` when every field `f` of a struct literal is `p.f`
+/// (through a `ValConvert`), field by field under its own name.
+fn struct_copied_from_param(fields: &[(String, SorobanExpr)]) -> Option<String> {
+    let mut source: Option<&str> = None;
+    for (name, e) in fields {
+        let e = match e {
+            SorobanExpr::ValConvert { value, .. } => value,
+            other => other,
+        };
+        let SorobanExpr::FieldAccess { object, field } = e else {
+            return None;
+        };
+        let SorobanExpr::Param(p) = &**object else {
+            return None;
+        };
+        if field != name || source.is_some_and(|s| s != p) {
+            return None;
+        }
+        source = Some(p);
+    }
+    source.map(str::to_string)
 }
 
-/// Replace incomplete struct reconstructions with parameter references.
-/// When StructConstruct has artifact fields and a parameter of the same type exists
-/// (unambiguously), replace the entire StructConstruct with Param(name).
+/// A struct literal that copies a parameter of its type field by field is
+/// that parameter.
 fn replace_incomplete_struct_with_param(
     body: &mut [SorobanStmt],
     params: &[FnParam],
@@ -8493,23 +8506,23 @@ fn replace_incomplete_struct_in_expr(
     params: &[FnParam],
     registry: &TypeRegistry,
 ) {
-    // First, try to replace this expression itself if it's an incomplete StructConstruct
+    // `S { a: p.a, b: p.b }` with `p: S` is `p`. A literal with a field that
+    // is not `p.f` stays: a hole there (`S { a: todo!(), b: p.b }`) may be
+    // `p.a`, or a new value (`p.a + 1`), and the parameter would claim the
+    // first (issue #80).
     if let SorobanExpr::StructConstruct { type_name, fields } = expr
-        && struct_has_artifacts(fields)
+        && let Some(p) = struct_copied_from_param(fields)
+        && params.iter().any(|fp| {
+            fp.name == p
+                && registry.resolve_type_name(&fp.type_def).as_deref() == Some(type_name.as_str())
+        })
+        && registry
+            .get_struct(type_name)
+            .is_some_and(|st| st.fields.len() == fields.len())
     {
-        // Find params whose type resolves to this struct type
-        let matching: Vec<&FnParam> = params
-            .iter()
-            .filter(|p| {
-                registry.resolve_type_name(&p.type_def).as_deref() == Some(type_name.as_str())
-            })
-            .collect();
-        // Only replace when exactly one param matches (no ambiguity)
-        if matching.len() == 1 {
-            cov_mark::hit!(stage_4q_struct_replaced_with_param);
-            *expr = SorobanExpr::Param(matching[0].name.clone());
-            return;
-        }
+        cov_mark::hit!(stage_4q_struct_replaced_with_param);
+        *expr = SorobanExpr::Param(p);
+        return;
     }
 
     // Recurse into sub-expressions
@@ -9108,6 +9121,17 @@ fn bind_orphan_struct_get(
                 _ => None,
             };
 
+            // A name a parameter already has would shadow it: a later read
+            // of the parameter would read this value instead (fxdao-oracle's
+            // `init` stored the read-back `CoreData` where it stores its
+            // `core_data` argument, issue #80). The read stays unbound.
+            let binding_name = binding_name.filter(|n| {
+                let clash = func.params.iter().any(|p| &p.name == n);
+                if clash {
+                    cov_mark::hit!(orphan_get_binding_would_shadow_param);
+                }
+                !clash
+            });
             if let Some(name) = binding_name {
                 // Convert Expr(StorageGet) → Let(name, StorageGet)
                 let SorobanStmt::Expr(get_expr) =
