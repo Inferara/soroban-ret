@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a storage flag read through a defaulting `bool` getter is the condition it guards (issue #66)
+
+- Comet reads its `Freeze` flag through a helper that is
+  `get::<_, bool>(&DataKey::Freeze).unwrap_or(false)`. The five entry
+  points that refuse to run while frozen (`join_pool`, both swaps, both
+  single-token deposits) rendered the read as a discarded statement and the
+  test as `if todo!() { .. } else { panic_with_error!(.., ErrFreezeOnlyWithdrawals) }`.
+- The helper is recognized from its whole body: a missing key returns
+  `false`, tag `True` returns `true`, tag `False` returns `false`, any other
+  tag traps, as the SDK's `bool` decode inside `get` does. It now reads
+  `if !env.storage().instance().get::<_, bool>(&DataKey::Freeze).unwrap_or(false)`.
+
+Comet only (5 conditions). Corpus errors unchanged (195). Restoration
+86.8 → 86.9 (comet 89.4 → 89.8). Equivalence unchanged (0 divergences, 2929
+holes).
+
 ### Fixed — a parameter decoded to its declared type leaves no trap guard (issue #66)
 
 - A proven decode helper's status was kept unknown, so a trap on a failed

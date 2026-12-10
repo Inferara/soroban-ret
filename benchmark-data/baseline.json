@@ -1,6 +1,6 @@
 {
   "corpus": "benchmark-data/mainnet",
-  "overall_restoration": 86.8,
+  "overall_restoration": 86.9,
   "contracts": [
     {
       "file": "aqua-amm-CBQDHNBF.wasm",
@@ -113,12 +113,12 @@
     {
       "file": "comet-blnd-usdc-amm-CAS3FL6T.wasm",
       "entity": "Comet BLND-USDC AMM",
-      "restoration_pct": 89.4,
+      "restoration_pct": 89.8,
       "spec_functions": 30,
       "fn_clean": 5,
       "fn_partial": 25,
       "fn_logic_lost": 0,
-      "artifacts_total": 139,
+      "artifacts_total": 134,
       "wasm_size": 29046,
       "error": null
     },

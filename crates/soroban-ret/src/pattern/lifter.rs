@@ -6984,6 +6984,33 @@ impl<'a> LiftContext<'a> {
                             self.found_host_calls = true;
                             cov_mark::hit!(defaulting_collection_getter_recovered);
                             true
+                        } else if num_results == 1
+                            && args.is_empty()
+                            && let Some(getter) = detect_defaulting_bool_getter(
+                                self.wasm_module,
+                                self.registry,
+                                *target_idx,
+                            )
+                        {
+                            // `get::<_, bool>(&KEY).unwrap_or(false)`, the
+                            // whole helper proven (issue #66). Bound once:
+                            // the bytecode reads the key once.
+                            let var_idx = self.locals.len() as u32;
+                            self.locals.push(StackVal::LetBinding(var_idx));
+                            self.stmts.push(SorobanStmt::Let {
+                                name: format!("var_{var_idx}"),
+                                mutable: false,
+                                value: SorobanExpr::StorageGet {
+                                    storage_type: getter.storage_type,
+                                    key: Box::new(getter.key),
+                                    unwrap: false,
+                                    on_missing: Some(Box::new(SorobanExpr::BoolLiteral(false))),
+                                },
+                            });
+                            self.stack.push(StackVal::LetBinding(var_idx));
+                            self.found_host_calls = true;
+                            cov_mark::hit!(defaulting_bool_getter_recovered);
+                            true
                         } else if let Some(h) =
                             self.try_lower_defaulting_i128_getter(*target_idx, &args, num_results)
                         {
@@ -29680,6 +29707,136 @@ enum Int128Type {
     I128,
 }
 
+/// A recognized defaulting `bool` getter: see
+/// [`detect_defaulting_bool_getter`].
+struct DefaultingBoolGetterInfo {
+    storage_type: StorageType,
+    key: SorobanExpr,
+}
+
+/// Recognize a "defaulting bool getter" (issue #66): a zero-parameter
+/// `() -> i32` helper implementing
+/// `env.storage().<dur>().get::<_, bool>(&KEY).unwrap_or(false)` — comet's
+/// `Freeze` flag, whose lost result guarded five entry points. The whole
+/// body is matched, so every path is the getter's:
+///
+/// ```text
+/// block
+///   <key> local.tee k  i64.const ST  call has
+///   if (result i32)
+///     i32.const 1
+///     local.get k  i64.const ST  call get
+///     i32.wrap_i64  i32.const 255  i32.and  local.tee t
+///     i32.const 0  i32.ne  i32.const 1  i32.shl     ;; t != 0 → 2
+///     local.get t  i32.const 1  i32.eq  select       ;; t == 1 → 1
+///     local.tee t  i32.const 2  i32.eq  br_if 1      ;; not a bool → trap
+///     local.get t  i32.const 0  i32.ne
+///   else
+///     i32.const 0                                    ;; missing → false
+///   end
+///   return
+/// end
+/// unreachable
+/// ```
+///
+/// The SDK's `bool` decode reads tag `True` (1) as `true` and `False` (0)
+/// as `false` and fails on any other tag, which `get` unwraps into a trap:
+/// exactly the three outcomes above. `<key>` is a constant or a call of a
+/// key constructor whose result [`load_struct_const_key`] proves.
+fn detect_defaulting_bool_getter(
+    module: &WasmModule,
+    registry: &TypeRegistry,
+    func_idx: u32,
+) -> Option<DefaultingBoolGetterInfo> {
+    use crate::wasm::ir::{BlockType, WasmInstr as W, WasmType};
+    let ft = module.get_func_type(func_idx)?;
+    if !ft.params.is_empty() || ft.results.as_slice() != [WasmType::I32] {
+        return None;
+    }
+    let func = module.get_function(func_idx)?;
+    let body = func.body.as_slice();
+    let body = match body {
+        [rest @ .., W::End] if !matches!(rest.last(), Some(W::Unreachable)) => body,
+        [rest @ .., W::End] => rest,
+        _ => body,
+    };
+    let [W::Block { .. }, rest @ ..] = body else {
+        return None;
+    };
+    // The key: a constant, or one constant passed to a key constructor.
+    let (key_len, ctor) = match rest {
+        [W::I64Const(_), W::LocalTee(_), ..] => (1, None),
+        [
+            W::I32Const(_) | W::I64Const(_),
+            W::Call(c),
+            W::LocalTee(_),
+            ..,
+        ] => (2, Some(*c)),
+        _ => return None,
+    };
+    let rest = &rest[key_len..];
+    let [
+        W::LocalTee(k),
+        W::I64Const(st),
+        W::Call(has),
+        W::If {
+            block_type: BlockType::Value(WasmType::I32),
+        },
+        W::I32Const(1),
+        W::LocalGet(k2),
+        W::I64Const(st2),
+        W::Call(get),
+        W::I32WrapI64,
+        W::I32Const(255),
+        W::I32And,
+        W::LocalTee(t),
+        W::I32Const(0),
+        W::I32Ne,
+        W::I32Const(1),
+        W::I32Shl,
+        W::LocalGet(t2),
+        W::I32Const(1),
+        W::I32Eq,
+        W::Select,
+        W::LocalTee(t3),
+        W::I32Const(2),
+        W::I32Eq,
+        W::BrIf(1),
+        W::LocalGet(t4),
+        W::I32Const(0),
+        W::I32Ne,
+        W::Else,
+        W::I32Const(0),
+        W::End,
+        W::Return,
+        W::End,
+        W::Unreachable,
+    ] = rest
+    else {
+        return None;
+    };
+    if k != k2 || st != st2 || t != t2 || t != t3 || t != t4 || k == t {
+        return None;
+    }
+    if !func_reaches_host(module, *has, HostModule::Ledger, "has_contract_data", 0)
+        || !func_reaches_host(module, *get, HostModule::Ledger, "get_contract_data", 0)
+    {
+        return None;
+    }
+    // A key constructor computes the key and does nothing else.
+    if let Some(c) = ctor
+        && (function_calls_host_in_chain(module, c, HostModule::Ledger, "put_contract_data", 3)
+            || function_calls_host_in_chain(module, c, HostModule::Ledger, "del_contract_data", 3)
+            || function_calls_module_in_chain(module, c, HostModule::Call, 3))
+    {
+        return None;
+    }
+    let storage_type = detect_storage_type_in_chain(module, func_idx, 3)?;
+    let key = load_struct_const_key(module, registry, func)?;
+    cov_mark::hit!(defaulting_bool_getter_classified);
+    Some(DefaultingBoolGetterInfo { storage_type, key })
+}
+
 /// A `get(&key).unwrap_or(0)` helper for a 128-bit integer, writing the value
 /// as `[lo@0, hi@8]` through its result pointer: the original key-less `u128`
 /// form ([`detect_defaulting_u128_getter`]), or one whose key is built from
@@ -37621,6 +37778,48 @@ mod tests {
     //! for narrow unit tests of attacker-surface helpers so future regressions
     //! land here first.
     use super::*;
+
+    /// Issue #66: comet's `Freeze` helper (func 91) is
+    /// `get::<_, bool>(&DataKey::Freeze).unwrap_or(false)`. A helper whose
+    /// missing key reads `true`, or whose non-bool value does not trap, is
+    /// not.
+    #[test]
+    fn comets_freeze_flag_is_a_defaulting_bool_getter() {
+        use crate::wasm::ir::WasmInstr as W;
+        let wasm =
+            include_bytes!("../../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm");
+        let registry = TypeRegistry::from_wasm(wasm).expect("registry");
+        let base = WasmModule::parse(wasm).expect("module parses");
+        let g = detect_defaulting_bool_getter(&base, &registry, 91).expect("classified");
+        assert_eq!(g.storage_type, StorageType::Instance);
+        // `DataKey::Freeze`'s encoding, a vector of its name (rendered as the
+        // variant later).
+        assert_eq!(
+            g.key,
+            SorobanExpr::VecConstruct(vec![SorobanExpr::SymbolLiteral("Freeze".to_string())])
+        );
+        let local = (91 - base.num_imported_functions) as usize;
+        let mutated = |f: &dyn Fn(&mut Vec<W>)| {
+            let mut m = WasmModule::parse(wasm).expect("module parses");
+            f(&mut m.functions[local].body);
+            detect_defaulting_bool_getter(&m, &registry, 91).is_some()
+        };
+        // Missing key reads `true`.
+        assert!(!mutated(&|b| {
+            let e = b.iter().position(|i| matches!(i, W::Else)).expect("else");
+            b[e + 1] = W::I32Const(1);
+        }));
+        // A non-bool value is returned, not trapped on.
+        assert!(!mutated(&|b| {
+            let t = b
+                .iter()
+                .position(|i| matches!(i, W::BrIf(1)))
+                .expect("trap");
+            b[t] = W::Drop;
+        }));
+        // Another function is not the getter.
+        assert!(detect_defaulting_bool_getter(&base, &registry, 92).is_none());
+    }
 
     // ----- steps_a_counter_to_its_test (issue #80 review) --------------
 
