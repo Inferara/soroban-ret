@@ -41674,11 +41674,6 @@ mod tests {
         assert!(!run(&field_check));
     }
 
-    /// Issue #66: the typed invoke wrappers of mainnet contracts test the
-    /// decode's status with an `if` around the trap: `disc != 0` (blend-
-    /// backstop func 72, out pointer `fp + 8`) or `disc == 1` (aqua-rewards
-    /// funcs 85 and 217). An `if` that does anything but trap is a handled
-    /// failure.
     /// comet's `__muloti4` (func 148) is the known compiler-rt build and
     /// agrees with `checked_mul` on every proof pair; its `__multi3` helper
     /// (func 147) is not it (issue #66).
@@ -41699,6 +41694,11 @@ mod tests {
         );
     }
 
+    /// Issue #66: the typed invoke wrappers of mainnet contracts test the
+    /// decode's status with an `if` around the trap: `disc != 0` (blend-
+    /// backstop func 72, out pointer `fp + 8`) or `disc == 1` (aqua-rewards
+    /// funcs 85 and 217). An `if` that does anything but trap is a handled
+    /// failure.
     /// The SDK's `u64` decoder fails only on a wrong tag; one that also
     /// range-checks a decoded number, or traps on one, does not (PR #178
     /// review).
