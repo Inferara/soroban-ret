@@ -1,28 +1,28 @@
 {
   "corpus": "benchmark-data/mainnet",
-  "overall_restoration": 86.5,
+  "overall_restoration": 86.4,
   "contracts": [
     {
       "file": "aqua-amm-CBQDHNBF.wasm",
       "entity": "Aqua AMM",
-      "restoration_pct": 88.8,
+      "restoration_pct": 89.2,
       "spec_functions": 75,
       "fn_clean": 13,
       "fn_partial": 61,
       "fn_logic_lost": 1,
-      "artifacts_total": 552,
+      "artifacts_total": 592,
       "wasm_size": 44514,
       "error": null
     },
     {
       "file": "aqua-rewards-CCY2PXGM.wasm",
       "entity": "Aqua Rewards",
-      "restoration_pct": 87.0,
+      "restoration_pct": 86.1,
       "spec_functions": 76,
       "fn_clean": 17,
       "fn_partial": 55,
       "fn_logic_lost": 4,
-      "artifacts_total": 1685,
+      "artifacts_total": 1932,
       "wasm_size": 54833,
       "error": null
     },
@@ -53,12 +53,12 @@
     {
       "file": "blend-backstop-CAQQR5SW.wasm",
       "entity": "Blend Backstop",
-      "restoration_pct": 88.8,
+      "restoration_pct": 87.4,
       "spec_functions": 17,
-      "fn_clean": 4,
-      "fn_partial": 12,
+      "fn_clean": 3,
+      "fn_partial": 13,
       "fn_logic_lost": 1,
-      "artifacts_total": 64,
+      "artifacts_total": 193,
       "wasm_size": 30772,
       "error": null
     },
@@ -161,7 +161,7 @@
     {
       "file": "fxdao-vault-CCUN4RXU.wasm",
       "entity": "FxDAO Vault",
-      "restoration_pct": 90.3,
+      "restoration_pct": 90.8,
       "spec_functions": 2,
       "fn_clean": 0,
       "fn_partial": 2,
