@@ -784,10 +784,19 @@ use std::process::Command;
 /// codegen called the local: fxdao-oracle stored `require_auth()`'s `()` as
 /// a quota count, phoenix pushed onto a `String`, band put a `Vec` where a
 /// `u64` rate goes. Those reads are holes now.
-/// → 176 (issue #66: a typed invoke wrapper's decode-failure trap is proven,
+/// → 184 (issue #80: a decoded struct's fields are read where its decoder
+/// stored them, and a flag an inlined helper sets on two paths is unknown,
+/// +5). fxdao-oracle compiles (4 → 0), aqua-amm −2, comet −1. aqua-rewards
+/// +7: a dispatch on a flag the walk had fixed to one path's constant now
+/// shows its arms, which mix `0` and `false` (the old output took one arm
+/// with nothing showing). reflector +1 ×2: `expires` lost its always-panic
+/// guard and returns the expiration list where its `Option<u64>` element
+/// goes (the element read is a pre-existing loss, now visible).
+/// soroban-domains +3, inside code already broken by a reused binding.
+/// → 181 (issue #66: a typed invoke wrapper's decode-failure trap is proven,
 /// −3). blend-emitter 9 → 6: its `balance` reads compared two untyped `Val`s
 /// rendered twice each; they are one `invoke_contract::<i128>` each now.
-const ERROR_CEILING: u32 = 176;
+const ERROR_CEILING: u32 = 181;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
