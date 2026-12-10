@@ -5419,6 +5419,34 @@ fn a_joined_bool_used_as_a_number_is_one_or_zero() {
     );
 }
 
+/// A function returning an integer that returns the flag itself returns
+/// `1` or `0`, not the `bool` (PR #179 review).
+#[test]
+fn a_joined_bool_returned_as_a_number_is_one_or_zero() {
+    // The spec of `f(a: u64, b: u64) -> u64`, XDR.
+    let wat = r#"(module
+  (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\00\06")
+  (import "x" "4" (func $ts (result i64)))
+  (func (export "f") (param $a i64) (param $b i64) (result i64)
+    call $ts
+    local.get $a
+    i64.lt_u
+    if (result i64)
+      call $ts
+      drop
+      i64.const 1
+    else
+      i64.const 0
+    end))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    let flat = squashed(&src);
+    assert!(
+        flat.contains("if var_") && flat.contains("{ 1 } else { 0 }"),
+        "the returned flag is a number:\n{src}"
+    );
+}
+
 /// The same flag returned by an inlined helper reaches the caller as the
 /// helper call's result, and is still read back as `1` or `0` (PR #179
 /// review).

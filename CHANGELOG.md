@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `prices` would otherwise have returned its timestamp.
 - The joined flag read as a number is `1` or `0` also when an inlined helper
   returns it: the caller holds it as the helper call's result.
+- A function returning an integer that returns the flag itself returns `1`
+  or `0`, not the `bool`.
 
 soroban-domains' `init` now refuses a second call
 (`if exists { panic_with_error!(&env, ContractErrors::AlreadyStarted); }`),

@@ -16295,6 +16295,9 @@ fn lift_function_body_once(
         }
     }
 
+    // After the implicit return, which can return a joined flag.
+    return_joined_flags_as_numbers(&mut ctx.stmts, return_type);
+
     // A cross-contract call that its consumers rendered again is read through
     // a binding (issue #80). After the implicit return, which can be one of
     // those consumers.
@@ -37009,6 +37012,69 @@ fn stack_val_to_arith_expr_inner(
             bool_binding_as_int(SorobanExpr::Not(Box::new(SorobanExpr::Local(id))))
         }
         _ => stack_val_to_expr_inner(val, params, registry, frame_slots, visiting),
+    }
+}
+
+/// A function returning an integer that returns a joined flag returns the
+/// integer it was in wasm, `1` or `0` (PR #179 review): the flag is a `bool`
+/// binding, which a `u64` function cannot return as it is. Each `return` of
+/// one (or of its negation), and a final bare value, becomes `if f { 1 } else
+/// { 0 }`.
+#[inline(never)]
+fn return_joined_flags_as_numbers(stmts: &mut [SorobanStmt], return_type: &Option<ScSpecTypeDef>) {
+    fn integer(t: &ScSpecTypeDef) -> bool {
+        match t {
+            ScSpecTypeDef::U32
+            | ScSpecTypeDef::I32
+            | ScSpecTypeDef::U64
+            | ScSpecTypeDef::I64
+            | ScSpecTypeDef::U128
+            | ScSpecTypeDef::I128 => true,
+            ScSpecTypeDef::Result(r) => integer(&r.ok_type),
+            _ => false,
+        }
+    }
+    fn flag(e: &SorobanExpr) -> bool {
+        match e {
+            SorobanExpr::Local(id) => BOOL_JOIN_BINDINGS.with(|t| t.borrow().contains(id)),
+            SorobanExpr::Not(inner) => flag(inner),
+            _ => false,
+        }
+    }
+    fn walk(stmts: &mut [SorobanStmt]) {
+        for s in stmts {
+            match s {
+                SorobanStmt::Return(Some(e)) if flag(e) => {
+                    *e = bool_binding_as_int(e.clone());
+                }
+                SorobanStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    walk(then_body);
+                    walk(else_body);
+                }
+                SorobanStmt::Loop { body }
+                | SorobanStmt::For { body, .. }
+                | SorobanStmt::Block(body) => walk(body),
+                SorobanStmt::Match { arms, .. } => {
+                    for a in arms {
+                        walk(&mut a.body);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if !return_type.as_ref().is_some_and(integer) {
+        return;
+    }
+    walk(stmts);
+    if let Some(SorobanStmt::Expr(e)) = stmts.last_mut()
+        && flag(e)
+    {
+        *e = bool_binding_as_int(e.clone());
     }
 }
 
