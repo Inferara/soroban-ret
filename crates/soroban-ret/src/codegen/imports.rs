@@ -574,6 +574,7 @@ mod tests {
             events: BTreeMap::new(),
             meta: Vec::new(),
             spec_entries: Vec::new(),
+            synthetic_structs: std::collections::BTreeMap::new(),
         }
     }
 

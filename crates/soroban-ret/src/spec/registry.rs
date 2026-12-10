@@ -66,6 +66,10 @@ pub struct TypeRegistry {
     pub events: BTreeMap<String, ScSpecEventV0>,
     pub meta: Vec<ScMetaEntry>,
     pub spec_entries: Vec<ScSpecEntry>,
+    /// Structs added to `structs` that the spec does not declare: types the
+    /// contract decodes from another contract's result, named by a
+    /// placeholder (issue #66). Each maps to its doc line.
+    pub synthetic_structs: BTreeMap<String, String>,
 }
 
 impl TypeRegistry {
@@ -125,6 +129,7 @@ impl TypeRegistry {
             events,
             meta,
             spec_entries,
+            synthetic_structs: BTreeMap::new(),
         })
     }
 

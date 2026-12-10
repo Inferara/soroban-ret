@@ -211,6 +211,23 @@ pub fn generate_struct(spec: &ScSpecUdtStructV0) -> TokenStream {
     strip_export_false(struct_tokens(spec).unwrap_or_default())
 }
 
+/// Generate a struct this contract decodes but its spec does not declare
+/// (issue #66): its name is a placeholder, so it is documented as one and
+/// kept out of the rebuilt contract's spec (`export = false`).
+pub fn generate_placeholder_struct(spec: &ScSpecUdtStructV0, doc: &str) -> TokenStream {
+    let tokens = generate_struct(spec);
+    let source = tokens.to_string();
+    let Some(at) = source.find("# [contracttype]") else {
+        return tokens;
+    };
+    let doc = proc_macro2::Literal::string(doc).to_string();
+    let source = format!(
+        "# [doc = {doc}] # [contracttype (export = false)]{}",
+        &source[at + "# [contracttype]".len()..]
+    );
+    source.parse().unwrap_or(tokens)
+}
+
 /// Generate a union (complex enum) type definition
 pub fn generate_union(spec: &ScSpecUdtUnionV0) -> TokenStream {
     strip_export_false(union_tokens(spec).unwrap_or_default())
