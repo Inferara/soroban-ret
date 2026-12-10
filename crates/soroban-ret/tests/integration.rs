@@ -5264,3 +5264,21 @@ fn a_block_ending_in_the_function_return_ends_the_success_path() {
         "the accepted change must return Ok before the no-change error:\n{body}"
     );
 }
+
+#[test]
+fn a_void_helper_early_return_puts_its_error_in_the_else() {
+    // Issue #80: aqua's `init_pools_plane` calls a helper that is
+    // `if !has(Plane) { set(Plane, plane); return } fail(PlaneAlreadyInitialized)`.
+    // Inlined, the helper's `return` was stripped and the error ran after
+    // the write: the function always panicked.
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm");
+    let source = decompile(wasm).expect("decompilation failed");
+    assert_in_fn(
+        &source,
+        "pub fn init_pools_plane",
+        &[
+            "if !env.storage().instance().has(&DataKey::Plane) {",
+            "env.storage().instance().set(&DataKey::Plane, &plane);\n        } else {\n            panic_with_error!(&env, LiquidityPoolError::PlaneAlreadyInitialized);",
+        ],
+    );
+}

@@ -62,7 +62,8 @@ divergences, 2157 holes).
 
 45 lost guards removed: aqua-amm 10, aqua-rewards 12, blend-backstop 10,
 blend-emitter 6, arb-bot 2, the two blend pools 3 each. Corpus errors 184 →
-181 on top of #168 (blend-emitter 9 → 6). Restoration 86.1 → 86.2 (blend pools 91.9 →
+181 on top of #168 (blend-emitter 9 → 6); with the two entries above,
+205 → 195 on top of #173. Restoration 86.1 → 86.2 (blend pools 91.9 →
 93.0, blend-emitter 88.9 → 89.7, arb-bot 94.9 → 95.3). Equivalence
 unchanged (0 divergences, 2157 holes).
 
@@ -81,6 +82,19 @@ unchanged (0 divergences, 2157 holes).
 
 21 lost guards removed: aqua-amm 5, aqua-rewards 7, soroswap 5, and one
 each in blend-backstop and the two blend pools. Corpus errors unchanged. Equivalence unchanged (0 divergences, 2157 holes).
+
+### Fixed — an inlined helper's early return no longer runs its error after the work (issue #80)
+
+- A helper with no result that does `if ok { work; return } fail(E)` lost
+  its `return` when inlined, so `fail(E)` ran after the work too. aqua's
+  `init_pools_plane` always panicked with `PlaneAlreadyInitialized`, the
+  role checks dropped their `BadRoleUsage` error, and several functions
+  ended at `todo!("decompiled return value")`. The error now goes in the
+  `else` (`if !c { fail(E) }` when the arm has nothing else). Only when
+  the error is all that follows the `if`.
+- Corpus soundness ceiling 184 → 205: the recovered bodies (aqua-amm,
+  aqua-rewards, blend-backstop) show code the walk already produced and the
+  early cut hid.
 
 ### Fixed — a success path that returns from inside a block no longer runs on into the error after it (issue #80)
 

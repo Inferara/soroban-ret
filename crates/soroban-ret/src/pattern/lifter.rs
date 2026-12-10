@@ -17067,6 +17067,20 @@ fn lift_inline_call_in(
     // a terminator, stripping subsequent statements from the parent function.
     convert_loop_returns_to_breaks(&mut ctx.stmts);
 
+    // A helper with no result returns early with `if c { A; return } B`:
+    // `B` runs only where `c` does not hold. Inlined, its `return` leaves
+    // only the helper, and the optimizer strips a `return;` ending a body,
+    // so `B` would run after `A` too (aqua's `init_pools_plane`: `if
+    // !has(Plane) { set(Plane) }` fell into `PlaneAlreadyInitialized`).
+    // Within the helper the two forms are the same, so put `B` in the
+    // `else` (issue #80).
+    if wasm_module
+        .get_func_type(target_idx)
+        .is_some_and(|t| t.results.is_empty())
+    {
+        fold_void_early_returns(&mut ctx.stmts);
+    }
+
     // The SDK's `Ord` for an object: `select(-1, r != 0, r < 0)` of
     // `r = obj_cmp(a, b)`, the `Ordering` as a byte. It is no expression
     // (a select of a sign test), but it is a value the caller tests, so
@@ -17089,6 +17103,91 @@ fn lift_inline_call_in(
         content: Some((ctx.stmts, return_expr)),
         memory_stores: ctx.memory_stores,
         stack_result: None,
+    }
+}
+
+/// `if c { A; return } fail(E)` → `if c { A } else { fail(E) }` (and the
+/// same with the `return` ending the `else` arm), through each arm's own
+/// sequence: in a function with no result the two are the same.
+fn fold_void_early_returns(stmts: &mut Vec<SorobanStmt>) {
+    fold_void_early_returns_in(stmts, true);
+}
+
+/// [`fold_void_early_returns`] over a sequence whose end is the helper's
+/// end (`at_end`) or not. A `return` leaves the whole helper, so it can be
+/// dropped only where what follows its arm is the helper's end on every
+/// enclosing level: in `if outer { if c { A; return } fail(E) } B`, dropping
+/// it would run `B` after `A` (Greptile P1 on PR #173).
+fn fold_void_early_returns_in(stmts: &mut Vec<SorobanStmt>, at_end: bool) {
+    let mut i = 0;
+    while i < stmts.len() {
+        // Only a rest that is the helper's contract error and nothing else:
+        // any other rest holds the helper's own decode traps, which the
+        // optimizer drops as strays when they follow work.
+        let rest_here = at_end
+            && i + 2 == stmts.len()
+            && matches!(
+                stmts[i + 1],
+                SorobanStmt::Expr(SorobanExpr::PanicWithError(_))
+            );
+        if let SorobanStmt::If {
+            then_body,
+            else_body,
+            ..
+        } = &mut stmts[i]
+            && rest_here
+        {
+            let ends = |b: &[SorobanStmt]| matches!(b.last(), Some(SorobanStmt::Return(None)));
+            let falls = |b: &[SorobanStmt]| !b.last().is_some_and(is_terminator_stmt);
+            let (then_ret, else_ret) = (ends(then_body), ends(else_body));
+            let target = if then_ret && falls(else_body) {
+                Some(false)
+            } else if else_ret && falls(then_body) && !else_body.is_empty() {
+                Some(true)
+            } else {
+                None
+            };
+            if let Some(into_then) = target {
+                cov_mark::hit!(void_helper_early_return_folded);
+                let rest: Vec<SorobanStmt> = stmts.drain(i + 1..).collect();
+                let SorobanStmt::If {
+                    condition,
+                    then_body,
+                    else_body,
+                } = &mut stmts[i]
+                else {
+                    unreachable!()
+                };
+                let (ret_arm, run_arm) = if into_then {
+                    (&mut *else_body, &mut *then_body)
+                } else {
+                    (&mut *then_body, &mut *else_body)
+                };
+                ret_arm.pop();
+                run_arm.extend(rest);
+                // `if c {} else { B }` reads as `if !c { B }`.
+                if then_body.is_empty() {
+                    *condition = SorobanExpr::Not(Box::new(std::mem::replace(
+                        condition,
+                        SorobanExpr::UnknownVal,
+                    )));
+                    std::mem::swap(then_body, else_body);
+                }
+            }
+        }
+        // An arm's end is the helper's end only for the sequence's last
+        // statement, in a sequence that ends the helper.
+        let arm_at_end = at_end && i + 1 == stmts.len();
+        if let SorobanStmt::If {
+            then_body,
+            else_body,
+            ..
+        } = &mut stmts[i]
+        {
+            fold_void_early_returns_in(then_body, arm_at_end);
+            fold_void_early_returns_in(else_body, arm_at_end);
+        }
+        i += 1;
     }
 }
 
@@ -40752,6 +40851,99 @@ mod tests {
             result_bindings_defined_in(&stmts, &[StackVal::I64(0)]),
             (vec![], false)
         );
+    }
+
+    /// A void helper's `if c { A; return } fail(E)` puts `fail(E)` in the
+    /// `else`; any other rest after the `if` (a stray decode trap, more
+    /// work) is left as it is (issue #80).
+    #[test]
+    fn fold_void_early_returns_moves_only_the_contract_error() {
+        let fail = || {
+            SorobanStmt::Expr(SorobanExpr::PanicWithError(
+                SorobanExpr::ContractError {
+                    error_code: 202,
+                    error_type: None,
+                    variant_name: None,
+                }
+                .into(),
+            ))
+        };
+        let work = || SorobanStmt::Expr(SorobanExpr::LedgerTimestamp);
+        let guard = |then_body: Vec<SorobanStmt>| SorobanStmt::If {
+            condition: SorobanExpr::Param("c".into()),
+            then_body,
+            else_body: vec![],
+        };
+        let mut stmts = vec![guard(vec![work(), SorobanStmt::Return(None)]), fail()];
+        fold_void_early_returns(&mut stmts);
+        assert_eq!(
+            format!("{stmts:?}"),
+            format!(
+                "{:?}",
+                vec![SorobanStmt::If {
+                    condition: SorobanExpr::Param("c".into()),
+                    then_body: vec![work()],
+                    else_body: vec![fail()],
+                }]
+            )
+        );
+        // Nothing but the return in the arm: `if !c { fail }`.
+        let mut stmts = vec![guard(vec![SorobanStmt::Return(None)]), fail()];
+        fold_void_early_returns(&mut stmts);
+        assert_eq!(
+            format!("{stmts:?}"),
+            format!(
+                "{:?}",
+                vec![SorobanStmt::If {
+                    condition: SorobanExpr::Not(Box::new(SorobanExpr::Param("c".into()))),
+                    then_body: vec![fail()],
+                    else_body: vec![],
+                }]
+            )
+        );
+        // Nested, with work after the outer `if`: the inner `return` also
+        // skips that work, so it stays (Greptile P1 on PR #173).
+        let nested = vec![
+            SorobanStmt::If {
+                condition: SorobanExpr::Param("outer".into()),
+                then_body: vec![guard(vec![work(), SorobanStmt::Return(None)]), fail()],
+                else_body: vec![],
+            },
+            work(),
+        ];
+        let mut stmts = nested.clone();
+        fold_void_early_returns(&mut stmts);
+        assert_eq!(format!("{stmts:?}"), format!("{nested:?}"));
+        // The same nested `if` as the helper's last statement folds.
+        let mut stmts = vec![SorobanStmt::If {
+            condition: SorobanExpr::Param("outer".into()),
+            then_body: vec![guard(vec![work(), SorobanStmt::Return(None)]), fail()],
+            else_body: vec![],
+        }];
+        fold_void_early_returns(&mut stmts);
+        assert_eq!(
+            format!("{stmts:?}"),
+            format!(
+                "{:?}",
+                vec![SorobanStmt::If {
+                    condition: SorobanExpr::Param("outer".into()),
+                    then_body: vec![SorobanStmt::If {
+                        condition: SorobanExpr::Param("c".into()),
+                        then_body: vec![work()],
+                        else_body: vec![fail()],
+                    }],
+                    else_body: vec![],
+                }]
+            )
+        );
+        // A rest that is more than the error stays where it is.
+        let kept = vec![
+            guard(vec![work(), SorobanStmt::Return(None)]),
+            SorobanStmt::Expr(SorobanExpr::Panic),
+        ];
+        let mut stmts = kept.clone();
+        fold_void_early_returns(&mut stmts);
+        assert_eq!(format!("{stmts:?}"), format!("{kept:?}"));
     }
 
     /// A decode wrapper's field keeps its identity only through the SDK's

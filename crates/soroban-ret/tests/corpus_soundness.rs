@@ -793,10 +793,22 @@ use std::process::Command;
 /// guard and returns the expiration list where its `Option<u64>` element
 /// goes (the element read is a pre-existing loss, now visible).
 /// soroban-domains +3, inside code already broken by a reused binding.
-/// → 181 (issue #66: a typed invoke wrapper's decode-failure trap is proven,
-/// −3). blend-emitter 9 → 6: its `balance` reads compared two untyped `Val`s
-/// rendered twice each; they are one `invoke_contract::<i128>` each now.
-const ERROR_CEILING: u32 = 181;
+/// → 205 (issue #80: a void helper's `if c { A; return } fail(E)` puts
+/// `fail(E)` in the `else`, +21 — a deliberate honesty rise). Inlined, the
+/// helper's `return` was stripped and its contract error ran after `A`: the
+/// caller's body ended there (`todo!("decompiled return value")`) or always
+/// panicked (aqua's `init_pools_plane`, `estimate_swap`). Every function that
+/// gains an error was cut short before and now shows its body: aqua-amm +6
+/// (the three `init_*_pool`s), aqua-rewards +9 (`get_reserves`, `swap`,
+/// `estimate_deposit`, …: an `Address` compared to `1` after a `balance`
+/// call, ×8), blend-backstop +6 (`deposit`, `queue_withdrawal`, `withdraw`,
+/// `dequeue_withdrawal`: an emissions key chosen between `0` and the key).
+/// All pre-existing walk output, now visible; equivalence unchanged.
+/// → 195 (issue #66: a contract call's decode-failure and missing-key traps
+/// keep proven tests, −10). blend-emitter 9 → 6: its `balance` reads
+/// compared two untyped `Val`s rendered twice each; they are one
+/// `invoke_contract::<i128>` each now.
+const ERROR_CEILING: u32 = 195;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
