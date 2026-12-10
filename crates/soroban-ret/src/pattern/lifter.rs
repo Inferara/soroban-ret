@@ -29818,15 +29818,31 @@ fn detect_defaulting_bool_getter(
     if k != k2 || st != st2 || t != t2 || t != t3 || t != t4 || k == t {
         return None;
     }
-    if !func_reaches_host(module, *has, HostModule::Ledger, "has_contract_data", 0)
-        || !func_reaches_host(module, *get, HostModule::Ledger, "get_contract_data", 0)
-    {
+    // The reads are the host's, with nothing else done (Greptile P1 on PR
+    // #186: a helper reaching the host may also bump a lifetime, which the
+    // recovered `get` would drop). `get` is the host import itself; `has`
+    // is the import or its one-line `== true` wrapper.
+    let import = |f: u32, name: &str| {
+        module
+            .imports
+            .get_by_index(f)
+            .is_some_and(|hf| hf.module == HostModule::Ledger && hf.name == name)
+    };
+    let has_is_read = import(*has, "has_contract_data")
+        || module.get_function(*has).is_some_and(|f| {
+            matches!(
+                f.body.as_slice(),
+                [W::LocalGet(0), W::LocalGet(1), W::Call(h), W::I64Const(1), W::I64Eq]
+                | [W::LocalGet(0), W::LocalGet(1), W::Call(h), W::I64Const(1), W::I64Eq, W::End]
+                    if import(*h, "has_contract_data")
+            )
+        });
+    if !has_is_read || !import(*get, "get_contract_data") {
         return None;
     }
-    // A key constructor computes the key and does nothing else.
+    // A key constructor computes the key and touches no storage or contract.
     if let Some(c) = ctor
-        && (function_calls_host_in_chain(module, c, HostModule::Ledger, "put_contract_data", 3)
-            || function_calls_host_in_chain(module, c, HostModule::Ledger, "del_contract_data", 3)
+        && (function_calls_module_in_chain(module, c, HostModule::Ledger, 3)
             || function_calls_module_in_chain(module, c, HostModule::Call, 3))
     {
         return None;
@@ -37816,6 +37832,15 @@ mod tests {
                 .position(|i| matches!(i, W::BrIf(1)))
                 .expect("trap");
             b[t] = W::Drop;
+        }));
+        // The read goes through a helper of the bytecode's own, which may
+        // do more than read (Greptile P1 on PR #186).
+        assert!(!mutated(&|b| {
+            let g = b
+                .iter()
+                .position(|i| matches!(i, W::Call(c) if *c == 5))
+                .expect("get");
+            b[g] = W::Call(92);
         }));
         // Another function is not the getter.
         assert!(detect_defaulting_bool_getter(&base, &registry, 92).is_none());
