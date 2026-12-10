@@ -131,6 +131,19 @@ For `soroban-examples`-origin fixtures, follow the same flow against
    sweeps to verify no panics and no `var_N` / `todo!(...)` placeholders
    leak into the output.
 
+## SDK 30 builds of the SDK's own test contracts (issue #162)
+
+`sdk30/test_add_u64.wasm` and `sdk30/test_fuzz.wasm` are rs-soroban-sdk
+v30.0.0's `test_add_u64` and `test_fuzz`, built with `stellar contract build`
+(stellar-cli 30.0.1, rustc 1.95.0). They keep two SDK 30 layouts recovered:
+
+- `checked_add(..).ok_or(E)` whose overflow test is `sum >= b` branching over
+  the error arm (SDK 26 sets the error first and tests `sum < a`);
+- `panic!("..")` with the message stripped: a call to a panic handler that
+  takes nothing and is only `unreachable`.
+
+`integration.rs` (`sdk30_upstream_builds_keep_their_guards`) holds them.
+
 ## SDK 30 builds of the SDK's own `events` and `udt` test contracts (issue #162)
 
 `sdk30/test_events.wasm` is rs-soroban-sdk v30.0.0's `tests/events` built with

@@ -164,6 +164,7 @@ fn written_type(
     params: &[FnParam],
     lets: &HashMap<String, SorobanExpr>,
     registry: &TypeRegistry,
+    prior: Option<&StoredTypes>,
     depth: u8,
 ) -> Option<String> {
     if depth > 8 {
@@ -193,11 +194,36 @@ fn written_type(
             method,
             args,
         } if method == "clone" && args.is_empty() => {
-            written_type(object, params, lets, registry, depth + 1)
+            written_type(object, params, lets, registry, prior, depth + 1)
+        }
+        // A value read back unwrapped from a key whose stored type an earlier
+        // pass proved (phoenix's `p_admin`, an `AdminChange`).
+        SorobanExpr::StorageGet {
+            storage_type,
+            key,
+            unwrap: true,
+            on_missing: None,
+        } => prior?
+            .type_of(*storage_type, &key_shape(key, lets)?)
+            .map(str::to_string),
+        // A field of a value whose struct type is proven has the type the
+        // spec gives that field (phoenix's `accept_admin` stores
+        // `p_admin.new_admin`, an `AdminChange`'s `Address`).
+        SorobanExpr::FieldAccess { object, field } => {
+            let owner = written_type(object, params, lets, registry, prior, depth + 1)?;
+            let def = registry.structs.get(&owner)?;
+            let f = def
+                .fields
+                .iter()
+                .find(|f| f.name.to_utf8_string_lossy() == *field)?;
+            if matches!(f.type_, ScSpecTypeDef::Val) {
+                return None;
+            }
+            crate::pipeline::spec_type_to_string(&f.type_)
         }
         e => {
             let name = var_name(e)?;
-            written_type(lets.get(&name)?, params, lets, registry, depth + 1)
+            written_type(lets.get(&name)?, params, lets, registry, prior, depth + 1)
         }
     }
 }
@@ -235,6 +261,23 @@ impl StoredTypes {
         functions: impl IntoIterator<Item = (&'a [SorobanStmt], &'a [FnParam])>,
         registry: &TypeRegistry,
     ) -> Self {
+        let functions: Vec<_> = functions.into_iter().collect();
+        let first = Self::collect_pass(decoded, &functions, registry, None);
+        // A write of a field of a value read from storage is typed by what
+        // the first pass proved that key holds; the second pass sees it.
+        if first.entries.values().any(|e| e.unknown_write) {
+            Self::collect_pass(decoded, &functions, registry, Some(&first))
+        } else {
+            first
+        }
+    }
+
+    fn collect_pass(
+        decoded: &[StoredTypeEvidence],
+        functions: &[(&[SorobanStmt], &[FnParam])],
+        registry: &TypeRegistry,
+        prior: Option<&StoredTypes>,
+    ) -> Self {
         let mut table = StoredTypes::default();
         for ev in decoded {
             let entry = table
@@ -244,9 +287,9 @@ impl StoredTypes {
             entry.types.insert(ev.type_name.clone());
             entry.decoded = true;
         }
-        for (body, params) in functions {
+        for &(body, params) in functions {
             let lets = single_lets(body);
-            let mut visit = |e: &SorobanExpr| table.observe(e, params, &lets, registry);
+            let mut visit = |e: &SorobanExpr| table.observe(e, params, &lets, registry, prior);
             for_each_expr_in_stmts(body, &mut visit);
         }
         table
@@ -268,6 +311,7 @@ impl StoredTypes {
         params: &[FnParam],
         lets: &HashMap<String, SorobanExpr>,
         registry: &TypeRegistry,
+        prior: Option<&StoredTypes>,
     ) {
         match e {
             SorobanExpr::StorageSet {
@@ -276,8 +320,8 @@ impl StoredTypes {
                 value,
             } => match key_shape(key, lets) {
                 Some(shape) => {
-                    let ty =
-                        written_type(value, params, lets, registry, 0).filter(|ty| is_concrete(ty));
+                    let ty = written_type(value, params, lets, registry, prior, 0)
+                        .filter(|ty| is_concrete(ty));
                     let entry = self
                         .entries
                         .entry((kind_index(*storage_type), shape))
@@ -314,7 +358,9 @@ impl StoredTypes {
             }
             _ => {}
         }
-        for_each_subexpr(e, &mut |sub| self.observe(sub, params, lets, registry));
+        for_each_subexpr(e, &mut |sub| {
+            self.observe(sub, params, lets, registry, prior)
+        });
     }
 
     /// The proven type of the value stored under `key`, if exactly one.

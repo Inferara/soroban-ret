@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Two typed calls in a row are two calls. `remove_duplicate_exprs` used to
   drop the first as a lifter artifact (blend-backstop's two `get_balance`
   reads).
+- The status is read as `Ok` only when `decode_fails_only_on_wrong_tag`
+  proves the decoder fails on nothing but a wrong type. A decoder that also
+  range-checks the number can fail where `invoke_contract::<u64>` succeeds,
+  and its trap stays. Every decoder in the corpus passes the proof.
 - A call that already has a type keeps it in tail position.
 - A value-returning function whose lifted body ends without a value keeps
   its hole, even when the optimizer leaves a typed call as its last
@@ -29,8 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that call.
 
 45 lost guards removed: aqua-amm 10, aqua-rewards 12, blend-backstop 10,
-blend-emitter 6, arb-bot 2, the two blend pools 3 each. Corpus errors 179 →
-176 (blend-emitter 9 → 6). Restoration 86.1 → 86.2 (blend pools 91.9 →
+blend-emitter 6, arb-bot 2, the two blend pools 3 each. Corpus errors 184 →
+181 on top of #168 (blend-emitter 9 → 6). Restoration 86.1 → 86.2 (blend pools 91.9 →
 93.0, blend-emitter 88.9 → 89.7, arb-bot 94.9 → 95.3). Equivalence
 unchanged (0 divergences, 2157 holes).
 
@@ -48,8 +52,64 @@ unchanged (0 divergences, 2157 holes).
   function keeps its `todo!("decompiled return value")`.
 
 21 lost guards removed: aqua-amm 5, aqua-rewards 7, soroswap 5, and one
-each in blend-backstop and the two blend pools. Corpus errors unchanged
-(179). Equivalence unchanged (0 divergences, 2157 holes).
+each in blend-backstop and the two blend pools. Corpus errors unchanged. Equivalence unchanged (0 divergences, 2157 holes).
+
+### Fixed — a success path that returns from inside a block no longer runs on into the error after it (issue #80)
+
+- phoenix's `accept_admin` decodes the pending change, checks it, writes
+  the new admin and returns `Ok(new_admin)` from inside a block, with the
+  "no change in place" error after it. That `return` emitted nothing, so
+  the accepted change fell through and the function returned
+  `Err(NoAdminChangeInPlace)`. It now returns `Ok(p_admin.new_admin)`.
+  Only for a `Result` function, a known value, and a block every branch
+  out of which goes to a trap.
+
+### Fixed — SDK 30 builds keep their `checked_add` and `panic!` guards (issue #162)
+
+- soroban-sdk 30 tests `checked_add`'s overflow as `sum >= b` and branches
+  over the error arm, where SDK 26 set the error first and tested
+  `sum < a`. The recognizer took only the second shape, so `safe_add` read
+  as `Ok(a + b)`, which traps where the contract returns `Err(Overflow)`.
+  Both shapes now give `a.checked_add(b).ok_or(Error::Overflow)`.
+- `stellar contract build` strips panic messages: `panic!("..")` is a call
+  to a handler that takes nothing and is only `unreachable`. A branch to
+  that call is the contract's own panic, so `if a < b { panic!() }` keeps
+  its guard (it decompiled to an empty body).
+- `tests/fixtures/sdk30/` gains rs-soroban-sdk v30.0.0's `test_add_u64` and
+  `test_fuzz` built through the CLI. Corpus output is unchanged.
+
+### Fixed — a decoded struct's fields are read where its decoder stored them (issue #80)
+
+- A contract-type struct decoded from a `Val` was read as if field `i` sat
+  at `8 * (i + 1)`. rustc packs `u32`s, 16-aligns an `i128` and reorders
+  fields, so most reads named the wrong field: reflector's `set_price`
+  checked the mask's length as the prices', fxdao-oracle's `init` stored the
+  base asset as the asset list, fxdao-vault's `evict` read the denomination
+  from another field. The lift now follows the decoder's own stores to find
+  each field. A field whose store it cannot find is a hole, not what an
+  earlier decode left in that memory.
+- A word copied with one 64-bit load and store carries both packed `u32`
+  fields it holds (fxdao-oracle's `set_core_data` stores the `core_data` it
+  was given).
+- An inlined helper's join is walked one path after the other, so a slot it
+  set to different values on its paths held the last-walked path's value.
+  When that is a constant, the slot is unknown after the call:
+  fxdao-oracle's `Option<CoreData>` getter made `init`'s "already
+  initialized" check always fire, and phoenix compared the ledger timestamp
+  with an `Option<u64>` decoder's conversion error. Such a getter's own
+  join on whether the key is stored is lifted exactly, so its read is no
+  longer an unconditional `unwrap()`.
+- A struct decoded from a `Vec` element the lift lost no longer reads its
+  fields off the `Vec` (phoenix's `operations.offer_asset`); they are holes.
+- A stored value written as a field of a value read from storage is typed
+  by that field (phoenix's `Admin`, written as `p_admin.new_admin`).
+
+Corpus errors 179 → 184: fxdao-oracle compiles (−4), aqua-amm −2,
+comet −1; aqua-rewards +7 (a dispatch on a now-unknown flag shows arms that
+mix `0` and `false`), reflector +1 ×2 (`expires` returns the list where its
+element goes, a pre-existing loss now visible), soroban-domains +3.
+Restoration 86.1 → 86.5. Equivalence: 0 divergences; holes 2061 → 2833,
+all in fxdao-oracle, executed for the first time.
 
 ### Fixed — a `let` that shadows a dead binding no longer reads a value that is gone (issue #80)
 
