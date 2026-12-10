@@ -36995,7 +36995,26 @@ fn stack_val_to_arith_expr_inner(
                 stack_val_to_arith_expr_inner(else_val, params, registry, frame_slots, visiting);
             select_expr(cond_e, then_e, else_e, params)
         }
+        // A joined `bool` binding read as the integer it was in wasm: `1` or
+        // `0`, the literals unsuffixed so they take the other operand's type
+        // (PR #182 review: `(if a < 5 { 1 } else { 0 }) * 2`).
+        StackVal::LetBinding(id) if bool_join_binding(val).is_some() => {
+            bool_binding_as_int(SorobanExpr::Local(*id))
+        }
+        StackVal::Eqz(a) if let Some(id) = bool_join_binding(a) => {
+            bool_binding_as_int(SorobanExpr::Not(Box::new(SorobanExpr::Local(id))))
+        }
         _ => stack_val_to_expr_inner(val, params, registry, frame_slots, visiting),
+    }
+}
+
+/// `if b { 1 } else { 0 }`.
+fn bool_binding_as_int(b: SorobanExpr) -> SorobanExpr {
+    cov_mark::hit!(bool_join_binding_read_as_int);
+    SorobanExpr::Select {
+        cond: Box::new(b),
+        then_val: Box::new(SorobanExpr::I32Literal(1)),
+        else_val: Box::new(SorobanExpr::I32Literal(0)),
     }
 }
 
