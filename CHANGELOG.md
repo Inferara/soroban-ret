@@ -19,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `get_tokens(index: u128)`).
 
 3 guards removed: aqua-amm 1, reflector 1 each. Corpus errors unchanged
-(176). Restoration: both reflectors 81.4 → 81.6. Equivalence unchanged (0
+(181). Restoration: both reflectors 81.4 → 81.6. Equivalence unchanged (0
 divergences, 2157 holes).
 
 ### Fixed — a trap on a missing storage key keeps its test, `if !has(k) { panic!() }` (issue #66)
@@ -32,7 +32,7 @@ divergences, 2157 holes).
   `OffersConfig` reads).
 
 7 lost guards recovered: band 5, soroban-domains 2. Corpus errors unchanged
-(176). Restoration 86.2 → 86.3 (band 79.8 → 82.1, soroban-domains 80.0 →
+(181). Restoration 86.2 → 86.3 (band 79.8 → 82.1, soroban-domains 80.0 →
 80.1). Equivalence unchanged (0 divergences, 2157 holes).
 
 ### Fixed — a contract call decoded as `i128`/`u128` is typed, and its decode check no longer leaves `if todo!() { panic!() }` (issue #66)
