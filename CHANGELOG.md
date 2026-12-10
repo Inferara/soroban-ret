@@ -19,15 +19,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   write.
 - An inlined helper ending `if c { return v } r` returned `v` as the
   caller's own value. Its value is now `if c { v } else { r }`; with `c` or
-  `v` a hole the old shape is kept. reflector's `prices` would otherwise
-  have returned its timestamp.
+  `v` a hole it stays a `return` of a hole, as before: reflector's
+  `prices` would otherwise have returned its timestamp.
 
 soroban-domains' `init` now refuses a second call
 (`if exists { panic_with_error!(&env, ContractErrors::AlreadyStarted); }`),
 and fxdao's `deposit` an existing deposit. Holes: soroban-domains 309 → 307,
-blend-emitter 30 → 28, fxdao-llp 40 → 38, reflector ×2 65 → 63, aqua-amm and
-aqua-rewards −1 each. Corpus errors unchanged (181). Restoration 86.7 → 86.8.
-Equivalence unchanged (0 divergences, 2929 holes).
+blend-emitter 30 → 28, fxdao-llp 40 → 38, reflector ×2 66 → 64, aqua-rewards
+1882 → 1879, aqua-amm 425 → 424. Corpus errors unchanged (195 after #173).
+Restoration 86.7 → 86.8. Equivalence unchanged (0 divergences, 2929 holes).
 
 ### Fixed — a checked `i128` multiply's overflow trap keeps its test when compiler-rt computes the flag (issue #66)
 
@@ -41,7 +41,7 @@ Equivalence unchanged (0 divergences, 2929 holes).
   overflow edges it writes `a.wrapping_mul(b)` and `a.checked_mul(b).is_none()`.
 
 3 lost guards recovered in comet (`if pool_amount_out.checked_mul(100000000000).is_none()`).
-Corpus errors unchanged (181). Restoration: comet 89.4 → 89.6. Equivalence
+Corpus errors unchanged (195 after #173). Restoration: comet 89.4 → 89.6. Equivalence
 unchanged (0 divergences, 2929 holes).
 
 ### Fixed — a parameter decoded to its declared type leaves no trap guard (issue #66)
@@ -99,7 +99,8 @@ divergences, 2157 holes).
 
 45 lost guards removed: aqua-amm 10, aqua-rewards 12, blend-backstop 10,
 blend-emitter 6, arb-bot 2, the two blend pools 3 each. Corpus errors 184 →
-181 on top of #168 (blend-emitter 9 → 6). Restoration 86.1 → 86.2 (blend pools 91.9 →
+181 on top of #168 (blend-emitter 9 → 6); with the two entries above,
+205 → 195 on top of #173. Restoration 86.1 → 86.2 (blend pools 91.9 →
 93.0, blend-emitter 88.9 → 89.7, arb-bot 94.9 → 95.3). Equivalence
 unchanged (0 divergences, 2157 holes).
 
@@ -118,6 +119,19 @@ unchanged (0 divergences, 2157 holes).
 
 21 lost guards removed: aqua-amm 5, aqua-rewards 7, soroswap 5, and one
 each in blend-backstop and the two blend pools. Corpus errors unchanged. Equivalence unchanged (0 divergences, 2157 holes).
+
+### Fixed — an inlined helper's early return no longer runs its error after the work (issue #80)
+
+- A helper with no result that does `if ok { work; return } fail(E)` lost
+  its `return` when inlined, so `fail(E)` ran after the work too. aqua's
+  `init_pools_plane` always panicked with `PlaneAlreadyInitialized`, the
+  role checks dropped their `BadRoleUsage` error, and several functions
+  ended at `todo!("decompiled return value")`. The error now goes in the
+  `else` (`if !c { fail(E) }` when the arm has nothing else). Only when
+  the error is all that follows the `if`.
+- Corpus soundness ceiling 184 → 205: the recovered bodies (aqua-amm,
+  aqua-rewards, blend-backstop) show code the walk already produced and the
+  early cut hid.
 
 ### Fixed — a success path that returns from inside a block no longer runs on into the error after it (issue #80)
 

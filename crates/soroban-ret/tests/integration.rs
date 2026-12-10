@@ -5326,9 +5326,9 @@ fn a_helpers_guarded_tail_return_is_its_value() {
 }
 
 /// reflector's `obtain_record_timestamp` returns early on a test the lift
-/// cannot read. Its value is then unknown, and the early exit stays as it
-/// was; with the timestamp getter's `Option` tag now known it would have
-/// become `prices`'s own `return` of the timestamp (issue #66).
+/// cannot read. The early exit stays a `return` of a hole: with the
+/// timestamp getter's `Option` tag now known, joining it would have made
+/// the timestamp `prices`'s own return value (issue #66).
 #[test]
 fn reflector_prices_does_not_return_the_timestamp() {
     cov_mark::check!(inline_guarded_tail_return_unknown);
@@ -5340,7 +5340,27 @@ fn reflector_prices_does_not_return_the_timestamp() {
         "prices returns no timestamp:\n{src}"
     );
     assert!(
-        flat.contains("return if vec.len() <= 0 { () } else { vec };"),
-        "prices keeps its guarded tail:\n{src}"
+        flat.contains(
+            "if todo!(\"unknown value\") { return todo!(\"unknown value\"); } let vec = Vec::new(&env);"
+        ),
+        "prices keeps its early exit as a hole:\n{src}"
+    );
+}
+
+#[test]
+fn a_void_helper_early_return_puts_its_error_in_the_else() {
+    // Issue #80: aqua's `init_pools_plane` calls a helper that is
+    // `if !has(Plane) { set(Plane, plane); return } fail(PlaneAlreadyInitialized)`.
+    // Inlined, the helper's `return` was stripped and the error ran after
+    // the write: the function always panicked.
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm");
+    let source = decompile(wasm).expect("decompilation failed");
+    assert_in_fn(
+        &source,
+        "pub fn init_pools_plane",
+        &[
+            "if !env.storage().instance().has(&DataKey::Plane) {",
+            "env.storage().instance().set(&DataKey::Plane, &plane);\n        } else {\n            panic_with_error!(&env, LiquidityPoolError::PlaneAlreadyInitialized);",
+        ],
     );
 }
