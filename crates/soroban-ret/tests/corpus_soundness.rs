@@ -784,7 +784,10 @@ use std::process::Command;
 /// codegen called the local: fxdao-oracle stored `require_auth()`'s `()` as
 /// a quota count, phoenix pushed onto a `String`, band put a `Vec` where a
 /// `u64` rate goes. Those reads are holes now.
-const ERROR_CEILING: u32 = 179;
+/// → 176 (issue #66: a typed invoke wrapper's decode-failure trap is proven,
+/// −3). blend-emitter 9 → 6: its `balance` reads compared two untyped `Val`s
+/// rendered twice each; they are one `invoke_contract::<i128>` each now.
+const ERROR_CEILING: u32 = 176;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

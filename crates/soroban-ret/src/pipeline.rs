@@ -237,8 +237,38 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
             &mut func.body,
         ));
 
+        // A value-returning function whose lift ends in neither a value
+        // (`return v`, a tail expression) nor anything holding one lost its
+        // value: it ends in a bare `return` or a statement (a decode's trap
+        // check, a `let`). The optimizer drops those; a call the lift bound
+        // and typed there (its binding unread) then ends the body as a
+        // statement, and would be read as the function's value (issue #66:
+        // aqua-amm's `get_total_shares`, `get_user_reward`).
+        let value_lost = func
+            .return_type
+            .as_ref()
+            .is_some_and(|t| !matches!(t, stellar_xdr::ScSpecTypeDef::Void))
+            && matches!(
+                func.body.last(),
+                Some(SorobanStmt::Return(None) | SorobanStmt::Let { .. })
+                    | Some(SorobanStmt::If { .. })
+            )
+            && !stmt_holds_a_value(func.body.last());
         let optimized = optimize_stmts(std::mem::take(&mut func.body));
         func.body = optimized;
+        if value_lost
+            && matches!(
+                func.body.last(),
+                Some(SorobanStmt::Expr(SorobanExpr::InvokeContract {
+                    return_type: Some(_),
+                    ..
+                }))
+            )
+        {
+            cov_mark::hit!(lost_value_kept_after_typed_call);
+            func.body
+                .push(SorobanStmt::Return(Some(SorobanExpr::UnknownVal)));
+        }
 
         // Void functions: drop SDK Val-decode dispatch husks (`if <lost-tag> {
         // return <int> }`) that inlining a non-void decoder leaves behind. The
@@ -2730,6 +2760,28 @@ pub(crate) fn spec_type_to_string(spec: &stellar_xdr::ScSpecTypeDef) -> Option<S
     }
 }
 
+/// Whether `stmt`, ending a body, can yield the function's value: a
+/// `return v`, or an `if` one of whose arms does (or ends in an
+/// expression). An `if` whose arms only trap or fall through yields none.
+fn stmt_holds_a_value(stmt: Option<&SorobanStmt>) -> bool {
+    match stmt {
+        Some(SorobanStmt::Return(Some(_)) | SorobanStmt::Expr(_)) => true,
+        Some(SorobanStmt::If {
+            then_body,
+            else_body,
+            ..
+        }) => {
+            let arm = |b: &[SorobanStmt]| match b.last() {
+                Some(SorobanStmt::Expr(SorobanExpr::Panic | SorobanExpr::PanicWithError(_)))
+                | None => false,
+                last => stmt_holds_a_value(last),
+            };
+            arm(then_body) || arm(else_body)
+        }
+        _ => false,
+    }
+}
+
 /// Set the return_type on InvokeContract/TryInvokeContract expressions in tail position.
 /// Walks the statement tree, only processing the last statement in each body.
 /// Wrap a tail `Vec`/`Map` `.get(i)` (which yields `Option<T>`) in `.unwrap()` so a
@@ -4730,11 +4782,10 @@ fn set_invoke_return_type_in_expr(
     match expr {
         // invoke_contract::<T> returns T, so use the function's return type
         // directly. A type the call already has is proven from its own
-        // decode (`()`, `i128`, ...): a call proven to return `()` is not the
-        // function's value, so it keeps its type (issue #66).
+        // decode (`()`, `i128`, ...) and is kept: a call proven to return
+        // something else is not the function's value (issue #66).
         SorobanExpr::InvokeContract { return_type, .. }
-            if !matches!(spec, stellar_xdr::ScSpecTypeDef::Result(_))
-                && return_type.as_deref().is_none_or(|t| t != "()") =>
+            if !matches!(spec, stellar_xdr::ScSpecTypeDef::Result(_)) && return_type.is_none() =>
         {
             *return_type = Some(type_str.to_string());
         }

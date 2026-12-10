@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a contract call decoded as `i128`/`u128` is typed, and its decode check no longer leaves `if todo!() { panic!() }` (issue #66)
+
+- The SDK's typed invoke wrapper decodes the call's `Val` through a separate
+  decoder, then traps if the decoder's status says it failed.
+  `decode_failure_traps` only read that check as `br_if` to a trap. Mainnet
+  contracts write it as an `if` around the trap (`disc != 0`, blend; `disc ==
+  1`, aqua), sometimes with the decoder's out-pointer at `fp + k`. Those
+  forms are now proven as well. The call becomes `invoke_contract::<i128>` /
+  `<u128>`, its value reaches its readers (blend pools' `if gulp_emissions >=
+  10000000`), and every path past it reads the status as `Ok`, so the trap
+  folds away.
+- Two typed calls in a row are two calls. `remove_duplicate_exprs` used to
+  drop the first as a lifter artifact (blend-backstop's two `get_balance`
+  reads).
+- A call that already has a type keeps it in tail position.
+- A value-returning function whose lifted body ends without a value keeps
+  its hole, even when the optimizer leaves a typed call as its last
+  statement. Without this, aqua-amm's `get_total_shares` and
+  `get_user_reward` and blend-backstop's `pool_data` would have returned
+  that call.
+
+45 lost guards removed: aqua-amm 10, aqua-rewards 12, blend-backstop 10,
+blend-emitter 6, arb-bot 2, the two blend pools 3 each. Corpus errors 179 →
+176 (blend-emitter 9 → 6). Restoration 86.1 → 86.2 (blend pools 91.9 →
+93.0, blend-emitter 88.9 → 89.7, arb-bot 94.9 → 95.3). Equivalence
+unchanged (0 divergences, 2157 holes).
+
 ### Fixed — a contract call that returns `()` no longer leaves its result check as `if todo!() { panic!() }` (issue #66)
 
 - The SDK's `invoke_contract::<()>` wrapper traps unless the call returned

@@ -7879,6 +7879,14 @@ impl<'a> LiftContext<'a> {
                                 {
                                     let bound =
                                         self.bind_speculative_call(operand, *target_idx, class);
+                                    // The typed call traps on a failed
+                                    // decode itself, so every path past it
+                                    // reads the status `Ok` (issue #66).
+                                    if bound.is_some() {
+                                        self.frame_slots
+                                            .borrow_mut()
+                                            .insert((id, base), StackVal::I64(0));
+                                    }
                                     if bound.is_some() && self.inline_depth == 0 {
                                         TYPED_DECODE_CALLS.with(|t| {
                                             t.borrow_mut().insert(
@@ -32452,8 +32460,27 @@ fn decode_failure_traps(module: &WasmModule, func: u32, decode: u32) -> bool {
                     }
                     f
                 }
+                // `local.get fp; i32.const k; i32.add` (blend-backstop's
+                // `invoke_contract::<i128>` wrapper; issue #66).
+                Some(W::I32Add) => match address_operand(module, body, pos, nparams - 1) {
+                    Some(a) => vec![a],
+                    None => return false,
+                },
                 _ => return false,
             },
+        };
+        let reads_status = |l: &u32, o: &u32| {
+            i32::try_from(*o)
+                .ok()
+                .is_some_and(|o| forms.iter().any(|(fl, fk)| fl == l && *fk == o))
+        };
+        // `if <failed> { [call _;] unreachable }`.
+        let if_traps = |tail: &[W]| {
+            matches!(
+                tail,
+                [W::If { .. }, W::Unreachable, W::End, ..]
+                    | [W::If { .. }, W::Call(_), W::Unreachable, W::End, ..]
+            )
         };
         let Some(&(p, _)) = forms.first() else {
             return false;
@@ -32474,6 +32501,25 @@ fn decode_failure_traps(module: &WasmModule, func: u32, decode: u32) -> bool {
             // `if disc != 0 { trap }` as a branch to the end of an enclosing
             // block that a trap follows (an 8-aligned 128-bit `Result`, whose
             // discriminant is a full `i64`).
+            // The same test, or `disc == 1`, as an `if` around the trap
+            // (issue #66: blend-backstop's and aqua's typed invoke wrappers).
+            [
+                W::LocalGet(l),
+                W::I64Load(o),
+                W::I64Eqz,
+                W::I32Eqz,
+                tail @ ..,
+            ]
+            | [
+                W::LocalGet(l),
+                W::I64Load(o),
+                W::I64Const(1),
+                W::I64Eq,
+                tail @ ..,
+            ] if reads_status(l, o) && if_traps(tail) => {
+                cov_mark::hit!(decode_failure_if_traps);
+                true
+            }
             [
                 W::LocalGet(l),
                 W::I64Load(o),
@@ -32481,10 +32527,7 @@ fn decode_failure_traps(module: &WasmModule, func: u32, decode: u32) -> bool {
                 W::I32Eqz,
                 W::BrIf(d),
                 ..,
-            ] if i32::try_from(*o)
-                .ok()
-                .is_some_and(|o| forms.iter().any(|(fl, fk)| fl == l && *fk == o)) =>
-            {
+            ] if reads_status(l, o) => {
                 let traps = branch_target_traps(body, pos + 5, *d);
                 if traps {
                     cov_mark::hit!(decode_failure_branches_to_trap);
@@ -39068,6 +39111,49 @@ mod tests {
         let mut field_check = identity.clone();
         field_check[1] = W::I64Load(16);
         assert!(!run(&field_check));
+    }
+
+    /// Issue #66: the typed invoke wrappers of mainnet contracts test the
+    /// decode's status with an `if` around the trap: `disc != 0` (blend-
+    /// backstop func 72, out pointer `fp + 8`) or `disc == 1` (aqua-rewards
+    /// funcs 85 and 217). An `if` that does anything but trap is a handled
+    /// failure.
+    #[test]
+    fn decode_failure_traps_reads_the_if_forms() {
+        let backstop = WasmModule::parse(include_bytes!(
+            "../../../../benchmark-data/mainnet/blend-backstop-CAQQR5SW.wasm"
+        ))
+        .expect("module parses");
+        assert!(decode_failure_traps(&backstop, 72, 91));
+        let aqr = WasmModule::parse(include_bytes!(
+            "../../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm"
+        ))
+        .expect("module parses");
+        assert!(decode_failure_traps(&aqr, 85, 148));
+        assert!(decode_failure_traps(&aqr, 217, 68));
+        let wasm = wat::parse_str(
+            r#"(module
+                (func (param i32 i64)                               ;; 0
+                    local.get 0 i64.const 0 i64.store)
+                (func (param i32 i64) (local i32)                   ;; 1
+                    local.get 2 i32.const 8 i32.add local.get 1 call 0
+                    local.get 2 i64.load offset=8 i64.eqz i32.eqz
+                    if unreachable end)
+                (func (param i32 i64) (local i32)                   ;; 2
+                    local.get 2 i32.const 8 i32.add local.get 1 call 0
+                    local.get 2 i64.load offset=8 i64.eqz i32.eqz
+                    if local.get 0 i64.const 0 i64.store end)
+                (func (param i32 i64) (local i32)                   ;; 3
+                    local.get 2 i32.const 8 i32.add local.get 1 call 0
+                    local.get 2 i64.load offset=16 i64.eqz i32.eqz
+                    if unreachable end)
+            )"#,
+        )
+        .expect("wat parses");
+        let m = WasmModule::parse(&wasm).expect("module parses");
+        assert!(decode_failure_traps(&m, 1, 0));
+        assert!(!decode_failure_traps(&m, 2, 0), "a handled failure");
+        assert!(!decode_failure_traps(&m, 3, 0), "a test of another word");
     }
 
     #[test]
