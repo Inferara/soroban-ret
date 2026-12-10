@@ -3365,16 +3365,20 @@ fn storage_reads_get_the_type_the_contract_writes() {
     // returns its `tick` field, which the lifter lost. Same for the other
     // single-field getters.
     for (name, read) in [
-        ("resolution", "get::<_,CoreData>(&CoreDataKeys::CoreData)"),
-        ("decimals", "get::<_,CoreData>(&CoreDataKeys::CoreData)"),
-        ("base", "get::<_,AssetsData>(&AssetsKeys::AssetsData)"),
-        ("assets", "get::<_,AssetsData>(&AssetsKeys::AssetsData)"),
+        // An `Option` getter's read: missing is not a trap there.
+        ("resolution", "get::<_,CoreData>(&vp);todo!("),
+        ("decimals", "get::<_,CoreData>(&vp);todo!("),
+        (
+            "base",
+            "get::<_,AssetsData>(&AssetsKeys::AssetsData).unwrap();todo!(",
+        ),
+        (
+            "assets",
+            "get::<_,AssetsData>(&AssetsKeys::AssetsData).unwrap();todo!(",
+        ),
     ] {
         let body = compact(&body_of(&oracle, name));
-        assert!(
-            body.contains(&format!("{read}.unwrap();todo!(")),
-            "{name}: {body}"
-        );
+        assert!(body.contains(read), "{name}: {body}");
     }
 
     // `Admin` / `FactoryKey` are written from `Address` parameters.
@@ -5002,5 +5006,162 @@ fn a_merged_local_takes_the_call_written_into_it() {
         create.contains("vp = env.crypto().sha256(")
             && create.contains(".with_address(env.current_contract_address(), vp) .deploy(todo!(\"unknown value\"))"),
         "{create}"
+    );
+}
+
+/// A struct decoder writes each field where rustc laid it out: `u32`s
+/// packed in one word, an `i128` 16-aligned, fields reordered. The lift put
+/// field `i` at `8 * (i + 1)`, so reads named the wrong field (issue #80):
+/// reflector's `set_price` checked the mask's length as the prices',
+/// fxdao-oracle's `init` stored the base asset as the asset list. Each field
+/// now sits where the decoder's own stores put it; a field whose store is
+/// not found is a hole, not what an earlier decode left there. `init` also
+/// bound a read as `let core_data`, shadowing the parameter it then stores.
+#[test]
+fn a_decoded_struct_field_is_read_where_the_decoder_stored_it() {
+    cov_mark::check!(decode_wrapper_field_offset_unproven);
+    let reflector = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/reflector-CAFJZQWS.wasm"
+    ))
+    .expect("reflector should decompile");
+    let set_price = squashed(body_after(&reflector, "pub fn set_price("));
+    assert!(
+        set_price.contains("let mask = updates.mask;"),
+        "{set_price}"
+    );
+    assert!(set_price.contains("if prices.len() < 1 {"), "{set_price}");
+
+    let oracle = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/fxdao-oracle-CB5OTV4G.wasm"
+    ))
+    .expect("fxdao-oracle should decompile");
+    let init = squashed(body_after(&oracle, "pub fn init("));
+    assert!(init.contains("assets: assets_data.assets,"), "{init}");
+    assert!(!init.contains("assets_data.base"), "{init}");
+    assert!(!init.contains("Asset::Other(core_data"), "{init}");
+    // A read bound as `let core_data` shadowed the parameter it stores.
+    assert!(!init.contains("let core_data"), "{init}");
+    assert!(
+        init.contains(".set(&CoreDataKeys::CoreData, &core_data);"),
+        "{init}"
+    );
+
+    let vault = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/fxdao-vault-CCUN4RXU.wasm"
+    ))
+    .expect("fxdao-vault should decompile");
+    let evict = squashed(body_after(&vault, "pub fn evict("));
+    assert!(
+        evict.contains("let denomination = vault_key.denomination;"),
+        "{evict}"
+    );
+}
+
+/// rs-soroban-sdk v30.0.0's own test contracts built with `stellar contract
+/// build` (issue #162). SDK 30 tests `checked_add`'s overflow as `sum >= b`
+/// and branches over the error arm, so `safe_add` read as `Ok(a + b)`, which
+/// traps where the contract returns `Err(Overflow)`. The CLI strips panic
+/// messages, so `panic!("unexpected")` is a call to a handler that is only
+/// `unreachable`, and `fuzz`'s guard was dropped.
+#[test]
+fn sdk30_upstream_builds_keep_their_guards() {
+    cov_mark::check!(bare_panic_handler_guard);
+    let add = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30/test_add_u64.wasm"
+    ))
+    .expect("add_u64 should decompile");
+    let add = squashed(&add);
+    assert!(
+        add.contains("a.checked_add(b).ok_or(Error::Overflow)"),
+        "{add}"
+    );
+    assert!(
+        add.contains("a.checked_add(b).ok_or(MyError::Overflow)"),
+        "{add}"
+    );
+    assert!(!add.contains("Ok(a + b)"), "{add}");
+
+    let fuzz = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30/test_fuzz.wasm"
+    ))
+    .expect("fuzz should decompile");
+    assert!(
+        squashed(&fuzz).contains("pub fn run(a: U256, b: U256) { if a < b { panic!(); } }"),
+        "{fuzz}"
+    );
+}
+
+/// An inlined helper's join is walked one path after the other, so a flag
+/// the helper sets to `0` on one path and `1` on the other read as whichever
+/// path was walked last (issue #80). fxdao-oracle's `Option<CoreData>`
+/// getter made `init`'s "already initialized" check always fire, and read
+/// the value unconditionally; phoenix compared the timestamp with the
+/// `Option<u64>` decoder's conversion error. The flag is unknown after the
+/// call, the getter's own join is lifted exactly, and a struct decoded from
+/// a lost `Vec` element does not read its fields off the `Vec`.
+#[test]
+fn a_flag_an_inlined_helper_sets_on_two_paths_is_unknown() {
+    cov_mark::check!(inlined_callee_path_constant_unknown);
+    cov_mark::check!(decode_wrapper_input_is_another_param);
+    let oracle = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/fxdao-oracle-CB5OTV4G.wasm"
+    ))
+    .expect("fxdao-oracle should decompile");
+    let init = squashed(body_after(&oracle, "pub fn init("));
+    assert!(
+        init.contains(
+            "if todo!(\"unknown value\") { panic_with_error!(&env, ContractErrors::AlreadyStarted); }"
+        ),
+        "{init}"
+    );
+    assert!(!init.contains(".unwrap();"), "{init}");
+
+    let phoenix = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/phoenix-amm-CCLZRD4E.wasm"
+    ))
+    .expect("phoenix should decompile");
+    assert!(!phoenix.contains("34359740419"));
+    assert!(!phoenix.contains("operations.offer_asset"));
+    assert!(!phoenix.contains("operations.ask_asset"));
+}
+
+/// fxdao-oracle's `set_core_data` decodes `CoreData { adm, dp: u32, tick:
+/// u32 }` and copies the packed `dp`/`tick` word with one `i64.load` and
+/// `i64.store`. The copy carried only `dp`, so `tick` was a hole, and the
+/// literal with a hole was replaced by the parameter on a guess. The copy
+/// carries both, and the literal, now `core_data`'s own fields, is
+/// `core_data` (issue #80).
+#[test]
+fn a_word_copy_carries_both_packed_fields() {
+    cov_mark::check!(word_copy_carries_inner_slot);
+    cov_mark::check!(stage_4q_struct_replaced_with_param);
+    let oracle = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/fxdao-oracle-CB5OTV4G.wasm"
+    ))
+    .expect("fxdao-oracle should decompile");
+    let set = squashed(body_after(&oracle, "pub fn set_core_data("));
+    assert!(
+        set.contains(".set(&CoreDataKeys::CoreData, &core_data);"),
+        "{set}"
+    );
+}
+
+#[test]
+fn a_block_ending_in_the_function_return_ends_the_success_path() {
+    // Issue #80: phoenix's `accept_admin` is `if has(p_admin) { block {
+    // decode; checks; writes; return Ok(new_admin) } unreachable }
+    // fail(NoAdminChangeInPlace)`. The block's `return` emitted nothing at
+    // the top level, so the success path ran on into the error and the
+    // function returned `Err(NoAdminChangeInPlace)` after accepting.
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/phoenix-amm-CCLZRD4E.wasm");
+    let source = decompile(wasm).expect("decompilation failed");
+    let start = source.find("pub fn accept_admin").expect("accept_admin");
+    let body = &source[start..];
+    let body = &body[..body[1..].find("    pub fn ").map_or(body.len(), |e| e + 1)];
+    let ok = body.find("return Ok(p_admin.new_admin);");
+    let err = body.find("Err(ContractError::NoAdminChangeInPlace)");
+    assert!(
+        matches!((ok, err), (Some(o), Some(e)) if o < e),
+        "the accepted change must return Ok before the no-change error:\n{body}"
     );
 }
