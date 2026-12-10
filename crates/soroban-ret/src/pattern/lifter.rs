@@ -6167,24 +6167,7 @@ impl<'a> LiftContext<'a> {
                     // effects emitted after it (a map `set`, then the
                     // storage write of another value): it becomes the `let`
                     // where it stands.
-                    let own = if matches!(self.stmts.last(), Some(SorobanStmt::Expr(e)) if e == &**expr)
-                    {
-                        Some(self.stmts.len() - 1)
-                    } else if is_symbol {
-                        None
-                    } else {
-                        self.stmts
-                            .iter()
-                            .rev()
-                            .take_while(|s| matches!(s, SorobanStmt::Expr(_)))
-                            .enumerate()
-                            .position(|(back, s)| {
-                                matches!(s, SorobanStmt::Expr(e) if is_statement_of_value(e, expr)
-                                    && (back == 0 || !matches!(e, SorobanExpr::Panic)))
-                            })
-                            .map(|back| self.stmts.len() - 1 - back)
-                    };
-                    if let Some(at) = own {
+                    if let Some(at) = own_call_statement(&self.stmts, expr, is_symbol) {
                         self.stmts[at] = let_stmt;
                     } else {
                         if matches!(self.stmts.last(), Some(SorobanStmt::Expr(_))) {
@@ -34792,6 +34775,35 @@ fn stmt_mentions_expr(stmt: &SorobanStmt, target: &SorobanExpr) -> bool {
     found.get()
 }
 
+/// The index of the statement a call emitted for itself, given the value it
+/// produced: the last statement when it is that call, or the call found
+/// back through the run of plain call statements emitted after it. `None`
+/// when no statement is the call's: the `let` is then pushed and the other
+/// statements stay. A symbol literal emits no statement, so only an exact
+/// last statement is its own.
+fn own_call_statement(
+    stmts: &[SorobanStmt],
+    value: &SorobanExpr,
+    is_symbol: bool,
+) -> Option<usize> {
+    if matches!(stmts.last(), Some(SorobanStmt::Expr(e)) if e == value) {
+        return Some(stmts.len() - 1);
+    }
+    if is_symbol {
+        return None;
+    }
+    stmts
+        .iter()
+        .rev()
+        .take_while(|s| matches!(s, SorobanStmt::Expr(_)))
+        .enumerate()
+        .position(|(back, s)| {
+            matches!(s, SorobanStmt::Expr(e) if is_statement_of_value(e, value)
+                && (back == 0 || !matches!(e, SorobanExpr::Panic)))
+        })
+        .map(|back| stmts.len() - 1 - back)
+}
+
 /// True when the statement `stmt`, emitted for a call, is the call whose
 /// value `value` is: the same call, possibly wrapped (a decode or a field
 /// of its result) and with arguments the lift has since lost to holes
@@ -34807,14 +34819,11 @@ fn is_statement_of_value(stmt: &SorobanExpr, value: &SorobanExpr) -> bool {
         if !matches!(e, SorobanExpr::UnknownVal) && same_call_refined(stmt, e) {
             return true;
         }
-        let found = std::cell::Cell::new(false);
-        let _ = crate::ir::correctness::map_subexprs(e.clone(), &|c| {
-            if !found.get() && any_sub(&c, stmt) {
-                found.set(true);
-            }
-            c
+        let mut found = false;
+        crate::ir::correctness::for_each_subexpr(e, &mut |c| {
+            found = found || any_sub(c, stmt);
         });
-        found.get()
+        found
     }
     any_sub(value, stmt)
 }
@@ -37145,6 +37154,108 @@ mod tests {
     //! for narrow unit tests of attacker-surface helpers so future regressions
     //! land here first.
     use super::*;
+
+    // ----- own_call_statement (issue #80, PR #184 review) -----------------
+
+    fn get(object: SorobanExpr, arg: SorobanExpr) -> SorobanExpr {
+        SorobanExpr::MethodCall {
+            object: Box::new(object),
+            method: "get".into(),
+            args: vec![arg],
+        }
+    }
+
+    fn storage_set() -> SorobanStmt {
+        SorobanStmt::Expr(SorobanExpr::StorageSet {
+            storage_type: StorageType::Persistent,
+            key: Box::new(SorobanExpr::UnknownVal),
+            value: Box::new(SorobanExpr::Local(7)),
+        })
+    }
+
+    #[test]
+    fn a_call_with_operands_lost_to_holes_is_the_same_call() {
+        let v = SorobanExpr::Param("v".into());
+        let stmt = get(v.clone(), SorobanExpr::U32Literal(0));
+        assert!(is_statement_of_value(
+            &stmt,
+            &get(v.clone(), SorobanExpr::UnknownVal)
+        ));
+        // Wrapped in a decode of its result.
+        let wrapped = SorobanExpr::ValConvert {
+            value: Box::new(get(v.clone(), SorobanExpr::UnknownVal)),
+            target_type: "u64".into(),
+        };
+        assert!(is_statement_of_value(&stmt, &wrapped));
+        // Another receiver is another call.
+        let w = SorobanExpr::Param("w".into());
+        assert!(!is_statement_of_value(
+            &stmt,
+            &get(w, SorobanExpr::U32Literal(0))
+        ));
+    }
+
+    #[test]
+    fn a_hole_is_never_the_call_itself() {
+        let auth = SorobanExpr::RequireAuth(Box::new(SorobanExpr::Param("a".into())));
+        assert!(!is_statement_of_value(&auth, &SorobanExpr::UnknownVal));
+        // A value whose only holes are its own operands.
+        let set = SorobanExpr::MethodCall {
+            object: Box::new(SorobanExpr::UnknownVal),
+            method: "set".into(),
+            args: vec![SorobanExpr::UnknownVal, SorobanExpr::Local(7)],
+        };
+        let SorobanStmt::Expr(write) = storage_set() else {
+            unreachable!()
+        };
+        assert!(!is_statement_of_value(&write, &set));
+    }
+
+    #[test]
+    fn another_effect_before_the_value_is_kept() {
+        let auth = SorobanStmt::Expr(SorobanExpr::RequireAuth(Box::new(SorobanExpr::Param(
+            "a".into(),
+        ))));
+        let value = SorobanExpr::VecConstruct(vec![SorobanExpr::SymbolLiteral("K".into())]);
+        assert_eq!(own_call_statement(&[auth], &value, false), None);
+    }
+
+    #[test]
+    fn the_call_behind_a_later_effect_is_adopted_where_it_stands() {
+        let m = SorobanExpr::CollectionNew("Map".into());
+        let call = SorobanExpr::MethodCall {
+            object: Box::new(m.clone()),
+            method: "set".into(),
+            args: vec![SorobanExpr::U32Literal(1), SorobanExpr::Local(7)],
+        };
+        let value = SorobanExpr::MethodCall {
+            object: Box::new(m),
+            method: "set".into(),
+            args: vec![SorobanExpr::UnknownVal, SorobanExpr::Local(7)],
+        };
+        let stmts = [SorobanStmt::Expr(call), storage_set()];
+        assert_eq!(own_call_statement(&stmts, &value, false), Some(0));
+        // A statement that is not a plain call ends the search.
+        let stmts = [stmts[0].clone(), SorobanStmt::Return(None), storage_set()];
+        assert_eq!(own_call_statement(&stmts, &value, false), None);
+    }
+
+    #[test]
+    fn only_a_last_panic_is_a_flattened_trap() {
+        let value = SorobanExpr::ValConvert {
+            value: Box::new(SorobanExpr::UnknownVal),
+            target_type: "u64".into(),
+        };
+        let panic = SorobanStmt::Expr(SorobanExpr::Panic);
+        assert_eq!(
+            own_call_statement(std::slice::from_ref(&panic), &value, false),
+            Some(0)
+        );
+        assert_eq!(
+            own_call_statement(&[panic, storage_set()], &value, false),
+            None
+        );
+    }
 
     // ----- steps_a_counter_to_its_test (issue #80 review) --------------
 
