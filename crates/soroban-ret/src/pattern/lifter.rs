@@ -5436,6 +5436,26 @@ impl<'a> LiftContext<'a> {
         (forget(a), forget(b))
     }
 
+    /// Whether `operand` is a parameter whose declared type is the one the
+    /// decode helper of class `class` decodes to.
+    fn param_declared_as(&self, operand: &StackVal, class: DecodeHelperClass) -> bool {
+        let StackVal::Param(name) = operand else {
+            return false;
+        };
+        self.params.iter().any(|p| {
+            p.name == *name
+                && match class {
+                    DecodeHelperClass::U64 => matches!(p.type_def, ScSpecTypeDef::U64),
+                    DecodeHelperClass::U128 | DecodeHelperClass::U128Packed => {
+                        matches!(p.type_def, ScSpecTypeDef::U128)
+                    }
+                    DecodeHelperClass::I128 | DecodeHelperClass::I128Packed => {
+                        matches!(p.type_def, ScSpecTypeDef::I128)
+                    }
+                }
+        })
+    }
+
     /// Seed the payload slots of a proven `TryFromVal` decode helper (issue
     /// #34 tranche 2) with the conversion of its operand. The helper's
     /// small/object tag split collapsed the payload stores at the lifter's
@@ -8014,6 +8034,27 @@ impl<'a> LiftContext<'a> {
                                             .borrow_mut()
                                             .insert((id, base), StackVal::I64(0));
                                     }
+                                    // A parameter declared as the decoder's
+                                    // own type always decodes: the contract's
+                                    // SDK wrapper decodes it before the body
+                                    // runs, and traps on failure. The status
+                                    // reads `Ok`, and a trap on its failure
+                                    // folds away (issue #66: reflector's
+                                    // `set_history_retention_period(period:
+                                    // u64)`).
+                                    if bound.is_none()
+                                        && self.param_declared_as(operand, class)
+                                        && decode_fails_only_on_wrong_tag(
+                                            self.wasm_module,
+                                            *target_idx,
+                                            class,
+                                        )
+                                    {
+                                        cov_mark::hit!(param_decode_status_ok);
+                                        self.frame_slots
+                                            .borrow_mut()
+                                            .insert((id, base), StackVal::I64(0));
+                                    }
                                     if status_ok && self.inline_depth == 0 {
                                         TYPED_DECODE_CALLS.with(|t| {
                                             t.borrow_mut().insert(
@@ -9987,15 +10028,33 @@ impl<'a> LiftContext<'a> {
                     // second call): its `Bool` is `1` exactly when the key
                     // is present, and the optimizer keeps a bare `if has(k)
                     // { panic!() }` the lift emits as it is (issue #80).
+                    // Its `eqz` is `!has(k)`, a read of a key that must be
+                    // there (issue #66: soroban-domains' `CoreData`).
+                    let has_test = |e: SorobanExpr| match e {
+                        SorobanExpr::Eq(has, one)
+                            if matches!(*has, SorobanExpr::StorageHas { .. })
+                                && matches!(*one, SorobanExpr::I64Literal(1)) =>
+                        {
+                            Some(*has)
+                        }
+                        _ => None,
+                    };
                     let condition = match self.stack.pop() {
-                        Some(StackVal::HostCallResult(e)) => match *e {
-                            SorobanExpr::Eq(has, one)
-                                if matches!(*has, SorobanExpr::StorageHas { .. })
-                                    && matches!(*one, SorobanExpr::I64Literal(1)) =>
-                            {
+                        Some(StackVal::HostCallResult(e)) => match has_test(*e) {
+                            Some(has) => {
                                 cov_mark::hit!(trap_branch_has_test_kept);
-                                *has
+                                has
                             }
+                            None => SorobanExpr::UnknownVal,
+                        },
+                        Some(StackVal::Eqz(inner)) => match *inner {
+                            StackVal::HostCallResult(e) => match has_test(*e) {
+                                Some(has) => {
+                                    cov_mark::hit!(trap_branch_missing_key_kept);
+                                    SorobanExpr::Not(Box::new(has))
+                                }
+                                None => SorobanExpr::UnknownVal,
+                            },
                             _ => SorobanExpr::UnknownVal,
                         },
                         _ => SorobanExpr::UnknownVal,
@@ -40990,6 +41049,9 @@ mod tests {
     /// backstop func 72, out pointer `fp + 8`) or `disc == 1` (aqua-rewards
     /// funcs 85 and 217). An `if` that does anything but trap is a handled
     /// failure.
+    /// The SDK's `u64` decoder fails only on a wrong tag; one that also
+    /// range-checks a decoded number, or traps on one, does not (PR #178
+    /// review).
     #[test]
     fn decode_failure_traps_reads_the_if_forms() {
         let backstop = WasmModule::parse(include_bytes!(

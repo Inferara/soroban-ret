@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a parameter decoded to its declared type leaves no trap guard (issue #66)
+
+- A proven decode helper's status was kept unknown, so a trap on a failed
+  decode stayed as `if todo!() { panic!() }`. When the operand is a
+  parameter declared as the helper's type (`u64`, `u128`, `i128`), the
+  decode cannot fail in the recompiled contract: its SDK wrapper decodes
+  the parameter before the body runs and traps on failure. The status now
+  reads `Ok` and the guard folds away (reflector's
+  `set_history_retention_period(period: u64)`, aqua-amm's
+  `get_tokens(index: u128)`).
+
+3 guards removed: aqua-amm 1, reflector 1 each. Corpus errors unchanged
+(181). Restoration: both reflectors 81.4 → 81.6. Equivalence unchanged (0
+divergences, 2157 holes).
+
+### Fixed — a trap on a missing storage key keeps its test, `if !has(k) { panic!() }` (issue #66)
+
+- A guard whose branch leads to a trap was kept as `if todo!() { panic!() }`
+  unless its test was the host's `has(k) == 1`. The negated test, `eqz` of
+  that, is `!has(k)` exactly: the host's `Bool` is `1` only when the key is
+  present. It now renders as `if !env.storage().instance().has(&k) {
+  panic!(); }` (band's admin-gated functions; soroban-domains' `Oracle` and
+  `OffersConfig` reads).
+
+7 lost guards recovered: band 5, soroban-domains 2. Corpus errors unchanged
+(181). Restoration 86.2 → 86.3 (band 79.8 → 82.1, soroban-domains 80.0 →
+80.1). Equivalence unchanged (0 divergences, 2157 holes).
+
 ### Fixed — a contract call decoded as `i128`/`u128` is typed, and its decode check no longer leaves `if todo!() { panic!() }` (issue #66)
 
 - The SDK's typed invoke wrapper decodes the call's `Val` through a separate

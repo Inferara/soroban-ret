@@ -4981,6 +4981,44 @@ fn arb_bot_init_refuses_a_second_call() {
     );
 }
 
+/// reflector's `set_history_retention_period(period: u64)` decodes `period`
+/// and traps when the decode fails. The parameter is declared `u64`, so the
+/// recompiled contract's own wrapper does that decode before the body: the
+/// trap is not part of the body, and no `if todo!() { panic!() }` is left
+/// (issue #66).
+#[test]
+fn a_declared_parameter_decode_leaves_no_guard() {
+    cov_mark::check!(param_decode_status_ok);
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/reflector-CAFJZQWS.wasm");
+    let src = decompile(wasm).expect("decompile reflector");
+    let flat = squashed(&src);
+    assert!(
+        flat.contains("pub fn set_history_retention_period(env: Env, period: u64) { env.storage()"),
+        "no guard before the admin read:\n{src}"
+    );
+}
+
+/// band's admin-gated functions trap unless the admin is stored: `has(Admin)
+/// == 1` tested with `eqz` before a branch to a trap. That test is
+/// `!has(Admin)` exactly, so the guard keeps it rather than a hole
+/// (issue #66).
+#[test]
+fn band_admin_guard_refuses_a_missing_admin() {
+    cov_mark::check!(trap_branch_missing_key_kept);
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/band-protocol-CCQXWMZV.wasm");
+    let src = decompile(wasm).expect("decompile band");
+    let flat = squashed(&src);
+    assert!(
+        flat.contains(
+            "pub fn transfer_admin(env: Env, new_admin: Address) { \
+             if !env.storage().instance().has(&DataKey::Admin) { panic!(); } \
+             env.storage() .instance() .get::<_, Address>(&DataKey::Admin) .unwrap() \
+             .require_auth();"
+        ),
+        "transfer_admin refuses a missing admin:\n{src}"
+    );
+}
+
 /// A guarded block in a loop overwrites a parameter-backed local with zero;
 /// a second block skips a host call where that local is zero. After the
 /// first block the local is unknown, not stale: the second guard is kept,
