@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   caller's own value. Its value is now `if c { v } else { r }`; with `c` or
   `v` a hole it stays a `return` of a hole, as before: reflector's
   `prices` would otherwise have returned its timestamp.
+- The joined flag read as a number is `1` or `0` also when an inlined helper
+  returns it: the caller holds it as the helper call's result.
 
 soroban-domains' `init` now refuses a second call
 (`if exists { panic_with_error!(&env, ContractErrors::AlreadyStarted); }`),

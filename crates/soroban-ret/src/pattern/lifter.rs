@@ -36998,8 +36998,12 @@ fn stack_val_to_arith_expr_inner(
         // A joined `bool` binding read as the integer it was in wasm: `1` or
         // `0`, the literals unsuffixed so they take the other operand's type
         // (PR #182 review: `(if a < 5 { 1 } else { 0 }) * 2`).
-        StackVal::LetBinding(id) if bool_join_binding(val).is_some() => {
-            bool_binding_as_int(SorobanExpr::Local(*id))
+        // An inlined helper's returned flag reaches its caller as the
+        // binding wrapped as the call's result (PR #179 review).
+        StackVal::LetBinding(_) | StackVal::HostCallResult(_)
+            if let Some(id) = bool_join_binding(val) =>
+        {
+            bool_binding_as_int(SorobanExpr::Local(id))
         }
         StackVal::Eqz(a) if let Some(id) = bool_join_binding(a) => {
             bool_binding_as_int(SorobanExpr::Not(Box::new(SorobanExpr::Local(id))))
@@ -37121,6 +37125,13 @@ fn bool_join_binding(v: &StackVal) -> Option<u32> {
         StackVal::LetBinding(id) if BOOL_JOIN_BINDINGS.with(|t| t.borrow().contains(id)) => {
             Some(*id)
         }
+        // An inlined helper's returned flag, as its caller holds it.
+        StackVal::HostCallResult(e) => match **e {
+            SorobanExpr::Local(id) if BOOL_JOIN_BINDINGS.with(|t| t.borrow().contains(&id)) => {
+                Some(id)
+            }
+            _ => None,
+        },
         _ => None,
     }
 }
