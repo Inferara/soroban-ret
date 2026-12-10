@@ -2305,8 +2305,21 @@ fn remove_duplicate_exprs(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
             SorobanStmt::Let { value: e, .. } => Some(e),
             _ => None,
         };
+        // A typed contract call is a call the contract makes: the lift types
+        // a call where it ran, so a later identical call, whatever reads its
+        // result (`return`, a `let`, a bare statement), is a second call, not
+        // the first one inlined (issue #66: blend-backstop's two
+        // `get_balance` reads).
+        let typed_call = matches!(
+            result.last(),
+            Some(SorobanStmt::Expr(SorobanExpr::InvokeContract {
+                return_type: Some(_),
+                ..
+            }))
+        );
         if let Some(curr) = curr_expr
             && let Some(SorobanStmt::Expr(prev)) = result.last()
+            && !typed_call
         {
             // Remove previous standalone Expr if:
             // 1. It's identical to current expression, OR
@@ -12833,5 +12846,45 @@ mod tests {
             panic!("{out:?}");
         };
         assert_eq!(read, &SorobanExpr::NamedLocal("var_3".into()));
+    }
+}
+
+#[cfg(test)]
+mod typed_call_dedup_tests {
+    use super::*;
+
+    fn call(ty: Option<&str>) -> SorobanExpr {
+        SorobanExpr::InvokeContract {
+            address: Box::new(SorobanExpr::Param("pool".into())),
+            function: Box::new(SorobanExpr::SymbolLiteral("get_balance".into())),
+            args: vec![],
+            return_type: ty.map(str::to_string),
+        }
+    }
+
+    /// Issue #66 (PR #176 review): a typed call is kept whatever reads the
+    /// identical call after it.
+    #[test]
+    fn a_typed_call_survives_its_twin() {
+        let typed = call(Some("i128"));
+        for next in [
+            SorobanStmt::Expr(typed.clone()),
+            SorobanStmt::Return(Some(typed.clone())),
+            SorobanStmt::Let {
+                name: "b".into(),
+                mutable: false,
+                value: typed.clone(),
+            },
+        ] {
+            let out = remove_duplicate_exprs(vec![SorobanStmt::Expr(typed.clone()), next]);
+            assert_eq!(out.len(), 2, "{out:?}");
+        }
+        // An untyped copy before its use is still the lifter's artifact.
+        let untyped = call(None);
+        let out = remove_duplicate_exprs(vec![
+            SorobanStmt::Expr(untyped.clone()),
+            SorobanStmt::Return(Some(untyped)),
+        ]);
+        assert_eq!(out.len(), 1);
     }
 }

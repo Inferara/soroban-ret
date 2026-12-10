@@ -804,7 +804,11 @@ use std::process::Command;
 /// call, ×8), blend-backstop +6 (`deposit`, `queue_withdrawal`, `withdraw`,
 /// `dequeue_withdrawal`: an emissions key chosen between `0` and the key).
 /// All pre-existing walk output, now visible; equivalence unchanged.
-const ERROR_CEILING: u32 = 205;
+/// → 195 (issue #66: a contract call's decode-failure and missing-key traps
+/// keep proven tests, −10). blend-emitter 9 → 6: its `balance` reads
+/// compared two untyped `Val`s rendered twice each; they are one
+/// `invoke_contract::<i128>` each now.
+const ERROR_CEILING: u32 = 195;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

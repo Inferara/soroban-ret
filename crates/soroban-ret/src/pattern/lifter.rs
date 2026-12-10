@@ -5449,6 +5449,26 @@ impl<'a> LiftContext<'a> {
         (forget(a), forget(b))
     }
 
+    /// Whether `operand` is a parameter whose declared type is the one the
+    /// decode helper of class `class` decodes to.
+    fn param_declared_as(&self, operand: &StackVal, class: DecodeHelperClass) -> bool {
+        let StackVal::Param(name) = operand else {
+            return false;
+        };
+        self.params.iter().any(|p| {
+            p.name == *name
+                && match class {
+                    DecodeHelperClass::U64 => matches!(p.type_def, ScSpecTypeDef::U64),
+                    DecodeHelperClass::U128 | DecodeHelperClass::U128Packed => {
+                        matches!(p.type_def, ScSpecTypeDef::U128)
+                    }
+                    DecodeHelperClass::I128 | DecodeHelperClass::I128Packed => {
+                        matches!(p.type_def, ScSpecTypeDef::I128)
+                    }
+                }
+        })
+    }
+
     /// Seed the payload slots of a proven `TryFromVal` decode helper (issue
     /// #34 tranche 2) with the conversion of its operand. The helper's
     /// small/object tag split collapsed the payload stores at the lifter's
@@ -8017,7 +8037,47 @@ impl<'a> LiftContext<'a> {
                                 {
                                     let bound =
                                         self.bind_speculative_call(operand, *target_idx, class);
-                                    if bound.is_some() && self.inline_depth == 0 {
+                                    // The typed call traps on a failed
+                                    // decode itself, so every path past it
+                                    // reads the status `Ok` (issue #66) —
+                                    // when the decoder fails only on a
+                                    // wrong type. One that also rejects some
+                                    // numbers (a range check) can fail
+                                    // where the typed call succeeds, and its
+                                    // status stays unknown (PR #175 review).
+                                    let status_ok = bound.is_some()
+                                        && decode_fails_only_on_wrong_tag(
+                                            self.wasm_module,
+                                            *target_idx,
+                                            class,
+                                        );
+                                    if status_ok {
+                                        self.frame_slots
+                                            .borrow_mut()
+                                            .insert((id, base), StackVal::I64(0));
+                                    }
+                                    // A parameter declared as the decoder's
+                                    // own type always decodes: the contract's
+                                    // SDK wrapper decodes it before the body
+                                    // runs, and traps on failure. The status
+                                    // reads `Ok`, and a trap on its failure
+                                    // folds away (issue #66: reflector's
+                                    // `set_history_retention_period(period:
+                                    // u64)`).
+                                    if bound.is_none()
+                                        && self.param_declared_as(operand, class)
+                                        && decode_fails_only_on_wrong_tag(
+                                            self.wasm_module,
+                                            *target_idx,
+                                            class,
+                                        )
+                                    {
+                                        cov_mark::hit!(param_decode_status_ok);
+                                        self.frame_slots
+                                            .borrow_mut()
+                                            .insert((id, base), StackVal::I64(0));
+                                    }
+                                    if status_ok && self.inline_depth == 0 {
                                         TYPED_DECODE_CALLS.with(|t| {
                                             t.borrow_mut().insert(
                                                 instr as *const crate::wasm::ir::WasmInstr as usize,
@@ -9990,15 +10050,33 @@ impl<'a> LiftContext<'a> {
                     // second call): its `Bool` is `1` exactly when the key
                     // is present, and the optimizer keeps a bare `if has(k)
                     // { panic!() }` the lift emits as it is (issue #80).
+                    // Its `eqz` is `!has(k)`, a read of a key that must be
+                    // there (issue #66: soroban-domains' `CoreData`).
+                    let has_test = |e: SorobanExpr| match e {
+                        SorobanExpr::Eq(has, one)
+                            if matches!(*has, SorobanExpr::StorageHas { .. })
+                                && matches!(*one, SorobanExpr::I64Literal(1)) =>
+                        {
+                            Some(*has)
+                        }
+                        _ => None,
+                    };
                     let condition = match self.stack.pop() {
-                        Some(StackVal::HostCallResult(e)) => match *e {
-                            SorobanExpr::Eq(has, one)
-                                if matches!(*has, SorobanExpr::StorageHas { .. })
-                                    && matches!(*one, SorobanExpr::I64Literal(1)) =>
-                            {
+                        Some(StackVal::HostCallResult(e)) => match has_test(*e) {
+                            Some(has) => {
                                 cov_mark::hit!(trap_branch_has_test_kept);
-                                *has
+                                has
                             }
+                            None => SorobanExpr::UnknownVal,
+                        },
+                        Some(StackVal::Eqz(inner)) => match *inner {
+                            StackVal::HostCallResult(e) => match has_test(*e) {
+                                Some(has) => {
+                                    cov_mark::hit!(trap_branch_missing_key_kept);
+                                    SorobanExpr::Not(Box::new(has))
+                                }
+                                None => SorobanExpr::UnknownVal,
+                            },
                             _ => SorobanExpr::UnknownVal,
                         },
                         _ => SorobanExpr::UnknownVal,
@@ -18059,59 +18137,145 @@ fn copy_return_tail_into_exact_arms(
 ///   unreachable
 /// end
 /// ```
+///
+/// or the same test as `i64.ne; if; unreachable; end` (issue #66), either
+/// one optionally inside a stack frame the function takes and gives back
+/// and does nothing else with (`global.get sp; i32.const n; i32.sub;
+/// local.tee fp; global.set sp` … `local.get fp; i32.const n; i32.add;
+/// global.set sp`).
 fn is_unit_invoke_wrapper(module: &WasmModule, f: u32) -> bool {
     use crate::wasm::ir::{BlockType, WasmInstr as WI, WasmType};
     let (Some(func), Some(ft)) = (module.get_function(f), module.get_func_type(f)) else {
         return false;
     };
-    if ft.params[..] != [WasmType::I64, WasmType::I64, WasmType::I64]
-        || !ft.results.is_empty()
-        || !func.locals.is_empty()
-    {
+    if ft.params[..] != [WasmType::I64, WasmType::I64, WasmType::I64] || !ft.results.is_empty() {
         return false;
     }
-    let [
-        WI::Block {
-            block_type: BlockType::Empty,
-        },
-        WI::LocalGet(0),
-        WI::LocalGet(1),
-        WI::LocalGet(2),
-        WI::Call(call),
-        WI::I64Const(255),
-        WI::I64And,
-        WI::I64Const(2),
-        WI::I64Eq,
-        WI::BrIf(0),
-        WI::Unreachable,
-        rest @ ..,
-    ] = &func.body[..]
-    else {
+    let Some((WI::End, mut body)) = func.body.split_last() else {
         return false;
     };
-    let tail_ok = matches!(
-        rest,
-        [WI::End, WI::End] | [WI::Unreachable, WI::End, WI::End]
-    );
-    tail_ok
-        && module
-            .imports
-            .get_by_index(*call)
-            .is_some_and(|h| h.module == HostModule::Call && h.name == "call")
+    // The frame: taken, then given back unchanged, its pointer unused.
+    let mut frame_local = None;
+    if let [
+        WI::GlobalGet(g),
+        WI::I32Const(n),
+        WI::I32Sub,
+        WI::LocalTee(fp),
+        WI::GlobalSet(g2),
+        inner @ ..,
+    ] = body
+        && let [
+            inner @ ..,
+            WI::LocalGet(fp2),
+            WI::I32Const(n2),
+            WI::I32Add,
+            WI::GlobalSet(g3),
+        ] = inner
+        && g == g2
+        && g == g3
+        && fp == fp2
+        && n == n2
+    {
+        frame_local = Some(*fp);
+        body = inner;
+    }
+    // Its only local is the frame pointer, if there is a frame.
+    let locals_ok = match frame_local {
+        None => func.locals.is_empty(),
+        Some(fp) => fp == 3 && func.locals.as_slice() == [WasmType::I32],
+    };
+    if !locals_ok {
+        return false;
+    }
+    let call = match body {
+        [
+            WI::Block {
+                block_type: BlockType::Empty,
+            },
+            WI::LocalGet(0),
+            WI::LocalGet(1),
+            WI::LocalGet(2),
+            WI::Call(call),
+            WI::I64Const(255),
+            WI::I64And,
+            WI::I64Const(2),
+            WI::I64Eq,
+            WI::BrIf(0),
+            WI::Unreachable,
+            WI::End,
+        ]
+        | [
+            WI::Block {
+                block_type: BlockType::Empty,
+            },
+            WI::LocalGet(0),
+            WI::LocalGet(1),
+            WI::LocalGet(2),
+            WI::Call(call),
+            WI::I64Const(255),
+            WI::I64And,
+            WI::I64Const(2),
+            WI::I64Eq,
+            WI::BrIf(0),
+            WI::Unreachable,
+            WI::Unreachable,
+            WI::End,
+        ] => call,
+        [
+            WI::LocalGet(0),
+            WI::LocalGet(1),
+            WI::LocalGet(2),
+            WI::Call(call),
+            WI::I64Const(255),
+            WI::I64And,
+            WI::I64Const(2),
+            WI::I64Ne,
+            WI::If {
+                block_type: BlockType::Empty,
+            },
+            WI::Unreachable,
+            WI::End,
+        ] => call,
+        _ => return false,
+    };
+    module
+        .imports
+        .get_by_index(*call)
+        .is_some_and(|h| h.module == HostModule::Call && h.name == "call")
 }
 
 /// The lift of an inlined [`is_unit_invoke_wrapper`]: the call, then the trap
-/// of its result check as a bare `panic!()`. The call becomes
-/// `invoke_contract::<()>`, which makes that same check, and the panic goes.
+/// of its result check, as a bare `panic!()` or as `if c { panic!() }` with
+/// `c` however it lifted (often lost: issue #66). The call becomes
+/// `invoke_contract::<()>`, which makes that same check, and the trap goes.
+/// The wrapper's bytecode is the proof; `c` is not read.
 fn fold_unit_invoke_check(stmts: &mut Vec<SorobanStmt>) {
+    let trap = |s: &SorobanStmt| match s {
+        SorobanStmt::Expr(SorobanExpr::Panic) => true,
+        SorobanStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => {
+            else_body.is_empty()
+                && matches!(
+                    then_body.as_slice(),
+                    [SorobanStmt::Expr(SorobanExpr::Panic)]
+                )
+        }
+        _ => false,
+    };
     let [
         ..,
         SorobanStmt::Expr(SorobanExpr::InvokeContract { return_type, .. }),
-        SorobanStmt::Expr(SorobanExpr::Panic),
+        last,
     ] = &mut stmts[..]
     else {
         return;
     };
+    if !trap(last) {
+        return;
+    }
     if return_type.is_some() {
         return;
     }
@@ -27917,6 +28081,372 @@ fn decodes_own_param(
     })
 }
 
+/// Whether the decode helper `func_idx` of class `class` fails only on an
+/// operand of the wrong type (PR #178 review): every path through it that
+/// stores anything but `0` at `out + 0`, stores nothing there, or traps, is
+/// reached only when the operand's tag is neither of the type's tags (small
+/// and object). A helper that checks a correctly typed number further (a
+/// range check) has a failing path the declared type does not rule out.
+///
+/// Read off the helper's own code: `local 1` is the operand, `(v & 255)`
+/// its tag, and the paths fork at each `if` and `br_if` on the tests of it.
+/// A loop, a call into the contract, or an instruction the walk does not
+/// model rejects the helper.
+fn decode_fails_only_on_wrong_tag(
+    module: &WasmModule,
+    func_idx: u32,
+    class: DecodeHelperClass,
+) -> bool {
+    use crate::wasm::ir::{BlockType, WasmInstr as I};
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum V {
+        C(i64),
+        Out(i32),
+        Arg,
+        Tag,
+        /// `tag == c` (`true`) or `tag != c` (`false`).
+        Test(bool, i64),
+        Other,
+    }
+    let tags: [i64; 2] = match class {
+        DecodeHelperClass::U64 => [TAG_U64_SMALL as i64, TAG_U64_OBJECT as i64],
+        DecodeHelperClass::U128 | DecodeHelperClass::U128Packed => {
+            [TAG_U128_SMALL as i64, TAG_U128_OBJECT as i64]
+        }
+        DecodeHelperClass::I128 | DecodeHelperClass::I128Packed => {
+            [TAG_I128_SMALL as i64, TAG_I128_OBJECT as i64]
+        }
+    };
+    let Some(func) = module.get_function(func_idx) else {
+        return false;
+    };
+    if func.body.iter().any(|i| matches!(i, I::Loop { .. })) {
+        return false;
+    }
+    let mut ends: Vec<usize> = vec![usize::MAX; func.body.len()];
+    let mut elses: Vec<usize> = vec![usize::MAX; func.body.len()];
+    let mut open: Vec<usize> = Vec::new();
+    for (pc, instr) in func.body.iter().enumerate() {
+        match instr {
+            I::Block { .. } | I::Loop { .. } | I::If { .. } => open.push(pc),
+            I::Else => {
+                if let Some(&o) = open.last() {
+                    elses[o] = pc;
+                }
+            }
+            I::End => {
+                if let Some(o) = open.pop() {
+                    ends[o] = pc;
+                }
+            }
+            _ => {}
+        }
+    }
+    #[derive(Clone)]
+    struct Path {
+        pc: usize,
+        stack: Vec<V>,
+        locals: HashMap<u32, V>,
+        // (stack height, has a result, `end` index)
+        ctrl: Vec<(usize, bool, usize)>,
+        // What the operand's tag is known to be (`==`) or not to be.
+        facts: Vec<(bool, i64)>,
+        status: Option<V>,
+    }
+    // The walk's view of a tested condition: `Some(true)`/`Some(false)` when
+    // decided, else the fact it adds on its `true` side.
+    fn take(p: &mut Path, cond: V, holds: bool) -> bool {
+        match cond {
+            V::C(c) => (c != 0) == holds,
+            V::Test(eq, c) => {
+                p.facts.push((eq == holds, c));
+                true
+            }
+            _ => true,
+        }
+    }
+    fn branch(p: &mut Path, d: usize) -> bool {
+        let Some(t) = p.ctrl.len().checked_sub(1 + d) else {
+            return false;
+        };
+        let (h, has_result, end) = p.ctrl[t];
+        let top = p.stack.last().copied();
+        p.ctrl.truncate(t + 1);
+        p.stack.truncate(h);
+        if has_result {
+            p.stack.push(top.unwrap_or(V::Other));
+            // The `end` re-pushes it after truncating.
+        }
+        p.pc = end;
+        true
+    }
+    let wrong_type = |facts: &[(bool, i64)]| {
+        facts.iter().any(|&(eq, c)| eq && !tags.contains(&c))
+            || tags.iter().all(|t| facts.contains(&(false, *t)))
+    };
+    let mut first = Path {
+        pc: 0,
+        stack: Vec::new(),
+        locals: HashMap::new(),
+        ctrl: Vec::new(),
+        facts: Vec::new(),
+        status: None,
+    };
+    first.locals.insert(0, V::Out(0));
+    first.locals.insert(1, V::Arg);
+    let mut work = vec![first];
+    let mut steps = 0usize;
+    let mut paths = 0usize;
+    let pop = |st: &mut Vec<V>| st.pop().unwrap_or(V::Other);
+    'paths: while let Some(mut p) = work.pop() {
+        paths += 1;
+        if paths > 64 {
+            return false;
+        }
+        let mut trapped = false;
+        while let Some(instr) = func.body.get(p.pc) {
+            p.pc += 1;
+            steps += 1;
+            if steps > 20_000 {
+                return false;
+            }
+            match instr {
+                I::I32Const(c) => p.stack.push(V::C(*c as i64)),
+                I::I64Const(c) => p.stack.push(V::C(*c)),
+                I::LocalGet(l) => {
+                    let v =
+                        p.locals
+                            .get(l)
+                            .copied()
+                            .unwrap_or(if *l < 2 { V::Other } else { V::C(0) });
+                    p.stack.push(v);
+                }
+                I::LocalSet(l) => {
+                    let v = pop(&mut p.stack);
+                    p.locals.insert(*l, v);
+                }
+                I::LocalTee(l) => {
+                    let v = p.stack.last().copied().unwrap_or(V::Other);
+                    p.locals.insert(*l, v);
+                }
+                I::Drop => {
+                    pop(&mut p.stack);
+                }
+                I::I32WrapI64 | I::I64ExtendI32U | I::I64ExtendI32S => {
+                    let a = pop(&mut p.stack);
+                    p.stack.push(match (instr, a) {
+                        (I::I32WrapI64, V::Arg) => V::Arg,
+                        (I::I32WrapI64, V::C(c)) => V::C(c as i32 as i64),
+                        (I::I64ExtendI32U, V::C(c)) => V::C(c as u32 as i64),
+                        (I::I64ExtendI32S, V::C(c)) => V::C(c as i32 as i64),
+                        (_, V::Tag) => V::Tag,
+                        _ => V::Other,
+                    });
+                }
+                // An `i32` operation sees the low 32 bits of a constant
+                // and wraps there (PR #177 review).
+                I::I32Eqz | I::I64Eqz => {
+                    let a = pop(&mut p.stack);
+                    p.stack.push(match a {
+                        V::C(c) if matches!(instr, I::I32Eqz) => V::C((c as i32 == 0) as i64),
+                        V::C(c) => V::C((c == 0) as i64),
+                        V::Test(eq, c) => V::Test(!eq, c),
+                        _ => V::Other,
+                    });
+                }
+                I::I32Eq | I::I32Ne | I::I64Eq | I::I64Ne => {
+                    let b = pop(&mut p.stack);
+                    let a = pop(&mut p.stack);
+                    let eq = matches!(instr, I::I32Eq | I::I64Eq);
+                    p.stack.push(match (a, b) {
+                        (V::Tag, V::C(c)) | (V::C(c), V::Tag) => V::Test(eq, c),
+                        (V::C(x), V::C(y)) if matches!(instr, I::I32Eq | I::I32Ne) => {
+                            V::C(((x as i32 == y as i32) == eq) as i64)
+                        }
+                        (V::C(x), V::C(y)) => V::C(((x == y) == eq) as i64),
+                        _ => V::Other,
+                    });
+                }
+                I::I32And | I::I64And => {
+                    let b = pop(&mut p.stack);
+                    let a = pop(&mut p.stack);
+                    p.stack.push(match (a, b) {
+                        (V::Arg, V::C(255)) | (V::C(255), V::Arg) => V::Tag,
+                        (V::C(x), V::C(y)) => V::C(x & y),
+                        _ => V::Other,
+                    });
+                }
+                I::I32Add => {
+                    let b = pop(&mut p.stack);
+                    let a = pop(&mut p.stack);
+                    p.stack.push(match (a, b) {
+                        (V::Out(o), V::C(c)) | (V::C(c), V::Out(o)) => {
+                            V::Out(o.wrapping_add(c as i32))
+                        }
+                        (V::C(x), V::C(y)) => V::C((x as i32).wrapping_add(y as i32) as i64),
+                        _ => V::Other,
+                    });
+                }
+                I::I32Sub
+                | I::I32Mul
+                | I::I32Or
+                | I::I32Xor
+                | I::I32Shl
+                | I::I32ShrS
+                | I::I32ShrU
+                | I::I64Add
+                | I::I64Sub
+                | I::I64Mul
+                | I::I64Or
+                | I::I64Xor
+                | I::I64Shl
+                | I::I64ShrS
+                | I::I64ShrU
+                | I::I32LtS
+                | I::I32LtU
+                | I::I32GtS
+                | I::I32GtU
+                | I::I32LeS
+                | I::I32LeU
+                | I::I32GeS
+                | I::I32GeU
+                | I::I64LtS
+                | I::I64LtU
+                | I::I64GtS
+                | I::I64GtU
+                | I::I64LeS
+                | I::I64LeU
+                | I::I64GeS
+                | I::I64GeU => {
+                    pop(&mut p.stack);
+                    pop(&mut p.stack);
+                    p.stack.push(V::Other);
+                }
+                I::I32Load(_) | I::I64Load(_) => {
+                    pop(&mut p.stack);
+                    p.stack.push(V::Other);
+                }
+                // A store to an address the walk does not resolve could be
+                // the status: the helper is not read (PR #178 review). One
+                // that overlaps the status word without starting at it
+                // leaves the status unknown.
+                I::I64Store(off) | I::I32Store(off) => {
+                    let v = pop(&mut p.stack);
+                    let V::Out(o) = pop(&mut p.stack) else {
+                        return false;
+                    };
+                    let at = o + *off as i32;
+                    let width = if matches!(instr, I::I64Store(_)) {
+                        8
+                    } else {
+                        4
+                    };
+                    if at == 0 {
+                        p.status = Some(v);
+                    } else if at < 8 && 0 < at + width {
+                        p.status = Some(V::Other);
+                    }
+                }
+                I::Call(idx) => {
+                    if module.imports.get_by_index(*idx).is_none() {
+                        return false;
+                    }
+                    let Some(ty) = module.get_func_type(*idx) else {
+                        return false;
+                    };
+                    for _ in &ty.params {
+                        pop(&mut p.stack);
+                    }
+                    for _ in &ty.results {
+                        p.stack.push(V::Other);
+                    }
+                }
+                I::Select => {
+                    let c = pop(&mut p.stack);
+                    let b = pop(&mut p.stack);
+                    let a = pop(&mut p.stack);
+                    p.stack.push(match c {
+                        V::C(c) => {
+                            if c != 0 {
+                                a
+                            } else {
+                                b
+                            }
+                        }
+                        _ if a == b => a,
+                        _ => V::Other,
+                    });
+                }
+                I::Block { block_type } | I::If { block_type } => {
+                    let cond = if matches!(instr, I::If { .. }) {
+                        Some(pop(&mut p.stack))
+                    } else {
+                        None
+                    };
+                    let has_result = !matches!(block_type, BlockType::Empty);
+                    let end = ends[p.pc - 1];
+                    p.ctrl.push((p.stack.len(), has_result, end));
+                    if let Some(cond) = cond {
+                        let e = elses[p.pc - 1];
+                        let mut other = p.clone();
+                        other.pc = if e == usize::MAX { end } else { e + 1 };
+                        if take(&mut other, cond, false) {
+                            work.push(other);
+                        }
+                        if !take(&mut p, cond, true) {
+                            continue 'paths;
+                        }
+                    }
+                }
+                I::Else => {
+                    if let Some(&(_, _, end)) = p.ctrl.last() {
+                        p.pc = end;
+                    }
+                }
+                I::End => {
+                    if let Some((h, has_result, _)) = p.ctrl.pop() {
+                        let top = p.stack.last().copied();
+                        p.stack.truncate(h);
+                        if has_result {
+                            p.stack.push(top.unwrap_or(V::Other));
+                        }
+                    }
+                }
+                I::BrIf(d) => {
+                    let cond = pop(&mut p.stack);
+                    let mut taken = p.clone();
+                    if take(&mut taken, cond, true) {
+                        if !branch(&mut taken, *d as usize) {
+                            return false;
+                        }
+                        work.push(taken);
+                    }
+                    if !take(&mut p, cond, false) {
+                        continue 'paths;
+                    }
+                }
+                I::Br(d) => {
+                    if !branch(&mut p, *d as usize) {
+                        return false;
+                    }
+                }
+                I::Return => break,
+                I::Unreachable => {
+                    trapped = true;
+                    break;
+                }
+                I::Nop => {}
+                _ => return false,
+            }
+        }
+        let fails = trapped || p.status != Some(V::C(0));
+        if fails && !wrong_type(&p.facts) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Recognize a pure `TryFromVal` scalar-decode helper (issue #34 tranche 2):
 /// a void `(out_ptr: i32, val: i64)` function that converts its Val operand
 /// into a scalar and writes a `Result`-shaped struct — `[disc@0, val@8]`
@@ -33891,8 +34421,27 @@ fn decode_failure_traps(module: &WasmModule, func: u32, decode: u32) -> bool {
                     }
                     f
                 }
+                // `local.get fp; i32.const k; i32.add` (blend-backstop's
+                // `invoke_contract::<i128>` wrapper; issue #66).
+                Some(W::I32Add) => match address_operand(module, body, pos, nparams - 1) {
+                    Some(a) => vec![a],
+                    None => return false,
+                },
                 _ => return false,
             },
+        };
+        let reads_status = |l: &u32, o: &u32| {
+            i32::try_from(*o)
+                .ok()
+                .is_some_and(|o| forms.iter().any(|(fl, fk)| fl == l && *fk == o))
+        };
+        // `if <failed> { [call _;] unreachable }`.
+        let if_traps = |tail: &[W]| {
+            matches!(
+                tail,
+                [W::If { .. }, W::Unreachable, W::End, ..]
+                    | [W::If { .. }, W::Call(_), W::Unreachable, W::End, ..]
+            )
         };
         let Some(&(p, _)) = forms.first() else {
             return false;
@@ -33913,6 +34462,25 @@ fn decode_failure_traps(module: &WasmModule, func: u32, decode: u32) -> bool {
             // `if disc != 0 { trap }` as a branch to the end of an enclosing
             // block that a trap follows (an 8-aligned 128-bit `Result`, whose
             // discriminant is a full `i64`).
+            // The same test, or `disc == 1`, as an `if` around the trap
+            // (issue #66: blend-backstop's and aqua's typed invoke wrappers).
+            [
+                W::LocalGet(l),
+                W::I64Load(o),
+                W::I64Eqz,
+                W::I32Eqz,
+                tail @ ..,
+            ]
+            | [
+                W::LocalGet(l),
+                W::I64Load(o),
+                W::I64Const(1),
+                W::I64Eq,
+                tail @ ..,
+            ] if reads_status(l, o) && if_traps(tail) => {
+                cov_mark::hit!(decode_failure_if_traps);
+                true
+            }
             [
                 W::LocalGet(l),
                 W::I64Load(o),
@@ -33920,10 +34488,7 @@ fn decode_failure_traps(module: &WasmModule, func: u32, decode: u32) -> bool {
                 W::I32Eqz,
                 W::BrIf(d),
                 ..,
-            ] if i32::try_from(*o)
-                .ok()
-                .is_some_and(|o| forms.iter().any(|(fl, fk)| fl == l && *fk == o)) =>
-            {
+            ] if reads_status(l, o) => {
                 let traps = branch_target_traps(body, pos + 5, *d);
                 if traps {
                     cov_mark::hit!(decode_failure_branches_to_trap);
@@ -41015,6 +41580,52 @@ mod tests {
         assert!(!run(&field_check));
     }
 
+    /// Issue #66: the typed invoke wrappers of mainnet contracts test the
+    /// decode's status with an `if` around the trap: `disc != 0` (blend-
+    /// backstop func 72, out pointer `fp + 8`) or `disc == 1` (aqua-rewards
+    /// funcs 85 and 217). An `if` that does anything but trap is a handled
+    /// failure.
+    /// The SDK's `u64` decoder fails only on a wrong tag; one that also
+    /// range-checks a decoded number, or traps on one, does not (PR #178
+    /// review).
+    #[test]
+    fn decode_failure_traps_reads_the_if_forms() {
+        let backstop = WasmModule::parse(include_bytes!(
+            "../../../../benchmark-data/mainnet/blend-backstop-CAQQR5SW.wasm"
+        ))
+        .expect("module parses");
+        assert!(decode_failure_traps(&backstop, 72, 91));
+        let aqr = WasmModule::parse(include_bytes!(
+            "../../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm"
+        ))
+        .expect("module parses");
+        assert!(decode_failure_traps(&aqr, 85, 148));
+        assert!(decode_failure_traps(&aqr, 217, 68));
+        let wasm = wat::parse_str(
+            r#"(module
+                (func (param i32 i64)                               ;; 0
+                    local.get 0 i64.const 0 i64.store)
+                (func (param i32 i64) (local i32)                   ;; 1
+                    local.get 2 i32.const 8 i32.add local.get 1 call 0
+                    local.get 2 i64.load offset=8 i64.eqz i32.eqz
+                    if unreachable end)
+                (func (param i32 i64) (local i32)                   ;; 2
+                    local.get 2 i32.const 8 i32.add local.get 1 call 0
+                    local.get 2 i64.load offset=8 i64.eqz i32.eqz
+                    if local.get 0 i64.const 0 i64.store end)
+                (func (param i32 i64) (local i32)                   ;; 3
+                    local.get 2 i32.const 8 i32.add local.get 1 call 0
+                    local.get 2 i64.load offset=16 i64.eqz i32.eqz
+                    if unreachable end)
+            )"#,
+        )
+        .expect("wat parses");
+        let m = WasmModule::parse(&wasm).expect("module parses");
+        assert!(decode_failure_traps(&m, 1, 0));
+        assert!(!decode_failure_traps(&m, 2, 0), "a handled failure");
+        assert!(!decode_failure_traps(&m, 3, 0), "a test of another word");
+    }
+
     #[test]
     fn decode_failure_traps_needs_the_err_trap_after_every_decode() {
         // 1 = the decode helper; 2 = invoke-and-unwrap (traps on `Err`, via a
@@ -42253,6 +42864,60 @@ mod tests {
             !detect_defaulting_u128_getter(&m, 7),
             "a pure decode (2 params, no storage) is not a getter"
         );
+    }
+
+    #[test]
+    fn decode_fails_only_on_wrong_tag_reads_the_paths() {
+        let helper = |object_path: &str| {
+            let wat = format!(
+                r#"(module
+                    (import "i" "0" (func $obj_to_u64 (param i64) (result i64)))
+                    (func $dec (param i32 i64) (local i32 i64)
+                        block (result i64)
+                            local.get 1 i32.wrap_i64 i32.const 255 i32.and local.tee 2
+                            i32.const 64 i32.ne
+                            if
+                                local.get 2 i32.const 6 i32.ne
+                                if
+                                    i64.const 1 local.set 3
+                                    i64.const 34359740419
+                                    br 2
+                                end
+                                local.get 1 i64.const 8 i64.shr_u
+                                br 1
+                            end
+                            {object_path}
+                        end
+                        local.set 1
+                        local.get 0 local.get 3 i64.store
+                        local.get 0 local.get 1 i64.store offset=8))"#
+            );
+            let m = WasmModule::parse(&wat::parse_str(&wat).expect("wat parses"))
+                .expect("module parses");
+            decode_fails_only_on_wrong_tag(&m, 1, DecodeHelperClass::U64)
+        };
+        assert!(helper("local.get 1 call $obj_to_u64"));
+        assert!(!helper(
+            "local.get 1 call $obj_to_u64 local.tee 1 i64.const 100 i64.gt_u \
+             if i64.const 1 local.set 3 end local.get 1"
+        ));
+        assert!(!helper(
+            "local.get 1 call $obj_to_u64 local.tee 1 i64.eqz if unreachable end local.get 1"
+        ));
+        // `i32.add` wraps at 32 bits: two `i32::MIN`s sum to zero, so the
+        // failure arm below is the one taken.
+        assert!(!helper(
+            "local.get 1 call $obj_to_u64 \
+             i32.const -2147483648 i32.const -2147483648 i32.add i32.eqz \
+             if i64.const 1 local.set 3 end"
+        ));
+        // A failure status written through an address the walk does not
+        // resolve.
+        assert!(!helper(
+            "local.get 1 call $obj_to_u64 local.tee 1 i64.eqz \
+             if local.get 0 i32.const 8 i32.add i32.const 8 i32.sub i64.const 1 i64.store end \
+             local.get 1"
+        ));
     }
 
     #[test]
@@ -46211,6 +46876,20 @@ mod tests {
             (0..m.functions.len() as u32 + m.num_imported_functions)
                 .all(|f| !is_unit_invoke_wrapper(&m, f) || f >= m.num_imported_functions)
         );
+        // Issue #66: `i64.ne; if; unreachable`, bare (aqua-rewards func 102)
+        // or inside a stack frame (comet func 94); the `i128` invoke wrapper
+        // beside it (func 85, a decoder and an out pointer) is not.
+        let aqr = WasmModule::parse(include_bytes!(
+            "../../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm"
+        ))
+        .expect("module parses");
+        assert!(is_unit_invoke_wrapper(&aqr, 102));
+        assert!(!is_unit_invoke_wrapper(&aqr, 85));
+        let comet = WasmModule::parse(include_bytes!(
+            "../../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm"
+        ))
+        .expect("module parses");
+        assert!(is_unit_invoke_wrapper(&comet, 94));
     }
 
     /// The SDK's `Result` return through a constant table of `Val`s: entry
