@@ -7,6 +7,82 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a parameter decoded to its declared type leaves no trap guard (issue #66)
+
+- A proven decode helper's status was kept unknown, so a trap on a failed
+  decode stayed as `if todo!() { panic!() }`. When the operand is a
+  parameter declared as the helper's type (`u64`, `u128`, `i128`), the
+  decode cannot fail in the recompiled contract: its SDK wrapper decodes
+  the parameter before the body runs and traps on failure. The status now
+  reads `Ok` and the guard folds away (reflector's
+  `set_history_retention_period(period: u64)`, aqua-amm's
+  `get_tokens(index: u128)`).
+
+3 guards removed: aqua-amm 1, reflector 1 each. Corpus errors unchanged
+(181). Restoration: both reflectors 81.4 → 81.6. Equivalence unchanged (0
+divergences, 2157 holes).
+
+### Fixed — a trap on a missing storage key keeps its test, `if !has(k) { panic!() }` (issue #66)
+
+- A guard whose branch leads to a trap was kept as `if todo!() { panic!() }`
+  unless its test was the host's `has(k) == 1`. The negated test, `eqz` of
+  that, is `!has(k)` exactly: the host's `Bool` is `1` only when the key is
+  present. It now renders as `if !env.storage().instance().has(&k) {
+  panic!(); }` (band's admin-gated functions; soroban-domains' `Oracle` and
+  `OffersConfig` reads).
+
+7 lost guards recovered: band 5, soroban-domains 2. Corpus errors unchanged
+(181). Restoration 86.2 → 86.3 (band 79.8 → 82.1, soroban-domains 80.0 →
+80.1). Equivalence unchanged (0 divergences, 2157 holes).
+
+### Fixed — a contract call decoded as `i128`/`u128` is typed, and its decode check no longer leaves `if todo!() { panic!() }` (issue #66)
+
+- The SDK's typed invoke wrapper decodes the call's `Val` through a separate
+  decoder, then traps if the decoder's status says it failed.
+  `decode_failure_traps` only read that check as `br_if` to a trap. Mainnet
+  contracts write it as an `if` around the trap (`disc != 0`, blend; `disc ==
+  1`, aqua), sometimes with the decoder's out-pointer at `fp + k`. Those
+  forms are now proven as well. The call becomes `invoke_contract::<i128>` /
+  `<u128>`, its value reaches its readers (blend pools' `if gulp_emissions >=
+  10000000`), and every path past it reads the status as `Ok`, so the trap
+  folds away.
+- Two typed calls in a row are two calls. `remove_duplicate_exprs` used to
+  drop the first as a lifter artifact (blend-backstop's two `get_balance`
+  reads).
+- The status is read as `Ok` only when `decode_fails_only_on_wrong_tag`
+  proves the decoder fails on nothing but a wrong type. A decoder that also
+  range-checks the number can fail where `invoke_contract::<u64>` succeeds,
+  and its trap stays. Every decoder in the corpus passes the proof.
+- A call that already has a type keeps it in tail position.
+- A value-returning function whose lifted body ends without a value keeps
+  its hole, even when the optimizer leaves a typed call as its last
+  statement. Without this, aqua-amm's `get_total_shares` and
+  `get_user_reward` and blend-backstop's `pool_data` would have returned
+  that call.
+
+45 lost guards removed: aqua-amm 10, aqua-rewards 12, blend-backstop 10,
+blend-emitter 6, arb-bot 2, the two blend pools 3 each. Corpus errors 184 →
+181 on top of #168 (blend-emitter 9 → 6); with the two entries above,
+205 → 195 on top of #173. Restoration 86.1 → 86.2 (blend pools 91.9 →
+93.0, blend-emitter 88.9 → 89.7, arb-bot 94.9 → 95.3). Equivalence
+unchanged (0 divergences, 2157 holes).
+
+### Fixed — a contract call that returns `()` no longer leaves its result check as `if todo!() { panic!() }` (issue #66)
+
+- The SDK's `invoke_contract::<()>` wrapper traps unless the call returned
+  `Void`. Its recognizer accepted only the `block; ..; i64.eq; br_if 0;
+  unreachable` form. Mainnet contracts test with `i64.ne; if; unreachable`,
+  often inside a stack frame the wrapper takes and gives back. Those
+  wrappers are now recognized as well: the call renders as
+  `invoke_contract::<()>`, which makes the same check, and the trap is gone.
+- A call proven to return `()` at the end of a value-returning function is
+  no longer given the function's return type. Without this, aqua-amm's
+  `swap_chained` would have returned its `transfer` call as a `u128`. The
+  function keeps its `todo!("decompiled return value")`.
+
+21 lost guards removed: aqua-amm 5, aqua-rewards 7, soroswap 5, and one
+each in blend-backstop and the two blend pools. Corpus errors unchanged. Equivalence unchanged (0 divergences, 2157 holes).
+
 ### Fixed — a key whose all-zero row the linker elided is read through getter and setter wrappers (issue #80)
 
 - soroswap factory keeps `DataKey::FeeTo` (variant 0) in a row of zeros
