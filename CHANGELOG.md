@@ -24,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 soroswap factory: `fee_to` returns `get::<_, Address>(&DataKey::FeeTo)`, and
 `set_fee_to` rebuilds its `FeeToSettedEvent`; 2 trap guards and 7 holes
 gone. aqua-rewards: one more `PoolRewardConfig` write keyed. Corpus errors
-unchanged (184 after #168). Restoration: soroswap 85.1 → 89.1, aqua-rewards
+unchanged (205 after #173). Restoration: soroswap 85.1 → 89.1, aqua-rewards
 87.3 → 87.4. Equivalence unchanged (0 divergences).
 
 ### Fixed — an inlined helper's early return no longer runs its error after the work (issue #80)
