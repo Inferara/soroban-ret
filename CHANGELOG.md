@@ -27,6 +27,19 @@ gone. aqua-rewards: one more `PoolRewardConfig` write keyed. Corpus errors
 unchanged (184 after #168). Restoration: soroswap 85.1 → 89.1, aqua-rewards
 87.3 → 87.4. Equivalence unchanged (0 divergences).
 
+### Fixed — an inlined helper's early return no longer runs its error after the work (issue #80)
+
+- A helper with no result that does `if ok { work; return } fail(E)` lost
+  its `return` when inlined, so `fail(E)` ran after the work too. aqua's
+  `init_pools_plane` always panicked with `PlaneAlreadyInitialized`, the
+  role checks dropped their `BadRoleUsage` error, and several functions
+  ended at `todo!("decompiled return value")`. The error now goes in the
+  `else` (`if !c { fail(E) }` when the arm has nothing else). Only when
+  the error is all that follows the `if`.
+- Corpus soundness ceiling 184 → 205: the recovered bodies (aqua-amm,
+  aqua-rewards, blend-backstop) show code the walk already produced and the
+  early cut hid.
+
 ### Fixed — a success path that returns from inside a block no longer runs on into the error after it (issue #80)
 
 - phoenix's `accept_admin` decodes the pending change, checks it, writes
