@@ -66,10 +66,21 @@ pub struct TypeRegistry {
     pub events: BTreeMap<String, ScSpecEventV0>,
     pub meta: Vec<ScMetaEntry>,
     pub spec_entries: Vec<ScSpecEntry>,
-    /// Structs added to `structs` that the spec does not declare: types the
-    /// contract decodes from another contract's result, named by a
-    /// placeholder (issue #66). Each maps to its doc line.
-    pub synthetic_structs: BTreeMap<String, String>,
+    /// Structs the spec does not declare: types the contract decodes from
+    /// another contract's result, named by a placeholder (issue #66). They
+    /// are not in `structs`, so no lookup by field names finds them: only
+    /// their name and the helpers proven to decode them do.
+    pub synthetic_structs: BTreeMap<String, SyntheticStruct>,
+}
+
+/// A struct the contract decodes but its spec does not declare (issue #66).
+#[derive(Debug, Clone)]
+pub struct SyntheticStruct {
+    pub spec: ScSpecUdtStructV0,
+    /// The doc line saying the name is a placeholder.
+    pub doc: String,
+    /// The helpers proven to decode a contract call's result into it.
+    pub helpers: std::collections::BTreeSet<u32>,
 }
 
 impl TypeRegistry {
@@ -138,7 +149,17 @@ impl TypeRegistry {
     }
 
     pub fn get_struct(&self, name: &str) -> Option<&ScSpecUdtStructV0> {
-        self.structs.get(name)
+        self.structs
+            .get(name)
+            .or_else(|| self.synthetic_structs.get(name).map(|s| &s.spec))
+    }
+
+    /// The struct the helper `func` is proven to decode a contract call's
+    /// result into, if any (issue #66).
+    pub fn synthetic_struct_of_helper(&self, func: u32) -> Option<(&String, &SyntheticStruct)> {
+        self.synthetic_structs
+            .iter()
+            .find(|(_, s)| s.helpers.contains(&func))
     }
 
     pub fn get_union(&self, name: &str) -> Option<&ScSpecUdtUnionV0> {

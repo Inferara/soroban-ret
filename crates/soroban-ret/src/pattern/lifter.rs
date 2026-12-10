@@ -364,10 +364,7 @@ fn generate_types(
                 .map(|n| n.parse::<usize>().is_ok())
                 .unwrap_or(false)
         });
-        let tokens = match registry.synthetic_structs.get(&name) {
-            Some(doc) => codegen_types::generate_placeholder_struct(spec, doc),
-            None => codegen_types::generate_struct(spec),
-        };
+        let tokens = codegen_types::generate_struct(spec);
         contract.types.push(TypeDef {
             kind: if is_tuple {
                 TypeDefKind::TupleStruct
@@ -376,6 +373,17 @@ fn generate_types(
             },
             name,
             generated_tokens: Some(tokens),
+        });
+    }
+
+    // Structs the spec does not declare, under placeholder names (issue #66).
+    for (name, st) in &registry.synthetic_structs {
+        contract.types.push(TypeDef {
+            kind: TypeDefKind::Struct,
+            name: name.clone(),
+            generated_tokens: Some(codegen_types::generate_placeholder_struct(
+                &st.spec, &st.doc,
+            )),
         });
     }
 
@@ -5208,6 +5216,21 @@ impl<'a> LiftContext<'a> {
         Some(bound)
     }
 
+    /// The struct the helper this context lifts is proven to decode a
+    /// contract call's result into, when `field_names` are its fields
+    /// (issue #66, [`synthesize_invoke_result_structs`]). A struct with the
+    /// same names decoded anywhere else is not it.
+    fn synthetic_struct_here(&self, field_names: &[String]) -> Option<String> {
+        let (name, st) = self.registry.synthetic_struct_of_helper(self.func_index?)?;
+        let names: Vec<String> = st
+            .spec
+            .fields
+            .iter()
+            .filter_map(|f| f.name.to_utf8_string().ok())
+            .collect();
+        (names == field_names).then(|| name.clone())
+    }
+
     /// Bind the untyped contract call `call` as `let var_N =
     /// invoke_contract::<T>(..)`, `T` a struct the contract decodes from it
     /// but does not declare (issue #66, see
@@ -6816,8 +6839,14 @@ impl<'a> LiftContext<'a> {
                                         .wasm_module
                                         .data_sections
                                         .read_string_slice_array(keys_ptr, count)
-                                    && find_type_by_field_names(self.registry, &field_names, None)
-                                        .is_some()
+                                    && let synthetic = self.synthetic_struct_here(&field_names)
+                                    && (synthetic.is_some()
+                                        || find_type_by_field_names(
+                                            self.registry,
+                                            &field_names,
+                                            None,
+                                        )
+                                        .is_some())
                                 {
                                     let map_expr = stack_val_to_expr(
                                         &args[0],
@@ -6826,20 +6855,14 @@ impl<'a> LiftContext<'a> {
                                         Some(&self.frame_slots.borrow()),
                                     );
                                     // A struct the spec does not declare is
-                                    // read only off the call it was proven
-                                    // to decode (issue #66).
-                                    let map_expr = match find_type_by_field_names(
-                                        self.registry,
-                                        &field_names,
-                                        None,
-                                    ) {
-                                        Some(t)
-                                            if self.registry.synthetic_structs.contains_key(&t) =>
-                                        {
-                                            self.bind_struct_invoke_result(&map_expr, &t)
-                                                .unwrap_or(SorobanExpr::UnknownVal)
-                                        }
-                                        _ => map_expr,
+                                    // read only inside a helper proven to
+                                    // decode it, off that helper's contract
+                                    // call (issue #66).
+                                    let map_expr = match synthetic {
+                                        Some(t) => self
+                                            .bind_struct_invoke_result(&map_expr, &t)
+                                            .unwrap_or(SorobanExpr::UnknownVal),
+                                        None => map_expr,
                                     };
                                     for (i, name) in field_names.iter().enumerate() {
                                         let field_expr = SorobanExpr::FieldAccess {
@@ -25384,15 +25407,7 @@ fn detect_load_struct_wrapper(
     }
 
     let type_name = find_type_by_field_names(registry, &field_names, None);
-    // A struct the spec does not declare is decoded from a contract call
-    // inside the helper, not from its input: the helper is lifted, and the
-    // call is bound where it runs (issue #66).
-    if type_name
-        .as_ref()
-        .is_none_or(|t| registry.synthetic_structs.contains_key(t))
-    {
-        return None;
-    }
+    type_name.as_ref()?;
 
     // Trace the output layout by analyzing stores to the output pointer (local 0).
     //
@@ -25695,15 +25710,7 @@ fn detect_map_unpack_decode_wrapper(
     // Only match struct types, NOT union types (which also use map_unpack
     // but for enum variant discrimination, handled by the normal match recovery path).
     let type_name = find_type_by_field_names(registry, &field_names, None);
-    // A struct the spec does not declare is decoded from a contract call
-    // inside the helper, not from its input: the helper is lifted, and the
-    // call is bound where it runs (issue #66).
-    if type_name
-        .as_ref()
-        .is_none_or(|t| registry.synthetic_structs.contains_key(t))
-    {
-        return None;
-    }
+    type_name.as_ref()?;
 
     // For multi-param wrappers, detect the storage type by scanning for
     // direct calls to storage host imports (get_contract_data, has_contract_data).
@@ -25742,6 +25749,12 @@ enum DecodeSym {
     ValFrame(i32),
     /// Unpacked field `i`, or a value computed from it and constants only.
     Field(usize),
+    /// The status word of the path's `k`-th field decode (`0` = decoded),
+    /// and its tests: `TagOk(k)` is true when it decoded, `TagErr(k)` when
+    /// it failed.
+    DecodeTag(u8),
+    TagOk(u8),
+    TagErr(u8),
     Other,
 }
 
@@ -25789,6 +25802,22 @@ fn trace_decode_field_offsets(
     func: &crate::wasm::ir::WasmFunction,
     keys_ptr: u32,
     n: usize,
+) -> Option<DecodeLayout> {
+    trace_decode_field_offsets_in(module, func, keys_ptr, n, false)
+}
+
+/// [`trace_decode_field_offsets`], walking every path from the function's
+/// start when `strict` (issue #66): a branch before the unpack forks the
+/// path too, and a trap there ends it. A path that branches back to a loop
+/// is dropped: its exit is walked without the iteration. The layout then
+/// says whether every exit that does not trap stores each field at its
+/// offset and nothing else ([`DecodeLayout::exits_store_every_field`]).
+fn trace_decode_field_offsets_in(
+    module: &WasmModule,
+    func: &crate::wasm::ir::WasmFunction,
+    keys_ptr: u32,
+    n: usize,
+    strict: bool,
 ) -> Option<DecodeLayout> {
     use crate::wasm::ir::{BlockType, WasmInstr as I};
     use DecodeSym as D;
@@ -25840,6 +25869,10 @@ fn trace_decode_field_offsets(
         extent: i32,
         // The path ended in a trap: the wrapper returns nothing on it.
         trapped: bool,
+        // How many field decodes the path ran, and which of them it has
+        // tested as decoded (bit `k`).
+        decodes: u8,
+        decoded_ok: u64,
     }
     // A store replaces whatever it overlaps (Greptile P1 on PR #168: a
     // field overwritten by a constant stayed the field).
@@ -25871,8 +25904,24 @@ fn trace_decode_field_offsets(
         stores: Vec::new(),
         extent: 0,
         trapped: false,
+        decodes: 0,
+        decoded_ok: 0,
     };
     first.locals.insert(0, D::Out(0));
+    // A test of a decode's status: the arm where it decoded knows it.
+    fn note_test(ok: &mut Walk, failed: &mut Walk, cond: DecodeSym) {
+        match cond {
+            DecodeSym::TagOk(k) => ok.decoded_ok |= 1 << k,
+            DecodeSym::TagErr(k) => failed.decoded_ok |= 1 << k,
+            _ => {}
+        }
+    }
+    // Where a branch to depth `d` goes: `Some(true)` a loop's head,
+    // `Some(false)` a block's end, `None` out of the function.
+    fn branch_target(w: &Walk, d: usize) -> Option<bool> {
+        let t = w.ctrl.len().checked_sub(1 + d)?;
+        Some(w.ctrl[t].3)
+    }
     let mut unpacked = false;
     // The unpack call is given `n` itself as its count.
     let mut count_proven = false;
@@ -25979,8 +26028,13 @@ fn trace_decode_field_offsets(
                     w.stack.push(D::Other);
                 }
                 I::I32Eqz | I::I64Eqz => {
-                    pop(&mut w.stack);
-                    w.stack.push(D::Other);
+                    let a = pop(&mut w.stack);
+                    w.stack.push(match (instr, a) {
+                        (I::I64Eqz, D::DecodeTag(k)) => D::TagOk(k),
+                        (I::I32Eqz, D::TagOk(k)) => D::TagErr(k),
+                        (I::I32Eqz, D::TagErr(k)) => D::TagOk(k),
+                        _ => D::Other,
+                    });
                 }
                 I::I32WrapI64 | I::I64ExtendI32S | I::I64ExtendI32U => {
                     let a = pop(&mut w.stack);
@@ -26102,6 +26156,15 @@ fn trace_decode_field_offsets(
                         {
                             set.insert(*idx);
                         }
+                        // This decode's number on the path, for its status.
+                        let tag = match &decoded {
+                            Some(_) if w.decodes < 64 => {
+                                w.decodes += 1;
+                                Some(w.decodes - 1)
+                            }
+                            Some(_) => return None,
+                            None => None,
+                        };
                         let callee = module.get_function(*idx);
                         for (ai, a) in args.iter().enumerate() {
                             let (D::Frame(o) | D::ValFrame(o)) = *a else {
@@ -26112,11 +26175,17 @@ fn trace_decode_field_offsets(
                             match stores {
                                 Some(offs) => {
                                     for (off, width) in offs {
-                                        let v = match &decoded {
-                                            Some((i, out, slots))
+                                        let v = match (&decoded, tag) {
+                                            (Some((i, out, slots)), _)
                                                 if *out == o && slots.contains(&off) =>
                                             {
                                                 D::Field(*i)
+                                            }
+                                            // The `Result`'s status word.
+                                            (Some((_, out, _)), Some(k))
+                                                if *out == o && off == 0 && width == 8 =>
+                                            {
+                                                D::DecodeTag(k)
                                             }
                                             _ => D::Other,
                                         };
@@ -26144,9 +26213,11 @@ fn trace_decode_field_offsets(
                     w.stack.push(if a == b { a } else { D::Other });
                 }
                 I::Block { block_type } | I::Loop { block_type } | I::If { block_type } => {
-                    if matches!(instr, I::If { .. }) {
-                        pop(&mut w.stack);
-                    }
+                    let cond = if matches!(instr, I::If { .. }) {
+                        pop(&mut w.stack)
+                    } else {
+                        D::Other
+                    };
                     let has_result = !matches!(block_type, BlockType::Empty);
                     let end = ends[w.pc - 1];
                     w.ctrl.push((
@@ -26159,8 +26230,9 @@ fn trace_decode_field_offsets(
                     // its `then` arm, a copy its `else` arm or nothing
                     // (Greptile P1 on PR #168: an `else` that stores zero
                     // where `then` stores the field was never seen).
-                    if unpacked && matches!(instr, I::If { .. }) {
+                    if (unpacked || strict) && matches!(instr, I::If { .. }) {
                         let mut other = w.clone();
+                        note_test(&mut w, &mut other, cond);
                         let e = elses[w.pc - 1];
                         other.pc = if e == usize::MAX { end } else { e + 1 };
                         work.push(other);
@@ -26171,7 +26243,7 @@ fn trace_decode_field_offsets(
                 }
                 // A walk in a `then` arm that reaches `else` leaves the `if`.
                 I::Else => match w.ctrl.last() {
-                    Some(&(_, _, end, _)) if unpacked => w.pc = end,
+                    Some(&(_, _, end, _)) if unpacked || strict => w.pc = end,
                     Some(&(h, ..)) => w.stack.truncate(h),
                     None => {}
                 },
@@ -26189,26 +26261,40 @@ fn trace_decode_field_offsets(
                 // stored before it). Before the unpack the walk is a plain
                 // scan.
                 I::BrIf(d) => {
-                    pop(&mut w.stack);
-                    if unpacked {
+                    let cond = pop(&mut w.stack);
+                    if unpacked || strict {
                         let mut taken = w.clone();
-                        if branch_to(&mut taken, *d as usize) {
-                            work.push(taken);
-                            if work.len() + done.len() > 256 {
-                                return None;
+                        note_test(&mut taken, &mut w, cond);
+                        match branch_target(&taken, *d as usize) {
+                            Some(false) => {
+                                branch_to(&mut taken, *d as usize);
+                                work.push(taken);
+                                if work.len() + done.len() > 256 {
+                                    return None;
+                                }
                             }
+                            // Out of the function: an exit.
+                            None if strict => done.push(taken),
+                            // Back to a loop's head. Before the unpack the
+                            // path is walked without the iteration; after
+                            // it the iteration's effects are not.
+                            Some(true) if strict && unpacked => return None,
+                            _ => {}
                         }
                     }
                 }
                 // An unconditional branch takes the path to its block's end; a
                 // branch back to a loop, a `br_table`, a return or a trap ends it.
-                I::Br(d) if unpacked => {
-                    if !branch_to(&mut w, *d as usize) {
-                        break;
+                I::Br(d) if unpacked || strict => match branch_target(&w, *d as usize) {
+                    Some(false) => {
+                        branch_to(&mut w, *d as usize);
                     }
-                }
+                    Some(true) if strict && unpacked => return None,
+                    Some(true) if strict => continue 'paths,
+                    _ => break,
+                },
                 // A `br_table` forks the path: each target is walked on its own.
-                I::BrTable { targets, default } if unpacked => {
+                I::BrTable { targets, default } if unpacked || strict => {
                     w.stack.pop();
                     let mut ds: Vec<u32> = targets.clone();
                     ds.push(*default);
@@ -26216,8 +26302,14 @@ fn trace_decode_field_offsets(
                     ds.dedup();
                     for d in ds {
                         let mut fork = w.clone();
-                        if branch_to(&mut fork, d as usize) {
-                            work.push(fork);
+                        match branch_target(&fork, d as usize) {
+                            Some(false) => {
+                                branch_to(&mut fork, d as usize);
+                                work.push(fork);
+                            }
+                            None if strict => done.push(fork),
+                            Some(true) if strict && unpacked => return None,
+                            _ => {}
                         }
                     }
                     if work.len() + done.len() > 64 {
@@ -26225,8 +26317,8 @@ fn trace_decode_field_offsets(
                     }
                     continue 'paths;
                 }
-                I::Return if unpacked => break,
-                I::Unreachable if unpacked => {
+                I::Return if unpacked || strict => break,
+                I::Unreachable if unpacked || strict => {
                     w.trapped = true;
                     break;
                 }
@@ -26297,11 +26389,31 @@ fn trace_decode_field_offsets(
             _ => None,
         })
         .collect();
+    // Each exit that does not trap stores each field where it is placed,
+    // and nothing that is not a field.
+    let exits_store_every_field = strict
+        && done.iter().all(|w| {
+            w.trapped
+                || (u32::from(w.decodes) <= 64
+                    && w.decoded_ok.count_ones() == u32::from(w.decodes)
+                    && w.stores.iter().all(|(f, ..)| matches!(f, D::Field(_)))
+                    && offsets.iter().enumerate().all(|(i, o)| {
+                        o.is_some_and(|o| {
+                            w.stores
+                                .iter()
+                                .any(|(f, so, _)| *f == D::Field(i) && *so == o)
+                        })
+                    }))
+        });
+    if exits_store_every_field {
+        cov_mark::hit!(decode_trace_every_exit_decodes);
+    }
     Some(DecodeLayout {
         offsets,
         extent,
         decoders,
         count_proven,
+        exits_store_every_field,
     })
 }
 
@@ -26759,11 +26871,20 @@ pub(crate) fn synthesize_invoke_result_structs(module: &WasmModule, registry: &m
                 {
                     continue;
                 }
-                let Some(layout) = trace_decode_field_offsets(module, func, ptr, names.len())
+                // Every path walked, the unpack's own checks included: each
+                // exit that does not trap stores every field decoded, and
+                // nothing else. A helper that handles a failed decode (an
+                // error, a default) is not the typed call (Greptile P1 on PR
+                // #185).
+                let Some(layout) =
+                    trace_decode_field_offsets_in(module, func, ptr, names.len(), true)
                 else {
                     continue;
                 };
-                if !layout.count_proven || layout.offsets.iter().any(Option::is_none) {
+                if !layout.count_proven
+                    || !layout.exits_store_every_field
+                    || layout.offsets.iter().any(Option::is_none)
+                {
                     continue;
                 }
                 let types: Option<Vec<ScSpecTypeDef>> = layout
@@ -26793,11 +26914,16 @@ pub(crate) fn synthesize_invoke_result_structs(module: &WasmModule, registry: &m
                     f.name.to_utf8_string().is_ok_and(|fname| fname == *n) && f.type_ == *t
                 })
         };
-        if registry
+        // The same struct, proven by another helper: this helper decodes
+        // into it too. A struct with the same names but other types is
+        // another struct, under its own name.
+        let func_idx = func.index;
+        if let Some(st) = registry
             .synthetic_structs
-            .keys()
-            .any(|k| registry.structs.get(k).is_some_and(same_fields))
+            .values_mut()
+            .find(|st| same_fields(&st.spec))
         {
+            st.helpers.insert(func_idx);
             continue;
         }
         let base: String = called
@@ -26813,6 +26939,7 @@ pub(crate) fn synthesize_invoke_result_structs(module: &WasmModule, registry: &m
             + "Result";
         let taken = |n: &str| {
             registry.structs.contains_key(n)
+                || registry.synthetic_structs.contains_key(n)
                 || registry.unions.contains_key(n)
                 || registry.enums.contains_key(n)
                 || registry.error_enums.contains_key(n)
@@ -26846,21 +26973,21 @@ pub(crate) fn synthesize_invoke_result_structs(module: &WasmModule, registry: &m
             continue;
         };
         cov_mark::hit!(invoke_result_struct_synthesized);
-        registry.structs.insert(
-            name.clone(),
-            ScSpecUdtStructV0 {
-                doc,
-                lib,
-                name: sname,
-                fields: sfields,
-            },
-        );
         registry.synthetic_structs.insert(
             name,
-            format!(
-                " Placeholder name: this contract's spec does not declare the type. \
-                 It is the result of calling `{called}`, decoded with these fields."
-            ),
+            crate::spec::registry::SyntheticStruct {
+                spec: ScSpecUdtStructV0 {
+                    doc,
+                    lib,
+                    name: sname,
+                    fields: sfields,
+                },
+                doc: format!(
+                    " Placeholder name: this contract's spec does not declare the type. \
+                     It is the result of calling `{called}`, decoded with these fields."
+                ),
+                helpers: std::iter::once(func_idx).collect(),
+            },
         );
     }
 }
@@ -26877,6 +27004,9 @@ struct DecodeLayout {
     decoders: Vec<Option<u32>>,
     /// The unpack call is given the field count as a constant.
     count_proven: bool,
+    /// Walked strictly: every exit that does not trap stores each field at
+    /// its offset and nothing else.
+    exits_store_every_field: bool,
 }
 
 /// Info returned by `detect_struct_construct_wrapper`.
@@ -38177,6 +38307,7 @@ mod tests {
     /// Issue #66: blend's pools decode the backstop's `pool_data` result
     /// into a struct their spec does not declare; it is added under a
     /// placeholder name with the fields and types the decode proves.
+
     #[test]
     fn blends_pool_data_result_is_synthesized() {
         let wasm =
@@ -38203,13 +38334,85 @@ mod tests {
         .map(|n| (n.to_string(), ScSpecTypeDef::I128))
         .collect();
         assert_eq!(fields, want);
-        assert!(registry.synthetic_structs.contains_key("PoolDataResult"));
+        // Found only through the helper proven to decode it, never by its
+        // field names (Greptile P1 on PR #185: a struct with the same names
+        // but other types, decoded elsewhere, is not it).
+        let names: Vec<String> = want.iter().map(|(n, _)| n.clone()).collect();
+        assert!(find_type_by_field_names(&registry, &names, None).is_none());
+        assert_eq!(
+            registry.synthetic_structs["PoolDataResult"]
+                .helpers
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![143]
+        );
+        assert_eq!(
+            registry
+                .synthetic_struct_of_helper(143)
+                .map(|(n, _)| n.as_str()),
+            Some("PoolDataResult")
+        );
         // A contract whose spec declares the struct it decodes gets none.
         let fixture = include_bytes!("../../../../tests/fixtures/test_add_u64.wasm");
         let fm = WasmModule::parse(fixture).expect("module parses");
         let mut fr = TypeRegistry::from_wasm(fixture).expect("registry");
         synthesize_invoke_result_structs(&fm, &mut fr);
         assert!(fr.synthetic_structs.is_empty());
+    }
+
+    /// Greptile P1 on PR #185: the struct is declared only when every
+    /// failed field decode traps, as the typed call's decode does. Blend's
+    /// helper branches to a trap on each failure; with the trap removed, or
+    /// one status left untested, a failed decode returns and nothing is
+    /// declared.
+    #[test]
+    fn a_struct_is_declared_only_when_each_failed_decode_traps() {
+        use crate::wasm::ir::WasmInstr as W;
+        let wasm =
+            include_bytes!("../../../../benchmark-data/mainnet/blend-fixed-pool-CAJJZSGM.wasm");
+        let keys = 1_048_996u32;
+        let proven = |m: &WasmModule| {
+            let f = m.get_function(143).expect("helper");
+            trace_decode_field_offsets_in(m, f, keys, 6, true)
+                .is_some_and(|l| l.exits_store_every_field)
+        };
+        let declared = |m: &WasmModule| {
+            let mut r = TypeRegistry::from_wasm(wasm).expect("registry");
+            synthesize_invoke_result_structs(m, &mut r);
+            !r.synthetic_structs.is_empty()
+        };
+        let base = WasmModule::parse(wasm).expect("module parses");
+        assert!(proven(&base));
+        assert!(declared(&base));
+        let local = (143 - base.num_imported_functions) as usize;
+        let unpack = base.functions[local]
+            .body
+            .iter()
+            .position(|i| matches!(i, W::Call(123)))
+            .expect("unpack");
+
+        // The failures' trap is a no-op: they fall through and return.
+        let mut no_trap = WasmModule::parse(wasm).expect("module parses");
+        let body = &mut no_trap.functions[local].body;
+        let at = (unpack..body.len())
+            .find(|&i| matches!(body[i..], [W::End, W::Unreachable, W::End, ..]))
+            .expect("trap")
+            + 1;
+        body[at] = W::Nop;
+        assert!(!proven(&no_trap));
+        assert!(!declared(&no_trap));
+
+        // The first decode's status is dropped, not tested.
+        let mut untested = WasmModule::parse(wasm).expect("module parses");
+        let body = &mut untested.functions[local].body;
+        let at = (unpack..body.len())
+            .find(|&i| matches!(body[i..], [W::I64Eqz, W::I32Eqz, W::BrIf(0), ..]))
+            .expect("test");
+        body[at] = W::Drop;
+        body[at + 1] = W::I32Const(0);
+        assert!(!proven(&untested));
+        assert!(!declared(&untested));
     }
 
     // ----- steps_a_counter_to_its_test (issue #80 review) --------------
