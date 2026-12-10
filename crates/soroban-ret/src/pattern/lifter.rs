@@ -87,6 +87,72 @@ fn wasm_type_to_spec(wt: &WasmType) -> ScSpecTypeDef {
     }
 }
 
+/// Record the storage read an option-decode helper call made (issue #66,
+/// [`OPTION_DECODE_READS`]): every storage get in its inlined statements,
+/// at any depth, reads one storage type and one known key.
+fn record_option_decode_read(id: u32, base: i32, stmts: &[SorobanStmt]) {
+    fn visit(e: &SorobanExpr, out: &mut Vec<(StorageType, SorobanExpr)>) {
+        if let SorobanExpr::StorageGet {
+            storage_type, key, ..
+        } = e
+        {
+            out.push((*storage_type, (**key).clone()));
+        }
+        crate::ir::correctness::for_each_subexpr(e, &mut |c| visit(c, out));
+    }
+    let mut reads = Vec::new();
+    crate::ir::correctness::for_each_expr_in_stmts(stmts, &mut |e| visit(e, &mut reads));
+    let Some((storage_type, key)) = reads.first().cloned() else {
+        return;
+    };
+    if expr_contains_unknown(&key) || reads.iter().any(|r| *r != (storage_type, key.clone())) {
+        return;
+    }
+    OPTION_DECODE_READS.with(|r| {
+        r.borrow_mut().insert(
+            (id, base),
+            SorobanExpr::StorageGet {
+                storage_type,
+                key: Box::new(key),
+                unwrap: false,
+                on_missing: None,
+            },
+        )
+    });
+}
+
+/// The message Rust's `Option::unwrap` panics with on `None`.
+const OPTION_UNWRAP_NONE_MSG: &str = "called `Option::unwrap()` on a `None` value";
+
+/// `func` is `Option::unwrap`'s panic on `None`: a no-argument helper that
+/// passes exactly that message to a call and traps (issue #66).
+fn is_option_unwrap_none_panic(module: &WasmModule, func: u32) -> bool {
+    use crate::wasm::ir::WasmInstr as W;
+    if module
+        .get_func_type(func)
+        .is_none_or(|t| !t.params.is_empty())
+    {
+        return false;
+    }
+    let Some(f) = module.get_function(func) else {
+        return false;
+    };
+    let body = match f.body.as_slice() {
+        [rest @ .., W::End] => rest,
+        b => b,
+    };
+    let [W::I32Const(p), W::I32Const(n), W::Call(_), W::Unreachable] = body else {
+        return false;
+    };
+    let (Ok(p), Ok(n)) = (u32::try_from(*p), u32::try_from(*n)) else {
+        return false;
+    };
+    module
+        .data_sections
+        .read_bytes(p, n)
+        .is_some_and(|b| b == OPTION_UNWRAP_NONE_MSG.as_bytes())
+}
+
 /// Combine a frame-slot base with a WASM memory offset, widening through i64
 /// so that adversarially large `offset` values (WASM permits up to u32::MAX)
 /// cannot panic in debug builds or silently wrap in release. Returns `None`
@@ -4847,6 +4913,86 @@ impl<'a> LiftContext<'a> {
         cov_mark::hit!(sret_success_status_seeded);
     }
 
+    /// The read a `block { <status> != 0; br_if 0; <panic>; unreachable }`
+    /// guard unwraps, when it is exactly that: the status word of a
+    /// recognized option-decode helper call ([`OPTION_DECODE_READS`]), read
+    /// back from its slot, tested against `0` (missing), and a trap through a
+    /// helper proven to be `Option::unwrap`'s panic on `None`
+    /// ([`is_option_unwrap_none_panic`]). The read, with `.unwrap()`, traps
+    /// exactly when the guard does: on a missing key and, as the helper's
+    /// decode does, on a value of another type. A guard that raises a
+    /// contract error, or tests anything else, is not this.
+    ///
+    /// Pushes the read and returns `true` when it is; out of line, as the
+    /// structured walks' frames are at the stack limit.
+    #[inline(never)]
+    fn push_option_unwrap_guard_read(
+        &mut self,
+        cond: &StackVal,
+        pre: &[super::structurize::StructuredBlock],
+        post: &[super::structurize::StructuredBlock],
+    ) -> bool {
+        let Some(read) = self.option_unwrap_guard_read(cond, pre, post) else {
+            return false;
+        };
+        cov_mark::hit!(option_unwrap_guard_is_the_read_unwrapped);
+        self.stmts.push(SorobanStmt::Expr(read));
+        true
+    }
+
+    fn option_unwrap_guard_read(
+        &self,
+        cond: &StackVal,
+        pre: &[super::structurize::StructuredBlock],
+        post: &[super::structurize::StructuredBlock],
+    ) -> Option<SorobanExpr> {
+        let locals = &self.locals;
+        use super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::WasmInstr as W;
+        if !matches!(cond, StackVal::Compare(a, CmpOp::Ne, b)
+            if matches!(**a, StackVal::OptionDecodeDisc) && matches!(**b, StackVal::I64(0)))
+        {
+            return None;
+        }
+        let [SB::Instruction(W::Call(h)), SB::Instruction(W::Unreachable)] = post else {
+            return None;
+        };
+        if !is_option_unwrap_none_panic(self.wasm_module, *h) {
+            return None;
+        }
+        // The status is read back from its own slot.
+        let [
+            ..,
+            SB::Instruction(W::LocalGet(l)),
+            SB::Instruction(W::I64Load(off)),
+            SB::Instruction(W::I64Const(0)),
+            SB::Instruction(W::I64Ne),
+        ] = pre
+        else {
+            return None;
+        };
+        let StackVal::FrameSlot(id, at) = locals.get(*l as usize)? else {
+            return None;
+        };
+        if at.term.is_some() {
+            return None;
+        }
+        let slot = frame_slot_key(at.base, *off)?;
+        let read = OPTION_DECODE_READS.with(|r| r.borrow().get(&(*id, slot)).cloned())?;
+        let SorobanExpr::StorageGet {
+            storage_type, key, ..
+        } = read
+        else {
+            return None;
+        };
+        Some(SorobanExpr::StorageGet {
+            storage_type,
+            key,
+            unwrap: true,
+            on_missing: None,
+        })
+    }
+
     /// For a void helper that received a `result_ptr` frame slot and implements
     /// the fallible storage-decode protocol — reaches BOTH `has_contract_data`
     /// and `get_contract_data`, writing `[disc@0, value@8]` with the `Option`
@@ -7350,24 +7496,26 @@ impl<'a> LiftContext<'a> {
                             self.wasm_module,
                             self.registry,
                             *target_idx,
-                        ) && (keyed_get_variant_known(&keyed_get_info, &args)
-                            || detect_defaulting_int128_getter(self.wasm_module, *target_idx)
-                                .is_none())
+                        ) && (keyed_get_variant_known(
+                            self.wasm_module,
+                            *target_idx,
+                            &keyed_get_info,
+                            &args,
+                        ) || detect_defaulting_int128_getter(
+                            self.wasm_module,
+                            *target_idx,
+                        )
+                        .is_none())
                         {
                             // Detected a keyed storage GET wrapper.
                             // Same logic as keyed SET: resolve variant from key index
                             // arg, emit StorageGet with the correct enum key.
-                            let (variant_idx, _key_arg_idx) =
-                                if let Some(fixed_idx) = keyed_get_info.hardcoded_variant_idx {
-                                    (Some(fixed_idx), 0)
-                                } else {
-                                    // First i64 arg is the key index
-                                    let idx = args.iter().find_map(|a| match a {
-                                        StackVal::I64(v) => Some(*v as usize),
-                                        _ => None,
-                                    });
-                                    (idx, 0)
-                                };
+                            let variant_idx = keyed_get_variant_idx(
+                                self.wasm_module,
+                                *target_idx,
+                                &keyed_get_info,
+                                &args,
+                            );
 
                             if let Some(variant_idx) = variant_idx {
                                 if variant_idx < keyed_get_info.variants.len() {
@@ -8083,6 +8231,11 @@ impl<'a> LiftContext<'a> {
                                 // when the slot is still unmodeled).
                                 let option_seeded = !defaulting_getter_seeded
                                     && self.seed_option_decode_status(id, base, *target_idx);
+                                if option_seeded
+                                    && let Some((inlined_stmts, _)) = inline_result.content.as_ref()
+                                {
+                                    record_option_decode_read(id, base, inlined_stmts);
+                                }
                                 // A freshly-recognized option-decode wrapper also
                                 // left the loaded value at `+8` — link it to the
                                 // inlined get's binding (issue #34 slice).
@@ -10387,13 +10540,18 @@ impl<'a> LiftContext<'a> {
                         // Pop condition - br_if 0 means "branch OUT if true",
                         // so the remaining body runs when FALSE
                         let cond_val = pre_ctx.stack.pop().unwrap_or(StackVal::Unknown);
-
                         // Transfer pre_ctx state back
                         self.stack = pre_ctx.stack;
                         self.locals = pre_ctx.locals;
                         self.memory_stores = pre_ctx.memory_stores;
                         self.stmts.extend(pre_ctx.stmts);
                         self.found_host_calls |= pre_ctx.found_host_calls;
+
+                        // The read's `.unwrap()` (see the loop-body twin).
+                        if self.push_option_unwrap_guard_read(&cond_val, pre, post) {
+                            i += 1;
+                            continue;
+                        }
 
                         // GLR Phase 2: snapshot locals before body_ctx creation
                         let pre_branch_locals = self.locals.clone();
@@ -14616,13 +14774,19 @@ impl<'a> LiftContext<'a> {
                         // Pop condition - br_if 0 means "branch OUT of block if true",
                         // so the remaining body runs when FALSE
                         let cond_val = pre_ctx.stack.pop().unwrap_or(StackVal::Unknown);
-
                         // Transfer pre_ctx state back
                         self.stack = pre_ctx.stack;
                         self.locals = pre_ctx.locals;
                         self.memory_stores = pre_ctx.memory_stores;
                         self.stmts.extend(pre_ctx.stmts);
                         self.found_host_calls |= pre_ctx.found_host_calls;
+
+                        // `if missing { <Option::unwrap's panic> }` after a
+                        // storage read the lift recognized: the read's
+                        // `.unwrap()` (issue #66).
+                        if self.push_option_unwrap_guard_read(&cond_val, pre, post) {
+                            continue;
+                        }
 
                         // Lift post-branch (block scope, not loop scope)
                         let mut body_ctx = self.child_context();
@@ -15845,6 +16009,7 @@ fn lift_function_body_once(
     STRUCT_OPTION_BINDINGS.with(|m| m.borrow_mut().clear());
     ARM_STACK_RETURNS.with(|m| m.borrow_mut().clear());
     TYPED_DECODE_CALLS.with(|t| t.borrow_mut().clear());
+    OPTION_DECODE_READS.with(|t| t.borrow_mut().clear());
     // Initialize locals: WASM params first, then declared locals
     let mut locals: Vec<StackVal> = Vec::new();
     for i in 0..num_wasm_params {
@@ -19934,6 +20099,12 @@ thread_local! {
     /// follows each is the SDK's own, inside the typed call.
     static TYPED_DECODE_CALLS: RefCell<std::collections::HashSet<usize>> =
         RefCell::new(std::collections::HashSet::new());
+    /// The storage read each recognized option-decode helper call made, by
+    /// the frame slot of its status word (`0` = missing, see
+    /// [`LiftContext::seed_option_decode_status`]): the read a trap on the
+    /// status is the `.unwrap()` of (issue #66).
+    static OPTION_DECODE_READS: RefCell<HashMap<(u32, i32), SorobanExpr>> =
+        RefCell::new(HashMap::new());
     /// The `Option<S>` bindings
     /// [`LiftContext::try_lower_enum_indexed_struct_read`] made in the
     /// function being lifted: binding → (struct, output cells).
@@ -27429,14 +27600,51 @@ fn detect_keyed_storage_set_wrapper(
 /// inlined, a keyed getter leaves its KEY in the value slot at the has-join
 /// (`CoreDataKeys::Admin.require_auth()`), which is worse than the missing
 /// read.
-fn keyed_get_variant_known(info: &KeyedStorageSetWrapperInfo, args: &[StackVal]) -> bool {
-    let idx = info.hardcoded_variant_idx.or_else(|| {
-        args.iter().find_map(|a| match a {
-            StackVal::I64(v) => Some(*v as usize),
+fn keyed_get_variant_known(
+    module: &WasmModule,
+    wrapper: u32,
+    info: &KeyedStorageSetWrapperInfo,
+    args: &[StackVal],
+) -> bool {
+    keyed_get_variant_idx(module, wrapper, info, args).is_some_and(|i| i < info.variants.len())
+}
+
+/// The key variant a keyed get wrapper call reads: the wrapper's own fixed
+/// index, or the constant the caller passes in the parameter the wrapper
+/// hands straight to its key constructor ([`keyed_get_index_param`]).
+fn keyed_get_variant_idx(
+    module: &WasmModule,
+    wrapper: u32,
+    info: &KeyedStorageSetWrapperInfo,
+    args: &[StackVal],
+) -> Option<usize> {
+    info.hardcoded_variant_idx
+        .or_else(|| match args.get(keyed_get_index_param(module, wrapper)?) {
+            Some(StackVal::I64(v)) => Some(*v as usize),
             _ => None,
         })
-    });
-    idx.is_some_and(|i| i < info.variants.len())
+}
+
+/// The parameter a keyed get wrapper passes straight to its key constructor
+/// (`local.get p; call ctor`): the variant index its callers choose. A
+/// wrapper that stores its parameters into the key's fields and builds the
+/// tag itself has none: a constant it is called with is a field, not the
+/// variant (issue #66: fxdao-oracle's func 48 reads the
+/// `(asset, timestamp)` record, and its asset argument is not a key index).
+fn keyed_get_index_param(module: &WasmModule, wrapper: u32) -> Option<usize> {
+    use crate::wasm::ir::WasmInstr as W;
+    let params = module.get_func_type(wrapper)?.params.len();
+    let body = &module.get_function(wrapper)?.body;
+    body.windows(2).find_map(|w| match w {
+        [W::LocalGet(p), W::Call(ctor)]
+            if (*p as usize) < params
+                && module.imports.get_by_index(*ctor).is_none()
+                && has_br_table_in_body(module, *ctor) =>
+        {
+            Some(*p as usize)
+        }
+        _ => None,
+    })
 }
 
 /// Detect a "keyed storage get" wrapper function — the GET equivalent of
@@ -37621,6 +37829,48 @@ mod tests {
     //! for narrow unit tests of attacker-surface helpers so future regressions
     //! land here first.
     use super::*;
+
+    /// Issue #66: a keyed get wrapper's variant comes from the parameter it
+    /// hands its key constructor. The liquidity pool's func 20 passes its
+    /// index parameter straight in; fxdao-oracle's func 48 stores its
+    /// parameters as the key's fields and sets the tag itself, so a constant
+    /// it is called with is no variant.
+    #[test]
+    fn keyed_get_variant_is_the_parameter_its_key_constructor_takes() {
+        let lp = WasmModule::parse(include_bytes!(
+            "../../../../tests/fixtures/test_liquidity_pool.wasm"
+        ))
+        .expect("module parses");
+        assert_eq!(keyed_get_index_param(&lp, 20), Some(1));
+        let fx = WasmModule::parse(include_bytes!(
+            "../../../../benchmark-data/mainnet/fxdao-oracle-CB5OTV4G.wasm"
+        ))
+        .expect("module parses");
+        assert_eq!(keyed_get_index_param(&fx, 48), None);
+    }
+
+    /// Issue #66: fxdao-oracle's func 58 passes Rust's message for
+    /// `Option::unwrap` on `None` to the panic and traps; a helper with any
+    /// other message, or that is not a panic, is not it.
+    #[test]
+    fn option_unwrap_panic_is_proven_by_its_message() {
+        use crate::wasm::ir::WasmInstr as W;
+        let wasm = include_bytes!("../../../../benchmark-data/mainnet/fxdao-oracle-CB5OTV4G.wasm");
+        let m = WasmModule::parse(wasm).expect("module parses");
+        assert!(is_option_unwrap_none_panic(&m, 58));
+        // The upgrade entry point is not a panic helper.
+        assert!(!is_option_unwrap_none_panic(&m, 80));
+        // The same helper, one byte shorter: another message.
+        let mut other = WasmModule::parse(wasm).expect("module parses");
+        let local = (58 - other.num_imported_functions) as usize;
+        let body = &mut other.functions[local].body;
+        let n = body
+            .iter()
+            .position(|i| matches!(i, W::I32Const(43)))
+            .expect("length");
+        body[n] = W::I32Const(42);
+        assert!(!is_option_unwrap_none_panic(&other, 58));
+    }
 
     // ----- steps_a_counter_to_its_test (issue #80 review) --------------
 

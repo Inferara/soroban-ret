@@ -1211,7 +1211,7 @@ fn visit_expr_names(expr: &SorobanExpr, out: &mut HashSet<String>) {
 /// Borrowed read-only twin of [`map_subexprs`]: invoke `f` on each *direct*
 /// sub-expression of `expr`. Kept structurally identical to `map_subexprs` —
 /// update both together when a variant gains a sub-expression.
-pub(super) fn for_each_subexpr(expr: &SorobanExpr, f: &mut dyn FnMut(&SorobanExpr)) {
+pub(crate) fn for_each_subexpr(expr: &SorobanExpr, f: &mut dyn FnMut(&SorobanExpr)) {
     use SorobanExpr as E;
     match expr {
         E::Add(a, b)
@@ -1581,7 +1581,7 @@ fn clone_enum_field_params(expr: SorobanExpr, to_clone: &HashSet<String>) -> Sor
 /// Apply `f` to every expression appearing directly in `stmts`, recursing into
 /// nested statement bodies — the borrowed read-only counterpart of
 /// [`map_exprs_in_stmts`].
-pub(super) fn for_each_expr_in_stmts(stmts: &[SorobanStmt], f: &mut dyn FnMut(&SorobanExpr)) {
+pub(crate) fn for_each_expr_in_stmts(stmts: &[SorobanStmt], f: &mut dyn FnMut(&SorobanExpr)) {
     for stmt in stmts {
         match stmt {
             SorobanStmt::Expr(e)

@@ -1,6 +1,6 @@
 {
   "corpus": "benchmark-data/mainnet",
-  "overall_restoration": 86.8,
+  "overall_restoration": 86.9,
   "contracts": [
     {
       "file": "aqua-amm-CBQDHNBF.wasm",
@@ -149,12 +149,12 @@
     {
       "file": "fxdao-oracle-CB5OTV4G.wasm",
       "entity": "FxDAO Oracle",
-      "restoration_pct": 88.5,
+      "restoration_pct": 90.0,
       "spec_functions": 14,
-      "fn_clean": 1,
-      "fn_partial": 13,
+      "fn_clean": 4,
+      "fn_partial": 10,
       "fn_logic_lost": 0,
-      "artifacts_total": 27,
+      "artifacts_total": 22,
       "wasm_size": 17181,
       "error": null
     },
