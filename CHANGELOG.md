@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a getter's `Option` tag built as `if has(k) { ..; 1 } else { 0 }` is the `has` test (issue #66)
+
+- A value `if` whose arms leave `1` and `0` was joined only when both arms
+  held the same value, so the tag was unknown and every trap on `None`
+  stayed `if todo!() { panic!() }`. wasm takes the `then` arm exactly when
+  the condition is non-zero: the result is the condition's truth (`0` and
+  `1` give its negation). When the condition is a `bool` the lift can read,
+  it is bound once (`let exists = env.storage()….has(&k);`) and the traps
+  test `exists` / `!exists`, so a later read never re-asks the host after a
+  write.
+- An inlined helper ending `if c { return v } r` returned `v` as the
+  caller's own value. Its value is now `if c { v } else { r }`; with `c` or
+  `v` a hole the old shape is kept. reflector's `prices` would otherwise
+  have returned its timestamp.
+
+soroban-domains' `init` now refuses a second call
+(`if exists { panic_with_error!(&env, ContractErrors::AlreadyStarted); }`),
+and fxdao's `deposit` an existing deposit. Holes: soroban-domains 309 → 307,
+blend-emitter 30 → 28, fxdao-llp 40 → 38, reflector ×2 65 → 63, aqua-amm and
+aqua-rewards −1 each. Corpus errors unchanged (181). Restoration 86.7 → 86.8.
+Equivalence unchanged (0 divergences, 2929 holes).
+
 ### Fixed — a checked `i128` multiply's overflow trap keeps its test when compiler-rt computes the flag (issue #66)
 
 - An `i128` multiply with overflow checks calls compiler-rt's `__muloti4`,
