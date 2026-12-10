@@ -26,7 +26,7 @@ soroban-domains' `init` now refuses a second call
 (`if exists { panic_with_error!(&env, ContractErrors::AlreadyStarted); }`),
 and fxdao's `deposit` an existing deposit. Holes: soroban-domains 309 → 307,
 blend-emitter 30 → 28, fxdao-llp 40 → 38, reflector ×2 66 → 64, aqua-rewards
-1882 → 1879, aqua-amm 425 → 424. Corpus errors unchanged (195 after #173).
+1881 → 1878, aqua-amm 425 → 424. Corpus errors unchanged (195 after #173).
 Restoration 86.7 → 86.8. Equivalence unchanged (0 divergences, 2929 holes).
 
 ### Fixed — a checked `i128` multiply's overflow trap keeps its test when compiler-rt computes the flag (issue #66)
@@ -119,6 +119,26 @@ unchanged (0 divergences, 2157 holes).
 
 21 lost guards removed: aqua-amm 5, aqua-rewards 7, soroswap 5, and one
 each in blend-backstop and the two blend pools. Corpus errors unchanged. Equivalence unchanged (0 divergences, 2157 holes).
+
+### Fixed — a key whose all-zero row the linker elided is read through getter and setter wrappers (issue #80)
+
+- soroswap factory keeps `DataKey::FeeTo` (variant 0) in a row of zeros
+  the linker left out of the data section. Reading such a gap is only safe
+  once `gap_row_proven_zero` proves nothing writes it, and that proof
+  accepted the row's address only as the direct argument of the key
+  constructor. Soroswap passes it through its `get` and `set` wrappers, so
+  `fee_to`, `set_fee_to` and `initialize` lost the key, and `fee_to`
+  returned a hole behind a `todo!()` guard.
+- The proof now also accepts a call to a wrapper whose first parameter is
+  only ever passed on to the key constructor (`gap_row_passed_to_ctor`).
+  The descriptor-key fold and the fallible-getter protocol run then read
+  the proven row as zeros.
+
+soroswap factory: `fee_to` returns `get::<_, Address>(&DataKey::FeeTo)`, and
+`set_fee_to` rebuilds its `FeeToSettedEvent`; 2 trap guards and 7 holes
+gone. aqua-rewards: one more `PoolRewardConfig` write keyed. Corpus errors
+unchanged (205 after #173). Restoration: soroswap 85.1 → 89.1, aqua-rewards
+87.3 → 87.4. Equivalence unchanged (0 divergences).
 
 ### Fixed — an inlined helper's early return no longer runs its error after the work (issue #80)
 

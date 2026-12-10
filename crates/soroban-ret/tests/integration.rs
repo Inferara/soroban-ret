@@ -5110,6 +5110,29 @@ fn a_merged_local_takes_the_call_written_into_it() {
     );
 }
 
+/// soroswap factory keeps `DataKey::FeeTo` (variant 0) in an all-zero row
+/// the linker elided from the data section. Its getter and setter wrappers
+/// pass the row's address only to the key constructor, so the row is
+/// proven to stay zero and the key is read by running the constructor
+/// (issue #80). `fee_to` returns the stored address, not a hole.
+#[test]
+fn soroswap_fee_to_key_read_from_its_zero_row() {
+    cov_mark::check!(descriptor_key_proven_gap_row);
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/soroswap-CA4HEQTL.wasm");
+    let src = decompile(wasm).expect("decompile soroswap factory");
+    let flat = squashed(&src);
+    assert!(
+        flat.contains(
+            "Ok(env .storage() .instance() .get::<_, Address>(&DataKey::FeeTo) .unwrap())"
+        ),
+        "fee_to reads its key:\n{src}"
+    );
+    assert!(
+        flat.contains("env.storage().instance().set(&DataKey::FeeTo, &to);"),
+        "set_fee_to writes its key:\n{src}"
+    );
+}
+
 /// A struct decoder writes each field where rustc laid it out: `u32`s
 /// packed in one word, an `i128` 16-aligned, fields reordered. The lift put
 /// field `i` at `8 * (i + 1)`, so reads named the wrong field (issue #80):
