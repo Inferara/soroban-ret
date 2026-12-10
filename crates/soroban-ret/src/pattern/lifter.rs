@@ -90,7 +90,7 @@ fn wasm_type_to_spec(wt: &WasmType) -> ScSpecTypeDef {
 /// Record the storage read an option-decode helper call made (issue #66,
 /// [`OPTION_DECODE_READS`]): every storage get in its inlined statements,
 /// at any depth, reads one storage type and one known key.
-fn record_option_decode_read(id: u32, base: i32, stmts: &[SorobanStmt]) {
+fn record_option_decode_read(id: u32, base: i32, helper: u32, stmts: &[SorobanStmt]) {
     fn visit(e: &SorobanExpr, out: &mut Vec<(StorageType, SorobanExpr)>) {
         if let SorobanExpr::StorageGet {
             storage_type, key, ..
@@ -111,12 +111,15 @@ fn record_option_decode_read(id: u32, base: i32, stmts: &[SorobanStmt]) {
     OPTION_DECODE_READS.with(|r| {
         r.borrow_mut().insert(
             (id, base),
-            SorobanExpr::StorageGet {
-                storage_type,
-                key: Box::new(key),
-                unwrap: false,
-                on_missing: None,
-            },
+            (
+                helper,
+                SorobanExpr::StorageGet {
+                    storage_type,
+                    key: Box::new(key),
+                    unwrap: false,
+                    on_missing: None,
+                },
+            ),
         )
     });
 }
@@ -4923,16 +4926,23 @@ impl<'a> LiftContext<'a> {
     /// decode does, on a value of another type. A guard that raises a
     /// contract error, or tests anything else, is not this.
     ///
+    /// The unwrap repeats the read, so it must see the same storage: the
+    /// guard block directly follows the helper call that read it (`prev`),
+    /// and loads and tests nothing but its status. Any write in between
+    /// (a removal of the key, say) could make the repeated read trap where
+    /// the original's saved value did not (issue #66 review).
+    ///
     /// Pushes the read and returns `true` when it is; out of line, as the
     /// structured walks' frames are at the stack limit.
     #[inline(never)]
     fn push_option_unwrap_guard_read(
         &mut self,
+        prev: Option<&super::structurize::StructuredBlock>,
         cond: &StackVal,
         pre: &[super::structurize::StructuredBlock],
         post: &[super::structurize::StructuredBlock],
     ) -> bool {
-        let Some(read) = self.option_unwrap_guard_read(cond, pre, post) else {
+        let Some(read) = self.option_unwrap_guard_read(prev, cond, pre, post) else {
             return false;
         };
         cov_mark::hit!(option_unwrap_guard_is_the_read_unwrapped);
@@ -4942,6 +4952,7 @@ impl<'a> LiftContext<'a> {
 
     fn option_unwrap_guard_read(
         &self,
+        prev: Option<&super::structurize::StructuredBlock>,
         cond: &StackVal,
         pre: &[super::structurize::StructuredBlock],
         post: &[super::structurize::StructuredBlock],
@@ -4960,9 +4971,12 @@ impl<'a> LiftContext<'a> {
         if !is_option_unwrap_none_panic(self.wasm_module, *h) {
             return None;
         }
-        // The status is read back from its own slot.
+        // The status, read back from its own slot, is all the block does
+        // before its test, right after the call that read it.
+        let Some(SB::Instruction(W::Call(read_by))) = prev else {
+            return None;
+        };
         let [
-            ..,
             SB::Instruction(W::LocalGet(l)),
             SB::Instruction(W::I64Load(off)),
             SB::Instruction(W::I64Const(0)),
@@ -4978,7 +4992,10 @@ impl<'a> LiftContext<'a> {
             return None;
         }
         let slot = frame_slot_key(at.base, *off)?;
-        let read = OPTION_DECODE_READS.with(|r| r.borrow().get(&(*id, slot)).cloned())?;
+        let (helper, read) = OPTION_DECODE_READS.with(|r| r.borrow().get(&(*id, slot)).cloned())?;
+        if helper != *read_by {
+            return None;
+        }
         let SorobanExpr::StorageGet {
             storage_type, key, ..
         } = read
@@ -8234,7 +8251,7 @@ impl<'a> LiftContext<'a> {
                                 if option_seeded
                                     && let Some((inlined_stmts, _)) = inline_result.content.as_ref()
                                 {
-                                    record_option_decode_read(id, base, inlined_stmts);
+                                    record_option_decode_read(id, base, *target_idx, inlined_stmts);
                                 }
                                 // A freshly-recognized option-decode wrapper also
                                 // left the loaded value at `+8` — link it to the
@@ -10548,7 +10565,8 @@ impl<'a> LiftContext<'a> {
                         self.found_host_calls |= pre_ctx.found_host_calls;
 
                         // The read's `.unwrap()` (see the loop-body twin).
-                        if self.push_option_unwrap_guard_read(&cond_val, pre, post) {
+                        let prev = i.checked_sub(1).and_then(|p| blocks.get(p));
+                        if self.push_option_unwrap_guard_read(prev, &cond_val, pre, post) {
                             i += 1;
                             continue;
                         }
@@ -14784,7 +14802,8 @@ impl<'a> LiftContext<'a> {
                         // `if missing { <Option::unwrap's panic> }` after a
                         // storage read the lift recognized: the read's
                         // `.unwrap()` (issue #66).
-                        if self.push_option_unwrap_guard_read(&cond_val, pre, post) {
+                        let prev = bi.checked_sub(1).and_then(|p| blocks.get(p));
+                        if self.push_option_unwrap_guard_read(prev, &cond_val, pre, post) {
                             continue;
                         }
 
@@ -20103,7 +20122,7 @@ thread_local! {
     /// the frame slot of its status word (`0` = missing, see
     /// [`LiftContext::seed_option_decode_status`]): the read a trap on the
     /// status is the `.unwrap()` of (issue #66).
-    static OPTION_DECODE_READS: RefCell<HashMap<(u32, i32), SorobanExpr>> =
+    static OPTION_DECODE_READS: RefCell<HashMap<(u32, i32), (u32, SorobanExpr)>> =
         RefCell::new(HashMap::new());
     /// The `Option<S>` bindings
     /// [`LiftContext::try_lower_enum_indexed_struct_read`] made in the
@@ -37847,6 +37866,35 @@ mod tests {
         ))
         .expect("module parses");
         assert_eq!(keyed_get_index_param(&fx, 48), None);
+    }
+
+    /// Issue #66 review: the unwrap repeats the read, so the guard must
+    /// directly follow the helper call that made it. fxdao-oracle's func 57
+    /// (the admin check) is `call 53; block { <status> != 0; br_if 0;
+    /// call 58; unreachable }`. Opening the block before the call (same
+    /// bytes, reordered) puts the call inside the guard's block, and that
+    /// guard no longer folds.
+    #[test]
+    fn an_unwrap_guard_folds_only_right_after_its_read() {
+        let wasm = include_bytes!("../../../../benchmark-data/mainnet/fxdao-oracle-CB5OTV4G.wasm");
+        {
+            cov_mark::check_count!(option_unwrap_guard_is_the_read_unwrapped, 7);
+            crate::decompile(wasm).expect("decompiles");
+        }
+        let call53_block = [0x10, 0xb5, 0x80, 0x80, 0x80, 0x00, 0x02, 0x40];
+        let prologue = [0x20, 0x00, 0x41, 0x08, 0x6a];
+        let at = wasm
+            .windows(13)
+            .position(|w| w[..5] == prologue && w[5..] == call53_block)
+            .expect("func 57's call and guard");
+        let mut reordered = wasm.to_vec();
+        reordered[at..at + 2].copy_from_slice(&[0x02, 0x40]);
+        reordered[at + 2..at + 7].copy_from_slice(&prologue);
+        reordered[at + 7..at + 13].copy_from_slice(&call53_block[..6]);
+        {
+            cov_mark::check_count!(option_unwrap_guard_is_the_read_unwrapped, 2);
+            crate::decompile(&reordered).expect("decompiles");
+        }
     }
 
     /// Issue #66: fxdao-oracle's func 58 passes Rust's message for
