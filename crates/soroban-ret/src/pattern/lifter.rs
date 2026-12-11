@@ -19386,6 +19386,31 @@ fn func_reaches_host(
         .any(|ins| matches!(ins, WasmInstr::Call(t) if func_reaches_host(module, *t, host_module, name, depth + 1)))
 }
 
+/// Whether calling `idx` with an error `Val` fails with that same error: it is
+/// the `fail_with_error` import, or a wrapper whose whole body passes its
+/// parameter to that import (`local.get 0; call fail_with_error; drop`).
+fn fails_with_its_argument(module: &WasmModule, idx: u32) -> bool {
+    use crate::wasm::ir::WasmInstr as W;
+    let is_import = |i: u32| {
+        module
+            .imports
+            .get_by_index(i)
+            .is_some_and(|hf| hf.module == HostModule::Context && hf.name == "fail_with_error")
+    };
+    if is_import(idx) {
+        return true;
+    }
+    let Some(func) = module.get_function(idx) else {
+        return false;
+    };
+    match func.body.as_slice() {
+        [W::LocalGet(0), W::Call(t), W::Drop, W::End]
+        | [W::LocalGet(0), W::Call(t), W::Drop, W::Unreachable, W::End]
+        | [W::LocalGet(0), W::Call(t), W::Unreachable, W::End] => is_import(*t),
+        _ => false,
+    }
+}
+
 /// Layout of the SDK `Storage::get` helper's result struct.
 struct StorageTryGetLayout {
     storage_type: StorageType,
@@ -29138,7 +29163,7 @@ fn detect_fallible_keyed_int128_getter(
         || [fp1, fp2, fp3, fp4, fp5].iter().any(|l| **l != *fp)
         || n != n2
         || (*e as u64) & 0xff != TAG_ERROR
-        || !func_reaches_host(module, *fail, HostModule::Context, "fail_with_error", 0)
+        || !fails_with_its_argument(module, *fail)
         || !two_i32(*inner)
     {
         return None;
@@ -42406,6 +42431,13 @@ mod tests {
         assert!(
             mutated(317, |i| matches!(i, W::I32Const(1)), W::I32Const(2)),
             "the found bit is bit 0"
+        );
+        // func 79 passes its argument to `fail_with_error`; one that fails
+        // with a constant instead raises another error.
+        assert!(fails_with_its_argument(&m, 79));
+        assert!(
+            mutated(79, |i| matches!(i, W::LocalGet(0)), W::I64Const(3)),
+            "the fail helper must forward the error it is given"
         );
     }
 
