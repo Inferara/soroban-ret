@@ -16743,6 +16743,10 @@ fn lift_inline_call_in(
             &[],
             &|f| LOOP_REGIONS.with(|c| c.get()) && reads_contract_storage(wasm_module, f),
             Some(ctx.locals.len() as u32),
+            &|f| {
+                let ft = wasm_module.get_func_type(f)?;
+                Some((ft.params.len() as u32, ft.results.len() as u32))
+            },
         );
         if std::env::var("DBG_RESTRUCT").is_ok() && (o.regions > 0 || !o.refused.is_empty()) {
             eprintln!("[RESTRUCT] inlined func {target_idx} {o:?}");
