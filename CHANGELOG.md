@@ -32,6 +32,13 @@ only integer flags and tested bare reads `if x != 0` / `if x == 0`.
   caller passed in keeps its name.
 - Renaming a binding to another `var_N` keeps it a binding reference, so the
   readers that resolve a binding by its id still find it.
+- A name the helper defines and the caller also passed in stands for both;
+  a read of it after the helper's own definition (a parameter read renders
+  the same as one of the helper's local) is a hole, and the helper's
+  definition takes a fresh name.
+- An instance-storage key `Variant(<hole>)` is no longer rewritten to the
+  union's payload-free variant: band's `DataKey::Relayer(<hole>)` had become
+  a write to `DataKey::Admin`.
 
 ### Fixed — a getter's `Option` tag built as `if has(k) { ..; 1 } else { 0 }` is the `has` test (issue #66)
 
