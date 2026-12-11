@@ -39,6 +39,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 15 lost guards removed in each blend pool. Corpus errors 195 → 193 (each
 pool 9 → 8). Restoration 86.8 → 86.9 (blend pools 84.0 → 84.5). Equivalence
+
+### Fixed — a getter's `Option` tag built as `if has(k) { ..; 1 } else { 0 }` is the `has` test (issue #66)
+
+- A value `if` whose arms leave `1` and `0` was joined only when both arms
+  held the same value, so the tag was unknown and every trap on `None`
+  stayed `if todo!() { panic!() }`. wasm takes the `then` arm exactly when
+  the condition is non-zero: the result is the condition's truth (`0` and
+  `1` give its negation). When the condition is a `bool` the lift can read,
+  it is bound once (`let exists = env.storage()….has(&k);`) and the traps
+  test `exists` / `!exists`, so a later read never re-asks the host after a
+  write.
+- An inlined helper ending `if c { return v } r` returned `v` as the
+  caller's own value. Its value is now `if c { v } else { r }`; with `c` or
+  `v` a hole it stays a `return` of a hole, as before: reflector's
+  `prices` would otherwise have returned its timestamp.
+- The joined flag read as a number is `1` or `0` also when an inlined helper
+  returns it: the caller holds it as the helper call's result.
+- A function returning an integer that returns the flag itself returns `1`
+  or `0`, not the `bool`.
+
+soroban-domains' `init` now refuses a second call
+(`if exists { panic_with_error!(&env, ContractErrors::AlreadyStarted); }`),
+and fxdao's `deposit` an existing deposit. Holes: soroban-domains 309 → 307,
+blend-emitter 30 → 28, fxdao-llp 40 → 38, reflector ×2 66 → 64, aqua-rewards
+1881 → 1878, aqua-amm 425 → 424. Corpus errors unchanged (195 after #173).
+Restoration 86.7 → 86.8. Equivalence unchanged (0 divergences, 2929 holes).
+
+### Fixed — a checked `i128` multiply's overflow trap keeps its test when compiler-rt computes the flag (issue #66)
+
+- An `i128` multiply with overflow checks calls compiler-rt's `__muloti4`,
+  which writes the overflow flag through its sixth argument. The flag was
+  read as `a.checked_mul(b).is_none()` only when its store matched one exact
+  window. Comet's build (the same one Blend and Soroswap carry) computes it
+  in a value-`if`, so the trap on it stayed `if todo!() { panic!() }`.
+- `is_proven_muloti4` proves that build: its code matches the known
+  compiler-rt shape exactly, and run on 196 operand pairs across the
+  overflow edges it writes `a.wrapping_mul(b)` and `a.checked_mul(b).is_none()`.
+
+3 lost guards recovered in comet (`if pool_amount_out.checked_mul(100000000000).is_none()`).
+Corpus errors unchanged (195 after #173). Restoration: comet 89.4 → 89.6. Equivalence
 unchanged (0 divergences, 2929 holes).
 
 ### Fixed — a parameter decoded to its declared type leaves no trap guard (issue #66)
