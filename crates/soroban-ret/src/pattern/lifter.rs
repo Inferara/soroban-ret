@@ -4753,6 +4753,39 @@ impl<'a> LiftContext<'a> {
         }
     }
 
+    /// A call to a helper proven to be `get::<_, bool>(&KEY).unwrap_or(false)`
+    /// (issue #66): bound once, since the bytecode reads the key once.
+    /// `Some(true)` when lowered. Out of line to keep the instruction
+    /// lifter's frame small.
+    #[inline(never)]
+    fn try_lower_defaulting_bool_getter(
+        &mut self,
+        target: u32,
+        args: &[StackVal],
+        num_results: usize,
+    ) -> Option<bool> {
+        if num_results != 1 || !args.is_empty() {
+            return None;
+        }
+        let getter = detect_defaulting_bool_getter(self.wasm_module, self.registry, target)?;
+        let var_idx = self.locals.len() as u32;
+        self.locals.push(StackVal::LetBinding(var_idx));
+        self.stmts.push(SorobanStmt::Let {
+            name: format!("var_{var_idx}"),
+            mutable: false,
+            value: SorobanExpr::StorageGet {
+                storage_type: getter.storage_type,
+                key: Box::new(getter.key),
+                unwrap: false,
+                on_missing: Some(Box::new(SorobanExpr::BoolLiteral(false))),
+            },
+        });
+        self.stack.push(StackVal::LetBinding(var_idx));
+        self.found_host_calls = true;
+        cov_mark::hit!(defaulting_bool_getter_recovered);
+        Some(true)
+    }
+
     /// A dynamic (loop-indexed) write `frame[base + coeff*i]` may land on any
     /// static slot whose offset is `>= base` and congruent to `base` modulo
     /// `coeff`. Since the analyzer doesn't know the loop bound, conservatively
@@ -6984,33 +7017,10 @@ impl<'a> LiftContext<'a> {
                             self.found_host_calls = true;
                             cov_mark::hit!(defaulting_collection_getter_recovered);
                             true
-                        } else if num_results == 1
-                            && args.is_empty()
-                            && let Some(getter) = detect_defaulting_bool_getter(
-                                self.wasm_module,
-                                self.registry,
-                                *target_idx,
-                            )
+                        } else if let Some(h) =
+                            self.try_lower_defaulting_bool_getter(*target_idx, &args, num_results)
                         {
-                            // `get::<_, bool>(&KEY).unwrap_or(false)`, the
-                            // whole helper proven (issue #66). Bound once:
-                            // the bytecode reads the key once.
-                            let var_idx = self.locals.len() as u32;
-                            self.locals.push(StackVal::LetBinding(var_idx));
-                            self.stmts.push(SorobanStmt::Let {
-                                name: format!("var_{var_idx}"),
-                                mutable: false,
-                                value: SorobanExpr::StorageGet {
-                                    storage_type: getter.storage_type,
-                                    key: Box::new(getter.key),
-                                    unwrap: false,
-                                    on_missing: Some(Box::new(SorobanExpr::BoolLiteral(false))),
-                                },
-                            });
-                            self.stack.push(StackVal::LetBinding(var_idx));
-                            self.found_host_calls = true;
-                            cov_mark::hit!(defaulting_bool_getter_recovered);
-                            true
+                            h
                         } else if let Some(h) =
                             self.try_lower_defaulting_i128_getter(*target_idx, &args, num_results)
                         {

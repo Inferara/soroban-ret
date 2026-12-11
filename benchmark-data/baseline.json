@@ -1,6 +1,6 @@
 {
   "corpus": "benchmark-data/mainnet",
-  "overall_restoration": 86.9,
+  "overall_restoration": 87.0,
   "contracts": [
     {
       "file": "aqua-amm-CBQDHNBF.wasm",
@@ -41,12 +41,12 @@
     {
       "file": "band-protocol-CCQXWMZV.wasm",
       "entity": "Band Protocol",
-      "restoration_pct": 81.7,
+      "restoration_pct": 82.1,
       "spec_functions": 15,
       "fn_clean": 4,
       "fn_partial": 10,
       "fn_logic_lost": 1,
-      "artifacts_total": 135,
+      "artifacts_total": 133,
       "wasm_size": 13616,
       "error": null
     },
@@ -113,12 +113,12 @@
     {
       "file": "comet-blnd-usdc-amm-CAS3FL6T.wasm",
       "entity": "Comet BLND-USDC AMM",
-      "restoration_pct": 89.6,
+      "restoration_pct": 89.9,
       "spec_functions": 30,
       "fn_clean": 5,
       "fn_partial": 25,
       "fn_logic_lost": 0,
-      "artifacts_total": 135,
+      "artifacts_total": 130,
       "wasm_size": 29046,
       "error": null
     },
