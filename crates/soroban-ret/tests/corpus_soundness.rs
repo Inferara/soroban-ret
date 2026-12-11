@@ -808,7 +808,11 @@ use std::process::Command;
 /// keep proven tests, −10). blend-emitter 9 → 6: its `balance` reads
 /// compared two untyped `Val`s rendered twice each; they are one
 /// `invoke_contract::<i128>` each now.
-const ERROR_CEILING: u32 = 195;
+/// → 184 (issue #66: a call the lift does not follow leaves the frame bytes
+/// it can write unknown, −11). aqua-rewards is the only contract whose output
+/// changes: a value matched over literals a slot held before the call — and
+/// the receivers read from it — are holes now.
+const ERROR_CEILING: u32 = 184;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
