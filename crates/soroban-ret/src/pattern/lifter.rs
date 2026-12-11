@@ -28914,6 +28914,21 @@ fn packed_limbs_proven(
     func: &crate::wasm::ir::WasmFunction,
     signed: bool,
 ) -> bool {
+    int128_limbs_proven(module, func, signed, 8)
+}
+
+/// [`packed_limbs_proven`] for a layout whose low limb is at `lo` and high
+/// limb at `lo + 8`: `8` for the packed `[disc, lo, hi]`, `16` for
+/// `[disc, err, lo, hi]` (PR #188 review: there only the store offsets were
+/// checked). The conversion `Error` the failure path stores is at `+8` in
+/// both.
+fn int128_limbs_proven(
+    module: &WasmModule,
+    func: &crate::wasm::ir::WasmFunction,
+    signed: bool,
+    lo: u32,
+) -> bool {
+    let hi = lo + 8;
     use crate::wasm::ir::WasmInstr as W;
     let body = &func.body;
     let (lo_name, hi_name) = if signed {
@@ -28997,21 +29012,23 @@ fn packed_limbs_proven(
             return false;
         };
         let kind = match off {
-            8 if host_limb(v, lo_name) => Limb::Host,
-            8 if shifted_param(v, 8) => Limb::Small,
+            o if o == lo && host_limb(v, lo_name) => Limb::Host,
+            o if o == lo && shifted_param(v, 8) => Limb::Small,
             8 if matches!(body[v], W::I64Const(c) if c & 0xFF == 3) => Limb::Error,
-            16 if host_limb(v, hi_name) => Limb::Host,
-            16 if signed && shifted_param(v, 63) => Limb::Small,
-            16 if !signed && matches!(body[v], W::I64Const(0)) => Limb::Small,
+            o if o == hi && host_limb(v, hi_name) => Limb::Host,
+            o if o == hi && signed && shifted_param(v, 63) => Limb::Small,
+            o if o == hi && !signed && matches!(body[v], W::I64Const(0)) => Limb::Small,
             _ => return false,
         };
         limbs.push((run, off, kind));
     }
     limbs.iter().all(|(run, off, kind)| {
         let in_run = |o: u32, k: Limb| limbs.iter().any(|l| l.0 == *run && l.1 == o && l.2 == k);
+        // The other limb of the pair.
+        let other = lo + hi - off;
         match kind {
-            Limb::Small => in_run(24 - off, Limb::Small) && !in_run(24 - off, Limb::Host),
-            Limb::Host => !in_run(24 - off, Limb::Small),
+            Limb::Small => in_run(other, Limb::Small) && !in_run(other, Limb::Host),
+            Limb::Host => !in_run(other, Limb::Small),
             Limb::Error => true,
         }
     })
@@ -29475,11 +29492,23 @@ fn detect_fallible_keyed_int128_getter(
         }
         _ => return None,
     };
-    // The key: the constructor, pure, run on the constant index.
-    if module.imports.get_by_index(*ctor).is_some()
-        || function_calls_module_in_chain(module, *ctor, HostModule::Ledger, 3)
-        || function_calls_module_in_chain(module, *ctor, HostModule::Call, 3)
-    {
+    // Where the decoder stores is not what it stores: each limb at `+16` /
+    // `+24` must be exactly the decoded limb, or the read would return
+    // another number than the getter copies (PR #188 review).
+    if !int128_limbs_proven(
+        module,
+        module.get_function(*decode)?,
+        ty == Int128Type::I128,
+        16,
+    ) {
+        return None;
+    }
+    // The key: the constructor, a pure value builder, run on the constant
+    // index with the symbol builders it calls executed (a builder may build
+    // a symbol of other bytes than it is given: a substring, a prefix), and
+    // over static bytes the module never overwrites (PR #188 review, as
+    // `eval_immediate_key_ctor`).
+    if module.imports.get_by_index(*ctor).is_some() || !is_pure_key_ctor(module, *ctor) {
         return None;
     }
     let mut ev = DkEval {
@@ -29488,7 +29517,7 @@ fn detect_fallible_keyed_int128_getter(
         sp: DkVal::StackPtr(0),
         steps: 0,
         gap_zero: None,
-        limits: DkLimits::STANDARD,
+        limits: DkLimits::SYMBOL,
         proto: None,
         static_reads: Vec::new(),
         unlisted_static: false,
@@ -29496,6 +29525,9 @@ fn detect_fallible_keyed_int128_getter(
     let Some(Some(result)) = ev.eval_call(*ctor, vec![DkVal::I32(index)], 0) else {
         return None;
     };
+    if ev.unlisted_static || static_bytes_stored_to(module, &ev.static_reads) {
+        return None;
+    }
     let key = dk_result_to_const_key(&result)?;
     cov_mark::hit!(fallible_keyed_int128_getter_detected);
     Some(FallibleKeyedInt128Getter {
@@ -42847,6 +42879,42 @@ mod tests {
         assert!(
             mutated(79, |i| matches!(i, W::LocalGet(0)), W::I64Const(3)),
             "the fail helper must forward the error it is given"
+        );
+        // The decoder's limbs, each where its offset claims; swapped, the
+        // getter would copy another number than the read returns (PR #188
+        // review).
+        let decoder = m.functions[(67 - m.num_imported_functions) as usize]
+            .body
+            .windows(2)
+            .find_map(|w| match w {
+                [W::Call(g), W::Call(d)]
+                    if m.imports
+                        .get_by_index(*g)
+                        .is_some_and(|h| h.name == "get_contract_data") =>
+                {
+                    Some(*d)
+                }
+                _ => None,
+            })
+            .expect("the decode call");
+        assert!(int128_limbs_proven(
+            &m,
+            m.get_function(decoder).expect("decoder"),
+            false,
+            16
+        ));
+        let mut swapped = WasmModule::parse(wasm).expect("module parses");
+        let local = (decoder - swapped.num_imported_functions) as usize;
+        for i in swapped.functions[local].body.iter_mut() {
+            match i {
+                W::I64Store(16) => *i = W::I64Store(24),
+                W::I64Store(24) => *i = W::I64Store(16),
+                _ => {}
+            }
+        }
+        assert!(
+            detect_fallible_keyed_int128_getter(&swapped, &reg, 317, 2).is_none(),
+            "swapped limbs"
         );
     }
 
