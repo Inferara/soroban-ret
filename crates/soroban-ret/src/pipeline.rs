@@ -237,8 +237,38 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
             &mut func.body,
         ));
 
+        // A value-returning function whose lift ends in neither a value
+        // (`return v`, a tail expression) nor anything holding one lost its
+        // value: it ends in a bare `return` or a statement (a decode's trap
+        // check, a `let`). The optimizer drops those; a call the lift bound
+        // and typed there (its binding unread) then ends the body as a
+        // statement, and would be read as the function's value (issue #66:
+        // aqua-amm's `get_total_shares`, `get_user_reward`).
+        let value_lost = func
+            .return_type
+            .as_ref()
+            .is_some_and(|t| !matches!(t, stellar_xdr::ScSpecTypeDef::Void))
+            && matches!(
+                func.body.last(),
+                Some(SorobanStmt::Return(None) | SorobanStmt::Let { .. })
+                    | Some(SorobanStmt::If { .. })
+            )
+            && !stmt_holds_a_value(func.body.last());
         let optimized = optimize_stmts(std::mem::take(&mut func.body));
         func.body = optimized;
+        if value_lost
+            && matches!(
+                func.body.last(),
+                Some(SorobanStmt::Expr(SorobanExpr::InvokeContract {
+                    return_type: Some(_),
+                    ..
+                }))
+            )
+        {
+            cov_mark::hit!(lost_value_kept_after_typed_call);
+            func.body
+                .push(SorobanStmt::Return(Some(SorobanExpr::UnknownVal)));
+        }
 
         // Void functions: drop SDK Val-decode dispatch husks (`if <lost-tag> {
         // return <int> }`) that inlining a non-void decoder leaves behind. The
@@ -2730,6 +2760,28 @@ pub(crate) fn spec_type_to_string(spec: &stellar_xdr::ScSpecTypeDef) -> Option<S
     }
 }
 
+/// Whether `stmt`, ending a body, can yield the function's value: a
+/// `return v`, or an `if` one of whose arms does (or ends in an
+/// expression). An `if` whose arms only trap or fall through yields none.
+fn stmt_holds_a_value(stmt: Option<&SorobanStmt>) -> bool {
+    match stmt {
+        Some(SorobanStmt::Return(Some(_)) | SorobanStmt::Expr(_)) => true,
+        Some(SorobanStmt::If {
+            then_body,
+            else_body,
+            ..
+        }) => {
+            let arm = |b: &[SorobanStmt]| match b.last() {
+                Some(SorobanStmt::Expr(SorobanExpr::Panic | SorobanExpr::PanicWithError(_)))
+                | None => false,
+                last => stmt_holds_a_value(last),
+            };
+            arm(then_body) || arm(else_body)
+        }
+        _ => false,
+    }
+}
+
 /// Set the return_type on InvokeContract/TryInvokeContract expressions in tail position.
 /// Walks the statement tree, only processing the last statement in each body.
 /// Wrap a tail `Vec`/`Map` `.get(i)` (which yields `Option<T>`) in `.unwrap()` so a
@@ -4728,9 +4780,12 @@ fn set_invoke_return_type_in_expr(
     spec: &stellar_xdr::ScSpecTypeDef,
 ) {
     match expr {
-        // invoke_contract::<T> returns T, so use the function's return type directly
+        // invoke_contract::<T> returns T, so use the function's return type
+        // directly. A type the call already has is proven from its own
+        // decode (`()`, `i128`, ...) and is kept: a call proven to return
+        // something else is not the function's value (issue #66).
         SorobanExpr::InvokeContract { return_type, .. }
-            if !matches!(spec, stellar_xdr::ScSpecTypeDef::Result(_)) =>
+            if !matches!(spec, stellar_xdr::ScSpecTypeDef::Result(_)) && return_type.is_none() =>
         {
             *return_type = Some(type_str.to_string());
         }
@@ -8421,18 +8476,31 @@ fn is_pure_value(expr: &SorobanExpr) -> bool {
 // Stage 4q: Replace incomplete struct reconstructions with parameter references
 // ---------------------------------------------------------------------------
 
-/// Check if a struct construction has artifact fields (UnknownVal, Local(N), or unresolved var_N).
-fn struct_has_artifacts(fields: &[(String, SorobanExpr)]) -> bool {
-    fields.iter().any(|(_, v)| {
-        matches!(v, SorobanExpr::UnknownVal)
-            || matches!(v, SorobanExpr::Local(_))
-            || matches!(v, SorobanExpr::NamedLocal(n) if n.starts_with("var_"))
-    })
+/// The parameter `p` when every field `f` of a struct literal is `p.f`
+/// (through a `ValConvert`), field by field under its own name.
+fn struct_copied_from_param(fields: &[(String, SorobanExpr)]) -> Option<String> {
+    let mut source: Option<&str> = None;
+    for (name, e) in fields {
+        let e = match e {
+            SorobanExpr::ValConvert { value, .. } => value,
+            other => other,
+        };
+        let SorobanExpr::FieldAccess { object, field } = e else {
+            return None;
+        };
+        let SorobanExpr::Param(p) = &**object else {
+            return None;
+        };
+        if field != name || source.is_some_and(|s| s != p) {
+            return None;
+        }
+        source = Some(p);
+    }
+    source.map(str::to_string)
 }
 
-/// Replace incomplete struct reconstructions with parameter references.
-/// When StructConstruct has artifact fields and a parameter of the same type exists
-/// (unambiguously), replace the entire StructConstruct with Param(name).
+/// A struct literal that copies a parameter of its type field by field is
+/// that parameter.
 fn replace_incomplete_struct_with_param(
     body: &mut [SorobanStmt],
     params: &[FnParam],
@@ -8493,23 +8561,23 @@ fn replace_incomplete_struct_in_expr(
     params: &[FnParam],
     registry: &TypeRegistry,
 ) {
-    // First, try to replace this expression itself if it's an incomplete StructConstruct
+    // `S { a: p.a, b: p.b }` with `p: S` is `p`. A literal with a field that
+    // is not `p.f` stays: a hole there (`S { a: todo!(), b: p.b }`) may be
+    // `p.a`, or a new value (`p.a + 1`), and the parameter would claim the
+    // first (issue #80).
     if let SorobanExpr::StructConstruct { type_name, fields } = expr
-        && struct_has_artifacts(fields)
+        && let Some(p) = struct_copied_from_param(fields)
+        && params.iter().any(|fp| {
+            fp.name == p
+                && registry.resolve_type_name(&fp.type_def).as_deref() == Some(type_name.as_str())
+        })
+        && registry
+            .get_struct(type_name)
+            .is_some_and(|st| st.fields.len() == fields.len())
     {
-        // Find params whose type resolves to this struct type
-        let matching: Vec<&FnParam> = params
-            .iter()
-            .filter(|p| {
-                registry.resolve_type_name(&p.type_def).as_deref() == Some(type_name.as_str())
-            })
-            .collect();
-        // Only replace when exactly one param matches (no ambiguity)
-        if matching.len() == 1 {
-            cov_mark::hit!(stage_4q_struct_replaced_with_param);
-            *expr = SorobanExpr::Param(matching[0].name.clone());
-            return;
-        }
+        cov_mark::hit!(stage_4q_struct_replaced_with_param);
+        *expr = SorobanExpr::Param(p);
+        return;
     }
 
     // Recurse into sub-expressions
@@ -9108,6 +9176,17 @@ fn bind_orphan_struct_get(
                 _ => None,
             };
 
+            // A name a parameter already has would shadow it: a later read
+            // of the parameter would read this value instead (fxdao-oracle's
+            // `init` stored the read-back `CoreData` where it stores its
+            // `core_data` argument, issue #80). The read stays unbound.
+            let binding_name = binding_name.filter(|n| {
+                let clash = func.params.iter().any(|p| &p.name == n);
+                if clash {
+                    cov_mark::hit!(orphan_get_binding_would_shadow_param);
+                }
+                !clash
+            });
             if let Some(name) = binding_name {
                 // Convert Expr(StorageGet) → Let(name, StorageGet)
                 let SorobanStmt::Expr(get_expr) =

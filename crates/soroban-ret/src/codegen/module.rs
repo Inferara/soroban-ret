@@ -431,6 +431,11 @@ fn expr_is_unit_typed(e: &SorobanExpr) -> bool {
             // so a `todo!()` value tail is appended after it (the computed-getter
             // early-return guard). Never a recovered value itself.
             | SorobanExpr::Try(_)
+    ) || matches!(
+        e,
+        // A call proven to return `()` (the SDK's `invoke_contract::<()>`,
+        // issue #66) is not the function's value.
+        SorobanExpr::InvokeContract { return_type: Some(t), .. } if t == "()"
     )
 }
 

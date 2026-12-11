@@ -37,6 +37,275 @@ for 0.0.4 in parentheses:
   on the fixtures and the corpus. Signatures score 99.0% and types 98.8%.
 - **Restoration benchmark:** 86.2% over the 24 mainnet contracts.
 
+### Fixed — a getter's `Option` tag built as `if has(k) { ..; 1 } else { 0 }` is the `has` test (issue #66)
+
+- A value `if` whose arms leave `1` and `0` was joined only when both arms
+  held the same value, so the tag was unknown and every trap on `None`
+  stayed `if todo!() { panic!() }`. wasm takes the `then` arm exactly when
+  the condition is non-zero: the result is the condition's truth (`0` and
+  `1` give its negation). When the condition is a `bool` the lift can read,
+  it is bound once (`let exists = env.storage()….has(&k);`) and the traps
+  test `exists` / `!exists`, so a later read never re-asks the host after a
+  write.
+- An inlined helper ending `if c { return v } r` returned `v` as the
+  caller's own value. Its value is now `if c { v } else { r }`; with `c` or
+  `v` a hole it stays a `return` of a hole, as before: reflector's
+  `prices` would otherwise have returned its timestamp.
+- The joined flag read as a number is `1` or `0` also when an inlined helper
+  returns it: the caller holds it as the helper call's result.
+- A function returning an integer that returns the flag itself returns `1`
+  or `0`, not the `bool`.
+
+soroban-domains' `init` now refuses a second call
+(`if exists { panic_with_error!(&env, ContractErrors::AlreadyStarted); }`),
+and fxdao's `deposit` an existing deposit. Holes: soroban-domains 309 → 307,
+blend-emitter 30 → 28, fxdao-llp 40 → 38, reflector ×2 66 → 64, aqua-rewards
+1881 → 1878, aqua-amm 425 → 424. Corpus errors unchanged (195 after #173).
+Restoration 86.7 → 86.8. Equivalence unchanged (0 divergences, 2929 holes).
+
+### Fixed — a checked `i128` multiply's overflow trap keeps its test when compiler-rt computes the flag (issue #66)
+
+- An `i128` multiply with overflow checks calls compiler-rt's `__muloti4`,
+  which writes the overflow flag through its sixth argument. The flag was
+  read as `a.checked_mul(b).is_none()` only when its store matched one exact
+  window. Comet's build (the same one Blend and Soroswap carry) computes it
+  in a value-`if`, so the trap on it stayed `if todo!() { panic!() }`.
+- `is_proven_muloti4` proves that build: its code matches the known
+  compiler-rt shape exactly, and run on 196 operand pairs across the
+  overflow edges it writes `a.wrapping_mul(b)` and `a.checked_mul(b).is_none()`.
+
+3 lost guards recovered in comet (`if pool_amount_out.checked_mul(100000000000).is_none()`).
+Corpus errors unchanged (195 after #173). Restoration: comet 89.4 → 89.6. Equivalence
+unchanged (0 divergences, 2929 holes).
+
+### Fixed — a parameter decoded to its declared type leaves no trap guard (issue #66)
+
+- A proven decode helper's status was kept unknown, so a trap on a failed
+  decode stayed as `if todo!() { panic!() }`. When the operand is a
+  parameter declared as the helper's type (`u64`, `u128`, `i128`), the
+  decode cannot fail in the recompiled contract: its SDK wrapper decodes
+  the parameter before the body runs and traps on failure. The status now
+  reads `Ok` and the guard folds away (reflector's
+  `set_history_retention_period(period: u64)`, aqua-amm's
+  `get_tokens(index: u128)`).
+
+3 guards removed: aqua-amm 1, reflector 1 each. Corpus errors unchanged
+(181). Restoration: both reflectors 81.4 → 81.6. Equivalence unchanged (0
+divergences, 2157 holes).
+
+### Fixed — a trap on a missing storage key keeps its test, `if !has(k) { panic!() }` (issue #66)
+
+- A guard whose branch leads to a trap was kept as `if todo!() { panic!() }`
+  unless its test was the host's `has(k) == 1`. The negated test, `eqz` of
+  that, is `!has(k)` exactly: the host's `Bool` is `1` only when the key is
+  present. It now renders as `if !env.storage().instance().has(&k) {
+  panic!(); }` (band's admin-gated functions; soroban-domains' `Oracle` and
+  `OffersConfig` reads).
+
+7 lost guards recovered: band 5, soroban-domains 2. Corpus errors unchanged
+(181). Restoration 86.2 → 86.3 (band 79.8 → 82.1, soroban-domains 80.0 →
+80.1). Equivalence unchanged (0 divergences, 2157 holes).
+
+### Fixed — a contract call decoded as `i128`/`u128` is typed, and its decode check no longer leaves `if todo!() { panic!() }` (issue #66)
+
+- The SDK's typed invoke wrapper decodes the call's `Val` through a separate
+  decoder, then traps if the decoder's status says it failed.
+  `decode_failure_traps` only read that check as `br_if` to a trap. Mainnet
+  contracts write it as an `if` around the trap (`disc != 0`, blend; `disc ==
+  1`, aqua), sometimes with the decoder's out-pointer at `fp + k`. Those
+  forms are now proven as well. The call becomes `invoke_contract::<i128>` /
+  `<u128>`, its value reaches its readers (blend pools' `if gulp_emissions >=
+  10000000`), and every path past it reads the status as `Ok`, so the trap
+  folds away.
+- Two typed calls in a row are two calls. `remove_duplicate_exprs` used to
+  drop the first as a lifter artifact (blend-backstop's two `get_balance`
+  reads).
+- The status is read as `Ok` only when `decode_fails_only_on_wrong_tag`
+  proves the decoder fails on nothing but a wrong type. A decoder that also
+  range-checks the number can fail where `invoke_contract::<u64>` succeeds,
+  and its trap stays. Every decoder in the corpus passes the proof.
+- A call that already has a type keeps it in tail position.
+- A value-returning function whose lifted body ends without a value keeps
+  its hole, even when the optimizer leaves a typed call as its last
+  statement. Without this, aqua-amm's `get_total_shares` and
+  `get_user_reward` and blend-backstop's `pool_data` would have returned
+  that call.
+
+45 lost guards removed: aqua-amm 10, aqua-rewards 12, blend-backstop 10,
+blend-emitter 6, arb-bot 2, the two blend pools 3 each. Corpus errors 184 →
+181 on top of #168 (blend-emitter 9 → 6); with the two entries above,
+205 → 195 on top of #173. Restoration 86.1 → 86.2 (blend pools 91.9 →
+93.0, blend-emitter 88.9 → 89.7, arb-bot 94.9 → 95.3). Equivalence
+unchanged (0 divergences, 2157 holes).
+
+### Fixed — a contract call that returns `()` no longer leaves its result check as `if todo!() { panic!() }` (issue #66)
+
+- The SDK's `invoke_contract::<()>` wrapper traps unless the call returned
+  `Void`. Its recognizer accepted only the `block; ..; i64.eq; br_if 0;
+  unreachable` form. Mainnet contracts test with `i64.ne; if; unreachable`,
+  often inside a stack frame the wrapper takes and gives back. Those
+  wrappers are now recognized as well: the call renders as
+  `invoke_contract::<()>`, which makes the same check, and the trap is gone.
+- A call proven to return `()` at the end of a value-returning function is
+  no longer given the function's return type. Without this, aqua-amm's
+  `swap_chained` would have returned its `transfer` call as a `u128`. The
+  function keeps its `todo!("decompiled return value")`.
+
+21 lost guards removed: aqua-amm 5, aqua-rewards 7, soroswap 5, and one
+each in blend-backstop and the two blend pools. Corpus errors unchanged. Equivalence unchanged (0 divergences, 2157 holes).
+
+### Fixed — storing a call's result no longer deletes the statement before it (issue #80)
+
+- A host call's result stored in a local becomes `let var = call`, in place
+  of the call's own statement. The lift replaced the last statement whatever
+  it was: when the call emitted none, another effect took its place and
+  vanished. aqua-amm's `apply_upgrade` lost its
+  `update_current_contract_wasm`; aqua-rewards lost storage `set`s and
+  `extend_ttl`s; soroban-domains' `set_offers_config` lost its
+  `require_auth`.
+- Only the call's statement is replaced now: the same call, wrapped (a
+  decode, a field of its result) or with operands since lost to holes. A
+  lone `panic!()` is still replaced: it is an inlined decode's trap path
+  flattened into the body, and the code after it runs. The call's statement
+  may sit behind other plain calls emitted after it; it becomes the `let`
+  where it stands.
+
+aqua-amm's upgrade is back. aqua-rewards keeps 11 storage calls (8 `set`, 3
+`extend_ttl`), with keys the lift cannot read. soroban-domains keeps its
+`require_auth`, on an address the lift cannot read (a hole; restoration
+80.3 → 80.1). Corpus errors unchanged (195 after #175). Equivalence unchanged (0 divergences, 2929 holes).
+
+### Fixed — a key whose all-zero row the linker elided is read through getter and setter wrappers (issue #80)
+
+- soroswap factory keeps `DataKey::FeeTo` (variant 0) in a row of zeros
+  the linker left out of the data section. Reading such a gap is only safe
+  once `gap_row_proven_zero` proves nothing writes it, and that proof
+  accepted the row's address only as the direct argument of the key
+  constructor. Soroswap passes it through its `get` and `set` wrappers, so
+  `fee_to`, `set_fee_to` and `initialize` lost the key, and `fee_to`
+  returned a hole behind a `todo!()` guard.
+- The proof now also accepts a call to a wrapper whose first parameter is
+  only ever passed on to the key constructor (`gap_row_passed_to_ctor`).
+  The descriptor-key fold and the fallible-getter protocol run then read
+  the proven row as zeros.
+
+soroswap factory: `fee_to` returns `get::<_, Address>(&DataKey::FeeTo)`, and
+`set_fee_to` rebuilds its `FeeToSettedEvent`; 2 trap guards and 7 holes
+gone. aqua-rewards: one more `PoolRewardConfig` write keyed. Corpus errors
+unchanged (205 after #173). Restoration: soroswap 85.1 → 89.1, aqua-rewards
+87.3 → 87.4. Equivalence unchanged (0 divergences).
+
+### Fixed — an inlined helper's early return no longer runs its error after the work (issue #80)
+
+- A helper with no result that does `if ok { work; return } fail(E)` lost
+  its `return` when inlined, so `fail(E)` ran after the work too. aqua's
+  `init_pools_plane` always panicked with `PlaneAlreadyInitialized`, the
+  role checks dropped their `BadRoleUsage` error, and several functions
+  ended at `todo!("decompiled return value")`. The error now goes in the
+  `else` (`if !c { fail(E) }` when the arm has nothing else). Only when
+  the error is all that follows the `if`.
+- Corpus soundness ceiling 184 → 205: the recovered bodies (aqua-amm,
+  aqua-rewards, blend-backstop) show code the walk already produced and the
+  early cut hid.
+
+### Fixed — a success path that returns from inside a block no longer runs on into the error after it (issue #80)
+
+- phoenix's `accept_admin` decodes the pending change, checks it, writes
+  the new admin and returns `Ok(new_admin)` from inside a block, with the
+  "no change in place" error after it. That `return` emitted nothing, so
+  the accepted change fell through and the function returned
+  `Err(NoAdminChangeInPlace)`. It now returns `Ok(p_admin.new_admin)`.
+  Only for a `Result` function, a known value, and a block every branch
+  out of which goes to a trap.
+
+### Fixed — SDK 30 builds keep their `checked_add` and `panic!` guards (issue #162)
+
+- soroban-sdk 30 tests `checked_add`'s overflow as `sum >= b` and branches
+  over the error arm, where SDK 26 set the error first and tested
+  `sum < a`. The recognizer took only the second shape, so `safe_add` read
+  as `Ok(a + b)`, which traps where the contract returns `Err(Overflow)`.
+  Both shapes now give `a.checked_add(b).ok_or(Error::Overflow)`.
+- `stellar contract build` strips panic messages: `panic!("..")` is a call
+  to a handler that takes nothing and is only `unreachable`. A branch to
+  that call is the contract's own panic, so `if a < b { panic!() }` keeps
+  its guard (it decompiled to an empty body).
+- `tests/fixtures/sdk30/` gains rs-soroban-sdk v30.0.0's `test_add_u64` and
+  `test_fuzz` built through the CLI. Corpus output is unchanged.
+
+### Fixed — a decoded struct's fields are read where its decoder stored them (issue #80)
+
+- A contract-type struct decoded from a `Val` was read as if field `i` sat
+  at `8 * (i + 1)`. rustc packs `u32`s, 16-aligns an `i128` and reorders
+  fields, so most reads named the wrong field: reflector's `set_price`
+  checked the mask's length as the prices', fxdao-oracle's `init` stored the
+  base asset as the asset list, fxdao-vault's `evict` read the denomination
+  from another field. The lift now follows the decoder's own stores to find
+  each field. A field whose store it cannot find is a hole, not what an
+  earlier decode left in that memory.
+- A word copied with one 64-bit load and store carries both packed `u32`
+  fields it holds (fxdao-oracle's `set_core_data` stores the `core_data` it
+  was given).
+- An inlined helper's join is walked one path after the other, so a slot it
+  set to different values on its paths held the last-walked path's value.
+  When that is a constant, the slot is unknown after the call:
+  fxdao-oracle's `Option<CoreData>` getter made `init`'s "already
+  initialized" check always fire, and phoenix compared the ledger timestamp
+  with an `Option<u64>` decoder's conversion error. Such a getter's own
+  join on whether the key is stored is lifted exactly, so its read is no
+  longer an unconditional `unwrap()`.
+- A struct decoded from a `Vec` element the lift lost no longer reads its
+  fields off the `Vec` (phoenix's `operations.offer_asset`); they are holes.
+- A stored value written as a field of a value read from storage is typed
+  by that field (phoenix's `Admin`, written as `p_admin.new_admin`).
+
+Corpus errors 179 → 184: fxdao-oracle compiles (−4), aqua-amm −2,
+comet −1; aqua-rewards +7 (a dispatch on a now-unknown flag shows arms that
+mix `0` and `false`), reflector +1 ×2 (`expires` returns the list where its
+element goes, a pre-existing loss now visible), soroban-domains +3.
+Restoration 86.1 → 86.5. Equivalence: 0 divergences; holes 2061 → 2833,
+all in fxdao-oracle, executed for the first time.
+
+### Fixed — a `let` that shadows a dead binding no longer reads a value that is gone (issue #80)
+
+- The optimizer drops a `let` nothing reads, counting reads up to the next
+  `let` of the same name. That `let`'s own value is evaluated before its
+  binding exists, so a read of the name there is a read of the dropped
+  binding (`let v = q.current; let v = Quota { current: v, .. }`). Once the
+  first `let` was gone, the read named whatever else codegen called that
+  local. It is a hole now, unless the dropped value reads only parameters
+  (`quota.current`): nothing can change that, so the read is that value.
+- fxdao-oracle's `set_quota` stored `require_auth()`'s `()` as the quota
+  count; it now stores the `quota` it was given, field by field, as the
+  contract does.
+  phoenix's token-symbol helpers called `push_back` on a `String`, band's
+  `relay` pushed a datum built from the vector it was pushed onto, and
+  blend's reserve-queue check read `unlock_time` off a `c_factor`. Those
+  values are holes.
+
+Corpus errors 190 → 179 (aqua-amm −2, aqua-rewards −3, band −1, blend ×2
+−1 each, fxdao-oracle −1, phoenix −2). Restoration 86.1 → 86.1 (phoenix
+87.9 → 87.4, band 80.2 → 79.8, fxdao-vault 85.2 → 85.6). Equivalence
+unchanged (0 divergences, 2061 holes).
+
+### Fixed — a loop body's guarded block leaves the locals it wrote unknown (issue #80)
+
+- Inside a loop, a `block` whose `br_if` tests a real condition lifts as
+  `if !c { body }`. The locals the body wrote were then dropped: after the
+  `if`, each read as its value from before the body, which is its value
+  only on the path where `c` left the block. Such a local is now unknown,
+  unless the body always leaves the loop and nothing else in it branches to
+  the block's end.
+- band's `relay` read each rate that way: the whole `(Symbol, u64)` tuple
+  where the `u64` rate goes, and a pair read before its key was written.
+  They are holes now, and two loop exits that had folded to an
+  unconditional `break` are `if todo!() { break }`.
+- Found under #149: lightecho's iterator `next()` leaves its status and
+  its element in one local this way, so the element read as the status.
+
+Corpus errors 195 → 190 (band 13 → 8, the five wrong reads). Restoration
+86.2 → 86.1 (band 80.8 → 80.2). Equivalence unchanged (0 divergences, 2061
+holes).
+
 ### Fixed — SDK 30's `v.first()` returned as an `Option` is recovered (issue #162)
 
 - soroban-sdk 30 lays out `Vec<T>::first()` returned as `Option<T>` by

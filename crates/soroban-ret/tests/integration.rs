@@ -1984,16 +1984,19 @@ fn aquarius_recovers_invoke_return_types_and_drops_tag_assert_husks() {
         !body.contains("!= 69 {") && !body.contains("!= 75 {"),
         "SDK Val->T type-assertion husks should be dropped, got:\n{body}"
     );
-    // ...but the ambiguous `== 1` guard (Tag::True, not a type assertion) stays
-    // as an `if` with its `panic!()` body: dropping it would be a wrong
-    // recovery, not noise removal. Since t14 the condition itself renders as
-    // `todo!()` (comparing an unknown value against 1 is unknown, and
-    // `todo!() == 1` is a guaranteed E0277 — `!` falls back to `()` in operator
-    // traits), so the preserved guard reads `if todo!("unknown value") { panic!(); }`.
+    // The `== 1` guards after the reward invokes are not ambiguous: they are
+    // the typed invoke wrapper's test of its decoder's status (`i64.load;
+    // i64.const 1; i64.eq; if unreachable`), which `decode_failure_traps`
+    // proves is a failed decode's trap (issue #66). The calls are
+    // `invoke_contract::<u128>`, which traps on that failure itself, and no
+    // guard is left behind as a hole.
     assert!(
-        body.contains("if todo!(\"unknown value\") {\n            panic!();"),
-        "ambiguous non-type-tag guards must be preserved (as an if-with-panic \
-         whose condition is an honest hole), got:\n{body}"
+        body.contains("invoke_contract::<u128>"),
+        "the decoded u128 invoke results should be typed, got:\n{body}"
+    );
+    assert!(
+        !body.contains("if todo!(\"unknown value\") {\n            panic!();"),
+        "a proven decode-failure trap should not be left as a hole, got:\n{body}"
     );
 }
 
@@ -2175,6 +2178,63 @@ fn xycloans_calls_carry_their_bytecode_arguments() {
         !src.contains("true.into_val(&env)"),
         "no leftover is passed as `true`"
     );
+}
+
+/// Issue #66: the SDK's `invoke_contract::<()>` wrapper tests the call's
+/// result for `Void` with `i64.ne; if; unreachable`, often inside a stack
+/// frame. Its trap lifted as `if todo!() { panic!() }` after an
+/// `invoke_contract::<Val>`; the call is now `invoke_contract::<()>` and the
+/// trap is gone. A `()` call at the end of a value-returning function whose
+/// value is lost is not that value (aqua-amm's `swap_chained`).
+#[test]
+fn unit_invoke_traps_fold_into_the_call() {
+    cov_mark::check!(unit_invoke_check_folded);
+    let backstop = include_bytes!("../../../benchmark-data/mainnet/blend-backstop-CAQQR5SW.wasm");
+    let src = decompile(backstop).expect("blend-backstop should decompile");
+    assert_in_fn(
+        &src,
+        "pub fn drop(",
+        &["env.invoke_contract::<()>(", "&symbol_short!(\"drop\"),"],
+    );
+    let amm = include_bytes!("../../../benchmark-data/mainnet/aqua-amm-CBQDHNBF.wasm");
+    let src = decompile(amm).expect("aqua-amm should decompile");
+    assert_in_fn(
+        &src,
+        "pub fn swap_chained(",
+        &[
+            "env.invoke_contract::<()>(",
+            "&symbol_short!(\"transfer\"),",
+            "        );\n        todo!(\"decompiled return value\")\n",
+        ],
+    );
+}
+
+/// Issue #66: a typed invoke wrapper decodes the call's `Val` through a
+/// separate decoder and traps when its status says the decode failed, with
+/// an `if` around the trap. The call is now `invoke_contract::<i128>`, the
+/// trap goes, and the decoded value reaches its readers (blend pools'
+/// `gulp_emissions` threshold). Two calls in a row stay two calls, and a
+/// typed call whose binding nothing reads is not the function's value.
+#[test]
+fn typed_invoke_decode_traps_fold_into_the_call() {
+    cov_mark::check!(decode_failure_if_traps);
+    cov_mark::check!(lost_value_kept_after_typed_call);
+    let backstop = include_bytes!("../../../benchmark-data/mainnet/blend-backstop-CAQQR5SW.wasm");
+    let src = decompile(backstop).expect("blend-backstop should decompile");
+    assert_in_fn(
+        &src,
+        "pub fn pool_data(",
+        &[
+            "env.invoke_contract::<i128>(&b_token, &Symbol::new(&env, \"get_total_supply\"), vec![&env]);",
+            "env.invoke_contract::<i128>(\n            &b_token,\n            &Symbol::new(&env, \"get_balance\"),",
+            "        );\n        env.invoke_contract::<i128>(\n            &b_token,\n            &Symbol::new(&env, \"get_balance\"),",
+            "        );\n        todo!(\"unknown value\")\n",
+        ],
+    );
+    let pool = include_bytes!("../../../benchmark-data/mainnet/blend-fixed-pool-CAJJZSGM.wasm");
+    let src = decompile(pool).expect("blend-fixed-pool should decompile");
+    assert!(src.contains("let gulp_emissions = env.invoke_contract::<i128>("));
+    assert!(src.contains("if gulp_emissions >= 10000000 {"));
 }
 
 /// Issue #73: xycloans's `i128` reads default to `0` and its `Result`
@@ -2550,7 +2610,9 @@ fn a_try_call_status_test_is_is_err() {
 /// still leaves one value on the stack. Nothing was pushed, so the store of
 /// the result read the operand below it: fxdao's deposit getter stored its
 /// found flag where the caller then read the pool's `asset`, and
-/// `deposit`'s `DepositAlreadyExists` guard tested `pool.asset`.
+/// `deposit`'s `DepositAlreadyExists` guard tested `pool.asset`. The flag
+/// is the getter's `if has(k) { ..; 1 } else { 0 }`, which is now joined as
+/// the `has` test itself (issue #66).
 #[test]
 fn an_unjoined_if_value_keeps_the_stack_aligned() {
     let wasm = include_bytes!(
@@ -2561,7 +2623,7 @@ fn an_unjoined_if_value_keeps_the_stack_aligned() {
         &src,
         "pub fn deposit",
         &[
-            "if todo!(\"unknown value\") {\n            panic_with_error!(&env, ContractErrors::DepositAlreadyExists);",
+            "if exists {\n            panic_with_error!(&env, ContractErrors::DepositAlreadyExists);",
         ],
     );
     assert!(
@@ -3313,7 +3375,8 @@ fn wrong_values_exposed_by_compile_errors_are_gone() {
     assert!(emitter.contains(
         r#"letb_token=env.storage().instance().get::<_,Address>(&symbol_short!("BToken"));"#
     ));
-    assert!(emitter.contains(r#"invoke_contract::<soroban_sdk::Val>(&b_token.clone().unwrap()"#));
+    // The call's decoded `i128` result is typed (issue #66).
+    assert!(emitter.contains(r#"invoke_contract::<i128>(&b_token.clone().unwrap()"#));
 
     // An `Address` compared with an integer: a tag check on a lost operand.
     let pool = source(include_bytes!(
@@ -3365,16 +3428,20 @@ fn storage_reads_get_the_type_the_contract_writes() {
     // returns its `tick` field, which the lifter lost. Same for the other
     // single-field getters.
     for (name, read) in [
-        ("resolution", "get::<_,CoreData>(&CoreDataKeys::CoreData)"),
-        ("decimals", "get::<_,CoreData>(&CoreDataKeys::CoreData)"),
-        ("base", "get::<_,AssetsData>(&AssetsKeys::AssetsData)"),
-        ("assets", "get::<_,AssetsData>(&AssetsKeys::AssetsData)"),
+        // An `Option` getter's read: missing is not a trap there.
+        ("resolution", "get::<_,CoreData>(&vp);todo!("),
+        ("decimals", "get::<_,CoreData>(&vp);todo!("),
+        (
+            "base",
+            "get::<_,AssetsData>(&AssetsKeys::AssetsData).unwrap();todo!(",
+        ),
+        (
+            "assets",
+            "get::<_,AssetsData>(&AssetsKeys::AssetsData).unwrap();todo!(",
+        ),
     ] {
         let body = compact(&body_of(&oracle, name));
-        assert!(
-            body.contains(&format!("{read}.unwrap();todo!(")),
-            "{name}: {body}"
-        );
+        assert!(body.contains(read), "{name}: {body}");
     }
 
     // `Admin` / `FactoryKey` are written from `Address` parameters.
@@ -4916,6 +4983,110 @@ fn arb_bot_init_refuses_a_second_call() {
     );
 }
 
+/// reflector's `set_history_retention_period(period: u64)` decodes `period`
+/// and traps when the decode fails. The parameter is declared `u64`, so the
+/// recompiled contract's own wrapper does that decode before the body: the
+/// trap is not part of the body, and no `if todo!() { panic!() }` is left
+/// (issue #66).
+#[test]
+fn a_declared_parameter_decode_leaves_no_guard() {
+    cov_mark::check!(param_decode_status_ok);
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/reflector-CAFJZQWS.wasm");
+    let src = decompile(wasm).expect("decompile reflector");
+    let flat = squashed(&src);
+    assert!(
+        flat.contains("pub fn set_history_retention_period(env: Env, period: u64) { env.storage()"),
+        "no guard before the admin read:\n{src}"
+    );
+}
+
+/// band's admin-gated functions trap unless the admin is stored: `has(Admin)
+/// == 1` tested with `eqz` before a branch to a trap. That test is
+/// `!has(Admin)` exactly, so the guard keeps it rather than a hole
+/// (issue #66).
+#[test]
+fn band_admin_guard_refuses_a_missing_admin() {
+    cov_mark::check!(trap_branch_missing_key_kept);
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/band-protocol-CCQXWMZV.wasm");
+    let src = decompile(wasm).expect("decompile band");
+    let flat = squashed(&src);
+    assert!(
+        flat.contains(
+            "pub fn transfer_admin(env: Env, new_admin: Address) { \
+             if !env.storage().instance().has(&DataKey::Admin) { panic!(); } \
+             env.storage() .instance() .get::<_, Address>(&DataKey::Admin) .unwrap() \
+             .require_auth();"
+        ),
+        "transfer_admin refuses a missing admin:\n{src}"
+    );
+}
+
+/// A guarded block in a loop overwrites a parameter-backed local with zero;
+/// a second block skips a host call where that local is zero. After the
+/// first block the local is unknown, not stale: the second guard is kept,
+/// with a hole for its condition, rather than spliced as always-pass (PR #166
+/// review).
+#[test]
+fn a_guard_on_a_join_holed_local_is_kept() {
+    cov_mark::check!(guard_on_holed_local_kept);
+    // The spec of `f(a: u64, b: u64) -> u64`, XDR.
+    let wat = r#"(module
+  (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\00\06")
+  (import "x" "4" (func $ts (result i64)))
+  (func (export "f") (param $a i64) (param $b i64) (result i64) (local $x i64)
+    local.get $a
+    local.set $x
+    loop
+      block
+        call $ts
+        i64.const 5
+        i64.lt_u
+        br_if 0
+        i64.const 0
+        local.set $x
+      end
+      block
+        local.get $x
+        i64.eqz
+        br_if 0
+        call $ts
+        drop
+      end
+    end
+    local.get $a
+    local.get $b
+    i64.add))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    let flat = squashed(&src);
+    assert!(
+        flat.contains("if todo!(\"unknown value\") { env.ledger().timestamp(); }"),
+        "the second guard is kept as a hole:\n{src}"
+    );
+}
+
+/// band's `relay` reads each rate inside a loop body guarded by a
+/// `block` + `br_if`. The body wrote the local the rate is read from, and
+/// after the guard the lift kept the local's value from before the body:
+/// the value on the path where the guard left the block. That is one of two
+/// values, so neither is known (issue #80, found under #149, where
+/// lightecho's decoded element read as its iterator's status the same way).
+#[test]
+fn a_loop_block_guard_leaves_body_writes_unknown() {
+    cov_mark::check!(loop_block_guarded_write_unknown);
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/band-protocol-CCQXWMZV.wasm");
+    let src = decompile(wasm).expect("decompile band");
+    let flat = squashed(&src);
+    assert!(
+        !flat.contains("rate: symbol_rates.get_unchecked("),
+        "the rate is not the stale pre-body read:\n{src}"
+    );
+    assert!(
+        flat.contains("rate: todo!(\"unknown value\")"),
+        "the rate is a hole:\n{src}"
+    );
+}
+
 /// soroswap's `create_pair` keeps the pair's salt, its wasm hash and the
 /// deployed address in one wasm local that an earlier `if` merges. Every
 /// write after the merge was skipped, so the deploy took the merged key as
@@ -4936,5 +5107,392 @@ fn a_merged_local_takes_the_call_written_into_it() {
         create.contains("vp = env.crypto().sha256(")
             && create.contains(".with_address(env.current_contract_address(), vp) .deploy(todo!(\"unknown value\"))"),
         "{create}"
+    );
+}
+
+/// soroswap factory keeps `DataKey::FeeTo` (variant 0) in an all-zero row
+/// the linker elided from the data section. Its getter and setter wrappers
+/// pass the row's address only to the key constructor, so the row is
+/// proven to stay zero and the key is read by running the constructor
+/// (issue #80). `fee_to` returns the stored address, not a hole.
+#[test]
+fn soroswap_fee_to_key_read_from_its_zero_row() {
+    cov_mark::check!(descriptor_key_proven_gap_row);
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/soroswap-CA4HEQTL.wasm");
+    let src = decompile(wasm).expect("decompile soroswap factory");
+    let flat = squashed(&src);
+    assert!(
+        flat.contains(
+            "Ok(env .storage() .instance() .get::<_, Address>(&DataKey::FeeTo) .unwrap())"
+        ),
+        "fee_to reads its key:\n{src}"
+    );
+    assert!(
+        flat.contains("env.storage().instance().set(&DataKey::FeeTo, &to);"),
+        "set_fee_to writes its key:\n{src}"
+    );
+}
+
+/// A struct decoder writes each field where rustc laid it out: `u32`s
+/// packed in one word, an `i128` 16-aligned, fields reordered. The lift put
+/// field `i` at `8 * (i + 1)`, so reads named the wrong field (issue #80):
+/// reflector's `set_price` checked the mask's length as the prices',
+/// fxdao-oracle's `init` stored the base asset as the asset list. Each field
+/// now sits where the decoder's own stores put it; a field whose store is
+/// not found is a hole, not what an earlier decode left there. `init` also
+/// bound a read as `let core_data`, shadowing the parameter it then stores.
+#[test]
+fn a_decoded_struct_field_is_read_where_the_decoder_stored_it() {
+    cov_mark::check!(decode_wrapper_field_offset_unproven);
+    let reflector = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/reflector-CAFJZQWS.wasm"
+    ))
+    .expect("reflector should decompile");
+    let set_price = squashed(body_after(&reflector, "pub fn set_price("));
+    assert!(
+        set_price.contains("let mask = updates.mask;"),
+        "{set_price}"
+    );
+    assert!(set_price.contains("if prices.len() < 1 {"), "{set_price}");
+
+    let oracle = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/fxdao-oracle-CB5OTV4G.wasm"
+    ))
+    .expect("fxdao-oracle should decompile");
+    let init = squashed(body_after(&oracle, "pub fn init("));
+    assert!(init.contains("assets: assets_data.assets,"), "{init}");
+    assert!(!init.contains("assets_data.base"), "{init}");
+    assert!(!init.contains("Asset::Other(core_data"), "{init}");
+    // A read bound as `let core_data` shadowed the parameter it stores.
+    assert!(!init.contains("let core_data"), "{init}");
+    assert!(
+        init.contains(".set(&CoreDataKeys::CoreData, &core_data);"),
+        "{init}"
+    );
+
+    let vault = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/fxdao-vault-CCUN4RXU.wasm"
+    ))
+    .expect("fxdao-vault should decompile");
+    let evict = squashed(body_after(&vault, "pub fn evict("));
+    assert!(
+        evict.contains("let denomination = vault_key.denomination;"),
+        "{evict}"
+    );
+}
+
+/// rs-soroban-sdk v30.0.0's own test contracts built with `stellar contract
+/// build` (issue #162). SDK 30 tests `checked_add`'s overflow as `sum >= b`
+/// and branches over the error arm, so `safe_add` read as `Ok(a + b)`, which
+/// traps where the contract returns `Err(Overflow)`. The CLI strips panic
+/// messages, so `panic!("unexpected")` is a call to a handler that is only
+/// `unreachable`, and `fuzz`'s guard was dropped.
+#[test]
+fn sdk30_upstream_builds_keep_their_guards() {
+    cov_mark::check!(bare_panic_handler_guard);
+    let add = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30/test_add_u64.wasm"
+    ))
+    .expect("add_u64 should decompile");
+    let add = squashed(&add);
+    assert!(
+        add.contains("a.checked_add(b).ok_or(Error::Overflow)"),
+        "{add}"
+    );
+    assert!(
+        add.contains("a.checked_add(b).ok_or(MyError::Overflow)"),
+        "{add}"
+    );
+    assert!(!add.contains("Ok(a + b)"), "{add}");
+
+    let fuzz = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30/test_fuzz.wasm"
+    ))
+    .expect("fuzz should decompile");
+    assert!(
+        squashed(&fuzz).contains("pub fn run(a: U256, b: U256) { if a < b { panic!(); } }"),
+        "{fuzz}"
+    );
+}
+
+/// An inlined helper's join is walked one path after the other, so a flag
+/// the helper sets to `0` on one path and `1` on the other read as whichever
+/// path was walked last (issue #80). fxdao-oracle's `Option<CoreData>`
+/// getter made `init`'s "already initialized" check always fire, and read
+/// the value unconditionally; phoenix compared the timestamp with the
+/// `Option<u64>` decoder's conversion error. The flag is unknown after the
+/// call, the getter's own join is lifted exactly, and a struct decoded from
+/// a lost `Vec` element does not read its fields off the `Vec`.
+#[test]
+fn a_flag_an_inlined_helper_sets_on_two_paths_is_unknown() {
+    cov_mark::check!(inlined_callee_path_constant_unknown);
+    cov_mark::check!(decode_wrapper_input_is_another_param);
+    let oracle = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/fxdao-oracle-CB5OTV4G.wasm"
+    ))
+    .expect("fxdao-oracle should decompile");
+    let init = squashed(body_after(&oracle, "pub fn init("));
+    assert!(
+        init.contains(
+            "if todo!(\"unknown value\") { panic_with_error!(&env, ContractErrors::AlreadyStarted); }"
+        ),
+        "{init}"
+    );
+    assert!(!init.contains(".unwrap();"), "{init}");
+
+    let phoenix = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/phoenix-amm-CCLZRD4E.wasm"
+    ))
+    .expect("phoenix should decompile");
+    assert!(!phoenix.contains("34359740419"));
+    assert!(!phoenix.contains("operations.offer_asset"));
+    assert!(!phoenix.contains("operations.ask_asset"));
+}
+
+/// fxdao-oracle's `set_core_data` decodes `CoreData { adm, dp: u32, tick:
+/// u32 }` and copies the packed `dp`/`tick` word with one `i64.load` and
+/// `i64.store`. The copy carried only `dp`, so `tick` was a hole, and the
+/// literal with a hole was replaced by the parameter on a guess. The copy
+/// carries both, and the literal, now `core_data`'s own fields, is
+/// `core_data` (issue #80).
+#[test]
+fn a_word_copy_carries_both_packed_fields() {
+    cov_mark::check!(word_copy_carries_inner_slot);
+    cov_mark::check!(stage_4q_struct_replaced_with_param);
+    let oracle = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/fxdao-oracle-CB5OTV4G.wasm"
+    ))
+    .expect("fxdao-oracle should decompile");
+    let set = squashed(body_after(&oracle, "pub fn set_core_data("));
+    assert!(
+        set.contains(".set(&CoreDataKeys::CoreData, &core_data);"),
+        "{set}"
+    );
+}
+
+#[test]
+fn a_block_ending_in_the_function_return_ends_the_success_path() {
+    // Issue #80: phoenix's `accept_admin` is `if has(p_admin) { block {
+    // decode; checks; writes; return Ok(new_admin) } unreachable }
+    // fail(NoAdminChangeInPlace)`. The block's `return` emitted nothing at
+    // the top level, so the success path ran on into the error and the
+    // function returned `Err(NoAdminChangeInPlace)` after accepting.
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/phoenix-amm-CCLZRD4E.wasm");
+    let source = decompile(wasm).expect("decompilation failed");
+    let start = source.find("pub fn accept_admin").expect("accept_admin");
+    let body = &source[start..];
+    let body = &body[..body[1..].find("    pub fn ").map_or(body.len(), |e| e + 1)];
+    let ok = body.find("return Ok(p_admin.new_admin);");
+    let err = body.find("Err(ContractError::NoAdminChangeInPlace)");
+    assert!(
+        matches!((ok, err), (Some(o), Some(e)) if o < e),
+        "the accepted change must return Ok before the no-change error:\n{body}"
+    );
+}
+
+/// soroban-domains' `CoreData` getter stores its `Option` tag as
+/// `if has(k) { ..; 1 } else { 0 }`. A value `if` whose arms leave `1` and
+/// `0` is its condition's truth, so `init`'s trap on a stored `CoreData`
+/// tests `has(CoreData)`, bound once, rather than a hole (issue #66).
+#[test]
+fn soroban_domains_init_refuses_a_second_init() {
+    cov_mark::check!(bool_if_result_joined);
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/soroban-domains-CATRNPHY.wasm");
+    let src = decompile(wasm).expect("decompile soroban-domains");
+    let flat = squashed(&src);
+    assert!(
+        flat.contains(
+            "let exists = env.storage().instance().has(&CoreDataKeys::CoreData); if exists {"
+        ),
+        "the getter's test is bound once:\n{src}"
+    );
+    assert!(
+        flat.contains("if exists { panic_with_error!(&env, ContractErrors::AlreadyStarted); }"),
+        "init traps on a stored CoreData:\n{src}"
+    );
+}
+
+/// A helper that ends `if c { return v } r` returns `if c { v } else { r }`.
+/// Inlined, its nested `return` was the caller's: `f` returned `a` where it
+/// returns `a + b` (issue #66).
+#[test]
+fn a_helpers_guarded_tail_return_is_its_value() {
+    cov_mark::check!(inline_guarded_tail_return_joined);
+    // The spec of `f(a: u64, b: u64) -> u64`, XDR. `1798` is `7u64` as a Val.
+    let wat = r#"(module
+  (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\00\06")
+  (import "x" "4" (func $ts (result i64)))
+  (func $h (param i64) (result i64)
+    call $ts
+    drop
+    local.get 0
+    i64.const 5
+    i64.lt_u
+    if
+      local.get 0
+      return
+    end
+    i64.const 1798)
+  (func (export "f") (param $a i64) (param $b i64) (result i64)
+    local.get $a
+    call $h
+    local.get $b
+    i64.add))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    let flat = squashed(&src);
+    assert!(
+        flat.contains("(if a < 5 { a } else { 7 }) + b"),
+        "the helper's value is its guarded return or its tail:\n{src}"
+    );
+    assert!(!flat.contains("return a;"), "no caller return:\n{src}");
+}
+
+/// reflector's `obtain_record_timestamp` returns early on a test the lift
+/// cannot read. The early exit stays a `return` of a hole: with the
+/// timestamp getter's `Option` tag now known, joining it would have made
+/// the timestamp `prices`'s own return value (issue #66).
+#[test]
+fn reflector_prices_does_not_return_the_timestamp() {
+    cov_mark::check!(inline_guarded_tail_return_unknown);
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/reflector-CAFJZQWS.wasm");
+    let src = decompile(wasm).expect("decompile reflector");
+    let flat = squashed(&src);
+    assert!(
+        !flat.contains("return if exists"),
+        "prices returns no timestamp:\n{src}"
+    );
+    assert!(
+        flat.contains(
+            "if todo!(\"unknown value\") { return todo!(\"unknown value\"); } let vec = Vec::new(&env);"
+        ),
+        "prices keeps its early exit as a hole:\n{src}"
+    );
+}
+
+#[test]
+fn a_void_helper_early_return_puts_its_error_in_the_else() {
+    // Issue #80: aqua's `init_pools_plane` calls a helper that is
+    // `if !has(Plane) { set(Plane, plane); return } fail(PlaneAlreadyInitialized)`.
+    // Inlined, the helper's `return` was stripped and the error ran after
+    // the write: the function always panicked.
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm");
+    let source = decompile(wasm).expect("decompilation failed");
+    assert_in_fn(
+        &source,
+        "pub fn init_pools_plane",
+        &[
+            "if !env.storage().instance().has(&DataKey::Plane) {",
+            "env.storage().instance().set(&DataKey::Plane, &plane);\n        } else {\n            panic_with_error!(&env, LiquidityPoolError::PlaneAlreadyInitialized);",
+        ],
+    );
+}
+
+/// aqua-amm's `apply_upgrade` stores the result of reading `FutureWASM`,
+/// after `update_current_contract_wasm` with it. The store of the read's
+/// value turned the last statement into its `let` whatever that statement
+/// was: the upgrade itself vanished (issue #80).
+#[test]
+fn aqua_amm_apply_upgrade_keeps_the_upgrade() {
+    cov_mark::check!(host_result_let_keeps_other_effect);
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/aqua-amm-CBQDHNBF.wasm");
+    let src = decompile(wasm).expect("decompile aqua-amm");
+    assert_in_fn(
+        &src,
+        "pub fn apply_upgrade",
+        &["env.deployer().update_current_contract_wasm("],
+    );
+}
+
+/// A value `if` leaving `1` / `0` is joined as its condition, a `bool`.
+/// Used as a number, it is read back as `1` or `0` (PR #182 review).
+#[test]
+fn a_joined_bool_used_as_a_number_is_one_or_zero() {
+    cov_mark::check!(bool_join_binding_read_as_int);
+    // The spec of `f(a: u64, b: u64) -> u64`, XDR.
+    let wat = r#"(module
+  (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\00\06")
+  (import "x" "4" (func $ts (result i64)))
+  (func (export "f") (param $a i64) (param $b i64) (result i64)
+    call $ts
+    local.get $a
+    i64.lt_u
+    if (result i64)
+      call $ts
+      drop
+      i64.const 1
+    else
+      i64.const 0
+    end
+    local.get $b
+    i64.mul))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    let flat = squashed(&src);
+    assert!(
+        flat.contains("(if var_") && flat.contains("{ 1 } else { 0 }) * b"),
+        "the flag is read as a number:\n{src}"
+    );
+}
+
+/// A function returning an integer that returns the flag itself returns
+/// `1` or `0`, not the `bool` (PR #179 review).
+#[test]
+fn a_joined_bool_returned_as_a_number_is_one_or_zero() {
+    // The spec of `f(a: u64, b: u64) -> u64`, XDR.
+    let wat = r#"(module
+  (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\00\06")
+  (import "x" "4" (func $ts (result i64)))
+  (func (export "f") (param $a i64) (param $b i64) (result i64)
+    call $ts
+    local.get $a
+    i64.lt_u
+    if (result i64)
+      call $ts
+      drop
+      i64.const 1
+    else
+      i64.const 0
+    end))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    let flat = squashed(&src);
+    assert!(
+        flat.contains("if var_") && flat.contains("{ 1 } else { 0 }"),
+        "the returned flag is a number:\n{src}"
+    );
+}
+
+/// The same flag returned by an inlined helper reaches the caller as the
+/// helper call's result, and is still read back as `1` or `0` (PR #179
+/// review).
+#[test]
+fn a_helpers_joined_bool_used_as_a_number_is_one_or_zero() {
+    // The spec of `f(a: u64, b: u64) -> u64`, XDR.
+    let wat = r#"(module
+  (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\00\06")
+  (import "x" "4" (func $ts (result i64)))
+  (func $flag (param $a i64) (result i64)
+    call $ts
+    local.get $a
+    i64.lt_u
+    if (result i64)
+      call $ts
+      drop
+      i64.const 1
+    else
+      i64.const 0
+    end)
+  (func (export "f") (param $a i64) (param $b i64) (result i64)
+    local.get $a
+    call $flag
+    local.get $b
+    i64.mul))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    let flat = squashed(&src);
+    assert!(
+        flat.contains("(if var_") && flat.contains("{ 1 } else { 0 }) * b"),
+        "the helper's flag is read as a number:\n{src}"
     );
 }

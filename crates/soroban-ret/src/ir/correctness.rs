@@ -1211,7 +1211,7 @@ fn visit_expr_names(expr: &SorobanExpr, out: &mut HashSet<String>) {
 /// Borrowed read-only twin of [`map_subexprs`]: invoke `f` on each *direct*
 /// sub-expression of `expr`. Kept structurally identical to `map_subexprs` —
 /// update both together when a variant gains a sub-expression.
-pub(super) fn for_each_subexpr(expr: &SorobanExpr, f: &mut dyn FnMut(&SorobanExpr)) {
+pub(crate) fn for_each_subexpr(expr: &SorobanExpr, f: &mut dyn FnMut(&SorobanExpr)) {
     use SorobanExpr as E;
     match expr {
         E::Add(a, b)
@@ -1882,6 +1882,8 @@ pub(crate) fn map_subexprs(
         E::Or(a, c) => E::Or(b(a, f), b(c, f)),
         E::Not(a) => E::Not(b(a, f)),
         E::Some(a) => E::Some(b(a, f)),
+        E::Shl(a, c) => E::Shl(b(a, f), b(c, f)),
+        E::Try(a) => E::Try(b(a, f)),
         E::StorageGet {
             storage_type,
             key,

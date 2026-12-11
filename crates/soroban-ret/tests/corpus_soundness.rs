@@ -772,6 +772,42 @@ use std::process::Command;
 /// `reward_gauges_map` now sits behind `if todo!()`, which rustc does not
 /// borrow-check. The 131 conditions (`if 0 != 5`) decided each branch with
 /// no `todo!()` showing.
+/// → 190 (issue #80: a loop body's `block` + `br_if` guard leaves the
+/// locals the body wrote unknown, −5). After the guard the lift read each
+/// local at its value from before the body: band's `relay` stored the whole
+/// `(Symbol, u64)` rate tuple where its `u64` rate goes (E0308 ×5). Those
+/// reads are holes now.
+/// → 179 (issue #80: a `let` that shadows a dead binding no longer reads a
+/// value that is gone, −11). The dead-store pass counts a binding's uses up
+/// to the `let` that redefines its name, but that `let`'s own value is read
+/// before the new binding exists. The dropped read then named whatever
+/// codegen called the local: fxdao-oracle stored `require_auth()`'s `()` as
+/// a quota count, phoenix pushed onto a `String`, band put a `Vec` where a
+/// `u64` rate goes. Those reads are holes now.
+/// → 184 (issue #80: a decoded struct's fields are read where its decoder
+/// stored them, and a flag an inlined helper sets on two paths is unknown,
+/// +5). fxdao-oracle compiles (4 → 0), aqua-amm −2, comet −1. aqua-rewards
+/// +7: a dispatch on a flag the walk had fixed to one path's constant now
+/// shows its arms, which mix `0` and `false` (the old output took one arm
+/// with nothing showing). reflector +1 ×2: `expires` lost its always-panic
+/// guard and returns the expiration list where its `Option<u64>` element
+/// goes (the element read is a pre-existing loss, now visible).
+/// soroban-domains +3, inside code already broken by a reused binding.
+/// → 205 (issue #80: a void helper's `if c { A; return } fail(E)` puts
+/// `fail(E)` in the `else`, +21 — a deliberate honesty rise). Inlined, the
+/// helper's `return` was stripped and its contract error ran after `A`: the
+/// caller's body ended there (`todo!("decompiled return value")`) or always
+/// panicked (aqua's `init_pools_plane`, `estimate_swap`). Every function that
+/// gains an error was cut short before and now shows its body: aqua-amm +6
+/// (the three `init_*_pool`s), aqua-rewards +9 (`get_reserves`, `swap`,
+/// `estimate_deposit`, …: an `Address` compared to `1` after a `balance`
+/// call, ×8), blend-backstop +6 (`deposit`, `queue_withdrawal`, `withdraw`,
+/// `dequeue_withdrawal`: an emissions key chosen between `0` and the key).
+/// All pre-existing walk output, now visible; equivalence unchanged.
+/// → 195 (issue #66: a contract call's decode-failure and missing-key traps
+/// keep proven tests, −10). blend-emitter 9 → 6: its `balance` reads
+/// compared two untyped `Val`s rendered twice each; they are one
+/// `invoke_contract::<i128>` each now.
 const ERROR_CEILING: u32 = 195;
 
 #[test]
