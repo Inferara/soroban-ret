@@ -8601,7 +8601,14 @@ fn rename_in_expr(
         SorobanExpr::Local(idx) => {
             let old_name = format!("var_{}", idx);
             if let Some(new_name) = renames.get(&old_name) {
-                SorobanExpr::NamedLocal(new_name.clone())
+                // A plain binding name stays a binding reference.
+                match new_name
+                    .strip_prefix("var_")
+                    .and_then(|d| d.parse::<u32>().ok())
+                {
+                    Some(n) if format!("var_{n}") == *new_name => SorobanExpr::Local(n),
+                    _ => SorobanExpr::NamedLocal(new_name.clone()),
+                }
             } else {
                 SorobanExpr::Local(idx)
             }
@@ -9086,7 +9093,10 @@ fn collect_local_refs_stmts(stmts: &[SorobanStmt], refs: &mut std::collections::
 }
 
 /// Collect Local(N) indices from an expression tree.
-fn collect_local_refs_expr(expr: &SorobanExpr, refs: &mut std::collections::HashSet<u32>) {
+pub(crate) fn collect_local_refs_expr(
+    expr: &SorobanExpr,
+    refs: &mut std::collections::HashSet<u32>,
+) {
     match expr {
         SorobanExpr::Local(idx) => {
             refs.insert(*idx);

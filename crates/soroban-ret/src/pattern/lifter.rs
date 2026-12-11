@@ -16662,6 +16662,7 @@ fn lift_inline_call_in(
         }
     };
     let num_wasm_params = func_type.params.len() as u32;
+    let caller_refs = caller_binding_refs(&arg_vals, &frame_slots.borrow());
 
     // Callee locals: params from arg_vals, then Unknown for body locals
     let mut locals: Vec<StackVal> = arg_vals;
@@ -17187,11 +17188,171 @@ fn lift_inline_call_in(
         };
     }
 
+    namespace_inline_bindings(
+        &mut ctx,
+        &mut return_expr,
+        &caller_refs,
+        log_start,
+        fid_start,
+    );
     cov_mark::hit!(inline_content_some);
     InlineResult {
         content: Some((ctx.stmts, return_expr)),
         memory_stores: ctx.memory_stores,
         stack_result: None,
+    }
+}
+
+/// The caller's bindings an inlined helper can reach: through its
+/// arguments, and through memory, every binding a frame slot holds when the
+/// helper starts (it may load one and store it into another of the caller's
+/// slots). The helper's statements and writes name them too, so they keep
+/// their ids. Boxed: the result lives in `lift_inline_call_in`'s frame,
+/// which is at the test thread's stack limit.
+#[inline(never)]
+#[allow(clippy::box_collection)]
+fn caller_binding_refs(
+    args: &[StackVal],
+    frame_slots: &HashMap<(u32, i32), StackVal>,
+) -> Box<HashSet<u32>> {
+    fn walk(v: &StackVal, out: &mut HashSet<u32>) {
+        match v {
+            StackVal::LetBinding(n) | StackVal::LoopPhi(n) => {
+                out.insert(*n);
+            }
+            StackVal::HostCallResult(e) => crate::ir::optimizer::collect_local_refs_expr(e, out),
+            StackVal::BinOp(a, _, b) | StackVal::Compare(a, _, b) => {
+                walk(a, out);
+                walk(b, out);
+            }
+            StackVal::Eqz(a) => walk(a, out),
+            StackVal::I128Limb { value, .. } => walk(value, out),
+            StackVal::Select {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                walk(cond, out);
+                walk(then_val, out);
+                walk(else_val, out);
+            }
+            _ => {}
+        }
+    }
+    let mut out = HashSet::new();
+    for a in args.iter().chain(frame_slots.values()) {
+        walk(a, &mut out);
+    }
+    Box::new(out)
+}
+
+/// An inlined helper names its bindings after its own WASM locals
+/// (`let var_2`), and its statements are spliced into the caller, whose
+/// locals have the same indices: the caller's `var_2` and the helper's are
+/// then one name, and a later caller read of its own `var_2` resolves to the
+/// helper's value (issue #66: blend's position helper's `let var_2 =
+/// Map::new(&env)` was read as the caller's `requests`). Give each of the
+/// helper's own local-index bindings a fresh id, everywhere it leaves the
+/// helper: its statements, its value, and the caller's frame slots it wrote.
+/// A binding the caller passed in keeps its id: there the name is the
+/// caller's.
+#[inline(never)]
+fn namespace_inline_bindings(
+    ctx: &mut LiftContext,
+    return_expr: &mut Option<SorobanExpr>,
+    caller_refs: &HashSet<u32>,
+    log_start: usize,
+    fid_start: u32,
+) {
+    let mut ids: Vec<u32> = Vec::new();
+    collect_let_names(&ctx.stmts, &mut |name: &str| {
+        if let Some(n) = name
+            .strip_prefix("var_")
+            .and_then(|d| d.parse::<u32>().ok())
+            && n < PROTO_BINDING_BASE
+            && !caller_refs.contains(&n)
+            && !ids.contains(&n)
+        {
+            ids.push(n);
+        }
+    });
+    if ids.is_empty() {
+        return;
+    }
+    ids.sort_unstable();
+    let mut fresh: HashMap<u32, u32> = HashMap::new();
+    let mut renames: HashMap<String, String> = HashMap::new();
+    for n in ids {
+        let id = {
+            let mut ctr = ctx.next_frame_id.borrow_mut();
+            *ctr += 1;
+            PROTO_BINDING_BASE + *ctr
+        };
+        fresh.insert(n, id);
+        renames.insert(format!("var_{n}"), format!("var_{id}"));
+    }
+    cov_mark::hit!(inline_bindings_namespaced);
+    let stmts = std::mem::take(&mut ctx.stmts);
+    ctx.stmts = stmts
+        .into_iter()
+        .map(|s| crate::ir::optimizer::rename_in_stmt(s, &renames))
+        .collect();
+    if let Some(e) = return_expr.take() {
+        *return_expr = Some(rename_expr_via_stmt(e, &renames));
+    }
+    // The caller's slots the helper wrote: those of frames older than it.
+    let keys: Vec<(u32, i32)> = ctx.slot_write_log.borrow()[log_start..]
+        .iter()
+        .filter(|w| w.key.0 < fid_start)
+        .map(|w| w.key)
+        .collect();
+    let mut slots = ctx.frame_slots.borrow_mut();
+    for k in keys {
+        if let Some(v) = slots.get_mut(&k) {
+            remap_bindings_in_stackval(v, &fresh, &renames);
+        }
+    }
+    drop(slots);
+    for w in ctx.slot_write_log.borrow_mut()[log_start..].iter_mut() {
+        remap_bindings_in_stackval(&mut w.new, &fresh, &renames);
+    }
+    for m in ctx.memory_stores.iter_mut() {
+        remap_bindings_in_stackval(&mut m.value, &fresh, &renames);
+    }
+}
+
+/// [`namespace_inline_bindings`] on one value.
+fn remap_bindings_in_stackval(
+    v: &mut StackVal,
+    fresh: &HashMap<u32, u32>,
+    renames: &HashMap<String, String>,
+) {
+    match v {
+        StackVal::LetBinding(n) => {
+            if let Some(id) = fresh.get(n) {
+                *n = *id;
+            }
+        }
+        StackVal::HostCallResult(e) => {
+            let old = std::mem::replace(&mut **e, SorobanExpr::UnknownVal);
+            **e = rename_expr_via_stmt(old, renames);
+        }
+        StackVal::BinOp(a, _, b) | StackVal::Compare(a, _, b) => {
+            remap_bindings_in_stackval(a, fresh, renames);
+            remap_bindings_in_stackval(b, fresh, renames);
+        }
+        StackVal::Eqz(a) => remap_bindings_in_stackval(a, fresh, renames),
+        StackVal::I128Limb { value, .. } => remap_bindings_in_stackval(value, fresh, renames),
+        StackVal::Select {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            remap_bindings_in_stackval(cond, fresh, renames);
+            remap_bindings_in_stackval(then_val, fresh, renames);
+            remap_bindings_in_stackval(else_val, fresh, renames);
+        }
+        _ => {}
     }
 }
 

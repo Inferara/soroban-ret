@@ -812,7 +812,20 @@ use std::process::Command;
 /// 195 → 194 (issue #80): band's per-symbol `Result` getter is lifted per
 /// path; the loop's test is its `Ok` tag, not a misread `symbol_rates`
 /// element field.
-const ERROR_CEILING: u32 = 194;
+///
+/// 194 → 206 (issue #66): an inlined helper's own bindings no longer share
+/// the caller's slot names. The shared names had merged unrelated values
+/// (aqua-amm's `if has(&vp) { vp = get(&vp) }`, domains'
+/// `SubRecord(core_data.adm)`); without them, domains −9, band −2 and
+/// blend-emitter −1, and errors the collisions masked or hid surface:
+/// aqua-amm +6 and aqua-rewards +6 are pre-existing `todo!() == <constant>`
+/// comparisons (E0277, `!` falls back to `()`) that rustc reported only once
+/// the collisions' `Vec<Symbol>` mismatches were gone; the two blend pools
+/// +6 each are in-place mutations chained as values
+/// (`vec.push_back(..).first_index_of(..)`, E0599 on `()`), which were holes
+/// only because the receiver's name was taken. No value became wrong
+/// (equivalence: 0 divergences, holes unchanged).
+const ERROR_CEILING: u32 = 206;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

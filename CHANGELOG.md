@@ -18,6 +18,21 @@ path's branch was dropped); it now reads the record under `has`, keeps its
 decode checks as holes, and the caller tests the joined tag. A local written
 only integer flags and tested bare reads `if x != 0` / `if x == 0`.
 
+### Fixed — an inlined helper's variables no longer share names with the caller's (issue #66)
+
+- A helper inlined into its caller names each binding after its own wasm
+  local (`let var_2`), and the caller's locals have the same indices. The two
+  sets of names were spliced together unchanged, so a binding of one could
+  stand for the other. aqua's `apply_upgrade` read its deadline as
+  `if has(&vp) { vp = get(&vp).unwrap() }`, the key and the value read under
+  it one variable; blend-emitter's backstop swap read
+  `new_backstop.new_backstop_token`, a field of a field. Each of the helper's
+  own bindings now gets a fresh id wherever it leaves the helper: its
+  statements, its value, and the caller's stack slots it wrote. A binding the
+  caller passed in keeps its name.
+- Renaming a binding to another `var_N` keeps it a binding reference, so the
+  readers that resolve a binding by its id still find it.
+
 ### Fixed — a getter's `Option` tag built as `if has(k) { ..; 1 } else { 0 }` is the `has` test (issue #66)
 
 - A value `if` whose arms leave `1` and `0` was joined only when both arms
