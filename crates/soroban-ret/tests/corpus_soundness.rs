@@ -820,7 +820,15 @@ use std::process::Command;
 /// helper (func 312) writes and the walk does not, so the loads see the
 /// parameters spilled there earlier: a pre-existing wrong operand the
 /// unknown reserve hid. Equivalence unchanged.
-const ERROR_CEILING: u32 = 196;
+/// → 198 (issue #66: an `Option`'s discriminant written as
+/// `if has { ..; 1 } else { 0 }` is the `has` read, +2). reflector +1 ×2:
+/// `prices` inlines a timestamp getter whose own `if .. { return t }`
+/// leaks out of the inline as the function's return. The leaked value was
+/// unknown and hidden; it is now the getter's `last_timestamp` read, and the
+/// return shows its type is not `Option<Vec<PriceData>>`. Every other
+/// contract's count holds while soroban-domains' `init`, fxdao-llp's
+/// `deposit`, blend-emitter and aqua-amm test the `has` they read.
+const ERROR_CEILING: u32 = 198;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

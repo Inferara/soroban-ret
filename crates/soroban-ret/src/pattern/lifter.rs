@@ -11405,7 +11405,7 @@ impl<'a> LiftContext<'a> {
                     block_type,
                 } => {
                     // Pop condition from stack
-                    let cond_val = self.stack.pop().unwrap_or(StackVal::Unknown);
+                    let mut cond_val = self.stack.pop().unwrap_or(StackVal::Unknown);
                     let literal_cond = LITERAL_COND_IFS
                         .with(|t| t.borrow().contains(&(then_body.as_ptr() as usize)));
 
@@ -11489,11 +11489,24 @@ impl<'a> LiftContext<'a> {
                         continue;
                     }
 
-                    let condition = stack_val_to_expr(
+                    let mut condition = stack_val_to_expr(
                         &cond_val,
                         self.params,
                         self.registry,
                         Some(&self.frame_slots.borrow()),
+                    );
+                    // `if c { ..; 1 } else { 0 }` stored straight to memory
+                    // is `c` as an integer: an `Option`'s discriminant written
+                    // after a `has` read. A host-call condition is bound once
+                    // here, so the value read later is the test that chose
+                    // the arm, not a re-evaluation after a write.
+                    let flag_binding = self.bind_flag_if_condition(
+                        blocks.get(i + 1),
+                        block_type,
+                        then_body,
+                        else_body,
+                        &mut cond_val,
+                        &mut condition,
                     );
 
                     let pre_locals = self.locals.clone();
@@ -11870,6 +11883,16 @@ impl<'a> LiftContext<'a> {
                         // is unknown, never missing.
                         let joined = match (arm_value(&then_ctx.stack), arm_value(&else_ctx.stack))
                         {
+                            (
+                                Some(StackVal::I32(1) | StackVal::I64(1)),
+                                Some(StackVal::I32(0) | StackVal::I64(0)),
+                            ) if !then_terminates
+                                && !else_terminates
+                                && let Some(var_idx) = flag_binding =>
+                            {
+                                cov_mark::hit!(flag_if_result_is_its_condition);
+                                Some(StackVal::LetBinding(var_idx))
+                            }
                             (Some(t), Some(e)) if !then_terminates && !else_terminates => {
                                 match constant_symbol_arm(&cond_val, &t, &e)
                                     .filter(|_| literal_cond)
@@ -12640,6 +12663,51 @@ impl<'a> LiftContext<'a> {
     /// Purity is required so the joined expression can be re-read at the
     /// consumer without duplicating a side effect. Anything else → `None`, and
     /// the caller pushes nothing (byte-identical to the pre-join behavior).
+    /// Binds the condition of `if (result T) c { ..; 1 } else { 0 }`, whose
+    /// result `next` stores, to a fresh `let` and returns its index, when `c`
+    /// is a boolean expression with a host call in it (a `has` read). The
+    /// condition becomes the binding, and the `if`'s result joins to it.
+    #[inline(never)]
+    fn bind_flag_if_condition(
+        &mut self,
+        next: Option<&super::structurize::StructuredBlock>,
+        block_type: &crate::wasm::ir::BlockType,
+        then_body: &[super::structurize::StructuredBlock],
+        else_body: &[super::structurize::StructuredBlock],
+        cond_val: &mut StackVal,
+        condition: &mut SorobanExpr,
+    ) -> Option<u32> {
+        use super::structurize::StructuredBlock as B;
+        use crate::wasm::ir::WasmInstr as W;
+        if !matches!(next, Some(B::Instruction(W::I64Store(_) | W::I32Store(_))))
+            || !matches!(block_type, crate::wasm::ir::BlockType::Value(_))
+            || !matches!(
+                then_body.last(),
+                Some(B::Instruction(W::I32Const(1) | W::I64Const(1)))
+            )
+            || !matches!(else_body, [B::Instruction(W::I32Const(0) | W::I64Const(0))])
+            || stack_val_contains_unknown(cond_val)
+            || is_entry_condition(cond_val)
+            || !crate::ir::optimizer::is_bool_typed(condition)
+        {
+            return None;
+        }
+        let var_idx = {
+            let mut ctr = self.next_frame_id.borrow_mut();
+            *ctr += 1;
+            PROTO_BINDING_BASE + *ctr
+        };
+        cov_mark::hit!(flag_if_condition_bound);
+        let value = std::mem::replace(condition, SorobanExpr::Local(var_idx));
+        self.stmts.push(SorobanStmt::Let {
+            name: format!("var_{var_idx}"),
+            mutable: false,
+            value,
+        });
+        *cond_val = StackVal::LetBinding(var_idx);
+        Some(var_idx)
+    }
+
     fn join_if_result_values(&self, tv: &StackVal, ev: &StackVal) -> Option<StackVal> {
         if tv == ev && stack_val_is_pure(tv) {
             return Some(tv.clone());

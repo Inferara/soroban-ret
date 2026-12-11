@@ -2610,7 +2610,8 @@ fn a_try_call_status_test_is_is_err() {
 /// still leaves one value on the stack. Nothing was pushed, so the store of
 /// the result read the operand below it: fxdao's deposit getter stored its
 /// found flag where the caller then read the pool's `asset`, and
-/// `deposit`'s `DepositAlreadyExists` guard tested `pool.asset`.
+/// `deposit`'s `DepositAlreadyExists` guard tested `pool.asset`. The flag is
+/// the getter's `has` read (issue #66), bound once and tested.
 #[test]
 fn an_unjoined_if_value_keeps_the_stack_aligned() {
     let wasm = include_bytes!(
@@ -2621,7 +2622,9 @@ fn an_unjoined_if_value_keeps_the_stack_aligned() {
         &src,
         "pub fn deposit",
         &[
-            "if todo!(\"unknown value\") {\n            panic_with_error!(&env, ContractErrors::DepositAlreadyExists);",
+            "let exists = env",
+            ".has(&DepositsStorageKeys::Deposit((",
+            "if exists {\n            panic_with_error!(&env, ContractErrors::DepositAlreadyExists);",
         ],
     );
     assert!(
@@ -3788,6 +3791,23 @@ fn unencoded_wrapper_constant_stays_an_integer() {
             .collect::<String>()
             .contains(".set(&DataKey::TotalShares,&0)"),
         "{source}"
+    );
+}
+
+#[test]
+fn soroban_domains_init_fails_when_its_core_data_exists() {
+    // Issue #66: `get_core_data` returns `Option<CoreData>`, writing its
+    // discriminant as `if has { ..; 1 } else { 0 }`. `init` fails with
+    // `AlreadyStarted` when it is `Some`: the test is the `has` read.
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/soroban-domains-CATRNPHY.wasm");
+    let src = squashed(&decompile(wasm).expect("decompilation failed"));
+    assert_in_fn(
+        &src,
+        "pub fn init(",
+        &[
+            "let exists = env.storage().instance().has(&CoreDataKeys::CoreData);",
+            "if exists { panic_with_error!(&env, ContractErrors::AlreadyStarted); }",
+        ],
     );
 }
 

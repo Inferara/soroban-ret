@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — an `Option`'s discriminant written after a `has` read is that read (issue #66)
+
+- A getter returning `Option<T>` writes its discriminant as
+  `if has(k) { ..decode..; 1 } else { 0 }`, stored straight to memory. The
+  lift left that value unknown, so the caller's tests of it were
+  `if todo!() { .. }`. The `has` read is now bound once
+  (`let exists = env.storage()..has(&k);`), the `if` tests the binding, and
+  the stored discriminant is the binding. Only an `if` whose arms are the
+  constants `1` and `0`, whose result is stored next, and whose condition
+  is a boolean with a host call in it.
+- A binding of a `bool` that nothing reassigns, compared to `0` or `1`, is
+  the binding: `exists == 0` → `!exists`.
+
+soroban-domains' `init` fails with `AlreadyStarted` when `exists`;
+fxdao-llp's `deposit` fails with `DepositAlreadyExists` when `exists`;
+blend-emitter and aqua-amm test the `has` they read. Restoration
+86.9 → 87.0. Corpus errors 196 → 198: reflector's `prices` (×2) now shows
+the value of an inlined getter's leaked `return`, a pre-existing lift error
+that an unknown value hid.
+
 ### Fixed — a keyed `u128` read that fails with a contract error is the read (issue #66)
 
 - aqua's reserve and fee reads go through a helper that runs the key

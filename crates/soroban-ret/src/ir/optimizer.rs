@@ -5394,6 +5394,87 @@ fn is_identity_val_convert(inner: &SorobanExpr, target_type: &str) -> bool {
     )
 }
 
+/// `var == 0` → `!var` and `var == 1` → `var` (and the `!=` forms) for a
+/// binding `let var = <bool>;` that nothing reassigns: the lift reads a flag
+/// it bound as the integer the wasm stored (issue #66: an `Option`'s
+/// discriminant written as `if has { 1 } else { 0 }`).
+pub fn fold_bool_binding_compares(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    use std::collections::HashSet;
+    fn collect(stmts: &[SorobanStmt], bools: &mut HashSet<String>, assigned: &mut HashSet<String>) {
+        for stmt in stmts {
+            match stmt {
+                SorobanStmt::Let {
+                    name,
+                    mutable,
+                    value,
+                } => {
+                    if !*mutable && is_bool_typed(value) {
+                        bools.insert(name.clone());
+                    } else {
+                        assigned.insert(name.clone());
+                    }
+                }
+                SorobanStmt::Assign { target, .. } => {
+                    assigned.insert(target.clone());
+                }
+                SorobanStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    collect(then_body, bools, assigned);
+                    collect(else_body, bools, assigned);
+                }
+                SorobanStmt::Match { arms, .. } => {
+                    for arm in arms {
+                        collect(&arm.body, bools, assigned);
+                    }
+                }
+                SorobanStmt::Loop { body } | SorobanStmt::Block(body) => {
+                    collect(body, bools, assigned);
+                }
+                SorobanStmt::For { var, body, .. } => {
+                    assigned.insert(var.clone());
+                    collect(body, bools, assigned);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut bools = HashSet::new();
+    let mut assigned = HashSet::new();
+    collect(&stmts, &mut bools, &mut assigned);
+    let flags: HashSet<u32> = bools
+        .difference(&assigned)
+        .filter_map(|n| n.strip_prefix("var_")?.parse().ok())
+        .collect();
+    if flags.is_empty() {
+        return stmts;
+    }
+    fn rewrite(e: SorobanExpr, flags: &HashSet<u32>) -> SorobanExpr {
+        let e = super::correctness::map_subexprs(e, &|x| rewrite(x, flags));
+        let flag = |x: &SorobanExpr| matches!(x, SorobanExpr::Local(n) if flags.contains(n));
+        match e {
+            SorobanExpr::Eq(a, b) if flag(&a) && (is_zero_expr(&b) || is_one_expr(&b)) => {
+                if is_one_expr(&b) {
+                    *a
+                } else {
+                    SorobanExpr::Not(a)
+                }
+            }
+            SorobanExpr::Ne(a, b) if flag(&a) && (is_zero_expr(&b) || is_one_expr(&b)) => {
+                if is_zero_expr(&b) {
+                    *a
+                } else {
+                    SorobanExpr::Not(a)
+                }
+            }
+            other => other,
+        }
+    }
+    super::correctness::map_exprs_in_stmts(stmts, &|e| rewrite(e, &flags))
+}
+
 /// Returns true for expressions known to produce a boolean value at the SDK level,
 /// even though WASM represents them as integers.
 pub(crate) fn is_bool_typed(e: &SorobanExpr) -> bool {
@@ -9184,6 +9265,61 @@ mod tests {
     /// `let v = q.current + 1; let v = Quota { current: v, .. }; set(k, v)`:
     /// the second `let` reads the first. Where the first is dropped as dead,
     /// that read is a hole (issue #80, fxdao-oracle's quota increment).
+    #[test]
+    fn a_bool_binding_compared_to_an_integer_is_the_binding() {
+        // Issue #66: `let var = has(k); ..; if var == 0 { panic!() }`.
+        let has = || SorobanExpr::StorageHas {
+            storage_type: StorageType::Instance,
+            key: Box::new(SorobanExpr::SymbolLiteral("CoreData".to_string())),
+        };
+        let guard = |cond: SorobanExpr| SorobanStmt::If {
+            condition: cond,
+            then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+            else_body: vec![],
+        };
+        let flag = || Box::new(SorobanExpr::Local(7));
+        let stmts = vec![
+            SorobanStmt::Let {
+                name: "var_7".to_string(),
+                mutable: false,
+                value: has(),
+            },
+            guard(SorobanExpr::Eq(
+                flag(),
+                Box::new(SorobanExpr::I32Literal(0)),
+            )),
+            guard(SorobanExpr::Ne(
+                flag(),
+                Box::new(SorobanExpr::I64Literal(0)),
+            )),
+        ];
+        let out = fold_bool_binding_compares(stmts.clone());
+        let conds: Vec<_> = out
+            .iter()
+            .filter_map(|s| match s {
+                SorobanStmt::If { condition, .. } => Some(condition.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(matches!(&conds[0], SorobanExpr::Not(a) if matches!(**a, SorobanExpr::Local(7))));
+        assert!(matches!(&conds[1], SorobanExpr::Local(7)));
+
+        // A binding that is reassigned is no longer known to be the flag.
+        let mut reassigned = stmts;
+        reassigned.push(SorobanStmt::Assign {
+            target: "var_7".to_string(),
+            value: SorobanExpr::I32Literal(3),
+        });
+        let out = fold_bool_binding_compares(reassigned);
+        assert!(matches!(
+            &out[1],
+            SorobanStmt::If {
+                condition: SorobanExpr::Eq(..),
+                ..
+            }
+        ));
+    }
+
     #[test]
     fn a_let_read_by_the_let_that_shadows_it_is_a_hole() {
         cov_mark::check!(redefining_let_read_of_dead_binding_holed);

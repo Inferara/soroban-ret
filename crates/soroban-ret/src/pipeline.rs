@@ -228,6 +228,11 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         // the operand is still the lifter's `ValTag(Param(_))` (before naming).
         func.body = fold_tautological_tag_guards(std::mem::take(&mut func.body), &func.params);
 
+        // A flag bound once to a `bool` and read back as the integer the wasm
+        // stored (`exists == 0`) is the flag itself (`!exists`).
+        func.body =
+            crate::ir::optimizer::fold_bool_binding_compares(std::mem::take(&mut func.body));
+
         // Type-impossible `<non-Copy-handle param> ==/!= <int>` comparisons (e.g.
         // `if from != 0 { panic!() }` for an `Address` param) are a lifter collapse
         // of an inlined validity/tag assertion — husk to an honest hole (E0308).
