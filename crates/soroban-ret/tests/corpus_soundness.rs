@@ -808,7 +808,12 @@ use std::process::Command;
 /// keep proven tests, −10). blend-emitter 9 → 6: its `balance` reads
 /// compared two untyped `Val`s rendered twice each; they are one
 /// `invoke_contract::<i128>` each now.
-const ERROR_CEILING: u32 = 195;
+/// → 192 (issue #80: a field read off an empty collection is a hole, and a
+/// copy is not inlined past a `let` shadowing its source, −3). band 7 → 5:
+/// `extend_ttl(vec.instance_threshold, vec.instance_ttl)` read two fields off
+/// a `Vec::new`; lightecho 6 → 5: `var_8_2.asset_u32` read a field off an
+/// integer literal, now `prices_elem.asset_u32`.
+const ERROR_CEILING: u32 = 192;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a copy is not inlined past a `let` that shadows its source, and a field read off an empty collection is a hole (issue #80)
+
+- The optimizer inlined `let b = a;` into a later read of `b` even when a
+  `let a = …` in between rebound `a`, so the read named the new binding.
+  fxdao's `clone_pool` copies every field of the existing pool; once the
+  struct's slots were known, it stored the pool's `factor` as its
+  `deposits`. The copy is now kept when its source is shadowed before the
+  use, as it already was when the source was reassigned. On main this
+  restores lightecho's `prices_elem.asset_u32` where the walk read a field
+  off an integer literal.
+- A collection has no named fields, so a field read whose object is an
+  empty `Map::new`/`Vec::new` (or a local bound only to one) lost its object
+  and an empty constructor took its place. The read is now a hole. Band's
+  `extend_ttl(vec.instance_threshold, vec.instance_ttl)` becomes
+  `extend_ttl(todo!(), todo!())`.
+
+Corpus errors 195 → 192 (band 7 → 5, lightecho 6 → 5). Restoration: band
+82.1 → 81.7 (two more holes). Equivalence unchanged (0 divergences, 2929
+holes).
+
 ### Fixed — a parameter decoded to its declared type leaves no trap guard (issue #66)
 
 - A proven decode helper's status was kept unknown, so a trap on a failed
