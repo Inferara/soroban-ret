@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a lifted value two unbound locals both reach is bound to neither (issue #80)
+
+- `bind_unbound_locals` binds a local the walk read but never bound to the
+  standalone call just before its first read. It visited the locals in a
+  hash set's order, which changes from run to run, so when two locals reached
+  back to the same call the first one visited took it: blend's `flash_loan`,
+  with the stack-frame slots known, named either of an inlined helper's two
+  collections `self_addr` depending on the run. The locals are now visited in
+  index order, and a call two of them would claim is bound to neither — which
+  one holds its value can't be told.
+
+No output change on main (corpus and fixtures byte-identical): the shared
+claim first appears with the stack-frame change in progress for issue #66.
+
 ### Fixed — a parameter decoded to its declared type leaves no trap guard (issue #66)
 
 - A proven decode helper's status was kept unknown, so a trap on a failed

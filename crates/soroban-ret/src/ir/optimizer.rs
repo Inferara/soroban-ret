@@ -8966,16 +8966,52 @@ fn bind_unbound_locals(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
     let mut referenced: HashSet<u32> = HashSet::new();
     collect_local_refs_stmts(&stmts, &mut referenced);
 
-    // 3. Find unbound: referenced but not defined
-    let unbound: Vec<u32> = referenced.difference(&defined).copied().collect();
+    // 3. Find unbound: referenced but not defined. In index order: the
+    //    set's own order changes from run to run (issue #80).
+    let mut unbound: Vec<u32> = referenced.difference(&defined).copied().collect();
     if unbound.is_empty() {
         return stmts;
     }
+    unbound.sort_unstable();
 
     // 4. For each unbound local, scan backwards from the statement that
     //    references it to find a standalone Expr to bind.
     let mut stmts = stmts;
     let mut bound: HashSet<u32> = HashSet::new();
+
+    // A statement two unbound locals would both claim is neither's: which
+    // one holds its value can't be told, and either choice is a guess
+    // (blend's `flash_loan` named the contract's own address after an
+    // inlined helper's empty collections, whichever local came first).
+    let claim = |stmts: &[SorobanStmt], idx: u32| -> Option<usize> {
+        let ref_pos = stmts.iter().position(|s| stmt_refs_local(s, idx))?;
+        let i = ref_pos.checked_sub(1)?;
+        let mut i = i;
+        loop {
+            match &stmts[i] {
+                SorobanStmt::Expr(SorobanExpr::Panic | SorobanExpr::PanicWithError(_)) => {
+                    i = i.checked_sub(1)?;
+                }
+                SorobanStmt::Expr(_) => return Some(i),
+                _ => return None,
+            }
+        }
+    };
+    let mut claims: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
+    for &idx in &unbound {
+        if let Some(pos) = claim(&stmts, idx) {
+            *claims.entry(pos).or_default() += 1;
+        }
+    }
+    unbound.retain(|&idx| {
+        claim(&stmts, idx).is_none_or(|pos| {
+            let shared = claims.get(&pos).is_some_and(|&n| n > 1);
+            if shared {
+                cov_mark::hit!(unbound_locals_sharing_a_value_left_unbound);
+            }
+            !shared
+        })
+    });
 
     for &idx in &unbound {
         // Find the first statement that references Local(idx)
@@ -9758,6 +9794,43 @@ mod tests {
     }
 
     // ----- Let inlining -----
+
+    #[test]
+    fn unbound_locals_sharing_a_value_are_left_unbound() {
+        cov_mark::check!(unbound_locals_sharing_a_value_left_unbound);
+        let call = |o: u32, m: &str| {
+            SorobanStmt::Expr(SorobanExpr::MethodCall {
+                object: Box::new(SorobanExpr::Local(o)),
+                method: m.into(),
+                args: vec![],
+            })
+        };
+        let stmts = vec![
+            SorobanStmt::Expr(SorobanExpr::CurrentContractAddress),
+            SorobanStmt::Block(vec![call(2, "push_back"), call(1, "contains_key")]),
+        ];
+        let out = bind_unbound_locals(stmts);
+        assert!(
+            matches!(
+                out[0],
+                SorobanStmt::Expr(SorobanExpr::CurrentContractAddress)
+            ),
+            "neither local may claim the call: {out:?}"
+        );
+    }
+
+    #[test]
+    fn a_lone_unbound_local_binds_the_value_before_it() {
+        let stmts = vec![
+            SorobanStmt::Expr(SorobanExpr::CurrentContractAddress),
+            SorobanStmt::Return(Some(SorobanExpr::Local(4))),
+        ];
+        let out = bind_unbound_locals(stmts);
+        assert!(
+            matches!(&out[0], SorobanStmt::Let { name, .. } if name == "var_4"),
+            "{out:?}"
+        );
+    }
 
     #[test]
     fn single_use_inline() {
