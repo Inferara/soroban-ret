@@ -11396,7 +11396,7 @@ impl<'a> LiftContext<'a> {
                         continue;
                     }
 
-                    let condition = stack_val_to_expr(
+                    let mut condition = stack_val_to_expr(
                         &cond_val,
                         self.params,
                         self.registry,
@@ -11747,7 +11747,8 @@ impl<'a> LiftContext<'a> {
                     // consumer keeps seeing what it saw today), so this is additive.
                     if *DBG_JOIN && matches!(block_type, crate::wasm::ir::BlockType::Value(_)) {
                         eprintln!(
-                            "[DBG_JOIN] value-if: tt={} et={} parent_len={} then_len={} else_len={} tv={:?} ev={:?}",
+                            "[DBG_JOIN] value-if: cond={:?} tt={} et={} parent_len={} then_len={} else_len={} tv={:?} ev={:?}",
+                            cond_val,
                             then_terminates,
                             else_terminates,
                             self.stack.len(),
@@ -11775,21 +11776,29 @@ impl<'a> LiftContext<'a> {
                         // result type) cannot tell a trap its lift left in an
                         // arm from a real one, so a value with a trapping arm
                         // is unknown, never missing.
-                        let joined = match (arm_value(&then_ctx.stack), arm_value(&else_ctx.stack))
-                        {
-                            (Some(t), Some(e)) if !then_terminates && !else_terminates => {
-                                match constant_symbol_arm(&cond_val, &t, &e)
-                                    .filter(|_| literal_cond)
-                                {
-                                    Some(v) => {
-                                        cov_mark::hit!(constant_if_result_takes_arm);
-                                        Some(v)
+                        let mut joined =
+                            match (arm_value(&then_ctx.stack), arm_value(&else_ctx.stack)) {
+                                (Some(t), Some(e)) if !then_terminates && !else_terminates => {
+                                    match constant_symbol_arm(&cond_val, &t, &e)
+                                        .filter(|_| literal_cond)
+                                    {
+                                        Some(v) => {
+                                            cov_mark::hit!(constant_if_result_takes_arm);
+                                            Some(v)
+                                        }
+                                        None => self.join_if_result_values(&t, &e),
                                     }
-                                    None => self.join_if_result_values(&t, &e),
                                 }
-                            }
-                            _ => None,
-                        };
+                                _ => None,
+                            };
+                        if joined.is_none()
+                            && !then_terminates
+                            && !else_terminates
+                            && let (Some(t), Some(e)) =
+                                (arm_value(&then_ctx.stack), arm_value(&else_ctx.stack))
+                        {
+                            joined = self.join_bool_if_result(&cond_val, &mut condition, &t, &e);
+                        }
                         if let Some(joined) = joined {
                             cov_mark::hit!(if_result_value_joined);
                             self.stack.push(joined);
@@ -12547,6 +12556,50 @@ impl<'a> LiftContext<'a> {
     /// Purity is required so the joined expression can be re-read at the
     /// consumer without duplicating a side effect. Anything else → `None`, and
     /// the caller pushes nothing (byte-identical to the pre-join behavior).
+    /// A value `if` whose arms leave `1` and `0` (or `0` and `1`) yields its
+    /// condition's truth: wasm takes the `then` arm exactly when the
+    /// condition is non-zero (issue #66: soroban-domains' `CoreData` getter
+    /// stores `if has(k) { ..; 1 } else { 0 }` as its `Option` tag, and
+    /// every caller traps on `None`). The condition, a `bool`, is bound
+    /// once here and the `if` tests the binding: a later read of the result
+    /// must not read the host again after a write. Out of line: the
+    /// recursive `lift_structured` frame has no room to spare.
+    #[inline(never)]
+    fn join_bool_if_result(
+        &mut self,
+        cond_val: &StackVal,
+        condition: &mut SorobanExpr,
+        t: &StackVal,
+        e: &StackVal,
+    ) -> Option<StackVal> {
+        let positive = match (stack_val_int_const(t)?, stack_val_int_const(e)?) {
+            (1, 0) => true,
+            (0, 1) => false,
+            _ => return None,
+        };
+        if stack_val_contains_unknown(cond_val) || !crate::ir::optimizer::is_bool_typed(condition) {
+            return None;
+        }
+        let var_idx = {
+            let mut ctr = self.next_frame_id.borrow_mut();
+            *ctr += 1;
+            PROTO_BINDING_BASE + *ctr
+        };
+        self.stmts.push(SorobanStmt::Let {
+            name: format!("var_{var_idx}"),
+            mutable: false,
+            value: std::mem::replace(condition, SorobanExpr::Local(var_idx)),
+        });
+        BOOL_JOIN_BINDINGS.with(|t| t.borrow_mut().insert(var_idx));
+        let test = StackVal::LetBinding(var_idx);
+        cov_mark::hit!(bool_if_result_joined);
+        Some(if positive {
+            test
+        } else {
+            StackVal::Eqz(Box::new(test))
+        })
+    }
+
     fn join_if_result_values(&self, tv: &StackVal, ev: &StackVal) -> Option<StackVal> {
         if tv == ev && stack_val_is_pure(tv) {
             return Some(tv.clone());
@@ -15854,6 +15907,7 @@ fn lift_function_body_once(
     STRUCT_OPTION_BINDINGS.with(|m| m.borrow_mut().clear());
     ARM_STACK_RETURNS.with(|m| m.borrow_mut().clear());
     TYPED_DECODE_CALLS.with(|t| t.borrow_mut().clear());
+    BOOL_JOIN_BINDINGS.with(|t| t.borrow_mut().clear());
     // Initialize locals: WASM params first, then declared locals
     let mut locals: Vec<StackVal> = Vec::new();
     for i in 0..num_wasm_params {
@@ -15970,6 +16024,9 @@ fn lift_function_body_once(
     // walk of the original shape below records its own, and only the kept
     // body's count against its `return`s (`arm_stack_returns_only`).
     let structured_arm_returns = ARM_STACK_RETURNS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+    // Each walk numbers its bindings from zero: its `bool` bindings are its
+    // own, like its arm returns.
+    let structured_bools = BOOL_JOIN_BINDINGS.with(|m| std::mem::take(&mut *m.borrow_mut()));
     // The rewrite is an exact control-flow transformation, so it can only
     // ADD paths the sequential walk flattened away — never lose an effect.
     // Where the lift of the rewritten body loses one anyway (the lifter's
@@ -15990,6 +16047,7 @@ fn lift_function_body_once(
         plain.at_body_top = true;
         plain.lift_structured(&unrewritten);
         let plain_arm_returns = ARM_STACK_RETURNS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+        let plain_bools = BOOL_JOIN_BINDINGS.with(|m| std::mem::take(&mut *m.borrow_mut()));
         let (kept, lost) = (effect_census(&ctx.stmts), effect_census(&plain.stmts));
         // A terminator with statements after it is cut there by dead-code
         // removal: an inlined helper's stray `panic!` that the guard
@@ -16013,11 +16071,14 @@ fn lift_function_body_once(
             ctx = plain;
             restructured = false;
             ARM_STACK_RETURNS.with(|m| *m.borrow_mut() = plain_arm_returns);
+            BOOL_JOIN_BINDINGS.with(|m| *m.borrow_mut() = plain_bools);
         } else {
             ARM_STACK_RETURNS.with(|m| *m.borrow_mut() = structured_arm_returns);
+            BOOL_JOIN_BINDINGS.with(|m| *m.borrow_mut() = structured_bools);
         }
     } else {
         ARM_STACK_RETURNS.with(|m| *m.borrow_mut() = structured_arm_returns);
+        BOOL_JOIN_BINDINGS.with(|m| *m.borrow_mut() = structured_bools);
     }
 
     // An inlined helper's `return` is spliced in as a bare `return`. Where
@@ -16242,6 +16303,9 @@ fn lift_function_body_once(
             }
         }
     }
+
+    // After the implicit return, which can return a joined flag.
+    return_joined_flags_as_numbers(&mut ctx.stmts, return_type);
 
     // A cross-contract call that its consumers rendered again is read through
     // a binding (issue #80). After the implicit return, which can be one of
@@ -16986,6 +17050,10 @@ fn lift_inline_call_in(
             result
         }
     };
+
+    if func_type.results.len() == 1 {
+        join_guarded_tail_return(&mut ctx.stmts, &ctx.next_frame_id, &mut return_expr);
+    }
 
     // Fallback: extract return value from inside a Loop body.
     // Inlined symbol-construction functions use a loop to build a value
@@ -19942,6 +20010,12 @@ thread_local! {
     /// typed as `invoke_contract::<T>`: the trap on a failed decode that
     /// follows each is the SDK's own, inside the typed call.
     static TYPED_DECODE_CALLS: RefCell<std::collections::HashSet<usize>> =
+        RefCell::new(std::collections::HashSet::new());
+    /// Bindings of a `bool` condition made by the value-`if` join whose arms
+    /// leave `1` and `0` (see `LiftContext::lift_structured`): each holds the
+    /// condition's truth, so a test of it against `0` or `1` is the binding
+    /// or its negation.
+    static BOOL_JOIN_BINDINGS: RefCell<std::collections::HashSet<u32>> =
         RefCell::new(std::collections::HashSet::new());
     /// The `Option<S>` bindings
     /// [`LiftContext::try_lower_enum_indexed_struct_read`] made in the
@@ -24055,6 +24129,104 @@ fn run_u128_helper(module: &WasmModule, func_idx: u32, x: u128) -> Option<u128> 
     Some(limb(0)? | (limb(8)? << 64))
 }
 
+/// The exact compiled shape of compiler-rt's `__muloti4` (signed 128-bit
+/// multiply that reports overflow through its sixth argument) and the
+/// helper it calls, as the Blend, Comet and Soroswap builds carry it.
+const COMPILER_RT_MULOTI4_SHAPE: &str = include_str!("known_shapes/compiler_rt_muloti4.txt");
+
+/// Operands [`is_proven_muloti4`] runs the helper on: zero, units, the
+/// 64-bit limb boundaries, and the extremes, so every pair crosses the
+/// overflow edge from both sides.
+const MULOTI4_PROOF_OPERANDS: [i128; 14] = [
+    0,
+    1,
+    -1,
+    2,
+    -2,
+    i64::MAX as i128,
+    i64::MIN as i128,
+    1 << 63,
+    1 << 64,
+    -(1 << 64),
+    1 << 100,
+    -(1 << 100),
+    i128::MAX,
+    i128::MIN,
+];
+
+thread_local! {
+    /// The outcome of [`is_proven_muloti4`]'s runs of
+    /// [`COMPILER_RT_MULOTI4_SHAPE`], once they read no static data: the
+    /// runs then depend on the helper's code alone, which the shape fixes,
+    /// so every module carrying it gets the same outcome (PR #179 review).
+    static MULOTI4_RUNS_AGREE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether `func_idx` is compiler-rt's `__muloti4` (issue #66): its code is
+/// [`COMPILER_RT_MULOTI4_SHAPE`] exactly, and run on every pair of
+/// [`MULOTI4_PROOF_OPERANDS`] it writes `a.wrapping_mul(b)` to its result
+/// and `a.checked_mul(b).is_none()` to its flag. Identical code is the
+/// proof; the run checks the reading of it. Its flag is then exactly the
+/// product's overflow, however the helper computes the store (comet writes
+/// it from a value-`if`, not the window `detect_i128_intrinsic` reads).
+fn is_proven_muloti4(module: &WasmModule, func_idx: u32) -> bool {
+    if helper_closure_shape(module, func_idx) != Some(COMPILER_RT_MULOTI4_SHAPE.replace('\r', "")) {
+        return false;
+    }
+    if let Some(agree) = MULOTI4_RUNS_AGREE.get() {
+        return agree;
+    }
+    // Whether some run read the module's data section, which the shape
+    // does not fix.
+    let mut read_static = false;
+    let mut run = |a: i128, b: i128| -> Option<(i128, i32)> {
+        const OUT: i32 = 16;
+        const FLAG: i32 = 48;
+        let mut ev = DkEval {
+            module,
+            mem: HashMap::new(),
+            sp: DkVal::StackPtr(0),
+            steps: 0,
+            gap_zero: None,
+            limits: DkLimits::PROOF,
+            proto: None,
+            static_reads: Vec::new(),
+            unlisted_static: false,
+        };
+        let args = vec![
+            DkVal::StackPtr(OUT),
+            DkVal::I64(a as u64 as i64),
+            DkVal::I64((a >> 64) as u64 as i64),
+            DkVal::I64(b as u64 as i64),
+            DkVal::I64((b >> 64) as u64 as i64),
+            DkVal::StackPtr(FLAG),
+        ];
+        let ran = ev.eval_call(func_idx, args, 0);
+        read_static |= !ev.static_reads.is_empty() || ev.unlisted_static;
+        ran?;
+        let limb = |off: i32| match ev.mem.get(&(OUT + off)) {
+            Some((DkVal::I64(v), 8)) => Some(*v as u64 as u128),
+            _ => None,
+        };
+        let product = (limb(0)? | (limb(8)? << 64)) as i128;
+        let flag = match ev.mem.get(&FLAG) {
+            Some((DkVal::I32(v), 4)) => *v,
+            _ => return None,
+        };
+        Some((product, flag))
+    };
+    let agree = MULOTI4_PROOF_OPERANDS.iter().all(|&a| {
+        MULOTI4_PROOF_OPERANDS
+            .iter()
+            .all(|&b| run(a, b) == Some((a.wrapping_mul(b), a.checked_mul(b).is_none() as i32)))
+    });
+    if !read_static {
+        MULOTI4_RUNS_AGREE.set(Some(agree));
+    }
+    agree
+}
+
 fn detect_i128_intrinsic(module: &WasmModule, func_idx: u32) -> Option<I128Intrinsic> {
     detect_i128_intrinsic_inner(module, func_idx, 0)
 }
@@ -24090,7 +24262,9 @@ fn detect_i128_intrinsic_inner(
         b_hi: 4,
         res_lo_off,
         res_hi_off,
-        overflow_flag_arg: (op == I128Op::Mul && flag_store).then_some(5),
+        overflow_flag_arg: (op == I128Op::Mul
+            && (flag_store || is_proven_muloti4(module, func_idx)))
+        .then_some(5),
     };
 
     // Leaf unsigned multiply: schoolbook 32-bit limb products, two stores, no calls.
@@ -36554,6 +36728,23 @@ fn stack_val_to_expr_inner(
         {
             bool_param_compare(a, *op, b, params).unwrap_or(SorobanExpr::UnknownVal)
         }
+        // A test of a joined `bool` binding against `0` or `1`.
+        StackVal::Eqz(a) if bool_join_binding(a).is_some() => SorobanExpr::Not(Box::new(
+            SorobanExpr::Local(bool_join_binding(a).unwrap_or(0)),
+        )),
+        StackVal::Compare(a, op @ (CmpOp::Eq | CmpOp::Ne), b)
+            if let Some((id, k)) = bool_join_binding(a)
+                .zip(stack_val_int_const(b))
+                .or_else(|| bool_join_binding(b).zip(stack_val_int_const(a)))
+                && (k == 0 || k == 1) =>
+        {
+            let local = SorobanExpr::Local(id);
+            if (k == 1) == (*op == CmpOp::Eq) {
+                local
+            } else {
+                SorobanExpr::Not(Box::new(local))
+            }
+        }
         StackVal::Eqz(a) if is_bool_param(a, params) => SorobanExpr::Not(Box::new(
             stack_val_to_expr_inner(a, params, registry, frame_slots, visiting),
         )),
@@ -36905,7 +37096,93 @@ fn stack_val_to_arith_expr_inner(
                 stack_val_to_arith_expr_inner(else_val, params, registry, frame_slots, visiting);
             select_expr(cond_e, then_e, else_e, params)
         }
+        // A joined `bool` binding read as the integer it was in wasm: `1` or
+        // `0`, the literals unsuffixed so they take the other operand's type
+        // (PR #182 review: `(if a < 5 { 1 } else { 0 }) * 2`).
+        // An inlined helper's returned flag reaches its caller as the
+        // binding wrapped as the call's result (PR #179 review).
+        StackVal::LetBinding(_) | StackVal::HostCallResult(_)
+            if let Some(id) = bool_join_binding(val) =>
+        {
+            bool_binding_as_int(SorobanExpr::Local(id))
+        }
+        StackVal::Eqz(a) if let Some(id) = bool_join_binding(a) => {
+            bool_binding_as_int(SorobanExpr::Not(Box::new(SorobanExpr::Local(id))))
+        }
         _ => stack_val_to_expr_inner(val, params, registry, frame_slots, visiting),
+    }
+}
+
+/// A function returning an integer that returns a joined flag returns the
+/// integer it was in wasm, `1` or `0` (PR #179 review): the flag is a `bool`
+/// binding, which a `u64` function cannot return as it is. Each `return` of
+/// one (or of its negation), and a final bare value, becomes `if f { 1 } else
+/// { 0 }`.
+#[inline(never)]
+fn return_joined_flags_as_numbers(stmts: &mut [SorobanStmt], return_type: &Option<ScSpecTypeDef>) {
+    fn integer(t: &ScSpecTypeDef) -> bool {
+        match t {
+            ScSpecTypeDef::U32
+            | ScSpecTypeDef::I32
+            | ScSpecTypeDef::U64
+            | ScSpecTypeDef::I64
+            | ScSpecTypeDef::U128
+            | ScSpecTypeDef::I128 => true,
+            ScSpecTypeDef::Result(r) => integer(&r.ok_type),
+            _ => false,
+        }
+    }
+    fn flag(e: &SorobanExpr) -> bool {
+        match e {
+            SorobanExpr::Local(id) => BOOL_JOIN_BINDINGS.with(|t| t.borrow().contains(id)),
+            SorobanExpr::Not(inner) => flag(inner),
+            _ => false,
+        }
+    }
+    fn walk(stmts: &mut [SorobanStmt]) {
+        for s in stmts {
+            match s {
+                SorobanStmt::Return(Some(e)) if flag(e) => {
+                    *e = bool_binding_as_int(e.clone());
+                }
+                SorobanStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    walk(then_body);
+                    walk(else_body);
+                }
+                SorobanStmt::Loop { body }
+                | SorobanStmt::For { body, .. }
+                | SorobanStmt::Block(body) => walk(body),
+                SorobanStmt::Match { arms, .. } => {
+                    for a in arms {
+                        walk(&mut a.body);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if !return_type.as_ref().is_some_and(integer) {
+        return;
+    }
+    walk(stmts);
+    if let Some(SorobanStmt::Expr(e)) = stmts.last_mut()
+        && flag(e)
+    {
+        *e = bool_binding_as_int(e.clone());
+    }
+}
+
+/// `if b { 1 } else { 0 }`.
+fn bool_binding_as_int(b: SorobanExpr) -> SorobanExpr {
+    cov_mark::hit!(bool_join_binding_read_as_int);
+    SorobanExpr::Select {
+        cond: Box::new(b),
+        then_val: Box::new(SorobanExpr::I32Literal(1)),
+        else_val: Box::new(SorobanExpr::I32Literal(0)),
     }
 }
 
@@ -36937,7 +37214,101 @@ fn bool_param_compare(
     })
 }
 
+/// A guarded early return as the helper's last statement,
+/// `if c { return v } <fall-through value r>`: the helper's value is
+/// `if c { v } else { r }`. Left nested, the `return` would be spliced
+/// into the caller as the caller's own (issue #66: reflector's
+/// `obtain_record_timestamp` inside `prices`). The value is bound where
+/// the `return` was, so `c` and `v` are read there. With `c` or `v` a
+/// hole the value is unknown.
+/// Out of line: the recursive lift frame has no room to spare.
+#[inline(never)]
+fn join_guarded_tail_return(
+    stmts: &mut Vec<SorobanStmt>,
+    next_frame_id: &RefCell<u32>,
+    return_expr: &mut Option<SorobanExpr>,
+) {
+    if let Some(SorobanStmt::If {
+        then_body,
+        else_body,
+        ..
+    }) = stmts.last()
+        && else_body.is_empty()
+        && matches!(then_body.as_slice(), [SorobanStmt::Return(Some(_))])
+        && let Some(SorobanStmt::If {
+            condition,
+            mut then_body,
+            ..
+        }) = stmts.pop()
+        && let Some(SorobanStmt::Return(Some(v))) = then_body.pop()
+    {
+        let fall_through = return_expr.take();
+        if expr_contains_unknown(&condition) || expr_contains_unknown(&v) {
+            // Kept as the lift had it before `v` could be read: `return` of
+            // a hole. Joined under a hole condition, `v` would be claimed
+            // as a value the caller returns (reflector's `prices`
+            // returning its timestamp).
+            cov_mark::hit!(inline_guarded_tail_return_unknown);
+            let v = if expr_contains_unknown(&condition) {
+                SorobanExpr::UnknownVal
+            } else {
+                v
+            };
+            stmts.push(SorobanStmt::If {
+                condition,
+                then_body: vec![SorobanStmt::Return(Some(v))],
+                else_body: Vec::new(),
+            });
+            *return_expr = fall_through;
+        } else {
+            cov_mark::hit!(inline_guarded_tail_return_joined);
+            let var_idx = {
+                let mut ctr = next_frame_id.borrow_mut();
+                *ctr += 1;
+                PROTO_BINDING_BASE + *ctr
+            };
+            stmts.push(SorobanStmt::Let {
+                name: format!("var_{var_idx}"),
+                mutable: false,
+                value: SorobanExpr::Select {
+                    cond: Box::new(condition),
+                    then_val: Box::new(v),
+                    else_val: Box::new(fall_through.unwrap_or(SorobanExpr::UnknownVal)),
+                },
+            });
+            *return_expr = Some(SorobanExpr::Local(var_idx));
+        }
+    }
+}
+
 /// A declared `bool` contract parameter.
+/// The binding id when `v` is a `bool` the value-`if` join bound (see
+/// `BOOL_JOIN_BINDINGS`).
+fn bool_join_binding(v: &StackVal) -> Option<u32> {
+    match v {
+        StackVal::LetBinding(id) if BOOL_JOIN_BINDINGS.with(|t| t.borrow().contains(id)) => {
+            Some(*id)
+        }
+        // An inlined helper's returned flag, as its caller holds it.
+        StackVal::HostCallResult(e) => match **e {
+            SorobanExpr::Local(id) if BOOL_JOIN_BINDINGS.with(|t| t.borrow().contains(&id)) => {
+                Some(id)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// An `i32` / `i64` constant's value.
+fn stack_val_int_const(v: &StackVal) -> Option<i64> {
+    match v {
+        StackVal::I32(c) => Some(i64::from(*c)),
+        StackVal::I64(c) => Some(*c),
+        _ => None,
+    }
+}
+
 fn is_bool_param(v: &StackVal, params: &[FnParam]) -> bool {
     let StackVal::Param(name) = v else {
         return false;
@@ -41578,6 +41949,26 @@ mod tests {
         let mut field_check = identity.clone();
         field_check[1] = W::I64Load(16);
         assert!(!run(&field_check));
+    }
+
+    /// comet's `__muloti4` (func 148) is the known compiler-rt build and
+    /// agrees with `checked_mul` on every proof pair; its `__multi3` helper
+    /// (func 147) is not it (issue #66).
+    #[test]
+    fn muloti4_is_proven_by_shape_and_run() {
+        let wasm =
+            include_bytes!("../../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm");
+        let m = WasmModule::parse(wasm).expect("module parses");
+        assert!(is_proven_muloti4(&m, 148));
+        // The runs read no static data, so their outcome is kept and a
+        // second helper of the same code is not run again.
+        assert_eq!(MULOTI4_RUNS_AGREE.get(), Some(true));
+        assert!(is_proven_muloti4(&m, 148));
+        assert!(!is_proven_muloti4(&m, 147));
+        assert_eq!(
+            detect_i128_intrinsic(&m, 148).and_then(|i| i.overflow_flag_arg),
+            Some(5)
+        );
     }
 
     /// Issue #66: the typed invoke wrappers of mainnet contracts test the
