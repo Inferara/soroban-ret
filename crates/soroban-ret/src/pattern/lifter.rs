@@ -4753,6 +4753,39 @@ impl<'a> LiftContext<'a> {
         }
     }
 
+    /// A call to a keyed 128-bit getter that fails with a contract error
+    /// (issue #66): the read, its limbs stored to the out pointer. `Some(true)`
+    /// when lowered. Out of line to keep the instruction lifter's frame small.
+    #[inline(never)]
+    fn try_lower_fallible_keyed_int128_getter(
+        &mut self,
+        target: u32,
+        args: &[StackVal],
+        num_results: usize,
+    ) -> Option<bool> {
+        if num_results != 0 {
+            return None;
+        }
+        let [out, StackVal::I32(index)] = args else {
+            return None;
+        };
+        if matches!(out, StackVal::FrameSlot(_, at) if at.term.is_some()) {
+            return None;
+        }
+        let getter =
+            detect_fallible_keyed_int128_getter(self.wasm_module, self.registry, target, *index)?;
+        // A static frame slot receives the value's limbs. An out pointer the
+        // walk cannot resolve to one (a stack-pointer expression, a bound
+        // local) is not resolved by the loads that read it back either, so
+        // they stay unknown.
+        let out = match out {
+            StackVal::FrameSlot(id, at) => Some((*id, at.base)),
+            _ => None,
+        };
+        self.push_fallible_keyed_int128_read(out, getter);
+        Some(true)
+    }
+
     /// A dynamic (loop-indexed) write `frame[base + coeff*i]` may land on any
     /// static slot whose offset is `>= base` and congruent to `base` modulo
     /// `coeff`. Since the analyzer doesn't know the loop bound, conservatively
@@ -6934,27 +6967,12 @@ impl<'a> LiftContext<'a> {
                             }
                             self.found_host_calls = true;
                             true
-                        } else if num_results == 0
-                            && let [out, StackVal::I32(index)] = args.as_slice()
-                            && !matches!(out, StackVal::FrameSlot(_, at) if at.term.is_some())
-                            && let Some(getter) = detect_fallible_keyed_int128_getter(
-                                self.wasm_module,
-                                self.registry,
-                                *target_idx,
-                                *index,
-                            )
-                        {
-                            // A static frame slot receives the value's limbs.
-                            // An out pointer the walk cannot resolve to one
-                            // (a stack-pointer expression, a bound local) is
-                            // not resolved by the loads that read it back
-                            // either, so they stay unknown.
-                            let out = match out {
-                                StackVal::FrameSlot(id, at) => Some((*id, at.base)),
-                                _ => None,
-                            };
-                            self.push_fallible_keyed_int128_read(out, getter);
-                            true
+                        } else if let Some(h) = self.try_lower_fallible_keyed_int128_getter(
+                            *target_idx,
+                            &args,
+                            num_results,
+                        ) {
+                            h
                         } else if num_results == 1
                             && args.is_empty()
                             && let Some(getter) = detect_fallible_value_getter(
