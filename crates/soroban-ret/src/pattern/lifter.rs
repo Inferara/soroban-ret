@@ -4781,6 +4781,9 @@ impl<'a> LiftContext<'a> {
             },
         });
         self.stack.push(StackVal::LetBinding(var_idx));
+        // The helper's `i32` result is the flag: a caller using it as a
+        // number reads `1` / `0`, as for a joined flag (PR #186 review).
+        BOOL_JOIN_BINDINGS.with(|t| t.borrow_mut().insert(var_idx));
         self.found_host_calls = true;
         cov_mark::hit!(defaulting_bool_getter_recovered);
         Some(true)
@@ -30024,10 +30027,12 @@ fn detect_defaulting_bool_getter(
     if !has_is_read || !import(*get, "get_contract_data") {
         return None;
     }
-    // A key constructor computes the key and touches no storage or contract.
+    // A key constructor only builds the key: its whole call closure stays in
+    // the value-building host modules. The key read off it replaces its
+    // body, so anything else it did (an event, a storage write) would be
+    // lost (PR #186 review).
     if let Some(c) = ctor
-        && (function_calls_module_in_chain(module, c, HostModule::Ledger, 3)
-            || function_calls_module_in_chain(module, c, HostModule::Call, 3))
+        && !is_pure_key_ctor(module, c)
     {
         return None;
     }
@@ -38225,6 +38230,22 @@ mod tests {
         }));
         // Another function is not the getter.
         assert!(detect_defaulting_bool_getter(&base, &registry, 92).is_none());
+    }
+
+    /// The getter's binding holds a `bool`, the helper's `i32` result: a
+    /// caller using it as a number reads `1` / `0` (PR #186 review).
+    #[test]
+    fn a_defaulting_bool_getter_binding_reads_as_a_number() {
+        let wasm =
+            include_bytes!("../../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm");
+        let registry = TypeRegistry::from_wasm(wasm).expect("registry");
+        let module = WasmModule::parse(wasm).expect("module parses");
+        let ret = None;
+        let mut ctx = LiftContext::new(&module, &registry, &[], &ret, Vec::new(), 0);
+        BOOL_JOIN_BINDINGS.with(|t| t.borrow_mut().clear());
+        assert_eq!(ctx.try_lower_defaulting_bool_getter(91, &[], 1), Some(true));
+        let top = ctx.stack.last().expect("the flag").clone();
+        assert!(bool_join_binding(&top).is_some(), "{top:?}");
     }
 
     // ----- steps_a_counter_to_its_test (issue #80 review) --------------
