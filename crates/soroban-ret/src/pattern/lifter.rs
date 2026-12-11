@@ -4764,6 +4764,73 @@ impl<'a> LiftContext<'a> {
         }
     }
 
+    /// A map-unpack thunk `(map, keys, n, vals)` stores each field of the
+    /// struct the map decodes into the caller's frame: seed those slots with
+    /// the field reads. Out of line to keep the instruction lifter's frame
+    /// small (its recursion depth is what the stack bounds).
+    #[inline(never)]
+    fn seed_map_unpack_fields(&mut self, args: &[StackVal]) {
+        if args.len() >= 4 {
+            // Classify i32 args by type
+            let mut keys_ptr: Option<u32> = None;
+            let mut count: Option<u32> = None;
+            let mut vals_ptr: Option<(u32, i32)> = None; // (frame_id, base)
+            for arg in args.iter().skip(1) {
+                match arg {
+                    StackVal::I32(v) if *v > 1024 && keys_ptr.is_none() => {
+                        keys_ptr = Some(*v as u32);
+                    }
+                    StackVal::I32(v) if count.is_none() => {
+                        count = Some(*v as u32);
+                    }
+                    StackVal::FrameSlot(id, base) if vals_ptr.is_none() => {
+                        vals_ptr = Some((*id, base.base));
+                    }
+                    _ => {}
+                }
+            }
+            if let (Some(keys_ptr), Some(count), Some((frame_id, base))) =
+                (keys_ptr, count, vals_ptr)
+                && let Some(field_names) = self
+                    .wasm_module
+                    .data_sections
+                    .read_string_slice_array(keys_ptr, count)
+                && let synthetic = self.synthetic_struct_here(&field_names)
+                && (synthetic.is_some()
+                    || find_type_by_field_names(self.registry, &field_names, None).is_some())
+            {
+                let map_expr = stack_val_to_expr(
+                    &args[0],
+                    self.params,
+                    self.registry,
+                    Some(&self.frame_slots.borrow()),
+                );
+                // A struct the spec does not declare is
+                // read only inside a helper proven to
+                // decode it, off that helper's contract
+                // call (issue #66).
+                let map_expr = match synthetic {
+                    Some(t) => self
+                        .bind_struct_invoke_result(&map_expr, &t)
+                        .unwrap_or(SorobanExpr::UnknownVal),
+                    None => map_expr,
+                };
+                for (i, name) in field_names.iter().enumerate() {
+                    let field_expr = SorobanExpr::FieldAccess {
+                        object: Box::new(map_expr.clone()),
+                        field: name.clone(),
+                    };
+                    self.frame_slots.borrow_mut().insert(
+                        (frame_id, base + (i as i32) * 8),
+                        StackVal::HostCallResult(Box::new(field_expr)),
+                    );
+                }
+                self.note_stored_type(&map_expr, &field_names);
+                cov_mark::hit!(map_unpack_thunk_field_access);
+            }
+        }
+    }
+
     /// A dynamic (loop-indexed) write `frame[base + coeff*i]` may land on any
     /// static slot whose offset is `>= base` and congruent to `base` modulo
     /// `coeff`. Since the analyzer doesn't know the loop bound, conservatively
@@ -6814,70 +6881,7 @@ impl<'a> LiftContext<'a> {
                             // keys_ptr (data section pointer >1024), vals_ptr (FrameSlot),
                             // and count (small I32). Param order varies across SDK versions,
                             // so classify args by type rather than fixed position.
-                            if args.len() >= 4 {
-                                // Classify i32 args by type
-                                let mut keys_ptr: Option<u32> = None;
-                                let mut count: Option<u32> = None;
-                                let mut vals_ptr: Option<(u32, i32)> = None; // (frame_id, base)
-                                for arg in args.iter().skip(1) {
-                                    match arg {
-                                        StackVal::I32(v) if *v > 1024 && keys_ptr.is_none() => {
-                                            keys_ptr = Some(*v as u32);
-                                        }
-                                        StackVal::I32(v) if count.is_none() => {
-                                            count = Some(*v as u32);
-                                        }
-                                        StackVal::FrameSlot(id, base) if vals_ptr.is_none() => {
-                                            vals_ptr = Some((*id, base.base));
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                                if let (Some(keys_ptr), Some(count), Some((frame_id, base))) =
-                                    (keys_ptr, count, vals_ptr)
-                                    && let Some(field_names) = self
-                                        .wasm_module
-                                        .data_sections
-                                        .read_string_slice_array(keys_ptr, count)
-                                    && let synthetic = self.synthetic_struct_here(&field_names)
-                                    && (synthetic.is_some()
-                                        || find_type_by_field_names(
-                                            self.registry,
-                                            &field_names,
-                                            None,
-                                        )
-                                        .is_some())
-                                {
-                                    let map_expr = stack_val_to_expr(
-                                        &args[0],
-                                        self.params,
-                                        self.registry,
-                                        Some(&self.frame_slots.borrow()),
-                                    );
-                                    // A struct the spec does not declare is
-                                    // read only inside a helper proven to
-                                    // decode it, off that helper's contract
-                                    // call (issue #66).
-                                    let map_expr = match synthetic {
-                                        Some(t) => self
-                                            .bind_struct_invoke_result(&map_expr, &t)
-                                            .unwrap_or(SorobanExpr::UnknownVal),
-                                        None => map_expr,
-                                    };
-                                    for (i, name) in field_names.iter().enumerate() {
-                                        let field_expr = SorobanExpr::FieldAccess {
-                                            object: Box::new(map_expr.clone()),
-                                            field: name.clone(),
-                                        };
-                                        self.frame_slots.borrow_mut().insert(
-                                            (frame_id, base + (i as i32) * 8),
-                                            StackVal::HostCallResult(Box::new(field_expr)),
-                                        );
-                                    }
-                                    self.note_stored_type(&map_expr, &field_names);
-                                    cov_mark::hit!(map_unpack_thunk_field_access);
-                                }
-                            }
+                            self.seed_map_unpack_fields(&args);
                             self.found_host_calls = true;
                             true
                         } else if let Some(enum_info) = detect_enum_dispatch_wrapper(
