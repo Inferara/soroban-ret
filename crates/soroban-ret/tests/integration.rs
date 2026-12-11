@@ -2610,7 +2610,9 @@ fn a_try_call_status_test_is_is_err() {
 /// still leaves one value on the stack. Nothing was pushed, so the store of
 /// the result read the operand below it: fxdao's deposit getter stored its
 /// found flag where the caller then read the pool's `asset`, and
-/// `deposit`'s `DepositAlreadyExists` guard tested `pool.asset`.
+/// `deposit`'s `DepositAlreadyExists` guard tested `pool.asset`. The flag
+/// is the getter's `if has(k) { ..; 1 } else { 0 }`, which is now joined as
+/// the `has` test itself (issue #66).
 #[test]
 fn an_unjoined_if_value_keeps_the_stack_aligned() {
     let wasm = include_bytes!(
@@ -2621,7 +2623,7 @@ fn an_unjoined_if_value_keeps_the_stack_aligned() {
         &src,
         "pub fn deposit",
         &[
-            "if todo!(\"unknown value\") {\n            panic_with_error!(&env, ContractErrors::DepositAlreadyExists);",
+            "if exists {\n            panic_with_error!(&env, ContractErrors::DepositAlreadyExists);",
         ],
     );
     assert!(
@@ -5288,6 +5290,86 @@ fn a_block_ending_in_the_function_return_ends_the_success_path() {
     );
 }
 
+/// soroban-domains' `CoreData` getter stores its `Option` tag as
+/// `if has(k) { ..; 1 } else { 0 }`. A value `if` whose arms leave `1` and
+/// `0` is its condition's truth, so `init`'s trap on a stored `CoreData`
+/// tests `has(CoreData)`, bound once, rather than a hole (issue #66).
+#[test]
+fn soroban_domains_init_refuses_a_second_init() {
+    cov_mark::check!(bool_if_result_joined);
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/soroban-domains-CATRNPHY.wasm");
+    let src = decompile(wasm).expect("decompile soroban-domains");
+    let flat = squashed(&src);
+    assert!(
+        flat.contains(
+            "let exists = env.storage().instance().has(&CoreDataKeys::CoreData); if exists {"
+        ),
+        "the getter's test is bound once:\n{src}"
+    );
+    assert!(
+        flat.contains("if exists { panic_with_error!(&env, ContractErrors::AlreadyStarted); }"),
+        "init traps on a stored CoreData:\n{src}"
+    );
+}
+
+/// A helper that ends `if c { return v } r` returns `if c { v } else { r }`.
+/// Inlined, its nested `return` was the caller's: `f` returned `a` where it
+/// returns `a + b` (issue #66).
+#[test]
+fn a_helpers_guarded_tail_return_is_its_value() {
+    cov_mark::check!(inline_guarded_tail_return_joined);
+    // The spec of `f(a: u64, b: u64) -> u64`, XDR. `1798` is `7u64` as a Val.
+    let wat = r#"(module
+  (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\00\06")
+  (import "x" "4" (func $ts (result i64)))
+  (func $h (param i64) (result i64)
+    call $ts
+    drop
+    local.get 0
+    i64.const 5
+    i64.lt_u
+    if
+      local.get 0
+      return
+    end
+    i64.const 1798)
+  (func (export "f") (param $a i64) (param $b i64) (result i64)
+    local.get $a
+    call $h
+    local.get $b
+    i64.add))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    let flat = squashed(&src);
+    assert!(
+        flat.contains("(if a < 5 { a } else { 7 }) + b"),
+        "the helper's value is its guarded return or its tail:\n{src}"
+    );
+    assert!(!flat.contains("return a;"), "no caller return:\n{src}");
+}
+
+/// reflector's `obtain_record_timestamp` returns early on a test the lift
+/// cannot read. The early exit stays a `return` of a hole: with the
+/// timestamp getter's `Option` tag now known, joining it would have made
+/// the timestamp `prices`'s own return value (issue #66).
+#[test]
+fn reflector_prices_does_not_return_the_timestamp() {
+    cov_mark::check!(inline_guarded_tail_return_unknown);
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/reflector-CAFJZQWS.wasm");
+    let src = decompile(wasm).expect("decompile reflector");
+    let flat = squashed(&src);
+    assert!(
+        !flat.contains("return if exists"),
+        "prices returns no timestamp:\n{src}"
+    );
+    assert!(
+        flat.contains(
+            "if todo!(\"unknown value\") { return todo!(\"unknown value\"); } let vec = Vec::new(&env);"
+        ),
+        "prices keeps its early exit as a hole:\n{src}"
+    );
+}
+
 #[test]
 fn a_void_helper_early_return_puts_its_error_in_the_else() {
     // Issue #80: aqua's `init_pools_plane` calls a helper that is
@@ -5333,5 +5415,98 @@ fn aqua_rewards_reads_its_reserves_or_fails_uninitialized() {
     assert!(
         !src.contains("if reserve_b == 1"),
         "a reserve read as a status"
+    );
+}
+
+/// A value `if` leaving `1` / `0` is joined as its condition, a `bool`.
+/// Used as a number, it is read back as `1` or `0` (PR #182 review).
+#[test]
+fn a_joined_bool_used_as_a_number_is_one_or_zero() {
+    cov_mark::check!(bool_join_binding_read_as_int);
+    // The spec of `f(a: u64, b: u64) -> u64`, XDR.
+    let wat = r#"(module
+  (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\00\06")
+  (import "x" "4" (func $ts (result i64)))
+  (func (export "f") (param $a i64) (param $b i64) (result i64)
+    call $ts
+    local.get $a
+    i64.lt_u
+    if (result i64)
+      call $ts
+      drop
+      i64.const 1
+    else
+      i64.const 0
+    end
+    local.get $b
+    i64.mul))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    let flat = squashed(&src);
+    assert!(
+        flat.contains("(if var_") && flat.contains("{ 1 } else { 0 }) * b"),
+        "the flag is read as a number:\n{src}"
+    );
+}
+
+/// A function returning an integer that returns the flag itself returns
+/// `1` or `0`, not the `bool` (PR #179 review).
+#[test]
+fn a_joined_bool_returned_as_a_number_is_one_or_zero() {
+    // The spec of `f(a: u64, b: u64) -> u64`, XDR.
+    let wat = r#"(module
+  (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\00\06")
+  (import "x" "4" (func $ts (result i64)))
+  (func (export "f") (param $a i64) (param $b i64) (result i64)
+    call $ts
+    local.get $a
+    i64.lt_u
+    if (result i64)
+      call $ts
+      drop
+      i64.const 1
+    else
+      i64.const 0
+    end))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    let flat = squashed(&src);
+    assert!(
+        flat.contains("if var_") && flat.contains("{ 1 } else { 0 }"),
+        "the returned flag is a number:\n{src}"
+    );
+}
+
+/// The same flag returned by an inlined helper reaches the caller as the
+/// helper call's result, and is still read back as `1` or `0` (PR #179
+/// review).
+#[test]
+fn a_helpers_joined_bool_used_as_a_number_is_one_or_zero() {
+    // The spec of `f(a: u64, b: u64) -> u64`, XDR.
+    let wat = r#"(module
+  (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\00\06")
+  (import "x" "4" (func $ts (result i64)))
+  (func $flag (param $a i64) (result i64)
+    call $ts
+    local.get $a
+    i64.lt_u
+    if (result i64)
+      call $ts
+      drop
+      i64.const 1
+    else
+      i64.const 0
+    end)
+  (func (export "f") (param $a i64) (param $b i64) (result i64)
+    local.get $a
+    call $flag
+    local.get $b
+    i64.mul))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    let flat = squashed(&src);
+    assert!(
+        flat.contains("(if var_") && flat.contains("{ 1 } else { 0 }) * b"),
+        "the helper's flag is read as a number:\n{src}"
     );
 }
