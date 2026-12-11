@@ -90,7 +90,18 @@ fn wasm_type_to_spec(wt: &WasmType) -> ScSpecTypeDef {
 /// Record the storage read an option-decode helper call made (issue #66,
 /// [`OPTION_DECODE_READS`]): every storage get in its inlined statements,
 /// at any depth, reads one storage type and one known key.
-fn record_option_decode_read(id: u32, base: i32, helper: u32, stmts: &[SorobanStmt]) {
+/// Out of line, taking the inline result's content, to keep the instruction
+/// lifter's frame small.
+#[inline(never)]
+fn record_option_decode_read(
+    id: u32,
+    base: i32,
+    helper: u32,
+    inlined: &Option<(Vec<SorobanStmt>, Option<SorobanExpr>)>,
+) {
+    let Some((stmts, _)) = inlined.as_ref() else {
+        return;
+    };
     fn visit(e: &SorobanExpr, out: &mut Vec<(StorageType, SorobanExpr)>) {
         if let SorobanExpr::StorageGet {
             storage_type, key, ..
@@ -4937,11 +4948,14 @@ impl<'a> LiftContext<'a> {
     #[inline(never)]
     fn push_option_unwrap_guard_read(
         &mut self,
-        prev: Option<&super::structurize::StructuredBlock>,
+        blocks: &[super::structurize::StructuredBlock],
+        at: usize,
         cond: &StackVal,
         pre: &[super::structurize::StructuredBlock],
         post: &[super::structurize::StructuredBlock],
     ) -> bool {
+        // The block before the guard's, at `at` in `blocks`.
+        let prev = at.checked_sub(1).and_then(|p| blocks.get(p));
         let Some(read) = self.option_unwrap_guard_read(prev, cond, pre, post) else {
             return false;
         };
@@ -8248,10 +8262,13 @@ impl<'a> LiftContext<'a> {
                                 // when the slot is still unmodeled).
                                 let option_seeded = !defaulting_getter_seeded
                                     && self.seed_option_decode_status(id, base, *target_idx);
-                                if option_seeded
-                                    && let Some((inlined_stmts, _)) = inline_result.content.as_ref()
-                                {
-                                    record_option_decode_read(id, base, *target_idx, inlined_stmts);
+                                if option_seeded {
+                                    record_option_decode_read(
+                                        id,
+                                        base,
+                                        *target_idx,
+                                        &inline_result.content,
+                                    );
                                 }
                                 // A freshly-recognized option-decode wrapper also
                                 // left the loaded value at `+8` — link it to the
@@ -10565,8 +10582,7 @@ impl<'a> LiftContext<'a> {
                         self.found_host_calls |= pre_ctx.found_host_calls;
 
                         // The read's `.unwrap()` (see the loop-body twin).
-                        let prev = i.checked_sub(1).and_then(|p| blocks.get(p));
-                        if self.push_option_unwrap_guard_read(prev, &cond_val, pre, post) {
+                        if self.push_option_unwrap_guard_read(blocks, i, &cond_val, pre, post) {
                             i += 1;
                             continue;
                         }
@@ -14855,8 +14871,7 @@ impl<'a> LiftContext<'a> {
                         // `if missing { <Option::unwrap's panic> }` after a
                         // storage read the lift recognized: the read's
                         // `.unwrap()` (issue #66).
-                        let prev = bi.checked_sub(1).and_then(|p| blocks.get(p));
-                        if self.push_option_unwrap_guard_read(prev, &cond_val, pre, post) {
+                        if self.push_option_unwrap_guard_read(blocks, bi, &cond_val, pre, post) {
                             continue;
                         }
 
