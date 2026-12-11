@@ -4768,8 +4768,14 @@ impl<'a> LiftContext<'a> {
             return None;
         }
         let getter = detect_defaulting_bool_getter(self.wasm_module, self.registry, target)?;
-        let var_idx = self.locals.len() as u32;
-        self.locals.push(StackVal::LetBinding(var_idx));
+        // A binding id unique across the function, from the counter the
+        // joined flags use: `locals.len()` repeats in sibling branches, and
+        // the id marks the binding as a flag (PR #186 review).
+        let var_idx = {
+            let mut ctr = self.next_frame_id.borrow_mut();
+            *ctr += 1;
+            PROTO_BINDING_BASE + *ctr
+        };
         self.stmts.push(SorobanStmt::Let {
             name: format!("var_{var_idx}"),
             mutable: false,
