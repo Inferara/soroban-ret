@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a keyed `u128` read that fails with a contract error is the read (issue #66)
+
+- aqua's reserve and fee reads go through a helper that runs the key
+  constructor on a constant index, reads and decodes a `u128` (or `i128`),
+  and fails with `StorageError::ValueNotInitialized` when the key is
+  missing. The read was lost and its trap lifted as
+  `if todo!() { panic_with_error!(..) }`; in aqua-amm and the aquarius
+  fixture the read rendered as `get(&k).unwrap()`, which fails with another
+  error. The two functions are matched instruction for instruction, and
+  the key comes from running the constructor on the index. The read is now
+  `get::<_, u128>(&key).unwrap_or_else(|| panic_with_error!(&env, E))`.
+- A decode's status slot that still holds part of a 128-bit value stored
+  earlier reads as unknown: the decoder wrote its status there, and the
+  lift lost that store.
+- A function whose last expression the lift typed as a scalar other than
+  its declared return type (a `u128` read in a `-> Vec<u128>` function) gets
+  a `todo!()` tail: the read is not the lost value. `Option` and `Result`
+  returns are left alone.
+
+`ValueNotInitialized` guards: aqua-rewards 42 → 0, aqua-amm 3 → 0.
+Restoration 86.8 → 86.9 (aqua-rewards 86.2 → 86.5; `get_tokens` moves from
+clean to lost: it returned an `Address` read as its `Vec<Address>`).
+Equivalence unchanged (0 divergences, 2929 holes). Corpus errors 195 → 196:
+the reads expose a pre-existing wrong operand in aqua-rewards'
+`swap_strict_receive` and a wrong tuple in aqua-amm's `init_standard_pool`.
+
 ### Fixed — a parameter decoded to its declared type leaves no trap guard (issue #66)
 
 - A proven decode helper's status was kept unknown, so a trap on a failed
