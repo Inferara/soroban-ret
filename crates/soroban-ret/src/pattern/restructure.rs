@@ -974,6 +974,9 @@ pub struct Outcome {
     pub refused: Vec<Refusal>,
     /// Standalone guards outside the regions rewritten to `if c { trap }`.
     pub guards: usize,
+    /// Locals past the function's own that rewritten value blocks hold
+    /// their results in (see [`restructure_regions_with_locals`]).
+    pub synthetic_locals: u32,
 }
 
 /// True when `seq` calls a function `user_call` accepts.
@@ -1081,6 +1084,23 @@ pub fn restructure_regions(
     i128_locals: &[u32],
     loop_call: &dyn Fn(u32) -> bool,
 ) -> Outcome {
+    restructure_regions_with_locals(body, user_call, bool_locals, i128_locals, loop_call, None)
+}
+
+/// [`restructure_regions`], also rewriting a region that is a value block
+/// (`block (result T)`) when `first_free_local` names the first local index
+/// past the function's own. Each way out of the block (an unconditional `br`
+/// to it, or falling off its end) stores the value into a fresh local, and
+/// the rewritten body ends by reading it back, so the block still yields it.
+/// A block a `br_if` or `br_table` leaves with its value keeps its shape.
+pub fn restructure_regions_with_locals(
+    body: &mut Vec<StructuredBlock>,
+    user_call: &dyn Fn(u32) -> bool,
+    bool_locals: &[u32],
+    i128_locals: &[u32],
+    loop_call: &dyn Fn(u32) -> bool,
+    first_free_local: Option<u32>,
+) -> Outcome {
     let mut out = Outcome::default();
 
     // Whole-body analysis: which labels only trap, and where every
@@ -1157,12 +1177,6 @@ pub fn restructure_regions(
             else {
                 continue;
             };
-            // The rewritten arms merge locals, not values left on the stack:
-            // a block that yields a result keeps its shape.
-            if !matches!(block_type, BlockType::Empty) {
-                out.refused.push(Refusal::ValueBlock);
-                continue;
-            }
             if !calls_user_code(rbody, user_call)
                 && !branches_on_user_bool(rbody, bool_locals)
                 && !reads_local(rbody, i128_locals)
@@ -1170,8 +1184,32 @@ pub fn restructure_regions(
             {
                 continue;
             }
-            match rewrite_region(rbody, &outer_of(&info.labels)) {
-                Ok(new_body) => {
+            // The rewritten arms merge locals, not values left on the stack:
+            // a block that yields a result goes through a local, or keeps its
+            // shape.
+            let (lowered, syn) = match block_type {
+                BlockType::Empty => (None, None),
+                BlockType::Value(_) => {
+                    let syn = first_free_local.map(|f| f + out.synthetic_locals);
+                    match syn.and_then(|syn| lower_value_block(rbody, syn)) {
+                        Some(b) => (Some(b), syn),
+                        None => {
+                            out.refused.push(Refusal::ValueBlock);
+                            continue;
+                        }
+                    }
+                }
+                _ => {
+                    out.refused.push(Refusal::ValueBlock);
+                    continue;
+                }
+            };
+            match rewrite_region(lowered.as_deref().unwrap_or(rbody), &outer_of(&info.labels)) {
+                Ok(mut new_body) => {
+                    if let Some(syn) = syn {
+                        new_body.push(StructuredBlock::Instruction(WasmInstr::LocalGet(syn)));
+                        out.synthetic_locals += 1;
+                    }
                     rewritten.insert(*bp, new_body);
                     out.regions += 1;
                 }
@@ -1188,6 +1226,62 @@ pub fn restructure_regions(
         apply(body, &rewritten);
     }
     out
+}
+
+/// A value block's body with its result moved into local `syn`: `local.set
+/// syn` before each unconditional `br` to the block and at its end when it
+/// falls off it. None when a `br_if` or `br_table` leaves the block (its value
+/// would stay on the stack on the other path).
+fn lower_value_block(body: &[StructuredBlock], syn: u32) -> Option<Vec<StructuredBlock>> {
+    fn walk(seq: &[StructuredBlock], nest: u32, syn: u32) -> Option<Vec<StructuredBlock>> {
+        let mut out = Vec::with_capacity(seq.len() + 1);
+        for b in seq {
+            match b {
+                StructuredBlock::Instruction(WasmInstr::Br(d)) if *d == nest => {
+                    out.push(StructuredBlock::Instruction(WasmInstr::LocalSet(syn)));
+                    out.push(b.clone());
+                }
+                StructuredBlock::Instruction(WasmInstr::BrIf(d)) if *d == nest => return None,
+                StructuredBlock::Instruction(WasmInstr::BrTable { targets, default })
+                    if targets.contains(&nest) || *default == nest =>
+                {
+                    return None;
+                }
+                StructuredBlock::Block { block_type, body } => out.push(StructuredBlock::Block {
+                    block_type: block_type.clone(),
+                    body: walk(body, nest + 1, syn)?,
+                }),
+                StructuredBlock::Loop { block_type, body } => out.push(StructuredBlock::Loop {
+                    block_type: block_type.clone(),
+                    body: walk(body, nest + 1, syn)?,
+                }),
+                StructuredBlock::IfElse {
+                    block_type,
+                    then_body,
+                    else_body,
+                } => out.push(StructuredBlock::IfElse {
+                    block_type: block_type.clone(),
+                    then_body: walk(then_body, nest + 1, syn)?,
+                    else_body: walk(else_body, nest + 1, syn)?,
+                }),
+                other => out.push(other.clone()),
+            }
+        }
+        Some(out)
+    }
+    let mut out = walk(body, 0, syn)?;
+    if !matches!(
+        out.last(),
+        Some(StructuredBlock::Instruction(
+            WasmInstr::Br(_)
+                | WasmInstr::BrTable { .. }
+                | WasmInstr::Return
+                | WasmInstr::Unreachable
+        )) | Some(StructuredBlock::SafetyNetUnreachable)
+    ) {
+        out.push(StructuredBlock::Instruction(WasmInstr::LocalSet(syn)));
+    }
+    Some(out)
 }
 
 /// Rewrite each multi-level `br_if` outside the rewritten regions whose label

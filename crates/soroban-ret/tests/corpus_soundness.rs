@@ -808,7 +808,11 @@ use std::process::Command;
 /// keep proven tests, −10). blend-emitter 9 → 6: its `balance` reads
 /// compared two untyped `Val`s rendered twice each; they are one
 /// `invoke_contract::<i128>` each now.
-const ERROR_CEILING: u32 = 195;
+///
+/// 195 → 194 (issue #80): band's per-symbol `Result` getter is lifted per
+/// path; the loop's test is its `Ok` tag, not a misread `symbol_rates`
+/// element field.
+const ERROR_CEILING: u32 = 194;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

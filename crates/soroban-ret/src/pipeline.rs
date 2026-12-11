@@ -1043,6 +1043,8 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         // (`oracle = 10` where `oracle` is an `Address`) is a fabricated value
         // and a guaranteed E0308 → an honest hole.
         let body = crate::ir::correctness::husk_type_mismatched_assignments(body);
+        // A joined integer flag tested bare reads against zero.
+        let body = crate::ir::correctness::integer_flag_conditions(body);
         // Campaign stage 3d: a slot EVERY live range of which has become a hole
         // needs no name at all. The passes above hole values this one could not
         // see on its first run (a union read's decode fragments, a key-adopted
