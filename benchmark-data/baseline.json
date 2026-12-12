@@ -10,7 +10,7 @@
       "fn_clean": 13,
       "fn_partial": 61,
       "fn_logic_lost": 1,
-      "artifacts_total": 572,
+      "artifacts_total": 573,
       "wasm_size": 44514,
       "error": null
     },
@@ -22,7 +22,7 @@
       "fn_clean": 17,
       "fn_partial": 55,
       "fn_logic_lost": 4,
-      "artifacts_total": 1921,
+      "artifacts_total": 1922,
       "wasm_size": 54833,
       "error": null
     },
@@ -58,7 +58,7 @@
       "fn_clean": 3,
       "fn_partial": 13,
       "fn_logic_lost": 1,
-      "artifacts_total": 179,
+      "artifacts_total": 180,
       "wasm_size": 30772,
       "error": null
     },
@@ -245,12 +245,12 @@
     {
       "file": "soroswap-CAG5LRYQ.wasm",
       "entity": "Soroswap",
-      "restoration_pct": 49.1,
+      "restoration_pct": 47.7,
       "spec_functions": 20,
       "fn_clean": 0,
-      "fn_partial": 13,
-      "fn_logic_lost": 7,
-      "artifacts_total": 219,
+      "fn_partial": 10,
+      "fn_logic_lost": 10,
+      "artifacts_total": 216,
       "wasm_size": 34253,
       "error": null
     },
