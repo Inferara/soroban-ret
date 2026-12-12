@@ -136,6 +136,27 @@ unchanged (0 divergences, 2157 holes).
 21 lost guards removed: aqua-amm 5, aqua-rewards 7, soroswap 5, and one
 each in blend-backstop and the two blend pools. Corpus errors unchanged. Equivalence unchanged (0 divergences, 2157 holes).
 
+### Fixed — storing a call's result no longer deletes the statement before it (issue #80)
+
+- A host call's result stored in a local becomes `let var = call`, in place
+  of the call's own statement. The lift replaced the last statement whatever
+  it was: when the call emitted none, another effect took its place and
+  vanished. aqua-amm's `apply_upgrade` lost its
+  `update_current_contract_wasm`; aqua-rewards lost storage `set`s and
+  `extend_ttl`s; soroban-domains' `set_offers_config` lost its
+  `require_auth`.
+- Only the call's statement is replaced now: the same call, wrapped (a
+  decode, a field of its result) or with operands since lost to holes. A
+  lone `panic!()` is still replaced: it is an inlined decode's trap path
+  flattened into the body, and the code after it runs. The call's statement
+  may sit behind other plain calls emitted after it; it becomes the `let`
+  where it stands.
+
+aqua-amm's upgrade is back. aqua-rewards keeps 11 storage calls (8 `set`, 3
+`extend_ttl`), with keys the lift cannot read. soroban-domains keeps its
+`require_auth`, on an address the lift cannot read (a hole; restoration
+80.3 → 80.1). Corpus errors unchanged (195 after #175). Equivalence unchanged (0 divergences, 2929 holes).
+
 ### Fixed — a key whose all-zero row the linker elided is read through getter and setter wrappers (issue #80)
 
 - soroswap factory keeps `DataKey::FeeTo` (variant 0) in a row of zeros
