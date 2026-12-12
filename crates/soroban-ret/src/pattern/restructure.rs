@@ -974,6 +974,9 @@ pub struct Outcome {
     pub refused: Vec<Refusal>,
     /// Standalone guards outside the regions rewritten to `if c { trap }`.
     pub guards: usize,
+    /// Locals past the function's own that rewritten value blocks hold
+    /// their results in (see [`restructure_regions_with_locals`]).
+    pub synthetic_locals: u32,
 }
 
 /// True when `seq` calls a function `user_call` accepts.
@@ -1081,6 +1084,32 @@ pub fn restructure_regions(
     i128_locals: &[u32],
     loop_call: &dyn Fn(u32) -> bool,
 ) -> Outcome {
+    restructure_regions_with_locals(
+        body,
+        user_call,
+        bool_locals,
+        i128_locals,
+        loop_call,
+        None,
+        &|_| None,
+    )
+}
+
+/// [`restructure_regions`], also rewriting a region that is a value block
+/// (`block (result T)`) when `first_free_local` names the first local index
+/// past the function's own. Each way out of the block (an unconditional `br`
+/// to it, or falling off its end) stores the value into a fresh local, and
+/// the rewritten body ends by reading it back, so the block still yields it.
+/// A block a `br_if` or `br_table` leaves with its value keeps its shape.
+pub fn restructure_regions_with_locals(
+    body: &mut Vec<StructuredBlock>,
+    user_call: &dyn Fn(u32) -> bool,
+    bool_locals: &[u32],
+    i128_locals: &[u32],
+    loop_call: &dyn Fn(u32) -> bool,
+    first_free_local: Option<u32>,
+    call_arity: &dyn Fn(u32) -> Option<(u32, u32)>,
+) -> Outcome {
     let mut out = Outcome::default();
 
     // Whole-body analysis: which labels only trap, and where every
@@ -1157,12 +1186,6 @@ pub fn restructure_regions(
             else {
                 continue;
             };
-            // The rewritten arms merge locals, not values left on the stack:
-            // a block that yields a result keeps its shape.
-            if !matches!(block_type, BlockType::Empty) {
-                out.refused.push(Refusal::ValueBlock);
-                continue;
-            }
             if !calls_user_code(rbody, user_call)
                 && !branches_on_user_bool(rbody, bool_locals)
                 && !reads_local(rbody, i128_locals)
@@ -1170,8 +1193,32 @@ pub fn restructure_regions(
             {
                 continue;
             }
-            match rewrite_region(rbody, &outer_of(&info.labels)) {
-                Ok(new_body) => {
+            // The rewritten arms merge locals, not values left on the stack:
+            // a block that yields a result goes through a local, or keeps its
+            // shape.
+            let (lowered, syn) = match block_type {
+                BlockType::Empty => (None, None),
+                BlockType::Value(_) => {
+                    let syn = first_free_local.map(|f| f + out.synthetic_locals);
+                    match syn.and_then(|syn| lower_value_block(rbody, syn, call_arity)) {
+                        Some(b) => (Some(b), syn),
+                        None => {
+                            out.refused.push(Refusal::ValueBlock);
+                            continue;
+                        }
+                    }
+                }
+                _ => {
+                    out.refused.push(Refusal::ValueBlock);
+                    continue;
+                }
+            };
+            match rewrite_region(lowered.as_deref().unwrap_or(rbody), &outer_of(&info.labels)) {
+                Ok(mut new_body) => {
+                    if let Some(syn) = syn {
+                        new_body.push(StructuredBlock::Instruction(WasmInstr::LocalGet(syn)));
+                        out.synthetic_locals += 1;
+                    }
                     rewritten.insert(*bp, new_body);
                     out.regions += 1;
                 }
@@ -1188,6 +1235,217 @@ pub fn restructure_regions(
         apply(body, &rewritten);
     }
     out
+}
+
+/// The operands `ins` pops and pushes, when it falls through and its effect
+/// is known (`call_arity` gives a call's). None for a branch that never falls
+/// through and for anything not modelled.
+fn stack_effect(
+    ins: &WasmInstr,
+    call_arity: &dyn Fn(u32) -> Option<(u32, u32)>,
+) -> Option<(u32, u32)> {
+    use WasmInstr as W;
+    Some(match ins {
+        W::I32Const(_) | W::I64Const(_) | W::LocalGet(_) | W::GlobalGet(_) | W::MemorySize => {
+            (0, 1)
+        }
+        W::LocalSet(_) | W::GlobalSet(_) | W::Drop | W::BrIf(_) => (1, 0),
+        W::Nop => (0, 0),
+        W::LocalTee(_)
+        | W::I32Eqz
+        | W::I64Eqz
+        | W::I32WrapI64
+        | W::I64ExtendI32S
+        | W::I64ExtendI32U
+        | W::MemoryGrow
+        | W::I32Load(_)
+        | W::I64Load(_)
+        | W::I32Load8S(_)
+        | W::I32Load8U(_)
+        | W::I32Load16S(_)
+        | W::I32Load16U(_)
+        | W::I64Load8S(_)
+        | W::I64Load8U(_)
+        | W::I64Load16S(_)
+        | W::I64Load16U(_)
+        | W::I64Load32S(_)
+        | W::I64Load32U(_) => (1, 1),
+        W::I32Store(_)
+        | W::I64Store(_)
+        | W::I32Store8(_)
+        | W::I32Store16(_)
+        | W::I64Store8(_)
+        | W::I64Store16(_)
+        | W::I64Store32(_) => (2, 0),
+        W::Select => (3, 1),
+        W::Call(f) => call_arity(*f)?,
+        W::I32Add
+        | W::I32Sub
+        | W::I32Mul
+        | W::I32DivS
+        | W::I32DivU
+        | W::I32RemS
+        | W::I32RemU
+        | W::I64Add
+        | W::I64Sub
+        | W::I64Mul
+        | W::I64DivS
+        | W::I64DivU
+        | W::I64RemS
+        | W::I64RemU
+        | W::I32Eq
+        | W::I32Ne
+        | W::I32LtS
+        | W::I32LtU
+        | W::I32GtS
+        | W::I32GtU
+        | W::I32LeS
+        | W::I32LeU
+        | W::I32GeS
+        | W::I32GeU
+        | W::I64Eq
+        | W::I64Ne
+        | W::I64LtS
+        | W::I64LtU
+        | W::I64GtS
+        | W::I64GtU
+        | W::I64LeS
+        | W::I64LeU
+        | W::I64GeS
+        | W::I64GeU
+        | W::I32And
+        | W::I32Or
+        | W::I32Xor
+        | W::I32Shl
+        | W::I32ShrS
+        | W::I32ShrU
+        | W::I64And
+        | W::I64Or
+        | W::I64Xor
+        | W::I64Shl
+        | W::I64ShrS
+        | W::I64ShrU => (2, 1),
+        _ => return None,
+    })
+}
+
+/// A value block's body with its result moved into local `syn`: `local.set
+/// syn` before each unconditional `br` to the block and at its end when it
+/// falls off it. None when a `br_if` or `br_table` leaves the block (its value
+/// would stay on the stack on the other path), and when a `br` to it leaves
+/// more than its one result on the stack: the branch discards those operands,
+/// the rewrite could not (issue #193 review). Stack heights are counted from
+/// the block's entry, with `call_arity` giving each call's effect; anything
+/// not modelled refuses.
+fn lower_value_block(
+    body: &[StructuredBlock],
+    syn: u32,
+    call_arity: &dyn Fn(u32) -> Option<(u32, u32)>,
+) -> Option<Vec<StructuredBlock>> {
+    struct W<'a> {
+        syn: u32,
+        arity: &'a dyn Fn(u32) -> Option<(u32, u32)>,
+    }
+    /// Lower `seq` at nesting `nest` below the value block, entered with
+    /// `h` operands above the block's entry. Returns the lowered sequence
+    /// and the height it falls off its end with (None when it never does).
+    fn walk(
+        w: &W<'_>,
+        seq: &[StructuredBlock],
+        nest: u32,
+        mut h: u32,
+    ) -> Option<(Vec<StructuredBlock>, Option<u32>)> {
+        let mut out = Vec::with_capacity(seq.len() + 1);
+        let mut live = true;
+        let nested_height = |bt: &BlockType| match bt {
+            BlockType::Empty => Some(0),
+            BlockType::Value(_) => Some(1),
+            BlockType::FuncType(_) => None,
+        };
+        for b in seq {
+            match b {
+                StructuredBlock::Instruction(WasmInstr::Br(d)) if *d == nest => {
+                    if live && h != 1 {
+                        return None;
+                    }
+                    out.push(StructuredBlock::Instruction(WasmInstr::LocalSet(w.syn)));
+                    out.push(b.clone());
+                    live = false;
+                }
+                StructuredBlock::Instruction(WasmInstr::BrIf(d)) if *d == nest => return None,
+                StructuredBlock::Instruction(WasmInstr::BrTable { targets, default })
+                    if targets.contains(&nest) || *default == nest =>
+                {
+                    return None;
+                }
+                StructuredBlock::Instruction(
+                    WasmInstr::Br(_)
+                    | WasmInstr::BrTable { .. }
+                    | WasmInstr::Return
+                    | WasmInstr::Unreachable,
+                )
+                | StructuredBlock::SafetyNetUnreachable => {
+                    out.push(b.clone());
+                    live = false;
+                }
+                StructuredBlock::Instruction(ins) => {
+                    if live {
+                        let (pop, push) = stack_effect(ins, w.arity)?;
+                        h = h.checked_sub(pop)? + push;
+                    }
+                    out.push(b.clone());
+                }
+                StructuredBlock::Block { block_type, body } => {
+                    let r = nested_height(block_type)?;
+                    let (body, _) = walk(w, body, nest + 1, h)?;
+                    h += r;
+                    out.push(StructuredBlock::Block {
+                        block_type: block_type.clone(),
+                        body,
+                    });
+                }
+                StructuredBlock::Loop { block_type, body } => {
+                    let r = nested_height(block_type)?;
+                    let (body, _) = walk(w, body, nest + 1, h)?;
+                    h += r;
+                    out.push(StructuredBlock::Loop {
+                        block_type: block_type.clone(),
+                        body,
+                    });
+                }
+                StructuredBlock::IfElse {
+                    block_type,
+                    then_body,
+                    else_body,
+                } => {
+                    let r = nested_height(block_type)?;
+                    if live {
+                        h = h.checked_sub(1)?;
+                    }
+                    let (then_body, _) = walk(w, then_body, nest + 1, h)?;
+                    let (else_body, _) = walk(w, else_body, nest + 1, h)?;
+                    h += r;
+                    out.push(StructuredBlock::IfElse {
+                        block_type: block_type.clone(),
+                        then_body,
+                        else_body,
+                    });
+                }
+            }
+        }
+        Some((out, live.then_some(h)))
+    }
+    let w = W {
+        syn,
+        arity: call_arity,
+    };
+    let (mut out, end) = walk(&w, body, 0, 0)?;
+    match end {
+        Some(1) => out.push(StructuredBlock::Instruction(WasmInstr::LocalSet(syn))),
+        Some(_) => return None,
+        None => {}
+    }
+    Some(out)
 }
 
 /// Rewrite each multi-level `br_if` outside the rewritten regions whose label
@@ -1387,6 +1645,46 @@ mod tests {
         Block {
             block_type: BlockType::Empty,
         }
+    }
+
+    /// A value block's `br` stores its one result in the synthetic local; a
+    /// `br` that leaves an extra operand under it (which the branch would
+    /// discard) refuses.
+    #[test]
+    fn value_block_lowering_refuses_operands_a_branch_discards() {
+        let i = |w| StructuredBlock::Instruction(w);
+        let clean = vec![
+            StructuredBlock::Block {
+                block_type: BlockType::Empty,
+                body: vec![i(I32Const(1)), i(Br(1))],
+            },
+            i(I32Const(0)),
+        ];
+        let out = lower_value_block(&clean, 9, &|_| None).expect("lowered");
+        let StructuredBlock::Block { body, .. } = &out[0] else {
+            panic!("{out:?}")
+        };
+        assert!(matches!(
+            body[..],
+            [_, StructuredBlock::Instruction(LocalSet(9)), _]
+        ));
+        assert!(matches!(
+            out.last(),
+            Some(StructuredBlock::Instruction(LocalSet(9)))
+        ));
+
+        let leftover = vec![
+            StructuredBlock::Block {
+                block_type: BlockType::Empty,
+                body: vec![i(I32Const(99)), i(I32Const(1)), i(Br(1))],
+            },
+            i(I32Const(0)),
+        ];
+        assert!(lower_value_block(&leftover, 9, &|_| None).is_none());
+        // A call whose effect is unknown refuses too.
+        let call = vec![i(Call(3)), i(I32Const(0))];
+        assert!(lower_value_block(&call, 9, &|_| None).is_none());
+        assert!(lower_value_block(&call, 9, &|_| Some((0, 0))).is_some());
     }
 
     /// `block { block { c; br_if 0; A; br 1 } B } C` — the inner `br 1`

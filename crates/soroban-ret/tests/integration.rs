@@ -2519,7 +2519,9 @@ fn a_loop_index_read_at_its_entry_value_is_a_hole() {
         !src.contains("symbol_rates.get(0)") && !src.contains("symbol_rates.get_unchecked(0)"),
         "a loop index read as its entry value:\n{src}"
     );
-    assert!(src.contains("symbol_rates.get_unchecked(todo!(\"unknown value\"))"));
+    // The loop's test is the per-symbol getter's `Ok` tag (issue #80), not a
+    // field of a `symbol_rates` element read at an unknown index.
+    assert!(!src.contains("symbol_rates.get_unchecked("));
 }
 
 /// Issue #73: a union variant whose payload is a tuple is built from the
@@ -3613,6 +3615,38 @@ fn try_invoke_result_mapping_is_a_hole_not_an_unwrap() {
     );
 }
 
+/// A `Result` getter whose value block a `br` leaves from a nested block is
+/// lifted path by path (issue #80). band's per-symbol `RefDatum` read
+/// returns a constant rate for `USD` by branching out of two blocks; walked
+/// in order, that branch vanished and every stored record read as a panic
+/// (`get(..).unwrap(); panic!();`), its `Ok` tag lost. The missing-record
+/// path is now its own arm and the tag a joined flag the caller tests.
+#[test]
+fn a_result_getter_left_from_a_nested_block_keeps_its_paths() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/band-protocol-CCQXWMZV.wasm");
+    let src = decompile(wasm).expect("decompile band");
+    let flat: String = src.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        !flat.contains("RefData(symbols_elem)) .unwrap(); panic!();"),
+        "a stored record no longer always panics:\n{src}"
+    );
+    assert!(
+        flat.contains(".has(&DataKey::RefData(symbols_elem)) {"),
+        "the missing-record path is its own arm:\n{src}"
+    );
+    let oracle = include_bytes!("../../../benchmark-data/mainnet/unknown-oracle-CAWGFKEL.wasm");
+    let src = decompile(oracle).expect("decompile unknown-oracle");
+    let init = src
+        .split("pub fn initialize(")
+        .nth(1)
+        .and_then(|r| r.split("pub fn ").next())
+        .expect("initialize");
+    assert!(
+        init.contains(" != 0 {") && !init.contains("if todo!()"),
+        "initialize tests the admin getter's joined tag against zero:\n{init}"
+    );
+}
+
 /// A fallible getter that also extends the lifetime of the entry it reads
 /// keeps doing so when its read is rebuilt. unknown-oracle's getters bump the
 /// entry (or the instance) on every successful read; dropping that would let
@@ -3734,13 +3768,18 @@ fn status_helper_caller_keeps_its_write_behind_a_hole() {
             .map_or(flat.len(), |e| start + 1 + e);
         flat[start..end].to_string()
     };
-    for f in ["set_admin", "initialize"] {
-        let b = body(f);
-        assert!(
-            b.contains("if todo!(\"unknown value\") { env.storage() .instance() .set(&symbol_short!(\"Admin\"), &Admin("),
-            "{f}: the admin write is kept, behind the unrecovered status:\n{b}"
-        );
-    }
+    let b = body("set_admin");
+    assert!(
+        b.contains("if todo!(\"unknown value\") { env.storage() .instance() .set(&symbol_short!(\"Admin\"), &Admin("),
+        "set_admin: the admin write is kept, behind the unrecovered status:\n{b}"
+    );
+    // `initialize` writes when the admin getter returned `Err` (tag 1): the
+    // getter's value block is lifted per path (issue #80), so its tag is known.
+    let b = body("initialize");
+    assert!(
+        b.contains(" != 0 { env.storage() .instance() .set(&symbol_short!(\"Admin\"), &Admin("),
+        "initialize: the admin write is behind the getter's `Err` tag:\n{b}"
+    );
     let set_price = body("set_price");
     assert!(
         set_price.contains(".temporary()") && set_price.contains(".set::<"),

@@ -1,6 +1,6 @@
 {
   "corpus": "benchmark-data/mainnet",
-  "overall_restoration": 86.9,
+  "overall_restoration": 87.1,
   "contracts": [
     {
       "file": "aqua-amm-CBQDHNBF.wasm",
@@ -46,7 +46,7 @@
       "fn_clean": 4,
       "fn_partial": 10,
       "fn_logic_lost": 1,
-      "artifacts_total": 133,
+      "artifacts_total": 179,
       "wasm_size": 13616,
       "error": null
     },
@@ -257,12 +257,12 @@
     {
       "file": "unknown-oracle-CAWGFKEL.wasm",
       "entity": "Unknown Oracle",
-      "restoration_pct": 83.0,
+      "restoration_pct": 85.7,
       "spec_functions": 10,
       "fn_clean": 1,
       "fn_partial": 9,
       "fn_logic_lost": 0,
-      "artifacts_total": 19,
+      "artifacts_total": 31,
       "wasm_size": 7554,
       "error": null
     },

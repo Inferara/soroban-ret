@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a `Result` getter left from a nested block keeps its paths (issue #80)
+
+A storage getter that writes its `Ok` / `Err` tag from a value block, and
+leaves that block with a `br` out of a nested one, is now rewritten into
+exact per-path arms before it is inlined: the block's value goes through a
+local set on each way out. band's per-symbol `RefDatum` read had rendered
+every stored record as `get(..).unwrap(); panic!();` (the constant `USD`
+path's branch was dropped); it now reads the record under `has`, keeps its
+decode checks as holes, and the caller tests the joined tag. A local written
+only integer flags and tested bare reads `if x != 0` / `if x == 0`.
+
 ### Fixed — a getter's `Option` tag built as `if has(k) { ..; 1 } else { 0 }` is the `has` test (issue #66)
 
 - A value `if` whose arms leave `1` and `0` was joined only when both arms

@@ -16739,9 +16739,10 @@ fn lift_inline_call_in(
     // its result's tag `0` (not stored) or `1` (read). Its join on whether
     // the key is stored is the contract's own (issue #80: fxdao-oracle's
     // `Option<CoreData>` getter read the value on both paths).
-    let getter = is_option_storage_getter(wasm_module, func);
+    let getter = is_option_storage_getter(wasm_module, func)
+        || is_result_storage_getter(wasm_module, target_idx, func);
     if std::env::var("DBG_NORESTRUCT").is_err() {
-        let o = super::restructure::restructure_regions(
+        let o = super::restructure::restructure_regions_with_locals(
             &mut structured,
             &|f| {
                 (exact && detect_i128_intrinsic(wasm_module, f).is_some())
@@ -16750,10 +16751,17 @@ fn lift_inline_call_in(
             &[],
             &[],
             &|f| LOOP_REGIONS.with(|c| c.get()) && reads_contract_storage(wasm_module, f),
+            Some(ctx.locals.len() as u32),
+            &|f| {
+                let ft = wasm_module.get_func_type(f)?;
+                Some((ft.params.len() as u32, ft.results.len() as u32))
+            },
         );
         if std::env::var("DBG_RESTRUCT").is_ok() && (o.regions > 0 || !o.refused.is_empty()) {
             eprintln!("[RESTRUCT] inlined func {target_idx} {o:?}");
         }
+        ctx.locals
+            .extend((0..o.synthetic_locals).map(|_| StackVal::Unknown));
         ctx.exact_function = o.regions > 0;
     }
     // Debug affordance: dump the structured body of an *inlined* (non-exported)
@@ -20646,6 +20654,52 @@ fn is_option_storage_getter(module: &WasmModule, func: &crate::wasm::ir::WasmFun
         )
     };
     reads && tag(0) && tag(1)
+}
+
+/// `func` reads contract storage (itself or through what it calls) and
+/// stores the value a `block (result ..)` yields as the tag at offset 0 of
+/// the result its first parameter points to: `local.get 0; block (result)
+/// .. end; store offset=0`, how a `Result<T, E>` getter writes `Ok` / `Err`
+/// (issue #80: band's per-symbol `RefDatum` read, whose `USD` path leaves
+/// that block over the stored-record path).
+fn is_result_storage_getter(
+    module: &WasmModule,
+    idx: u32,
+    func: &crate::wasm::ir::WasmFunction,
+) -> bool {
+    use crate::wasm::ir::{BlockType, WasmInstr as W};
+    let body = &func.body;
+    let tag_block = (0..body.len().saturating_sub(1)).any(|i| {
+        if !matches!(
+            (&body[i], &body[i + 1]),
+            (
+                W::LocalGet(0),
+                W::Block {
+                    block_type: BlockType::Value(_)
+                }
+            )
+        ) {
+            return false;
+        }
+        let mut depth = 0usize;
+        for (j, ins) in body.iter().enumerate().skip(i + 1) {
+            match ins {
+                W::Block { .. } | W::Loop { .. } | W::If { .. } => depth += 1,
+                W::End => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return matches!(
+                            body.get(j + 1),
+                            Some(W::I32Store8(0) | W::I32Store(0) | W::I64Store(0))
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    });
+    tag_block && reads_contract_storage(module, idx)
 }
 
 /// Whether `f` is, or calls, the host's `has_contract_data`: a region that

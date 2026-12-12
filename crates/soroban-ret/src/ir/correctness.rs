@@ -1787,6 +1787,148 @@ pub fn lifetime_extensions_under_has(
     ))
 }
 
+/// A local written only integer literals (a flag a joined value block left,
+/// such as a `Result` getter's `0` / `1` tag) and tested bare as an `if`
+/// condition reads `if x != 0`, and `if !x` reads `if x == 0`: Rust tests a
+/// `bool`, and the WASM `if` tests the integer for non-zero.
+pub fn integer_flag_conditions(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    use std::collections::HashMap;
+    fn is_int_literal(e: &SorobanExpr) -> bool {
+        matches!(
+            e,
+            SorobanExpr::I32Literal(_)
+                | SorobanExpr::U32Literal(_)
+                | SorobanExpr::I64Literal(_)
+                | SorobanExpr::U64Literal(_)
+        )
+    }
+    // name -> the values written to it.
+    fn writes(stmts: &[SorobanStmt], out: &mut HashMap<String, Vec<SorobanExpr>>) {
+        for s in stmts {
+            match s {
+                SorobanStmt::Let { name, value, .. } => {
+                    if !matches!(value, SorobanExpr::Deferred) {
+                        out.entry(name.clone()).or_default().push(value.clone());
+                    }
+                }
+                SorobanStmt::Assign { target, value } => {
+                    out.entry(target.clone()).or_default().push(value.clone());
+                }
+                SorobanStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    writes(then_body, out);
+                    writes(else_body, out);
+                }
+                SorobanStmt::Match { arms, .. } => {
+                    for a in arms {
+                        writes(&a.body, out);
+                    }
+                }
+                SorobanStmt::Loop { body }
+                | SorobanStmt::For { body, .. }
+                | SorobanStmt::Block(body) => writes(body, out),
+                _ => {}
+            }
+        }
+    }
+    fn name_of(e: &SorobanExpr) -> Option<String> {
+        match e {
+            SorobanExpr::Local(n) => Some(format!("var_{n}")),
+            SorobanExpr::NamedLocal(s) => Some(s.clone()),
+            _ => None,
+        }
+    }
+    fn rewrite(stmts: Vec<SorobanStmt>, flags: &HashMap<String, bool>) -> Vec<SorobanStmt> {
+        let is_flag = |e: &SorobanExpr| name_of(e).is_some_and(|n| flags.get(&n) == Some(&true));
+        stmts
+            .into_iter()
+            .map(|s| match s {
+                SorobanStmt::If {
+                    condition,
+                    then_body,
+                    else_body,
+                } => {
+                    let zero = || Box::new(SorobanExpr::I32Literal(0));
+                    let condition = match condition {
+                        c if is_flag(&c) => SorobanExpr::Ne(Box::new(c), zero()),
+                        SorobanExpr::Not(inner) if is_flag(&inner) => {
+                            SorobanExpr::Eq(inner, zero())
+                        }
+                        c => c,
+                    };
+                    SorobanStmt::If {
+                        condition,
+                        then_body: rewrite(then_body, flags),
+                        else_body: rewrite(else_body, flags),
+                    }
+                }
+                SorobanStmt::Match { scrutinee, arms } => SorobanStmt::Match {
+                    scrutinee,
+                    arms: arms
+                        .into_iter()
+                        .map(|mut a| {
+                            a.body = rewrite(std::mem::take(&mut a.body), flags);
+                            a
+                        })
+                        .collect(),
+                },
+                SorobanStmt::Loop { body } => SorobanStmt::Loop {
+                    body: rewrite(body, flags),
+                },
+                SorobanStmt::For {
+                    var,
+                    start,
+                    end,
+                    step,
+                    body,
+                } => SorobanStmt::For {
+                    var,
+                    start,
+                    end,
+                    step,
+                    body: rewrite(body, flags),
+                },
+                SorobanStmt::Block(body) => SorobanStmt::Block(rewrite(body, flags)),
+                other => other,
+            })
+            .collect()
+    }
+    let mut written = HashMap::new();
+    writes(&stmts, &mut written);
+    // A flag is written integer literals, or copies of other flags (a join
+    // of joins); refine to the greatest fixpoint.
+    let mut flags: HashMap<String, bool> = written
+        .iter()
+        .map(|(n, vs)| {
+            let ok = vs.iter().all(|v| is_int_literal(v) || name_of(v).is_some());
+            (n.clone(), ok)
+        })
+        .collect();
+    loop {
+        let mut changed = false;
+        for (n, vs) in &written {
+            if flags[n]
+                && !vs.iter().all(|v| {
+                    is_int_literal(v) || name_of(v).is_some_and(|m| flags.get(&m) == Some(&true))
+                })
+            {
+                flags.insert(n.clone(), false);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    if !flags.values().any(|v| *v) {
+        return stmts;
+    }
+    rewrite(stmts, &flags)
+}
+
 // ---------------------------------------------------------------------------
 // Minimal generic walkers (the IR has no shared visitor; these stay local).
 // ---------------------------------------------------------------------------
@@ -6762,5 +6904,63 @@ mod tests {
         assert_eq!(dbg(&out[1]), dbg(&assign(SorobanExpr::UnknownVal)));
         assert_eq!(dbg(&out[2]), dbg(&assign(tfield(call(), "1"))));
         assert_eq!(dbg(&out[3]), dbg(&assign(SorobanExpr::Param("n".into()))));
+    }
+
+    #[test]
+    fn integer_flag_tested_bare_reads_against_zero() {
+        let flag = || SorobanExpr::NamedLocal("f".into());
+        let body = vec![
+            SorobanStmt::Let {
+                name: "f".into(),
+                mutable: true,
+                value: SorobanExpr::Deferred,
+            },
+            SorobanStmt::Assign {
+                target: "f".into(),
+                value: SorobanExpr::I32Literal(1),
+            },
+            SorobanStmt::If {
+                condition: flag(),
+                then_body: vec![],
+                else_body: vec![],
+            },
+            SorobanStmt::If {
+                condition: SorobanExpr::Not(Box::new(flag())),
+                then_body: vec![],
+                else_body: vec![],
+            },
+        ];
+        let out = integer_flag_conditions(body.clone());
+        assert!(matches!(
+            &out[2],
+            SorobanStmt::If {
+                condition: SorobanExpr::Ne(..),
+                ..
+            }
+        ));
+        assert!(matches!(
+            &out[3],
+            SorobanStmt::If {
+                condition: SorobanExpr::Eq(..),
+                ..
+            }
+        ));
+        // A flag also written a non-literal keeps its bare condition.
+        let mut mixed = body;
+        mixed.insert(
+            2,
+            SorobanStmt::Assign {
+                target: "f".into(),
+                value: SorobanExpr::BoolLiteral(true),
+            },
+        );
+        let out = integer_flag_conditions(mixed);
+        assert!(matches!(
+            &out[3],
+            SorobanStmt::If {
+                condition: SorobanExpr::NamedLocal(_),
+                ..
+            }
+        ));
     }
 }
