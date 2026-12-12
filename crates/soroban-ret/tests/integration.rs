@@ -5388,6 +5388,40 @@ fn a_void_helper_early_return_puts_its_error_in_the_else() {
     );
 }
 
+/// Issue #66: fxdao-oracle's admin entry points read `CoreData` through a
+/// helper that traps with `Option::unwrap`'s panic when it is missing. The
+/// trap lifted as `if todo!() { panic!() }` before the read; it is the
+/// read's own `.unwrap()`.
+#[test]
+fn fxdao_oracle_admin_reads_unwrap_their_core_data() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/fxdao-oracle-CB5OTV4G.wasm");
+    let src = decompile(wasm).expect("fxdao-oracle should decompile");
+    for f in [
+        "pub fn upgrade",
+        "pub fn set_core_data",
+        "pub fn set_assets_data",
+        "pub fn set_quota",
+        "pub fn set_records",
+    ] {
+        assert_in_fn(
+            &src,
+            f,
+            &[
+                ".get::<_, CoreData>(&vp)\n            .unwrap()\n            .adm\n            .require_auth();",
+            ],
+        );
+        let at = src.find(f).expect("fn");
+        let end = src[at + 1..]
+            .find("\n    pub fn ")
+            .map_or(src.len(), |e| at + 1 + e);
+        assert!(
+            !src[at..end].contains("if todo!(\"unknown value\") {\n            panic!();"),
+            "{f} keeps a lost guard:\n{}",
+            &src[at..end]
+        );
+    }
+}
+
 /// aqua-amm's `apply_upgrade` stores the result of reading `FutureWASM`,
 /// after `update_current_contract_wasm` with it. The store of the read's
 /// value turned the last statement into its `let` whatever that statement

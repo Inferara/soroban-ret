@@ -183,7 +183,12 @@ const EXECUTED_FN_FLOOR: usize = 140;
 /// (6 functions, 440 cases, 0 divergences). Its `transfer` reaches the same
 /// `to_muxed_id` hole as `transfer` in the two SDK 26 events fixtures (96
 /// cases): the muxed id is not tracked to the field it is published in.
-const HOLE_CASE_CEILING: usize = 2929;
+///
+/// 2730 with issue #66's `Option::unwrap` guards: fxdao-oracle's five admin
+/// entry points no longer stop at `if todo!() { panic!() }` before their
+/// `CoreData` read, so their cases run to completion (199 fewer hole cases).
+/// `set_records` now stops at the `todo!()` value of its first record write.
+const HOLE_CASE_CEILING: usize = 2730;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.

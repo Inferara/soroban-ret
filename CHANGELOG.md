@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a missing-key trap through `Option::unwrap`'s panic is the read's `.unwrap()` (issue #66)
+
+- A helper that reads an optional storage value and then traps on `None`
+  through a panic helper whose message is exactly Rust's
+  ``called `Option::unwrap()` on a `None` value`` lifted as
+  `if todo!() { panic!() }` before the read. The guard tests the read's own
+  found/missing flag, so it is the read's `.unwrap()`: the guard is gone
+  and the read stays `get(&k).unwrap()`. A guard raising a contract error,
+  or a panic with any other message, is left as it was.
+- A keyed storage-get wrapper took "the first constant argument" as its key
+  variant. fxdao-oracle's func 48 stores its arguments as the key's fields
+  and sets the tag itself, so `set_records` read a made-up
+  `AssetsKeys::AssetsData` with `.unwrap()` that traps where the original
+  returns `None`. The variant now comes only from the parameter the
+  wrapper passes straight to its key constructor (the liquidity pool's
+  func 20); otherwise the wrapper is not lifted as a keyed get.
+
+5 guards removed and 1 wrong read dropped, all in fxdao-oracle (restoration
+88.5 → 90.0, clean functions 1 → 4; overall 86.8 → 86.9). Corpus errors
+unchanged (195). Equivalence: 0 divergences, hole cases 2929 → 2730.
+`set_records`' remaining writes are still wrong on main (lost loop,
+fieldless keys) and now sit behind a `todo!()` value.
+
 ### Fixed — a getter's `Option` tag built as `if has(k) { ..; 1 } else { 0 }` is the `has` test (issue #66)
 
 - A value `if` whose arms leave `1` and `0` was joined only when both arms
