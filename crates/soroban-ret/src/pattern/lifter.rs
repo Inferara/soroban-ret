@@ -17212,6 +17212,33 @@ fn lift_inline_call_in(
     }
 }
 
+/// Every binding `e` reads, at any depth: `Local(n)` and `var_n`. Walks
+/// with [`crate::ir::correctness::map_subexprs`], which reaches every
+/// nested expression (an enum's payload, a map's entries, `Some(..)`), so a
+/// caller binding passed inside one is not taken for the helper's
+/// (Greptile on PR #194).
+fn expr_binding_refs(e: &SorobanExpr, out: &mut HashSet<u32>) {
+    fn rec(e: SorobanExpr, out: &RefCell<&mut HashSet<u32>>) -> SorobanExpr {
+        match &e {
+            SorobanExpr::Local(n) => {
+                out.borrow_mut().insert(*n);
+            }
+            SorobanExpr::NamedLocal(name) => {
+                if let Some(n) = name
+                    .strip_prefix("var_")
+                    .and_then(|d| d.parse::<u32>().ok())
+                {
+                    out.borrow_mut().insert(n);
+                }
+            }
+            _ => {}
+        }
+        crate::ir::correctness::map_subexprs(e, &|x| rec(x, out))
+    }
+    let out = RefCell::new(out);
+    rec(e.clone(), &out);
+}
+
 /// The caller's bindings an inlined helper can reach: through its
 /// arguments, and through memory, every binding a frame slot holds when the
 /// helper starts (it may load one and store it into another of the caller's
@@ -17229,7 +17256,7 @@ fn caller_binding_refs(
             StackVal::LetBinding(n) | StackVal::LoopPhi(n) => {
                 out.insert(*n);
             }
-            StackVal::HostCallResult(e) => crate::ir::optimizer::collect_local_refs_expr(e, out),
+            StackVal::HostCallResult(e) => expr_binding_refs(e, out),
             StackVal::BinOp(a, _, b) | StackVal::Compare(a, _, b) => {
                 walk(a, out);
                 walk(b, out);
@@ -38537,6 +38564,29 @@ mod tests {
     //! for narrow unit tests of attacker-surface helpers so future regressions
     //! land here first.
     use super::*;
+
+    /// A caller binding passed to a helper inside an enum payload, a map or
+    /// `Some(..)` is the caller's (Greptile on PR #194).
+    #[test]
+    fn caller_bindings_nested_in_an_argument_are_the_callers() {
+        let arg = |e: SorobanExpr| StackVal::HostCallResult(Box::new(e));
+        let args = [
+            arg(SorobanExpr::EnumConstruct {
+                type_name: "DataKey".into(),
+                variant: "Balance".into(),
+                fields: vec![SorobanExpr::Local(2)],
+            }),
+            arg(SorobanExpr::MapConstruct(vec![(
+                SorobanExpr::U32Literal(1),
+                SorobanExpr::NamedLocal("var_3".into()),
+            )])),
+            arg(SorobanExpr::Some(Box::new(SorobanExpr::Local(4)))),
+        ];
+        let refs = caller_binding_refs(&args, &HashMap::new());
+        for k in [2, 3, 4] {
+            assert!(refs.contains(&k), "{k} missing from {refs:?}");
+        }
+    }
 
     // ----- split_shared_in_stmts (Greptile P1 on PR #194) ---------------
 
