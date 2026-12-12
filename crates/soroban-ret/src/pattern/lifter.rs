@@ -28415,6 +28415,28 @@ fn decode_fails_only_on_wrong_tag(
     func_idx: u32,
     class: DecodeHelperClass,
 ) -> bool {
+    decode_fails_on_wrong_tag_with(module, func_idx, class, None)
+}
+
+/// [`decode_fails_only_on_wrong_tag`], and each failing path that returns
+/// stores exactly `status` at `out + 0`: a caller that tests the status for
+/// that one value treats any other as success and reads the payload
+/// (Greptile on PR #188).
+fn decode_fails_only_on_wrong_tag_with_status(
+    module: &WasmModule,
+    func_idx: u32,
+    class: DecodeHelperClass,
+    status: i64,
+) -> bool {
+    decode_fails_on_wrong_tag_with(module, func_idx, class, Some(status))
+}
+
+fn decode_fails_on_wrong_tag_with(
+    module: &WasmModule,
+    func_idx: u32,
+    class: DecodeHelperClass,
+    failing_status: Option<i64>,
+) -> bool {
     use crate::wasm::ir::{BlockType, WasmInstr as I};
     #[derive(Clone, Copy, PartialEq, Debug)]
     enum V {
@@ -28759,6 +28781,13 @@ fn decode_fails_only_on_wrong_tag(
         }
         let fails = trapped || p.status != Some(V::C(0));
         if fails && !wrong_type(&p.facts) {
+            return false;
+        }
+        if let Some(want) = failing_status
+            && !trapped
+            && p.status != Some(V::C(0))
+            && p.status != Some(V::C(want))
+        {
             return false;
         }
     }
@@ -29489,12 +29518,12 @@ fn detect_fallible_keyed_int128_getter(
     }
     let ty = match detect_tryfromval_decode_helper(module, *decode)? {
         class @ DecodeHelperClass::U128
-            if decode_fails_only_on_wrong_tag(module, *decode, class) =>
+            if decode_fails_only_on_wrong_tag_with_status(module, *decode, class, 1) =>
         {
             Int128Type::U128
         }
         class @ DecodeHelperClass::I128
-            if decode_fails_only_on_wrong_tag(module, *decode, class) =>
+            if decode_fails_only_on_wrong_tag_with_status(module, *decode, class, 1) =>
         {
             Int128Type::I128
         }
@@ -43768,7 +43797,14 @@ mod tests {
 
     #[test]
     fn decode_fails_only_on_wrong_tag_reads_the_paths() {
-        let helper = |object_path: &str| {
+        let helper = |object_path: &str| helper_with(object_path, 1, None);
+        // A caller testing the status for `1` reads any other as success
+        // (Greptile on PR #188): a wrong type that stores `2` is a failure
+        // the plain proof accepts and the exact one refuses.
+        assert!(helper_with("local.get 1 call $obj_to_u64", 1, Some(1)));
+        assert!(helper_with("local.get 1 call $obj_to_u64", 2, None));
+        assert!(!helper_with("local.get 1 call $obj_to_u64", 2, Some(1)));
+        fn helper_with(object_path: &str, fail: i64, exact: Option<i64>) -> bool {
             let wat = format!(
                 r#"(module
                     (import "i" "0" (func $obj_to_u64 (param i64) (result i64)))
@@ -43779,7 +43815,7 @@ mod tests {
                             if
                                 local.get 2 i32.const 6 i32.ne
                                 if
-                                    i64.const 1 local.set 3
+                                    i64.const {fail} local.set 3
                                     i64.const 34359740419
                                     br 2
                                 end
@@ -43794,8 +43830,13 @@ mod tests {
             );
             let m = WasmModule::parse(&wat::parse_str(&wat).expect("wat parses"))
                 .expect("module parses");
-            decode_fails_only_on_wrong_tag(&m, 1, DecodeHelperClass::U64)
-        };
+            match exact {
+                Some(st) => {
+                    decode_fails_only_on_wrong_tag_with_status(&m, 1, DecodeHelperClass::U64, st)
+                }
+                None => decode_fails_only_on_wrong_tag(&m, 1, DecodeHelperClass::U64),
+            }
+        }
         assert!(helper("local.get 1 call $obj_to_u64"));
         assert!(!helper(
             "local.get 1 call $obj_to_u64 local.tee 1 i64.const 100 i64.gt_u \
