@@ -1,6 +1,6 @@
 {
   "corpus": "benchmark-data/mainnet",
-  "overall_restoration": 86.9,
+  "overall_restoration": 87.0,
   "contracts": [
     {
       "file": "aqua-amm-CBQDHNBF.wasm",
@@ -10,19 +10,19 @@
       "fn_clean": 13,
       "fn_partial": 61,
       "fn_logic_lost": 1,
-      "artifacts_total": 572,
+      "artifacts_total": 570,
       "wasm_size": 44514,
       "error": null
     },
     {
       "file": "aqua-rewards-CCY2PXGM.wasm",
       "entity": "Aqua Rewards",
-      "restoration_pct": 86.2,
+      "restoration_pct": 86.5,
       "spec_functions": 76,
-      "fn_clean": 17,
+      "fn_clean": 16,
       "fn_partial": 55,
-      "fn_logic_lost": 4,
-      "artifacts_total": 1921,
+      "fn_logic_lost": 5,
+      "artifacts_total": 1880,
       "wasm_size": 54833,
       "error": null
     },
