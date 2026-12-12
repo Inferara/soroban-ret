@@ -5574,3 +5574,27 @@ fn a_helpers_joined_bool_used_as_a_number_is_one_or_zero() {
         "the helper's flag is read as a number:\n{src}"
     );
 }
+
+/// Issue #80: blend's positions loader is `block { if has(key) { unpack the
+/// stored maps into out; br 1 } default(out) }`. The walk passed the `br`,
+/// so the default's three `map_new()`s replaced what it loaded, and
+/// `bad_debt` wrote the backstop's positions back as empty maps (and tested
+/// `len() > 0` of a fresh map). A slot the arm and the default write
+/// differently is unknown after the block.
+#[test]
+fn a_loaded_record_is_not_its_default() {
+    cov_mark::check!(slot_exit_arm_differs);
+    let pool = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/blend-fixed-pool-CAJJZSGM.wasm"
+    ))
+    .expect("decompile blend pool");
+    let body = body_after(&pool, "pub fn bad_debt(");
+    assert!(
+        !body.contains("Positions {"),
+        "a fabricated record:\n{body}"
+    );
+    assert!(
+        !body.contains("map.len() > 0"),
+        "a fresh map's length:\n{body}"
+    );
+}

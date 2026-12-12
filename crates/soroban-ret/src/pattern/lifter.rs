@@ -6117,7 +6117,7 @@ impl<'a> LiftContext<'a> {
     }
 
     fn lift_instruction_inner(&mut self, instr: &crate::wasm::ir::WasmInstr) {
-        self.check_call_stores();
+        self.before_instruction(instr);
         use crate::wasm::ir::WasmInstr;
         if matches!(instr, WasmInstr::Call(_) | WasmInstr::CallIndirect(_)) {
             CALLS_LIFTED.with(|c| c.set(c.get() + 1));
@@ -9780,6 +9780,51 @@ impl<'a> LiftContext<'a> {
     /// limb is stale (issue #74: liquidity-pool `deposit` read the
     /// total-share count where its share-balance getter writes the user's
     /// balance). It becomes unknown.
+    /// Before each instruction: the stores a call made (see
+    /// [`Self::check_call_stores`]) and the frame slots an `if` arm leaving
+    /// its block wrote ([`SlotExitArms`]). Out of line: the instruction
+    /// lifter's frame is at the stack limit.
+    #[inline(never)]
+    fn before_instruction(&mut self, instr: &crate::wasm::ir::WasmInstr) {
+        self.check_call_stores();
+        self.slot_exit_arms_at(instr as *const crate::wasm::ir::WasmInstr as usize);
+    }
+
+    /// A [`SlotExitArms`] `br` keeps the frame slots; the instruction after
+    /// its block makes each slot that holds another value now unknown.
+    fn slot_exit_arms_at(&mut self, addr: usize) {
+        let (branch, close) = SLOT_EXIT_ARMS.with(|r| {
+            let r = r.borrow();
+            (r.branches.get(&addr).copied(), r.closes.get(&addr).copied())
+        });
+        if let Some(key) = branch {
+            let snap = (
+                self.frame_slots.borrow().clone(),
+                *self.next_frame_id.borrow(),
+            );
+            SLOT_EXIT_ARMS.with(|r| r.borrow_mut().snapshots.entry(key).or_default().push(snap));
+        }
+        let Some(key) = close else {
+            return;
+        };
+        let Some(snaps) = SLOT_EXIT_ARMS.with(|r| r.borrow_mut().snapshots.remove(&key)) else {
+            return;
+        };
+        let mut slots = self.frame_slots.borrow_mut();
+        for (snap, fresh_frames) in &snaps {
+            let keys: HashSet<(u32, i32)> = snap.keys().chain(slots.keys()).copied().collect();
+            for k in keys {
+                if k.0 >= *fresh_frames && !snap.contains_key(&k) {
+                    continue;
+                }
+                if snap.get(&k) != slots.get(&k) && slots.get(&k) != Some(&StackVal::Unknown) {
+                    cov_mark::hit!(slot_exit_arm_differs);
+                    slots.insert(k, StackVal::Unknown);
+                }
+            }
+        }
+    }
+
     fn check_call_stores(&mut self) {
         let Some(check) = self.pending_store_check.take() else {
             return;
@@ -16015,6 +16060,15 @@ fn lift_function_body_once(
         t.clear();
         niche_proof_arms(&structured, &mut t);
     });
+    SLOT_EXIT_ARMS.with(|r| {
+        let mut r = r.borrow_mut();
+        *r = SlotExitArms::default();
+        let SlotExitArms {
+            branches, closes, ..
+        } = &mut *r;
+        register_slot_exit_arms(&structured, branches, closes);
+        register_slot_exit_arms(&unrewritten, branches, closes);
+    });
     I128_LOWER_FAILURES.with(|c| c.set(0));
     ctx.exact_function = restructured;
     ctx.at_body_top = true;
@@ -16781,20 +16835,10 @@ fn lift_inline_call_in(
     let fid_start = *ctx.next_frame_id.borrow();
     // This body's arms, for its own lift only: its tree is freed after it,
     // and another tree may reuse the addresses.
-    let mut niche_arms = HashMap::new();
-    niche_proof_arms(&structured, &mut niche_arms);
-    NICHE_PROOF_ARMS.with(|t| {
-        t.borrow_mut()
-            .extend(niche_arms.iter().map(|(k, v)| (*k, *v)))
-    });
+    register_inline_body_arms(&structured);
     ctx.at_body_top = true;
     ctx.lift_structured(&structured);
-    NICHE_PROOF_ARMS.with(|t| {
-        let mut t = t.borrow_mut();
-        for k in niche_arms.keys() {
-            t.remove(k);
-        }
-    });
+    unregister_inline_body_arms();
     // A self-recursive helper is inlined only to a fixed depth, so what its
     // lift wrote into the CALLER's frame slots is one unrolled guess, not
     // its result (issue #74: the liquidity pool's integer square root
@@ -20414,6 +20458,9 @@ thread_local! {
     /// address of the call before it when it has the shape of a failed
     /// decode's trap ([`typed_decode_trap_at`]). Lifted as `if c { panic!() }`
     /// so the trap is kept where the arm's `return` is made explicit.
+    /// The `if` arms leaving their block, of the bodies being lifted (see
+    /// [`SlotExitArms`]).
+    static SLOT_EXIT_ARMS: RefCell<SlotExitArms> = RefCell::new(SlotExitArms::default());
     static TRAP_BRANCH_GUARDS: RefCell<HashMap<usize, Option<usize>>> =
         RefCell::new(HashMap::new());
     /// The `if` arms of the function being lifted, inlined helpers
@@ -37053,6 +37100,132 @@ struct SlotWrite {
 
 /// Type alias for the ordered static-slot write log.
 type SlotWriteLog = Vec<SlotWrite>;
+
+/// `block { .. if c { A; br 1 } R } next`: the arm leaves the block, and
+/// `R` runs only when it is not taken. The walk drops the `br` and runs `R`
+/// after `A`, so a frame slot both write holds `R`'s value at `next`
+/// whatever `c` was (issue #80: blend's positions loader is `if has {
+/// unpack the stored maps into out; br 1 } default(out)`, and the default's
+/// three `map_new()`s replaced what it loaded, so `bad_debt` wrote the
+/// backstop's positions back as empty maps). The slots at the `br` are
+/// kept, and at `next` a slot holding another value is unknown. See
+/// [`LiftContext::before_instruction`].
+type SlotMap = HashMap<(u32, i32), StackVal>;
+
+/// One inlined body's registrations (see [`register_inline_body_arms`]).
+type InlineArms = (Vec<usize>, HashMap<usize, usize>, HashMap<usize, usize>);
+
+#[derive(Default)]
+struct SlotExitArms {
+    /// The arm's closing `br 1` (address) → its block (key).
+    branches: HashMap<usize, usize>,
+    /// The first instruction after a block (address) → its key.
+    closes: HashMap<usize, usize>,
+    /// The frame slots at each `br` out of a block, by key, with the first
+    /// frame id not allocated yet: a frame allocated later (a helper called
+    /// after the `br`) is scratch the `br` path never had.
+    snapshots: HashMap<usize, Vec<(SlotMap, u32)>>,
+    /// The registrations of the inlined bodies being lifted, innermost last:
+    /// their niche-proof arms, branches and closes.
+    inlined: Vec<InlineArms>,
+}
+
+/// An inlined body's address-keyed tables, its [`NICHE_PROOF_ARMS`] and
+/// [`SlotExitArms`], registered for its own lift (its tree is freed after
+/// it, and another tree may reuse the addresses) and kept on
+/// [`SlotExitArms::inlined`] until [`unregister_inline_body_arms`]. Out of
+/// line, and nothing in the inlining frame: it is on the lifter's
+/// recursion, at the stack limit.
+#[inline(never)]
+fn register_inline_body_arms(seq: &[super::structurize::StructuredBlock]) {
+    let mut niche = HashMap::new();
+    niche_proof_arms(seq, &mut niche);
+    NICHE_PROOF_ARMS.with(|t| t.borrow_mut().extend(niche.iter().map(|(k, v)| (*k, *v))));
+    let (mut branches, mut closes) = (HashMap::new(), HashMap::new());
+    register_slot_exit_arms(seq, &mut branches, &mut closes);
+    SLOT_EXIT_ARMS.with(|r| {
+        let mut r = r.borrow_mut();
+        r.branches.extend(branches.iter().map(|(k, v)| (*k, *v)));
+        r.closes.extend(closes.iter().map(|(k, v)| (*k, *v)));
+        r.inlined
+            .push((niche.into_keys().collect(), branches, closes));
+    });
+}
+
+/// Removes what the last [`register_inline_body_arms`] registered.
+#[inline(never)]
+fn unregister_inline_body_arms() {
+    let Some((niche, branches, closes)) = SLOT_EXIT_ARMS.with(|r| r.borrow_mut().inlined.pop())
+    else {
+        return;
+    };
+    NICHE_PROOF_ARMS.with(|t| {
+        let mut t = t.borrow_mut();
+        for k in &niche {
+            t.remove(k);
+        }
+    });
+    SLOT_EXIT_ARMS.with(|r| {
+        let mut r = r.borrow_mut();
+        for k in branches.keys() {
+            r.branches.remove(k);
+        }
+        for (k, key) in &closes {
+            r.closes.remove(k);
+            r.snapshots.remove(key);
+        }
+    });
+}
+
+/// Registers the [`SlotExitArms`] of `seq` (nested ones included) into
+/// `branches` and `closes`.
+fn register_slot_exit_arms(
+    seq: &[super::structurize::StructuredBlock],
+    branches: &mut HashMap<usize, usize>,
+    closes: &mut HashMap<usize, usize>,
+) {
+    use super::structurize::StructuredBlock as B;
+    use crate::wasm::ir::{BlockType, WasmInstr as W};
+    for (i, b) in seq.iter().enumerate() {
+        if let (
+            B::Block {
+                block_type: BlockType::Empty,
+                body,
+            },
+            Some(B::Instruction(next)),
+        ) = (b, seq.get(i + 1))
+        {
+            let key = body.as_ptr() as usize;
+            for (j, item) in body.iter().enumerate() {
+                if j + 1 < body.len()
+                    && let B::IfElse {
+                        block_type: BlockType::Empty,
+                        then_body,
+                        ..
+                    } = item
+                    && let Some(B::Instruction(br @ W::Br(1))) = then_body.last()
+                {
+                    branches.insert(br as *const W as usize, key);
+                    closes.insert(next as *const W as usize, key);
+                }
+            }
+        }
+        match b {
+            B::Block { body, .. } | B::Loop { body, .. } => {
+                register_slot_exit_arms(body, branches, closes)
+            }
+            B::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                register_slot_exit_arms(then_body, branches, closes);
+                register_slot_exit_arms(else_body, branches, closes);
+            }
+            _ => {}
+        }
+    }
+}
 
 /// Convert a stack value to a SorobanExpr, decoding packed Soroban Val constants.
 ///
