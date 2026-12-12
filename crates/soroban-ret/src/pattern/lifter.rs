@@ -4753,6 +4753,48 @@ impl<'a> LiftContext<'a> {
         }
     }
 
+    /// A call to a helper proven to be `get::<_, bool>(&KEY).unwrap_or(false)`
+    /// (issue #66): bound once, since the bytecode reads the key once.
+    /// `Some(true)` when lowered. Out of line to keep the instruction
+    /// lifter's frame small.
+    #[inline(never)]
+    fn try_lower_defaulting_bool_getter(
+        &mut self,
+        target: u32,
+        args: &[StackVal],
+        num_results: usize,
+    ) -> Option<bool> {
+        if num_results != 1 || !args.is_empty() {
+            return None;
+        }
+        let getter = detect_defaulting_bool_getter(self.wasm_module, self.registry, target)?;
+        // A binding id unique across the function, from the counter the
+        // joined flags use: `locals.len()` repeats in sibling branches, and
+        // the id marks the binding as a flag (PR #186 review).
+        let var_idx = {
+            let mut ctr = self.next_frame_id.borrow_mut();
+            *ctr += 1;
+            PROTO_BINDING_BASE + *ctr
+        };
+        self.stmts.push(SorobanStmt::Let {
+            name: format!("var_{var_idx}"),
+            mutable: false,
+            value: SorobanExpr::StorageGet {
+                storage_type: getter.storage_type,
+                key: Box::new(getter.key),
+                unwrap: false,
+                on_missing: Some(Box::new(SorobanExpr::BoolLiteral(false))),
+            },
+        });
+        self.stack.push(StackVal::LetBinding(var_idx));
+        // The helper's `i32` result is the flag: a caller using it as a
+        // number reads `1` / `0`, as for a joined flag (PR #186 review).
+        BOOL_JOIN_BINDINGS.with(|t| t.borrow_mut().insert(var_idx));
+        self.found_host_calls = true;
+        cov_mark::hit!(defaulting_bool_getter_recovered);
+        Some(true)
+    }
+
     /// A dynamic (loop-indexed) write `frame[base + coeff*i]` may land on any
     /// static slot whose offset is `>= base` and congruent to `base` modulo
     /// `coeff`. Since the analyzer doesn't know the loop bound, conservatively
@@ -6993,6 +7035,10 @@ impl<'a> LiftContext<'a> {
                             self.found_host_calls = true;
                             cov_mark::hit!(defaulting_collection_getter_recovered);
                             true
+                        } else if let Some(h) =
+                            self.try_lower_defaulting_bool_getter(*target_idx, &args, num_results)
+                        {
+                            h
                         } else if let Some(h) =
                             self.try_lower_defaulting_i128_getter(*target_idx, &args, num_results)
                         {
@@ -29863,6 +29909,154 @@ enum Int128Type {
     I128,
 }
 
+/// A recognized defaulting `bool` getter: see
+/// [`detect_defaulting_bool_getter`].
+struct DefaultingBoolGetterInfo {
+    storage_type: StorageType,
+    key: SorobanExpr,
+}
+
+/// Recognize a "defaulting bool getter" (issue #66): a zero-parameter
+/// `() -> i32` helper implementing
+/// `env.storage().<dur>().get::<_, bool>(&KEY).unwrap_or(false)` — comet's
+/// `Freeze` flag, whose lost result guarded five entry points. The whole
+/// body is matched, so every path is the getter's:
+///
+/// ```text
+/// block
+///   <key> local.tee k  i64.const ST  call has
+///   if (result i32)
+///     i32.const 1
+///     local.get k  i64.const ST  call get
+///     i32.wrap_i64  i32.const 255  i32.and  local.tee t
+///     i32.const 0  i32.ne  i32.const 1  i32.shl     ;; t != 0 → 2
+///     local.get t  i32.const 1  i32.eq  select       ;; t == 1 → 1
+///     local.tee t  i32.const 2  i32.eq  br_if 1      ;; not a bool → trap
+///     local.get t  i32.const 0  i32.ne
+///   else
+///     i32.const 0                                    ;; missing → false
+///   end
+///   return
+/// end
+/// unreachable
+/// ```
+///
+/// The SDK's `bool` decode reads tag `True` (1) as `true` and `False` (0)
+/// as `false` and fails on any other tag, which `get` unwraps into a trap:
+/// exactly the three outcomes above. `<key>` is a constant or a call of a
+/// key constructor whose result [`load_struct_const_key`] proves.
+fn detect_defaulting_bool_getter(
+    module: &WasmModule,
+    registry: &TypeRegistry,
+    func_idx: u32,
+) -> Option<DefaultingBoolGetterInfo> {
+    use crate::wasm::ir::{BlockType, WasmInstr as W, WasmType};
+    let ft = module.get_func_type(func_idx)?;
+    if !ft.params.is_empty() || ft.results.as_slice() != [WasmType::I32] {
+        return None;
+    }
+    let func = module.get_function(func_idx)?;
+    let body = func.body.as_slice();
+    let body = match body {
+        [rest @ .., W::End] if !matches!(rest.last(), Some(W::Unreachable)) => body,
+        [rest @ .., W::End] => rest,
+        _ => body,
+    };
+    let [W::Block { .. }, rest @ ..] = body else {
+        return None;
+    };
+    // The key: a constant, or one constant passed to a key constructor.
+    let (key_len, ctor) = match rest {
+        [W::I64Const(_), W::LocalTee(_), ..] => (1, None),
+        [
+            W::I32Const(_) | W::I64Const(_),
+            W::Call(c),
+            W::LocalTee(_),
+            ..,
+        ] => (2, Some(*c)),
+        _ => return None,
+    };
+    let rest = &rest[key_len..];
+    let [
+        W::LocalTee(k),
+        W::I64Const(st),
+        W::Call(has),
+        W::If {
+            block_type: BlockType::Value(WasmType::I32),
+        },
+        W::I32Const(1),
+        W::LocalGet(k2),
+        W::I64Const(st2),
+        W::Call(get),
+        W::I32WrapI64,
+        W::I32Const(255),
+        W::I32And,
+        W::LocalTee(t),
+        W::I32Const(0),
+        W::I32Ne,
+        W::I32Const(1),
+        W::I32Shl,
+        W::LocalGet(t2),
+        W::I32Const(1),
+        W::I32Eq,
+        W::Select,
+        W::LocalTee(t3),
+        W::I32Const(2),
+        W::I32Eq,
+        W::BrIf(1),
+        W::LocalGet(t4),
+        W::I32Const(0),
+        W::I32Ne,
+        W::Else,
+        W::I32Const(0),
+        W::End,
+        W::Return,
+        W::End,
+        W::Unreachable,
+    ] = rest
+    else {
+        return None;
+    };
+    if k != k2 || st != st2 || t != t2 || t != t3 || t != t4 || k == t {
+        return None;
+    }
+    // The reads are the host's, with nothing else done (Greptile P1 on PR
+    // #186: a helper reaching the host may also bump a lifetime, which the
+    // recovered `get` would drop). `get` is the host import itself; `has`
+    // is the import or its one-line `== true` wrapper.
+    let import = |f: u32, name: &str| {
+        module
+            .imports
+            .get_by_index(f)
+            .is_some_and(|hf| hf.module == HostModule::Ledger && hf.name == name)
+    };
+    let has_is_read = import(*has, "has_contract_data")
+        || module.get_function(*has).is_some_and(|f| {
+            matches!(
+                f.body.as_slice(),
+                [W::LocalGet(0), W::LocalGet(1), W::Call(h), W::I64Const(1), W::I64Eq]
+                | [W::LocalGet(0), W::LocalGet(1), W::Call(h), W::I64Const(1), W::I64Eq, W::End]
+                    if import(*h, "has_contract_data")
+            )
+        });
+    if !has_is_read || !import(*get, "get_contract_data") {
+        return None;
+    }
+    // A key constructor only builds the key: its whole call closure stays in
+    // the value-building host modules. The key read off it replaces its
+    // body, so anything else it did (an event, a storage write) would be
+    // lost (PR #186 review).
+    if let Some(c) = ctor
+        && !is_pure_key_ctor(module, c)
+    {
+        return None;
+    }
+    let storage_type = detect_storage_type_in_chain(module, func_idx, 3)?;
+    let key = load_struct_const_key(module, registry, func)?;
+    cov_mark::hit!(defaulting_bool_getter_classified);
+    Some(DefaultingBoolGetterInfo { storage_type, key })
+}
+
 /// A `get(&key).unwrap_or(0)` helper for a 128-bit integer, writing the value
 /// as `[lo@0, hi@8]` through its result pointer: the original key-less `u128`
 /// form ([`detect_defaulting_u128_getter`]), or one whose key is built from
@@ -38090,6 +38284,73 @@ mod tests {
     //! for narrow unit tests of attacker-surface helpers so future regressions
     //! land here first.
     use super::*;
+
+    /// Issue #66: comet's `Freeze` helper (func 91) is
+    /// `get::<_, bool>(&DataKey::Freeze).unwrap_or(false)`. A helper whose
+    /// missing key reads `true`, or whose non-bool value does not trap, is
+    /// not.
+    #[test]
+    fn comets_freeze_flag_is_a_defaulting_bool_getter() {
+        use crate::wasm::ir::WasmInstr as W;
+        let wasm =
+            include_bytes!("../../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm");
+        let registry = TypeRegistry::from_wasm(wasm).expect("registry");
+        let base = WasmModule::parse(wasm).expect("module parses");
+        let g = detect_defaulting_bool_getter(&base, &registry, 91).expect("classified");
+        assert_eq!(g.storage_type, StorageType::Instance);
+        // `DataKey::Freeze`'s encoding, a vector of its name (rendered as the
+        // variant later).
+        assert_eq!(
+            g.key,
+            SorobanExpr::VecConstruct(vec![SorobanExpr::SymbolLiteral("Freeze".to_string())])
+        );
+        let local = (91 - base.num_imported_functions) as usize;
+        let mutated = |f: &dyn Fn(&mut Vec<W>)| {
+            let mut m = WasmModule::parse(wasm).expect("module parses");
+            f(&mut m.functions[local].body);
+            detect_defaulting_bool_getter(&m, &registry, 91).is_some()
+        };
+        // Missing key reads `true`.
+        assert!(!mutated(&|b| {
+            let e = b.iter().position(|i| matches!(i, W::Else)).expect("else");
+            b[e + 1] = W::I32Const(1);
+        }));
+        // A non-bool value is returned, not trapped on.
+        assert!(!mutated(&|b| {
+            let t = b
+                .iter()
+                .position(|i| matches!(i, W::BrIf(1)))
+                .expect("trap");
+            b[t] = W::Drop;
+        }));
+        // The read goes through a helper of the bytecode's own, which may
+        // do more than read (Greptile P1 on PR #186).
+        assert!(!mutated(&|b| {
+            let g = b
+                .iter()
+                .position(|i| matches!(i, W::Call(c) if *c == 5))
+                .expect("get");
+            b[g] = W::Call(92);
+        }));
+        // Another function is not the getter.
+        assert!(detect_defaulting_bool_getter(&base, &registry, 92).is_none());
+    }
+
+    /// The getter's binding holds a `bool`, the helper's `i32` result: a
+    /// caller using it as a number reads `1` / `0` (PR #186 review).
+    #[test]
+    fn a_defaulting_bool_getter_binding_reads_as_a_number() {
+        let wasm =
+            include_bytes!("../../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm");
+        let registry = TypeRegistry::from_wasm(wasm).expect("registry");
+        let module = WasmModule::parse(wasm).expect("module parses");
+        let ret = None;
+        let mut ctx = LiftContext::new(&module, &registry, &[], &ret, Vec::new(), 0);
+        BOOL_JOIN_BINDINGS.with(|t| t.borrow_mut().clear());
+        assert_eq!(ctx.try_lower_defaulting_bool_getter(91, &[], 1), Some(true));
+        let top = ctx.stack.last().expect("the flag").clone();
+        assert!(bool_join_binding(&top).is_some(), "{top:?}");
+    }
 
     // ----- own_call_statement (issue #80, PR #184 review) -----------------
 

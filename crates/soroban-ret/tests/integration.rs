@@ -5388,6 +5388,37 @@ fn a_void_helper_early_return_puts_its_error_in_the_else() {
     );
 }
 
+/// Issue #66: comet reads its `Freeze` flag through a helper that is
+/// `get::<_, bool>(&DataKey::Freeze).unwrap_or(false)`; the five entry
+/// points that refuse to run while frozen tested a lost value
+/// (`get::<_, bool>(..);` then `if todo!() { .. } else { panic }`).
+#[test]
+fn comet_entry_points_test_the_freeze_flag() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm");
+    let src = decompile(wasm).expect("comet should decompile");
+    let flag = "if !env\n            .storage()\n            .instance()\n            .get::<_, bool>(&DataKey::Freeze)\n            .unwrap_or(false)\n        {";
+    for f in [
+        "pub fn join_pool",
+        "pub fn swap_exact_amount_in",
+        "pub fn swap_exact_amount_out",
+        "pub fn dep_tokn_amt_in_get_lp_tokns_out",
+        "pub fn dep_lp_tokn_amt_out_get_tokn_in",
+    ] {
+        assert_in_fn(
+            &src,
+            f,
+            &[
+                flag,
+                "panic_with_error!(&env, Error::ErrFreezeOnlyWithdrawals)",
+            ],
+        );
+    }
+    assert!(
+        !src.contains(".get::<_, bool>(&DataKey::Freeze);"),
+        "a discarded Freeze read:\n{src}"
+    );
+}
+
 /// aqua-amm's `apply_upgrade` stores the result of reading `FutureWASM`,
 /// after `update_current_contract_wasm` with it. The store of the read's
 /// value turned the last statement into its `let` whatever that statement
