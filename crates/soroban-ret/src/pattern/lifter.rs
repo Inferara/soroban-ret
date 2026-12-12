@@ -16671,6 +16671,7 @@ fn lift_inline_call_in(
         }
     };
     let num_wasm_params = func_type.params.len() as u32;
+    let caller_refs = caller_binding_refs(&arg_vals, &frame_slots.borrow());
 
     // Callee locals: params from arg_vals, then Unknown for body locals
     let mut locals: Vec<StackVal> = arg_vals;
@@ -17196,11 +17197,430 @@ fn lift_inline_call_in(
         };
     }
 
+    namespace_inline_bindings(
+        &mut ctx,
+        &mut return_expr,
+        &caller_refs,
+        log_start,
+        fid_start,
+    );
     cov_mark::hit!(inline_content_some);
     InlineResult {
         content: Some((ctx.stmts, return_expr)),
         memory_stores: ctx.memory_stores,
         stack_result: None,
+    }
+}
+
+/// Every binding `e` reads, at any depth: `Local(n)` and `var_n`. Walks
+/// with [`crate::ir::correctness::map_subexprs`], which reaches every
+/// nested expression (an enum's payload, a map's entries, `Some(..)`), so a
+/// caller binding passed inside one is not taken for the helper's
+/// (Greptile on PR #194).
+fn expr_binding_refs(e: &SorobanExpr, out: &mut HashSet<u32>) {
+    fn rec(e: SorobanExpr, out: &RefCell<&mut HashSet<u32>>) -> SorobanExpr {
+        match &e {
+            SorobanExpr::Local(n) => {
+                out.borrow_mut().insert(*n);
+            }
+            SorobanExpr::NamedLocal(name) => {
+                if let Some(n) = name
+                    .strip_prefix("var_")
+                    .and_then(|d| d.parse::<u32>().ok())
+                {
+                    out.borrow_mut().insert(n);
+                }
+            }
+            _ => {}
+        }
+        crate::ir::correctness::map_subexprs(e, &|x| rec(x, out))
+    }
+    let out = RefCell::new(out);
+    rec(e.clone(), &out);
+}
+
+/// The caller's bindings an inlined helper can reach: through its
+/// arguments, and through memory, every binding a frame slot holds when the
+/// helper starts (it may load one and store it into another of the caller's
+/// slots). The helper's statements and writes name them too, so they keep
+/// their ids. Boxed: the result lives in `lift_inline_call_in`'s frame,
+/// which is at the test thread's stack limit.
+#[inline(never)]
+#[allow(clippy::box_collection)]
+fn caller_binding_refs(
+    args: &[StackVal],
+    frame_slots: &HashMap<(u32, i32), StackVal>,
+) -> Box<HashSet<u32>> {
+    fn walk(v: &StackVal, out: &mut HashSet<u32>) {
+        match v {
+            StackVal::LetBinding(n) | StackVal::LoopPhi(n) => {
+                out.insert(*n);
+            }
+            StackVal::HostCallResult(e) => expr_binding_refs(e, out),
+            StackVal::BinOp(a, _, b) | StackVal::Compare(a, _, b) => {
+                walk(a, out);
+                walk(b, out);
+            }
+            StackVal::Eqz(a) => walk(a, out),
+            StackVal::I128Limb { value, .. } => walk(value, out),
+            StackVal::Select {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                walk(cond, out);
+                walk(then_val, out);
+                walk(else_val, out);
+            }
+            _ => {}
+        }
+    }
+    let mut out = HashSet::new();
+    for a in args.iter().chain(frame_slots.values()) {
+        walk(a, &mut out);
+    }
+    Box::new(out)
+}
+
+/// An inlined helper names its bindings after its own WASM locals
+/// (`let var_2`), and its statements are spliced into the caller, whose
+/// locals have the same indices: the caller's `var_2` and the helper's are
+/// then one name, and a later caller read of its own `var_2` resolves to the
+/// helper's value (issue #66: blend's position helper's `let var_2 =
+/// Map::new(&env)` was read as the caller's `requests`). Give each of the
+/// helper's own local-index bindings a fresh id, everywhere it leaves the
+/// helper: its statements, its value, and the caller's frame slots it wrote.
+/// A binding the caller passed in keeps its id: there the name is the
+/// caller's.
+#[inline(never)]
+fn namespace_inline_bindings(
+    ctx: &mut LiftContext,
+    return_expr: &mut Option<SorobanExpr>,
+    caller_refs: &HashSet<u32>,
+    log_start: usize,
+    fid_start: u32,
+) {
+    let mut ids: Vec<u32> = Vec::new();
+    let mut shared: Vec<u32> = Vec::new();
+    collect_let_names(&ctx.stmts, &mut |name: &str| {
+        if let Some(n) = name
+            .strip_prefix("var_")
+            .and_then(|d| d.parse::<u32>().ok())
+            && n < PROTO_BINDING_BASE
+        {
+            let list = if caller_refs.contains(&n) {
+                &mut shared
+            } else {
+                &mut ids
+            };
+            if !list.contains(&n) {
+                list.push(n);
+            }
+        }
+    });
+    // A helper binding whose index is also a caller binding it can reach:
+    // its reads are told apart by position (Greptile P1 on PR #194).
+    shared.sort_unstable();
+    for k in shared {
+        let id = {
+            let mut ctr = ctx.next_frame_id.borrow_mut();
+            *ctr += 1;
+            PROTO_BINDING_BASE + *ctr
+        };
+        split_shared_binding(ctx, return_expr, k, id, log_start, fid_start);
+    }
+    if ids.is_empty() {
+        return;
+    }
+    ids.sort_unstable();
+    let mut fresh: HashMap<u32, u32> = HashMap::new();
+    let mut renames: HashMap<String, String> = HashMap::new();
+    for n in ids {
+        let id = {
+            let mut ctr = ctx.next_frame_id.borrow_mut();
+            *ctr += 1;
+            PROTO_BINDING_BASE + *ctr
+        };
+        fresh.insert(n, id);
+        renames.insert(format!("var_{n}"), format!("var_{id}"));
+    }
+    cov_mark::hit!(inline_bindings_namespaced);
+    let stmts = std::mem::take(&mut ctx.stmts);
+    ctx.stmts = stmts
+        .into_iter()
+        .map(|s| crate::ir::optimizer::rename_in_stmt(s, &renames))
+        .collect();
+    if let Some(e) = return_expr.take() {
+        *return_expr = Some(rename_expr_via_stmt(e, &renames));
+    }
+    // The caller's slots the helper wrote: those of frames older than it.
+    let keys: Vec<(u32, i32)> = ctx.slot_write_log.borrow()[log_start..]
+        .iter()
+        .filter(|w| w.key.0 < fid_start)
+        .map(|w| w.key)
+        .collect();
+    let mut slots = ctx.frame_slots.borrow_mut();
+    for k in keys {
+        if let Some(v) = slots.get_mut(&k) {
+            remap_bindings_in_stackval(v, &fresh, &renames);
+        }
+    }
+    drop(slots);
+    for w in ctx.slot_write_log.borrow_mut()[log_start..].iter_mut() {
+        remap_bindings_in_stackval(&mut w.new, &fresh, &renames);
+    }
+    for m in ctx.memory_stores.iter_mut() {
+        remap_bindings_in_stackval(&mut m.value, &fresh, &renames);
+    }
+}
+
+/// Who `var_k` names at a point of an inlined helper's statements, when the
+/// helper defines a `var_k` of its own and the caller passed one in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SharedOwner {
+    /// No definition of the helper's has run: the caller's binding.
+    Caller,
+    /// A definition of the helper's may have run: a read can be the
+    /// helper's value or the caller's (a parameter read after the helper
+    /// set its own local of the same index renders the same), so unknown.
+    Mixed,
+}
+
+/// Read of `var_k` as `owner` says: the caller's keeps its name, one that
+/// may be either is a hole.
+fn owned_binding_read(e: SorobanExpr, k: u32, owner: SharedOwner) -> SorobanExpr {
+    let is_k = match &e {
+        SorobanExpr::Local(i) => *i == k,
+        SorobanExpr::NamedLocal(n) => n.strip_prefix("var_") == Some(&k.to_string()),
+        _ => false,
+    };
+    if is_k {
+        return match owner {
+            SharedOwner::Caller => e,
+            SharedOwner::Mixed => SorobanExpr::UnknownVal,
+        };
+    }
+    crate::ir::correctness::map_subexprs(e, &|x| owned_binding_read(x, k, owner))
+}
+
+/// True when `s` (or a statement it holds) defines `name`.
+fn stmt_defines_name(s: &SorobanStmt, name: &str) -> bool {
+    match s {
+        SorobanStmt::Let { name: n, .. } => n == name,
+        SorobanStmt::Assign { target, .. } => target == name,
+        SorobanStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => then_body
+            .iter()
+            .chain(else_body.iter())
+            .any(|s| stmt_defines_name(s, name)),
+        SorobanStmt::Match { arms, .. } => arms
+            .iter()
+            .any(|a| a.body.iter().any(|s| stmt_defines_name(s, name))),
+        SorobanStmt::Loop { body } | SorobanStmt::For { body, .. } | SorobanStmt::Block(body) => {
+            body.iter().any(|s| stmt_defines_name(s, name))
+        }
+        _ => false,
+    }
+}
+
+/// Rename the definitions of `name` in `s` (not its reads) to `new`.
+fn rename_definitions(s: SorobanStmt, name: &str, new: &str) -> SorobanStmt {
+    let all = |b: Vec<SorobanStmt>| -> Vec<SorobanStmt> {
+        b.into_iter()
+            .map(|s| rename_definitions(s, name, new))
+            .collect()
+    };
+    match s {
+        SorobanStmt::Let {
+            name: n,
+            mutable,
+            value,
+        } if n == name => SorobanStmt::Let {
+            name: new.to_string(),
+            mutable,
+            value,
+        },
+        SorobanStmt::Assign { target, value } if target == name => SorobanStmt::Assign {
+            target: new.to_string(),
+            value,
+        },
+        SorobanStmt::If {
+            condition,
+            then_body,
+            else_body,
+        } => SorobanStmt::If {
+            condition,
+            then_body: all(then_body),
+            else_body: all(else_body),
+        },
+        SorobanStmt::Match { scrutinee, arms } => SorobanStmt::Match {
+            scrutinee,
+            arms: arms
+                .into_iter()
+                .map(|mut a| {
+                    a.body = all(std::mem::take(&mut a.body));
+                    a
+                })
+                .collect(),
+        },
+        SorobanStmt::Loop { body } => SorobanStmt::Loop { body: all(body) },
+        SorobanStmt::For {
+            var,
+            start,
+            end,
+            step,
+            body,
+        } => SorobanStmt::For {
+            var,
+            start,
+            end,
+            step,
+            body: all(body),
+        },
+        SorobanStmt::Block(body) => SorobanStmt::Block(all(body)),
+        other => other,
+    }
+}
+
+/// The statement walk of [`split_shared_binding`]: the helper's statements
+/// with its definitions of `var_k` renamed to `var_{id}` and each read of
+/// `var_k` kept or holed, and who `var_k` names after them.
+fn split_shared_in_stmts(
+    stmts: Vec<SorobanStmt>,
+    k: u32,
+    id: u32,
+) -> (Vec<SorobanStmt>, SharedOwner) {
+    let name = format!("var_{k}");
+    let new = format!("var_{id}");
+    let mut owner = SharedOwner::Caller;
+    let mut out = Vec::with_capacity(stmts.len());
+    for s in stmts {
+        match s {
+            // A top-level definition: its value is read before it runs.
+            SorobanStmt::Let {
+                name: n,
+                mutable,
+                value,
+            } if n == name => {
+                out.push(SorobanStmt::Let {
+                    name: new.clone(),
+                    mutable,
+                    value: owned_binding_read(value, k, owner),
+                });
+                owner = SharedOwner::Mixed;
+            }
+            SorobanStmt::Assign { target, value } if target == name => {
+                out.push(SorobanStmt::Assign {
+                    target: new.clone(),
+                    value: owned_binding_read(value, k, owner),
+                });
+                owner = SharedOwner::Mixed;
+            }
+            s => {
+                if stmt_defines_name(&s, &name) {
+                    owner = SharedOwner::Mixed;
+                }
+                let s = rename_definitions(s, &name, &new);
+                out.extend(crate::ir::correctness::map_exprs_in_stmts(vec![s], &|e| {
+                    owned_binding_read(e, k, owner)
+                }));
+            }
+        }
+    }
+    (out, owner)
+}
+
+/// An inlined helper defines `var_k` and the caller passed in a `var_k` of
+/// its own: the one name stands for both (Greptile P1 on PR #194). The
+/// helper's definitions are renamed to `id`, so the caller's later reads
+/// stay the caller's. Inside the helper, a read before any definition of its
+/// own is the caller's; from the first statement that may define it on, a
+/// read may be either (a parameter read renders the same as one of the
+/// helper's local), so it is a hole. The helper's value and the caller
+/// slots and memory it wrote follow the same rule; a slot write may predate
+/// the definition, so a written slot holding `var_k` becomes unknown once
+/// the helper defined it at all.
+#[inline(never)]
+fn split_shared_binding(
+    ctx: &mut LiftContext,
+    return_expr: &mut Option<SorobanExpr>,
+    k: u32,
+    id: u32,
+    log_start: usize,
+    fid_start: u32,
+) {
+    let stmts = std::mem::take(&mut ctx.stmts);
+    let (stmts, owner) = split_shared_in_stmts(stmts, k, id);
+    ctx.stmts = stmts;
+    if let Some(e) = return_expr.take() {
+        *return_expr = Some(owned_binding_read(e, k, owner));
+    }
+    if owner == SharedOwner::Caller {
+        return;
+    }
+    let holds_k =
+        |v: &StackVal| caller_binding_refs(std::slice::from_ref(v), &HashMap::new()).contains(&k);
+    let keys: Vec<(u32, i32)> = ctx.slot_write_log.borrow()[log_start..]
+        .iter()
+        .filter(|w| w.key.0 < fid_start)
+        .map(|w| w.key)
+        .collect();
+    let mut slots = ctx.frame_slots.borrow_mut();
+    for key in keys {
+        if let Some(v) = slots.get_mut(&key)
+            && holds_k(v)
+        {
+            *v = StackVal::Unknown;
+        }
+    }
+    drop(slots);
+    for w in ctx.slot_write_log.borrow_mut()[log_start..].iter_mut() {
+        if holds_k(&w.new) {
+            w.new = StackVal::Unknown;
+        }
+    }
+    for m in ctx.memory_stores.iter_mut() {
+        if holds_k(&m.value) {
+            m.value = StackVal::Unknown;
+        }
+    }
+}
+
+/// [`namespace_inline_bindings`] on one value.
+fn remap_bindings_in_stackval(
+    v: &mut StackVal,
+    fresh: &HashMap<u32, u32>,
+    renames: &HashMap<String, String>,
+) {
+    match v {
+        StackVal::LetBinding(n) => {
+            if let Some(id) = fresh.get(n) {
+                *n = *id;
+            }
+        }
+        StackVal::HostCallResult(e) => {
+            let old = std::mem::replace(&mut **e, SorobanExpr::UnknownVal);
+            **e = rename_expr_via_stmt(old, renames);
+        }
+        StackVal::BinOp(a, _, b) | StackVal::Compare(a, _, b) => {
+            remap_bindings_in_stackval(a, fresh, renames);
+            remap_bindings_in_stackval(b, fresh, renames);
+        }
+        StackVal::Eqz(a) => remap_bindings_in_stackval(a, fresh, renames),
+        StackVal::I128Limb { value, .. } => remap_bindings_in_stackval(value, fresh, renames),
+        StackVal::Select {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            remap_bindings_in_stackval(cond, fresh, renames);
+            remap_bindings_in_stackval(then_val, fresh, renames);
+            remap_bindings_in_stackval(else_val, fresh, renames);
+        }
+        _ => {}
     }
 }
 
@@ -38144,6 +38564,97 @@ mod tests {
     //! for narrow unit tests of attacker-surface helpers so future regressions
     //! land here first.
     use super::*;
+
+    /// A caller binding passed to a helper inside an enum payload, a map or
+    /// `Some(..)` is the caller's (Greptile on PR #194).
+    #[test]
+    fn caller_bindings_nested_in_an_argument_are_the_callers() {
+        let arg = |e: SorobanExpr| StackVal::HostCallResult(Box::new(e));
+        let args = [
+            arg(SorobanExpr::EnumConstruct {
+                type_name: "DataKey".into(),
+                variant: "Balance".into(),
+                fields: vec![SorobanExpr::Local(2)],
+            }),
+            arg(SorobanExpr::MapConstruct(vec![(
+                SorobanExpr::U32Literal(1),
+                SorobanExpr::NamedLocal("var_3".into()),
+            )])),
+            arg(SorobanExpr::Some(Box::new(SorobanExpr::Local(4)))),
+        ];
+        let refs = caller_binding_refs(&args, &HashMap::new());
+        for k in [2, 3, 4] {
+            assert!(refs.contains(&k), "{k} missing from {refs:?}");
+        }
+    }
+
+    // ----- split_shared_in_stmts (Greptile P1 on PR #194) ---------------
+
+    /// A helper is passed the caller's `var_2` and sets its own local 2: a
+    /// read before that is the caller's; after it, a read of the parameter
+    /// and one of the helper's local render alike, so both are holes; the
+    /// helper's definition takes a fresh name.
+    #[test]
+    fn a_read_of_a_shared_binding_after_the_helpers_own_is_a_hole() {
+        let read = || SorobanStmt::Expr(SorobanExpr::Local(2));
+        let stmts = vec![
+            read(),
+            SorobanStmt::Let {
+                name: "var_2".into(),
+                mutable: false,
+                value: SorobanExpr::Local(2),
+            },
+            read(),
+        ];
+        let (out, owner) = split_shared_in_stmts(stmts, 2, 9);
+        assert!(matches!(&out[0], SorobanStmt::Expr(SorobanExpr::Local(2))));
+        assert!(matches!(
+            &out[1],
+            SorobanStmt::Let { name, value: SorobanExpr::Local(2), .. } if name == "var_9"
+        ));
+        assert!(matches!(
+            &out[2],
+            SorobanStmt::Expr(SorobanExpr::UnknownVal)
+        ));
+        assert!(owner == SharedOwner::Mixed);
+
+        // A definition on one path only: the reads inside and after it are
+        // holes too.
+        let stmts = vec![
+            SorobanStmt::If {
+                condition: SorobanExpr::BoolLiteral(true),
+                then_body: vec![SorobanStmt::Assign {
+                    target: "var_2".into(),
+                    value: SorobanExpr::I32Literal(1),
+                }],
+                else_body: vec![read()],
+            },
+            read(),
+        ];
+        let (out, _) = split_shared_in_stmts(stmts, 2, 9);
+        let SorobanStmt::If {
+            then_body,
+            else_body,
+            ..
+        } = &out[0]
+        else {
+            panic!("{out:?}")
+        };
+        assert!(matches!(&then_body[0], SorobanStmt::Assign { target, .. } if target == "var_9"));
+        assert!(matches!(
+            &else_body[0],
+            SorobanStmt::Expr(SorobanExpr::UnknownVal)
+        ));
+        assert!(matches!(
+            &out[1],
+            SorobanStmt::Expr(SorobanExpr::UnknownVal)
+        ));
+
+        // No definition of its own: every read stays the caller's.
+        let (out, owner) = split_shared_in_stmts(vec![read()], 2, 9);
+        assert!(matches!(&out[0], SorobanStmt::Expr(SorobanExpr::Local(2))));
+        assert!(owner == SharedOwner::Caller);
+    }
 
     // ----- own_call_statement (issue #80, PR #184 review) -----------------
 
