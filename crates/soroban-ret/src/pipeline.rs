@@ -135,7 +135,8 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
 
     // Stage 2: Extract spec and build type registry
     log::info!("Stage 2: Extracting contract spec");
-    let registry = TypeRegistry::from_wasm(wasm)?;
+    let mut registry = TypeRegistry::from_wasm(wasm)?;
+    crate::pattern::lifter::synthesize_invoke_result_structs(&wasm_module, &mut registry);
 
     let sdk_version = registry.sdk_version();
 
@@ -9877,6 +9878,7 @@ mod tests {
             events: Default::default(),
             meta: Vec::new(),
             spec_entries: Vec::new(),
+            synthetic_structs: std::collections::BTreeMap::new(),
         };
         registry.events.insert(
             "Pair".into(),
@@ -11983,6 +11985,7 @@ mod tests {
             events: Default::default(),
             meta: Vec::new(),
             spec_entries: Vec::new(),
+            synthetic_structs: std::collections::BTreeMap::new(),
         };
         registry.unions.insert("PoolDataKey".into(), spec);
 
@@ -12433,6 +12436,7 @@ mod tests {
             events: Default::default(),
             meta: Vec::new(),
             spec_entries: Vec::new(),
+            synthetic_structs: std::collections::BTreeMap::new(),
         };
         registry.structs.insert("Rec".into(), spec);
 

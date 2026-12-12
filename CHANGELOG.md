@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a contract call decoded into a struct the spec does not declare is typed, under a placeholder name (issue #66)
+
+- Blend's pools call the backstop's `pool_data` and decode its result into
+  `PoolBackstopData`, a type of the backstop's spec, not theirs. The call
+  was `invoke_contract::<Val>` and each field's decode check a lost
+  `if todo!() { panic!() }`.
+- The struct is now declared as `PoolDataResult`, named after the called
+  function, with a doc line saying the name is a placeholder. It is
+  `#[contracttype(export = false)]`, so the rebuilt contract's spec gains
+  no type. It is declared only when the bytecode proves it: one contract
+  call whose function is a small symbol, a map unpack of its result under
+  the field names (the unpack's own keys and count, in a struct's sorted
+  order), each field handed to one decoder of proven type and stored at one
+  offset, and no type of the spec with these fields. Every path through the
+  helper is walked: each one that returns has tested every decode as
+  succeeded and stores every field and nothing else, so a failed decode
+  traps, as the typed call's does. A helper that handles a failure (an
+  error, a default) is not the typed call.
+- The struct is found only through the helpers proven to decode into it,
+  never by its field names: a result with the same field names but other
+  types, decoded elsewhere, is another struct.
+- The call becomes `invoke_contract::<PoolDataResult>`, which decodes and
+  traps exactly as the helper does, and each field's decode reads as `Ok`,
+  so its trap folds away. Where the call statement cannot be matched one
+  for one, nothing is bound and the field reads are holes.
+- A `br_table` arm that leaves one 64-bit half of a 128-bit value in a
+  local assigns it an unknown value. Blend's `update_status` keeps the high
+  half of `q4w_pct` in the local that later carries the status; it read as
+  `status = pool_data.q4w_pct`.
+
+15 lost guards removed in each blend pool. Corpus errors 195 → 193 (each
+pool 9 → 8). Restoration 86.8 → 86.9 (blend pools 84.0 → 84.5). Equivalence
+
 ### Fixed — a getter's `Option` tag built as `if has(k) { ..; 1 } else { 0 }` is the `has` test (issue #66)
 
 - A value `if` whose arms leave `1` and `0` was joined only when both arms

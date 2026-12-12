@@ -59,7 +59,11 @@ pub fn compute_imports(module: &ContractModule, registry: &TypeRegistry) -> Toke
     }
 
     // Scan struct/union/event field types from the registry
-    for s in registry.structs.values() {
+    for s in registry
+        .structs
+        .values()
+        .chain(registry.synthetic_structs.values().map(|s| &s.spec))
+    {
         for field in s.fields.iter() {
             scan_type_def(&field.type_, &mut needs, crypto);
         }
@@ -574,6 +578,7 @@ mod tests {
             events: BTreeMap::new(),
             meta: Vec::new(),
             spec_entries: Vec::new(),
+            synthetic_structs: std::collections::BTreeMap::new(),
         }
     }
 
