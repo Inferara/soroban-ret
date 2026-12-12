@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.0.5] - 2026-12-09
+## [0.0.5] - 2026-12-12
 
 The SDK 30 and silent-wrong release. soroban-ret now builds on soroban 30.0.0.
 It reads contracts built with **soroban-sdk 20 through 30 (protocol 20 through
@@ -16,26 +16,27 @@ generates targets **soroban-sdk 30.0.0**. The cycle's main theme was values
 that compiled but were wrong (issue #80): each such value is now either
 recovered or an honest `todo!()`.
 
-Gates measured at `270b27d` (`main` after #165) with rustc 1.95.0; figures
+Gates measured at `2455fd2` (`main` after #184) with rustc 1.95.0; figures
 for 0.0.4 in parentheses:
 
 - **Corpus soundness:** 195 hard errors across the 24 mainnet contracts
-  (326). 6 contracts compile cleanly (3): arb-bot, digicus,
-  fxdao-liquidity-locking-pool, unknown-oracle, xycloans and ybx-claim.
-- **Functional equivalence:** 0 divergences (4) over 10142 cases in 74
-  contracts. 215 of 218 functions in recompilable contracts are executed,
-  151 of them match on a returned value, and the behavioral match is 78.7%.
-  2157 cases in 25 functions reach a `todo!()` hole; they count as
+  (326). 7 contracts compile cleanly (3): arb-bot, digicus,
+  fxdao-liquidity-locking-pool, fxdao-oracle, unknown-oracle, xycloans and
+  ybx-claim.
+- **Functional equivalence:** 0 divergences (4) over 11580 cases in 76
+  contracts. 233 of 236 functions in recompilable contracts are executed,
+  156 of them match on a returned value, and the behavioral match is 74.7%.
+  2929 cases in 38 functions reach a `todo!()` hole; they count as
   unverified, not as matches. Since 0.0.4 the gate runs every function,
   runs functions in state the original reaches, and compares events, ledger
   writes, lifetimes and authorizations, so its match rate is not comparable
   with 0.0.4's 99.2%.
-- **Compile-back:** 45 of 45 non-skipped fixtures compile (100%); 5 are
+- **Compile-back:** 47 of 47 non-skipped fixtures compile (100%); 5 are
   skipped because they contain holes.
 - **Accuracy:** 98.0% over 37 scored fixtures.
 - **Spec consistency:** 0 dropped or extra functions and 0 arity mismatches
-  on the fixtures and the corpus. Signatures score 99.0% and types 98.8%.
-- **Restoration benchmark:** 86.2% over the 24 mainnet contracts.
+  on the fixtures and the corpus. Signatures score 99.1% and types 98.9%.
+- **Restoration benchmark:** 86.9% over the 24 mainnet contracts.
 
 ### Fixed — a getter's `Option` tag built as `if has(k) { ..; 1 } else { 0 }` is the `has` test (issue #66)
 

@@ -107,7 +107,7 @@ checkbox:
 ## Validation gates: measured status
 
 > The headline figures in this section (corpus soundness, functional
-> equivalence) were re-measured for v0.0.5 against `main` at `270b27d`;
+> equivalence) were re-measured for v0.0.5 against `main` at `2455fd2`;
 > the history around them records how they got there. The three heavy gates
 > are pinned to **rustc 1.95.0**
 > (`RUSTUP_TOOLCHAIN`, as in `.github/workflows/build.yml`): they are hard
@@ -283,8 +283,9 @@ lifter emitted: output that *looks* like code but does not type-check. The
 metric is "wrong output", not "incomplete output".
 
 Current status (v0.0.5): **195 hard errors across 24 contracts** (ceiling
-195), with **6 contracts compiling cleanly**: `arb-bot`, `digicus`,
-`fxdao-liquidity-locking-pool`, `unknown-oracle`, `xycloans` and `ybx-claim`.
+195), with **7 contracts compiling cleanly**: `arb-bot`, `digicus`,
+`fxdao-liquidity-locking-pool`, `fxdao-oracle`, `unknown-oracle`, `xycloans`
+and `ybx-claim`.
 The steps below 250 are recorded in the `ERROR_CEILING` docstring and the
 v0.0.5 CHANGELOG entries.
 Down from 1042 at the start of the v0.0.4 cycle, and up from 303: the
@@ -364,18 +365,18 @@ authorization enforced and once with it mocked, and compares the outcomes (lower
 decompiler correctness limitation; the gate is a ratchet on the divergence
 count, like the corpus-soundness gate.
 
-Current baseline (v0.0.5): **215 of 218 functions / 10142 cases executed;
-74 contracts checked (50 fixtures + all 24 mainnet corpus), 0 errored, 0
+Current baseline (v0.0.5): **233 of 236 functions / 11580 cases executed;
+76 contracts checked (52 fixtures + all 24 mainnet corpus), 0 errored, 0
 divergences** (ceiling 0). A contract whose divergences first appear when
 it starts compiling can be given a ceiling of its own
 (`KNOWN_DIVERGENT_CONTRACTS`; the gate fails if a listed contract is not
-executed); none is listed. Of those cases 78.7 % match, 2474 of them on a
-returned value; **2157 cases in 25 functions reach a `todo!()` hole** and
+executed); none is listed. Of those cases 74.7 % match, 2620 of them on a
+returned value; **2929 cases in 38 functions reach a `todo!()` hole** and
 are counted as unverified, neither a match nor
 a divergence (the recompiled contract fails with a reserved error code at a
-hole, so a hole is told apart from wrong code). Six corpus contracts
+hole, so a hole is told apart from wrong code). Seven corpus contracts
 recompile and run: `arb-bot`, `digicus`, `fxdao-liquidity-locking-pool`,
-`unknown-oracle`, `xycloans` and `ybx-claim`. When xycloans ran for the
+`fxdao-oracle`, `unknown-oracle`, `xycloans` and `ybx-claim`. When xycloans ran for the
 first time, 38.3 % of its 1120 cases
 matched and 491 diverged: 378 lost a guard (`amount <= 0`,
 `balance < amount`), 88 trapped in getters that return in the original, 16
@@ -397,12 +398,12 @@ SDK 26 and SDK 30 builds alike.
 Each function runs as registered and in up to three further **states** that
 the original contract reaches (a call that returns a value and changes the
 ledger builds the next one; the recompiled contract is then put in the
-original's place in that ledger). 4844 cases run in a built state, in the
-11 contracts that have one; **23 functions match on a returned value there**.
+original's place in that ledger). 5786 cases run in a built state, in the
+12 contracts that have one; **24 functions match on a returned value there**.
 
-**18 of the 74 are reported `not_recompilable`** and are therefore never
-executed, all of them mainnet corpus contracts. The six corpus contracts
-that recompile are the six the corpus-soundness gate reports as
+**17 of the 76 are reported `not_recompilable`** and are therefore never
+executed, all of them mainnet corpus contracts. The seven corpus contracts
+that recompile are the seven the corpus-soundness gate reports as
 clean-compiling.
 
 Limits that remain: the states are the ones a short greedy search reaches;
