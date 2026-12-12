@@ -17522,7 +17522,7 @@ fn split_shared_binding(
     if let Some(e) = return_expr.take() {
         *return_expr = Some(owned_binding_read(e, k, owner));
     }
-    if owner == SharedOwner::Caller || std::env::var("XNOSLOT").is_ok() {
+    if owner == SharedOwner::Caller {
         return;
     }
     let holds_k =
