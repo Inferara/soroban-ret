@@ -978,6 +978,9 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         // A collection mutated in place used as a value is the collection
         // after the call, not the call's `()` (issue #80).
         let body = crate::ir::correctness::materialize_in_place_mutation_values(body);
+        // A field read off an empty collection constructor lost its object
+        // (issue #66).
+        let body = crate::ir::correctness::hole_field_reads_of_empty_collections(body);
         // Campaign stage 3d: a returned local every value of which is a
         // literal the return type cannot hold is wholly fabricated — each of
         // those values is a hole. Runs before Detector 4 below, so that pass

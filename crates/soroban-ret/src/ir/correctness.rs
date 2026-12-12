@@ -2386,6 +2386,89 @@ pub fn hole_try_invoke_results(
     stmts
 }
 
+/// A field read off an empty `Map::new`/`Vec::new` is a hole (issue #66).
+///
+/// A collection has no named fields, so `Map::new(&env).status` (or a read
+/// of `.status` off a local every binding of which is such a constructor)
+/// can only mean the read's object was lost and an empty constructor took its
+/// place: blend's `gulp` reads its `Config`'s `status`, decoded into the
+/// frame, through a local the lift last bound to a fabricated `Map::new`. The
+/// read is a hole; the code around it is kept.
+pub fn hole_field_reads_of_empty_collections(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    let mut empty = HashSet::new();
+    let mut other = HashSet::new();
+    collect_empty_collection_names(&stmts, &mut empty, &mut other);
+    let names: HashSet<String> = empty.difference(&other).cloned().collect();
+    map_exprs_in_stmts(stmts, &|e| hole_empty_collection_field_read(e, &names))
+}
+
+fn hole_empty_collection_field_read(e: SorobanExpr, names: &HashSet<String>) -> SorobanExpr {
+    match e {
+        SorobanExpr::FieldAccess { object, .. }
+            if match object.as_ref() {
+                SorobanExpr::CollectionNew(_) => true,
+                SorobanExpr::NamedLocal(n) => names.contains(n),
+                SorobanExpr::Local(i) => names.contains(&format!("var_{i}")),
+                _ => false,
+            } =>
+        {
+            cov_mark::hit!(empty_collection_field_read_holed);
+            SorobanExpr::UnknownVal
+        }
+        other => map_subexprs(other, &|x| hole_empty_collection_field_read(x, names)),
+    }
+}
+
+/// Names bound by a `let` of an empty collection constructor (`empty`), and
+/// names bound any other way (`other`): another `let`, an assignment, a
+/// `match` binding or a `for` variable.
+fn collect_empty_collection_names(
+    stmts: &[SorobanStmt],
+    empty: &mut HashSet<String>,
+    other: &mut HashSet<String>,
+) {
+    for stmt in stmts {
+        match stmt {
+            SorobanStmt::Let { name, value, .. } => {
+                if matches!(value, SorobanExpr::CollectionNew(_)) {
+                    empty.insert(name.clone());
+                } else {
+                    other.insert(name.clone());
+                }
+            }
+            SorobanStmt::Assign { target, .. } => {
+                other.insert(target.clone());
+            }
+            SorobanStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_empty_collection_names(then_body, empty, other);
+                collect_empty_collection_names(else_body, empty, other);
+            }
+            SorobanStmt::Match { arms, .. } => {
+                for a in arms {
+                    if let super::soroban_ir::MatchPattern::EnumVariant { bindings, .. } =
+                        &a.pattern
+                    {
+                        other.extend(bindings.iter().cloned());
+                    }
+                    collect_empty_collection_names(&a.body, empty, other);
+                }
+            }
+            SorobanStmt::For { var, body, .. } => {
+                other.insert(var.clone());
+                collect_empty_collection_names(body, empty, other);
+            }
+            SorobanStmt::Loop { body } | SorobanStmt::Block(body) => {
+                collect_empty_collection_names(body, empty, other);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Issue #36: husk a fabricated empty-collection function tail.
 ///
 /// Shape: the function's tail value is a bare `Map::new`/`Vec::new`
@@ -6048,6 +6131,55 @@ mod tests {
             &SorobanExpr::I32Literal(3),
             "a `Val` holds any literal"
         );
+    }
+
+    #[test]
+    fn field_read_of_an_empty_collection_is_a_hole() {
+        cov_mark::check!(empty_collection_field_read_holed);
+        let field = |object: SorobanExpr| SorobanExpr::FieldAccess {
+            object: Box::new(object),
+            field: "status".into(),
+        };
+        let out = hole_field_reads_of_empty_collections(vec![
+            SorobanStmt::Let {
+                name: "map".into(),
+                mutable: false,
+                value: SorobanExpr::CollectionNew("Map".into()),
+            },
+            SorobanStmt::Expr(field(SorobanExpr::NamedLocal("map".into()))),
+            SorobanStmt::Expr(field(SorobanExpr::CollectionNew("Vec".into()))),
+        ]);
+        for s in &out[1..] {
+            assert!(
+                matches!(s, SorobanStmt::Expr(SorobanExpr::UnknownVal)),
+                "{out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn field_read_of_a_name_also_bound_to_a_value_is_kept() {
+        let read = SorobanStmt::Expr(SorobanExpr::FieldAccess {
+            object: Box::new(SorobanExpr::Local(3)),
+            field: "status".into(),
+        });
+        let kept = |s: &SorobanStmt| {
+            matches!(s, SorobanStmt::Expr(SorobanExpr::FieldAccess { object, .. })
+                if **object == SorobanExpr::Local(3))
+        };
+        let stmts = vec![
+            SorobanStmt::Let {
+                name: "var_3".into(),
+                mutable: true,
+                value: SorobanExpr::CollectionNew("Map".into()),
+            },
+            SorobanStmt::Assign {
+                target: "var_3".into(),
+                value: SorobanExpr::Param("config".into()),
+            },
+            read,
+        ];
+        assert!(kept(&hole_field_reads_of_empty_collections(stmts)[2]));
     }
 
     /// Stage 3d: reflector's `base()` fills one slot with the storage KEY and

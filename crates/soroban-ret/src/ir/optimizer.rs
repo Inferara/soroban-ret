@@ -6277,11 +6277,47 @@ fn reads_var_assigned_before_use(value: &SorobanExpr, idx: u32, rest: &[SorobanS
     let rest = if compound { &rest[..=j] } else { &rest[..j] };
     let mut names = Vec::new();
     assigned_var_names(rest, &mut names);
-    if names.is_empty() || !expr_reads_any_var(value, &names) {
-        return false;
+    if !names.is_empty() && expr_reads_any_var(value, &names) {
+        cov_mark::hit!(let_reading_reassigned_var_not_inlined);
+        return true;
     }
-    cov_mark::hit!(let_reading_reassigned_var_not_inlined);
-    true
+    // A `let` of the same name in between shadows the variable: the
+    // inlined read would name the new binding (`let b = a; let a = c;
+    // S { x: b }` is not `S { x: a }` — fxdao's `clone_pool` copied a
+    // pool's `factor` into its `deposits`; issue #66).
+    names.clear();
+    let_names_anywhere(rest, &mut names);
+    if !names.is_empty() && expr_reads_any_var(value, &names) {
+        cov_mark::hit!(let_reading_shadowed_var_not_inlined);
+        return true;
+    }
+    false
+}
+
+/// Every `Let` name in `stmts`, at any depth.
+fn let_names_anywhere(stmts: &[SorobanStmt], out: &mut Vec<String>) {
+    for s in stmts {
+        match s {
+            SorobanStmt::Let { name, .. } => out.push(name.clone()),
+            SorobanStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                let_names_anywhere(then_body, out);
+                let_names_anywhere(else_body, out);
+            }
+            SorobanStmt::Match { arms, .. } => {
+                for arm in arms {
+                    let_names_anywhere(&arm.body, out);
+                }
+            }
+            SorobanStmt::Loop { body }
+            | SorobanStmt::Block(body)
+            | SorobanStmt::For { body, .. } => let_names_anywhere(body, out),
+            _ => {}
+        }
+    }
 }
 
 /// Every `Assign` target in `stmts`, at any depth.
@@ -12097,6 +12133,48 @@ mod tests {
         assert!(
             format!("{:?}", &out[2..]).contains("StorageGet"),
             "the read after the write is not merged into the one before it: {out:?}"
+        );
+    }
+
+    #[test]
+    fn let_reading_a_shadowed_variable_is_not_inlined_past_the_shadowing_let() {
+        cov_mark::check!(let_reading_shadowed_var_not_inlined);
+        let get = |f: &str| SorobanExpr::FieldAccess {
+            object: Box::new(SorobanExpr::Param("pool".into())),
+            field: f.into(),
+        };
+        let stmts = vec![
+            SorobanStmt::Let {
+                name: "var_7".into(),
+                mutable: true,
+                value: get("deposits"),
+            },
+            SorobanStmt::Let {
+                name: "var_6".into(),
+                mutable: false,
+                value: SorobanExpr::Local(7),
+            },
+            SorobanStmt::Let {
+                name: "var_7".into(),
+                mutable: false,
+                value: get("factor"),
+            },
+            SorobanStmt::Return(Some(SorobanExpr::TupleConstruct(vec![
+                SorobanExpr::Local(6),
+                SorobanExpr::Local(7),
+            ]))),
+        ];
+        let out = remove_redundant_lets_public(stmts);
+        let Some(SorobanStmt::Return(Some(SorobanExpr::TupleConstruct(v)))) = out.last() else {
+            panic!("{out:?}");
+        };
+        assert_ne!(
+            v[0], v[1],
+            "`deposits` must not read the later `factor`: {out:?}"
+        );
+        assert!(
+            !matches!(&v[0], SorobanExpr::Local(7)),
+            "inlined past the shadowing let: {out:?}"
         );
     }
 
