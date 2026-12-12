@@ -4753,6 +4753,25 @@ impl<'a> LiftContext<'a> {
         }
     }
 
+    /// The status slot `(id, base)` of a typed decoder's call: `Ok` when
+    /// the typed call proves it (`status_ok`). Otherwise a limb of a 128-bit
+    /// value stored there before the call is not that status: the decoder
+    /// writes its status on every path, but the lift can lose that store
+    /// (the value of a block), so the slot is unknown (issue #66:
+    /// aqua-rewards' `swap_strict_receive` read a reserve as a decode
+    /// status). Out of line: the instruction lifter's frame is at the stack
+    /// limit.
+    #[inline(never)]
+    fn settle_decode_status_slot(&self, id: u32, base: i32, status_ok: bool) {
+        let mut slots = self.frame_slots.borrow_mut();
+        if status_ok {
+            slots.insert((id, base), StackVal::I64(0));
+        } else if matches!(slots.get(&(id, base)), Some(StackVal::I128Limb { .. })) {
+            cov_mark::hit!(decode_status_over_int128_limb_unknown);
+            slots.insert((id, base), StackVal::Unknown);
+        }
+    }
+
     /// A call to a keyed 128-bit getter that fails with a contract error
     /// (issue #66): the read, its limbs stored to the out pointer. `Some(true)`
     /// when lowered. Out of line to keep the instruction lifter's frame small.
@@ -8155,27 +8174,7 @@ impl<'a> LiftContext<'a> {
                                             *target_idx,
                                             class,
                                         );
-                                    if status_ok {
-                                        self.frame_slots
-                                            .borrow_mut()
-                                            .insert((id, base), StackVal::I64(0));
-                                    } else if matches!(
-                                        self.frame_slots.borrow().get(&(id, base)),
-                                        Some(StackVal::I128Limb { .. })
-                                    ) {
-                                        // The decoder writes its status on
-                                        // every path, but the lift can lose
-                                        // that store (the value of a block).
-                                        // A limb of a 128-bit value stored
-                                        // there before the call is not that
-                                        // status (issue #66: aqua-rewards'
-                                        // `swap_strict_receive` read a reserve
-                                        // as a decode status).
-                                        cov_mark::hit!(decode_status_over_int128_limb_unknown);
-                                        self.frame_slots
-                                            .borrow_mut()
-                                            .insert((id, base), StackVal::Unknown);
-                                    }
+                                    self.settle_decode_status_slot(id, base, status_ok);
                                     // A parameter declared as the decoder's
                                     // own type always decodes: the contract's
                                     // SDK wrapper decodes it before the body
