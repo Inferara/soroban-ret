@@ -5388,6 +5388,36 @@ fn a_void_helper_early_return_puts_its_error_in_the_else() {
     );
 }
 
+/// Issue #66: aqua-rewards reads its reserves through a helper that fails
+/// with `ValueNotInitialized` when one is missing. The read was lost and the
+/// trap lifted as `if todo!() { panic_with_error!(..) }`; it is the read.
+#[test]
+fn aqua_rewards_reads_its_reserves_or_fails_uninitialized() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm");
+    let src = squashed(&decompile(wasm).expect("aqua-rewards should decompile"));
+    let read = |key: &str| {
+        format!(
+            "env.storage() .instance() .get::<_, u128>(&DataKey::{key}) \
+             .unwrap_or_else(|| panic_with_error!(&env, StorageError::ValueNotInitialized));"
+        )
+    };
+    // The vector it returns is lost: the last read is not its value.
+    assert_in_fn(
+        &src,
+        "pub fn get_reserves(env: Env) -> Vec<u128>",
+        &[
+            &read("ReserveA"),
+            &read("ReserveB"),
+            "todo!(\"decompiled return value\")",
+        ],
+    );
+    // A reserve read before a decode is not that decode's status.
+    assert!(
+        !src.contains("if reserve_b == 1"),
+        "a reserve read as a status"
+    );
+}
+
 /// aqua-amm's `apply_upgrade` stores the result of reading `FutureWASM`,
 /// after `update_current_contract_wasm` with it. The store of the read's
 /// value turned the last statement into its `let` whatever that statement

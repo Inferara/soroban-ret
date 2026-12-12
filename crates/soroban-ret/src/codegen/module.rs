@@ -368,9 +368,38 @@ pub(crate) fn needs_todo_value_tail_for(
     // An empty body is already handled by the `todo!("decompiled function body")`
     // path; only fire when there is a concrete `()`-typed, non-diverging tail.
     match body.last() {
-        Some(stmt) => tail_is_unit(stmt),
+        Some(stmt) => tail_is_unit(stmt) || tail_has_another_scalar_type(rt, stmt),
         None => false,
     }
+}
+
+/// Whether the tail is an expression the lift typed as a scalar other than the
+/// declared return type: then it is not the returned value, which was lost
+/// (issue #66: aqua-rewards' `get_reserves() -> Vec<u128>` lost the vector it
+/// builds, and its last read, a `u128` reserve, was left as the tail).
+/// `Option` and `Result` returns are left alone: a bare read can be their value.
+fn tail_has_another_scalar_type(rt: &ScSpecTypeDef, stmt: &SorobanStmt) -> bool {
+    let SorobanStmt::Expr(SorobanExpr::CastAs { target_type, .. }) = stmt else {
+        return false;
+    };
+    let scalar = |t: &ScSpecTypeDef| match t {
+        ScSpecTypeDef::U32 => Some("u32"),
+        ScSpecTypeDef::I32 => Some("i32"),
+        ScSpecTypeDef::U64 => Some("u64"),
+        ScSpecTypeDef::I64 => Some("i64"),
+        ScSpecTypeDef::U128 => Some("u128"),
+        ScSpecTypeDef::I128 => Some("i128"),
+        ScSpecTypeDef::Bool => Some("bool"),
+        ScSpecTypeDef::Address => Some("Address"),
+        _ => None,
+    };
+    let is_scalar_name = [
+        "u32", "i32", "u64", "i64", "u128", "i128", "bool", "Address",
+    ]
+    .contains(&target_type.as_str());
+    is_scalar_name
+        && !matches!(rt, ScSpecTypeDef::Option(_) | ScSpecTypeDef::Result(_))
+        && scalar(rt) != Some(target_type.as_str())
 }
 
 /// Whether a statement in function-tail position evaluates to a non-diverging
@@ -1418,6 +1447,38 @@ mod tests {
         let out = render_fn(fn_with(Some(result_ty(ScSpecTypeDef::Void)), body));
         assert!(out.contains("Ok(())"), "expected Ok(()) tail: {out}");
         assert!(!out.contains("todo!"), "must not append todo!(): {out}");
+    }
+
+    #[test]
+    fn a_tail_typed_as_another_scalar_is_not_the_value() {
+        // Issue #66: a `u128` read left last in a `-> Vec<u128>` fn whose vector
+        // was lost is not its value; in a `-> u128` fn it is.
+        let read = || {
+            vec![SorobanStmt::Expr(SorobanExpr::CastAs {
+                value: Box::new(SorobanExpr::StorageGet {
+                    storage_type: crate::ir::soroban_ir::StorageType::Instance,
+                    key: Box::new(SorobanExpr::SymbolLiteral("ReserveB".to_string())),
+                    unwrap: true,
+                    on_missing: None,
+                }),
+                target_type: "u128".to_string(),
+            })]
+        };
+        let vec_ty = ScSpecTypeDef::Vec(Box::new(stellar_xdr::ScSpecTypeVec {
+            element_type: Box::new(ScSpecTypeDef::U128),
+        }));
+        let out = render_fn(fn_with(Some(vec_ty), read()));
+        assert!(out.contains("todo!"), "missing todo!() tail: {out}");
+        let out = render_fn(fn_with(Some(ScSpecTypeDef::U128), read()));
+        assert!(!out.contains("todo!"), "the read is the u128 value: {out}");
+        let option = ScSpecTypeDef::Option(Box::new(stellar_xdr::ScSpecTypeOption {
+            value_type: Box::new(ScSpecTypeDef::U128),
+        }));
+        let out = render_fn(fn_with(Some(option), read()));
+        assert!(
+            !out.contains("todo!"),
+            "an Option return is left alone: {out}"
+        );
     }
 
     #[test]

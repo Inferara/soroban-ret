@@ -808,7 +808,19 @@ use std::process::Command;
 /// keep proven tests, −10). blend-emitter 9 → 6: its `balance` reads
 /// compared two untyped `Val`s rendered twice each; they are one
 /// `invoke_contract::<i128>` each now.
-const ERROR_CEILING: u32 = 195;
+/// → 196 (issue #66: a keyed 128-bit read that fails with a contract error
+/// is the read, +1). aqua-amm 36 → 33: three reads gain their `u128` type
+/// and a balance no longer compares a stale `Val` to `1`, but
+/// `init_standard_pool` now shows its tuple is `(u128, Address)` where
+/// `(BytesN<32>, Address)` is declared (wrong on main, inferred silently).
+/// aqua-rewards 40 → 44: `get_tokens` and `deposit` no longer return an
+/// `Address` read as their lost value (−2); `swap_strict_receive` compares
+/// its now-known reserve to two locals the walk reads as `in_idx` /
+/// `out_idx`, +6. Those locals are reloaded from slots a `u128` mul-div
+/// helper (func 312) writes and the walk does not, so the loads see the
+/// parameters spilled there earlier: a pre-existing wrong operand the
+/// unknown reserve hid. Equivalence unchanged.
+const ERROR_CEILING: u32 = 196;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

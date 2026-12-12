@@ -4753,6 +4753,58 @@ impl<'a> LiftContext<'a> {
         }
     }
 
+    /// The status slot `(id, base)` of a typed decoder's call: `Ok` when
+    /// the typed call proves it (`status_ok`). Otherwise a limb of a 128-bit
+    /// value stored there before the call is not that status: the decoder
+    /// writes its status on every path, but the lift can lose that store
+    /// (the value of a block), so the slot is unknown (issue #66:
+    /// aqua-rewards' `swap_strict_receive` read a reserve as a decode
+    /// status). Out of line: the instruction lifter's frame is at the stack
+    /// limit.
+    #[inline(never)]
+    fn settle_decode_status_slot(&self, id: u32, base: i32, status_ok: bool) {
+        let mut slots = self.frame_slots.borrow_mut();
+        if status_ok {
+            slots.insert((id, base), StackVal::I64(0));
+        } else if matches!(slots.get(&(id, base)), Some(StackVal::I128Limb { .. })) {
+            cov_mark::hit!(decode_status_over_int128_limb_unknown);
+            slots.insert((id, base), StackVal::Unknown);
+        }
+    }
+
+    /// A call to a keyed 128-bit getter that fails with a contract error
+    /// (issue #66): the read, its limbs stored to the out pointer. `Some(true)`
+    /// when lowered. Out of line to keep the instruction lifter's frame small.
+    #[inline(never)]
+    fn try_lower_fallible_keyed_int128_getter(
+        &mut self,
+        target: u32,
+        args: &[StackVal],
+        num_results: usize,
+    ) -> Option<bool> {
+        if num_results != 0 {
+            return None;
+        }
+        let [out, StackVal::I32(index)] = args else {
+            return None;
+        };
+        if matches!(out, StackVal::FrameSlot(_, at) if at.term.is_some()) {
+            return None;
+        }
+        let getter =
+            detect_fallible_keyed_int128_getter(self.wasm_module, self.registry, target, *index)?;
+        // A static frame slot receives the value's limbs. An out pointer the
+        // walk cannot resolve to one (a stack-pointer expression, a bound
+        // local) is not resolved by the loads that read it back either, so
+        // they stay unknown.
+        let out = match out {
+            StackVal::FrameSlot(id, at) => Some((*id, at.base)),
+            _ => None,
+        };
+        self.push_fallible_keyed_int128_read(out, getter);
+        Some(true)
+    }
+
     /// A dynamic (loop-indexed) write `frame[base + coeff*i]` may land on any
     /// static slot whose offset is `>= base` and congruent to `base` modulo
     /// `coeff`. Since the analyzer doesn't know the loop bound, conservatively
@@ -5025,6 +5077,71 @@ impl<'a> LiftContext<'a> {
     /// both limb slots still unmodeled, and EXACTLY ONE top-level storage get
     /// with a recovered key among the inlined statements. Any failure →
     /// byte-identical output. Returns whether the slots were seeded.
+    /// Lift a call to a proven fallible keyed 128-bit getter
+    /// ([`detect_fallible_keyed_int128_getter`]): its TTL bumps, then
+    /// `let var = get::<_, u128>(&key).unwrap_or_else(|| panic_with_error!(..))`
+    /// bound once where it ran, with the out slots (when the out pointer is
+    /// a static frame slot) holding its limbs.
+    /// Out of line: the call dispatch's frame is at the stack limit.
+    #[inline(never)]
+    fn push_fallible_keyed_int128_read(
+        &mut self,
+        out: Option<(u32, i32)>,
+        getter: FallibleKeyedInt128Getter,
+    ) {
+        for (threshold, extend_to) in &getter.instance_ttl_bumps {
+            self.stmts
+                .push(SorobanStmt::Expr(SorobanExpr::ExtendInstanceAndCodeTtl {
+                    threshold: Box::new(SorobanExpr::U32Literal(*threshold)),
+                    extend_to: Box::new(SorobanExpr::U32Literal(*extend_to)),
+                }));
+        }
+        let var_idx = {
+            let mut ctr = self.next_frame_id.borrow_mut();
+            *ctr += 1;
+            PROTO_BINDING_BASE + *ctr
+        };
+        self.stmts.push(SorobanStmt::Let {
+            name: format!("var_{var_idx}"),
+            mutable: false,
+            value: SorobanExpr::CastAs {
+                value: Box::new(SorobanExpr::StorageGet {
+                    storage_type: getter.storage_type,
+                    key: Box::new(getter.key),
+                    unwrap: false,
+                    on_missing: Some(Box::new(SorobanExpr::PanicWithError(Box::new(
+                        getter.error,
+                    )))),
+                }),
+                target_type: match getter.ty {
+                    Int128Type::U128 => "u128",
+                    Int128Type::I128 => "i128",
+                }
+                .to_string(),
+            },
+        });
+        if let Some((out_id, out_base)) = out {
+            let value = StackVal::LetBinding(var_idx);
+            let mut slots = self.frame_slots.borrow_mut();
+            slots.insert(
+                (out_id, out_base),
+                StackVal::I128Limb {
+                    value: Box::new(value.clone()),
+                    hi: false,
+                },
+            );
+            slots.insert(
+                (out_id, out_base + 8),
+                StackVal::I128Limb {
+                    value: Box::new(value),
+                    hi: true,
+                },
+            );
+        }
+        self.found_host_calls = true;
+        cov_mark::hit!(fallible_keyed_int128_getter_recovered);
+    }
+
     fn seed_defaulting_u128_getter(
         &mut self,
         id: u32,
@@ -6878,6 +6995,12 @@ impl<'a> LiftContext<'a> {
                             }
                             self.found_host_calls = true;
                             true
+                        } else if let Some(h) = self.try_lower_fallible_keyed_int128_getter(
+                            *target_idx,
+                            &args,
+                            num_results,
+                        ) {
+                            h
                         } else if num_results == 1
                             && args.is_empty()
                             && let Some(getter) = detect_fallible_value_getter(
@@ -8051,11 +8174,7 @@ impl<'a> LiftContext<'a> {
                                             *target_idx,
                                             class,
                                         );
-                                    if status_ok {
-                                        self.frame_slots
-                                            .borrow_mut()
-                                            .insert((id, base), StackVal::I64(0));
-                                    }
+                                    self.settle_decode_status_slot(id, base, status_ok);
                                     // A parameter declared as the decoder's
                                     // own type always decodes: the contract's
                                     // SDK wrapper decodes it before the body
@@ -19361,6 +19480,31 @@ fn func_reaches_host(
         .any(|ins| matches!(ins, WasmInstr::Call(t) if func_reaches_host(module, *t, host_module, name, depth + 1)))
 }
 
+/// Whether calling `idx` with an error `Val` fails with that same error: it is
+/// the `fail_with_error` import, or a wrapper whose whole body passes its
+/// parameter to that import (`local.get 0; call fail_with_error; drop`).
+fn fails_with_its_argument(module: &WasmModule, idx: u32) -> bool {
+    use crate::wasm::ir::WasmInstr as W;
+    let is_import = |i: u32| {
+        module
+            .imports
+            .get_by_index(i)
+            .is_some_and(|hf| hf.module == HostModule::Context && hf.name == "fail_with_error")
+    };
+    if is_import(idx) {
+        return true;
+    }
+    let Some(func) = module.get_function(idx) else {
+        return false;
+    };
+    match func.body.as_slice() {
+        [W::LocalGet(0), W::Call(t), W::Drop, W::End]
+        | [W::LocalGet(0), W::Call(t), W::Drop, W::Unreachable, W::End]
+        | [W::LocalGet(0), W::Call(t), W::Unreachable, W::End] => is_import(*t),
+        _ => false,
+    }
+}
+
 /// Layout of the SDK `Storage::get` helper's result struct.
 struct StorageTryGetLayout {
     storage_type: StorageType,
@@ -28271,6 +28415,28 @@ fn decode_fails_only_on_wrong_tag(
     func_idx: u32,
     class: DecodeHelperClass,
 ) -> bool {
+    decode_fails_on_wrong_tag_with(module, func_idx, class, None)
+}
+
+/// [`decode_fails_only_on_wrong_tag`], and each failing path that returns
+/// stores exactly `status` at `out + 0`: a caller that tests the status for
+/// that one value treats any other as success and reads the payload
+/// (Greptile on PR #188).
+fn decode_fails_only_on_wrong_tag_with_status(
+    module: &WasmModule,
+    func_idx: u32,
+    class: DecodeHelperClass,
+    status: i64,
+) -> bool {
+    decode_fails_on_wrong_tag_with(module, func_idx, class, Some(status))
+}
+
+fn decode_fails_on_wrong_tag_with(
+    module: &WasmModule,
+    func_idx: u32,
+    class: DecodeHelperClass,
+    failing_status: Option<i64>,
+) -> bool {
     use crate::wasm::ir::{BlockType, WasmInstr as I};
     #[derive(Clone, Copy, PartialEq, Debug)]
     enum V {
@@ -28617,6 +28783,13 @@ fn decode_fails_only_on_wrong_tag(
         if fails && !wrong_type(&p.facts) {
             return false;
         }
+        if let Some(want) = failing_status
+            && !trapped
+            && p.status != Some(V::C(0))
+            && p.status != Some(V::C(want))
+        {
+            return false;
+        }
     }
     true
 }
@@ -28778,6 +28951,21 @@ fn packed_limbs_proven(
     func: &crate::wasm::ir::WasmFunction,
     signed: bool,
 ) -> bool {
+    int128_limbs_proven(module, func, signed, 8)
+}
+
+/// [`packed_limbs_proven`] for a layout whose low limb is at `lo` and high
+/// limb at `lo + 8`: `8` for the packed `[disc, lo, hi]`, `16` for
+/// `[disc, err, lo, hi]` (PR #188 review: there only the store offsets were
+/// checked). The conversion `Error` the failure path stores is at `+8` in
+/// both.
+fn int128_limbs_proven(
+    module: &WasmModule,
+    func: &crate::wasm::ir::WasmFunction,
+    signed: bool,
+    lo: u32,
+) -> bool {
+    let hi = lo + 8;
     use crate::wasm::ir::WasmInstr as W;
     let body = &func.body;
     let (lo_name, hi_name) = if signed {
@@ -28861,21 +29049,23 @@ fn packed_limbs_proven(
             return false;
         };
         let kind = match off {
-            8 if host_limb(v, lo_name) => Limb::Host,
-            8 if shifted_param(v, 8) => Limb::Small,
+            o if o == lo && host_limb(v, lo_name) => Limb::Host,
+            o if o == lo && shifted_param(v, 8) => Limb::Small,
             8 if matches!(body[v], W::I64Const(c) if c & 0xFF == 3) => Limb::Error,
-            16 if host_limb(v, hi_name) => Limb::Host,
-            16 if signed && shifted_param(v, 63) => Limb::Small,
-            16 if !signed && matches!(body[v], W::I64Const(0)) => Limb::Small,
+            o if o == hi && host_limb(v, hi_name) => Limb::Host,
+            o if o == hi && signed && shifted_param(v, 63) => Limb::Small,
+            o if o == hi && !signed && matches!(body[v], W::I64Const(0)) => Limb::Small,
             _ => return false,
         };
         limbs.push((run, off, kind));
     }
     limbs.iter().all(|(run, off, kind)| {
         let in_run = |o: u32, k: Limb| limbs.iter().any(|l| l.0 == *run && l.1 == o && l.2 == k);
+        // The other limb of the pair.
+        let other = lo + hi - off;
         match kind {
-            Limb::Small => in_run(24 - off, Limb::Small) && !in_run(24 - off, Limb::Host),
-            Limb::Host => !in_run(24 - off, Limb::Small),
+            Limb::Small => in_run(other, Limb::Small) && !in_run(other, Limb::Host),
+            Limb::Host => !in_run(other, Limb::Small),
             Limb::Error => true,
         }
     })
@@ -29123,6 +29313,267 @@ fn address_operand(
         }
         _ => None,
     }
+}
+
+/// A keyed 128-bit getter that fails with a contract error on a missing
+/// key (issue #66). See [`detect_fallible_keyed_int128_getter`].
+#[derive(Debug)]
+struct FallibleKeyedInt128Getter {
+    storage_type: StorageType,
+    key: SorobanExpr,
+    ty: Int128Type,
+    /// The missing-key error, decoded against the registry's error enums.
+    error: SorobanExpr,
+    /// Proven instance TTL bumps the getter makes before reading.
+    instance_ttl_bumps: Vec<(u32, u32)>,
+}
+
+/// Recognize `outer(out, index)` with a constant `index` as
+/// `env.storage().<dur>().get::<_, u128>(&key(index))
+///     .unwrap_or_else(|| panic_with_error!(env, E))` (or `i128`), writing
+/// the value to `out` as `[lo@0, hi@8]` (issue #66: aqua-rewards' reserve
+/// reads, whose missing-key trap lifted as `if todo!() { panic_with_error!(..) }`
+/// with the read itself lost).
+///
+/// Both functions must be exactly the SDK's shape, instruction for
+/// instruction:
+/// - `outer`: `[instance TTL bump]; inner(frame, index);
+///   if frame.status & 1 { out = frame[16..32]; return } fail_with_error(E)`;
+/// - `inner(out, index)`: `k = ctor(index); if has(k) { decode(get(k)) into
+///   frame; status = 1; if the decode failed { trap }; out[16..32] =
+///   value } out[8] = 0; out[0] = status`, where `status` is a declared
+///   local written nowhere else, so it is `0` on a missing key.
+///
+/// The key is the constructor run on `index` by [`DkEval`] (a pure
+/// constructor: no storage access, no contract call); `has` and `get` are
+/// the host imports (or the exact `has(..) == 1` wrapper); the decode is a
+/// proven `TryFromVal` helper for `u128`/`i128` that fails only on a value
+/// of another type ([`decode_fails_only_on_wrong_tag`]), the same trap the
+/// recompiled typed `get` makes.
+fn detect_fallible_keyed_int128_getter(
+    module: &WasmModule,
+    registry: &TypeRegistry,
+    outer: u32,
+    index: i32,
+) -> Option<FallibleKeyedInt128Getter> {
+    use crate::wasm::ir::{BlockType, WasmInstr as W, WasmType};
+    let two_i32 = |f: u32| {
+        module.get_func_type(f).is_some_and(|ft| {
+            ft.params.as_slice() == [WasmType::I32, WasmType::I32] && ft.results.is_empty()
+        })
+    };
+    if !two_i32(outer) {
+        return None;
+    }
+    let outer_fn = module.get_function(outer)?;
+    let [
+        W::GlobalGet(0),
+        W::I32Const(n),
+        W::I32Sub,
+        W::LocalTee(fp),
+        W::GlobalSet(0),
+        W::Call(_),
+        W::LocalGet(fp1),
+        W::LocalGet(1),
+        W::Call(inner),
+        W::LocalGet(fp2),
+        W::I32Load(0),
+        W::I32Const(1),
+        W::I32And,
+        W::If {
+            block_type: BlockType::Empty,
+        },
+        W::LocalGet(0),
+        W::LocalGet(fp3),
+        W::I64Load(24),
+        W::I64Store(8),
+        W::LocalGet(0),
+        W::LocalGet(fp4),
+        W::I64Load(16),
+        W::I64Store(0),
+        W::LocalGet(fp5),
+        W::I32Const(n2),
+        W::I32Add,
+        W::GlobalSet(0),
+        W::Return,
+        W::End,
+        W::I64Const(e),
+        W::Call(fail),
+        W::Unreachable,
+        W::End,
+    ] = outer_fn.body.as_slice()
+    else {
+        return None;
+    };
+    if *fp < 2
+        || [fp1, fp2, fp3, fp4, fp5].iter().any(|l| **l != *fp)
+        || n != n2
+        || (*e as u64) & 0xff != TAG_ERROR
+        || !fails_with_its_argument(module, *fail)
+        || !two_i32(*inner)
+    {
+        return None;
+    }
+    let instance_ttl_bumps = collect_proven_instance_ttl_bumps(module, outer_fn)?;
+    if instance_ttl_bumps.is_empty() {
+        return None;
+    }
+    let [
+        W::GlobalGet(0),
+        W::I32Const(m),
+        W::I32Sub,
+        W::LocalTee(gp),
+        W::GlobalSet(0),
+        W::Block {
+            block_type: BlockType::Empty,
+        },
+        W::LocalGet(1),
+        W::Call(ctor),
+        W::LocalTee(kl),
+        W::I64Const(st),
+        W::Call(has),
+        W::If {
+            block_type: BlockType::Empty,
+        },
+        W::LocalGet(gp1),
+        W::LocalGet(kl1),
+        W::I64Const(st2),
+        W::Call(get),
+        W::Call(decode),
+        W::I64Const(1),
+        W::LocalSet(status),
+        W::LocalGet(gp2),
+        W::I64Load(0),
+        W::I64Const(1),
+        W::I64Eq,
+        W::BrIf(1),
+        W::LocalGet(gp3),
+        W::I64Load(16),
+        W::LocalSet(kl2),
+        W::LocalGet(0),
+        W::LocalGet(gp4),
+        W::I64Load(24),
+        W::I64Store(24),
+        W::LocalGet(0),
+        W::LocalGet(kl3),
+        W::I64Store(16),
+        W::End,
+        W::LocalGet(0),
+        W::I64Const(0),
+        W::I64Store(8),
+        W::LocalGet(0),
+        W::LocalGet(status2),
+        W::I64Store(0),
+        W::LocalGet(gp5),
+        W::I32Const(m2),
+        W::I32Add,
+        W::GlobalSet(0),
+        W::Return,
+        W::End,
+        W::Unreachable,
+        W::End,
+    ] = module.get_function(*inner)?.body.as_slice()
+    else {
+        return None;
+    };
+    let locals = [gp, kl, status];
+    if locals.iter().any(|l| **l < 2)
+        || [gp1, gp2, gp3, gp4, gp5].iter().any(|l| **l != *gp)
+        || [kl1, kl2, kl3].iter().any(|l| **l != *kl)
+        || status2 != status
+        || gp == kl
+        || gp == status
+        || kl == status
+        || m != m2
+        || st != st2
+    {
+        return None;
+    }
+    let storage_type = match st {
+        0 => StorageType::Temporary,
+        1 => StorageType::Persistent,
+        2 => StorageType::Instance,
+        _ => return None,
+    };
+    let import = |f: u32, name: &str| {
+        module
+            .imports
+            .get_by_index(f)
+            .is_some_and(|h| h.module == HostModule::Ledger && h.name == name)
+    };
+    let has_probe = import(*has, "has_contract_data")
+        || matches!(
+            module.get_function(*has).map(|f| f.body.as_slice()),
+            Some([
+                W::LocalGet(0),
+                W::LocalGet(1),
+                W::Call(h),
+                W::I64Const(1),
+                W::I64Eq,
+                W::End,
+            ]) if import(*h, "has_contract_data")
+        );
+    if !has_probe || !import(*get, "get_contract_data") {
+        return None;
+    }
+    let ty = match detect_tryfromval_decode_helper(module, *decode)? {
+        class @ DecodeHelperClass::U128
+            if decode_fails_only_on_wrong_tag_with_status(module, *decode, class, 1) =>
+        {
+            Int128Type::U128
+        }
+        class @ DecodeHelperClass::I128
+            if decode_fails_only_on_wrong_tag_with_status(module, *decode, class, 1) =>
+        {
+            Int128Type::I128
+        }
+        _ => return None,
+    };
+    // Where the decoder stores is not what it stores: each limb at `+16` /
+    // `+24` must be exactly the decoded limb, or the read would return
+    // another number than the getter copies (PR #188 review).
+    if !int128_limbs_proven(
+        module,
+        module.get_function(*decode)?,
+        ty == Int128Type::I128,
+        16,
+    ) {
+        return None;
+    }
+    // The key: the constructor, a pure value builder, run on the constant
+    // index with the symbol builders it calls executed (a builder may build
+    // a symbol of other bytes than it is given: a substring, a prefix), and
+    // over static bytes the module never overwrites (PR #188 review, as
+    // `eval_immediate_key_ctor`).
+    if module.imports.get_by_index(*ctor).is_some() || !is_pure_key_ctor(module, *ctor) {
+        return None;
+    }
+    let mut ev = DkEval {
+        module,
+        mem: HashMap::new(),
+        sp: DkVal::StackPtr(0),
+        steps: 0,
+        gap_zero: None,
+        limits: DkLimits::SYMBOL,
+        proto: None,
+        static_reads: Vec::new(),
+        unlisted_static: false,
+    };
+    let Some(Some(result)) = ev.eval_call(*ctor, vec![DkVal::I32(index)], 0) else {
+        return None;
+    };
+    if ev.unlisted_static || static_bytes_stored_to(module, &ev.static_reads) {
+        return None;
+    }
+    let key = dk_result_to_const_key(&result)?;
+    cov_mark::hit!(fallible_keyed_int128_getter_detected);
+    Some(FallibleKeyedInt128Getter {
+        storage_type,
+        key,
+        ty,
+        error: try_decode_val(*e, registry),
+        instance_ttl_bumps,
+    })
 }
 
 /// Info for a recognized VALUE-RETURNING fallible getter (issue #34
@@ -42608,6 +43059,93 @@ mod tests {
         WasmModule::parse(&wasm).expect("module parses")
     }
 
+    /// Issue #66: aqua-rewards' func 317 reads a reserve through func 67
+    /// (`has`, `get`, u128 decode) and fails with `ValueNotInitialized`
+    /// when it is missing. With index 2 it is `ReserveA`; changed so a
+    /// failed decode no longer traps, or so the status bit tested is
+    /// another, it is not this getter.
+    #[test]
+    fn aqua_reserve_read_is_a_fallible_keyed_u128_getter() {
+        use crate::wasm::ir::WasmInstr as W;
+        let wasm = include_bytes!("../../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm");
+        let m = WasmModule::parse(wasm).expect("module parses");
+        let reg = empty_registry();
+        let g = detect_fallible_keyed_int128_getter(&m, &reg, 317, 2).expect("func 317 classifies");
+        assert_eq!(
+            g.key,
+            SorobanExpr::VecConstruct(vec![SorobanExpr::SymbolLiteral("ReserveA".to_string())])
+        );
+        assert_eq!(g.ty, Int128Type::U128);
+        assert_eq!(g.storage_type, StorageType::Instance);
+        assert!(!g.instance_ttl_bumps.is_empty());
+        let reserve_b = detect_fallible_keyed_int128_getter(&m, &reg, 317, 3).expect("index 3");
+        assert_eq!(
+            reserve_b.key,
+            SorobanExpr::VecConstruct(vec![SorobanExpr::SymbolLiteral("ReserveB".to_string())])
+        );
+        // Func 67 itself is the inner read, not this getter.
+        assert!(detect_fallible_keyed_int128_getter(&m, &reg, 67, 2).is_none());
+        let mutated = |func: u32, from: fn(&W) -> bool, to: W| {
+            let mut m = WasmModule::parse(wasm).expect("module parses");
+            let local = (func - m.num_imported_functions) as usize;
+            let body = &mut m.functions[local].body;
+            let at = body.iter().position(from).expect("instruction");
+            body[at] = to;
+            detect_fallible_keyed_int128_getter(&m, &reg, 317, 2).is_none()
+        };
+        assert!(
+            mutated(67, |i| matches!(i, W::BrIf(1)), W::Drop),
+            "a failed decode must trap"
+        );
+        assert!(
+            mutated(317, |i| matches!(i, W::I32Const(1)), W::I32Const(2)),
+            "the found bit is bit 0"
+        );
+        // func 79 passes its argument to `fail_with_error`; one that fails
+        // with a constant instead raises another error.
+        assert!(fails_with_its_argument(&m, 79));
+        assert!(
+            mutated(79, |i| matches!(i, W::LocalGet(0)), W::I64Const(3)),
+            "the fail helper must forward the error it is given"
+        );
+        // The decoder's limbs, each where its offset claims; swapped, the
+        // getter would copy another number than the read returns (PR #188
+        // review).
+        let decoder = m.functions[(67 - m.num_imported_functions) as usize]
+            .body
+            .windows(2)
+            .find_map(|w| match w {
+                [W::Call(g), W::Call(d)]
+                    if m.imports
+                        .get_by_index(*g)
+                        .is_some_and(|h| h.name == "get_contract_data") =>
+                {
+                    Some(*d)
+                }
+                _ => None,
+            })
+            .expect("the decode call");
+        assert!(int128_limbs_proven(
+            &m,
+            m.get_function(decoder).expect("decoder"),
+            false,
+            16
+        ));
+        let mut swapped = WasmModule::parse(wasm).expect("module parses");
+        let local = (decoder - swapped.num_imported_functions) as usize;
+        for i in swapped.functions[local].body.iter_mut() {
+            match i {
+                W::I64Store(16) => *i = W::I64Store(24),
+                W::I64Store(24) => *i = W::I64Store(16),
+                _ => {}
+            }
+        }
+        assert!(
+            detect_fallible_keyed_int128_getter(&swapped, &reg, 317, 2).is_none(),
+            "swapped limbs"
+        );
+    }
+
     #[test]
     fn detect_fallible_value_getter_classifies_and_refuses() {
         let m = value_getter_module();
@@ -43259,7 +43797,14 @@ mod tests {
 
     #[test]
     fn decode_fails_only_on_wrong_tag_reads_the_paths() {
-        let helper = |object_path: &str| {
+        let helper = |object_path: &str| helper_with(object_path, 1, None);
+        // A caller testing the status for `1` reads any other as success
+        // (Greptile on PR #188): a wrong type that stores `2` is a failure
+        // the plain proof accepts and the exact one refuses.
+        assert!(helper_with("local.get 1 call $obj_to_u64", 1, Some(1)));
+        assert!(helper_with("local.get 1 call $obj_to_u64", 2, None));
+        assert!(!helper_with("local.get 1 call $obj_to_u64", 2, Some(1)));
+        fn helper_with(object_path: &str, fail: i64, exact: Option<i64>) -> bool {
             let wat = format!(
                 r#"(module
                     (import "i" "0" (func $obj_to_u64 (param i64) (result i64)))
@@ -43270,7 +43815,7 @@ mod tests {
                             if
                                 local.get 2 i32.const 6 i32.ne
                                 if
-                                    i64.const 1 local.set 3
+                                    i64.const {fail} local.set 3
                                     i64.const 34359740419
                                     br 2
                                 end
@@ -43285,8 +43830,13 @@ mod tests {
             );
             let m = WasmModule::parse(&wat::parse_str(&wat).expect("wat parses"))
                 .expect("module parses");
-            decode_fails_only_on_wrong_tag(&m, 1, DecodeHelperClass::U64)
-        };
+            match exact {
+                Some(st) => {
+                    decode_fails_only_on_wrong_tag_with_status(&m, 1, DecodeHelperClass::U64, st)
+                }
+                None => decode_fails_only_on_wrong_tag(&m, 1, DecodeHelperClass::U64),
+            }
+        }
         assert!(helper("local.get 1 call $obj_to_u64"));
         assert!(!helper(
             "local.get 1 call $obj_to_u64 local.tee 1 i64.const 100 i64.gt_u \
