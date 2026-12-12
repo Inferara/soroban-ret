@@ -26988,6 +26988,31 @@ fn place_struct_invoke_bindings(
     }
 }
 
+/// The placeholder name of the struct a called contract function returns:
+/// `pool_data` → `PoolDataResult`. `None` when that is not a Rust type
+/// name: a function symbol may start with a digit (`1pool`) or be all
+/// underscores (a bare `Result` would shadow `core`'s) (Greptile on PR
+/// #185).
+fn placeholder_struct_name(called: &str) -> Option<String> {
+    let base: String = called
+        .split('_')
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let mut c = p.chars();
+            c.next()
+                .map(|f| f.to_ascii_uppercase().to_string() + c.as_str())
+                .unwrap_or_default()
+        })
+        .collect();
+    if !base.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let name = base + "Result";
+    syn::parse_str::<proc_macro2::Ident>(&name)
+        .is_ok()
+        .then_some(name)
+}
+
 /// Add to `registry` each struct the contract decodes from another
 /// contract's result without declaring it (issue #66: blend's pools call the
 /// backstop's `pool_data` and decode its `PoolBackstopData`, a type of the
@@ -27113,17 +27138,9 @@ pub(crate) fn synthesize_invoke_result_structs(module: &WasmModule, registry: &m
             st.helpers.insert(func_idx);
             continue;
         }
-        let base: String = called
-            .split('_')
-            .filter(|p| !p.is_empty())
-            .map(|p| {
-                let mut c = p.chars();
-                c.next()
-                    .map(|f| f.to_ascii_uppercase().to_string() + c.as_str())
-                    .unwrap_or_default()
-            })
-            .collect::<String>()
-            + "Result";
+        let Some(base) = placeholder_struct_name(&called) else {
+            continue;
+        };
         let taken = |n: &str| {
             registry.structs.contains_key(n)
                 || registry.synthetic_structs.contains_key(n)
@@ -38664,6 +38681,20 @@ mod tests {
     //! for narrow unit tests of attacker-surface helpers so future regressions
     //! land here first.
     use super::*;
+
+    /// A placeholder struct name is a Rust type name, or there is none
+    /// (Greptile on PR #185).
+    #[test]
+    fn a_placeholder_struct_name_is_a_rust_type_name() {
+        assert_eq!(
+            placeholder_struct_name("pool_data").as_deref(),
+            Some("PoolDataResult")
+        );
+        assert_eq!(placeholder_struct_name("1pool"), None);
+        assert_eq!(placeholder_struct_name("_1pool"), None);
+        assert_eq!(placeholder_struct_name("__"), None);
+        assert_eq!(placeholder_struct_name(""), None);
+    }
 
     fn pool_call() -> SorobanExpr {
         SorobanExpr::InvokeContract {
