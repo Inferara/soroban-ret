@@ -827,16 +827,7 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         // Stage 4p2: Convert VecConstruct → TupleConstruct in tuple-returning functions,
         // a `Result` whose ok value is a tuple included (codegen wraps it in `Ok`).
         for func in &mut contract_module.functions {
-            let tuple = match &func.return_type {
-                Some(ScSpecTypeDef::Tuple(t)) => Some(t),
-                Some(ScSpecTypeDef::Result(r)) => match &*r.ok_type {
-                    ScSpecTypeDef::Tuple(t) => Some(t),
-                    _ => None,
-                },
-                _ => None,
-            };
-            if let Some(t) = tuple {
-                let expected_len = t.value_types.len();
+            if let Some(expected_len) = returned_tuple_arity(&func.return_type) {
                 convert_vec_to_tuple_return(&mut func.body, expected_len);
             }
         }
@@ -9837,10 +9828,50 @@ fn collect_param_names_from_expr(
     }
 }
 
+/// The arity of the tuple a function returns, a `Result` whose ok value is
+/// a tuple included (codegen wraps it in `Ok`): its `Vec` return is that
+/// tuple (stage 4p2).
+fn returned_tuple_arity(return_type: &Option<ScSpecTypeDef>) -> Option<usize> {
+    let t = match return_type.as_ref()? {
+        ScSpecTypeDef::Tuple(t) => t,
+        ScSpecTypeDef::Result(r) => match &*r.ok_type {
+            ScSpecTypeDef::Tuple(t) => t,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(t.value_types.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use stellar_xdr::ScSpecTypeDef;
+
+    /// A `Result` whose ok value is a tuple returns that tuple, as a plain
+    /// tuple return does (issue #73: soroswap's `remove_liquidity` rendered
+    /// `Ok(vec![&env, a, b])` under `Result<(i128, i128), _>`).
+    #[test]
+    fn a_result_of_a_tuple_returns_the_tuple() {
+        use stellar_xdr::{ScSpecTypeResult, ScSpecTypeTuple};
+        let pair = || {
+            ScSpecTypeDef::Tuple(Box::new(ScSpecTypeTuple {
+                value_types: vec![ScSpecTypeDef::I128, ScSpecTypeDef::I128]
+                    .try_into()
+                    .unwrap(),
+            }))
+        };
+        let result = |ok| {
+            Some(ScSpecTypeDef::Result(Box::new(ScSpecTypeResult {
+                ok_type: Box::new(ok),
+                error_type: Box::new(ScSpecTypeDef::U32),
+            })))
+        };
+        assert_eq!(returned_tuple_arity(&Some(pair())), Some(2));
+        assert_eq!(returned_tuple_arity(&result(pair())), Some(2));
+        assert_eq!(returned_tuple_arity(&result(ScSpecTypeDef::I128)), None);
+        assert_eq!(returned_tuple_arity(&None), None);
+    }
 
     /// A single-value event registry: `Pair { #[topic] from: Address, pair:
     /// (u32, u32) }` (or a `Vec<u32>` field), plus `Changed { from }` that
