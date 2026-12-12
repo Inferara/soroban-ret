@@ -4825,9 +4825,30 @@ impl<'a> LiftContext<'a> {
             cov_mark::hit!(opaque_call_frame_writes_unknown);
         }
         // As for a loop-indexed write: the store journal must not bring the
-        // pre-call value back at a later load.
+        // pre-call value back at a later load. Each inlined helper keeps its
+        // own journal, and a caller's is out of reach here (Greptile on PR
+        // #192): every slot of the range any function stored to (they are
+        // all in the shared write log, as the journals' entries come from
+        // the same stores) is left an explicit unknown in the shared map,
+        // which no journal fills.
+        let mut keys: Vec<(u32, i32)> = self
+            .slot_write_log
+            .borrow()
+            .iter()
+            .map(|w| w.key)
+            .filter(|&(sid, off)| hit(sid, off))
+            .collect();
+        keys.extend(removed.iter().copied());
+        keys.sort_unstable();
+        keys.dedup();
+        {
+            let mut slots = self.frame_slots.borrow_mut();
+            for &key in &keys {
+                slots.insert(key, StackVal::Unknown);
+            }
+        }
         let mut journal = self.slot_defs.borrow_mut();
-        for key in removed {
+        for key in keys {
             journal.entry(key).or_default().push(StackVal::Unknown);
         }
     }
@@ -39230,6 +39251,36 @@ mod tests {
         );
         // Stride 0 / out-of-range is rejected.
         assert_eq!(affine_index_term(&mul(idx.clone(), StackVal::I32(0))), None);
+    }
+
+    /// A helper's opaque call overwrites the caller's frame: the caller's
+    /// own store journal, which the helper cannot see, must not bring the
+    /// old value back at a later load (Greptile on PR #192) — whether the
+    /// slot was still mapped at the call or already lost.
+    #[test]
+    fn a_frame_clobbered_in_a_helper_stays_unknown_for_the_caller() {
+        use crate::wasm::ir::WasmInstr;
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        for lost_before_the_call in [false, true] {
+            let mut caller = LiftContext::new(&wasm, &reg, &[], &rt, vec![], 1);
+            caller.store_frame_slot(0, 8, StackVal::I64(7), 8);
+            if lost_before_the_call {
+                caller.frame_slots.borrow_mut().remove(&(0, 8));
+            }
+            let mut helper = LiftContext::new(&wasm, &reg, &[], &rt, vec![], 1);
+            helper.frame_slots = Rc::clone(&caller.frame_slots);
+            helper.slot_write_log = Rc::clone(&caller.slot_write_log);
+            helper.clobber_frame(0, None);
+            caller.stack.push(StackVal::FrameSlot(0, SlotOffset::at(0)));
+            caller.lift_instruction(&WasmInstr::I64Load(8));
+            assert!(
+                matches!(caller.stack.last(), Some(StackVal::Unknown)),
+                "lost before the call: {lost_before_the_call}: {:?}",
+                caller.stack.last()
+            );
+        }
     }
 
     #[test]
