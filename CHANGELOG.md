@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a call the lift does not follow leaves the frame it writes unknown (issue #66)
+
+- A call past the inline depth limit that received an address in the
+  caller's frame kept every slot there as it was before the call, so a load
+  after it read an earlier value. aqua-rewards matched a decoded status over
+  integer and `bool` literals the slot held for another read, and called
+  `contains_key` on that. The bytes such a callee can write through the
+  address are now bounded by a scan of its body (stores at constant offsets
+  from it, followed into the calls it makes), and the slots in them are
+  unknown after the call; a callee the scan can't follow clears every slot
+  from the address on. Corpus soundness ceiling 195 → 184.
+
 ### Fixed — a getter's `Option` tag built as `if has(k) { ..; 1 } else { 0 }` is the `has` test (issue #66)
 
 - A value `if` whose arms leave `1` and `0` was joined only when both arms

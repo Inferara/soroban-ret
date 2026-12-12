@@ -4753,6 +4753,106 @@ impl<'a> LiftContext<'a> {
         }
     }
 
+    /// The frame addresses among `args` of a call the lift will not follow
+    /// (past the inline depth limit): the frame, and the byte range `[lo,
+    /// hi)` the callee may write through the address — `None` when that
+    /// can't be bounded (a loop-indexed address, or a callee whose writes
+    /// through the argument the scan can't follow).
+    fn opaque_call_frame_args(&self, target: u32, args: &[StackVal]) -> Vec<OpaqueFrameArg> {
+        if self.inline_depth < MAX_INLINE_CALL_DEPTH {
+            return Vec::new();
+        }
+        args.iter()
+            .enumerate()
+            .filter_map(|(i, a)| match a {
+                StackVal::FrameSlot(id, off) => {
+                    let range = off.term.is_none().then_some(off.base).and_then(|b| {
+                        let n = pointer_write_extent(self.wasm_module, target, i as u32, 0)?;
+                        Some((b, b.checked_add(i32::try_from(n).ok()?)?))
+                    });
+                    Some((*id, range))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A call the lift does not follow received an address in frame `id`:
+    /// what it writes there is unknown afterwards (issue #66). Left as it
+    /// was, a load after the call reads what the slot held before it —
+    /// another value's (aqua-rewards matched a decoded status over literals
+    /// the slot held for an earlier read). `range` is the bytes the callee
+    /// can write, `[lo, hi)`; `None` when unbounded: the whole frame.
+    ///
+    /// Every copy of a written slot goes: the static slot and its store
+    /// journal, the frame's loop-indexed entries, and a loop-carried
+    /// variable a slot was promoted to, which is assigned a hole.
+    #[inline(never)]
+    fn clobber_frame(&mut self, id: u32, range: Option<(i32, i32)>) {
+        // A slot is up to 8 bytes: one starting below `lo` overlaps the
+        // range from `lo - 7` on.
+        let hit = |sid: u32, off: i32| {
+            sid == id && range.is_none_or(|(lo, hi)| off > lo.saturating_sub(8) && off < hi)
+        };
+        let mut removed: Vec<(u32, i32)> = Vec::new();
+        self.frame_slots.borrow_mut().retain(|&(sid, off), _| {
+            let h = hit(sid, off);
+            if h {
+                removed.push((sid, off));
+            }
+            !h
+        });
+        // A loop-indexed entry's offset isn't bounded: any of the frame's
+        // may have been written.
+        self.dynamic_slots
+            .borrow_mut()
+            .retain(|&(sid, _, _), _| sid != id);
+        let mut promoted: Vec<u32> = self
+            .promoted_slots
+            .iter()
+            .filter(|&(&(sid, off), _)| hit(sid, off))
+            .map(|(_, &var)| var)
+            .collect();
+        promoted.sort_unstable();
+        promoted.dedup();
+        for var in promoted {
+            self.stmts.push(SorobanStmt::Assign {
+                target: format!("var_{var}"),
+                value: SorobanExpr::UnknownVal,
+            });
+        }
+        if !removed.is_empty() {
+            cov_mark::hit!(opaque_call_frame_writes_unknown);
+        }
+        // As for a loop-indexed write: the store journal must not bring the
+        // pre-call value back at a later load. Each inlined helper keeps its
+        // own journal, and a caller's is out of reach here (Greptile on PR
+        // #192): every slot of the range any function stored to (they are
+        // all in the shared write log, as the journals' entries come from
+        // the same stores) is left an explicit unknown in the shared map,
+        // which no journal fills.
+        let mut keys: Vec<(u32, i32)> = self
+            .slot_write_log
+            .borrow()
+            .iter()
+            .map(|w| w.key)
+            .filter(|&(sid, off)| hit(sid, off))
+            .collect();
+        keys.extend(removed.iter().copied());
+        keys.sort_unstable();
+        keys.dedup();
+        {
+            let mut slots = self.frame_slots.borrow_mut();
+            for &key in &keys {
+                slots.insert(key, StackVal::Unknown);
+            }
+        }
+        let mut journal = self.slot_defs.borrow_mut();
+        for key in keys {
+            journal.entry(key).or_default().push(StackVal::Unknown);
+        }
+    }
+
     /// A dynamic (loop-indexed) write `frame[base + coeff*i]` may land on any
     /// static slot whose offset is `>= base` and congruent to `base` modulo
     /// `coeff`. Since the analyzer doesn't know the loop bound, conservatively
@@ -6561,6 +6661,9 @@ impl<'a> LiftContext<'a> {
                     // The checked arg is typically the hi 64 bits of an i128, passed as a
                     // LetBinding from the i128 decode. Resolve it to the original Param
                     // so the output shows `if amount < 0` rather than an unbound local.
+                    // A call past the inline depth limit runs unseen: what it
+                    // writes through a pointer into this frame is not known.
+                    let opaque_frame_args = self.opaque_call_frame_args(*target_idx, &args);
                     let did_inline = did_key_construct
                         || if let Some(handled) =
                             self.try_lower_result_encode(*target_idx, &args, num_results)
@@ -8282,6 +8385,9 @@ impl<'a> LiftContext<'a> {
                     if !did_inline {
                         for _ in 0..num_results {
                             self.stack.push(StackVal::Unknown);
+                        }
+                        for (id, range) in opaque_frame_args {
+                            self.clobber_frame(id, range);
                         }
                     }
                 }
@@ -17194,6 +17300,163 @@ fn lift_inline_call_in(
         memory_stores: ctx.memory_stores,
         stack_result: None,
     }
+}
+
+/// A frame address handed to a call the lift doesn't follow: the frame and
+/// the bytes `[lo, hi)` the callee may write through it (`None`: unbounded).
+type OpaqueFrameArg = (u32, Option<(i32, i32)>);
+
+/// How many bytes past its argument `param` the function `func` can write
+/// through it (issue #66), or `None` when that can't be bounded. A scan of a
+/// straight-line body: the argument and constant offsets from it are
+/// followed through locals and into calls; a store through it widens the
+/// extent. Anything else the argument reaches — a store of the pointer
+/// itself, other arithmetic, an import, control flow — gives up.
+fn pointer_write_extent(module: &WasmModule, func: u32, param: u32, depth: u32) -> Option<u32> {
+    use crate::wasm::ir::WasmInstr as W;
+    #[derive(Clone, Copy, PartialEq)]
+    enum V {
+        Ptr(i64),
+        Const(i64),
+        Other,
+    }
+    if depth > 4 || module.imports.get_by_index(func).is_some() {
+        return None;
+    }
+    let f = module.get_function(func)?;
+    let mut stack: Vec<V> = Vec::new();
+    let mut locals: HashMap<u32, i64> = HashMap::from([(param, 0)]);
+    let mut extent: i64 = 0;
+    let pop = |stack: &mut Vec<V>| stack.pop().unwrap_or(V::Other);
+    for (at, instr) in f.body.iter().enumerate() {
+        match instr {
+            W::I32Const(c) => stack.push(V::Const(i64::from(*c))),
+            W::I64Const(c) => stack.push(V::Const(*c)),
+            W::LocalGet(l) => stack.push(locals.get(l).map_or(V::Other, |o| V::Ptr(*o))),
+            W::LocalSet(l) | W::LocalTee(l) => {
+                let v = pop(&mut stack);
+                match v {
+                    V::Ptr(o) => {
+                        if locals.get(l).is_some_and(|p| *p != o) {
+                            return None;
+                        }
+                        locals.insert(*l, o);
+                    }
+                    _ => {
+                        locals.remove(l);
+                    }
+                }
+                if matches!(instr, W::LocalTee(_)) {
+                    stack.push(v);
+                }
+            }
+            W::GlobalGet(_) => stack.push(V::Other),
+            W::Drop => {
+                pop(&mut stack);
+            }
+            W::GlobalSet(_) => {
+                if matches!(pop(&mut stack), V::Ptr(_)) {
+                    return None;
+                }
+            }
+            W::I32Add | W::I64Add | W::I32Sub | W::I64Sub => {
+                let b = pop(&mut stack);
+                let a = pop(&mut stack);
+                let sub = matches!(instr, W::I32Sub | W::I64Sub);
+                // An offset past `i64` is not one a frame address takes:
+                // give up. Constants wrap as wasm does.
+                stack.push(match (a, b) {
+                    (V::Ptr(o), V::Const(c)) => V::Ptr(if sub {
+                        o.checked_sub(c)
+                    } else {
+                        o.checked_add(c)
+                    }?),
+                    (V::Const(c), V::Ptr(o)) if !sub => V::Ptr(o.checked_add(c)?),
+                    (V::Ptr(_), _) | (_, V::Ptr(_)) => return None,
+                    (V::Const(x), V::Const(y)) => V::Const(if sub {
+                        x.wrapping_sub(y)
+                    } else {
+                        x.wrapping_add(y)
+                    }),
+                    _ => V::Other,
+                });
+            }
+            W::I32Load(_)
+            | W::I64Load(_)
+            | W::I32Load8S(_)
+            | W::I32Load8U(_)
+            | W::I32Load16S(_)
+            | W::I32Load16U(_)
+            | W::I64Load8S(_)
+            | W::I64Load8U(_)
+            | W::I64Load16S(_)
+            | W::I64Load16U(_)
+            | W::I64Load32S(_)
+            | W::I64Load32U(_) => {
+                pop(&mut stack);
+                stack.push(V::Other);
+            }
+            W::I32Store(o)
+            | W::I64Store(o)
+            | W::I32Store8(o)
+            | W::I32Store16(o)
+            | W::I64Store8(o)
+            | W::I64Store16(o)
+            | W::I64Store32(o) => {
+                let size: i64 = match instr {
+                    W::I64Store(_) => 8,
+                    W::I32Store(_) | W::I64Store32(_) => 4,
+                    W::I32Store16(_) | W::I64Store16(_) => 2,
+                    _ => 1,
+                };
+                let v = pop(&mut stack);
+                let a = pop(&mut stack);
+                if matches!(v, V::Ptr(_)) {
+                    return None;
+                }
+                if let V::Ptr(p) = a {
+                    let lo = p.checked_add(i64::from(*o))?;
+                    if lo < 0 {
+                        return None;
+                    }
+                    extent = extent.max(lo.checked_add(size)?);
+                }
+            }
+            W::Call(callee) => {
+                let ty = module.get_func_type(*callee)?;
+                let n = ty.params.len();
+                if stack.len() < n {
+                    return None;
+                }
+                let args = stack.split_off(stack.len() - n);
+                let passes_ptr = args.iter().any(|a| matches!(a, V::Ptr(_)));
+                // A callee handed the pointer may give it back: what is
+                // stored through its result is not followed.
+                if passes_ptr && !ty.results.is_empty() {
+                    return None;
+                }
+                for (i, a) in args.iter().enumerate() {
+                    if let V::Ptr(p) = a {
+                        if *p < 0 {
+                            return None;
+                        }
+                        let sub = pointer_write_extent(module, *callee, i as u32, depth + 1)?;
+                        extent = extent.max(p.checked_add(i64::from(sub))?);
+                    }
+                }
+                stack.extend(std::iter::repeat_n(V::Other, ty.results.len()));
+            }
+            // Returning the pointer hands it back to a caller the scan
+            // doesn't see.
+            W::End if at + 1 == f.body.len() => {
+                if stack.iter().any(|v| matches!(v, V::Ptr(_))) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    u32::try_from(extent).ok()
 }
 
 /// `if c { A; return } fail(E)` → `if c { A } else { fail(E) }` (and the
@@ -38990,6 +39253,36 @@ mod tests {
         assert_eq!(affine_index_term(&mul(idx.clone(), StackVal::I32(0))), None);
     }
 
+    /// A helper's opaque call overwrites the caller's frame: the caller's
+    /// own store journal, which the helper cannot see, must not bring the
+    /// old value back at a later load (Greptile on PR #192) — whether the
+    /// slot was still mapped at the call or already lost.
+    #[test]
+    fn a_frame_clobbered_in_a_helper_stays_unknown_for_the_caller() {
+        use crate::wasm::ir::WasmInstr;
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        for lost_before_the_call in [false, true] {
+            let mut caller = LiftContext::new(&wasm, &reg, &[], &rt, vec![], 1);
+            caller.store_frame_slot(0, 8, StackVal::I64(7), 8);
+            if lost_before_the_call {
+                caller.frame_slots.borrow_mut().remove(&(0, 8));
+            }
+            let mut helper = LiftContext::new(&wasm, &reg, &[], &rt, vec![], 1);
+            helper.frame_slots = Rc::clone(&caller.frame_slots);
+            helper.slot_write_log = Rc::clone(&caller.slot_write_log);
+            helper.clobber_frame(0, None);
+            caller.stack.push(StackVal::FrameSlot(0, SlotOffset::at(0)));
+            caller.lift_instruction(&WasmInstr::I64Load(8));
+            assert!(
+                matches!(caller.stack.last(), Some(StackVal::Unknown)),
+                "lost before the call: {lost_before_the_call}: {:?}",
+                caller.stack.last()
+            );
+        }
+    }
+
     #[test]
     fn dynamic_offset_arithmetic_and_readback() {
         use crate::wasm::ir::WasmInstr;
@@ -48343,5 +48636,57 @@ mod tests {
         let module = WasmModule::parse(&wasm).expect("parse");
         assert!(static_bytes_stored_to(&module, &[(1048576, 1048581)]));
         assert!(!static_bytes_stored_to(&module, &[(1048581, 1048586)]));
+    }
+
+    #[test]
+    fn pointer_write_extent_bounds_writes_through_an_argument() {
+        let wasm = wat::parse_str(
+            r#"(module
+                (import "d" "0" (func (param i64) (result i64)))
+                (global (mut i32) (i32.const 1024))
+                (memory 1)
+                ;; 1: the SDK's `(tag, val)` result writer, own frame aside.
+                (func (param i32 i64) (local i32)
+                    global.get 0 i32.const 16 i32.sub local.tee 2 global.set 0
+                    local.get 2 local.get 1 i64.store offset=8
+                    local.get 1 call 0 local.set 1
+                    local.get 0 i64.const 0 i64.store
+                    local.get 0 local.get 1 i64.store offset=8
+                    local.get 2 i32.const 16 i32.add global.set 0)
+                ;; 2: passes `arg + 8` on to 1.
+                (func (param i32 i64)
+                    local.get 0 i32.const 8 i32.add local.get 1 call 1)
+                ;; 3: control flow — not bounded.
+                (func (param i32)
+                    block local.get 0 i64.const 0 i64.store end)
+                ;; 4: stores the pointer itself — it escapes.
+                (func (param i32)
+                    i32.const 0 local.get 0 i32.store)
+                ;; 5: hands the pointer to an import.
+                (func (param i32 i64)
+                    local.get 0 i64.extend_i32_u drop local.get 1 call 0 drop)
+                ;; 6: returns its argument.
+                (func (param i32) (result i32) local.get 0)
+                ;; 7: stores through what 6 gives back.
+                (func (param i32)
+                    local.get 0 call 6 i64.const 0 i64.store)
+                ;; 8: overflowing constants, then a store at the pointer.
+                (func (param i32)
+                    i64.const 9223372036854775807 i64.const 1 i64.add drop
+                    local.get 0 i64.const 0 i64.store)
+            )"#,
+        )
+        .expect("wat parses");
+        let m = WasmModule::parse(&wasm).expect("module parses");
+        assert_eq!(pointer_write_extent(&m, 1, 0, 0), Some(16));
+        assert_eq!(pointer_write_extent(&m, 2, 0, 0), Some(24));
+        assert_eq!(pointer_write_extent(&m, 3, 0, 0), None);
+        assert_eq!(pointer_write_extent(&m, 4, 0, 0), None);
+        assert_eq!(pointer_write_extent(&m, 5, 0, 0), None);
+        // 6: an identity helper gives the pointer back; 7 stores through it.
+        assert_eq!(pointer_write_extent(&m, 6, 0, 0), None);
+        assert_eq!(pointer_write_extent(&m, 7, 0, 0), None);
+        // 8: constant arithmetic that overflows is wasm's wrap, not a panic.
+        assert_eq!(pointer_write_extent(&m, 8, 0, 0), Some(8));
     }
 }
