@@ -12656,27 +12656,42 @@ impl<'a> LiftContext<'a> {
             self.join_returned_value_block(key);
         }
         let branch = RETURNED_VALUE_BLOCKS.with(|r| r.borrow().branches.get(&addr).copied());
-        if let Some((key, conditional)) = branch {
-            // A `br_if` still has its condition on top.
-            let at = self.stack.len().checked_sub(1 + usize::from(conditional));
+        if let Some((key, above)) = branch {
+            // A `br_if`'s condition or a `br_table`'s index is on top.
+            let at = self.stack.len().checked_sub(1 + above);
             let carried = at
                 .and_then(|a| self.stack.get(a).cloned())
                 .unwrap_or(StackVal::Unknown);
-            RETURNED_VALUE_BLOCKS
-                .with(|r| r.borrow_mut().exits.entry(key).or_default().push(carried));
+            RETURNED_VALUE_BLOCKS.with(|r| {
+                let mut r = r.borrow_mut();
+                r.seen.insert(addr);
+                r.exits.entry(key).or_default().push(carried)
+            });
         }
     }
 
     /// The end of a value block registered by
     /// [`register_returned_value_blocks`], its result on top: where a branch
-    /// out of it carried another value, the result is unknown.
+    /// out of it carried another value, the result is unknown. So it is
+    /// where the walk did not lift more of its branches than the `return`s
+    /// it emitted: a guard handler that consumes a `br_if` (its value
+    /// unseen) makes that exit a `return` of its own (soroswap factory's
+    /// `fees_enabled`: `return Err(NotInitialized)`, `return Ok(false)`),
+    /// and one that does not has lost the value.
     fn join_returned_value_block(&mut self, key: usize) {
+        let returns = count_returns(&self.stmts);
         let differs = RETURNED_VALUE_BLOCKS.with(|r| {
             let r = r.borrow();
             let top = self.stack.last();
-            r.exits
-                .get(&key)
-                .is_some_and(|exits| exits.iter().any(|v| Some(v) != top))
+            let unseen = r
+                .branches
+                .iter()
+                .filter(|(addr, (k, _))| *k == key && !r.seen.contains(addr))
+                .count();
+            unseen > returns
+                || r.exits
+                    .get(&key)
+                    .is_some_and(|exits| exits.iter().any(|v| Some(v) != top))
         });
         if differs && let Some(top) = self.stack.last_mut() {
             cov_mark::hit!(value_block_exit_differs);
@@ -17386,6 +17401,26 @@ fn fold_void_early_returns_in(stmts: &mut Vec<SorobanStmt>, at_end: bool) {
 /// `Return(None)` (an exit whose value could not be captured). Used by
 /// [`lift_inline_call`] to detect multi-path helper returns that its
 /// single-value extraction cannot faithfully represent (issue #36).
+/// How many `return`s `stmts` holds, nested ones included.
+fn count_returns(stmts: &[SorobanStmt]) -> usize {
+    stmts
+        .iter()
+        .map(|stmt| match stmt {
+            SorobanStmt::Return(_) => 1,
+            SorobanStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => count_returns(then_body) + count_returns(else_body),
+            SorobanStmt::Match { arms, .. } => arms.iter().map(|a| count_returns(&a.body)).sum(),
+            SorobanStmt::Loop { body }
+            | SorobanStmt::For { body, .. }
+            | SorobanStmt::Block(body) => count_returns(body),
+            _ => 0,
+        })
+        .sum()
+}
+
 fn has_divergent_nested_return(stmts: &[SorobanStmt], expected: &SorobanExpr) -> bool {
     stmts.iter().any(|stmt| match stmt {
         SorobanStmt::Return(Some(expr)) => expr != expected,
@@ -36733,8 +36768,15 @@ type SlotWriteLog = Vec<SlotWrite>;
 /// rendered as always `Ok`). See [`LiftContext::before_instruction`].
 #[derive(Default)]
 struct ReturnedValueBlocks {
-    /// Branch instruction address → (block key, is a `br_if`).
-    branches: HashMap<usize, (usize, bool)>,
+    /// Branch instruction address → (block key, how many operands the
+    /// branch pops above the value it carries: `0` for a `br`, `1` for a
+    /// `br_if`'s condition or a `br_table`'s index).
+    branches: HashMap<usize, (usize, usize)>,
+    /// The branches the walk met ([`LiftContext::before_instruction`]). A
+    /// structured handler can consume one without lifting it (a block's
+    /// leading `br_if 0` becomes an `if`; an unknown flat `br_if 0` is
+    /// passed): its value was never seen, so the result is unknown.
+    seen: HashSet<usize>,
     /// Address of the first instruction after a block → its key.
     closes: HashMap<usize, usize>,
     /// Blocks the body ends with.
@@ -36767,9 +36809,16 @@ fn register_returned_value_blocks(
     fn exits(seq: &[B], depth: u32, key: usize, r: &mut ReturnedValueBlocks) {
         for b in seq {
             match b {
-                B::Instruction(i @ (W::Br(k) | W::BrIf(k))) if *k == depth => {
-                    r.branches
-                        .insert(i as *const W as usize, (key, matches!(i, W::BrIf(_))));
+                B::Instruction(i @ W::Br(k)) if *k == depth => {
+                    r.branches.insert(i as *const W as usize, (key, 0));
+                }
+                B::Instruction(i @ W::BrIf(k)) if *k == depth => {
+                    r.branches.insert(i as *const W as usize, (key, 1));
+                }
+                B::Instruction(i @ W::BrTable { targets, default })
+                    if *default == depth || targets.contains(&depth) =>
+                {
+                    r.branches.insert(i as *const W as usize, (key, 1));
                 }
                 B::Block { body, .. } | B::Loop { body, .. } => exits(body, depth + 1, key, r),
                 B::IfElse {
@@ -44774,6 +44823,46 @@ mod tests {
         assert!(
             !dump.contains("StorageHas"),
             "a bare has drops the check: {dump}"
+        );
+    }
+
+    /// A returned value block left by a `br_if` carrying a parameter and
+    /// falling through with another: neither alone is the result (issue
+    /// #80, PR #195 review). The block's handler consumes the leading
+    /// `br_if 0` without lifting it, so its value is never seen.
+    #[test]
+    fn a_returned_value_block_exit_the_walk_skips_is_a_hole() {
+        let lift = |body: &str| {
+            let wasm = wat::parse_str(format!(
+                r#"(module
+                  (func (export "pick") (param $a i64) (param $b i64) (param $f i64) (result i64)
+                    {body}))"#
+            ))
+            .expect("wat parses");
+            let m = crate::wasm::WasmModule::parse(&wasm).expect("module parses");
+            let p = |n: &str| FnParam {
+                name: n.into(),
+                type_def: ScSpecTypeDef::U64,
+            };
+            let lifted = lift_function_body(
+                &m,
+                &empty_registry(),
+                0,
+                &[p("a"), p("b"), p("f")],
+                &Some(ScSpecTypeDef::U64),
+            );
+            format!("{:?}", lifted.stmts)
+        };
+        let br_if = lift(
+            "block (result i64)
+               local.get $a local.get $f i32.wrap_i64 br_if 0
+               drop local.get $b
+             end",
+        );
+        assert!(
+            !br_if.contains(r#"Return(Some(Param("a")))"#)
+                && !br_if.contains(r#"Return(Some(Param("b")))"#),
+            "one exit's value: {br_if}"
         );
     }
 

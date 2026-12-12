@@ -25,6 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an `Address`) is the `Ok` value only under a proven `Ok` tag, as for
   `Result<i128, E>` (#151). soroswap's `router_get_amounts_in` and
   `router_pair_for` returned `Ok(..)` on their `Err` paths.
+- A branch out of such a block that the walk does not lift (a guard
+  handler consumes a leading `br_if 0` and does not make it a `return` of
+  its own) makes the result unknown as well: `block (result i64) { a; f;
+  br_if 0; drop; b }` returned `a`. `br_table` exits count too.
+  aqua-rewards' `claim_protocol_fees` becomes a hole.
 
 soroswap-CAG5LRYQ returns `Ok` once (`Ok(())`), down from six; restoration
 49.1 -> 47.7. Hard errors 195 (unchanged), equivalence 0 divergences / 2929
