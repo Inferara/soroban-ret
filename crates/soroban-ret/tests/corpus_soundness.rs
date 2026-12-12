@@ -823,7 +823,7 @@ use std::process::Command;
 /// mismatches were gone; the two blend pools +6 each are in-place
 /// mutations chained as values (`vec.push_back(..).first_index_of(..)`,
 /// E0599 on `()`), holes before only because the receiver's name was taken.
-const ERROR_CEILING: u32 = 193;
+const ERROR_CEILING: u32 = 190;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

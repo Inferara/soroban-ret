@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a record loaded in an early-exit arm is not its default (issue #80)
+
+`block { if c { A; br 1 } R }`: the lifter walks past the `br` and runs `R`
+after `A`, so a frame slot both write held `R`'s value whatever `c` was.
+blend's positions loader is `if has(key) { unpack the stored maps; br 1 }
+default`, so the default's three empty maps replaced what it loaded:
+`bad_debt` wrote the backstop's positions back as `Positions { .. }` of
+fresh maps and tested `len() > 0` of a fresh map. A slot the arm and the
+rest of the block write differently is now unknown after the block. The
+corpus gains holes where it showed defaults (blend's pools, domains'
+partial records, one aqua `swaps_chain` loop whose payload is an error on
+the exit path) and recovers aqua's `get_liquidity` call. Compile-error
+ceiling 193 → 190; equivalence unchanged (0 divergences).
+
 ### Fixed — a `Result` getter left from a nested block keeps its paths (issue #80)
 
 A storage getter that writes its `Ok` / `Err` tag from a value block, and
