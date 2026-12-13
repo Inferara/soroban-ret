@@ -1416,7 +1416,13 @@ fn test_decompile_bls() {
     // Regression guard for #19 defect 2: the proof.fp2 struct-field argument must
     // be recovered (not a raw linear-memory load). Fixed by the Stage 4b4
     // struct-field re-attribution pass (pipeline.rs).
-    assert_in_fn(&source, "fn dummy_verify", &["map_fp2_to_g2(&proof.fp2)"]);
+    // The inlined helper binds the field to a local of its own (issue #66:
+    // a helper's bindings are its own, not the caller's slots).
+    assert_in_fn(
+        &source,
+        "fn dummy_verify",
+        &["let fp2 = proof.fp2;", "map_fp2_to_g2(&fp2)"],
+    );
     // Negative: no decompiler artifacts.
     assert!(!source.contains("todo!("), "unexpected todo! artifact");
     assert!(
@@ -1789,6 +1795,32 @@ fn aquarius_decompiles_without_panicking() {
         src.contains("fn estimate_swap"),
         "estimate_swap should be emitted"
     );
+}
+
+// An inlined helper's bindings are named after its own WASM locals, and the
+// caller's locals have the same indices. Spliced as they were, aqua's
+// `apply_upgrade` read its deadline as `if has(&vp) { vp = get(&vp).unwrap() }`:
+// the key and the value read under it were one variable. Each helper binding
+// now gets its own id, so no read stores its value into its own key.
+#[test]
+fn aquarius_reads_never_overwrite_their_own_key() {
+    let wasm = include_bytes!("../../../tests/fixtures/aquarius.wasm");
+    let src = decompile(wasm).expect("aquarius.wasm should decompile");
+    for line in src.lines() {
+        let line = line.trim();
+        let Some((lhs, rhs)) = line.split_once(" = env.storage()") else {
+            continue;
+        };
+        let Some(key) = rhs
+            .split_once(".get(&")
+            .and_then(|(_, k)| k.split_once(')'))
+            .map(|(k, _)| k)
+        else {
+            continue;
+        };
+        let lhs = lhs.trim_start_matches("let ").trim_start_matches("mut ");
+        assert_ne!(lhs, key, "a read overwrites its own key: `{line}`");
+    }
 }
 
 // Layer B (issue #12): the token-sort validation guard inlined into
@@ -2654,7 +2686,7 @@ fn a_guarded_helper_return_before_its_trap_is_its_value() {
         &[
             "extend_ttl(&DataKey::TotalShares",
             "panic_with_error!(&env, Error::ErrMathApprox);",
-            ".set(&DataKey::AllRecordData, &vp_2);",
+            ".set(&DataKey::AllRecordData, &vp_",
             "&DataKeyToken::Balance(user.clone()),",
             "+ pool_amount_out),",
             "panic_with_error!(&env, Error::ErrFreezeOnlyWithdrawals);",
@@ -3503,13 +3535,13 @@ fn each_value_of_a_reused_slot_gets_its_own_name() {
     let domains = source(include_bytes!(
         "../../../benchmark-data/mainnet/soroban-domains-CATRNPHY.wasm"
     ));
-    // 10 on main. The one that is left is the merge the guard protects: the
-    // block writes the slot and then reads it again through the shadow
-    // (`node = vp.col_asset` after `vp = vp.adm`), and that read is right where
-    // the home binding's would not be.
+    // 10 on main. The last one (`node = vp.col_asset` after `vp = vp.adm`)
+    // was an inlined getter's binding sharing the caller's slot name; helper
+    // bindings are namespaced now (issue #66), so `CoreData` is read into a
+    // `core_data` of its own and its fields are read off that.
     assert_eq!(
         self_field_assigns(&domains),
-        1,
+        0,
         "soroban-domains: 10 on main"
     );
     // `init`: the key, the struct read under it, and the admin field of that
@@ -3873,14 +3905,21 @@ fn test_decompile_soroban_domains_slot_type_conflicts() {
     // cannot type (E0609 on whichever rustc picks). A slot with no value in it
     // needs no name: each read is the hole it is.
     let body = body_of("update_address");
+    // A `var_<n>` binding read for a field (`var_1048582.node`).
+    let var_field_read = |field: &str| {
+        body.match_indices(field).any(|(at, _)| {
+            let before = body[..at].trim_end_matches(|c: char| c.is_ascii_digit() || c == '_');
+            before.ends_with("var") && body[..at].ends_with(|c: char| c.is_ascii_digit())
+        })
+    };
     for field in [".node", ".owner", ".collateral", ".exp_date", ".snapshot"] {
         assert!(
-            !body.contains(&format!("var_3_4{field}")),
+            !var_field_read(field),
             "an all-hole slot must not be read for `{field}`:\n{body}"
         );
     }
     assert!(
-        body.contains("let mut var_3_4 = todo!(\"unknown value\");"),
+        body.contains("let mut var_") && body.contains(" = todo!(\"unknown value\");"),
         "the slot's own binding stays — only its reads collapse:\n{body}"
     );
 }

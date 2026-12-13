@@ -711,11 +711,10 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         }
         log::trace!("Pipeline pass: stage_4m recover_enum_key_construction");
 
-        // Stage 4m2: Fix misidentified enum variant keys.
-        for func in &mut contract_module.functions {
-            fix_misidentified_instance_keys(&mut func.body, &registry);
-        }
-        log::trace!("Pipeline pass: stage_4m2 fix_misidentified_instance_keys");
+        // (Stage 4m2, which rewrote an instance key `Variant(<hole>)` to the
+        // union's void variant on the guess that it was `DataKey::Admin`, is
+        // gone: band's `DataKey::Relayer(<hole>)` became `DataKey::Admin`,
+        // a write to the wrong entry. The payload stays a hole.)
 
         // Stage 4m3: repair struct/union construct fields against the
         // registry's field specs — AFTER 4m has built enum keys from their
@@ -6551,102 +6550,6 @@ fn replace_unknown_val_in_body(body: &mut [SorobanStmt], replacement: &SorobanEx
                 *e = replacement.clone();
             }
             _ => {}
-        }
-    }
-}
-
-/// Fix misidentified enum variant keys in instance storage operations.
-///
-/// When `EnumConstruct { variant: X, fields: [UnknownVal] }` (data-carrying variant
-/// with unknown data) is used as a key in instance storage, and the union has a void
-/// variant, replace with the void variant. Branch-sequential corruption causes the
-/// lifter to pick up a data-carrying variant from a shared code path, but the actual
-/// key is typically the simpler void variant (e.g., DataKey::Admin).
-fn fix_misidentified_instance_keys(stmts: &mut [SorobanStmt], registry: &TypeRegistry) {
-    for stmt in stmts.iter_mut() {
-        match stmt {
-            SorobanStmt::Let { value, .. } => {
-                fix_enum_unknown_to_void(value, registry);
-            }
-            SorobanStmt::Expr(e) => {
-                fix_instance_storage_key(e, registry);
-            }
-            SorobanStmt::If {
-                then_body,
-                else_body,
-                condition,
-                ..
-            } => {
-                fix_instance_storage_key(condition, registry);
-                fix_misidentified_instance_keys(then_body, registry);
-                fix_misidentified_instance_keys(else_body, registry);
-            }
-            SorobanStmt::Match { arms, .. } => {
-                for arm in arms.iter_mut() {
-                    fix_misidentified_instance_keys(&mut arm.body, registry);
-                }
-            }
-            SorobanStmt::Loop { body } | SorobanStmt::Block(body) => {
-                fix_misidentified_instance_keys(body, registry);
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Check if an EnumConstruct with UnknownVal data should be a void variant.
-/// Only replaces when used in instance storage context (not temporary/persistent).
-fn fix_instance_storage_key(expr: &mut SorobanExpr, registry: &TypeRegistry) {
-    match expr {
-        SorobanExpr::StorageSet {
-            storage_type: StorageType::Instance,
-            key,
-            ..
-        }
-        | SorobanExpr::StorageGet {
-            storage_type: StorageType::Instance,
-            key,
-            ..
-        }
-        | SorobanExpr::StorageHas {
-            storage_type: StorageType::Instance,
-            key,
-            ..
-        } => {
-            fix_enum_unknown_to_void(key, registry);
-        }
-        _ => {}
-    }
-}
-
-/// Replace `EnumConstruct { variant, fields: [UnknownVal] }` with the union's
-/// void variant when one exists.
-fn fix_enum_unknown_to_void(expr: &mut SorobanExpr, registry: &TypeRegistry) {
-    if let SorobanExpr::EnumConstruct {
-        type_name,
-        variant,
-        fields,
-    } = expr
-    {
-        // Only fix when the sole field is UnknownVal
-        if fields.len() != 1 || !matches!(&fields[0], SorobanExpr::UnknownVal) {
-            return;
-        }
-
-        // Find the union's void variant
-        if let Some(union_spec) = registry.get_union(type_name) {
-            use stellar_xdr::ScSpecUdtUnionCaseV0;
-            let void_variant = union_spec.cases.iter().find_map(|case| {
-                if let ScSpecUdtUnionCaseV0::VoidV0(v) = case {
-                    v.name.to_utf8_string().ok()
-                } else {
-                    None
-                }
-            });
-            if let Some(void_name) = void_variant {
-                *variant = void_name;
-                fields.clear();
-            }
         }
     }
 }
