@@ -17311,13 +17311,18 @@ type OpaqueFrameArg = (u32, Option<(i32, i32)>);
 /// straight-line body: the argument and constant offsets from it are
 /// followed through locals and into calls; a store through it widens the
 /// extent. Anything else the argument reaches — a store of the pointer
-/// itself, other arithmetic, an import, control flow — gives up.
+/// itself, other arithmetic, an import, control flow — gives up. A value
+/// read through the argument may be another address into the frame
+/// (Greptile on #192: `frame + 0` holding `frame + 16`): a store through
+/// it, or handing it to a call, a global or the caller, gives up too.
 fn pointer_write_extent(module: &WasmModule, func: u32, param: u32, depth: u32) -> Option<u32> {
     use crate::wasm::ir::WasmInstr as W;
     #[derive(Clone, Copy, PartialEq)]
     enum V {
         Ptr(i64),
         Const(i64),
+        /// Read through the pointer, or computed from such a value.
+        Loaded,
         Other,
     }
     if depth > 4 || module.imports.get_by_index(func).is_some() {
@@ -17326,15 +17331,28 @@ fn pointer_write_extent(module: &WasmModule, func: u32, param: u32, depth: u32) 
     let f = module.get_function(func)?;
     let mut stack: Vec<V> = Vec::new();
     let mut locals: HashMap<u32, i64> = HashMap::from([(param, 0)]);
+    let mut loaded_locals: HashSet<u32> = HashSet::new();
     let mut extent: i64 = 0;
     let pop = |stack: &mut Vec<V>| stack.pop().unwrap_or(V::Other);
     for (at, instr) in f.body.iter().enumerate() {
         match instr {
             W::I32Const(c) => stack.push(V::Const(i64::from(*c))),
             W::I64Const(c) => stack.push(V::Const(*c)),
-            W::LocalGet(l) => stack.push(locals.get(l).map_or(V::Other, |o| V::Ptr(*o))),
+            W::LocalGet(l) => stack.push(locals.get(l).map_or(
+                if loaded_locals.contains(l) {
+                    V::Loaded
+                } else {
+                    V::Other
+                },
+                |o| V::Ptr(*o),
+            )),
             W::LocalSet(l) | W::LocalTee(l) => {
                 let v = pop(&mut stack);
+                if v == V::Loaded {
+                    loaded_locals.insert(*l);
+                } else {
+                    loaded_locals.remove(l);
+                }
                 match v {
                     V::Ptr(o) => {
                         if locals.get(l).is_some_and(|p| *p != o) {
@@ -17355,7 +17373,7 @@ fn pointer_write_extent(module: &WasmModule, func: u32, param: u32, depth: u32) 
                 pop(&mut stack);
             }
             W::GlobalSet(_) => {
-                if matches!(pop(&mut stack), V::Ptr(_)) {
+                if matches!(pop(&mut stack), V::Ptr(_) | V::Loaded) {
                     return None;
                 }
             }
@@ -17373,6 +17391,7 @@ fn pointer_write_extent(module: &WasmModule, func: u32, param: u32, depth: u32) 
                     }?),
                     (V::Const(c), V::Ptr(o)) if !sub => V::Ptr(o.checked_add(c)?),
                     (V::Ptr(_), _) | (_, V::Ptr(_)) => return None,
+                    (V::Loaded, _) | (_, V::Loaded) => V::Loaded,
                     (V::Const(x), V::Const(y)) => V::Const(if sub {
                         x.wrapping_sub(y)
                     } else {
@@ -17393,8 +17412,12 @@ fn pointer_write_extent(module: &WasmModule, func: u32, param: u32, depth: u32) 
             | W::I64Load16U(_)
             | W::I64Load32S(_)
             | W::I64Load32U(_) => {
-                pop(&mut stack);
-                stack.push(V::Other);
+                let a = pop(&mut stack);
+                stack.push(if matches!(a, V::Ptr(_) | V::Loaded) {
+                    V::Loaded
+                } else {
+                    V::Other
+                });
             }
             W::I32Store(o)
             | W::I64Store(o)
@@ -17411,7 +17434,7 @@ fn pointer_write_extent(module: &WasmModule, func: u32, param: u32, depth: u32) 
                 };
                 let v = pop(&mut stack);
                 let a = pop(&mut stack);
-                if matches!(v, V::Ptr(_)) {
+                if matches!(v, V::Ptr(_)) || a == V::Loaded {
                     return None;
                 }
                 if let V::Ptr(p) = a {
@@ -17429,6 +17452,11 @@ fn pointer_write_extent(module: &WasmModule, func: u32, param: u32, depth: u32) 
                     return None;
                 }
                 let args = stack.split_off(stack.len() - n);
+                // A value read through the pointer may be an address the
+                // callee writes through.
+                if args.contains(&V::Loaded) {
+                    return None;
+                }
                 let passes_ptr = args.iter().any(|a| matches!(a, V::Ptr(_)));
                 // A callee handed the pointer may give it back: what is
                 // stored through its result is not followed.
@@ -17449,7 +17477,7 @@ fn pointer_write_extent(module: &WasmModule, func: u32, param: u32, depth: u32) 
             // Returning the pointer hands it back to a caller the scan
             // doesn't see.
             W::End if at + 1 == f.body.len() => {
-                if stack.iter().any(|v| matches!(v, V::Ptr(_))) {
+                if stack.iter().any(|v| matches!(v, V::Ptr(_) | V::Loaded)) {
                     return None;
                 }
             }
@@ -48674,6 +48702,19 @@ mod tests {
                 (func (param i32)
                     i64.const 9223372036854775807 i64.const 1 i64.add drop
                     local.get 0 i64.const 0 i64.store)
+                ;; 9: stores through an address read through the pointer.
+                (func (param i32)
+                    local.get 0 i32.load i64.const 9 i64.store)
+                ;; 10: the same through a local and an offset.
+                (func (param i32) (local i32)
+                    local.get 0 i32.load offset=4 local.set 1
+                    local.get 1 i32.const 8 i32.add i64.const 9 i64.store)
+                ;; 11: hands a value read through the pointer to a call.
+                (func (param i32)
+                    local.get 0 i64.load call 0 drop)
+                ;; 12: copies a value read through the pointer into its frame.
+                (func (param i32)
+                    local.get 0 local.get 0 i64.load i64.store offset=8)
             )"#,
         )
         .expect("wat parses");
@@ -48688,5 +48729,11 @@ mod tests {
         assert_eq!(pointer_write_extent(&m, 7, 0, 0), None);
         // 8: constant arithmetic that overflows is wasm's wrap, not a panic.
         assert_eq!(pointer_write_extent(&m, 8, 0, 0), Some(8));
+        // 9-11: a value read through the pointer may be another address into
+        // the frame (Greptile on #192); 12: copying one is a bounded write.
+        assert_eq!(pointer_write_extent(&m, 9, 0, 0), None);
+        assert_eq!(pointer_write_extent(&m, 10, 0, 0), None);
+        assert_eq!(pointer_write_extent(&m, 11, 0, 0), None);
+        assert_eq!(pointer_write_extent(&m, 12, 0, 0), Some(16));
     }
 }
