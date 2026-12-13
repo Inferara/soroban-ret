@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.4"
+version = "0.0.5"
 edition = "2024"
 rust-version = "1.95.0"
 repository = "https://github.com/Inferara/soroban-ret"
@@ -20,7 +20,7 @@ keywords = ["soroban", "stellar", "decompiler", "wasm", "smart-contract"]
 categories = ["development-tools", "command-line-utilities", "wasm"]
 
 [workspace.dependencies]
-soroban-ret = { version = "0.0.4", path = "crates/soroban-ret" }
+soroban-ret = { version = "0.0.5", path = "crates/soroban-ret" }
 soroban-spec = "30.0.0"
 soroban-meta = "30.0.0"
 soroban-spec-rust = "30.0.0"
