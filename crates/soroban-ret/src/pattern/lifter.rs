@@ -12781,6 +12781,9 @@ impl<'a> LiftContext<'a> {
                 {
                     cov_mark::hit!(block_exit_local_differs);
                     *cur = StackVal::Unknown;
+                    // Unknown but not stale: a later guard that tests it
+                    // keeps a hole for its condition (PR #197 review).
+                    self.guard_holed_locals.borrow_mut().insert(l as u32);
                 }
             }
         }

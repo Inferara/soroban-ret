@@ -5619,4 +5619,9 @@ fn a_local_left_by_a_branch_is_not_the_fall_through_constant() {
         !body.contains("timestamp: var_8_2") && !body.contains("timestamp: 134217736"),
         "one path's constant stored:\n{body}"
     );
+    // The record's write is kept, its lost value a hole.
+    assert!(
+        squashed(body).contains(".temporary() .set::<"),
+        "the record's write is gone:\n{body}"
+    );
 }
