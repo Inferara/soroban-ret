@@ -37247,6 +37247,9 @@ fn register_slot_exit_arms(
 ) {
     use super::structurize::StructuredBlock as B;
     use crate::wasm::ir::{BlockType, WasmInstr as W};
+    if !has_slot_exit_arm(seq) {
+        return;
+    }
     let mut work: Vec<(&[B], Vec<usize>)> = vec![(seq, cont.to_vec())];
     while let Some((seq, cont)) = work.pop() {
         for (i, b) in seq.iter().enumerate() {
@@ -37296,10 +37299,46 @@ fn register_slot_exit_arms(
     }
 }
 
+/// Whether `seq` holds a block an `if` arm leaves with `br 1` (the shape
+/// [`register_slot_exit_arms`] registers), at any depth.
+fn has_slot_exit_arm(seq: &[super::structurize::StructuredBlock]) -> bool {
+    use super::structurize::StructuredBlock as B;
+    use crate::wasm::ir::WasmInstr as W;
+    let mut work: Vec<&[B]> = vec![seq];
+    while let Some(seq) = work.pop() {
+        for b in seq {
+            match b {
+                B::Block { body, .. } => {
+                    if body.iter().any(|item| {
+                        matches!(item, B::IfElse { then_body, .. }
+                            if matches!(then_body.last(), Some(B::Instruction(W::Br(1)))))
+                    }) {
+                        return true;
+                    }
+                    work.push(body);
+                }
+                B::Loop { body, .. } => work.push(body),
+                B::IfElse {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    work.push(then_body);
+                    work.push(else_body);
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 /// The first instructions (addresses) running `seq` can reach, falling
 /// through into nested blocks and both arms of an `if`; `cont` where it
 /// runs none (it is empty, or an empty arm or body falls past it). Each
-/// path is the stack of what is left to run, innermost last.
+/// path is the stack of what is left to run, innermost last; a path
+/// already walked is not walked again (two empty arms rejoin, and `n`
+/// empty `if`s would otherwise fork `2^n` times).
 fn slot_exit_entries(seq: &[super::structurize::StructuredBlock], cont: &[usize]) -> Vec<usize> {
     use super::structurize::StructuredBlock as B;
     let mut out: Vec<usize> = Vec::new();
@@ -37308,9 +37347,18 @@ fn slot_exit_entries(seq: &[super::structurize::StructuredBlock], cont: &[usize]
             out.push(a);
         }
     };
+    let key = |path: &Vec<&[B]>| -> Vec<(usize, usize)> {
+        path.iter()
+            .map(|s| (s.as_ptr() as usize, s.len()))
+            .collect()
+    };
+    let mut seen: HashSet<Vec<(usize, usize)>> = HashSet::new();
     let mut paths: Vec<Vec<&[B]>> = vec![vec![seq]];
     while let Some(mut path) = paths.pop() {
         loop {
+            if !seen.insert(key(&path)) {
+                break;
+            }
             let Some(top) = path.pop() else {
                 for &a in cont {
                     add(&mut out, a);
@@ -45497,6 +45545,53 @@ mod tests {
             entries,
             vec![const_addr(&tail, 4).unwrap(), const_addr(&tail, 9).unwrap()]
         );
+    }
+
+    /// Empty `if`s after an exit block rejoin: each is walked once, not
+    /// `2^n` times (Greptile on #196: 40 of them stalled the walk). A body
+    /// with no exit block registers nothing.
+    #[test]
+    fn empty_ifs_after_a_slot_exit_are_walked_once() {
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
+        let iff = WI::If {
+            block_type: BlockType::Empty,
+        };
+        let mut instrs = vec![
+            WI::Block {
+                block_type: BlockType::Empty,
+            },
+            WI::LocalGet(0),
+            iff.clone(),
+            WI::Br(1),
+            WI::End,
+            WI::Nop,
+            WI::End,
+        ];
+        // The conditions first, then the empty `if`s that pop them.
+        instrs.extend(std::iter::repeat_n(WI::LocalGet(0), 40));
+        for _ in 0..40 {
+            instrs.extend([iff.clone(), WI::End]);
+        }
+        instrs.extend([WI::I32Const(9), WI::Drop]);
+        let seq = super::super::structurize::structurize(&instrs);
+        let (mut branches, mut closes) = (HashMap::new(), HashMap::new());
+        register_slot_exit_arms(&seq, &[], &mut branches, &mut closes);
+        assert_eq!((branches.len(), closes.len()), (1, 1));
+        let ifs = &seq[seq.len() - 42..];
+        assert!(matches!(
+            ifs[0],
+            super::super::structurize::StructuredBlock::IfElse { .. }
+        ));
+        assert_eq!(
+            slot_exit_entries(ifs, &[]),
+            vec![const_addr(&seq, 9).unwrap()],
+            "every path through the `if`s reaches the constant"
+        );
+
+        let plain = super::super::structurize::structurize(&instrs[7..]);
+        let (mut branches, mut closes) = (HashMap::new(), HashMap::new());
+        register_slot_exit_arms(&plain, &[], &mut branches, &mut closes);
+        assert!(branches.is_empty() && closes.is_empty());
     }
 
     /// The join at a [`SlotExitArms`] close is a write: an enclosing `if`
