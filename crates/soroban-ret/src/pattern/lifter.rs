@@ -139,7 +139,11 @@ fn record_option_decode_read(
 const OPTION_UNWRAP_NONE_MSG: &str = "called `Option::unwrap()` on a `None` value";
 
 /// `func` is `Option::unwrap`'s panic on `None`: a no-argument helper that
-/// passes exactly that message to a call and traps (issue #66).
+/// passes exactly that message to a call and traps (issue #66). The call
+/// makes no host call, at any depth ([`makes_no_host_call`]): it cannot
+/// raise a contract error, so it traps or returns into the trap, as the
+/// panic does (Greptile on #187: a callee that fails with a contract error
+/// is not the panic).
 fn is_option_unwrap_none_panic(module: &WasmModule, func: u32) -> bool {
     use crate::wasm::ir::WasmInstr as W;
     if module
@@ -155,9 +159,18 @@ fn is_option_unwrap_none_panic(module: &WasmModule, func: u32) -> bool {
         [rest @ .., W::End] => rest,
         b => b,
     };
-    let [W::I32Const(p), W::I32Const(n), W::Call(_), W::Unreachable] = body else {
+    let [
+        W::I32Const(p),
+        W::I32Const(n),
+        W::Call(callee),
+        W::Unreachable,
+    ] = body
+    else {
         return false;
     };
+    if !makes_no_host_call(module, *callee) {
+        return false;
+    }
     let (Ok(p), Ok(n)) = (u32::try_from(*p), u32::try_from(*n)) else {
         return false;
     };
@@ -165,6 +178,34 @@ fn is_option_unwrap_none_panic(module: &WasmModule, func: u32) -> bool {
         .data_sections
         .read_bytes(p, n)
         .is_some_and(|b| b == OPTION_UNWRAP_NONE_MSG.as_bytes())
+}
+
+/// The function at `idx` and every function it calls, directly and at any
+/// depth, call no import and make no indirect call. Imports, and call
+/// graphs past 256 functions, are not judged.
+fn makes_no_host_call(module: &WasmModule, idx: u32) -> bool {
+    use crate::wasm::ir::WasmInstr as W;
+    let mut seen: HashSet<u32> = HashSet::new();
+    let mut work = vec![idx];
+    while let Some(f) = work.pop() {
+        if !seen.insert(f) {
+            continue;
+        }
+        if seen.len() > 256 {
+            return false;
+        }
+        let Some(func) = module.get_function(f) else {
+            return false;
+        };
+        for i in &func.body {
+            match i {
+                W::Call(g) => work.push(*g),
+                W::CallIndirect { .. } => return false,
+                _ => {}
+            }
+        }
+    }
+    true
 }
 
 /// Combine a frame-slot base with a WASM memory offset, widening through i64
@@ -38402,6 +38443,17 @@ mod tests {
             .expect("length");
         body[n] = W::I32Const(42);
         assert!(!is_option_unwrap_none_panic(&other, 58));
+        // The same message passed to a host call: it may fail with a contract
+        // error, not the panic's trap (Greptile on #187).
+        let mut host = WasmModule::parse(wasm).expect("module parses");
+        let local = (58 - host.num_imported_functions) as usize;
+        let body = &mut host.functions[local].body;
+        let c = body
+            .iter()
+            .position(|i| matches!(i, W::Call(_)))
+            .expect("the call");
+        body[c] = W::Call(0);
+        assert!(!is_option_unwrap_none_panic(&host, 58));
     }
 
     // ----- own_call_statement (issue #80, PR #184 review) -----------------
