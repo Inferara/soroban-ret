@@ -660,7 +660,10 @@ fn test_decompile_errors() {
 
 #[test]
 fn test_decompile_events() {
-    cov_mark::check!(lost_muxed_id_is_a_hole);
+    // The muxed id's `Option` tag is `None` on the fall-through and the id's
+    // on the `br` path, so the lift leaves it unknown (issue #80) before the
+    // `lost_muxed_id_is_a_hole` pass would turn the constant into a hole.
+    cov_mark::check!(block_exit_local_differs);
     let wasm = include_bytes!("../../../tests/fixtures/test_events.wasm");
     let source = decompile(wasm).expect("decompilation failed");
     // Event struct + field order matters: `from` and `to` are topics; `amount`
@@ -5596,5 +5599,24 @@ fn a_loaded_record_is_not_its_default() {
     assert!(
         !body.contains("map.len() > 0"),
         "a fresh map's length:\n{body}"
+    );
+}
+
+/// Issue #80: a local a `br` out of a block carries with another value than
+/// the fall-through's constant is unknown after the block. lightecho's
+/// `add_prices` decodes each price's timestamp into a local that the decode
+/// failure path leaves at another value; the walk took the fall-through's
+/// constant (the encoded `134217736`) as the stored `PriceData.timestamp`.
+#[test]
+fn a_local_left_by_a_branch_is_not_the_fall_through_constant() {
+    cov_mark::check!(block_exit_local_differs);
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/lightecho-CDOR3QD2.wasm"
+    ))
+    .expect("decompile lightecho");
+    let body = body_after(&src, "pub fn add_prices(");
+    assert!(
+        !body.contains("timestamp: var_8_2") && !body.contains("timestamp: 134217736"),
+        "one path's constant stored:\n{body}"
     );
 }
