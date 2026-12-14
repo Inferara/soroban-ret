@@ -2195,27 +2195,35 @@ impl<'a> LiftContext<'a> {
     #[inline(never)]
     fn loop_carried_stale_slots(
         &self,
-        loads: &HashSet<usize>,
-        stores: &HashSet<usize>,
+        classes: &LoopAccessClasses,
         pre_rpos: usize,
         pre_wpos: usize,
     ) -> Vec<(u32, i32)> {
         let reads = self.slot_read_log.borrow();
         let log = self.slot_write_log.borrow();
         let mut out: Vec<(u32, i32)> = Vec::new();
+        // An instruction lifted from a copy of the body is not classified:
+        // taken as both, so its read is lifted again rather than kept.
+        let load = |at: usize| at == UNCLASSIFIED_AT || classes.loads.contains(&at);
+        let store = |at: usize| at == UNCLASSIFIED_AT || classes.stores.contains(&at);
         for (key, wpos, at) in reads.iter().skip(pre_rpos) {
-            if *wpos < pre_wpos || !loads.contains(at) || out.contains(key) {
+            if *wpos < pre_wpos || !load(*at) || out.contains(key) {
                 continue;
             }
-            // A write earlier in the body may give the read this iteration's
-            // value: an argument buffer filled and then read on each pass.
+            // A write earlier in the body that runs on every path to the
+            // read gives it this iteration's value: an argument buffer
+            // filled and then read on each pass. One that may not run (in
+            // an `if` arm, after a branch past it) leaves the read the
+            // previous pass's value on the other path (PR #198 review).
             let mut before = log[pre_wpos..*wpos].iter();
-            if before.any(|w| w.key == *key) {
+            if before.any(|w| {
+                w.key == *key && w.depth == self.inline_depth && classes.dominating.contains(&w.at)
+            }) {
                 continue;
             }
             if log[*wpos..]
                 .iter()
-                .any(|w| w.key == *key && w.depth == self.inline_depth && stores.contains(&w.at))
+                .any(|w| w.key == *key && w.depth == self.inline_depth && store(w.at))
             {
                 out.push(*key);
             }
@@ -2227,13 +2235,15 @@ impl<'a> LiftContext<'a> {
     /// slot the body later writes, at an address that is the same on every
     /// iteration, the read gave every iteration the value from before the
     /// loop. The body is then lifted again from the state before it, with
-    /// those slots unknown. Returns the context the body was lifted in.
+    /// those slots unknown. Returns the context the body was lifted in,
+    /// boxed: this frame sits on the lift's recursion (PR #198: a context
+    /// held here by value overflowed the macOS test thread's stack).
     #[inline(never)]
     fn lift_loop_body_relifting_stale(
         &mut self,
         body: &[super::structurize::StructuredBlock],
-        make_ctx: &dyn Fn(&Self) -> LiftContext<'a>,
-    ) -> LiftContext<'a> {
+        make_ctx: &dyn Fn(&Self) -> Box<LiftContext<'a>>,
+    ) -> Box<LiftContext<'a>> {
         let module = self.wasm_module;
         let (loads, mut stores) = loop_invariant_accesses(body, &|f| {
             let ft = module.get_func_type(f)?;
@@ -2243,9 +2253,13 @@ impl<'a> LiftContext<'a> {
             let reaching = reaching_loop_back_edge(body);
             stores.retain(|s| reaching.contains(s));
         }
-        // Only a body with both can read a slot it later rewrites: no copy of
-        // the shared state for the rest.
-        let snap = (!loads.is_empty() && !stores.is_empty()).then(|| self.snapshot_shared());
+        // A block the lift rewrites is lifted from a copy, whose accesses
+        // are unclassified (see `loop_carried_stale_slots`).
+        let copies = rewrites_loop_blocks(body, 0);
+        // Only a body with both, or with copies, can read a slot it later
+        // rewrites: no copy of the shared state for the rest.
+        let snap = ((!loads.is_empty() && !stores.is_empty()) || copies)
+            .then(|| Box::new(self.snapshot_shared()));
         let pre_rpos = self.slot_read_log.borrow().len();
         let pre_wpos = self.slot_write_log.borrow().len();
         let join_ctr = JOIN_BINDING_CTR.with(|c| c.get());
@@ -2254,7 +2268,12 @@ impl<'a> LiftContext<'a> {
         let Some(snap) = snap else {
             return ctx;
         };
-        let stale = self.loop_carried_stale_slots(&loads, &stores, pre_rpos, pre_wpos);
+        let classes = LoopAccessClasses {
+            loads,
+            stores,
+            dominating: dominating_instructions(body),
+        };
+        let stale = self.loop_carried_stale_slots(&classes, pre_rpos, pre_wpos);
         if stale.is_empty() {
             return ctx;
         }
@@ -2263,7 +2282,7 @@ impl<'a> LiftContext<'a> {
             eprintln!("[LOOPSTALE] {:?} loop={}", stale, self.loop_depth);
         }
         drop(ctx);
-        self.restore_shared(snap);
+        self.restore_shared(*snap);
         JOIN_BINDING_CTR.with(|c| c.set(join_ctr));
         for key in stale {
             self.frame_slots.borrow_mut().insert(key, StackVal::Unknown);
@@ -6739,7 +6758,11 @@ impl<'a> LiftContext<'a> {
     fn lift_instruction(&mut self, instr: &crate::wasm::ir::WasmInstr) {
         self.top_is_last_call = self.call_mark.take() == Some(self.stack.len());
         self.prev_wide_load = self.wide_load_mark.take();
-        self.cur_instr = instr as *const _ as usize;
+        self.cur_instr = if CLONED_LIFT.with(|c| c.get()) > 0 {
+            UNCLASSIFIED_AT
+        } else {
+            instr as *const _ as usize
+        };
         self.lift_instruction_inner(instr);
         if matches!(
             instr,
@@ -11768,7 +11791,7 @@ impl<'a> LiftContext<'a> {
                     let loop_pre_stores = self.memory_stores.len();
                     let entry_locals = Rc::new(self.loop_entry_values(body, &carried));
                     let loop_ctx = self.lift_loop_body_relifting_stale(body, &|this: &Self| {
-                        let mut c = this.child_context();
+                        let mut c = Box::new(this.child_context());
                         c.loop_entry_locals = Rc::clone(&entry_locals);
                         c.loop_carried_locals = carried.clone();
                         c.loop_depth += 1;
@@ -15466,7 +15489,11 @@ impl<'a> LiftContext<'a> {
                             super::restructure::rewrite_loop_block(body, self.loop_label_depth)
                     {
                         cov_mark::hit!(loop_block_rewritten);
+                        // Copies of the body's instructions, at addresses the
+                        // loop's access classes do not hold (PR #198 review).
+                        CLONED_LIFT.with(|c| c.set(c.get() + 1));
                         self.lift_structured_loop(&tree);
+                        CLONED_LIFT.with(|c| c.set(c.get() - 1));
                         continue;
                     }
 
@@ -15610,7 +15637,7 @@ impl<'a> LiftContext<'a> {
                     self.report_loop_gates(body, true);
                     let loop_pre_wpos = self.slot_write_log.borrow().len();
                     let inner_ctx = self.lift_loop_body_relifting_stale(body, &|this: &Self| {
-                        let mut c = this.child_context();
+                        let mut c = Box::new(this.child_context());
                         c.loop_depth += 1;
                         c.loop_label_depth = 0;
                         c
@@ -32703,6 +32730,123 @@ fn loop_invariant_accesses(
     let mut out = (HashSet::new(), HashSet::new());
     walk_invariant_accesses(body, &written, call_arity, &mut out);
     out
+}
+
+/// Lift-time address of an instruction lifted from a copy of the body (a
+/// block [`super::restructure::rewrite_loop_block`] rewrote): no
+/// instruction's (they are aligned).
+const UNCLASSIFIED_AT: usize = 1;
+
+thread_local! {
+    /// How many rewritten copies of a loop's blocks are being lifted: their
+    /// instructions are logged at [`UNCLASSIFIED_AT`].
+    static CLONED_LIFT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// A loop body's accesses, by instruction address (issue #34).
+struct LoopAccessClasses {
+    /// Loads at an address the same on every iteration.
+    loads: HashSet<usize>,
+    /// Stores at such an address the loop can repeat after.
+    stores: HashSet<usize>,
+    /// Instructions that run on every path from the header to any later
+    /// point of the body ([`dominating_instructions`]).
+    dominating: HashSet<usize>,
+}
+
+/// Whether the lift of loop body `seq` can rewrite a block into a copy
+/// (see [`super::restructure::rewrite_loop_block`]): a block a branch takes
+/// back to the loop header, `arm_depth` `if` arms in. Over-approximates
+/// the lift's walk: nested blocks at the same depth, nested loops from 0.
+fn rewrites_loop_blocks(seq: &[super::structurize::StructuredBlock], arm_depth: u32) -> bool {
+    use super::structurize::StructuredBlock as B;
+    seq.iter().any(|b| match b {
+        B::Block { body, block_type } => {
+            (matches!(block_type, crate::wasm::ir::BlockType::Empty)
+                && super::restructure::block_continues_loop(body, arm_depth))
+                || rewrites_loop_blocks(body, arm_depth)
+        }
+        B::IfElse {
+            then_body,
+            else_body,
+            ..
+        } => {
+            rewrites_loop_blocks(then_body, arm_depth + 1)
+                || rewrites_loop_blocks(else_body, arm_depth + 1)
+        }
+        B::Loop { body, .. } => rewrites_loop_blocks(body, 0),
+        _ => false,
+    })
+}
+
+/// The instructions of a loop body that run on every path from its header
+/// to any point after them in the same pass (PR #198 review), by address:
+/// not in an `if` arm or a nested loop, and no branch before them goes to
+/// the end of a block around them (it would pass them by). A branch back
+/// to the header or out of the loop ends the pass: it passes nothing by.
+fn dominating_instructions(body: &[super::structurize::StructuredBlock]) -> HashSet<usize> {
+    let mut out = HashSet::new();
+    walk_dominating(body, &mut Vec::new(), false, &mut out);
+    out
+}
+
+/// [`dominating_instructions`] over `seq`. `open`: the labels open inside
+/// the body, innermost last — a block's or an `if`'s whether a branch
+/// already goes to its end, `None` for a loop's. `cond`: in an `if` arm
+/// or a nested loop.
+fn walk_dominating(
+    seq: &[super::structurize::StructuredBlock],
+    open: &mut Vec<Option<bool>>,
+    cond: bool,
+    out: &mut HashSet<usize>,
+) {
+    use super::structurize::StructuredBlock as B;
+    use crate::wasm::ir::WasmInstr as W;
+    for b in seq {
+        match b {
+            B::Instruction(i) => {
+                if !cond && !open.contains(&Some(true)) {
+                    out.insert(i as *const W as usize);
+                }
+                let mut passes = |k: u32| {
+                    if let Some(at) = open.len().checked_sub(k as usize + 1)
+                        && let Some(bypassed) = &mut open[at]
+                    {
+                        *bypassed = true;
+                    }
+                };
+                match i {
+                    W::Br(k) | W::BrIf(k) => passes(*k),
+                    W::BrTable { targets, default } => targets
+                        .iter()
+                        .chain(std::iter::once(default))
+                        .for_each(|k| passes(*k)),
+                    _ => {}
+                }
+            }
+            B::Block { body, .. } => {
+                open.push(Some(false));
+                walk_dominating(body, open, cond, out);
+                open.pop();
+            }
+            B::Loop { body, .. } => {
+                open.push(None);
+                walk_dominating(body, open, true, out);
+                open.pop();
+            }
+            B::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                open.push(Some(false));
+                walk_dominating(then_body, open, true, out);
+                walk_dominating(else_body, open, true, out);
+                open.pop();
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The instructions of a loop body after which control can come back to the
@@ -51875,6 +52019,129 @@ mod tests {
     /// Issue #34: a loop's spilled counter is read and written at the same
     /// address on every pass; the walk through a buffer moves. A write on
     /// the path that leaves the loop is not seen by a later pass.
+    #[test]
+    fn writes_on_every_path_and_the_blocks_a_loop_rewrites() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
+        // A loop body: 1 runs on every path; 2 only in an `if` arm; 3 after
+        // a `br_if` to the end of its block (passed by); 4 before that
+        // `br_if`; 5 after the block; 6 after a `br_if` back to the header.
+        let instrs = [
+            WI::I32Const(1),
+            WI::Drop,
+            WI::LocalGet(0),
+            WI::If {
+                block_type: BlockType::Empty,
+            },
+            WI::I32Const(2),
+            WI::Drop,
+            WI::End,
+            WI::Block {
+                block_type: BlockType::Empty,
+            },
+            WI::I32Const(4),
+            WI::Drop,
+            WI::LocalGet(0),
+            WI::BrIf(0),
+            WI::I32Const(3),
+            WI::Drop,
+            WI::End,
+            WI::I32Const(5),
+            WI::Drop,
+            WI::LocalGet(0),
+            WI::BrIf(0),
+            WI::I32Const(6),
+            WI::Drop,
+        ];
+        let seq = super::super::structurize::structurize(&instrs);
+        let dom = dominating_instructions(&seq);
+        let at = |n| const_addr(&seq, n).unwrap();
+        for (n, every) in [
+            (1, true),
+            (2, false),
+            (3, false),
+            (4, true),
+            (5, true),
+            (6, true),
+        ] {
+            assert_eq!(dom.contains(&at(n)), every, "{n}");
+        }
+        assert!(!rewrites_loop_blocks(&seq, 0));
+        // A block a branch leaves for the header is lifted from a copy.
+        let back = [
+            WI::Block {
+                block_type: BlockType::Empty,
+            },
+            WI::LocalGet(0),
+            WI::BrIf(1),
+            WI::End,
+        ];
+        let seq = super::super::structurize::structurize(&back);
+        assert!(matches!(seq[0], SB::Block { .. }));
+        assert!(rewrites_loop_blocks(&seq, 0));
+    }
+
+    /// Only a write on every path to a read gives it this pass's value; a
+    /// copy's accesses count as both (PR #198 review).
+    #[test]
+    fn a_conditional_or_copied_write_does_not_exempt_a_stale_read() {
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let key = (0, 8);
+        for (first_write_at, dominating, stale) in [
+            (0x100, true, false),
+            (0x100, false, true),
+            (UNCLASSIFIED_AT, false, true),
+        ] {
+            let ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![], 0);
+            let classes = LoopAccessClasses {
+                loads: [0x200].into_iter().collect(),
+                stores: [0x300].into_iter().collect(),
+                dominating: if dominating {
+                    [first_write_at].into_iter().collect()
+                } else {
+                    HashSet::new()
+                },
+            };
+            let write = |at| SlotWrite {
+                key,
+                prev: None,
+                new: StackVal::I64(1),
+                width: 8,
+                depth: 0,
+                at,
+            };
+            ctx.slot_write_log.borrow_mut().push(write(first_write_at));
+            ctx.slot_read_log.borrow_mut().push((key, 1, 0x200));
+            ctx.slot_write_log.borrow_mut().push(write(0x300));
+            assert_eq!(
+                ctx.loop_carried_stale_slots(&classes, 0, 0) == vec![key],
+                stale,
+                "{first_write_at:#x} dominating: {dominating}"
+            );
+        }
+        // A read in a copy, written later in the body: stale.
+        let ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![], 0);
+        let classes = LoopAccessClasses {
+            loads: HashSet::new(),
+            stores: HashSet::new(),
+            dominating: HashSet::new(),
+        };
+        ctx.slot_read_log
+            .borrow_mut()
+            .push((key, 0, UNCLASSIFIED_AT));
+        ctx.slot_write_log.borrow_mut().push(SlotWrite {
+            key,
+            prev: None,
+            new: StackVal::I64(1),
+            width: 8,
+            depth: 0,
+            at: UNCLASSIFIED_AT,
+        });
+        assert_eq!(ctx.loop_carried_stale_slots(&classes, 0, 0), vec![key]);
+    }
+
     #[test]
     fn loop_accesses_that_stay_put_and_writes_the_loop_repeats_after() {
         use super::super::structurize::{StructuredBlock as SB, structurize};
