@@ -32,9 +32,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   aqua-rewards' `claim_protocol_fees` becomes a hole.
 
 soroswap-CAG5LRYQ returns `Ok` once (`Ok(())`), down from six; restoration
-49.1 -> 47.7. Hard errors 195 (unchanged), equivalence 0 divergences / 2929
-holes (unchanged). The tuple-`Result` rendering (#150) is pinned by a unit
-test, since no corpus function renders one any more.
+49.1 -> 47.7. Hard errors and equivalence (0 divergences) unchanged. The
+tuple-`Result` rendering (#150) is pinned by a unit test, since no corpus
+function renders one any more.
+
+### Fixed — a copy is not inlined past a `let` that shadows its source, and a field read off an empty collection is a hole (issue #80)
+
+- The optimizer inlined `let b = a;` into a later read of `b` even when a
+  `let a = …` in between rebound `a`, so the read named the new binding.
+  fxdao's `clone_pool` copies every field of the existing pool; once the
+  struct's slots were known, it stored the pool's `factor` as its
+  `deposits`. The copy is now kept when its source is shadowed before the
+  use, as it already was when the source was reassigned. On main this
+  restores lightecho's `prices_elem.asset_u32` where the walk read a field
+  off an integer literal.
+- A collection has no named fields, so a field read whose object is an
+  empty `Map::new`/`Vec::new` (or a local bound only to one) lost its object
+  and an empty constructor took its place. The read is now a hole. Band's
+  `extend_ttl(vec.instance_threshold, vec.instance_ttl)` becomes
+  `extend_ttl(todo!(), todo!())`.
+
+Corpus errors 194 → 191 (band 7 → 5, lightecho 6 → 5). Restoration: band
+82.1 → 81.7 (two more holes). Equivalence unchanged (0 divergences, 2929
 
 ### Fixed — a keyed `u128` read that fails with a contract error is the read (issue #66)
 
