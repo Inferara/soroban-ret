@@ -808,11 +808,14 @@ use std::process::Command;
 /// keep proven tests, −10). blend-emitter 9 → 6: its `balance` reads
 /// compared two untyped `Val`s rendered twice each; they are one
 /// `invoke_contract::<i128>` each now.
-/// → 184 (issue #66: a call the lift does not follow leaves the frame bytes
+/// → 193 (issue #66: blend's pools read the backstop's `pool_data` as a
+/// placeholder struct, `invoke_contract::<PoolDataResult>`, −2). Each pool
+/// 9 → 8: the untyped call's lost decode checks are gone.
+/// → 182 (issue #66: a call the lift does not follow leaves the frame bytes
 /// it can write unknown, −11). aqua-rewards is the only contract whose output
 /// changes: a value matched over literals a slot held before the call — and
 /// the receivers read from it — are holes now.
-const ERROR_CEILING: u32 = 184;
+const ERROR_CEILING: u32 = 182;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
