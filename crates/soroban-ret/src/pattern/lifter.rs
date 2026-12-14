@@ -4973,11 +4973,27 @@ impl<'a> LiftContext<'a> {
         keys.extend(removed.iter().copied());
         keys.sort_unstable();
         keys.dedup();
-        {
-            let mut slots = self.frame_slots.borrow_mut();
-            for &key in &keys {
-                slots.insert(key, StackVal::Unknown);
-            }
+        // Each clobber is logged as a write: an enclosing `if` joins its arms
+        // from the write log, and an arm whose call clobbered a slot the
+        // other arm stored a value to must not keep that value (Greptile on
+        // PR #192).
+        for &key in &keys {
+            let width = self
+                .slot_write_log
+                .borrow()
+                .iter()
+                .rev()
+                .find(|w| w.key == key)
+                .map_or(8, |w| w.width);
+            let prev = self.frame_slots.borrow_mut().insert(key, StackVal::Unknown);
+            self.slot_write_log.borrow_mut().push(SlotWrite {
+                key,
+                prev,
+                new: StackVal::Unknown,
+                width,
+                depth: self.inline_depth,
+            });
+            self.slot_taints.borrow_mut().remove(&key);
         }
         let mut journal = self.slot_defs.borrow_mut();
         for key in keys {
@@ -41216,6 +41232,29 @@ mod tests {
                 caller.stack.last()
             );
         }
+    }
+
+    /// An `if` arm whose opaque call clobbered a slot leaves it unknown:
+    /// the join reads each arm's final slots off the write log, so the
+    /// clobber is there (Greptile on PR #192). Without it, the other arm's
+    /// stored value was taken for both paths.
+    #[test]
+    fn a_frame_clobbered_in_an_arm_is_that_arms_final_value() {
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![], 1);
+        ctx.store_frame_slot(0, 8, StackVal::I64(7), 8);
+        let from = ctx.slot_write_log.borrow().len();
+        ctx.clobber_frame(0, Some((8, 16)));
+        let to = ctx.slot_write_log.borrow().len();
+        let finals = ctx.arm_slot_finals(from, to);
+        assert!(
+            finals
+                .iter()
+                .any(|(k, v, _)| *k == (0, 8) && matches!(v, StackVal::Unknown)),
+            "{finals:?}"
+        );
     }
 
     #[test]
