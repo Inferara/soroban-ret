@@ -92,6 +92,35 @@ only integer flags and tested bare reads `if x != 0` / `if x == 0`.
   union's payload-free variant: band's `DataKey::Relayer(<hole>)` had become
   a write to `DataKey::Admin`.
 
+### Fixed — a value block a branch leaves with another value is not its fall-through (issue #80)
+
+- The walk passes a `br` out of a `block (result ..)` as if not taken, so
+  the block's result was the fall-through value alone, whatever the branch
+  carried. Where that result is what the function returns (only
+  straight-line code follows it, up to a `return` or the body's end), a
+  branch carrying another value now makes it unknown. soroswap's
+  `sort_tokens`, `add_liquidity` and `remove_liquidity` were always
+  `Ok(..)` though each returns an `Error` on another path; aqua-amm's and
+  aqua-rewards' `set_emergency_mode` always published
+  `enable_emergency_mode`, where `value` chooses between it and
+  `disable_emergency_mode`. They are holes now. Blocks whose result feeds
+  later control flow are left as they were: an unknown there exposed other
+  walks' misreads (soroswap compared a 500..=502 code against 16).
+- The SDK's `Result<T, E>` `IntoVal` for a `T` held as one `Val` (a `Vec`,
+  an `Address`) is the `Ok` value only under a proven `Ok` tag, as for
+  `Result<i128, E>` (#151). soroswap's `router_get_amounts_in` and
+  `router_pair_for` returned `Ok(..)` on their `Err` paths.
+- A branch out of such a block that the walk does not lift (a guard
+  handler consumes a leading `br_if 0` and does not make it a `return` of
+  its own) makes the result unknown as well: `block (result i64) { a; f;
+  br_if 0; drop; b }` returned `a`. `br_table` exits count too.
+  aqua-rewards' `claim_protocol_fees` becomes a hole.
+
+soroswap-CAG5LRYQ returns `Ok` once (`Ok(())`), down from six; restoration
+49.1 -> 47.7. Hard errors and equivalence (0 divergences) unchanged. The
+tuple-`Result` rendering (#150) is pinned by a unit test, since no corpus
+function renders one any more.
+
 ### Fixed — a call the lift does not follow leaves the frame it writes unknown (issue #66)
 
 - A call past the inline depth limit that received an address in the

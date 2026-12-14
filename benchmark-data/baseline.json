@@ -5,19 +5,19 @@
     {
       "file": "aqua-amm-CBQDHNBF.wasm",
       "entity": "Aqua AMM",
-      "restoration_pct": 89.4,
+      "restoration_pct": 89.3,
       "spec_functions": 75,
       "fn_clean": 13,
       "fn_partial": 61,
       "fn_logic_lost": 1,
-      "artifacts_total": 586,
+      "artifacts_total": 587,
       "wasm_size": 44514,
       "error": null
     },
     {
       "file": "aqua-rewards-CCY2PXGM.wasm",
       "entity": "Aqua Rewards",
-      "restoration_pct": 86.4,
+      "restoration_pct": 86.3,
       "spec_functions": 76,
       "fn_clean": 16,
       "fn_partial": 55,
@@ -58,7 +58,7 @@
       "fn_clean": 3,
       "fn_partial": 13,
       "fn_logic_lost": 1,
-      "artifacts_total": 177,
+      "artifacts_total": 178,
       "wasm_size": 30772,
       "error": null
     },
@@ -245,12 +245,12 @@
     {
       "file": "soroswap-CAG5LRYQ.wasm",
       "entity": "Soroswap",
-      "restoration_pct": 49.1,
+      "restoration_pct": 47.7,
       "spec_functions": 20,
       "fn_clean": 0,
-      "fn_partial": 13,
-      "fn_logic_lost": 7,
-      "artifacts_total": 219,
+      "fn_partial": 10,
+      "fn_logic_lost": 10,
+      "artifacts_total": 216,
       "wasm_size": 34253,
       "error": null
     },

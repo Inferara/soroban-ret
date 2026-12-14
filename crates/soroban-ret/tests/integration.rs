@@ -4346,9 +4346,11 @@ fn a_result_tuple_is_returned_as_a_tuple() {
         "../../../benchmark-data/mainnet/soroswap-CAG5LRYQ.wasm"
     ))
     .expect("soroswap should decompile");
+    // Both can also return an `Error` on paths the value block's exits
+    // carry, so their values are holes now (issue #80); the tuple form is
+    // pinned by the pipeline's `a_result_of_a_tuple_returns_the_tuple`.
     for sig in ["pub fn remove_liquidity(", "pub fn sort_tokens("] {
         let body = body_after(&src, sig);
-        assert!(body.contains("Ok(("), "{body}");
         assert!(!body.contains("Ok(vec!["), "{body}");
     }
 }
@@ -5755,5 +5757,51 @@ fn a_local_left_by_a_branch_is_not_the_fall_through_constant() {
     assert!(
         squashed(body).contains(".temporary() .set::<"),
         "the record's write is gone:\n{body}"
+    );
+}
+
+/// Issue #80: a function whose body ends in a value `block` left early by a
+/// `br` carrying another value returned the fall-through value alone.
+/// soroswap's `sort_tokens` leaves with the `Error` its helper reports and
+/// was always `Ok((..))`; `router_get_amounts_in` and `router_pair_for`
+/// leave their `Result` tag at `0` or `1` and the SDK's one-`Val` `Result`
+/// encoder read it as `Ok`. aqua-amm's `set_emergency_mode` publishes
+/// `enable_emergency_mode` or `disable_emergency_mode` by `value`, and was
+/// always `enable_emergency_mode`.
+#[test]
+fn a_value_block_left_with_another_value_is_not_its_fall_through() {
+    cov_mark::check!(value_block_exit_differs);
+    let router = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/soroswap-CAG5LRYQ.wasm"
+    ))
+    .expect("decompile soroswap");
+    for f in ["sort_tokens", "router_get_amounts_in", "router_pair_for"] {
+        let body = body_after(&router, &format!("pub fn {f}("));
+        assert!(!body.contains("Ok("), "{f} always Ok:\n{body}");
+    }
+    let amm = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/aqua-amm-CBQDHNBF.wasm"
+    ))
+    .expect("decompile aqua-amm");
+    let body = body_after(&amm, "pub fn set_emergency_mode(");
+    assert!(
+        !body.contains("\"enable_emergency_mode\""),
+        "one topic for both values:\n{body}"
+    );
+}
+
+/// The SDK's one-`Val` `Result` encoder is the `Ok` value only under a
+/// proven `Ok` tag (issue #80).
+#[test]
+fn a_result_val_encoder_is_ok_only_under_a_proven_tag() {
+    cov_mark::check!(result_val_encode_unknown);
+    let router = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/soroswap-CAG5LRYQ.wasm"
+    ))
+    .expect("decompile soroswap");
+    let body = body_after(&router, "pub fn router_get_amounts_in(");
+    assert!(
+        body.contains("todo!(\"decompiled return value\")"),
+        "{body}"
     );
 }
