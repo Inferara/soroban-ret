@@ -17858,7 +17858,8 @@ type OpaqueFrameArg = (u32, Option<(i32, i32)>);
 /// itself, other arithmetic, an import, control flow — gives up. A value
 /// read through the argument may be another address into the frame
 /// (Greptile on #192: `frame + 0` holding `frame + 16`): a store through
-/// it, or handing it to a call, a global or the caller, gives up too.
+/// it, or handing it to a call, a global, the caller or memory, gives up
+/// too.
 fn pointer_write_extent(module: &WasmModule, func: u32, param: u32, depth: u32) -> Option<u32> {
     use crate::wasm::ir::WasmInstr as W;
     #[derive(Clone, Copy, PartialEq)]
@@ -17978,7 +17979,10 @@ fn pointer_write_extent(module: &WasmModule, func: u32, param: u32, depth: u32) 
                 };
                 let v = pop(&mut stack);
                 let a = pop(&mut stack);
-                if matches!(v, V::Ptr(_)) || a == V::Loaded {
+                // A value read through the pointer stored anywhere may be
+                // reloaded as one the scan no longer knows and written
+                // through (Greptile on PR #192).
+                if matches!(v, V::Ptr(_) | V::Loaded) || a == V::Loaded {
                     return None;
                 }
                 if let V::Ptr(p) = a {
@@ -50760,6 +50764,11 @@ mod tests {
                 ;; 12: copies a value read through the pointer into its frame.
                 (func (param i32)
                     local.get 0 local.get 0 i64.load i64.store offset=8)
+                ;; 13: spills an address read through the pointer to scratch
+                ;; memory, reloads it and stores through it.
+                (func (param i32)
+                    global.get 0 local.get 0 i32.load i32.store
+                    global.get 0 i32.load i64.const 9 i64.store)
             )"#,
         )
         .expect("wat parses");
@@ -50774,11 +50783,14 @@ mod tests {
         assert_eq!(pointer_write_extent(&m, 7, 0, 0), None);
         // 8: constant arithmetic that overflows is wasm's wrap, not a panic.
         assert_eq!(pointer_write_extent(&m, 8, 0, 0), Some(8));
-        // 9-11: a value read through the pointer may be another address into
-        // the frame (Greptile on #192); 12: copying one is a bounded write.
+        // 9-13: a value read through the pointer may be another address into
+        // the frame (Greptile on #192). Stored anywhere, even into the
+        // frame (12), it may come back as a value the scan doesn't know and
+        // be written through (13).
         assert_eq!(pointer_write_extent(&m, 9, 0, 0), None);
         assert_eq!(pointer_write_extent(&m, 10, 0, 0), None);
         assert_eq!(pointer_write_extent(&m, 11, 0, 0), None);
-        assert_eq!(pointer_write_extent(&m, 12, 0, 0), Some(16));
+        assert_eq!(pointer_write_extent(&m, 12, 0, 0), None);
+        assert_eq!(pointer_write_extent(&m, 13, 0, 0), None);
     }
 }
