@@ -823,6 +823,11 @@ use std::process::Command;
 /// helper (func 312) writes and the walk does not, so the loads see the
 /// parameters spilled there earlier: a pre-existing wrong operand the
 /// unknown reserve hid. Equivalence unchanged.
+/// → 191 (issue #80: a field read off an empty collection is a hole, and a
+/// copy is not inlined past a `let` shadowing its source, −3). band 7 → 5:
+/// `extend_ttl(vec.instance_threshold, vec.instance_ttl)` read two fields off
+/// a `Vec::new`; lightecho 6 → 5: `var_8_2.asset_u32` read a field off an
+/// integer literal, now `prices_elem.asset_u32`.
 ///
 /// 195 → 194 (issue #80): band's per-symbol `Result` getter is lifted per
 /// path; the loop's test is its `Ok` tag, not a misread `symbol_rates`
@@ -849,7 +854,17 @@ use std::process::Command;
 /// keeps the same 14 errors with it or without it here, so main's −2 is
 /// not in this branch's count.
 ///
-/// 188 → 189: main's keyed `u128` read (+1, above) on top.
+/// 188 → 190: main's keyed `u128` read (above) on top: aqua-amm −3,
+/// aqua-rewards +5. Of those, +4 are main's own; the fifth is `deposit`'s
+/// `reward_gauges_map`, the `Map<_, _>` ambiguity (E0283) the other eight
+/// reward functions already have. rustc reports it once `deposit`'s
+/// return-type error (an `Address` returned as its lost value) is gone,
+/// as it holds ambiguity errors back in a function with other errors.
+///
+/// 190 → 189: main's field-read and shadowed-copy fixes (above) on top:
+/// lightecho 6 → 5. Band is unchanged at 4: this branch's per-path
+/// `Result` getter had already removed the two errors main's field-read
+/// hole removes.
 const ERROR_CEILING: u32 = 189;
 
 #[test]
