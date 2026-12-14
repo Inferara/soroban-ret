@@ -149,12 +149,12 @@
     {
       "file": "fxdao-oracle-CB5OTV4G.wasm",
       "entity": "FxDAO Oracle",
-      "restoration_pct": 88.5,
+      "restoration_pct": 88.1,
       "spec_functions": 14,
       "fn_clean": 4,
       "fn_partial": 10,
       "fn_logic_lost": 0,
-      "artifacts_total": 34,
+      "artifacts_total": 35,
       "wasm_size": 17181,
       "error": null
     },

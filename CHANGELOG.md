@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a loop counter stored at its first-pass value is a hole (issue #80)
+
+A loop body is lifted once, so a local it advances holds its entry value
+until the body writes it. fxdao-oracle `set_records` stores its asset index
+into a frame slot from such a local, and its bounds check rendered as
+`if data.len() <= 0 { panic!() }`. A store of a loop-written local that this
+pass has not yet written, still at its entry value, now stores a hole. A
+local the pass wrote earlier holds that pass's value and is kept (phoenix
+`swap`'s `deadline`, stored the same way on every hop). Corpus: that one
+condition; hard errors 185, equivalence 2584 / 0 divergences, unchanged.
+
 ### Fixed — loops keep their iteration, and a trap inside one is a panic (issue #80)
 
 - fxdao-oracle `set_records` walks its assets and prices together. Its

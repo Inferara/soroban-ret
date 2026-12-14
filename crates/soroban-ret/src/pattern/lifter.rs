@@ -948,6 +948,12 @@ struct LiftContext<'a> {
     /// past the loop's own leads to, the innermost first (see
     /// [`LOOP_OUTER_ENDS`]). Empty where unknown.
     loop_outer_ends: Rc<Vec<LabelEnd>>,
+    /// The local the previous instruction lifted here read (`local.get L`),
+    /// for [`LiftContext::loop_entry_store_hole`].
+    prev_local_get: Option<u32>,
+    /// The locals written so far in this pass of the innermost loop body
+    /// being lifted (shared with its child contexts).
+    loop_pass_writes: Rc<RefCell<std::collections::HashSet<u32>>>,
     /// Ordered log of every generic static-slot store (issue #34 phase 2):
     /// `(key, previous_value, new_value)` in simulation order. Unlike
     /// `slot_defs` (per-key, unordered across keys) this preserves the
@@ -1093,6 +1099,8 @@ impl<'a> LiftContext<'a> {
             loop_depth: 0,
             loop_label_depth: 0,
             loop_outer_ends: Rc::new(Vec::new()),
+            prev_local_get: None,
+            loop_pass_writes: Rc::new(RefCell::new(std::collections::HashSet::new())),
             slot_write_log: Rc::new(RefCell::new(Vec::new())),
             slot_taints: Rc::new(RefCell::new(HashMap::new())),
             slot_read_log: Rc::new(RefCell::new(Vec::new())),
@@ -1150,6 +1158,8 @@ impl<'a> LiftContext<'a> {
             loop_depth: self.loop_depth,
             loop_label_depth: self.loop_label_depth,
             loop_outer_ends: Rc::clone(&self.loop_outer_ends),
+            prev_local_get: None,
+            loop_pass_writes: Rc::clone(&self.loop_pass_writes),
             slot_write_log: Rc::clone(&self.slot_write_log),
             slot_taints: Rc::clone(&self.slot_taints),
             slot_read_log: Rc::clone(&self.slot_read_log),
@@ -6425,6 +6435,7 @@ impl<'a> LiftContext<'a> {
         let stored_mark = STORED_TYPES.with(|t| t.borrow().len());
         sim.loop_label_depth = 0;
         sim.loop_outer_ends = Rc::new(Vec::new());
+        sim.loop_pass_writes = Rc::default();
         sim.lift_structured_loop(body);
         // A speculative run's observations are not facts about the body.
         STORED_TYPES.with(|t| t.borrow_mut().truncate(stored_mark));
@@ -6895,6 +6906,7 @@ impl<'a> LiftContext<'a> {
         let stored_mark = STORED_TYPES.with(|t| t.borrow().len());
         sim.loop_label_depth = 0;
         sim.loop_outer_ends = Rc::new(Vec::new());
+        sim.loop_pass_writes = Rc::default();
         sim.lift_structured_loop(body);
         // A speculative run's observations are not facts about the body.
         STORED_TYPES.with(|t| t.borrow_mut().truncate(stored_mark));
@@ -6932,7 +6944,16 @@ impl<'a> LiftContext<'a> {
         } else {
             instr as *const _ as usize
         };
+        self.loop_entry_store_hole(instr);
         self.lift_instruction_inner(instr);
+        self.prev_local_get = match instr {
+            crate::wasm::ir::WasmInstr::LocalGet(l) => Some(*l),
+            crate::wasm::ir::WasmInstr::LocalSet(l) | crate::wasm::ir::WasmInstr::LocalTee(l) => {
+                self.loop_pass_writes.borrow_mut().insert(*l);
+                None
+            }
+            _ => None,
+        };
         if matches!(
             instr,
             crate::wasm::ir::WasmInstr::Call(_) | crate::wasm::ir::WasmInstr::CallIndirect(_)
@@ -12094,6 +12115,7 @@ impl<'a> LiftContext<'a> {
                         c.loop_depth += 1;
                         c.loop_label_depth = 0;
                         c.loop_outer_ends = Rc::new(loop_outer_ends(body));
+                        c.loop_pass_writes = Rc::default();
                         c.relay_index = relay_index;
                         c
                     });
@@ -13023,6 +13045,45 @@ impl<'a> LiftContext<'a> {
             }
         }
         out
+    }
+
+    /// Before `instr` is lifted: when it stores the value the previous
+    /// instruction, `local.get L`, pushed, and `L` is a local the enclosing
+    /// loop body writes that still holds its entry value, the stored value is
+    /// unknown. The body is lifted once, so that value is the first pass's
+    /// only (issue #80: fxdao-oracle `set_records` keeps its asset index in a
+    /// frame slot, and the bounds check read `data.len() <= 0`).
+    fn loop_entry_store_hole(&mut self, instr: &crate::wasm::ir::WasmInstr) {
+        use crate::wasm::ir::WasmInstr as WI;
+        if self.loop_entry_locals.is_empty()
+            || !matches!(
+                instr,
+                WI::I32Store(_)
+                    | WI::I64Store(_)
+                    | WI::I32Store8(_)
+                    | WI::I32Store16(_)
+                    | WI::I64Store8(_)
+                    | WI::I64Store16(_)
+                    | WI::I64Store32(_)
+            )
+        {
+            return;
+        }
+        let Some(l) = self.prev_local_get else {
+            return;
+        };
+        // Written earlier in this pass, it holds what this pass wrote (the
+        // same on every pass when that is a parameter: phoenix `swap`'s
+        // `deadline`), not its entry value.
+        let holds_entry = !self.loop_pass_writes.borrow().contains(&l)
+            && self
+                .loop_entry_locals
+                .get(&l)
+                .is_some_and(|v| self.locals.get(l as usize) == Some(v));
+        if holds_entry && let Some(top) = self.stack.last_mut() {
+            cov_mark::hit!(loop_entry_store_holed);
+            *top = StackVal::Unknown;
+        }
     }
 
     /// After `blocks[i]` (`instr`) was lifted: when it is a `vec_get` whose
@@ -15981,6 +16042,7 @@ impl<'a> LiftContext<'a> {
                         c.loop_depth += 1;
                         c.loop_label_depth = 0;
                         c.loop_outer_ends = Rc::new(loop_outer_ends(body));
+                        c.loop_pass_writes = Rc::default();
                         c
                     });
                     let mut inner_stmts = inner_ctx.stmts;
