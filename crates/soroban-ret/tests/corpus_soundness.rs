@@ -808,6 +808,9 @@ use std::process::Command;
 /// keep proven tests, −10). blend-emitter 9 → 6: its `balance` reads
 /// compared two untyped `Val`s rendered twice each; they are one
 /// `invoke_contract::<i128>` each now.
+/// → 193 (issue #66: blend's pools read the backstop's `pool_data` as a
+/// placeholder struct, `invoke_contract::<PoolDataResult>`, −2). Each pool
+/// 9 → 8: the untyped call's lost decode checks are gone.
 ///
 /// 195 → 194 (issue #80): band's per-symbol `Result` getter is lifted per
 /// path; the loop's test is its `Ok` tag, not a misread `symbol_rates`
@@ -829,6 +832,10 @@ use std::process::Command;
 /// aqua-rewards −2: `deposit`'s two `min_shares` guards tested a value
 /// joined from a constant arm and a `u128 >= 0` arm (E0308); they are
 /// holes now.
+///
+/// Unchanged at 188 with main's `PoolDataResult` (above): each blend pool
+/// keeps the same 14 errors with it or without it here, so main's −2 is
+/// not in this branch's count.
 const ERROR_CEILING: u32 = 188;
 
 #[test]

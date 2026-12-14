@@ -87,6 +87,127 @@ fn wasm_type_to_spec(wt: &WasmType) -> ScSpecTypeDef {
     }
 }
 
+/// Record the storage read an option-decode helper call made (issue #66,
+/// [`OPTION_DECODE_READS`]): every storage get in its inlined statements,
+/// at any depth, reads one storage type and one known key.
+/// Out of line, taking the inline result's content, to keep the instruction
+/// lifter's frame small.
+#[inline(never)]
+fn record_option_decode_read(
+    id: u32,
+    base: i32,
+    helper: u32,
+    inlined: &Option<(Vec<SorobanStmt>, Option<SorobanExpr>)>,
+) {
+    let Some((stmts, _)) = inlined.as_ref() else {
+        return;
+    };
+    fn visit(e: &SorobanExpr, out: &mut Vec<(StorageType, SorobanExpr)>) {
+        if let SorobanExpr::StorageGet {
+            storage_type, key, ..
+        } = e
+        {
+            out.push((*storage_type, (**key).clone()));
+        }
+        crate::ir::correctness::for_each_subexpr(e, &mut |c| visit(c, out));
+    }
+    let mut reads = Vec::new();
+    crate::ir::correctness::for_each_expr_in_stmts(stmts, &mut |e| visit(e, &mut reads));
+    let Some((storage_type, key)) = reads.first().cloned() else {
+        return;
+    };
+    if expr_contains_unknown(&key) || reads.iter().any(|r| *r != (storage_type, key.clone())) {
+        return;
+    }
+    OPTION_DECODE_READS.with(|r| {
+        r.borrow_mut().insert(
+            (id, base),
+            (
+                helper,
+                SorobanExpr::StorageGet {
+                    storage_type,
+                    key: Box::new(key),
+                    unwrap: false,
+                    on_missing: None,
+                },
+            ),
+        )
+    });
+}
+
+/// The message Rust's `Option::unwrap` panics with on `None`.
+const OPTION_UNWRAP_NONE_MSG: &str = "called `Option::unwrap()` on a `None` value";
+
+/// `func` is `Option::unwrap`'s panic on `None`: a no-argument helper that
+/// passes exactly that message to a call and traps (issue #66). The call
+/// makes no host call, at any depth ([`makes_no_host_call`]): it cannot
+/// raise a contract error, so it traps or returns into the trap, as the
+/// panic does (Greptile on #187: a callee that fails with a contract error
+/// is not the panic).
+fn is_option_unwrap_none_panic(module: &WasmModule, func: u32) -> bool {
+    use crate::wasm::ir::WasmInstr as W;
+    if module
+        .get_func_type(func)
+        .is_none_or(|t| !t.params.is_empty())
+    {
+        return false;
+    }
+    let Some(f) = module.get_function(func) else {
+        return false;
+    };
+    let body = match f.body.as_slice() {
+        [rest @ .., W::End] => rest,
+        b => b,
+    };
+    let [
+        W::I32Const(p),
+        W::I32Const(n),
+        W::Call(callee),
+        W::Unreachable,
+    ] = body
+    else {
+        return false;
+    };
+    if !makes_no_host_call(module, *callee) {
+        return false;
+    }
+    let (Ok(p), Ok(n)) = (u32::try_from(*p), u32::try_from(*n)) else {
+        return false;
+    };
+    module
+        .data_sections
+        .read_bytes(p, n)
+        .is_some_and(|b| b == OPTION_UNWRAP_NONE_MSG.as_bytes())
+}
+
+/// The function at `idx` and every function it calls, directly and at any
+/// depth, call no import and make no indirect call. Imports, and call
+/// graphs past 256 functions, are not judged.
+fn makes_no_host_call(module: &WasmModule, idx: u32) -> bool {
+    use crate::wasm::ir::WasmInstr as W;
+    let mut seen: HashSet<u32> = HashSet::new();
+    let mut work = vec![idx];
+    while let Some(f) = work.pop() {
+        if !seen.insert(f) {
+            continue;
+        }
+        if seen.len() > 256 {
+            return false;
+        }
+        let Some(func) = module.get_function(f) else {
+            return false;
+        };
+        for i in &func.body {
+            match i {
+                W::Call(g) => work.push(*g),
+                W::CallIndirect { .. } => return false,
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
 /// Combine a frame-slot base with a WASM memory offset, widening through i64
 /// so that adversarially large `offset` values (WASM permits up to u32::MAX)
 /// cannot panic in debug builds or silently wrap in release. Returns `None`
@@ -373,6 +494,17 @@ fn generate_types(
             },
             name,
             generated_tokens: Some(tokens),
+        });
+    }
+
+    // Structs the spec does not declare, under placeholder names (issue #66).
+    for (name, st) in &registry.synthetic_structs {
+        contract.types.push(TypeDef {
+            kind: TypeDefKind::Struct,
+            name: name.clone(),
+            generated_tokens: Some(codegen_types::generate_placeholder_struct(
+                &st.spec, &st.doc,
+            )),
         });
     }
 
@@ -4849,6 +4981,115 @@ impl<'a> LiftContext<'a> {
         }
     }
 
+    /// A call to a helper proven to be `get::<_, bool>(&KEY).unwrap_or(false)`
+    /// (issue #66): bound once, since the bytecode reads the key once.
+    /// `Some(true)` when lowered. Out of line to keep the instruction
+    /// lifter's frame small.
+    #[inline(never)]
+    fn try_lower_defaulting_bool_getter(
+        &mut self,
+        target: u32,
+        args: &[StackVal],
+        num_results: usize,
+    ) -> Option<bool> {
+        if num_results != 1 || !args.is_empty() {
+            return None;
+        }
+        let getter = detect_defaulting_bool_getter(self.wasm_module, self.registry, target)?;
+        // A binding id unique across the function, from the counter the
+        // joined flags use: `locals.len()` repeats in sibling branches, and
+        // the id marks the binding as a flag (PR #186 review).
+        let var_idx = {
+            let mut ctr = self.next_frame_id.borrow_mut();
+            *ctr += 1;
+            PROTO_BINDING_BASE + *ctr
+        };
+        self.stmts.push(SorobanStmt::Let {
+            name: format!("var_{var_idx}"),
+            mutable: false,
+            value: SorobanExpr::StorageGet {
+                storage_type: getter.storage_type,
+                key: Box::new(getter.key),
+                unwrap: false,
+                on_missing: Some(Box::new(SorobanExpr::BoolLiteral(false))),
+            },
+        });
+        self.stack.push(StackVal::LetBinding(var_idx));
+        // The helper's `i32` result is the flag: a caller using it as a
+        // number reads `1` / `0`, as for a joined flag (PR #186 review).
+        BOOL_JOIN_BINDINGS.with(|t| t.borrow_mut().insert(var_idx));
+        self.found_host_calls = true;
+        cov_mark::hit!(defaulting_bool_getter_recovered);
+        Some(true)
+    }
+
+    /// A map-unpack thunk `(map, keys, n, vals)` stores each field of the
+    /// struct the map decodes into the caller's frame: seed those slots with
+    /// the field reads. Out of line to keep the instruction lifter's frame
+    /// small (its recursion depth is what the stack bounds).
+    #[inline(never)]
+    fn seed_map_unpack_fields(&mut self, args: &[StackVal]) {
+        if args.len() >= 4 {
+            // Classify i32 args by type
+            let mut keys_ptr: Option<u32> = None;
+            let mut count: Option<u32> = None;
+            let mut vals_ptr: Option<(u32, i32)> = None; // (frame_id, base)
+            for arg in args.iter().skip(1) {
+                match arg {
+                    StackVal::I32(v) if *v > 1024 && keys_ptr.is_none() => {
+                        keys_ptr = Some(*v as u32);
+                    }
+                    StackVal::I32(v) if count.is_none() => {
+                        count = Some(*v as u32);
+                    }
+                    StackVal::FrameSlot(id, base) if vals_ptr.is_none() => {
+                        vals_ptr = Some((*id, base.base));
+                    }
+                    _ => {}
+                }
+            }
+            if let (Some(keys_ptr), Some(count), Some((frame_id, base))) =
+                (keys_ptr, count, vals_ptr)
+                && let Some(field_names) = self
+                    .wasm_module
+                    .data_sections
+                    .read_string_slice_array(keys_ptr, count)
+                && let synthetic = self.synthetic_struct_here(&field_names)
+                && (synthetic.is_some()
+                    || find_type_by_field_names(self.registry, &field_names, None).is_some())
+            {
+                let map_expr = stack_val_to_expr(
+                    &args[0],
+                    self.params,
+                    self.registry,
+                    Some(&self.frame_slots.borrow()),
+                );
+                // A struct the spec does not declare is
+                // read only inside a helper proven to
+                // decode it, off that helper's contract
+                // call (issue #66).
+                let map_expr = match synthetic {
+                    Some(t) => self
+                        .bind_struct_invoke_result(&map_expr, &t)
+                        .unwrap_or(SorobanExpr::UnknownVal),
+                    None => map_expr,
+                };
+                for (i, name) in field_names.iter().enumerate() {
+                    let field_expr = SorobanExpr::FieldAccess {
+                        object: Box::new(map_expr.clone()),
+                        field: name.clone(),
+                    };
+                    self.frame_slots.borrow_mut().insert(
+                        (frame_id, base + (i as i32) * 8),
+                        StackVal::HostCallResult(Box::new(field_expr)),
+                    );
+                }
+                self.note_stored_type(&map_expr, &field_names);
+                cov_mark::hit!(map_unpack_thunk_field_access);
+            }
+        }
+    }
+
     /// A dynamic (loop-indexed) write `frame[base + coeff*i]` may land on any
     /// static slot whose offset is `>= base` and congruent to `base` modulo
     /// `coeff`. Since the analyzer doesn't know the loop bound, conservatively
@@ -4941,6 +5182,103 @@ impl<'a> LiftContext<'a> {
         }
         slots.insert((id, base), StackVal::I64(0));
         cov_mark::hit!(sret_success_status_seeded);
+    }
+
+    /// The read a `block { <status> != 0; br_if 0; <panic>; unreachable }`
+    /// guard unwraps, when it is exactly that: the status word of a
+    /// recognized option-decode helper call ([`OPTION_DECODE_READS`]), read
+    /// back from its slot, tested against `0` (missing), and a trap through a
+    /// helper proven to be `Option::unwrap`'s panic on `None`
+    /// ([`is_option_unwrap_none_panic`]). The read, with `.unwrap()`, traps
+    /// exactly when the guard does: on a missing key and, as the helper's
+    /// decode does, on a value of another type. A guard that raises a
+    /// contract error, or tests anything else, is not this.
+    ///
+    /// The unwrap repeats the read, so it must see the same storage: the
+    /// guard block directly follows the helper call that read it (`prev`),
+    /// and loads and tests nothing but its status. Any write in between
+    /// (a removal of the key, say) could make the repeated read trap where
+    /// the original's saved value did not (issue #66 review).
+    ///
+    /// Pushes the read and returns `true` when it is; out of line, as the
+    /// structured walks' frames are at the stack limit.
+    #[inline(never)]
+    fn push_option_unwrap_guard_read(
+        &mut self,
+        blocks: &[super::structurize::StructuredBlock],
+        at: usize,
+        cond: &StackVal,
+        pre: &[super::structurize::StructuredBlock],
+        post: &[super::structurize::StructuredBlock],
+    ) -> bool {
+        // The block before the guard's, at `at` in `blocks`.
+        let prev = at.checked_sub(1).and_then(|p| blocks.get(p));
+        let Some(read) = self.option_unwrap_guard_read(prev, cond, pre, post) else {
+            return false;
+        };
+        cov_mark::hit!(option_unwrap_guard_is_the_read_unwrapped);
+        self.stmts.push(SorobanStmt::Expr(read));
+        true
+    }
+
+    fn option_unwrap_guard_read(
+        &self,
+        prev: Option<&super::structurize::StructuredBlock>,
+        cond: &StackVal,
+        pre: &[super::structurize::StructuredBlock],
+        post: &[super::structurize::StructuredBlock],
+    ) -> Option<SorobanExpr> {
+        let locals = &self.locals;
+        use super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::WasmInstr as W;
+        if !matches!(cond, StackVal::Compare(a, CmpOp::Ne, b)
+            if matches!(**a, StackVal::OptionDecodeDisc) && matches!(**b, StackVal::I64(0)))
+        {
+            return None;
+        }
+        let [SB::Instruction(W::Call(h)), SB::Instruction(W::Unreachable)] = post else {
+            return None;
+        };
+        if !is_option_unwrap_none_panic(self.wasm_module, *h) {
+            return None;
+        }
+        // The status, read back from its own slot, is all the block does
+        // before its test, right after the call that read it.
+        let Some(SB::Instruction(W::Call(read_by))) = prev else {
+            return None;
+        };
+        let [
+            SB::Instruction(W::LocalGet(l)),
+            SB::Instruction(W::I64Load(off)),
+            SB::Instruction(W::I64Const(0)),
+            SB::Instruction(W::I64Ne),
+        ] = pre
+        else {
+            return None;
+        };
+        let StackVal::FrameSlot(id, at) = locals.get(*l as usize)? else {
+            return None;
+        };
+        if at.term.is_some() {
+            return None;
+        }
+        let slot = frame_slot_key(at.base, *off)?;
+        let (helper, read) = OPTION_DECODE_READS.with(|r| r.borrow().get(&(*id, slot)).cloned())?;
+        if helper != *read_by {
+            return None;
+        }
+        let SorobanExpr::StorageGet {
+            storage_type, key, ..
+        } = read
+        else {
+            return None;
+        };
+        Some(SorobanExpr::StorageGet {
+            storage_type,
+            key,
+            unwrap: true,
+            on_missing: None,
+        })
     }
 
     /// For a void helper that received a `result_ptr` frame slot and implements
@@ -5299,6 +5637,87 @@ impl<'a> LiftContext<'a> {
         }
         cov_mark::hit!(speculative_call_bound);
         Some(bound)
+    }
+
+    /// The struct the helper this context lifts is proven to decode a
+    /// contract call's result into, when `field_names` are its fields
+    /// (issue #66, [`synthesize_invoke_result_structs`]). A struct with the
+    /// same names decoded anywhere else is not it.
+    fn synthetic_struct_here(&self, field_names: &[String]) -> Option<String> {
+        let (name, st) = self.registry.synthetic_struct_of_helper(self.func_index?)?;
+        let names: Vec<String> = st
+            .spec
+            .fields
+            .iter()
+            .filter_map(|f| f.name.to_utf8_string().ok())
+            .collect();
+        (names == field_names).then(|| name.clone())
+    }
+
+    /// Bind the untyped contract call `call` as `let var_N =
+    /// invoke_contract::<T>(..)`, `T` a struct the contract decodes from it
+    /// but does not declare (issue #66, see
+    /// [`synthesize_invoke_result_structs`]): the helper that decodes it is
+    /// the SDK's typed invoke, so the typed call is the call, its decode and
+    /// the decode's traps. The decode runs in a block of its own, so the call
+    /// statement is in an enclosing one: the binding is recorded, and placed
+    /// on that statement once the walk is done
+    /// ([`place_struct_invoke_bindings`]). Returns what reads the binding, or
+    /// `None` unless `call` is an untyped contract call.
+    fn bind_struct_invoke_result(&mut self, call: &SorobanExpr, ty: &str) -> Option<SorobanExpr> {
+        let SorobanExpr::InvokeContract {
+            return_type: None, ..
+        } = call
+        else {
+            return None;
+        };
+        let var_idx = {
+            let mut ctr = self.next_frame_id.borrow_mut();
+            *ctr += 1;
+            PROTO_BINDING_BASE + *ctr
+        };
+        STRUCT_INVOKE_BINDINGS
+            .with(|b| b.borrow_mut().push((call.clone(), var_idx, ty.to_string())));
+        Some(SorobanExpr::Local(var_idx))
+    }
+
+    /// Whether `operand` is a field of a struct a contract call this walk
+    /// bound decodes to ([`Self::bind_struct_invoke_result`]), declared as
+    /// the type the decoder `class` decodes to.
+    fn is_bound_struct_field(&self, operand: &StackVal, class: DecodeHelperClass) -> bool {
+        let StackVal::HostCallResult(e) = operand else {
+            return false;
+        };
+        let SorobanExpr::FieldAccess { object, field } = &**e else {
+            return false;
+        };
+        let SorobanExpr::Local(v) = &**object else {
+            return false;
+        };
+        let Some(ty) = STRUCT_INVOKE_BINDINGS.with(|b| {
+            b.borrow()
+                .iter()
+                .find(|(_, var, _)| var == v)
+                .map(|(.., t)| t.clone())
+        }) else {
+            return false;
+        };
+        let declared = self.registry.get_struct(&ty).and_then(|s| {
+            s.fields
+                .iter()
+                .find(|f| f.name.to_utf8_string().is_ok_and(|n| n == *field))
+                .map(|f| f.type_.clone())
+        });
+        let ok = matches!(
+            (declared, class.target()),
+            (Some(ScSpecTypeDef::I128), "i128")
+                | (Some(ScSpecTypeDef::U128), "u128")
+                | (Some(ScSpecTypeDef::U64), "u64")
+        );
+        if ok {
+            cov_mark::hit!(bound_struct_field_decodes);
+        }
+        ok
     }
 
     /// After a void `try_call` helper wrote its result to `(id, base)`: when
@@ -6828,54 +7247,7 @@ impl<'a> LiftContext<'a> {
                             // keys_ptr (data section pointer >1024), vals_ptr (FrameSlot),
                             // and count (small I32). Param order varies across SDK versions,
                             // so classify args by type rather than fixed position.
-                            if args.len() >= 4 {
-                                // Classify i32 args by type
-                                let mut keys_ptr: Option<u32> = None;
-                                let mut count: Option<u32> = None;
-                                let mut vals_ptr: Option<(u32, i32)> = None; // (frame_id, base)
-                                for arg in args.iter().skip(1) {
-                                    match arg {
-                                        StackVal::I32(v) if *v > 1024 && keys_ptr.is_none() => {
-                                            keys_ptr = Some(*v as u32);
-                                        }
-                                        StackVal::I32(v) if count.is_none() => {
-                                            count = Some(*v as u32);
-                                        }
-                                        StackVal::FrameSlot(id, base) if vals_ptr.is_none() => {
-                                            vals_ptr = Some((*id, base.base));
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                                if let (Some(keys_ptr), Some(count), Some((frame_id, base))) =
-                                    (keys_ptr, count, vals_ptr)
-                                    && let Some(field_names) = self
-                                        .wasm_module
-                                        .data_sections
-                                        .read_string_slice_array(keys_ptr, count)
-                                    && find_type_by_field_names(self.registry, &field_names, None)
-                                        .is_some()
-                                {
-                                    let map_expr = stack_val_to_expr(
-                                        &args[0],
-                                        self.params,
-                                        self.registry,
-                                        Some(&self.frame_slots.borrow()),
-                                    );
-                                    for (i, name) in field_names.iter().enumerate() {
-                                        let field_expr = SorobanExpr::FieldAccess {
-                                            object: Box::new(map_expr.clone()),
-                                            field: name.clone(),
-                                        };
-                                        self.frame_slots.borrow_mut().insert(
-                                            (frame_id, base + (i as i32) * 8),
-                                            StackVal::HostCallResult(Box::new(field_expr)),
-                                        );
-                                    }
-                                    self.note_stored_type(&map_expr, &field_names);
-                                    cov_mark::hit!(map_unpack_thunk_field_access);
-                                }
-                            }
+                            self.seed_map_unpack_fields(&args);
                             self.found_host_calls = true;
                             true
                         } else if let Some(enum_info) = detect_enum_dispatch_wrapper(
@@ -7090,6 +7462,10 @@ impl<'a> LiftContext<'a> {
                             self.found_host_calls = true;
                             cov_mark::hit!(defaulting_collection_getter_recovered);
                             true
+                        } else if let Some(h) =
+                            self.try_lower_defaulting_bool_getter(*target_idx, &args, num_results)
+                        {
+                            h
                         } else if let Some(h) =
                             self.try_lower_defaulting_i128_getter(*target_idx, &args, num_results)
                         {
@@ -7456,24 +7832,26 @@ impl<'a> LiftContext<'a> {
                             self.wasm_module,
                             self.registry,
                             *target_idx,
-                        ) && (keyed_get_variant_known(&keyed_get_info, &args)
-                            || detect_defaulting_int128_getter(self.wasm_module, *target_idx)
-                                .is_none())
+                        ) && (keyed_get_variant_known(
+                            self.wasm_module,
+                            *target_idx,
+                            &keyed_get_info,
+                            &args,
+                        ) || detect_defaulting_int128_getter(
+                            self.wasm_module,
+                            *target_idx,
+                        )
+                        .is_none())
                         {
                             // Detected a keyed storage GET wrapper.
                             // Same logic as keyed SET: resolve variant from key index
                             // arg, emit StorageGet with the correct enum key.
-                            let (variant_idx, _key_arg_idx) =
-                                if let Some(fixed_idx) = keyed_get_info.hardcoded_variant_idx {
-                                    (Some(fixed_idx), 0)
-                                } else {
-                                    // First i64 arg is the key index
-                                    let idx = args.iter().find_map(|a| match a {
-                                        StackVal::I64(v) => Some(*v as usize),
-                                        _ => None,
-                                    });
-                                    (idx, 0)
-                                };
+                            let variant_idx = keyed_get_variant_idx(
+                                self.wasm_module,
+                                *target_idx,
+                                &keyed_get_info,
+                                &args,
+                            );
 
                             if let Some(variant_idx) = variant_idx {
                                 if variant_idx < keyed_get_info.variants.len() {
@@ -8142,7 +8520,11 @@ impl<'a> LiftContext<'a> {
                                     // numbers (a range check) can fail
                                     // where the typed call succeeds, and its
                                     // status stays unknown (PR #175 review).
-                                    let status_ok = bound.is_some()
+                                    // A field of a struct the typed call
+                                    // decoded is decoded by that call too
+                                    // (issue #66).
+                                    let struct_field = self.is_bound_struct_field(operand, class);
+                                    let status_ok = (bound.is_some() || struct_field)
                                         && decode_fails_only_on_wrong_tag(
                                             self.wasm_module,
                                             *target_idx,
@@ -8189,6 +8571,14 @@ impl<'a> LiftContext<'a> {
                                 // when the slot is still unmodeled).
                                 let option_seeded = !defaulting_getter_seeded
                                     && self.seed_option_decode_status(id, base, *target_idx);
+                                if option_seeded {
+                                    record_option_decode_read(
+                                        id,
+                                        base,
+                                        *target_idx,
+                                        &inline_result.content,
+                                    );
+                                }
                                 // A freshly-recognized option-decode wrapper also
                                 // left the loaded value at `+8` — link it to the
                                 // inlined get's binding (issue #34 slice).
@@ -10590,13 +10980,18 @@ impl<'a> LiftContext<'a> {
                         // Pop condition - br_if 0 means "branch OUT if true",
                         // so the remaining body runs when FALSE
                         let cond_val = pre_ctx.stack.pop().unwrap_or(StackVal::Unknown);
-
                         // Transfer pre_ctx state back
                         self.stack = pre_ctx.stack;
                         self.locals = pre_ctx.locals;
                         self.memory_stores = pre_ctx.memory_stores;
                         self.stmts.extend(pre_ctx.stmts);
                         self.found_host_calls |= pre_ctx.found_host_calls;
+
+                        // The read's `.unwrap()` (see the loop-body twin).
+                        if self.push_option_unwrap_guard_read(blocks, i, &cond_val, pre, post) {
+                            i += 1;
+                            continue;
+                        }
 
                         // GLR Phase 2: snapshot locals before body_ctx creation
                         let pre_branch_locals = self.locals.clone();
@@ -14301,11 +14696,11 @@ impl<'a> LiftContext<'a> {
                 if let Some(arm_val) = arm_lcls.get(phi_idx)
                     && arm_val != &_pre_match_locals[phi_idx]
                 {
-                    let val_expr = stack_val_to_expr(
+                    let val_expr = arm_phi_value(
                         arm_val,
                         self.params,
                         self.registry,
-                        Some(&self.frame_slots.borrow()),
+                        &self.frame_slots.borrow(),
                     );
                     for &disc in discriminants {
                         for arm in arms.iter_mut() {
@@ -14341,11 +14736,11 @@ impl<'a> LiftContext<'a> {
                 && let Some(arm_val) = dlcls.get(phi_idx)
                 && arm_val != &_pre_match_locals[phi_idx]
             {
-                let val_expr = stack_val_to_expr(
+                let val_expr = arm_phi_value(
                     arm_val,
                     self.params,
                     self.registry,
-                    Some(&self.frame_slots.borrow()),
+                    &self.frame_slots.borrow(),
                 );
                 for arm in arms.iter_mut() {
                     if matches!(arm.pattern, MatchPattern::Wildcard) {
@@ -14973,13 +15368,19 @@ impl<'a> LiftContext<'a> {
                         // Pop condition - br_if 0 means "branch OUT of block if true",
                         // so the remaining body runs when FALSE
                         let cond_val = pre_ctx.stack.pop().unwrap_or(StackVal::Unknown);
-
                         // Transfer pre_ctx state back
                         self.stack = pre_ctx.stack;
                         self.locals = pre_ctx.locals;
                         self.memory_stores = pre_ctx.memory_stores;
                         self.stmts.extend(pre_ctx.stmts);
                         self.found_host_calls |= pre_ctx.found_host_calls;
+
+                        // `if missing { <Option::unwrap's panic> }` after a
+                        // storage read the lift recognized: the read's
+                        // `.unwrap()` (issue #66).
+                        if self.push_option_unwrap_guard_read(blocks, bi, &cond_val, pre, post) {
+                            continue;
+                        }
 
                         // Lift post-branch (block scope, not loop scope)
                         let mut body_ctx = self.child_context();
@@ -16203,7 +16604,9 @@ fn lift_function_body_once(
     FUNCTION_PARAMS.with(|m| *m.borrow_mut() = params.to_vec());
     STRUCT_OPTION_BINDINGS.with(|m| m.borrow_mut().clear());
     ARM_STACK_RETURNS.with(|m| m.borrow_mut().clear());
+    STRUCT_INVOKE_BINDINGS.with(|m| m.borrow_mut().clear());
     TYPED_DECODE_CALLS.with(|t| t.borrow_mut().clear());
+    OPTION_DECODE_READS.with(|t| t.borrow_mut().clear());
     BOOL_JOIN_BINDINGS.with(|t| t.borrow_mut().clear());
     // Initialize locals: WASM params first, then declared locals
     let mut locals: Vec<StackVal> = Vec::new();
@@ -16332,6 +16735,7 @@ fn lift_function_body_once(
     // walk of the original shape below records its own, and only the kept
     // body's count against its `return`s (`arm_stack_returns_only`).
     let structured_arm_returns = ARM_STACK_RETURNS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+    let mut struct_invokes = STRUCT_INVOKE_BINDINGS.with(|m| std::mem::take(&mut *m.borrow_mut()));
     // Each walk numbers its bindings from zero: its `bool` bindings are its
     // own, like its arm returns.
     let structured_bools = BOOL_JOIN_BINDINGS.with(|m| std::mem::take(&mut *m.borrow_mut()));
@@ -16355,6 +16759,8 @@ fn lift_function_body_once(
         plain.at_body_top = true;
         plain.lift_structured(&unrewritten);
         let plain_arm_returns = ARM_STACK_RETURNS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+        let plain_struct_invokes =
+            STRUCT_INVOKE_BINDINGS.with(|m| std::mem::take(&mut *m.borrow_mut()));
         let plain_bools = BOOL_JOIN_BINDINGS.with(|m| std::mem::take(&mut *m.borrow_mut()));
         let (kept, lost) = (effect_census(&ctx.stmts), effect_census(&plain.stmts));
         // A terminator with statements after it is cut there by dead-code
@@ -16379,6 +16785,7 @@ fn lift_function_body_once(
             ctx = plain;
             restructured = false;
             ARM_STACK_RETURNS.with(|m| *m.borrow_mut() = plain_arm_returns);
+            struct_invokes = plain_struct_invokes;
             BOOL_JOIN_BINDINGS.with(|m| *m.borrow_mut() = plain_bools);
         } else {
             ARM_STACK_RETURNS.with(|m| *m.borrow_mut() = structured_arm_returns);
@@ -16388,6 +16795,8 @@ fn lift_function_body_once(
         ARM_STACK_RETURNS.with(|m| *m.borrow_mut() = structured_arm_returns);
         BOOL_JOIN_BINDINGS.with(|m| *m.borrow_mut() = structured_bools);
     }
+
+    place_struct_invoke_bindings(&mut ctx.stmts, &struct_invokes);
 
     // An inlined helper's `return` is spliced in as a bare `return`. Where
     // state-changing code follows it, it cannot be this function's exit.
@@ -20743,12 +21152,23 @@ thread_local! {
     /// each reads what ran earlier, nothing taken back. See
     /// [`bind_rerendered_calls`].
     static ARM_STACK_RETURNS: RefCell<Vec<SorobanExpr>> = const { RefCell::new(Vec::new()) };
+    /// Each contract call a walk read as a struct it binds: the untyped
+    /// call, the binding's id and the struct (issue #66,
+    /// [`LiftContext::bind_struct_invoke_result`]).
+    static STRUCT_INVOKE_BINDINGS: RefCell<Vec<(SorobanExpr, u32, String)>> =
+        const { RefCell::new(Vec::new()) };
     /// The top-level `call`s of the function being lifted, by address, to a
     /// decode helper whose operand [`LiftContext::bind_speculative_call`]
     /// typed as `invoke_contract::<T>`: the trap on a failed decode that
     /// follows each is the SDK's own, inside the typed call.
     static TYPED_DECODE_CALLS: RefCell<std::collections::HashSet<usize>> =
         RefCell::new(std::collections::HashSet::new());
+    /// The storage read each recognized option-decode helper call made, by
+    /// the frame slot of its status word (`0` = missing, see
+    /// [`LiftContext::seed_option_decode_status`]): the read a trap on the
+    /// status is the `.unwrap()` of (issue #66).
+    static OPTION_DECODE_READS: RefCell<HashMap<(u32, i32), (u32, SorobanExpr)>> =
+        RefCell::new(HashMap::new());
     /// Bindings of a `bool` condition made by the value-`if` join whose arms
     /// leave `1` and `0` (see `LiftContext::lift_structured`): each holds the
     /// condition's truth, so a test of it against `0` or `1` is the binding
@@ -26592,6 +27012,12 @@ enum DecodeSym {
     ValFrame(i32),
     /// Unpacked field `i`, or a value computed from it and constants only.
     Field(usize),
+    /// The status word of the path's `k`-th field decode (`0` = decoded),
+    /// and its tests: `TagOk(k)` is true when it decoded, `TagErr(k)` when
+    /// it failed.
+    DecodeTag(u8),
+    TagOk(u8),
+    TagErr(u8),
     Other,
 }
 
@@ -26639,6 +27065,22 @@ fn trace_decode_field_offsets(
     func: &crate::wasm::ir::WasmFunction,
     keys_ptr: u32,
     n: usize,
+) -> Option<DecodeLayout> {
+    trace_decode_field_offsets_in(module, func, keys_ptr, n, false)
+}
+
+/// [`trace_decode_field_offsets`], walking every path from the function's
+/// start when `strict` (issue #66): a branch before the unpack forks the
+/// path too, and a trap there ends it. A path that branches back to a loop
+/// is dropped: its exit is walked without the iteration. The layout then
+/// says whether every exit that does not trap stores each field at its
+/// offset and nothing else ([`DecodeLayout::exits_store_every_field`]).
+fn trace_decode_field_offsets_in(
+    module: &WasmModule,
+    func: &crate::wasm::ir::WasmFunction,
+    keys_ptr: u32,
+    n: usize,
+    strict: bool,
 ) -> Option<DecodeLayout> {
     use crate::wasm::ir::{BlockType, WasmInstr as I};
     use DecodeSym as D;
@@ -26690,6 +27132,10 @@ fn trace_decode_field_offsets(
         extent: i32,
         // The path ended in a trap: the wrapper returns nothing on it.
         trapped: bool,
+        // How many field decodes the path ran, and which of them it has
+        // tested as decoded (bit `k`).
+        decodes: u8,
+        decoded_ok: u64,
     }
     // A store replaces whatever it overlaps (Greptile P1 on PR #168: a
     // field overwritten by a constant stayed the field).
@@ -26721,13 +27167,33 @@ fn trace_decode_field_offsets(
         stores: Vec::new(),
         extent: 0,
         trapped: false,
+        decodes: 0,
+        decoded_ok: 0,
     };
     first.locals.insert(0, D::Out(0));
+    // A test of a decode's status: the arm where it decoded knows it.
+    fn note_test(ok: &mut Walk, failed: &mut Walk, cond: DecodeSym) {
+        match cond {
+            DecodeSym::TagOk(k) => ok.decoded_ok |= 1 << k,
+            DecodeSym::TagErr(k) => failed.decoded_ok |= 1 << k,
+            _ => {}
+        }
+    }
+    // Where a branch to depth `d` goes: `Some(true)` a loop's head,
+    // `Some(false)` a block's end, `None` out of the function.
+    fn branch_target(w: &Walk, d: usize) -> Option<bool> {
+        let t = w.ctrl.len().checked_sub(1 + d)?;
+        Some(w.ctrl[t].3)
+    }
     let mut unpacked = false;
+    // The unpack call is given `n` itself as its count.
+    let mut count_proven = false;
     let pop = |stack: &mut Vec<D>| stack.pop().unwrap_or(D::Other);
     let mut work = vec![first];
     let mut done: Vec<Walk> = Vec::new();
     let mut steps = 0usize;
+    // The decoders each field is handed to, on any path.
+    let mut decoded_by: Vec<std::collections::BTreeSet<u32>> = vec![Default::default(); n];
     'paths: while let Some(mut w) = work.pop() {
         while let Some(instr) = func.body.get(w.pc) {
             w.pc += 1;
@@ -26825,8 +27291,13 @@ fn trace_decode_field_offsets(
                     w.stack.push(D::Other);
                 }
                 I::I32Eqz | I::I64Eqz => {
-                    pop(&mut w.stack);
-                    w.stack.push(D::Other);
+                    let a = pop(&mut w.stack);
+                    w.stack.push(match (instr, a) {
+                        (I::I64Eqz, D::DecodeTag(k)) => D::TagOk(k),
+                        (I::I32Eqz, D::TagOk(k)) => D::TagErr(k),
+                        (I::I32Eqz, D::TagErr(k)) => D::TagOk(k),
+                        _ => D::Other,
+                    });
                 }
                 I::I32WrapI64 | I::I64ExtendI32S | I::I64ExtendI32U => {
                     let a = pop(&mut w.stack);
@@ -26921,6 +27392,10 @@ fn trace_decode_field_offsets(
                             put(&mut w.mem, vals + 8 * k as i32, 8, D::Field(k));
                         }
                         unpacked = true;
+                        count_proven = args.iter().any(|a| {
+                            matches!(a, D::Const(c) if *c == n as i64
+                                || *c == ((n as i64) << 32 | 4))
+                        });
                         D::Other
                     } else {
                         // A decode call's out-parameter: a tag word, then the
@@ -26939,6 +27414,20 @@ fn trace_decode_field_offsets(
                                 }
                                 _ => None,
                             };
+                        if let Some((i, ..)) = &decoded
+                            && let Some(set) = decoded_by.get_mut(*i)
+                        {
+                            set.insert(*idx);
+                        }
+                        // This decode's number on the path, for its status.
+                        let tag = match &decoded {
+                            Some(_) if w.decodes < 64 => {
+                                w.decodes += 1;
+                                Some(w.decodes - 1)
+                            }
+                            Some(_) => return None,
+                            None => None,
+                        };
                         let callee = module.get_function(*idx);
                         for (ai, a) in args.iter().enumerate() {
                             let (D::Frame(o) | D::ValFrame(o)) = *a else {
@@ -26949,11 +27438,17 @@ fn trace_decode_field_offsets(
                             match stores {
                                 Some(offs) => {
                                     for (off, width) in offs {
-                                        let v = match &decoded {
-                                            Some((i, out, slots))
+                                        let v = match (&decoded, tag) {
+                                            (Some((i, out, slots)), _)
                                                 if *out == o && slots.contains(&off) =>
                                             {
                                                 D::Field(*i)
+                                            }
+                                            // The `Result`'s status word.
+                                            (Some((_, out, _)), Some(k))
+                                                if *out == o && off == 0 && width == 8 =>
+                                            {
+                                                D::DecodeTag(k)
                                             }
                                             _ => D::Other,
                                         };
@@ -26981,9 +27476,11 @@ fn trace_decode_field_offsets(
                     w.stack.push(if a == b { a } else { D::Other });
                 }
                 I::Block { block_type } | I::Loop { block_type } | I::If { block_type } => {
-                    if matches!(instr, I::If { .. }) {
-                        pop(&mut w.stack);
-                    }
+                    let cond = if matches!(instr, I::If { .. }) {
+                        pop(&mut w.stack)
+                    } else {
+                        D::Other
+                    };
                     let has_result = !matches!(block_type, BlockType::Empty);
                     let end = ends[w.pc - 1];
                     w.ctrl.push((
@@ -26996,8 +27493,9 @@ fn trace_decode_field_offsets(
                     // its `then` arm, a copy its `else` arm or nothing
                     // (Greptile P1 on PR #168: an `else` that stores zero
                     // where `then` stores the field was never seen).
-                    if unpacked && matches!(instr, I::If { .. }) {
+                    if (unpacked || strict) && matches!(instr, I::If { .. }) {
                         let mut other = w.clone();
+                        note_test(&mut w, &mut other, cond);
                         let e = elses[w.pc - 1];
                         other.pc = if e == usize::MAX { end } else { e + 1 };
                         work.push(other);
@@ -27008,7 +27506,7 @@ fn trace_decode_field_offsets(
                 }
                 // A walk in a `then` arm that reaches `else` leaves the `if`.
                 I::Else => match w.ctrl.last() {
-                    Some(&(_, _, end, _)) if unpacked => w.pc = end,
+                    Some(&(_, _, end, _)) if unpacked || strict => w.pc = end,
                     Some(&(h, ..)) => w.stack.truncate(h),
                     None => {}
                 },
@@ -27026,26 +27524,40 @@ fn trace_decode_field_offsets(
                 // stored before it). Before the unpack the walk is a plain
                 // scan.
                 I::BrIf(d) => {
-                    pop(&mut w.stack);
-                    if unpacked {
+                    let cond = pop(&mut w.stack);
+                    if unpacked || strict {
                         let mut taken = w.clone();
-                        if branch_to(&mut taken, *d as usize) {
-                            work.push(taken);
-                            if work.len() + done.len() > 256 {
-                                return None;
+                        note_test(&mut taken, &mut w, cond);
+                        match branch_target(&taken, *d as usize) {
+                            Some(false) => {
+                                branch_to(&mut taken, *d as usize);
+                                work.push(taken);
+                                if work.len() + done.len() > 256 {
+                                    return None;
+                                }
                             }
+                            // Out of the function: an exit.
+                            None if strict => done.push(taken),
+                            // Back to a loop's head. Before the unpack the
+                            // path is walked without the iteration; after
+                            // it the iteration's effects are not.
+                            Some(true) if strict && unpacked => return None,
+                            _ => {}
                         }
                     }
                 }
                 // An unconditional branch takes the path to its block's end; a
                 // branch back to a loop, a `br_table`, a return or a trap ends it.
-                I::Br(d) if unpacked => {
-                    if !branch_to(&mut w, *d as usize) {
-                        break;
+                I::Br(d) if unpacked || strict => match branch_target(&w, *d as usize) {
+                    Some(false) => {
+                        branch_to(&mut w, *d as usize);
                     }
-                }
+                    Some(true) if strict && unpacked => return None,
+                    Some(true) if strict => continue 'paths,
+                    _ => break,
+                },
                 // A `br_table` forks the path: each target is walked on its own.
-                I::BrTable { targets, default } if unpacked => {
+                I::BrTable { targets, default } if unpacked || strict => {
                     w.stack.pop();
                     let mut ds: Vec<u32> = targets.clone();
                     ds.push(*default);
@@ -27053,8 +27565,14 @@ fn trace_decode_field_offsets(
                     ds.dedup();
                     for d in ds {
                         let mut fork = w.clone();
-                        if branch_to(&mut fork, d as usize) {
-                            work.push(fork);
+                        match branch_target(&fork, d as usize) {
+                            Some(false) => {
+                                branch_to(&mut fork, d as usize);
+                                work.push(fork);
+                            }
+                            None if strict => done.push(fork),
+                            Some(true) if strict && unpacked => return None,
+                            _ => {}
                         }
                     }
                     if work.len() + done.len() > 64 {
@@ -27062,8 +27580,8 @@ fn trace_decode_field_offsets(
                     }
                     continue 'paths;
                 }
-                I::Return if unpacked => break,
-                I::Unreachable if unpacked => {
+                I::Return if unpacked || strict => break,
+                I::Unreachable if unpacked || strict => {
                     w.trapped = true;
                     break;
                 }
@@ -27127,7 +27645,39 @@ fn trace_decode_field_offsets(
         }
     }
     let extent = done.iter().map(|w| w.extent).max().unwrap_or(0);
-    Some(DecodeLayout { offsets, extent })
+    let decoders = decoded_by
+        .into_iter()
+        .map(|set| match set.len() {
+            1 => set.into_iter().next(),
+            _ => None,
+        })
+        .collect();
+    // Each exit that does not trap stores each field where it is placed,
+    // and nothing that is not a field.
+    let exits_store_every_field = strict
+        && done.iter().all(|w| {
+            w.trapped
+                || (u32::from(w.decodes) <= 64
+                    && w.decoded_ok.count_ones() == u32::from(w.decodes)
+                    && w.stores.iter().all(|(f, ..)| matches!(f, D::Field(_)))
+                    && offsets.iter().enumerate().all(|(i, o)| {
+                        o.is_some_and(|o| {
+                            w.stores
+                                .iter()
+                                .any(|(f, so, _)| *f == D::Field(i) && *so == o)
+                        })
+                    }))
+        });
+    if exits_store_every_field {
+        cov_mark::hit!(decode_trace_every_exit_decodes);
+    }
+    Some(DecodeLayout {
+        offsets,
+        extent,
+        decoders,
+        count_proven,
+        exits_store_every_field,
+    })
 }
 
 /// Bytes a load instruction reads.
@@ -27397,6 +27947,331 @@ fn decoder_value_slots(module: &WasmModule, idx: u32) -> Option<Vec<i32>> {
     slots
 }
 
+/// The value a `br_table` arm leaves in a local, as the arm's assignment.
+/// A local holding one 64-bit half of a 128-bit value holds that half, not
+/// the value: it is unknown (issue #66: blend's `update_status` keeps the
+/// high half of `pool_data.q4w_pct` in the local that later carries the
+/// status, and the arms read as `status = pool_data.q4w_pct`). A half is
+/// read as the value only where its sign is tested, which is not here.
+fn arm_phi_value(
+    v: &StackVal,
+    params: &[FnParam],
+    registry: &TypeRegistry,
+    frame_slots: &HashMap<(u32, i32), StackVal>,
+) -> SorobanExpr {
+    if matches!(v, StackVal::I128Limb { .. }) {
+        cov_mark::hit!(arm_phi_lone_limb_unknown);
+        return SorobanExpr::UnknownVal;
+    }
+    stack_val_to_expr(v, params, registry, Some(frame_slots))
+}
+
+/// Place each binding [`LiftContext::bind_struct_invoke_result`] recorded
+/// (issue #66): the `n`th binding of a call becomes `let var_N =
+/// invoke_contract::<T>(..)` on the `n`th statement that is that call, in
+/// the order the body runs them. Where the statements are not one per
+/// binding (a pass dropped or copied one), no binding of that call is
+/// placed, and what reads them is unknown.
+#[inline(never)]
+fn place_struct_invoke_bindings(
+    stmts: &mut Vec<SorobanStmt>,
+    bindings: &[(SorobanExpr, u32, String)],
+) {
+    fn visit(stmts: &mut [SorobanStmt], f: &mut dyn FnMut(&mut SorobanStmt)) {
+        for s in stmts {
+            f(s);
+            match s {
+                SorobanStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    visit(then_body, f);
+                    visit(else_body, f);
+                }
+                SorobanStmt::Loop { body } | SorobanStmt::For { body, .. } => visit(body, f),
+                SorobanStmt::Block(body) => visit(body, f),
+                SorobanStmt::Match { arms, .. } => {
+                    for a in arms {
+                        visit(&mut a.body, f);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if bindings.is_empty() {
+        return;
+    }
+    let mut unplaced: Vec<u32> = Vec::new();
+    let mut calls: Vec<&SorobanExpr> = Vec::new();
+    for (c, ..) in bindings {
+        if !calls.contains(&c) {
+            calls.push(c);
+        }
+    }
+    for call in calls {
+        let mine: Vec<&(SorobanExpr, u32, String)> =
+            bindings.iter().filter(|(c, ..)| c == call).collect();
+        let mut found = 0usize;
+        visit(stmts, &mut |s| {
+            if matches!(s, SorobanStmt::Expr(e) if e == call) {
+                found += 1;
+            }
+        });
+        if found != mine.len() {
+            cov_mark::hit!(struct_invoke_binding_unplaced);
+            unplaced.extend(mine.iter().map(|(_, v, _)| *v));
+            continue;
+        }
+        let mut next = mine.into_iter();
+        visit(stmts, &mut |s| {
+            if matches!(s, SorobanStmt::Expr(e) if e == call)
+                && let Some((
+                    SorobanExpr::InvokeContract {
+                        address,
+                        function,
+                        args,
+                        ..
+                    },
+                    var,
+                    ty,
+                )) = next.next()
+            {
+                *s = SorobanStmt::Let {
+                    name: format!("var_{var}"),
+                    mutable: false,
+                    value: SorobanExpr::InvokeContract {
+                        address: address.clone(),
+                        function: function.clone(),
+                        args: args.clone(),
+                        return_type: Some(ty.clone()),
+                    },
+                };
+                cov_mark::hit!(struct_invoke_result_bound);
+            }
+        });
+    }
+    if !unplaced.is_empty() {
+        fn hole(e: SorobanExpr, unplaced: &[u32]) -> SorobanExpr {
+            match e {
+                SorobanExpr::Local(v) if unplaced.contains(&v) => SorobanExpr::UnknownVal,
+                e => crate::ir::correctness::map_subexprs(e, &|x| hole(x, unplaced)),
+            }
+        }
+        let body = std::mem::take(stmts);
+        *stmts = crate::ir::correctness::map_exprs_in_stmts(body, &|e| hole(e, &unplaced));
+    }
+}
+
+/// The placeholder name of the struct a called contract function returns:
+/// `pool_data` → `PoolDataResult`. `None` when that is not a Rust type
+/// name: a function symbol may start with a digit (`1pool`) or be all
+/// underscores (a bare `Result` would shadow `core`'s) (Greptile on PR
+/// #185).
+fn placeholder_struct_name(called: &str) -> Option<String> {
+    let base: String = called
+        .split('_')
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let mut c = p.chars();
+            c.next()
+                .map(|f| f.to_ascii_uppercase().to_string() + c.as_str())
+                .unwrap_or_default()
+        })
+        .collect();
+    if !base.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let name = base + "Result";
+    syn::parse_str::<proc_macro2::Ident>(&name)
+        .is_ok()
+        .then_some(name)
+}
+
+/// Add to `registry` each struct the contract decodes from another
+/// contract's result without declaring it (issue #66: blend's pools call the
+/// backstop's `pool_data` and decode its `PoolBackstopData`, a type of the
+/// backstop's spec, not theirs).
+///
+/// The helper is the SDK's typed invoke wrapper: one cross-contract call
+/// whose function is a small symbol, then the struct's decode (a map unpack
+/// under the field names, each field handed to a decoder, the decoded
+/// values stored at the offsets rustc gave them). It is taken when every
+/// part is proven: the names are the unpack's keys and count, distinct
+/// identifiers in the ascending order a `#[contracttype]` struct's keys
+/// have; each field reaches exactly one decoder whose type is proven
+/// ([`detect_tryfromval_decode_helper`]) and is stored at one offset; and no
+/// type of the spec has these fields. The struct is named after the called
+/// function (`pool_data` -> `PoolDataResult`), a placeholder the doc says is
+/// one.
+pub(crate) fn synthesize_invoke_result_structs(module: &WasmModule, registry: &mut TypeRegistry) {
+    use crate::wasm::ir::WasmInstr as I;
+    use stellar_xdr::{ScSpecUdtStructFieldV0, ScSpecUdtStructV0};
+    let invoke_idx: Vec<u32> = (0..module.num_imported_functions)
+        .filter(|i| {
+            module
+                .imports
+                .get_by_index(*i)
+                .is_some_and(|h| h.module == HostModule::Call && h.name == "call")
+        })
+        .collect();
+    if invoke_idx.is_empty() {
+        return;
+    }
+    let is_ident = |n: &str| syn::parse_str::<proc_macro2::Ident>(n).is_ok();
+    for func in &module.functions {
+        let invokes = func
+            .body
+            .iter()
+            .filter(|i| matches!(i, I::Call(c) if invoke_idx.contains(c)))
+            .count();
+        if invokes != 1 {
+            continue;
+        }
+        let mut symbols = func.body.iter().filter_map(|i| match i {
+            I::I64Const(v) => crate::wasm::data::DataSection::decode_symbol_val(*v as u64),
+            _ => None,
+        });
+        let (Some(called), None) = (symbols.next(), symbols.next()) else {
+            continue;
+        };
+        // Each constant that may point at the key names, with each count
+        // the names read at. The trace proves which is the unpack's.
+        let ptrs: Vec<u32> = func
+            .body
+            .iter()
+            .filter_map(|i| match i {
+                I::I32Const(c) if *c > 1024 => Some(*c as u32),
+                I::I64Const(v) if *v & 0xff == 4 && (*v >> 32) > 1024 => Some((*v >> 32) as u32),
+                _ => None,
+            })
+            .collect();
+        let mut found: Option<Vec<(String, ScSpecTypeDef)>> = None;
+        'ptr: for ptr in ptrs {
+            for n in (1..=16u32).rev() {
+                let Some(names) = module.data_sections.read_string_slice_array(ptr, n) else {
+                    continue;
+                };
+                if !names.iter().all(|f| is_ident(f))
+                    || !names.windows(2).all(|w| w[0] < w[1])
+                    || find_type_by_field_names(registry, &names, None).is_some()
+                {
+                    continue;
+                }
+                // Every path walked, the unpack's own checks included: each
+                // exit that does not trap stores every field decoded, and
+                // nothing else. A helper that handles a failed decode (an
+                // error, a default) is not the typed call (Greptile P1 on PR
+                // #185).
+                let Some(layout) =
+                    trace_decode_field_offsets_in(module, func, ptr, names.len(), true)
+                else {
+                    continue;
+                };
+                if !layout.count_proven
+                    || !layout.exits_store_every_field
+                    || layout.offsets.iter().any(Option::is_none)
+                {
+                    continue;
+                }
+                let types: Option<Vec<ScSpecTypeDef>> = layout
+                    .decoders
+                    .iter()
+                    .map(|d| {
+                        Some(
+                            match detect_tryfromval_decode_helper(module, (*d)?)?.target() {
+                                "u64" => ScSpecTypeDef::U64,
+                                "u128" => ScSpecTypeDef::U128,
+                                "i128" => ScSpecTypeDef::I128,
+                                _ => return None,
+                            },
+                        )
+                    })
+                    .collect();
+                if let Some(types) = types {
+                    found = Some(names.into_iter().zip(types).collect());
+                    break 'ptr;
+                }
+            }
+        }
+        let Some(fields) = found else { continue };
+        let same_fields = |s: &ScSpecUdtStructV0| {
+            s.fields.len() == fields.len()
+                && s.fields.iter().zip(&fields).all(|(f, (n, t))| {
+                    f.name.to_utf8_string().is_ok_and(|fname| fname == *n) && f.type_ == *t
+                })
+        };
+        // The same struct, proven by another helper: this helper decodes
+        // into it too. A struct with the same names but other types is
+        // another struct, under its own name.
+        let func_idx = func.index;
+        if let Some(st) = registry
+            .synthetic_structs
+            .values_mut()
+            .find(|st| same_fields(&st.spec))
+        {
+            st.helpers.insert(func_idx);
+            continue;
+        }
+        let Some(base) = placeholder_struct_name(&called) else {
+            continue;
+        };
+        let taken = |n: &str| {
+            registry.structs.contains_key(n)
+                || registry.synthetic_structs.contains_key(n)
+                || registry.unions.contains_key(n)
+                || registry.enums.contains_key(n)
+                || registry.error_enums.contains_key(n)
+                || registry.events.contains_key(n)
+        };
+        let Some(name) = std::iter::once(base.clone())
+            .chain((2..100).map(|k| format!("{base}{k}")))
+            .find(|n| !taken(n))
+        else {
+            continue;
+        };
+        let Some(spec_fields) = fields
+            .iter()
+            .map(|(n, t)| {
+                Some(ScSpecUdtStructFieldV0 {
+                    doc: "".try_into().ok()?,
+                    name: n.as_str().try_into().ok()?,
+                    type_: t.clone(),
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        let (Ok(sname), Ok(sfields), Ok(doc), Ok(lib)) = (
+            name.as_str().try_into(),
+            spec_fields.try_into(),
+            "".try_into(),
+            "".try_into(),
+        ) else {
+            continue;
+        };
+        cov_mark::hit!(invoke_result_struct_synthesized);
+        registry.synthetic_structs.insert(
+            name,
+            crate::spec::registry::SyntheticStruct {
+                spec: ScSpecUdtStructV0 {
+                    doc,
+                    lib,
+                    name: sname,
+                    fields: sfields,
+                },
+                doc: format!(
+                    " Placeholder name: this contract's spec does not declare the type. \
+                     It is the result of calling `{called}`, decoded with these fields."
+                ),
+                helpers: std::iter::once(func_idx).collect(),
+            },
+        );
+    }
+}
+
 /// What [`trace_decode_field_offsets`] reads off a decode wrapper.
 #[derive(Debug)]
 struct DecodeLayout {
@@ -27404,6 +28279,14 @@ struct DecodeLayout {
     offsets: Vec<Option<i32>>,
     /// One past the last byte any store to the result writes.
     extent: i32,
+    /// The one decoder each field is passed to, `None` where it is passed
+    /// to none or to several.
+    decoders: Vec<Option<u32>>,
+    /// The unpack call is given the field count as a constant.
+    count_proven: bool,
+    /// Walked strictly: every exit that does not trap stores each field at
+    /// its offset and nothing else.
+    exits_store_every_field: bool,
 }
 
 /// Info returned by `detect_struct_construct_wrapper`.
@@ -28396,14 +29279,51 @@ fn detect_keyed_storage_set_wrapper(
 /// inlined, a keyed getter leaves its KEY in the value slot at the has-join
 /// (`CoreDataKeys::Admin.require_auth()`), which is worse than the missing
 /// read.
-fn keyed_get_variant_known(info: &KeyedStorageSetWrapperInfo, args: &[StackVal]) -> bool {
-    let idx = info.hardcoded_variant_idx.or_else(|| {
-        args.iter().find_map(|a| match a {
-            StackVal::I64(v) => Some(*v as usize),
+fn keyed_get_variant_known(
+    module: &WasmModule,
+    wrapper: u32,
+    info: &KeyedStorageSetWrapperInfo,
+    args: &[StackVal],
+) -> bool {
+    keyed_get_variant_idx(module, wrapper, info, args).is_some_and(|i| i < info.variants.len())
+}
+
+/// The key variant a keyed get wrapper call reads: the wrapper's own fixed
+/// index, or the constant the caller passes in the parameter the wrapper
+/// hands straight to its key constructor ([`keyed_get_index_param`]).
+fn keyed_get_variant_idx(
+    module: &WasmModule,
+    wrapper: u32,
+    info: &KeyedStorageSetWrapperInfo,
+    args: &[StackVal],
+) -> Option<usize> {
+    info.hardcoded_variant_idx
+        .or_else(|| match args.get(keyed_get_index_param(module, wrapper)?) {
+            Some(StackVal::I64(v)) => Some(*v as usize),
             _ => None,
         })
-    });
-    idx.is_some_and(|i| i < info.variants.len())
+}
+
+/// The parameter a keyed get wrapper passes straight to its key constructor
+/// (`local.get p; call ctor`): the variant index its callers choose. A
+/// wrapper that stores its parameters into the key's fields and builds the
+/// tag itself has none: a constant it is called with is a field, not the
+/// variant (issue #66: fxdao-oracle's func 48 reads the
+/// `(asset, timestamp)` record, and its asset argument is not a key index).
+fn keyed_get_index_param(module: &WasmModule, wrapper: u32) -> Option<usize> {
+    use crate::wasm::ir::WasmInstr as W;
+    let params = module.get_func_type(wrapper)?.params.len();
+    let body = &module.get_function(wrapper)?.body;
+    body.windows(2).find_map(|w| match w {
+        [W::LocalGet(p), W::Call(ctor)]
+            if (*p as usize) < params
+                && module.imports.get_by_index(*ctor).is_none()
+                && has_br_table_in_body(module, *ctor) =>
+        {
+            Some(*p as usize)
+        }
+        _ => None,
+    })
 }
 
 /// Detect a "keyed storage get" wrapper function — the GET equivalent of
@@ -30645,6 +31565,154 @@ fn collect_proven_instance_ttl_bumps(
 enum Int128Type {
     U128,
     I128,
+}
+
+/// A recognized defaulting `bool` getter: see
+/// [`detect_defaulting_bool_getter`].
+struct DefaultingBoolGetterInfo {
+    storage_type: StorageType,
+    key: SorobanExpr,
+}
+
+/// Recognize a "defaulting bool getter" (issue #66): a zero-parameter
+/// `() -> i32` helper implementing
+/// `env.storage().<dur>().get::<_, bool>(&KEY).unwrap_or(false)` — comet's
+/// `Freeze` flag, whose lost result guarded five entry points. The whole
+/// body is matched, so every path is the getter's:
+///
+/// ```text
+/// block
+///   <key> local.tee k  i64.const ST  call has
+///   if (result i32)
+///     i32.const 1
+///     local.get k  i64.const ST  call get
+///     i32.wrap_i64  i32.const 255  i32.and  local.tee t
+///     i32.const 0  i32.ne  i32.const 1  i32.shl     ;; t != 0 → 2
+///     local.get t  i32.const 1  i32.eq  select       ;; t == 1 → 1
+///     local.tee t  i32.const 2  i32.eq  br_if 1      ;; not a bool → trap
+///     local.get t  i32.const 0  i32.ne
+///   else
+///     i32.const 0                                    ;; missing → false
+///   end
+///   return
+/// end
+/// unreachable
+/// ```
+///
+/// The SDK's `bool` decode reads tag `True` (1) as `true` and `False` (0)
+/// as `false` and fails on any other tag, which `get` unwraps into a trap:
+/// exactly the three outcomes above. `<key>` is a constant or a call of a
+/// key constructor whose result [`load_struct_const_key`] proves.
+fn detect_defaulting_bool_getter(
+    module: &WasmModule,
+    registry: &TypeRegistry,
+    func_idx: u32,
+) -> Option<DefaultingBoolGetterInfo> {
+    use crate::wasm::ir::{BlockType, WasmInstr as W, WasmType};
+    let ft = module.get_func_type(func_idx)?;
+    if !ft.params.is_empty() || ft.results.as_slice() != [WasmType::I32] {
+        return None;
+    }
+    let func = module.get_function(func_idx)?;
+    let body = func.body.as_slice();
+    let body = match body {
+        [rest @ .., W::End] if !matches!(rest.last(), Some(W::Unreachable)) => body,
+        [rest @ .., W::End] => rest,
+        _ => body,
+    };
+    let [W::Block { .. }, rest @ ..] = body else {
+        return None;
+    };
+    // The key: a constant, or one constant passed to a key constructor.
+    let (key_len, ctor) = match rest {
+        [W::I64Const(_), W::LocalTee(_), ..] => (1, None),
+        [
+            W::I32Const(_) | W::I64Const(_),
+            W::Call(c),
+            W::LocalTee(_),
+            ..,
+        ] => (2, Some(*c)),
+        _ => return None,
+    };
+    let rest = &rest[key_len..];
+    let [
+        W::LocalTee(k),
+        W::I64Const(st),
+        W::Call(has),
+        W::If {
+            block_type: BlockType::Value(WasmType::I32),
+        },
+        W::I32Const(1),
+        W::LocalGet(k2),
+        W::I64Const(st2),
+        W::Call(get),
+        W::I32WrapI64,
+        W::I32Const(255),
+        W::I32And,
+        W::LocalTee(t),
+        W::I32Const(0),
+        W::I32Ne,
+        W::I32Const(1),
+        W::I32Shl,
+        W::LocalGet(t2),
+        W::I32Const(1),
+        W::I32Eq,
+        W::Select,
+        W::LocalTee(t3),
+        W::I32Const(2),
+        W::I32Eq,
+        W::BrIf(1),
+        W::LocalGet(t4),
+        W::I32Const(0),
+        W::I32Ne,
+        W::Else,
+        W::I32Const(0),
+        W::End,
+        W::Return,
+        W::End,
+        W::Unreachable,
+    ] = rest
+    else {
+        return None;
+    };
+    if k != k2 || st != st2 || t != t2 || t != t3 || t != t4 || k == t {
+        return None;
+    }
+    // The reads are the host's, with nothing else done (Greptile P1 on PR
+    // #186: a helper reaching the host may also bump a lifetime, which the
+    // recovered `get` would drop). `get` is the host import itself; `has`
+    // is the import or its one-line `== true` wrapper.
+    let import = |f: u32, name: &str| {
+        module
+            .imports
+            .get_by_index(f)
+            .is_some_and(|hf| hf.module == HostModule::Ledger && hf.name == name)
+    };
+    let has_is_read = import(*has, "has_contract_data")
+        || module.get_function(*has).is_some_and(|f| {
+            matches!(
+                f.body.as_slice(),
+                [W::LocalGet(0), W::LocalGet(1), W::Call(h), W::I64Const(1), W::I64Eq]
+                | [W::LocalGet(0), W::LocalGet(1), W::Call(h), W::I64Const(1), W::I64Eq, W::End]
+                    if import(*h, "has_contract_data")
+            )
+        });
+    if !has_is_read || !import(*get, "get_contract_data") {
+        return None;
+    }
+    // A key constructor only builds the key: its whole call closure stays in
+    // the value-building host modules. The key read off it replaces its
+    // body, so anything else it did (an event, a storage write) would be
+    // lost (PR #186 review).
+    if let Some(c) = ctor
+        && !is_pure_key_ctor(module, c)
+    {
+        return None;
+    }
+    let storage_type = detect_storage_type_in_chain(module, func_idx, 3)?;
+    let key = load_struct_const_key(module, registry, func)?;
+    cov_mark::hit!(defaulting_bool_getter_classified);
+    Some(DefaultingBoolGetterInfo { storage_type, key })
 }
 
 /// A `get(&key).unwrap_or(0)` helper for a 128-bit integer, writing the value
@@ -39411,6 +40479,392 @@ mod tests {
         assert!(owner == SharedOwner::Caller);
     }
 
+    /// Issue #66: a keyed get wrapper's variant comes from the parameter it
+    /// hands its key constructor. The liquidity pool's func 20 passes its
+    /// index parameter straight in; fxdao-oracle's func 48 stores its
+    /// parameters as the key's fields and sets the tag itself, so a constant
+    /// it is called with is no variant.
+    #[test]
+    fn keyed_get_variant_is_the_parameter_its_key_constructor_takes() {
+        let lp = WasmModule::parse(include_bytes!(
+            "../../../../tests/fixtures/test_liquidity_pool.wasm"
+        ))
+        .expect("module parses");
+        assert_eq!(keyed_get_index_param(&lp, 20), Some(1));
+        let fx = WasmModule::parse(include_bytes!(
+            "../../../../benchmark-data/mainnet/fxdao-oracle-CB5OTV4G.wasm"
+        ))
+        .expect("module parses");
+        assert_eq!(keyed_get_index_param(&fx, 48), None);
+    }
+
+    /// Issue #66 review: the unwrap repeats the read, so the guard must
+    /// directly follow the helper call that made it. fxdao-oracle's func 57
+    /// (the admin check) is `call 53; block { <status> != 0; br_if 0;
+    /// call 58; unreachable }`. Opening the block before the call (same
+    /// bytes, reordered) puts the call inside the guard's block, and that
+    /// guard no longer folds.
+    #[test]
+    fn an_unwrap_guard_folds_only_right_after_its_read() {
+        let wasm = include_bytes!("../../../../benchmark-data/mainnet/fxdao-oracle-CB5OTV4G.wasm");
+        {
+            cov_mark::check_count!(option_unwrap_guard_is_the_read_unwrapped, 7);
+            crate::decompile(wasm).expect("decompiles");
+        }
+        let call53_block = [0x10, 0xb5, 0x80, 0x80, 0x80, 0x00, 0x02, 0x40];
+        let prologue = [0x20, 0x00, 0x41, 0x08, 0x6a];
+        let at = wasm
+            .windows(13)
+            .position(|w| w[..5] == prologue && w[5..] == call53_block)
+            .expect("func 57's call and guard");
+        let mut reordered = wasm.to_vec();
+        reordered[at..at + 2].copy_from_slice(&[0x02, 0x40]);
+        reordered[at + 2..at + 7].copy_from_slice(&prologue);
+        reordered[at + 7..at + 13].copy_from_slice(&call53_block[..6]);
+        {
+            cov_mark::check_count!(option_unwrap_guard_is_the_read_unwrapped, 2);
+            crate::decompile(&reordered).expect("decompiles");
+        }
+    }
+
+    /// Issue #66: fxdao-oracle's func 58 passes Rust's message for
+    /// `Option::unwrap` on `None` to the panic and traps; a helper with any
+    /// other message, or that is not a panic, is not it.
+    #[test]
+    fn option_unwrap_panic_is_proven_by_its_message() {
+        use crate::wasm::ir::WasmInstr as W;
+        let wasm = include_bytes!("../../../../benchmark-data/mainnet/fxdao-oracle-CB5OTV4G.wasm");
+        let m = WasmModule::parse(wasm).expect("module parses");
+        assert!(is_option_unwrap_none_panic(&m, 58));
+        // The upgrade entry point is not a panic helper.
+        assert!(!is_option_unwrap_none_panic(&m, 80));
+        // The same helper, one byte shorter: another message.
+        let mut other = WasmModule::parse(wasm).expect("module parses");
+        let local = (58 - other.num_imported_functions) as usize;
+        let body = &mut other.functions[local].body;
+        let n = body
+            .iter()
+            .position(|i| matches!(i, W::I32Const(43)))
+            .expect("length");
+        body[n] = W::I32Const(42);
+        assert!(!is_option_unwrap_none_panic(&other, 58));
+        // The same message passed to a host call: it may fail with a contract
+        // error, not the panic's trap (Greptile on #187).
+        let mut host = WasmModule::parse(wasm).expect("module parses");
+        let local = (58 - host.num_imported_functions) as usize;
+        let body = &mut host.functions[local].body;
+        let c = body
+            .iter()
+            .position(|i| matches!(i, W::Call(_)))
+            .expect("the call");
+        body[c] = W::Call(0);
+        assert!(!is_option_unwrap_none_panic(&host, 58));
+    }
+
+    /// Issue #66: comet's `Freeze` helper (func 91) is
+    /// `get::<_, bool>(&DataKey::Freeze).unwrap_or(false)`. A helper whose
+    /// missing key reads `true`, or whose non-bool value does not trap, is
+    /// not.
+    #[test]
+    fn comets_freeze_flag_is_a_defaulting_bool_getter() {
+        use crate::wasm::ir::WasmInstr as W;
+        let wasm =
+            include_bytes!("../../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm");
+        let registry = TypeRegistry::from_wasm(wasm).expect("registry");
+        let base = WasmModule::parse(wasm).expect("module parses");
+        let g = detect_defaulting_bool_getter(&base, &registry, 91).expect("classified");
+        assert_eq!(g.storage_type, StorageType::Instance);
+        // `DataKey::Freeze`'s encoding, a vector of its name (rendered as the
+        // variant later).
+        assert_eq!(
+            g.key,
+            SorobanExpr::VecConstruct(vec![SorobanExpr::SymbolLiteral("Freeze".to_string())])
+        );
+        let local = (91 - base.num_imported_functions) as usize;
+        let mutated = |f: &dyn Fn(&mut Vec<W>)| {
+            let mut m = WasmModule::parse(wasm).expect("module parses");
+            f(&mut m.functions[local].body);
+            detect_defaulting_bool_getter(&m, &registry, 91).is_some()
+        };
+        // Missing key reads `true`.
+        assert!(!mutated(&|b| {
+            let e = b.iter().position(|i| matches!(i, W::Else)).expect("else");
+            b[e + 1] = W::I32Const(1);
+        }));
+        // A non-bool value is returned, not trapped on.
+        assert!(!mutated(&|b| {
+            let t = b
+                .iter()
+                .position(|i| matches!(i, W::BrIf(1)))
+                .expect("trap");
+            b[t] = W::Drop;
+        }));
+        // The read goes through a helper of the bytecode's own, which may
+        // do more than read (Greptile P1 on PR #186).
+        assert!(!mutated(&|b| {
+            let g = b
+                .iter()
+                .position(|i| matches!(i, W::Call(c) if *c == 5))
+                .expect("get");
+            b[g] = W::Call(92);
+        }));
+        // Another function is not the getter.
+        assert!(detect_defaulting_bool_getter(&base, &registry, 92).is_none());
+    }
+
+    /// The getter's binding holds a `bool`, the helper's `i32` result: a
+    /// caller using it as a number reads `1` / `0` (PR #186 review).
+    #[test]
+    fn a_defaulting_bool_getter_binding_reads_as_a_number() {
+        let wasm =
+            include_bytes!("../../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm");
+        let registry = TypeRegistry::from_wasm(wasm).expect("registry");
+        let module = WasmModule::parse(wasm).expect("module parses");
+        let ret = None;
+        let mut ctx = LiftContext::new(&module, &registry, &[], &ret, Vec::new(), 0);
+        BOOL_JOIN_BINDINGS.with(|t| t.borrow_mut().clear());
+        assert_eq!(ctx.try_lower_defaulting_bool_getter(91, &[], 1), Some(true));
+        let top = ctx.stack.last().expect("the flag").clone();
+        assert!(bool_join_binding(&top).is_some(), "{top:?}");
+    }
+
+    /// A placeholder struct name is a Rust type name, or there is none
+    /// (Greptile on PR #185).
+    #[test]
+    fn a_placeholder_struct_name_is_a_rust_type_name() {
+        assert_eq!(
+            placeholder_struct_name("pool_data").as_deref(),
+            Some("PoolDataResult")
+        );
+        assert_eq!(placeholder_struct_name("1pool"), None);
+        assert_eq!(placeholder_struct_name("_1pool"), None);
+        assert_eq!(placeholder_struct_name("__"), None);
+        assert_eq!(placeholder_struct_name(""), None);
+    }
+
+    fn pool_call() -> SorobanExpr {
+        SorobanExpr::InvokeContract {
+            address: Box::new(SorobanExpr::Param("backstop".into())),
+            function: Box::new(SorobanExpr::SymbolLiteral("pool_data".into())),
+            args: vec![],
+            return_type: None,
+        }
+    }
+
+    fn field_read(var: u32) -> SorobanStmt {
+        SorobanStmt::Expr(SorobanExpr::FieldAccess {
+            object: Box::new(SorobanExpr::Local(var)),
+            field: "q4w_pct".into(),
+        })
+    }
+
+    /// Issue #66: each recorded binding goes on the call statement it was
+    /// made for, in the order the body runs them, typed as the struct.
+    #[test]
+    fn struct_invoke_bindings_go_on_their_calls_in_order() {
+        let call = pool_call();
+        let mut stmts = vec![
+            SorobanStmt::Expr(call.clone()),
+            field_read(7),
+            SorobanStmt::If {
+                condition: SorobanExpr::Param("c".into()),
+                then_body: vec![SorobanStmt::Expr(call.clone()), field_read(8)],
+                else_body: vec![],
+            },
+        ];
+        let bindings = vec![
+            (call.clone(), 7, "PoolDataResult".to_string()),
+            (call.clone(), 8, "PoolDataResult".to_string()),
+        ];
+        place_struct_invoke_bindings(&mut stmts, &bindings);
+        let typed = |v: u32| {
+            format!(
+                "{:?}",
+                SorobanStmt::Let {
+                    name: format!("var_{v}"),
+                    mutable: false,
+                    value: SorobanExpr::InvokeContract {
+                        address: Box::new(SorobanExpr::Param("backstop".into())),
+                        function: Box::new(SorobanExpr::SymbolLiteral("pool_data".into())),
+                        args: vec![],
+                        return_type: Some("PoolDataResult".into()),
+                    },
+                }
+            )
+        };
+        assert_eq!(format!("{:?}", stmts[0]), typed(7));
+        let SorobanStmt::If { then_body, .. } = &stmts[2] else {
+            panic!("if kept");
+        };
+        assert_eq!(format!("{:?}", then_body[0]), typed(8));
+    }
+
+    /// Where the call statements are not one per binding, nothing is
+    /// bound, and what read the bindings is unknown.
+    #[test]
+    fn an_unplaced_struct_invoke_binding_is_unknown() {
+        let call = pool_call();
+        let mut stmts = vec![
+            SorobanStmt::Expr(call.clone()),
+            field_read(7),
+            field_read(8),
+        ];
+        let bindings = vec![
+            (call.clone(), 7, "PoolDataResult".to_string()),
+            (call.clone(), 8, "PoolDataResult".to_string()),
+        ];
+        place_struct_invoke_bindings(&mut stmts, &bindings);
+        assert_eq!(
+            format!("{:?}", stmts[0]),
+            format!("{:?}", SorobanStmt::Expr(call))
+        );
+        for s in &stmts[1..] {
+            assert_eq!(
+                format!("{s:?}"),
+                format!(
+                    "{:?}",
+                    SorobanStmt::Expr(SorobanExpr::FieldAccess {
+                        object: Box::new(SorobanExpr::UnknownVal),
+                        field: "q4w_pct".into(),
+                    })
+                )
+            );
+        }
+    }
+
+    /// Issue #66: a `br_table` arm that leaves one 64-bit half of a 128-bit
+    /// value in a local assigns that local an unknown value.
+    #[test]
+    fn an_arm_leaving_a_half_assigns_unknown() {
+        let registry = TypeRegistry::from_wasm(include_bytes!(
+            "../../../../tests/fixtures/test_add_u64.wasm"
+        ))
+        .expect("registry");
+        let half = StackVal::I128Limb {
+            value: Box::new(StackVal::Param("amount".into())),
+            hi: true,
+        };
+        let e = arm_phi_value(&half, &[], &registry, &HashMap::new());
+        assert_eq!(format!("{e:?}"), format!("{:?}", SorobanExpr::UnknownVal));
+        let whole = StackVal::Param("amount".into());
+        let e = arm_phi_value(&whole, &[], &registry, &HashMap::new());
+        assert_eq!(
+            format!("{e:?}"),
+            format!("{:?}", SorobanExpr::Param("amount".into()))
+        );
+    }
+
+    /// Issue #66: blend's pools decode the backstop's `pool_data` result
+    /// into a struct their spec does not declare; it is added under a
+    /// placeholder name with the fields and types the decode proves.
+
+    #[test]
+    fn blends_pool_data_result_is_synthesized() {
+        let wasm =
+            include_bytes!("../../../../benchmark-data/mainnet/blend-fixed-pool-CAJJZSGM.wasm");
+        let m = WasmModule::parse(wasm).expect("module parses");
+        let mut registry = TypeRegistry::from_wasm(wasm).expect("registry");
+        assert!(registry.get_struct("PoolDataResult").is_none());
+        synthesize_invoke_result_structs(&m, &mut registry);
+        let spec = registry.get_struct("PoolDataResult").expect("synthesized");
+        let fields: Vec<(String, ScSpecTypeDef)> = spec
+            .fields
+            .iter()
+            .map(|f| (f.name.to_utf8_string().unwrap(), f.type_.clone()))
+            .collect();
+        let want: Vec<(String, ScSpecTypeDef)> = [
+            "blnd",
+            "q4w_pct",
+            "shares",
+            "token_spot_price",
+            "tokens",
+            "usdc",
+        ]
+        .iter()
+        .map(|n| (n.to_string(), ScSpecTypeDef::I128))
+        .collect();
+        assert_eq!(fields, want);
+        // Found only through the helper proven to decode it, never by its
+        // field names (Greptile P1 on PR #185: a struct with the same names
+        // but other types, decoded elsewhere, is not it).
+        let names: Vec<String> = want.iter().map(|(n, _)| n.clone()).collect();
+        assert!(find_type_by_field_names(&registry, &names, None).is_none());
+        assert_eq!(
+            registry.synthetic_structs["PoolDataResult"]
+                .helpers
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![143]
+        );
+        assert_eq!(
+            registry
+                .synthetic_struct_of_helper(143)
+                .map(|(n, _)| n.as_str()),
+            Some("PoolDataResult")
+        );
+        // A contract whose spec declares the struct it decodes gets none.
+        let fixture = include_bytes!("../../../../tests/fixtures/test_add_u64.wasm");
+        let fm = WasmModule::parse(fixture).expect("module parses");
+        let mut fr = TypeRegistry::from_wasm(fixture).expect("registry");
+        synthesize_invoke_result_structs(&fm, &mut fr);
+        assert!(fr.synthetic_structs.is_empty());
+    }
+
+    /// Greptile P1 on PR #185: the struct is declared only when every
+    /// failed field decode traps, as the typed call's decode does. Blend's
+    /// helper branches to a trap on each failure; with the trap removed, or
+    /// one status left untested, a failed decode returns and nothing is
+    /// declared.
+    #[test]
+    fn a_struct_is_declared_only_when_each_failed_decode_traps() {
+        use crate::wasm::ir::WasmInstr as W;
+        let wasm =
+            include_bytes!("../../../../benchmark-data/mainnet/blend-fixed-pool-CAJJZSGM.wasm");
+        let keys = 1_048_996u32;
+        let proven = |m: &WasmModule| {
+            let f = m.get_function(143).expect("helper");
+            trace_decode_field_offsets_in(m, f, keys, 6, true)
+                .is_some_and(|l| l.exits_store_every_field)
+        };
+        let declared = |m: &WasmModule| {
+            let mut r = TypeRegistry::from_wasm(wasm).expect("registry");
+            synthesize_invoke_result_structs(m, &mut r);
+            !r.synthetic_structs.is_empty()
+        };
+        let base = WasmModule::parse(wasm).expect("module parses");
+        assert!(proven(&base));
+        assert!(declared(&base));
+        let local = (143 - base.num_imported_functions) as usize;
+        let unpack = base.functions[local]
+            .body
+            .iter()
+            .position(|i| matches!(i, W::Call(123)))
+            .expect("unpack");
+
+        // The failures' trap is a no-op: they fall through and return.
+        let mut no_trap = WasmModule::parse(wasm).expect("module parses");
+        let body = &mut no_trap.functions[local].body;
+        let at = (unpack..body.len())
+            .find(|&i| matches!(body[i..], [W::End, W::Unreachable, W::End, ..]))
+            .expect("trap")
+            + 1;
+        body[at] = W::Nop;
+        assert!(!proven(&no_trap));
+        assert!(!declared(&no_trap));
+
+        // The first decode's status is dropped, not tested.
+        let mut untested = WasmModule::parse(wasm).expect("module parses");
+        let body = &mut untested.functions[local].body;
+        let at = (unpack..body.len())
+            .find(|&i| matches!(body[i..], [W::I64Eqz, W::I32Eqz, W::BrIf(0), ..]))
+            .expect("test");
+        body[at] = W::Drop;
+        body[at + 1] = W::I32Const(0);
+        assert!(!proven(&untested));
+        assert!(!declared(&untested));
+    }
+
     // ----- own_call_statement (issue #80, PR #184 review) -----------------
 
     fn get(object: SorobanExpr, arg: SorobanExpr) -> SorobanExpr {
@@ -39628,6 +41082,7 @@ mod tests {
             events: std::collections::BTreeMap::new(),
             meta: Vec::new(),
             spec_entries: Vec::new(),
+            synthetic_structs: std::collections::BTreeMap::new(),
         };
         let result = lift_inline_call(
             &empty_wasm,
@@ -39896,6 +41351,7 @@ mod tests {
             events: std::collections::BTreeMap::new(),
             meta: Vec::new(),
             spec_entries: Vec::new(),
+            synthetic_structs: std::collections::BTreeMap::new(),
         }
     }
 

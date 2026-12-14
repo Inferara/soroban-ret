@@ -1581,7 +1581,7 @@ fn clone_enum_field_params(expr: SorobanExpr, to_clone: &HashSet<String>) -> Sor
 /// Apply `f` to every expression appearing directly in `stmts`, recursing into
 /// nested statement bodies — the borrowed read-only counterpart of
 /// [`map_exprs_in_stmts`].
-pub(super) fn for_each_expr_in_stmts(stmts: &[SorobanStmt], f: &mut dyn FnMut(&SorobanExpr)) {
+pub(crate) fn for_each_expr_in_stmts(stmts: &[SorobanStmt], f: &mut dyn FnMut(&SorobanExpr)) {
     for stmt in stmts {
         match stmt {
             SorobanStmt::Expr(e)
@@ -5289,6 +5289,7 @@ mod tests {
             events: Default::default(),
             meta: Vec::new(),
             spec_entries: Vec::new(),
+            synthetic_structs: std::collections::BTreeMap::new(),
         };
         // `Pool { asset, total }`, `Lock { asset, until }`: `asset` is in both.
         for (name, fields) in [("Pool", ["asset", "total"]), ("Lock", ["asset", "until"])] {
