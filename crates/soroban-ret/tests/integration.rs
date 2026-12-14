@@ -5721,6 +5721,19 @@ fn a_loaded_record_is_not_its_default() {
     );
 }
 
+/// Issue #34: fxdao-oracle has a loop that reads a frame slot and later
+/// rewrites it, both at the same address on every pass. From the second pass
+/// on the read sees the loop's own write, so the body is lifted again with
+/// that slot unknown. No value read that way reaches the output today.
+#[test]
+fn a_loop_reading_a_slot_it_rewrites_is_lifted_again() {
+    cov_mark::check!(loop_carried_slot_relifted);
+    decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/fxdao-oracle-CB5OTV4G.wasm"
+    ))
+    .expect("decompile fxdao-oracle");
+}
+
 /// Issue #80: a local a `br` out of a block carries with another value than
 /// the fall-through's constant is unknown after the block. lightecho's
 /// `add_prices` decodes each price's timestamp into a local that the decode
