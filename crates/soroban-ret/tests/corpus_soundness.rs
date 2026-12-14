@@ -823,7 +823,12 @@ use std::process::Command;
 /// helper (func 312) writes and the walk does not, so the loads see the
 /// parameters spilled there earlier: a pre-existing wrong operand the
 /// unknown reserve hid. Equivalence unchanged.
-const ERROR_CEILING: u32 = 194;
+/// → 191 (issue #80: a field read off an empty collection is a hole, and a
+/// copy is not inlined past a `let` shadowing its source, −3). band 7 → 5:
+/// `extend_ttl(vec.instance_threshold, vec.instance_ttl)` read two fields off
+/// a `Vec::new`; lightecho 6 → 5: `var_8_2.asset_u32` read a field off an
+/// integer literal, now `prices_elem.asset_u32`.
+const ERROR_CEILING: u32 = 191;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
