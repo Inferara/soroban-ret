@@ -5453,6 +5453,36 @@ fn comet_entry_points_test_the_freeze_flag() {
     );
 }
 
+/// Issue #66: aqua-rewards reads its reserves through a helper that fails
+/// with `ValueNotInitialized` when one is missing. The read was lost and the
+/// trap lifted as `if todo!() { panic_with_error!(..) }`; it is the read.
+#[test]
+fn aqua_rewards_reads_its_reserves_or_fails_uninitialized() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm");
+    let src = squashed(&decompile(wasm).expect("aqua-rewards should decompile"));
+    let read = |key: &str| {
+        format!(
+            "env.storage() .instance() .get::<_, u128>(&DataKey::{key}) \
+             .unwrap_or_else(|| panic_with_error!(&env, StorageError::ValueNotInitialized));"
+        )
+    };
+    // The vector it returns is lost: the last read is not its value.
+    assert_in_fn(
+        &src,
+        "pub fn get_reserves(env: Env) -> Vec<u128>",
+        &[
+            &read("ReserveA"),
+            &read("ReserveB"),
+            "todo!(\"decompiled return value\")",
+        ],
+    );
+    // A reserve read before a decode is not that decode's status.
+    assert!(
+        !src.contains("if reserve_b == 1"),
+        "a reserve read as a status"
+    );
+}
+
 #[test]
 fn blend_reads_the_backstops_pool_data_as_a_placeholder_struct() {
     // Issue #66: blend's pools call the backstop's `pool_data` and decode its
