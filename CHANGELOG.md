@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — loop reads of a slot the loop rewrites are lifted again (issue #34)
+
+The lifter lifts a loop body once, against the frame slots as they were
+before the loop, so a read the body makes before writing the same slot
+gave every iteration the pre-loop value. A loop's loads and stores are now
+classified by whether their address is the same on every pass (built only
+from constants, globals and locals the body never writes) and whether a
+store lies on a path that comes back to the loop's header. Where the body
+reads such a slot before a repeating store to it, the body is lifted again
+from the state before the loop with that slot unknown. The re-lift runs in
+31 loops across the mainnet corpus; none of those values reaches the
+output today, so no corpus output changes. An earlier version that skipped
+the classification also holed per-iteration buffer reads, such as the
+SDK's argument conversion loops.
+
 ### Fixed — a local a branch leaves with another value is not the fall-through's constant (issue #80)
 
 The lifter walks a plain `block` as straight-line code and passes each `br`

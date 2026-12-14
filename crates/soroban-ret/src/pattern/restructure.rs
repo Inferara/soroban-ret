@@ -1240,7 +1240,7 @@ pub fn restructure_regions_with_locals(
 /// The operands `ins` pops and pushes, when it falls through and its effect
 /// is known (`call_arity` gives a call's). None for a branch that never falls
 /// through and for anything not modelled.
-fn stack_effect(
+pub(super) fn stack_effect(
     ins: &WasmInstr,
     call_arity: &dyn Fn(u32) -> Option<(u32, u32)>,
 ) -> Option<(u32, u32)> {

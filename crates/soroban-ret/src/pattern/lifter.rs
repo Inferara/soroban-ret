@@ -719,6 +719,10 @@ struct LiftContext<'a> {
     /// Set for the instruction right after a `call` when the stack is as the
     /// call left it: the top value is that call's result, not an equal one.
     top_is_last_call: bool,
+    /// The instruction being lifted, by address (issue #34): read and write
+    /// log entries carry it so a loop can tell which body instruction made
+    /// them.
+    cur_instr: usize,
     /// The static frame slot the instruction just lifted read with an
     /// `i64.load`, taken into `prev_wide_load` before the next one.
     wide_load_mark: Option<(u32, i32)>,
@@ -901,8 +905,9 @@ enum RawSide {
     Right,
 }
 
-/// `(slot key, write-log length at read time)` — see `slot_read_log`.
-type SlotReadLog = Vec<((u32, i32), usize)>;
+/// `(slot key, write-log length at read time, load instruction by address)`
+/// — see `slot_read_log`.
+type SlotReadLog = Vec<((u32, i32), usize, usize)>;
 
 /// A caller frame slot a call may store to, and what it held before.
 type StoreCheck = ((u32, i32), Option<StackVal>);
@@ -928,6 +933,7 @@ impl<'a> LiftContext<'a> {
             memory_stores: Vec::new(),
             call_mark: None,
             top_is_last_call: false,
+            cur_instr: 0,
             wide_load_mark: None,
             prev_wide_load: None,
             guard_holed_locals: Rc::new(RefCell::new(HashSet::new())),
@@ -982,6 +988,7 @@ impl<'a> LiftContext<'a> {
             memory_stores: self.memory_stores.clone(),
             call_mark: None,
             top_is_last_call: false,
+            cur_instr: 0,
             wide_load_mark: None,
             prev_wide_load: None,
             guard_holed_locals: Rc::clone(&self.guard_holed_locals),
@@ -1944,6 +1951,7 @@ impl<'a> LiftContext<'a> {
                 new: value.clone(),
                 width,
                 depth: self.inline_depth,
+                at: self.cur_instr,
             });
             // After this store the slot holds a value this path produced
             // itself, so any join taint is lifted.
@@ -2045,6 +2053,94 @@ impl<'a> LiftContext<'a> {
             .collect()
     }
 
+    /// The frame slots a loop body read before it wrote them (issue #34):
+    /// the read one of `loads` and the write one of `stores`, both at an
+    /// address that is the same on every iteration, the write one after
+    /// which the loop can repeat. From the second iteration on, that read
+    /// sees the body's own write, not the
+    /// value the slot held before the loop. `pre_rpos` and `pre_wpos` are the
+    /// read and write logs' lengths before the body was lifted.
+    #[inline(never)]
+    fn loop_carried_stale_slots(
+        &self,
+        loads: &HashSet<usize>,
+        stores: &HashSet<usize>,
+        pre_rpos: usize,
+        pre_wpos: usize,
+    ) -> Vec<(u32, i32)> {
+        let reads = self.slot_read_log.borrow();
+        let log = self.slot_write_log.borrow();
+        let mut out: Vec<(u32, i32)> = Vec::new();
+        for (key, wpos, at) in reads.iter().skip(pre_rpos) {
+            if *wpos < pre_wpos || !loads.contains(at) || out.contains(key) {
+                continue;
+            }
+            // A write earlier in the body may give the read this iteration's
+            // value: an argument buffer filled and then read on each pass.
+            let mut before = log[pre_wpos..*wpos].iter();
+            if before.any(|w| w.key == *key) {
+                continue;
+            }
+            if log[*wpos..]
+                .iter()
+                .any(|w| w.key == *key && w.depth == self.inline_depth && stores.contains(&w.at))
+            {
+                out.push(*key);
+            }
+        }
+        out
+    }
+
+    /// Lift a loop body in `ctx` (issue #34). Where the lift read a frame
+    /// slot the body later writes, at an address that is the same on every
+    /// iteration, the read gave every iteration the value from before the
+    /// loop. The body is then lifted again from the state before it, with
+    /// those slots unknown. Returns the context the body was lifted in.
+    #[inline(never)]
+    fn lift_loop_body_relifting_stale(
+        &mut self,
+        body: &[super::structurize::StructuredBlock],
+        make_ctx: &dyn Fn(&Self) -> LiftContext<'a>,
+    ) -> LiftContext<'a> {
+        let module = self.wasm_module;
+        let (loads, mut stores) = loop_invariant_accesses(body, &|f| {
+            let ft = module.get_func_type(f)?;
+            Some((ft.params.len() as u32, ft.results.len() as u32))
+        });
+        if !loads.is_empty() && !stores.is_empty() {
+            let reaching = reaching_loop_back_edge(body);
+            stores.retain(|s| reaching.contains(s));
+        }
+        // Only a body with both can read a slot it later rewrites: no copy of
+        // the shared state for the rest.
+        let snap = (!loads.is_empty() && !stores.is_empty()).then(|| self.snapshot_shared());
+        let pre_rpos = self.slot_read_log.borrow().len();
+        let pre_wpos = self.slot_write_log.borrow().len();
+        let join_ctr = JOIN_BINDING_CTR.with(|c| c.get());
+        let mut ctx = make_ctx(self);
+        ctx.lift_structured_loop(body);
+        let Some(snap) = snap else {
+            return ctx;
+        };
+        let stale = self.loop_carried_stale_slots(&loads, &stores, pre_rpos, pre_wpos);
+        if stale.is_empty() {
+            return ctx;
+        }
+        cov_mark::hit!(loop_carried_slot_relifted);
+        if *DBG_LOOPRBW {
+            eprintln!("[LOOPSTALE] {:?} loop={}", stale, self.loop_depth);
+        }
+        drop(ctx);
+        self.restore_shared(snap);
+        JOIN_BINDING_CTR.with(|c| c.set(join_ctr));
+        for key in stale {
+            self.frame_slots.borrow_mut().insert(key, StackVal::Unknown);
+        }
+        let mut ctx = make_ctx(self);
+        ctx.lift_structured_loop(body);
+        ctx
+    }
+
     fn taint_loop_variant_slots(&self, pre_wpos: usize) {
         // Census probe: report body reads that a LATER body store overwrites
         // (back-edge use-before-def — the sim gave iteration-1 code the
@@ -2052,7 +2148,7 @@ impl<'a> LiftContext<'a> {
         if *DBG_LOOPRBW {
             let reads = self.slot_read_log.borrow();
             let log = self.slot_write_log.borrow();
-            for (rk, wpos) in reads.iter() {
+            for (rk, wpos, _) in reads.iter() {
                 // Only reads issued during THIS body (write-log position at
                 // read time within the body segment), overwritten afterwards.
                 if *wpos >= pre_wpos
@@ -6107,6 +6203,7 @@ impl<'a> LiftContext<'a> {
     fn lift_instruction(&mut self, instr: &crate::wasm::ir::WasmInstr) {
         self.top_is_last_call = self.call_mark.take() == Some(self.stack.len());
         self.prev_wide_load = self.wide_load_mark.take();
+        self.cur_instr = instr as *const _ as usize;
         self.lift_instruction_inner(instr);
         if matches!(
             instr,
@@ -8989,9 +9086,13 @@ impl<'a> LiftContext<'a> {
                             // deliberately NOT poisoned: those resolutions
                             // happen under recognizer control, where adopted
                             // then-arm values are part of audited shapes.
-                            if *DBG_LOOPRBW {
+                            if self.loop_depth > 0 || *DBG_LOOPRBW {
                                 let wpos = self.slot_write_log.borrow().len();
-                                self.slot_read_log.borrow_mut().push(((id, slot), wpos));
+                                self.slot_read_log.borrow_mut().push((
+                                    (id, slot),
+                                    wpos,
+                                    self.cur_instr,
+                                ));
                             }
                             if !matches!(v, StackVal::Unknown)
                                 && let Some(t) = self.slot_taints.borrow().get(&(id, slot))
@@ -9868,6 +9969,7 @@ impl<'a> LiftContext<'a> {
                 new: StackVal::Unknown,
                 width,
                 depth: self.inline_depth,
+                at: 0,
             });
         }
     }
@@ -11150,13 +11252,16 @@ impl<'a> LiftContext<'a> {
                     // #38 substrate — see `taint_loop_variant_slots`).
                     let loop_pre_wpos = self.slot_write_log.borrow().len();
                     let loop_pre_stores = self.memory_stores.len();
-                    let mut loop_ctx = self.child_context();
-                    loop_ctx.loop_entry_locals = Rc::new(self.loop_entry_values(body, &carried));
-                    loop_ctx.loop_carried_locals = carried;
-                    loop_ctx.loop_depth += 1;
-                    loop_ctx.loop_label_depth = 0;
-                    loop_ctx.relay_index = relay_index;
-                    loop_ctx.lift_structured_loop(body);
+                    let entry_locals = Rc::new(self.loop_entry_values(body, &carried));
+                    let loop_ctx = self.lift_loop_body_relifting_stale(body, &|this: &Self| {
+                        let mut c = this.child_context();
+                        c.loop_entry_locals = Rc::clone(&entry_locals);
+                        c.loop_carried_locals = carried.clone();
+                        c.loop_depth += 1;
+                        c.loop_label_depth = 0;
+                        c.relay_index = relay_index;
+                        c
+                    });
                     let mut loop_stmts = loop_ctx.stmts;
                     // A wasm `loop` that reaches its end leaves; a Rust
                     // `loop` repeats.
@@ -11743,6 +11848,7 @@ impl<'a> LiftContext<'a> {
                                     new: v.clone(),
                                     width,
                                     depth: self.inline_depth,
+                                    at: 0,
                                 });
                                 slots.insert(*k, v);
                             }
@@ -14983,10 +15089,12 @@ impl<'a> LiftContext<'a> {
                     // so body-written slots always stamp).
                     self.report_loop_gates(body, true);
                     let loop_pre_wpos = self.slot_write_log.borrow().len();
-                    let mut inner_ctx = self.child_context();
-                    inner_ctx.loop_depth += 1;
-                    inner_ctx.loop_label_depth = 0;
-                    inner_ctx.lift_structured_loop(body);
+                    let inner_ctx = self.lift_loop_body_relifting_stale(body, &|this: &Self| {
+                        let mut c = this.child_context();
+                        c.loop_depth += 1;
+                        c.loop_label_depth = 0;
+                        c
+                    });
                     let mut inner_stmts = inner_ctx.stmts;
                     if loop_body_falls_through(body) {
                         cov_mark::hit!(loop_fall_through_break_added);
@@ -31053,6 +31161,203 @@ fn flatten_structured(
     }
 }
 
+/// The loads and the stores of a loop body whose address is the same on
+/// every iteration (issue #34), by instruction address: the address is computed
+/// from constants, globals and locals the body never writes. One that takes
+/// a local the body writes (an index, a walking pointer) moves between
+/// iterations, and one fed by anything else (a loaded pointer, a call) is
+/// not known to stay put: neither is listed.
+fn loop_invariant_accesses(
+    body: &[super::structurize::StructuredBlock],
+    call_arity: &dyn Fn(u32) -> Option<(u32, u32)>,
+) -> (HashSet<usize>, HashSet<usize>) {
+    use crate::wasm::ir::WasmInstr as W;
+    let mut instrs = Vec::new();
+    collect_instrs(body, &mut instrs);
+    let written: HashSet<u32> = instrs
+        .iter()
+        .filter_map(|i| match i {
+            W::LocalSet(l) | W::LocalTee(l) => Some(*l),
+            _ => None,
+        })
+        .collect();
+    let mut out = (HashSet::new(), HashSet::new());
+    walk_invariant_accesses(body, &written, call_arity, &mut out);
+    out
+}
+
+/// The instructions of a loop body after which control can come back to the
+/// loop's header (issue #34), by address: a store the next iteration's
+/// reads can see. A store on a path that only leaves the loop is not one.
+fn reaching_loop_back_edge(body: &[super::structurize::StructuredBlock]) -> HashSet<usize> {
+    let mut out = HashSet::new();
+    let mut labels = vec![true];
+    reach_back_edge(body, false, &mut labels, &mut out);
+    out
+}
+
+/// Walk `blocks` backwards from `end` (whether control falling off their end
+/// can reach the header), `labels` holding the same for each enclosing
+/// branch target, innermost last. Returns it for the start of `blocks`.
+fn reach_back_edge(
+    blocks: &[super::structurize::StructuredBlock],
+    end: bool,
+    labels: &mut Vec<bool>,
+    out: &mut HashSet<usize>,
+) -> bool {
+    use super::structurize::StructuredBlock as B;
+    use crate::wasm::ir::WasmInstr as W;
+    let label = |labels: &[bool], d: u32| {
+        labels
+            .len()
+            .checked_sub(1 + d as usize)
+            .is_some_and(|i| labels[i])
+    };
+    let mut r = end;
+    for block in blocks.iter().rev() {
+        match block {
+            B::Instruction(i) => {
+                match i {
+                    W::Br(d) => r = label(labels, *d),
+                    W::BrIf(d) => r |= label(labels, *d),
+                    W::BrTable { targets, default } => {
+                        r = label(labels, *default) || targets.iter().any(|d| label(labels, *d));
+                    }
+                    W::Return | W::Unreachable => r = false,
+                    _ => {}
+                }
+                if r {
+                    out.insert(i as *const W as usize);
+                }
+            }
+            B::Block { body, .. } => {
+                labels.push(r);
+                r = reach_back_edge(body, r, labels, out);
+                labels.pop();
+            }
+            B::Loop { body, .. } => {
+                // The inner loop's own back edge goes to its start: settle
+                // what that start reaches (it only grows, from false).
+                let mut start = false;
+                loop {
+                    labels.push(start);
+                    let mut scratch = HashSet::new();
+                    let next = reach_back_edge(body, r, labels, &mut scratch);
+                    labels.pop();
+                    if next == start {
+                        out.extend(scratch);
+                        break;
+                    }
+                    start = next;
+                }
+                r = start;
+            }
+            B::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                labels.push(r);
+                let t = reach_back_edge(then_body, r, labels, out);
+                let e = reach_back_edge(else_body, r, labels, out);
+                labels.pop();
+                r = t || e;
+            }
+            B::SafetyNetUnreachable => r = false,
+        }
+    }
+    r
+}
+
+fn walk_invariant_accesses(
+    blocks: &[super::structurize::StructuredBlock],
+    written: &HashSet<u32>,
+    call_arity: &dyn Fn(u32) -> Option<(u32, u32)>,
+    out: &mut (HashSet<usize>, HashSet<usize>),
+) {
+    use super::structurize::StructuredBlock as B;
+    use crate::wasm::ir::{BlockType, WasmInstr as W};
+    // Whether each operand is the same on every iteration.
+    let mut stack: Vec<bool> = Vec::new();
+    for block in blocks {
+        match block {
+            B::Instruction(i) => {
+                let at = i as *const W as usize;
+                match i {
+                    W::I32Const(_) | W::I64Const(_) | W::GlobalGet(_) => stack.push(true),
+                    W::LocalGet(l) => stack.push(!written.contains(l)),
+                    W::LocalTee(_) => {}
+                    W::I32Load(_)
+                    | W::I64Load(_)
+                    | W::I32Load8S(_)
+                    | W::I32Load8U(_)
+                    | W::I32Load16S(_)
+                    | W::I32Load16U(_)
+                    | W::I64Load8S(_)
+                    | W::I64Load8U(_)
+                    | W::I64Load16S(_)
+                    | W::I64Load16U(_)
+                    | W::I64Load32S(_)
+                    | W::I64Load32U(_) => {
+                        if stack.pop() == Some(true) {
+                            out.0.insert(at);
+                        }
+                        stack.push(false);
+                    }
+                    W::I32Store(_)
+                    | W::I64Store(_)
+                    | W::I32Store8(_)
+                    | W::I32Store16(_)
+                    | W::I64Store8(_)
+                    | W::I64Store16(_)
+                    | W::I64Store32(_) => {
+                        stack.pop();
+                        if stack.pop() == Some(true) {
+                            out.1.insert(at);
+                        }
+                    }
+                    _ => match super::restructure::stack_effect(i, call_arity) {
+                        // Arithmetic on operands that stay put stays put.
+                        Some((n @ 1..=2, 1)) if !matches!(i, W::Call(_) | W::MemoryGrow) => {
+                            let mut same = true;
+                            for _ in 0..n {
+                                same &= stack.pop() == Some(true);
+                            }
+                            stack.push(same);
+                        }
+                        Some((n, m)) => {
+                            for _ in 0..n {
+                                stack.pop();
+                            }
+                            stack.extend(std::iter::repeat_n(false, m as usize));
+                        }
+                        None => stack.clear(),
+                    },
+                }
+            }
+            B::Block { block_type, body } | B::Loop { block_type, body } => {
+                walk_invariant_accesses(body, written, call_arity, out);
+                if !matches!(block_type, BlockType::Empty) {
+                    stack.push(false);
+                }
+            }
+            B::IfElse {
+                block_type,
+                then_body,
+                else_body,
+            } => {
+                stack.pop();
+                walk_invariant_accesses(then_body, written, call_arity, out);
+                walk_invariant_accesses(else_body, written, call_arity, out);
+                if !matches!(block_type, BlockType::Empty) {
+                    stack.push(false);
+                }
+            }
+            B::SafetyNetUnreachable => stack.clear(),
+        }
+    }
+}
+
 fn collect_instrs<'a>(
     blocks: &'a [super::structurize::StructuredBlock],
     out: &mut Vec<&'a crate::wasm::ir::WasmInstr>,
@@ -37251,6 +37556,8 @@ struct SlotWrite {
     /// fold reads all depths (a callee legitimately re-derives its caller's
     /// descriptor through a passed pointer).
     depth: u32,
+    /// The store instruction, by address; 0 where no one store made it.
+    at: usize,
 }
 
 /// Type alias for the ordered static-slot write log.
@@ -49557,5 +49864,77 @@ mod tests {
         let module = WasmModule::parse(&wasm).expect("parse");
         assert!(static_bytes_stored_to(&module, &[(1048576, 1048581)]));
         assert!(!static_bytes_stored_to(&module, &[(1048581, 1048586)]));
+    }
+
+    /// Issue #34: a loop's spilled counter is read and written at the same
+    /// address on every pass; the walk through a buffer moves. A write on
+    /// the path that leaves the loop is not seen by a later pass.
+    #[test]
+    fn loop_accesses_that_stay_put_and_writes_the_loop_repeats_after() {
+        use super::super::structurize::{StructuredBlock as SB, structurize};
+        use crate::wasm::ir::WasmInstr as W;
+        let wasm = wat::parse_str(
+            r#"(module (memory 1)
+                (func (param i32 i32)
+                    loop
+                        local.get 0
+                        local.get 0 i32.load offset=8 i32.const 1 i32.sub
+                        i32.store offset=8
+                        local.get 1 i32.load offset=4 drop
+                        local.get 1 i32.const 4 i32.add local.set 1
+                        local.get 0 i32.load offset=8 br_if 0
+                    end
+                    loop
+                        local.get 0 i32.load offset=16
+                        if
+                            local.get 0 i32.const 0 i32.store offset=16
+                            return
+                        end
+                        local.get 0 i32.const 1 i32.store offset=20
+                        br 0
+                    end))"#,
+        )
+        .expect("wat parses");
+        let module = WasmModule::parse(&wasm).expect("module parses");
+        let func = module.get_function(0).expect("function");
+        let body = structurize(&func.body);
+        let loops: Vec<&Vec<SB>> = body
+            .iter()
+            .filter_map(|b| match b {
+                SB::Loop { body, .. } => Some(body),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(loops.len(), 2);
+        let at = |body: &[SB], want: &dyn Fn(&W) -> bool| -> Vec<usize> {
+            let mut instrs = Vec::new();
+            collect_instrs(body, &mut instrs);
+            instrs
+                .into_iter()
+                .filter(|i| want(i))
+                .map(|i| i as *const W as usize)
+                .collect()
+        };
+        let no_calls = |_: u32| None;
+
+        let (loads, stores) = loop_invariant_accesses(loops[0], &no_calls);
+        let counter = at(loops[0], &|i| matches!(i, W::I32Load(8) | W::I32Store(8)));
+        let walk = at(loops[0], &|i| matches!(i, W::I32Load(4)));
+        assert_eq!(counter.len(), 3);
+        assert!(
+            counter
+                .iter()
+                .all(|a| loads.contains(a) || stores.contains(a))
+        );
+        assert_eq!((loads.len(), stores.len()), (2, 1));
+        assert!(!loads.contains(&walk[0]), "the buffer walk moves");
+        let reaching = reaching_loop_back_edge(loops[0]);
+        assert!(stores.iter().all(|s| reaching.contains(s)));
+
+        let reaching = reaching_loop_back_edge(loops[1]);
+        let leaving = at(loops[1], &|i| matches!(i, W::I32Store(16)));
+        let staying = at(loops[1], &|i| matches!(i, W::I32Store(20)));
+        assert!(!reaching.contains(&leaving[0]), "the store before `return`");
+        assert!(reaching.contains(&staying[0]), "the store before `br 0`");
     }
 }
