@@ -5147,6 +5147,7 @@ mod tests {
             events: Default::default(),
             meta: Vec::new(),
             spec_entries: Vec::new(),
+            synthetic_structs: std::collections::BTreeMap::new(),
         };
         // `Pool { asset, total }`, `Lock { asset, until }`: `asset` is in both.
         for (name, fields) in [("Pool", ["asset", "total"]), ("Lock", ["asset", "until"])] {
