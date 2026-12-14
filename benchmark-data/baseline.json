@@ -1,6 +1,6 @@
 {
   "corpus": "benchmark-data/mainnet",
-  "overall_restoration": 87.0,
+  "overall_restoration": 87.1,
   "contracts": [
     {
       "file": "aqua-amm-CBQDHNBF.wasm",

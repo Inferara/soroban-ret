@@ -25,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   func 20); otherwise the wrapper is not lifted as a keyed get.
 
 5 guards removed and 1 wrong read dropped, all in fxdao-oracle (restoration
-88.5 → 90.0, clean functions 1 → 4; overall 86.8 → 86.9). Corpus errors
+88.5 → 90.0, clean functions 1 → 4; overall 87.0 → 87.1). Corpus errors
 unchanged (193). Equivalence: 0 divergences, hole cases 2929 → 2730.
 `set_records`' remaining writes are still wrong on main (lost loop,
 fieldless keys) and now sit behind a `todo!()` value.
