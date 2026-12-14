@@ -944,6 +944,10 @@ struct LiftContext<'a> {
     /// position and the loop's own label (each enclosing `if` arm adds one),
     /// so `br N` returns to the loop header exactly when `N` equals it.
     loop_label_depth: u32,
+    /// In [`LiftContext::lift_structured_loop`]: what a branch to each label
+    /// past the loop's own leads to, the innermost first (see
+    /// [`LOOP_OUTER_ENDS`]). Empty where unknown.
+    loop_outer_ends: Rc<Vec<LabelEnd>>,
     /// Ordered log of every generic static-slot store (issue #34 phase 2):
     /// `(key, previous_value, new_value)` in simulation order. Unlike
     /// `slot_defs` (per-key, unordered across keys) this preserves the
@@ -1088,6 +1092,7 @@ impl<'a> LiftContext<'a> {
             slot_defs: Rc::new(RefCell::new(HashMap::new())),
             loop_depth: 0,
             loop_label_depth: 0,
+            loop_outer_ends: Rc::new(Vec::new()),
             slot_write_log: Rc::new(RefCell::new(Vec::new())),
             slot_taints: Rc::new(RefCell::new(HashMap::new())),
             slot_read_log: Rc::new(RefCell::new(Vec::new())),
@@ -1144,6 +1149,7 @@ impl<'a> LiftContext<'a> {
             slot_defs: Rc::clone(&self.slot_defs),
             loop_depth: self.loop_depth,
             loop_label_depth: self.loop_label_depth,
+            loop_outer_ends: Rc::clone(&self.loop_outer_ends),
             slot_write_log: Rc::clone(&self.slot_write_log),
             slot_taints: Rc::clone(&self.slot_taints),
             slot_read_log: Rc::clone(&self.slot_read_log),
@@ -6418,6 +6424,7 @@ impl<'a> LiftContext<'a> {
         }
         let stored_mark = STORED_TYPES.with(|t| t.borrow().len());
         sim.loop_label_depth = 0;
+        sim.loop_outer_ends = Rc::new(Vec::new());
         sim.lift_structured_loop(body);
         // A speculative run's observations are not facts about the body.
         STORED_TYPES.with(|t| t.borrow_mut().truncate(stored_mark));
@@ -6887,6 +6894,7 @@ impl<'a> LiftContext<'a> {
         }
         let stored_mark = STORED_TYPES.with(|t| t.borrow().len());
         sim.loop_label_depth = 0;
+        sim.loop_outer_ends = Rc::new(Vec::new());
         sim.lift_structured_loop(body);
         // A speculative run's observations are not facts about the body.
         STORED_TYPES.with(|t| t.borrow_mut().truncate(stored_mark));
@@ -12085,6 +12093,7 @@ impl<'a> LiftContext<'a> {
                         c.loop_carried_locals = carried.clone();
                         c.loop_depth += 1;
                         c.loop_label_depth = 0;
+                        c.loop_outer_ends = Rc::new(loop_outer_ends(body));
                         c.relay_index = relay_index;
                         c
                     });
@@ -15631,6 +15640,20 @@ impl<'a> LiftContext<'a> {
         }
     }
 
+    /// The statement for a branch `d` labels out from a loop body position
+    /// (past the loop's own label): a `break`, or `panic!()` when the label
+    /// it reaches traps (issue #80: fxdao-oracle `set_records`' decode and
+    /// bounds traps inside its per-asset loop read as normal loop exits).
+    fn loop_exit_stmt(&self, d: u32) -> SorobanStmt {
+        let past = d - self.loop_label_depth - 1;
+        if self.loop_outer_ends.get(past as usize) == Some(&LabelEnd::Traps) {
+            cov_mark::hit!(loop_exit_to_trap_label);
+            SorobanStmt::Expr(SorobanExpr::Panic)
+        } else {
+            SorobanStmt::Break
+        }
+    }
+
     /// Lift structured blocks inside a loop, converting branch instructions
     /// to break/continue statements.
     fn lift_structured_loop(&mut self, blocks: &[super::structurize::StructuredBlock]) {
@@ -15650,9 +15673,10 @@ impl<'a> LiftContext<'a> {
                             }
                             self.stmts.push(SorobanStmt::Continue);
                         }
-                        // Past the loop's label = break out of it.
+                        // Past the loop's label = break out of it, or a trap
+                        // when the label leads to one.
                         WasmInstr::Br(d) if *d > at => {
-                            self.stmts.push(SorobanStmt::Break);
+                            self.stmts.push(self.loop_exit_stmt(*d));
                         }
                         // To this `if` arm's own end: control goes on after
                         // the `if`, as if the arm fell through; whatever
@@ -15732,9 +15756,10 @@ impl<'a> LiftContext<'a> {
                                 self.registry,
                                 Some(&self.frame_slots.borrow()),
                             );
+                            let exit = self.loop_exit_stmt(*d);
                             self.stmts.push(SorobanStmt::If {
-                                condition,
-                                then_body: vec![SorobanStmt::Break],
+                                condition: loop_trap_exit_condition(condition, &exit),
+                                then_body: vec![exit],
                                 else_body: Vec::new(),
                             });
                         }
@@ -15753,7 +15778,7 @@ impl<'a> LiftContext<'a> {
                                 else_body: Vec::new(),
                             });
                         }
-                        WasmInstr::BrIf(_) => {
+                        WasmInstr::BrIf(d) => {
                             // br_if N>0 = conditional break
                             let cond_val = self.stack.pop().unwrap_or(StackVal::Unknown);
                             let condition = stack_val_to_expr(
@@ -15762,9 +15787,14 @@ impl<'a> LiftContext<'a> {
                                 self.registry,
                                 Some(&self.frame_slots.borrow()),
                             );
+                            let exit = if *d > at {
+                                self.loop_exit_stmt(*d)
+                            } else {
+                                SorobanStmt::Break
+                            };
                             self.stmts.push(SorobanStmt::If {
-                                condition,
-                                then_body: vec![SorobanStmt::Break],
+                                condition: loop_trap_exit_condition(condition, &exit),
+                                then_body: vec![exit],
                                 else_body: Vec::new(),
                             });
                         }
@@ -15950,6 +15980,7 @@ impl<'a> LiftContext<'a> {
                         let mut c = Box::new(this.child_context());
                         c.loop_depth += 1;
                         c.loop_label_depth = 0;
+                        c.loop_outer_ends = Rc::new(loop_outer_ends(body));
                         c
                     });
                     let mut inner_stmts = inner_ctx.stmts;
@@ -17161,6 +17192,7 @@ fn lift_function_body_once(
             let (mut t, mut g) = (t.borrow_mut(), g.borrow_mut());
             t.clear();
             g.clear();
+            LOOP_OUTER_ENDS.with(|m| m.borrow_mut().clear());
             // The function's own label: a branch to it returns.
             arm_trap_labels(&structured, &mut vec![LabelEnd::Returns], &mut t, &mut g);
             arm_trap_labels(&unrewritten, &mut vec![LabelEnd::Returns], &mut t, &mut g);
@@ -20791,8 +20823,94 @@ fn niche_proof_arms(
     }
 }
 
+/// The condition of a loop exit to a trap: a literal-only one is a hole.
+/// The body is lifted once, so a condition that folded to a constant read
+/// a value at its entry, or one a lost join left (band `relay`: its decode
+/// error flag read `false == 0`, and the panic took the whole loop body
+/// with it).
+fn loop_trap_exit_condition(condition: SorobanExpr, exit: &SorobanStmt) -> SorobanExpr {
+    fn literal_only(e: &SorobanExpr) -> bool {
+        use SorobanExpr as E;
+        match e {
+            E::BoolLiteral(_)
+            | E::U32Literal(_)
+            | E::I32Literal(_)
+            | E::U64Literal(_)
+            | E::I64Literal(_)
+            | E::U128Literal(_)
+            | E::I128Literal(_) => true,
+            E::Not(a) => literal_only(a),
+            E::Add(a, b)
+            | E::Sub(a, b)
+            | E::Mul(a, b)
+            | E::Eq(a, b)
+            | E::Ne(a, b)
+            | E::Lt(a, b)
+            | E::Le(a, b)
+            | E::Gt(a, b)
+            | E::Ge(a, b)
+            | E::And(a, b)
+            | E::Or(a, b) => literal_only(a) && literal_only(b),
+            _ => false,
+        }
+    }
+    if matches!(exit, SorobanStmt::Expr(SorobanExpr::Panic)) && literal_only(&condition) {
+        cov_mark::hit!(loop_trap_exit_literal_condition_holed);
+        SorobanExpr::UnknownVal
+    } else {
+        condition
+    }
+}
+
+/// Does a branch in a loop nested in `seq` (code `depth` labels inside the
+/// body of a loop whose enclosing labels lead to `ends`) leave that loop as
+/// well, for a label that does not trap?
+fn leaves_with_inner_loop(
+    seq: &[super::structurize::StructuredBlock],
+    depth: u32,
+    in_inner: bool,
+    ends: &[LabelEnd],
+) -> bool {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    let leaves = |k: u32| k > depth && ends.get((k - depth - 1) as usize) != Some(&LabelEnd::Traps);
+    seq.iter().any(|b| match b {
+        SB::Instruction(WI::Br(k) | WI::BrIf(k)) => in_inner && leaves(*k),
+        SB::Instruction(WI::BrTable { targets, default }) => {
+            in_inner
+                && targets
+                    .iter()
+                    .chain(std::iter::once(default))
+                    .any(|k| leaves(*k))
+        }
+        SB::Block { body, .. } => leaves_with_inner_loop(body, depth + 1, in_inner, ends),
+        SB::Loop { body, .. } => leaves_with_inner_loop(body, depth + 1, true, ends),
+        SB::IfElse {
+            then_body,
+            else_body,
+            ..
+        } => {
+            leaves_with_inner_loop(then_body, depth + 1, in_inner, ends)
+                || leaves_with_inner_loop(else_body, depth + 1, in_inner, ends)
+        }
+        _ => false,
+    })
+}
+
+/// What a branch to each label around the loop whose body is `body` leads
+/// to, the innermost first ([`LOOP_OUTER_ENDS`]); empty when the loop is
+/// not in the function's own tree (a copy, an inlined helper).
+fn loop_outer_ends(body: &[super::structurize::StructuredBlock]) -> Vec<LabelEnd> {
+    LOOP_OUTER_ENDS.with(|m| {
+        m.borrow()
+            .get(&(body.as_ptr() as usize))
+            .cloned()
+            .unwrap_or_default()
+    })
+}
+
 /// What a branch to a label leads to.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum LabelEnd {
     /// A trap, which reverts whatever ran on the way.
     Traps,
@@ -20868,6 +20986,18 @@ fn arm_trap_labels(
                 enclosing.pop();
             }
             SB::Loop { body, .. } => {
+                let ends: Vec<LabelEnd> = enclosing.iter().rev().copied().collect();
+                // A loop a nested loop leaves along with it, for code that
+                // runs on, has that exit lifted as a `break` of the inner
+                // loop only. Its own exits to traps then stay `break`s: as
+                // `panic!()`s they would leave it with no exit at all, and
+                // the code after it would be lost (blend-backstop
+                // `distribute`).
+                if !body.is_empty() && !leaves_with_inner_loop(body, 0, false, &ends) {
+                    LOOP_OUTER_ENDS.with(|m| m.borrow_mut().insert(body.as_ptr() as usize, ends));
+                } else if !body.is_empty() {
+                    cov_mark::hit!(loop_left_by_inner_loop_keeps_breaks);
+                }
                 enclosing.push(LabelEnd::Runs);
                 arm_trap_labels(body, enclosing, out, guards);
                 enclosing.pop();
@@ -21859,6 +21989,10 @@ thread_local! {
     /// the arm: whether a branch to each label around it, the `if`'s own
     /// first, runs nothing that lasts (see [`arm_trap_labels`]).
     static ARM_TRAP_LABELS: RefCell<HashMap<usize, Vec<bool>>> = RefCell::new(HashMap::new());
+    /// For each `loop` of the function being lifted, by the address of its
+    /// body: what a branch to each label around it leads to, the innermost
+    /// first (see [`arm_trap_labels`]).
+    static LOOP_OUTER_ENDS: RefCell<HashMap<usize, Vec<LabelEnd>>> = RefCell::new(HashMap::new());
     /// The `br_if`s, by address, that leave an `if` arm ending in `return`
     /// for a label that traps (see [`arm_trap_labels`]), each with the
     /// address of the call before it when it has the shape of a failed

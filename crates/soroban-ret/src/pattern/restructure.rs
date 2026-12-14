@@ -936,20 +936,41 @@ pub fn rewrite_loop_block(
     outer.push(Outer::Jump(arm_depth));
     outer.extend((0..arm_depth).map(|_| Outer::Refuse));
     let tree = rewrite_region(body, &outer)?;
-    // The loop lifter takes the tree's `if`s and instructions; a loop kept
-    // whole in it is lifted only by the function-level lifter.
-    fn flat(seq: &[StructuredBlock]) -> bool {
-        seq.iter().all(|b| match b {
+    // The loop lifter takes the tree's `if`s and instructions, and a
+    // `block { loop }` the build kept whole (`single_exit_loop`). The
+    // function-level lifter lifts that one, and knows nothing of the tree's
+    // labels: it is exact there only when no branch leaves it, which the
+    // retargeting gives (issue #80: fxdao-oracle `set_records`, whose
+    // per-asset block holds the SDK's `[Val; N]` fill loop, lost its loop
+    // exit and its `continue`, so the loop rendered as one pass). Its
+    // `EXACT_LOOP` mark becomes a plain `block`: a marked one reaching the
+    // loop lifter re-lifts the whole function without join regions.
+    fn flat(seq: &mut [StructuredBlock]) -> bool {
+        seq.iter_mut().all(|b| match b {
             StructuredBlock::Instruction(_) | StructuredBlock::SafetyNetUnreachable => true,
             StructuredBlock::IfElse {
                 then_body,
                 else_body,
                 ..
             } => flat(then_body) && flat(else_body),
+            StructuredBlock::Block { block_type, body }
+                if is_exact_loop(block_type)
+                    && matches!(body.as_slice(), [StructuredBlock::Loop { .. }]) =>
+            {
+                let mut out = Vec::new();
+                loop_escapes(body, 0, &mut out);
+                let closed = out.is_empty();
+                if closed {
+                    cov_mark::hit!(loop_block_kept_loop_is_closed);
+                    *block_type = BlockType::Empty;
+                }
+                closed
+            }
             StructuredBlock::Block { .. } | StructuredBlock::Loop { .. } => false,
         })
     }
-    if flat(&tree) {
+    let mut tree = tree;
+    if flat(&mut tree) {
         Ok(tree)
     } else {
         Err(Refusal::EscapingLoop)
@@ -2461,5 +2482,74 @@ mod tests {
         let body = loop_block_body(&code);
         assert!(block_continues_loop(&body, 0));
         assert!(rewrite_loop_block(&body, 0).is_err());
+    }
+
+    /// A loop that leaves only to the end of the block around it (the
+    /// SDK's `[Val; N]` fill loop) is kept whole in the tree as a plain
+    /// `block { loop }`: no branch leaves it, so the function-level lifter
+    /// lifts it exactly wherever it stands (issue #80: fxdao-oracle
+    /// `set_records`).
+    #[test]
+    fn a_block_holding_a_closed_loop_is_rewritten_for_the_loop_lifter() {
+        cov_mark::check!(loop_block_kept_loop_is_closed);
+        let lp = || Loop {
+            block_type: BlockType::Empty,
+        };
+        let code = [
+            lp(),
+            blk(),
+            blk(),
+            lp(),
+            LocalGet(0),
+            BrIf(1),
+            Call(7),
+            Br(0),
+            End,
+            End,
+            LocalGet(1),
+            BrIf(0),
+            Call(9),
+            Br(1),
+            End,
+            End,
+        ];
+        let body = loop_block_body(&code);
+        assert!(block_continues_loop(&body, 0));
+        let tree = rewrite_loop_block(&body, 0).expect("rewritten");
+        fn kept(seq: &[StructuredBlock]) -> bool {
+            seq.iter().any(|b| match b {
+                StructuredBlock::Block { block_type, body } => {
+                    matches!(block_type, BlockType::Empty)
+                        && matches!(body.as_slice(), [StructuredBlock::Loop { .. }])
+                }
+                StructuredBlock::IfElse {
+                    then_body,
+                    else_body,
+                    ..
+                } => kept(then_body) || kept(else_body),
+                _ => false,
+            })
+        }
+        assert!(kept(&tree), "{tree:#?}");
+        let mut out = Vec::new();
+        loop_escapes(&tree_loops(&tree), 0, &mut out);
+        assert!(out.is_empty(), "{tree:#?}");
+        fn tree_loops(seq: &[StructuredBlock]) -> Vec<StructuredBlock> {
+            seq.iter()
+                .flat_map(|b| match b {
+                    StructuredBlock::Block { .. } => vec![b.clone()],
+                    StructuredBlock::IfElse {
+                        then_body,
+                        else_body,
+                        ..
+                    } => {
+                        let mut v = tree_loops(then_body);
+                        v.extend(tree_loops(else_body));
+                        v
+                    }
+                    _ => vec![],
+                })
+                .collect()
+        }
     }
 }

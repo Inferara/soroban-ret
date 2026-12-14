@@ -3703,7 +3703,29 @@ fn invert_guard_clauses_nested(stmt: SorobanStmt) -> SorobanStmt {
 fn remove_val_tag_guards(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
     stmts
         .into_iter()
-        .filter_map(|stmt| match stmt {
+        .flat_map(|stmt| match stmt {
+            // The same trap with the rest of the code in its `else`: `if c {
+            // panic!() } else { rest }` is `rest` once the trap goes (issue
+            // #80: a loop's decode trap, `panic!()` where it read `break`).
+            SorobanStmt::If {
+                condition,
+                then_body,
+                else_body,
+            } if !else_body.is_empty()
+                && is_val_tag_guard_condition(&condition)
+                && is_panic_body(&then_body) =>
+            {
+                remove_val_tag_guards(else_body)
+            }
+            other => remove_val_tag_guard(other).into_iter().collect(),
+        })
+        .collect()
+}
+
+/// [`remove_val_tag_guards`] for one statement without an `else`.
+fn remove_val_tag_guard(stmt: SorobanStmt) -> Option<SorobanStmt> {
+    {
+        match stmt {
             SorobanStmt::If {
                 condition,
                 then_body,
@@ -3755,8 +3777,8 @@ fn remove_val_tag_guards(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
                 None
             }
             other => Some(remove_val_tag_guards_nested(other)),
-        })
-        .collect()
+        }
+    }
 }
 
 /// True when `expr` is an (optionally negated) equality/inequality comparison
@@ -11693,6 +11715,23 @@ mod tests {
         };
         let out = remove_val_tag_guards(vec![guard, ret(param("v"))]);
         assert_eq!(out.len(), 1, "guard not removed: {out:?}");
+        assert!(matches!(&out[0], SorobanStmt::Return(Some(SorobanExpr::Param(n))) if n == "v"));
+    }
+
+    #[test]
+    fn val_tag_guard_with_the_rest_in_its_else_keeps_the_rest() {
+        // `if v.get_tag() != Tag::MapObject { panic!() } else { return v; }`:
+        // the trap goes, the `else` stays in its place.
+        let guard = SorobanStmt::If {
+            condition: SorobanExpr::Ne(
+                Box::new(SorobanExpr::ValTag(Box::new(param("v")))),
+                Box::new(SorobanExpr::ValTagName("MapObject".to_string())),
+            ),
+            then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+            else_body: vec![ret(param("v"))],
+        };
+        let out = remove_val_tag_guards(vec![guard]);
+        assert_eq!(out.len(), 1, "{out:?}");
         assert!(matches!(&out[0], SorobanStmt::Return(Some(SorobanExpr::Param(n))) if n == "v"));
     }
 
