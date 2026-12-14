@@ -811,6 +811,18 @@ use std::process::Command;
 /// → 193 (issue #66: blend's pools read the backstop's `pool_data` as a
 /// placeholder struct, `invoke_contract::<PoolDataResult>`, −2). Each pool
 /// 9 → 8: the untyped call's lost decode checks are gone.
+/// → 194 (issue #66: a keyed 128-bit read that fails with a contract error
+/// is the read, +1). aqua-amm 36 → 33: three reads gain their `u128` type
+/// and a balance no longer compares a stale `Val` to `1`, but
+/// `init_standard_pool` now shows its tuple is `(u128, Address)` where
+/// `(BytesN<32>, Address)` is declared (wrong on main, inferred silently).
+/// aqua-rewards 40 → 44: `get_tokens` and `deposit` no longer return an
+/// `Address` read as their lost value (−2); `swap_strict_receive` compares
+/// its now-known reserve to two locals the walk reads as `in_idx` /
+/// `out_idx`, +6. Those locals are reloaded from slots a `u128` mul-div
+/// helper (func 312) writes and the walk does not, so the loads see the
+/// parameters spilled there earlier: a pre-existing wrong operand the
+/// unknown reserve hid. Equivalence unchanged.
 ///
 /// 195 → 194 (issue #80): band's per-symbol `Result` getter is lifted per
 /// path; the loop's test is its `Ok` tag, not a misread `symbol_rates`
@@ -836,7 +848,9 @@ use std::process::Command;
 /// Unchanged at 188 with main's `PoolDataResult` (above): each blend pool
 /// keeps the same 14 errors with it or without it here, so main's −2 is
 /// not in this branch's count.
-const ERROR_CEILING: u32 = 188;
+///
+/// 188 → 189: main's keyed `u128` read (+1, above) on top.
+const ERROR_CEILING: u32 = 189;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
