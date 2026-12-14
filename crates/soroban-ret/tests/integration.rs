@@ -660,7 +660,10 @@ fn test_decompile_errors() {
 
 #[test]
 fn test_decompile_events() {
-    cov_mark::check!(lost_muxed_id_is_a_hole);
+    // The muxed id's `Option` tag is `None` on the fall-through and the id's
+    // on the `br` path, so the lift leaves it unknown (issue #80) before the
+    // `lost_muxed_id_is_a_hole` pass would turn the constant into a hole.
+    cov_mark::check!(block_exit_local_differs);
     let wasm = include_bytes!("../../../tests/fixtures/test_events.wasm");
     let source = decompile(wasm).expect("decompilation failed");
     // Event struct + field order matters: `from` and `to` are topics; `amount`
@@ -1416,7 +1419,13 @@ fn test_decompile_bls() {
     // Regression guard for #19 defect 2: the proof.fp2 struct-field argument must
     // be recovered (not a raw linear-memory load). Fixed by the Stage 4b4
     // struct-field re-attribution pass (pipeline.rs).
-    assert_in_fn(&source, "fn dummy_verify", &["map_fp2_to_g2(&proof.fp2)"]);
+    // The inlined helper binds the field to a local of its own (issue #66:
+    // a helper's bindings are its own, not the caller's slots).
+    assert_in_fn(
+        &source,
+        "fn dummy_verify",
+        &["let fp2 = proof.fp2;", "map_fp2_to_g2(&fp2)"],
+    );
     // Negative: no decompiler artifacts.
     assert!(!source.contains("todo!("), "unexpected todo! artifact");
     assert!(
@@ -1789,6 +1798,32 @@ fn aquarius_decompiles_without_panicking() {
         src.contains("fn estimate_swap"),
         "estimate_swap should be emitted"
     );
+}
+
+// An inlined helper's bindings are named after its own WASM locals, and the
+// caller's locals have the same indices. Spliced as they were, aqua's
+// `apply_upgrade` read its deadline as `if has(&vp) { vp = get(&vp).unwrap() }`:
+// the key and the value read under it were one variable. Each helper binding
+// now gets its own id, so no read stores its value into its own key.
+#[test]
+fn aquarius_reads_never_overwrite_their_own_key() {
+    let wasm = include_bytes!("../../../tests/fixtures/aquarius.wasm");
+    let src = decompile(wasm).expect("aquarius.wasm should decompile");
+    for line in src.lines() {
+        let line = line.trim();
+        let Some((lhs, rhs)) = line.split_once(" = env.storage()") else {
+            continue;
+        };
+        let Some(key) = rhs
+            .split_once(".get(&")
+            .and_then(|(_, k)| k.split_once(')'))
+            .map(|(k, _)| k)
+        else {
+            continue;
+        };
+        let lhs = lhs.trim_start_matches("let ").trim_start_matches("mut ");
+        assert_ne!(lhs, key, "a read overwrites its own key: `{line}`");
+    }
 }
 
 // Layer B (issue #12): the token-sort validation guard inlined into
@@ -2519,7 +2554,9 @@ fn a_loop_index_read_at_its_entry_value_is_a_hole() {
         !src.contains("symbol_rates.get(0)") && !src.contains("symbol_rates.get_unchecked(0)"),
         "a loop index read as its entry value:\n{src}"
     );
-    assert!(src.contains("symbol_rates.get_unchecked(todo!(\"unknown value\"))"));
+    // The loop's test is the per-symbol getter's `Ok` tag (issue #80), not a
+    // field of a `symbol_rates` element read at an unknown index.
+    assert!(!src.contains("symbol_rates.get_unchecked("));
 }
 
 /// Issue #73: a union variant whose payload is a tuple is built from the
@@ -2652,7 +2689,7 @@ fn a_guarded_helper_return_before_its_trap_is_its_value() {
         &[
             "extend_ttl(&DataKey::TotalShares",
             "panic_with_error!(&env, Error::ErrMathApprox);",
-            ".set(&DataKey::AllRecordData, &vp_2);",
+            ".set(&DataKey::AllRecordData, &vp_",
             "&DataKeyToken::Balance(user.clone()),",
             "+ pool_amount_out),",
             "panic_with_error!(&env, Error::ErrFreezeOnlyWithdrawals);",
@@ -3501,13 +3538,13 @@ fn each_value_of_a_reused_slot_gets_its_own_name() {
     let domains = source(include_bytes!(
         "../../../benchmark-data/mainnet/soroban-domains-CATRNPHY.wasm"
     ));
-    // 10 on main. The one that is left is the merge the guard protects: the
-    // block writes the slot and then reads it again through the shadow
-    // (`node = vp.col_asset` after `vp = vp.adm`), and that read is right where
-    // the home binding's would not be.
+    // 10 on main. The last one (`node = vp.col_asset` after `vp = vp.adm`)
+    // was an inlined getter's binding sharing the caller's slot name; helper
+    // bindings are namespaced now (issue #66), so `CoreData` is read into a
+    // `core_data` of its own and its fields are read off that.
     assert_eq!(
         self_field_assigns(&domains),
-        1,
+        0,
         "soroban-domains: 10 on main"
     );
     // `init`: the key, the struct read under it, and the admin field of that
@@ -3610,6 +3647,38 @@ fn try_invoke_result_mapping_is_a_hole_not_an_unwrap() {
         src.matches("todo!(\"unknown value\")").count(),
         2 + 3 * 2,
         "{src}"
+    );
+}
+
+/// A `Result` getter whose value block a `br` leaves from a nested block is
+/// lifted path by path (issue #80). band's per-symbol `RefDatum` read
+/// returns a constant rate for `USD` by branching out of two blocks; walked
+/// in order, that branch vanished and every stored record read as a panic
+/// (`get(..).unwrap(); panic!();`), its `Ok` tag lost. The missing-record
+/// path is now its own arm and the tag a joined flag the caller tests.
+#[test]
+fn a_result_getter_left_from_a_nested_block_keeps_its_paths() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/band-protocol-CCQXWMZV.wasm");
+    let src = decompile(wasm).expect("decompile band");
+    let flat: String = src.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        !flat.contains("RefData(symbols_elem)) .unwrap(); panic!();"),
+        "a stored record no longer always panics:\n{src}"
+    );
+    assert!(
+        flat.contains(".has(&DataKey::RefData(symbols_elem)) {"),
+        "the missing-record path is its own arm:\n{src}"
+    );
+    let oracle = include_bytes!("../../../benchmark-data/mainnet/unknown-oracle-CAWGFKEL.wasm");
+    let src = decompile(oracle).expect("decompile unknown-oracle");
+    let init = src
+        .split("pub fn initialize(")
+        .nth(1)
+        .and_then(|r| r.split("pub fn ").next())
+        .expect("initialize");
+    assert!(
+        init.contains(" != 0 {") && !init.contains("if todo!()"),
+        "initialize tests the admin getter's joined tag against zero:\n{init}"
     );
 }
 
@@ -3734,13 +3803,18 @@ fn status_helper_caller_keeps_its_write_behind_a_hole() {
             .map_or(flat.len(), |e| start + 1 + e);
         flat[start..end].to_string()
     };
-    for f in ["set_admin", "initialize"] {
-        let b = body(f);
-        assert!(
-            b.contains("if todo!(\"unknown value\") { env.storage() .instance() .set(&symbol_short!(\"Admin\"), &Admin("),
-            "{f}: the admin write is kept, behind the unrecovered status:\n{b}"
-        );
-    }
+    let b = body("set_admin");
+    assert!(
+        b.contains("if todo!(\"unknown value\") { env.storage() .instance() .set(&symbol_short!(\"Admin\"), &Admin("),
+        "set_admin: the admin write is kept, behind the unrecovered status:\n{b}"
+    );
+    // `initialize` writes when the admin getter returned `Err` (tag 1): the
+    // getter's value block is lifted per path (issue #80), so its tag is known.
+    let b = body("initialize");
+    assert!(
+        b.contains(" != 0 { env.storage() .instance() .set(&symbol_short!(\"Admin\"), &Admin("),
+        "initialize: the admin write is behind the getter's `Err` tag:\n{b}"
+    );
     let set_price = body("set_price");
     assert!(
         set_price.contains(".temporary()") && set_price.contains(".set::<"),
@@ -3834,14 +3908,21 @@ fn test_decompile_soroban_domains_slot_type_conflicts() {
     // cannot type (E0609 on whichever rustc picks). A slot with no value in it
     // needs no name: each read is the hole it is.
     let body = body_of("update_address");
+    // A `var_<n>` binding read for a field (`var_1048582.node`).
+    let var_field_read = |field: &str| {
+        body.match_indices(field).any(|(at, _)| {
+            let before = body[..at].trim_end_matches(|c: char| c.is_ascii_digit() || c == '_');
+            before.ends_with("var") && body[..at].ends_with(|c: char| c.is_ascii_digit())
+        })
+    };
     for field in [".node", ".owner", ".collateral", ".exp_date", ".snapshot"] {
         assert!(
-            !body.contains(&format!("var_3_4{field}")),
+            !var_field_read(field),
             "an all-hole slot must not be read for `{field}`:\n{body}"
         );
     }
     assert!(
-        body.contains("let mut var_3_4 = todo!(\"unknown value\");"),
+        body.contains("let mut var_") && body.contains(" = todo!(\"unknown value\");"),
         "the slot's own binding stays — only its reads collapse:\n{body}"
     );
 }
@@ -5615,6 +5696,67 @@ fn a_helpers_joined_bool_used_as_a_number_is_one_or_zero() {
     assert!(
         flat.contains("(if var_") && flat.contains("{ 1 } else { 0 }) * b"),
         "the helper's flag is read as a number:\n{src}"
+    );
+}
+
+/// Issue #80: blend's positions loader is `block { if has(key) { unpack the
+/// stored maps into out; br 1 } default(out) }`. The walk passed the `br`,
+/// so the default's three `map_new()`s replaced what it loaded, and
+/// `bad_debt` wrote the backstop's positions back as empty maps (and tested
+/// `len() > 0` of a fresh map). A slot the arm and the default write
+/// differently is unknown after the block.
+#[test]
+fn a_loaded_record_is_not_its_default() {
+    cov_mark::check!(slot_exit_arm_differs);
+    let pool = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/blend-fixed-pool-CAJJZSGM.wasm"
+    ))
+    .expect("decompile blend pool");
+    let body = body_after(&pool, "pub fn bad_debt(");
+    assert!(
+        !body.contains("Positions {"),
+        "a fabricated record:\n{body}"
+    );
+    assert!(
+        !body.contains("map.len() > 0"),
+        "a fresh map's length:\n{body}"
+    );
+}
+
+/// Issue #34: fxdao-oracle has a loop that reads a frame slot and later
+/// rewrites it, both at the same address on every pass. From the second pass
+/// on the read sees the loop's own write, so the body is lifted again with
+/// that slot unknown. No value read that way reaches the output today.
+#[test]
+fn a_loop_reading_a_slot_it_rewrites_is_lifted_again() {
+    cov_mark::check!(loop_carried_slot_relifted);
+    decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/fxdao-oracle-CB5OTV4G.wasm"
+    ))
+    .expect("decompile fxdao-oracle");
+}
+
+/// Issue #80: a local a `br` out of a block carries with another value than
+/// the fall-through's constant is unknown after the block. lightecho's
+/// `add_prices` decodes each price's timestamp into a local that the decode
+/// failure path leaves at another value; the walk took the fall-through's
+/// constant (the encoded `134217736`) as the stored `PriceData.timestamp`.
+#[test]
+fn a_local_left_by_a_branch_is_not_the_fall_through_constant() {
+    cov_mark::check!(block_exit_local_differs);
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/lightecho-CDOR3QD2.wasm"
+    ))
+    .expect("decompile lightecho");
+    let body = body_after(&src, "pub fn add_prices(");
+    assert!(
+        !body.contains("timestamp: var_8_2") && !body.contains("timestamp: 134217736"),
+        "one path's constant stored:\n{body}"
+    );
+    // The record's write is kept, its lost value a hole.
+    assert!(
+        squashed(body).contains(".temporary() .set::<"),
+        "the record's write is gone:\n{body}"
     );
 }
 

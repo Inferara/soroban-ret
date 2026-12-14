@@ -7,6 +7,94 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — loop reads of a slot the loop rewrites are lifted again (issue #34)
+
+The lifter lifts a loop body once, against the frame slots as they were
+before the loop, so a read the body makes before writing the same slot
+gave every iteration the pre-loop value. A loop's loads and stores are now
+classified by whether their address is the same on every pass (built only
+from constants, globals and locals the body never writes) and whether a
+store lies on a path that comes back to the loop's header. Where the body
+reads such a slot before a repeating store to it, the body is lifted again
+from the state before the loop with that slot unknown. The re-lift runs in
+31 loops across the mainnet corpus. A guard that reads such a slot keeps
+its condition as a hole rather than being dropped as a stale loop
+condition: band's `env.ledger().timestamp()` call after its ref-data loop
+is now under `if todo!()`, where it had run unconditionally. The same
+holds for a slot a block's exits join to unknown, and one a call the lift
+does not follow overwrites: aqua-rewards' reward-token balance and reserve
+reads in two functions, and the blend pools' ledger timestamp read, are
+now behind the guard that skips them. No other corpus output changes. An earlier version that skipped the classification
+also holed per-iteration buffer reads, such as the SDK's argument
+conversion loops.
+
+### Fixed — a local a branch leaves with another value is not the fall-through's constant (issue #80)
+
+The lifter walks a plain `block` as straight-line code and passes each `br`
+out of it, so after the block every local holds the value the fall-through
+path left. Where that is a constant and a branch out of the block carried
+another value, the constant is one path's: taken as the join it folds every
+later test of the local and stores one path's value. lightecho's
+`add_prices` stored the decode failure path's encoded `134217736` as each
+record's `PriceData.timestamp`; aqua-rewards' `deposit` and
+`estimate_deposit` tested `min_shares >= 0` on an unsigned amount; blend's
+pools published a literal `1` in an event payload. Such a local is now
+unknown after the block (only a constant: a value the walk built is often
+already the join). In fxdao-oracle's `set_records` the asset's decode tag
+is now unknown, and the read keyed by it is no longer rendered: it was
+`get(&AssetsKeys::AssetsData).unwrap()`, a field-less key for the helper's
+`has`-guarded read of the asset's own entry, trapping where the contract
+returns `None`. No other corpus output changes. Hard compile errors
+190 → 188 (aqua-rewards); equivalence unchanged (0 divergences, 2929
+holes).
+
+### Fixed — a record loaded in an early-exit arm is not its default (issue #80)
+
+`block { if c { A; br 1 } R }`: the lifter walks past the `br` and runs `R`
+after `A`, so a frame slot both write held `R`'s value whatever `c` was.
+blend's positions loader is `if has(key) { unpack the stored maps; br 1 }
+default`, so the default's three empty maps replaced what it loaded:
+`bad_debt` wrote the backstop's positions back as `Positions { .. }` of
+fresh maps and tested `len() > 0` of a fresh map. A slot the arm and the
+rest of the block write differently is now unknown after the block. The
+corpus gains holes where it showed defaults (blend's pools, domains'
+partial records, one aqua `swaps_chain` loop whose payload is an error on
+the exit path) and recovers aqua's `get_liquidity` call. Compile-error
+ceiling 193 → 190; equivalence unchanged (0 divergences).
+
+### Fixed — a `Result` getter left from a nested block keeps its paths (issue #80)
+
+A storage getter that writes its `Ok` / `Err` tag from a value block, and
+leaves that block with a `br` out of a nested one, is now rewritten into
+exact per-path arms before it is inlined: the block's value goes through a
+local set on each way out. band's per-symbol `RefDatum` read had rendered
+every stored record as `get(..).unwrap(); panic!();` (the constant `USD`
+path's branch was dropped); it now reads the record under `has`, keeps its
+decode checks as holes, and the caller tests the joined tag. A local written
+only integer flags and tested bare reads `if x != 0` / `if x == 0`.
+
+### Fixed — an inlined helper's variables no longer share names with the caller's (issue #66)
+
+- A helper inlined into its caller names each binding after its own wasm
+  local (`let var_2`), and the caller's locals have the same indices. The two
+  sets of names were spliced together unchanged, so a binding of one could
+  stand for the other. aqua's `apply_upgrade` read its deadline as
+  `if has(&vp) { vp = get(&vp).unwrap() }`, the key and the value read under
+  it one variable; blend-emitter's backstop swap read
+  `new_backstop.new_backstop_token`, a field of a field. Each of the helper's
+  own bindings now gets a fresh id wherever it leaves the helper: its
+  statements, its value, and the caller's stack slots it wrote. A binding the
+  caller passed in keeps its name.
+- Renaming a binding to another `var_N` keeps it a binding reference, so the
+  readers that resolve a binding by its id still find it.
+- A name the helper defines and the caller also passed in stands for both;
+  a read of it after the helper's own definition (a parameter read renders
+  the same as one of the helper's local) is a hole, and the helper's
+  definition takes a fresh name.
+- An instance-storage key `Variant(<hole>)` is no longer rewritten to the
+  union's payload-free variant: band's `DataKey::Relayer(<hole>)` had become
+  a write to `DataKey::Admin`.
+
 ### Fixed — a value block a branch leaves with another value is not its fall-through (issue #80)
 
 - The walk passes a `br` out of a `block (result ..)` as if not taken, so

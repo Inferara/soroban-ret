@@ -832,7 +832,50 @@ use std::process::Command;
 /// it can write unknown, −11). aqua-rewards is the only contract whose output
 /// changes: a value matched over literals a slot held before the call — and
 /// the receivers read from it — are holes now.
-const ERROR_CEILING: u32 = 180;
+///
+/// 195 → 194 (issue #80): band's per-symbol `Result` getter is lifted per
+/// path; the loop's test is its `Ok` tag, not a misread `symbol_rates`
+/// element field.
+///
+/// 194 → 193 (issue #66): an inlined helper's own bindings no longer share
+/// the caller's slot names, and a name both share is a hole once the helper
+/// defines it. The shared names had merged unrelated values (aqua-amm's
+/// `if has(&vp) { vp = get(&vp) }`, domains' `SubRecord(core_data.adm)`):
+/// aqua-rewards −8, domains −7, band −2, blend-emitter −1. aqua-amm +5 are
+/// pre-existing `todo!() == <constant>` comparisons (E0277, `!` falls back
+/// to `()`) rustc reported only once the collisions' `Vec<Symbol>`
+/// mismatches were gone; the two blend pools +6 each are in-place
+/// mutations chained as values (`vec.push_back(..).first_index_of(..)`,
+/// E0599 on `()`), holes before only because the receiver's name was taken.
+///
+/// 190 → 188 (issue #80): a local a `br` out of a block leaves with another
+/// value is unknown after it, not the fall-through's constant.
+/// aqua-rewards −2: `deposit`'s two `min_shares` guards tested a value
+/// joined from a constant arm and a `u128 >= 0` arm (E0308); they are
+/// holes now.
+///
+/// Unchanged at 188 with main's `PoolDataResult` (above): each blend pool
+/// keeps the same 14 errors with it or without it here, so main's −2 is
+/// not in this branch's count.
+///
+/// 188 → 190: main's keyed `u128` read (above) on top: aqua-amm −3,
+/// aqua-rewards +5. Of those, +4 are main's own; the fifth is `deposit`'s
+/// `reward_gauges_map`, the `Map<_, _>` ambiguity (E0283) the other eight
+/// reward functions already have. rustc reports it once `deposit`'s
+/// return-type error (an `Address` returned as its lost value) is gone,
+/// as it holds ambiguity errors back in a function with other errors.
+///
+/// 190 → 189: main's field-read and shadowed-copy fixes (above) on top:
+/// lightecho 6 → 5. Band is unchanged at 4: this branch's per-path
+/// `Result` getter had already removed the two errors main's field-read
+/// hole removes.
+///
+/// Unchanged at 189 with main's opaque-call frame writes (above): every
+/// contract keeps the count it has here without them, so main's −11 is
+/// not in this branch's count. Against main this branch is aqua-amm +5,
+/// aqua-rewards +2, each blend pool +6, band −1, blend-emitter −1 and
+/// soroban-domains −8, the same as before the merge.
+const ERROR_CEILING: u32 = 189;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

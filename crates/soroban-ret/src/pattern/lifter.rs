@@ -851,6 +851,10 @@ struct LiftContext<'a> {
     /// Set for the instruction right after a `call` when the stack is as the
     /// call left it: the top value is that call's result, not an equal one.
     top_is_last_call: bool,
+    /// The instruction being lifted, by address (issue #34): read and write
+    /// log entries carry it so a loop can tell which body instruction made
+    /// them.
+    cur_instr: usize,
     /// The static frame slot the instruction just lifted read with an
     /// `i64.load`, taken into `prev_wide_load` before the next one.
     wide_load_mark: Option<(u32, i32)>,
@@ -1033,8 +1037,9 @@ enum RawSide {
     Right,
 }
 
-/// `(slot key, write-log length at read time)` — see `slot_read_log`.
-type SlotReadLog = Vec<((u32, i32), usize)>;
+/// `(slot key, write-log length at read time, load instruction by address)`
+/// — see `slot_read_log`.
+type SlotReadLog = Vec<((u32, i32), usize, usize)>;
 
 /// A caller frame slot a call may store to, and what it held before.
 type StoreCheck = ((u32, i32), Option<StackVal>);
@@ -1060,6 +1065,7 @@ impl<'a> LiftContext<'a> {
             memory_stores: Vec::new(),
             call_mark: None,
             top_is_last_call: false,
+            cur_instr: 0,
             wide_load_mark: None,
             prev_wide_load: None,
             guard_holed_locals: Rc::new(RefCell::new(HashSet::new())),
@@ -1114,6 +1120,7 @@ impl<'a> LiftContext<'a> {
             memory_stores: self.memory_stores.clone(),
             call_mark: None,
             top_is_last_call: false,
+            cur_instr: 0,
             wide_load_mark: None,
             prev_wide_load: None,
             guard_holed_locals: Rc::clone(&self.guard_holed_locals),
@@ -2076,6 +2083,7 @@ impl<'a> LiftContext<'a> {
                 new: value.clone(),
                 width,
                 depth: self.inline_depth,
+                at: self.cur_instr,
             });
             // After this store the slot holds a value this path produced
             // itself, so any join taint is lifted.
@@ -2177,6 +2185,114 @@ impl<'a> LiftContext<'a> {
             .collect()
     }
 
+    /// The frame slots a loop body read before it wrote them (issue #34):
+    /// the read one of `loads` and the write one of `stores`, both at an
+    /// address that is the same on every iteration, the write one after
+    /// which the loop can repeat. From the second iteration on, that read
+    /// sees the body's own write, not the
+    /// value the slot held before the loop. `pre_rpos` and `pre_wpos` are the
+    /// read and write logs' lengths before the body was lifted.
+    #[inline(never)]
+    fn loop_carried_stale_slots(
+        &self,
+        classes: &LoopAccessClasses,
+        pre_rpos: usize,
+        pre_wpos: usize,
+    ) -> Vec<(u32, i32)> {
+        let reads = self.slot_read_log.borrow();
+        let log = self.slot_write_log.borrow();
+        let mut out: Vec<(u32, i32)> = Vec::new();
+        // An instruction lifted from a copy of the body is not classified:
+        // taken as both, so its read is lifted again rather than kept.
+        let load = |at: usize| at == UNCLASSIFIED_AT || classes.loads.contains(&at);
+        let store = |at: usize| at == UNCLASSIFIED_AT || classes.stores.contains(&at);
+        for (key, wpos, at) in reads.iter().skip(pre_rpos) {
+            if *wpos < pre_wpos || !load(*at) || out.contains(key) {
+                continue;
+            }
+            // A write earlier in the body that runs on every path to the
+            // read gives it this iteration's value: an argument buffer
+            // filled and then read on each pass. One that may not run (in
+            // an `if` arm, after a branch past it) leaves the read the
+            // previous pass's value on the other path (PR #198 review).
+            let mut before = log[pre_wpos..*wpos].iter();
+            if before.any(|w| {
+                w.key == *key && w.depth == self.inline_depth && classes.dominating.contains(&w.at)
+            }) {
+                continue;
+            }
+            if log[*wpos..]
+                .iter()
+                .any(|w| w.key == *key && w.depth == self.inline_depth && store(w.at))
+            {
+                out.push(*key);
+            }
+        }
+        out
+    }
+
+    /// Lift a loop body in `ctx` (issue #34). Where the lift read a frame
+    /// slot the body later writes, at an address that is the same on every
+    /// iteration, the read gave every iteration the value from before the
+    /// loop. The body is then lifted again from the state before it, with
+    /// those slots unknown. Returns the context the body was lifted in,
+    /// boxed: this frame sits on the lift's recursion (PR #198: a context
+    /// held here by value overflowed the macOS test thread's stack).
+    #[inline(never)]
+    fn lift_loop_body_relifting_stale(
+        &mut self,
+        body: &[super::structurize::StructuredBlock],
+        make_ctx: &dyn Fn(&Self) -> Box<LiftContext<'a>>,
+    ) -> Box<LiftContext<'a>> {
+        let module = self.wasm_module;
+        let (loads, mut stores) = loop_invariant_accesses(body, &|f| {
+            let ft = module.get_func_type(f)?;
+            Some((ft.params.len() as u32, ft.results.len() as u32))
+        });
+        if !loads.is_empty() && !stores.is_empty() {
+            let reaching = reaching_loop_back_edge(body);
+            stores.retain(|s| reaching.contains(s));
+        }
+        // A block the lift rewrites is lifted from a copy, whose accesses
+        // are unclassified (see `loop_carried_stale_slots`).
+        let copies = rewrites_loop_blocks(body, 0);
+        // Only a body with both, or with copies, can read a slot it later
+        // rewrites: no copy of the shared state for the rest.
+        let snap = ((!loads.is_empty() && !stores.is_empty()) || copies)
+            .then(|| Box::new(self.snapshot_shared()));
+        let pre_rpos = self.slot_read_log.borrow().len();
+        let pre_wpos = self.slot_write_log.borrow().len();
+        let join_ctr = JOIN_BINDING_CTR.with(|c| c.get());
+        let mut ctx = make_ctx(self);
+        ctx.lift_structured_loop(body);
+        let Some(snap) = snap else {
+            return ctx;
+        };
+        let classes = LoopAccessClasses {
+            loads,
+            stores,
+            dominating: dominating_instructions(body),
+        };
+        let stale = self.loop_carried_stale_slots(&classes, pre_rpos, pre_wpos);
+        if stale.is_empty() {
+            return ctx;
+        }
+        cov_mark::hit!(loop_carried_slot_relifted);
+        if *DBG_LOOPRBW {
+            eprintln!("[LOOPSTALE] {:?} loop={}", stale, self.loop_depth);
+        }
+        drop(ctx);
+        self.restore_shared(*snap);
+        JOIN_BINDING_CTR.with(|c| c.set(join_ctr));
+        GUARD_HOLED_SLOTS.with(|r| r.borrow_mut().extend(stale.iter().copied()));
+        for key in stale {
+            self.frame_slots.borrow_mut().insert(key, StackVal::Unknown);
+        }
+        let mut ctx = make_ctx(self);
+        ctx.lift_structured_loop(body);
+        ctx
+    }
+
     fn taint_loop_variant_slots(&self, pre_wpos: usize) {
         // Census probe: report body reads that a LATER body store overwrites
         // (back-edge use-before-def — the sim gave iteration-1 code the
@@ -2184,7 +2300,7 @@ impl<'a> LiftContext<'a> {
         if *DBG_LOOPRBW {
             let reads = self.slot_read_log.borrow();
             let log = self.slot_write_log.borrow();
-            for (rk, wpos) in reads.iter() {
+            for (rk, wpos, _) in reads.iter() {
                 // Only reads issued during THIS body (write-log position at
                 // read time within the body segment), overwritten afterwards.
                 if *wpos >= pre_wpos
@@ -5033,7 +5149,10 @@ impl<'a> LiftContext<'a> {
                 new: StackVal::Unknown,
                 width,
                 depth: self.inline_depth,
+                // The call's: it is the write.
+                at: self.cur_instr,
             });
+            GUARD_HOLED_SLOTS.with(|r| r.borrow_mut().insert(key));
             self.slot_taints.borrow_mut().remove(&key);
         }
         let mut journal = self.slot_defs.borrow_mut();
@@ -6800,6 +6919,11 @@ impl<'a> LiftContext<'a> {
     fn lift_instruction(&mut self, instr: &crate::wasm::ir::WasmInstr) {
         self.top_is_last_call = self.call_mark.take() == Some(self.stack.len());
         self.prev_wide_load = self.wide_load_mark.take();
+        self.cur_instr = if CLONED_LIFT.with(|c| c.get()) > 0 {
+            UNCLASSIFIED_AT
+        } else {
+            instr as *const _ as usize
+        };
         self.lift_instruction_inner(instr);
         if matches!(
             instr,
@@ -9661,9 +9785,16 @@ impl<'a> LiftContext<'a> {
                             // deliberately NOT poisoned: those resolutions
                             // happen under recognizer control, where adopted
                             // then-arm values are part of audited shapes.
-                            if *DBG_LOOPRBW {
+                            if matches!(v, StackVal::Unknown) && guard_holed_slot((id, slot)) {
+                                self.reads_guard_holed = true;
+                            }
+                            if self.loop_depth > 0 || *DBG_LOOPRBW {
                                 let wpos = self.slot_write_log.borrow().len();
-                                self.slot_read_log.borrow_mut().push(((id, slot), wpos));
+                                self.slot_read_log.borrow_mut().push((
+                                    (id, slot),
+                                    wpos,
+                                    self.cur_instr,
+                                ));
                             }
                             if !matches!(v, StackVal::Unknown)
                                 && let Some(t) = self.slot_taints.borrow().get(&(id, slot))
@@ -9893,6 +10024,7 @@ impl<'a> LiftContext<'a> {
                 if matches!(instr, WasmInstr::BrIf(_)) {
                     self.stack.pop(); // condition
                 }
+                self.note_block_exit(instr);
             }
             WasmInstr::BrTable { .. } => {
                 self.stack.pop();
@@ -10452,6 +10584,200 @@ impl<'a> LiftContext<'a> {
     /// limb is stale (issue #74: liquidity-pool `deposit` read the
     /// total-share count where its share-balance getter writes the user's
     /// balance). It becomes unknown.
+    /// Before each instruction: the stores a call made (see
+    /// [`Self::check_call_stores`]), the frame slots an `if` arm leaving
+    /// its block wrote ([`SlotExitArms`]), and the value blocks a function
+    /// returns the result of ([`register_returned_value_blocks`]): a branch
+    /// out of one records the value it carries, and the first instruction
+    /// after one joins the block's result with them. Out of line: the
+    /// instruction lifter's frame is at the stack limit.
+    /// It runs at every instruction, the deepest included, so it only looks
+    /// the address up; the work is in cold out-of-line calls.
+    #[inline(never)]
+    fn before_instruction(&mut self, instr: &crate::wasm::ir::WasmInstr) {
+        if self.pending_store_check.is_some() {
+            self.check_call_stores();
+        }
+        let addr = instr as *const crate::wasm::ir::WasmInstr as usize;
+        let (branch, close) = SLOT_EXIT_ARMS.with(|r| {
+            let r = r.borrow();
+            (r.branches.contains_key(&addr), r.closes.contains_key(&addr))
+        });
+        if branch || close {
+            self.slot_exit_arms_at(addr);
+        }
+        let value_block = RETURNED_VALUE_BLOCKS.with(|r| {
+            let r = r.borrow();
+            r.closes.contains_key(&addr) || r.branches.contains_key(&addr)
+        });
+        if value_block {
+            self.returned_value_blocks_at(addr);
+        }
+    }
+
+    /// [`Self::before_instruction`]'s value-block part: the join at a
+    /// block's close, then the value a branch out of one carries.
+    #[cold]
+    #[inline(never)]
+    fn returned_value_blocks_at(&mut self, addr: usize) {
+        let close = RETURNED_VALUE_BLOCKS.with(|r| r.borrow().closes.get(&addr).copied());
+        if let Some(key) = close {
+            self.join_returned_value_block(key);
+        }
+        let branch = RETURNED_VALUE_BLOCKS.with(|r| r.borrow().branches.get(&addr).copied());
+        if let Some((key, above)) = branch {
+            // A `br_if`'s condition or a `br_table`'s index is on top.
+            let at = self.stack.len().checked_sub(1 + above);
+            let carried = at
+                .and_then(|a| self.stack.get(a).cloned())
+                .unwrap_or(StackVal::Unknown);
+            RETURNED_VALUE_BLOCKS.with(|r| {
+                let mut r = r.borrow_mut();
+                r.seen.insert(addr);
+                r.exits.entry(key).or_default().push(carried)
+            });
+        }
+    }
+
+    /// What runs before each of `blocks`' instructions, for a run a
+    /// recognizer consumes without lifting them one by one.
+    #[cold]
+    #[inline(never)]
+    fn before_skipped_instructions(&mut self, blocks: &[super::structurize::StructuredBlock]) {
+        for b in blocks {
+            if let super::structurize::StructuredBlock::Instruction(instr) = b {
+                self.before_instruction(instr);
+            }
+        }
+    }
+
+    /// A block registered by [`register_returned_value_blocks`] starts: the
+    /// `return`s emitted so far are not its exits (PR #195 review).
+    #[inline(never)]
+    fn note_value_block_entry(&self, body: &[super::structurize::StructuredBlock]) {
+        let key = body.as_ptr() as usize;
+        if !RETURNED_VALUE_BLOCKS.with(|r| r.borrow().keys.contains(&key)) {
+            return;
+        }
+        let returns = count_returns(&self.stmts);
+        RETURNED_VALUE_BLOCKS.with(|r| r.borrow_mut().returns_before.insert(key, returns));
+    }
+
+    /// The end of a value block registered by
+    /// [`register_returned_value_blocks`], its result on top: where a branch
+    /// out of it carried another value, the result is unknown. So it is
+    /// where the walk did not lift more of its branches than the `return`s
+    /// it emitted: a guard handler that consumes a `br_if` (its value
+    /// unseen) makes that exit a `return` of its own (soroswap factory's
+    /// `fees_enabled`: `return Err(NotInitialized)`, `return Ok(false)`),
+    /// and one that does not has lost the value. Only the `return`s
+    /// emitted while the block was lifted count: one before it is no exit
+    /// of it (PR #195 review); a block the walk did not enter has none.
+    fn join_returned_value_block(&mut self, key: usize) {
+        let returns = RETURNED_VALUE_BLOCKS
+            .with(|r| r.borrow().returns_before.get(&key).copied())
+            .map_or(0, |before| {
+                count_returns(&self.stmts).saturating_sub(before)
+            });
+        let differs = RETURNED_VALUE_BLOCKS.with(|r| {
+            let r = r.borrow();
+            let top = self.stack.last();
+            let unseen = r
+                .branches
+                .iter()
+                .filter(|(addr, (k, _))| *k == key && !r.seen.contains(addr))
+                .count();
+            unseen > returns
+                || r.exits
+                    .get(&key)
+                    .is_some_and(|exits| exits.iter().any(|v| Some(v) != top))
+        });
+        if differs && let Some(top) = self.stack.last_mut() {
+            cov_mark::hit!(value_block_exit_differs);
+            *top = StackVal::Unknown;
+        }
+    }
+
+    /// After the walk of a function body: the value blocks it ends with.
+    fn join_tail_value_blocks(&mut self) {
+        let tails = RETURNED_VALUE_BLOCKS.with(|r| r.borrow().tails.clone());
+        for key in tails {
+            self.join_returned_value_block(key);
+        }
+    }
+
+    /// A [`SlotExitArms`] `br` keeps the frame slots; the instruction after
+    /// its block makes each slot that holds another value now unknown.
+    #[cold]
+    #[inline(never)]
+    fn slot_exit_arms_at(&mut self, addr: usize) {
+        let (branch, close) = SLOT_EXIT_ARMS.with(|r| {
+            let r = r.borrow();
+            (r.branches.get(&addr).copied(), r.closes.get(&addr).cloned())
+        });
+        if let Some(key) = branch {
+            let snap = (
+                self.frame_slots.borrow().clone(),
+                *self.next_frame_id.borrow(),
+            );
+            SLOT_EXIT_ARMS.with(|r| r.borrow_mut().snapshots.entry(key).or_default().push(snap));
+        }
+        let Some(keys) = close else {
+            return;
+        };
+        // Kept, not taken: a block continuing into both arms of an `if`
+        // closes once on each.
+        let snaps: Vec<(SlotMap, u32)> = SLOT_EXIT_ARMS.with(|r| {
+            let r = r.borrow();
+            keys.iter()
+                .filter_map(|k| r.snapshots.get(k))
+                .flatten()
+                .cloned()
+                .collect()
+        });
+        let mut differs: Vec<(u32, i32)> = Vec::new();
+        {
+            let slots = self.frame_slots.borrow();
+            for (snap, fresh_frames) in &snaps {
+                for k in snap.keys().chain(slots.keys()) {
+                    // A loop-carried slot renders a real assignment: its
+                    // binding holds on every path.
+                    if (k.0 >= *fresh_frames && !snap.contains_key(k))
+                        || self.promoted_slots.contains_key(k)
+                        || differs.contains(k)
+                    {
+                        continue;
+                    }
+                    if snap.get(k) != slots.get(k) && slots.get(k) != Some(&StackVal::Unknown) {
+                        differs.push(*k);
+                    }
+                }
+            }
+        }
+        GUARD_HOLED_SLOTS.with(|r| r.borrow_mut().extend(differs.iter().copied()));
+        for k in differs {
+            cov_mark::hit!(slot_exit_arm_differs);
+            // An enclosing `if` joins its arms from the write log: logged,
+            // so that join does not bring back the value just dropped.
+            let width = self
+                .slot_write_log
+                .borrow()
+                .iter()
+                .rev()
+                .find(|w| w.key == k)
+                .map_or(8, |w| w.width);
+            let prev = self.frame_slots.borrow_mut().insert(k, StackVal::Unknown);
+            self.slot_write_log.borrow_mut().push(SlotWrite {
+                key: k,
+                prev,
+                new: StackVal::Unknown,
+                width,
+                depth: self.inline_depth,
+                at: 0,
+            });
+        }
+    }
+
     fn check_call_stores(&mut self) {
         let Some(check) = self.pending_store_check.take() else {
             return;
@@ -10820,9 +11146,9 @@ impl<'a> LiftContext<'a> {
                     if let Some(name) = self.bool_param_read(blocks, i) {
                         cov_mark::hit!(decoded_bool_param_read);
                         // The three instructions are not lifted one by one:
-                        // what runs before each still runs, a value block's
-                        // join closing at the first included (PR #195
-                        // review).
+                        // what runs before each still runs, a block exit's
+                        // or a value block's join closing at the first
+                        // included (PR #193 and #195 reviews).
                         self.before_skipped_instructions(&blocks[i..i + 3]);
                         self.stack.push(StackVal::Param(name));
                         i += 3;
@@ -11454,7 +11780,9 @@ impl<'a> LiftContext<'a> {
                         }
                     } else {
                         // Regular block - transparent pass-through
+                        let key = self.open_block_exits(body);
                         self.lift_structured(body);
+                        self.close_block_exits(key);
                     }
                 }
                 StructuredBlock::Loop { body, block_type } => {
@@ -11739,13 +12067,16 @@ impl<'a> LiftContext<'a> {
                     // #38 substrate — see `taint_loop_variant_slots`).
                     let loop_pre_wpos = self.slot_write_log.borrow().len();
                     let loop_pre_stores = self.memory_stores.len();
-                    let mut loop_ctx = self.child_context();
-                    loop_ctx.loop_entry_locals = Rc::new(self.loop_entry_values(body, &carried));
-                    loop_ctx.loop_carried_locals = carried;
-                    loop_ctx.loop_depth += 1;
-                    loop_ctx.loop_label_depth = 0;
-                    loop_ctx.relay_index = relay_index;
-                    loop_ctx.lift_structured_loop(body);
+                    let entry_locals = Rc::new(self.loop_entry_values(body, &carried));
+                    let loop_ctx = self.lift_loop_body_relifting_stale(body, &|this: &Self| {
+                        let mut c = Box::new(this.child_context());
+                        c.loop_entry_locals = Rc::clone(&entry_locals);
+                        c.loop_carried_locals = carried.clone();
+                        c.loop_depth += 1;
+                        c.loop_label_depth = 0;
+                        c.relay_index = relay_index;
+                        c
+                    });
                     let mut loop_stmts = loop_ctx.stmts;
                     // A wasm `loop` that reaches its end leaves; a Rust
                     // `loop` repeats.
@@ -12332,6 +12663,7 @@ impl<'a> LiftContext<'a> {
                                     new: v.clone(),
                                     width,
                                     depth: self.inline_depth,
+                                    at: 0,
                                 });
                                 slots.insert(*k, v);
                             }
@@ -13283,99 +13615,98 @@ impl<'a> LiftContext<'a> {
         })
     }
 
-    /// Before each instruction: the stores a call made (see
-    /// [`Self::check_call_stores`]), and the value blocks a function returns
-    /// the result of ([`register_returned_value_blocks`]): a branch out of
-    /// one records the value it carries, and the first instruction after
-    /// one joins the block's result with them. Out of line: the instruction
-    /// lifter's frame is at the stack limit.
+    /// Registers the branches in `body` that leave it (`br k` / `br_if k`
+    /// with `k` equal to their nesting depth inside it), keyed by the
+    /// body's address. Returns that key.
     #[inline(never)]
-    fn before_instruction(&mut self, instr: &crate::wasm::ir::WasmInstr) {
-        self.check_call_stores();
-        let addr = instr as *const crate::wasm::ir::WasmInstr as usize;
-        let close = RETURNED_VALUE_BLOCKS.with(|r| r.borrow().closes.get(&addr).copied());
-        if let Some(key) = close {
-            self.join_returned_value_block(key);
-        }
-        let branch = RETURNED_VALUE_BLOCKS.with(|r| r.borrow().branches.get(&addr).copied());
-        if let Some((key, above)) = branch {
-            // A `br_if`'s condition or a `br_table`'s index is on top.
-            let at = self.stack.len().checked_sub(1 + above);
-            let carried = at
-                .and_then(|a| self.stack.get(a).cloned())
-                .unwrap_or(StackVal::Unknown);
-            RETURNED_VALUE_BLOCKS.with(|r| {
-                let mut r = r.borrow_mut();
-                r.seen.insert(addr);
-                r.exits.entry(key).or_default().push(carried)
-            });
-        }
-    }
-
-    /// What runs before each of `blocks`' instructions, for a run a
-    /// recognizer consumes without lifting them one by one.
-    #[cold]
-    #[inline(never)]
-    fn before_skipped_instructions(&mut self, blocks: &[super::structurize::StructuredBlock]) {
-        for b in blocks {
-            if let super::structurize::StructuredBlock::Instruction(instr) = b {
-                self.before_instruction(instr);
+    fn open_block_exits(&self, body: &[super::structurize::StructuredBlock]) -> Vec<usize> {
+        use super::structurize::StructuredBlock as B;
+        use crate::wasm::ir::WasmInstr as W;
+        fn walk(seq: &[B], depth: u32, key: usize, out: &mut HashMap<usize, usize>) {
+            for b in seq {
+                match b {
+                    B::Instruction(i @ (W::Br(k) | W::BrIf(k))) if *k == depth => {
+                        out.insert(i as *const W as usize, key);
+                    }
+                    B::Block { body, .. } | B::Loop { body, .. } => walk(body, depth + 1, key, out),
+                    B::IfElse {
+                        then_body,
+                        else_body,
+                        ..
+                    } => {
+                        walk(then_body, depth + 1, key, out);
+                        walk(else_body, depth + 1, key, out);
+                    }
+                    _ => {}
+                }
             }
         }
-    }
-
-    /// A block registered by [`register_returned_value_blocks`] starts: the
-    /// `return`s emitted so far are not its exits (PR #195 review).
-    #[inline(never)]
-    fn note_value_block_entry(&self, body: &[super::structurize::StructuredBlock]) {
         let key = body.as_ptr() as usize;
-        if !RETURNED_VALUE_BLOCKS.with(|r| r.borrow().keys.contains(&key)) {
-            return;
-        }
-        let returns = count_returns(&self.stmts);
-        RETURNED_VALUE_BLOCKS.with(|r| r.borrow_mut().returns_before.insert(key, returns));
+        let mut mine = HashMap::new();
+        walk(body, 0, key, &mut mine);
+        let addrs: Vec<usize> = mine.keys().copied().collect();
+        BLOCK_EXIT_BRANCHES.with(|m| m.borrow_mut().extend(mine));
+        BLOCK_EXIT_LOCALS.with(|m| m.borrow_mut().remove(&key));
+        let mut out = vec![key];
+        out.extend(addrs);
+        out
     }
 
-    /// The end of a value block registered by
-    /// [`register_returned_value_blocks`], its result on top: where a branch
-    /// out of it carried another value, the result is unknown. So it is
-    /// where the walk did not lift more of its branches than the `return`s
-    /// it emitted: a guard handler that consumes a `br_if` (its value
-    /// unseen) makes that exit a `return` of its own (soroswap factory's
-    /// `fees_enabled`: `return Err(NotInitialized)`, `return Ok(false)`),
-    /// and one that does not has lost the value. Only the `return`s
-    /// emitted while the block was lifted count: one before it is no exit
-    /// of it (PR #195 review); a block the walk did not enter has none.
-    fn join_returned_value_block(&mut self, key: usize) {
-        let returns = RETURNED_VALUE_BLOCKS
-            .with(|r| r.borrow().returns_before.get(&key).copied())
-            .map_or(0, |before| {
-                count_returns(&self.stmts).saturating_sub(before)
+    /// A branch the walk passes without taking: if it leaves a block
+    /// registered by [`Self::open_block_exits`], remember the locals it
+    /// carries there.
+    fn note_block_exit(&self, instr: &crate::wasm::ir::WasmInstr) {
+        let addr = instr as *const crate::wasm::ir::WasmInstr as usize;
+        if let Some(key) = BLOCK_EXIT_BRANCHES.with(|m| m.borrow().get(&addr).copied()) {
+            BLOCK_EXIT_LOCALS.with(|m| {
+                m.borrow_mut()
+                    .entry(key)
+                    .or_default()
+                    .push(self.locals.clone())
             });
-        let differs = RETURNED_VALUE_BLOCKS.with(|r| {
-            let r = r.borrow();
-            let top = self.stack.last();
-            let unseen = r
-                .branches
-                .iter()
-                .filter(|(addr, (k, _))| *k == key && !r.seen.contains(addr))
-                .count();
-            unseen > returns
-                || r.exits
-                    .get(&key)
-                    .is_some_and(|exits| exits.iter().any(|v| Some(v) != top))
-        });
-        if differs && let Some(top) = self.stack.last_mut() {
-            cov_mark::hit!(value_block_exit_differs);
-            *top = StackVal::Unknown;
         }
     }
 
-    /// After the walk of a function body: the value blocks it ends with.
-    fn join_tail_value_blocks(&mut self) {
-        let tails = RETURNED_VALUE_BLOCKS.with(|r| r.borrow().tails.clone());
-        for key in tails {
-            self.join_returned_value_block(key);
+    /// The end of a block registered by [`Self::open_block_exits`]: a local
+    /// the walk reaches the end with as a constant, which a branch out of it
+    /// carried with another value, is unknown. Only a constant: a value the
+    /// walk built is often already the join (a recognizer read
+    /// `get(k).unwrap_or(0)` off the branch that skips the read), but a
+    /// constant is one path's, and taken as the join it folds every test of
+    /// it (blend-backstop's `Option` tag set to `0` on a `br` path and `1`
+    /// on the fall-through, read as always `Some`).
+    #[inline(never)]
+    fn close_block_exits(&mut self, opened: Vec<usize>) {
+        // The block's own branches are forgotten here: addresses are reused
+        // by later bodies, and a stale entry would take another function's
+        // branch for one of these.
+        let Some((&key, branches)) = opened.split_first() else {
+            return;
+        };
+        BLOCK_EXIT_BRANCHES.with(|m| {
+            let mut m = m.borrow_mut();
+            for b in branches {
+                if m.get(b) == Some(&key) {
+                    m.remove(b);
+                }
+            }
+        });
+        let Some(exits) = BLOCK_EXIT_LOCALS.with(|m| m.borrow_mut().remove(&key)) else {
+            return;
+        };
+        for carried in &exits {
+            for (l, v) in carried.iter().enumerate() {
+                if let Some(cur) = self.locals.get_mut(l)
+                    && matches!(cur, StackVal::I32(_) | StackVal::I64(_))
+                    && cur != v
+                {
+                    cov_mark::hit!(block_exit_local_differs);
+                    *cur = StackVal::Unknown;
+                    // Unknown but not stale: a later guard that tests it
+                    // keeps a hole for its condition (PR #197 review).
+                    self.guard_holed_locals.borrow_mut().insert(l as u32);
+                }
+            }
         }
     }
 
@@ -15436,7 +15767,11 @@ impl<'a> LiftContext<'a> {
                             super::restructure::rewrite_loop_block(body, self.loop_label_depth)
                     {
                         cov_mark::hit!(loop_block_rewritten);
+                        // Copies of the body's instructions, at addresses the
+                        // loop's access classes do not hold (PR #198 review).
+                        CLONED_LIFT.with(|c| c.set(c.get() + 1));
                         self.lift_structured_loop(&tree);
+                        CLONED_LIFT.with(|c| c.set(c.get() - 1));
                         continue;
                     }
 
@@ -15579,10 +15914,12 @@ impl<'a> LiftContext<'a> {
                     // so body-written slots always stamp).
                     self.report_loop_gates(body, true);
                     let loop_pre_wpos = self.slot_write_log.borrow().len();
-                    let mut inner_ctx = self.child_context();
-                    inner_ctx.loop_depth += 1;
-                    inner_ctx.loop_label_depth = 0;
-                    inner_ctx.lift_structured_loop(body);
+                    let inner_ctx = self.lift_loop_body_relifting_stale(body, &|this: &Self| {
+                        let mut c = Box::new(this.child_context());
+                        c.loop_depth += 1;
+                        c.loop_label_depth = 0;
+                        c
+                    });
                     let mut inner_stmts = inner_ctx.stmts;
                     if loop_body_falls_through(body) {
                         cov_mark::hit!(loop_fall_through_break_added);
@@ -16802,6 +17139,18 @@ fn lift_function_body_once(
         t.clear();
         niche_proof_arms(&structured, &mut t);
     });
+    GUARD_HOLED_SLOTS.with(|r| r.borrow_mut().clear());
+    SLOT_EXIT_ARMS.with(|r| {
+        let mut r = r.borrow_mut();
+        *r = SlotExitArms::default();
+        let SlotExitArms {
+            branches, closes, ..
+        } = &mut *r;
+        register_slot_exit_arms(&structured, &[], branches, closes);
+        register_slot_exit_arms(&unrewritten, &[], branches, closes);
+    });
+    BLOCK_EXIT_BRANCHES.with(|m| m.borrow_mut().clear());
+    BLOCK_EXIT_LOCALS.with(|m| m.borrow_mut().clear());
     RETURNED_VALUE_BLOCKS.with(|r| {
         let mut r = r.borrow_mut();
         *r = ReturnedValueBlocks::default();
@@ -17472,6 +17821,7 @@ fn lift_inline_call_in(
         }
     };
     let num_wasm_params = func_type.params.len() as u32;
+    let caller_refs = caller_binding_refs(&arg_vals, &frame_slots.borrow());
 
     // Callee locals: params from arg_vals, then Unknown for body locals
     let mut locals: Vec<StackVal> = arg_vals;
@@ -17540,9 +17890,10 @@ fn lift_inline_call_in(
     // its result's tag `0` (not stored) or `1` (read). Its join on whether
     // the key is stored is the contract's own (issue #80: fxdao-oracle's
     // `Option<CoreData>` getter read the value on both paths).
-    let getter = is_option_storage_getter(wasm_module, func);
+    let getter = is_option_storage_getter(wasm_module, func)
+        || is_result_storage_getter(wasm_module, target_idx, func);
     if std::env::var("DBG_NORESTRUCT").is_err() {
-        let o = super::restructure::restructure_regions(
+        let o = super::restructure::restructure_regions_with_locals(
             &mut structured,
             &|f| {
                 (exact && detect_i128_intrinsic(wasm_module, f).is_some())
@@ -17551,10 +17902,17 @@ fn lift_inline_call_in(
             &[],
             &[],
             &|f| LOOP_REGIONS.with(|c| c.get()) && reads_contract_storage(wasm_module, f),
+            Some(ctx.locals.len() as u32),
+            &|f| {
+                let ft = wasm_module.get_func_type(f)?;
+                Some((ft.params.len() as u32, ft.results.len() as u32))
+            },
         );
         if std::env::var("DBG_RESTRUCT").is_ok() && (o.regions > 0 || !o.refused.is_empty()) {
             eprintln!("[RESTRUCT] inlined func {target_idx} {o:?}");
         }
+        ctx.locals
+            .extend((0..o.synthetic_locals).map(|_| StackVal::Unknown));
         ctx.exact_function = o.regions > 0;
     }
     // Debug affordance: dump the structured body of an *inlined* (non-exported)
@@ -17573,20 +17931,13 @@ fn lift_inline_call_in(
     let fid_start = *ctx.next_frame_id.borrow();
     // This body's arms, for its own lift only: its tree is freed after it,
     // and another tree may reuse the addresses.
-    let mut niche_arms = HashMap::new();
-    niche_proof_arms(&structured, &mut niche_arms);
-    NICHE_PROOF_ARMS.with(|t| {
-        t.borrow_mut()
-            .extend(niche_arms.iter().map(|(k, v)| (*k, *v)))
-    });
+    let body_end = register_inline_body_arms(&structured);
     ctx.at_body_top = true;
     ctx.lift_structured(&structured);
-    NICHE_PROOF_ARMS.with(|t| {
-        let mut t = t.borrow_mut();
-        for k in niche_arms.keys() {
-            t.remove(k);
-        }
-    });
+    // The body's end closes the blocks it ends with: the caller reads the
+    // slots their exits left (PR #193 review).
+    ctx.slot_exit_arms_at(body_end);
+    unregister_inline_body_arms();
     // A self-recursive helper is inlined only to a fixed depth, so what its
     // lift wrote into the CALLER's frame slots is one unrolled guess, not
     // its result (issue #74: the liquidity pool's integer square root
@@ -17989,11 +18340,430 @@ fn lift_inline_call_in(
         };
     }
 
+    namespace_inline_bindings(
+        &mut ctx,
+        &mut return_expr,
+        &caller_refs,
+        log_start,
+        fid_start,
+    );
     cov_mark::hit!(inline_content_some);
     InlineResult {
         content: Some((ctx.stmts, return_expr)),
         memory_stores: ctx.memory_stores,
         stack_result: None,
+    }
+}
+
+/// Every binding `e` reads, at any depth: `Local(n)` and `var_n`. Walks
+/// with [`crate::ir::correctness::map_subexprs`], which reaches every
+/// nested expression (an enum's payload, a map's entries, `Some(..)`), so a
+/// caller binding passed inside one is not taken for the helper's
+/// (Greptile on PR #194).
+fn expr_binding_refs(e: &SorobanExpr, out: &mut HashSet<u32>) {
+    fn rec(e: SorobanExpr, out: &RefCell<&mut HashSet<u32>>) -> SorobanExpr {
+        match &e {
+            SorobanExpr::Local(n) => {
+                out.borrow_mut().insert(*n);
+            }
+            SorobanExpr::NamedLocal(name) => {
+                if let Some(n) = name
+                    .strip_prefix("var_")
+                    .and_then(|d| d.parse::<u32>().ok())
+                {
+                    out.borrow_mut().insert(n);
+                }
+            }
+            _ => {}
+        }
+        crate::ir::correctness::map_subexprs(e, &|x| rec(x, out))
+    }
+    let out = RefCell::new(out);
+    rec(e.clone(), &out);
+}
+
+/// The caller's bindings an inlined helper can reach: through its
+/// arguments, and through memory, every binding a frame slot holds when the
+/// helper starts (it may load one and store it into another of the caller's
+/// slots). The helper's statements and writes name them too, so they keep
+/// their ids. Boxed: the result lives in `lift_inline_call_in`'s frame,
+/// which is at the test thread's stack limit.
+#[inline(never)]
+#[allow(clippy::box_collection)]
+fn caller_binding_refs(
+    args: &[StackVal],
+    frame_slots: &HashMap<(u32, i32), StackVal>,
+) -> Box<HashSet<u32>> {
+    fn walk(v: &StackVal, out: &mut HashSet<u32>) {
+        match v {
+            StackVal::LetBinding(n) | StackVal::LoopPhi(n) => {
+                out.insert(*n);
+            }
+            StackVal::HostCallResult(e) => expr_binding_refs(e, out),
+            StackVal::BinOp(a, _, b) | StackVal::Compare(a, _, b) => {
+                walk(a, out);
+                walk(b, out);
+            }
+            StackVal::Eqz(a) => walk(a, out),
+            StackVal::I128Limb { value, .. } => walk(value, out),
+            StackVal::Select {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                walk(cond, out);
+                walk(then_val, out);
+                walk(else_val, out);
+            }
+            _ => {}
+        }
+    }
+    let mut out = HashSet::new();
+    for a in args.iter().chain(frame_slots.values()) {
+        walk(a, &mut out);
+    }
+    Box::new(out)
+}
+
+/// An inlined helper names its bindings after its own WASM locals
+/// (`let var_2`), and its statements are spliced into the caller, whose
+/// locals have the same indices: the caller's `var_2` and the helper's are
+/// then one name, and a later caller read of its own `var_2` resolves to the
+/// helper's value (issue #66: blend's position helper's `let var_2 =
+/// Map::new(&env)` was read as the caller's `requests`). Give each of the
+/// helper's own local-index bindings a fresh id, everywhere it leaves the
+/// helper: its statements, its value, and the caller's frame slots it wrote.
+/// A binding the caller passed in keeps its id: there the name is the
+/// caller's.
+#[inline(never)]
+fn namespace_inline_bindings(
+    ctx: &mut LiftContext,
+    return_expr: &mut Option<SorobanExpr>,
+    caller_refs: &HashSet<u32>,
+    log_start: usize,
+    fid_start: u32,
+) {
+    let mut ids: Vec<u32> = Vec::new();
+    let mut shared: Vec<u32> = Vec::new();
+    collect_let_names(&ctx.stmts, &mut |name: &str| {
+        if let Some(n) = name
+            .strip_prefix("var_")
+            .and_then(|d| d.parse::<u32>().ok())
+            && n < PROTO_BINDING_BASE
+        {
+            let list = if caller_refs.contains(&n) {
+                &mut shared
+            } else {
+                &mut ids
+            };
+            if !list.contains(&n) {
+                list.push(n);
+            }
+        }
+    });
+    // A helper binding whose index is also a caller binding it can reach:
+    // its reads are told apart by position (Greptile P1 on PR #194).
+    shared.sort_unstable();
+    for k in shared {
+        let id = {
+            let mut ctr = ctx.next_frame_id.borrow_mut();
+            *ctr += 1;
+            PROTO_BINDING_BASE + *ctr
+        };
+        split_shared_binding(ctx, return_expr, k, id, log_start, fid_start);
+    }
+    if ids.is_empty() {
+        return;
+    }
+    ids.sort_unstable();
+    let mut fresh: HashMap<u32, u32> = HashMap::new();
+    let mut renames: HashMap<String, String> = HashMap::new();
+    for n in ids {
+        let id = {
+            let mut ctr = ctx.next_frame_id.borrow_mut();
+            *ctr += 1;
+            PROTO_BINDING_BASE + *ctr
+        };
+        fresh.insert(n, id);
+        renames.insert(format!("var_{n}"), format!("var_{id}"));
+    }
+    cov_mark::hit!(inline_bindings_namespaced);
+    let stmts = std::mem::take(&mut ctx.stmts);
+    ctx.stmts = stmts
+        .into_iter()
+        .map(|s| crate::ir::optimizer::rename_in_stmt(s, &renames))
+        .collect();
+    if let Some(e) = return_expr.take() {
+        *return_expr = Some(rename_expr_via_stmt(e, &renames));
+    }
+    // The caller's slots the helper wrote: those of frames older than it.
+    let keys: Vec<(u32, i32)> = ctx.slot_write_log.borrow()[log_start..]
+        .iter()
+        .filter(|w| w.key.0 < fid_start)
+        .map(|w| w.key)
+        .collect();
+    let mut slots = ctx.frame_slots.borrow_mut();
+    for k in keys {
+        if let Some(v) = slots.get_mut(&k) {
+            remap_bindings_in_stackval(v, &fresh, &renames);
+        }
+    }
+    drop(slots);
+    for w in ctx.slot_write_log.borrow_mut()[log_start..].iter_mut() {
+        remap_bindings_in_stackval(&mut w.new, &fresh, &renames);
+    }
+    for m in ctx.memory_stores.iter_mut() {
+        remap_bindings_in_stackval(&mut m.value, &fresh, &renames);
+    }
+}
+
+/// Who `var_k` names at a point of an inlined helper's statements, when the
+/// helper defines a `var_k` of its own and the caller passed one in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SharedOwner {
+    /// No definition of the helper's has run: the caller's binding.
+    Caller,
+    /// A definition of the helper's may have run: a read can be the
+    /// helper's value or the caller's (a parameter read after the helper
+    /// set its own local of the same index renders the same), so unknown.
+    Mixed,
+}
+
+/// Read of `var_k` as `owner` says: the caller's keeps its name, one that
+/// may be either is a hole.
+fn owned_binding_read(e: SorobanExpr, k: u32, owner: SharedOwner) -> SorobanExpr {
+    let is_k = match &e {
+        SorobanExpr::Local(i) => *i == k,
+        SorobanExpr::NamedLocal(n) => n.strip_prefix("var_") == Some(&k.to_string()),
+        _ => false,
+    };
+    if is_k {
+        return match owner {
+            SharedOwner::Caller => e,
+            SharedOwner::Mixed => SorobanExpr::UnknownVal,
+        };
+    }
+    crate::ir::correctness::map_subexprs(e, &|x| owned_binding_read(x, k, owner))
+}
+
+/// True when `s` (or a statement it holds) defines `name`.
+fn stmt_defines_name(s: &SorobanStmt, name: &str) -> bool {
+    match s {
+        SorobanStmt::Let { name: n, .. } => n == name,
+        SorobanStmt::Assign { target, .. } => target == name,
+        SorobanStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => then_body
+            .iter()
+            .chain(else_body.iter())
+            .any(|s| stmt_defines_name(s, name)),
+        SorobanStmt::Match { arms, .. } => arms
+            .iter()
+            .any(|a| a.body.iter().any(|s| stmt_defines_name(s, name))),
+        SorobanStmt::Loop { body } | SorobanStmt::For { body, .. } | SorobanStmt::Block(body) => {
+            body.iter().any(|s| stmt_defines_name(s, name))
+        }
+        _ => false,
+    }
+}
+
+/// Rename the definitions of `name` in `s` (not its reads) to `new`.
+fn rename_definitions(s: SorobanStmt, name: &str, new: &str) -> SorobanStmt {
+    let all = |b: Vec<SorobanStmt>| -> Vec<SorobanStmt> {
+        b.into_iter()
+            .map(|s| rename_definitions(s, name, new))
+            .collect()
+    };
+    match s {
+        SorobanStmt::Let {
+            name: n,
+            mutable,
+            value,
+        } if n == name => SorobanStmt::Let {
+            name: new.to_string(),
+            mutable,
+            value,
+        },
+        SorobanStmt::Assign { target, value } if target == name => SorobanStmt::Assign {
+            target: new.to_string(),
+            value,
+        },
+        SorobanStmt::If {
+            condition,
+            then_body,
+            else_body,
+        } => SorobanStmt::If {
+            condition,
+            then_body: all(then_body),
+            else_body: all(else_body),
+        },
+        SorobanStmt::Match { scrutinee, arms } => SorobanStmt::Match {
+            scrutinee,
+            arms: arms
+                .into_iter()
+                .map(|mut a| {
+                    a.body = all(std::mem::take(&mut a.body));
+                    a
+                })
+                .collect(),
+        },
+        SorobanStmt::Loop { body } => SorobanStmt::Loop { body: all(body) },
+        SorobanStmt::For {
+            var,
+            start,
+            end,
+            step,
+            body,
+        } => SorobanStmt::For {
+            var,
+            start,
+            end,
+            step,
+            body: all(body),
+        },
+        SorobanStmt::Block(body) => SorobanStmt::Block(all(body)),
+        other => other,
+    }
+}
+
+/// The statement walk of [`split_shared_binding`]: the helper's statements
+/// with its definitions of `var_k` renamed to `var_{id}` and each read of
+/// `var_k` kept or holed, and who `var_k` names after them.
+fn split_shared_in_stmts(
+    stmts: Vec<SorobanStmt>,
+    k: u32,
+    id: u32,
+) -> (Vec<SorobanStmt>, SharedOwner) {
+    let name = format!("var_{k}");
+    let new = format!("var_{id}");
+    let mut owner = SharedOwner::Caller;
+    let mut out = Vec::with_capacity(stmts.len());
+    for s in stmts {
+        match s {
+            // A top-level definition: its value is read before it runs.
+            SorobanStmt::Let {
+                name: n,
+                mutable,
+                value,
+            } if n == name => {
+                out.push(SorobanStmt::Let {
+                    name: new.clone(),
+                    mutable,
+                    value: owned_binding_read(value, k, owner),
+                });
+                owner = SharedOwner::Mixed;
+            }
+            SorobanStmt::Assign { target, value } if target == name => {
+                out.push(SorobanStmt::Assign {
+                    target: new.clone(),
+                    value: owned_binding_read(value, k, owner),
+                });
+                owner = SharedOwner::Mixed;
+            }
+            s => {
+                if stmt_defines_name(&s, &name) {
+                    owner = SharedOwner::Mixed;
+                }
+                let s = rename_definitions(s, &name, &new);
+                out.extend(crate::ir::correctness::map_exprs_in_stmts(vec![s], &|e| {
+                    owned_binding_read(e, k, owner)
+                }));
+            }
+        }
+    }
+    (out, owner)
+}
+
+/// An inlined helper defines `var_k` and the caller passed in a `var_k` of
+/// its own: the one name stands for both (Greptile P1 on PR #194). The
+/// helper's definitions are renamed to `id`, so the caller's later reads
+/// stay the caller's. Inside the helper, a read before any definition of its
+/// own is the caller's; from the first statement that may define it on, a
+/// read may be either (a parameter read renders the same as one of the
+/// helper's local), so it is a hole. The helper's value and the caller
+/// slots and memory it wrote follow the same rule; a slot write may predate
+/// the definition, so a written slot holding `var_k` becomes unknown once
+/// the helper defined it at all.
+#[inline(never)]
+fn split_shared_binding(
+    ctx: &mut LiftContext,
+    return_expr: &mut Option<SorobanExpr>,
+    k: u32,
+    id: u32,
+    log_start: usize,
+    fid_start: u32,
+) {
+    let stmts = std::mem::take(&mut ctx.stmts);
+    let (stmts, owner) = split_shared_in_stmts(stmts, k, id);
+    ctx.stmts = stmts;
+    if let Some(e) = return_expr.take() {
+        *return_expr = Some(owned_binding_read(e, k, owner));
+    }
+    if owner == SharedOwner::Caller {
+        return;
+    }
+    let holds_k =
+        |v: &StackVal| caller_binding_refs(std::slice::from_ref(v), &HashMap::new()).contains(&k);
+    let keys: Vec<(u32, i32)> = ctx.slot_write_log.borrow()[log_start..]
+        .iter()
+        .filter(|w| w.key.0 < fid_start)
+        .map(|w| w.key)
+        .collect();
+    let mut slots = ctx.frame_slots.borrow_mut();
+    for key in keys {
+        if let Some(v) = slots.get_mut(&key)
+            && holds_k(v)
+        {
+            *v = StackVal::Unknown;
+        }
+    }
+    drop(slots);
+    for w in ctx.slot_write_log.borrow_mut()[log_start..].iter_mut() {
+        if holds_k(&w.new) {
+            w.new = StackVal::Unknown;
+        }
+    }
+    for m in ctx.memory_stores.iter_mut() {
+        if holds_k(&m.value) {
+            m.value = StackVal::Unknown;
+        }
+    }
+}
+
+/// [`namespace_inline_bindings`] on one value.
+fn remap_bindings_in_stackval(
+    v: &mut StackVal,
+    fresh: &HashMap<u32, u32>,
+    renames: &HashMap<String, String>,
+) {
+    match v {
+        StackVal::LetBinding(n) => {
+            if let Some(id) = fresh.get(n) {
+                *n = *id;
+            }
+        }
+        StackVal::HostCallResult(e) => {
+            let old = std::mem::replace(&mut **e, SorobanExpr::UnknownVal);
+            **e = rename_expr_via_stmt(old, renames);
+        }
+        StackVal::BinOp(a, _, b) | StackVal::Compare(a, _, b) => {
+            remap_bindings_in_stackval(a, fresh, renames);
+            remap_bindings_in_stackval(b, fresh, renames);
+        }
+        StackVal::Eqz(a) => remap_bindings_in_stackval(a, fresh, renames),
+        StackVal::I128Limb { value, .. } => remap_bindings_in_stackval(value, fresh, renames),
+        StackVal::Select {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            remap_bindings_in_stackval(cond, fresh, renames);
+            remap_bindings_in_stackval(then_val, fresh, renames);
+            remap_bindings_in_stackval(else_val, fresh, renames);
+        }
+        _ => {}
     }
 }
 
@@ -21062,7 +21832,19 @@ thread_local! {
     /// address of the call before it when it has the shape of a failed
     /// decode's trap ([`typed_decode_trap_at`]). Lifted as `if c { panic!() }`
     /// so the trap is kept where the arm's `return` is made explicit.
+    /// The `if` arms leaving their block, of the bodies being lifted (see
+    /// [`SlotExitArms`]).
+    static SLOT_EXIT_ARMS: RefCell<SlotExitArms> = RefCell::new(SlotExitArms::default());
     static TRAP_BRANCH_GUARDS: RefCell<HashMap<usize, Option<usize>>> =
+        RefCell::new(HashMap::new());
+    /// Branches out of a `block` the walk lifts as straight-line code, by
+    /// instruction address, to that block's address; and the locals each
+    /// such branch carried when the walk passed it (issue #80). The walk
+    /// consumes such a branch as a no-op, so at the block's end it sees
+    /// only the fall-through path's locals: a local whose value on a
+    /// branch path differs is unknown there.
+    static BLOCK_EXIT_BRANCHES: RefCell<HashMap<usize, usize>> = RefCell::new(HashMap::new());
+    static BLOCK_EXIT_LOCALS: RefCell<HashMap<usize, Vec<Vec<StackVal>>>> =
         RefCell::new(HashMap::new());
     /// The value blocks the function being lifted returns the result of
     /// (see [`ReturnedValueBlocks`]).
@@ -21737,6 +22519,52 @@ fn is_option_storage_getter(module: &WasmModule, func: &crate::wasm::ir::WasmFun
         )
     };
     reads && tag(0) && tag(1)
+}
+
+/// `func` reads contract storage (itself or through what it calls) and
+/// stores the value a `block (result ..)` yields as the tag at offset 0 of
+/// the result its first parameter points to: `local.get 0; block (result)
+/// .. end; store offset=0`, how a `Result<T, E>` getter writes `Ok` / `Err`
+/// (issue #80: band's per-symbol `RefDatum` read, whose `USD` path leaves
+/// that block over the stored-record path).
+fn is_result_storage_getter(
+    module: &WasmModule,
+    idx: u32,
+    func: &crate::wasm::ir::WasmFunction,
+) -> bool {
+    use crate::wasm::ir::{BlockType, WasmInstr as W};
+    let body = &func.body;
+    let tag_block = (0..body.len().saturating_sub(1)).any(|i| {
+        if !matches!(
+            (&body[i], &body[i + 1]),
+            (
+                W::LocalGet(0),
+                W::Block {
+                    block_type: BlockType::Value(_)
+                }
+            )
+        ) {
+            return false;
+        }
+        let mut depth = 0usize;
+        for (j, ins) in body.iter().enumerate().skip(i + 1) {
+            match ins {
+                W::Block { .. } | W::Loop { .. } | W::If { .. } => depth += 1,
+                W::End => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return matches!(
+                            body.get(j + 1),
+                            Some(W::I32Store8(0) | W::I32Store(0) | W::I64Store(0))
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    });
+    tag_block && reads_contract_storage(module, idx)
 }
 
 /// Whether `f` is, or calls, the host's `has_contract_data`: a region that
@@ -32423,6 +33251,341 @@ fn flatten_structured(
     }
 }
 
+/// The loads and the stores of a loop body whose address is the same on
+/// every iteration (issue #34), by instruction address: the address is computed
+/// from constants, globals and locals the body never writes. One that takes
+/// a local the body writes (an index, a walking pointer) moves between
+/// iterations, and one fed by anything else (a loaded pointer, a call) is
+/// not known to stay put: neither is listed.
+fn loop_invariant_accesses(
+    body: &[super::structurize::StructuredBlock],
+    call_arity: &dyn Fn(u32) -> Option<(u32, u32)>,
+) -> (HashSet<usize>, HashSet<usize>) {
+    use crate::wasm::ir::WasmInstr as W;
+    let mut instrs = Vec::new();
+    collect_instrs(body, &mut instrs);
+    let written: HashSet<u32> = instrs
+        .iter()
+        .filter_map(|i| match i {
+            W::LocalSet(l) | W::LocalTee(l) => Some(*l),
+            _ => None,
+        })
+        .collect();
+    let mut out = (HashSet::new(), HashSet::new());
+    walk_invariant_accesses(body, &written, call_arity, &mut out);
+    out
+}
+
+/// Lift-time address of an instruction lifted from a copy of the body (a
+/// block [`super::restructure::rewrite_loop_block`] rewrote): no
+/// instruction's (they are aligned).
+const UNCLASSIFIED_AT: usize = 1;
+
+thread_local! {
+    /// How many rewritten copies of a loop's blocks are being lifted: their
+    /// instructions are logged at [`UNCLASSIFIED_AT`].
+    static CLONED_LIFT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The frame slots left unknown in the function being lifted because
+    /// they hold one of several values, not because a value was lost: a
+    /// loop body lifted again (see `lift_loop_body_relifting_stale`), a
+    /// block's exits joined (`slot_exit_arms_at`), a call the lift does not
+    /// follow (`clobber_frame`).
+    static GUARD_HOLED_SLOTS: RefCell<HashSet<(u32, i32)>> = RefCell::new(HashSet::new());
+}
+
+/// Whether `key` is a slot left unknown as one of several values
+/// ([`GUARD_HOLED_SLOTS`]): a guard that reads it while it is still unknown
+/// may hold or not, so it is kept with a hole (PR #193 reviews), as for a
+/// local a guarded block's join left unknown. Not a stale loop condition: dropping the guard would run
+/// its body on every path. Out of line: the load handler is at the stack
+/// limit.
+#[cold]
+#[inline(never)]
+fn guard_holed_slot(key: (u32, i32)) -> bool {
+    GUARD_HOLED_SLOTS.with(|r| {
+        let r = r.borrow();
+        !r.is_empty() && r.contains(&key)
+    })
+}
+
+/// A loop body's accesses, by instruction address (issue #34).
+struct LoopAccessClasses {
+    /// Loads at an address the same on every iteration.
+    loads: HashSet<usize>,
+    /// Stores at such an address the loop can repeat after.
+    stores: HashSet<usize>,
+    /// Instructions that run on every path from the header to any later
+    /// point of the body ([`dominating_instructions`]).
+    dominating: HashSet<usize>,
+}
+
+/// Whether the lift of loop body `seq` can rewrite a block into a copy
+/// (see [`super::restructure::rewrite_loop_block`]): a block a branch takes
+/// back to the loop header, `arm_depth` `if` arms in. Over-approximates
+/// the lift's walk: nested blocks at the same depth, nested loops from 0.
+fn rewrites_loop_blocks(seq: &[super::structurize::StructuredBlock], arm_depth: u32) -> bool {
+    use super::structurize::StructuredBlock as B;
+    seq.iter().any(|b| match b {
+        B::Block { body, block_type } => {
+            (matches!(block_type, crate::wasm::ir::BlockType::Empty)
+                && super::restructure::block_continues_loop(body, arm_depth))
+                || rewrites_loop_blocks(body, arm_depth)
+        }
+        B::IfElse {
+            then_body,
+            else_body,
+            ..
+        } => {
+            rewrites_loop_blocks(then_body, arm_depth + 1)
+                || rewrites_loop_blocks(else_body, arm_depth + 1)
+        }
+        B::Loop { body, .. } => rewrites_loop_blocks(body, 0),
+        _ => false,
+    })
+}
+
+/// The instructions of a loop body that run on every path from its header
+/// to any point after them in the same pass (PR #198 review), by address:
+/// not in an `if` arm or a nested loop, and no branch before them goes to
+/// the end of a block around them (it would pass them by). A branch back
+/// to the header or out of the loop ends the pass: it passes nothing by.
+fn dominating_instructions(body: &[super::structurize::StructuredBlock]) -> HashSet<usize> {
+    let mut out = HashSet::new();
+    walk_dominating(body, &mut Vec::new(), false, &mut out);
+    out
+}
+
+/// [`dominating_instructions`] over `seq`. `open`: the labels open inside
+/// the body, innermost last — a block's or an `if`'s whether a branch
+/// already goes to its end, `None` for a loop's. `cond`: in an `if` arm
+/// or a nested loop.
+fn walk_dominating(
+    seq: &[super::structurize::StructuredBlock],
+    open: &mut Vec<Option<bool>>,
+    cond: bool,
+    out: &mut HashSet<usize>,
+) {
+    use super::structurize::StructuredBlock as B;
+    use crate::wasm::ir::WasmInstr as W;
+    for b in seq {
+        match b {
+            B::Instruction(i) => {
+                if !cond && !open.contains(&Some(true)) {
+                    out.insert(i as *const W as usize);
+                }
+                let mut passes = |k: u32| {
+                    if let Some(at) = open.len().checked_sub(k as usize + 1)
+                        && let Some(bypassed) = &mut open[at]
+                    {
+                        *bypassed = true;
+                    }
+                };
+                match i {
+                    W::Br(k) | W::BrIf(k) => passes(*k),
+                    W::BrTable { targets, default } => targets
+                        .iter()
+                        .chain(std::iter::once(default))
+                        .for_each(|k| passes(*k)),
+                    _ => {}
+                }
+            }
+            B::Block { body, .. } => {
+                open.push(Some(false));
+                walk_dominating(body, open, cond, out);
+                open.pop();
+            }
+            B::Loop { body, .. } => {
+                open.push(None);
+                walk_dominating(body, open, true, out);
+                open.pop();
+            }
+            B::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                open.push(Some(false));
+                walk_dominating(then_body, open, true, out);
+                walk_dominating(else_body, open, true, out);
+                open.pop();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The instructions of a loop body after which control can come back to the
+/// loop's header (issue #34), by address: a store the next iteration's
+/// reads can see. A store on a path that only leaves the loop is not one.
+fn reaching_loop_back_edge(body: &[super::structurize::StructuredBlock]) -> HashSet<usize> {
+    let mut out = HashSet::new();
+    let mut labels = vec![true];
+    reach_back_edge(body, false, &mut labels, &mut out);
+    out
+}
+
+/// Walk `blocks` backwards from `end` (whether control falling off their end
+/// can reach the header), `labels` holding the same for each enclosing
+/// branch target, innermost last. Returns it for the start of `blocks`.
+fn reach_back_edge(
+    blocks: &[super::structurize::StructuredBlock],
+    end: bool,
+    labels: &mut Vec<bool>,
+    out: &mut HashSet<usize>,
+) -> bool {
+    use super::structurize::StructuredBlock as B;
+    use crate::wasm::ir::WasmInstr as W;
+    let label = |labels: &[bool], d: u32| {
+        labels
+            .len()
+            .checked_sub(1 + d as usize)
+            .is_some_and(|i| labels[i])
+    };
+    let mut r = end;
+    for block in blocks.iter().rev() {
+        match block {
+            B::Instruction(i) => {
+                match i {
+                    W::Br(d) => r = label(labels, *d),
+                    W::BrIf(d) => r |= label(labels, *d),
+                    W::BrTable { targets, default } => {
+                        r = label(labels, *default) || targets.iter().any(|d| label(labels, *d));
+                    }
+                    W::Return | W::Unreachable => r = false,
+                    _ => {}
+                }
+                if r {
+                    out.insert(i as *const W as usize);
+                }
+            }
+            B::Block { body, .. } => {
+                labels.push(r);
+                r = reach_back_edge(body, r, labels, out);
+                labels.pop();
+            }
+            B::Loop { body, .. } => {
+                // The inner loop's own back edge goes to its start: settle
+                // what that start reaches (it only grows, from false).
+                let mut start = false;
+                loop {
+                    labels.push(start);
+                    let mut scratch = HashSet::new();
+                    let next = reach_back_edge(body, r, labels, &mut scratch);
+                    labels.pop();
+                    if next == start {
+                        out.extend(scratch);
+                        break;
+                    }
+                    start = next;
+                }
+                r = start;
+            }
+            B::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                labels.push(r);
+                let t = reach_back_edge(then_body, r, labels, out);
+                let e = reach_back_edge(else_body, r, labels, out);
+                labels.pop();
+                r = t || e;
+            }
+            B::SafetyNetUnreachable => r = false,
+        }
+    }
+    r
+}
+
+fn walk_invariant_accesses(
+    blocks: &[super::structurize::StructuredBlock],
+    written: &HashSet<u32>,
+    call_arity: &dyn Fn(u32) -> Option<(u32, u32)>,
+    out: &mut (HashSet<usize>, HashSet<usize>),
+) {
+    use super::structurize::StructuredBlock as B;
+    use crate::wasm::ir::{BlockType, WasmInstr as W};
+    // Whether each operand is the same on every iteration.
+    let mut stack: Vec<bool> = Vec::new();
+    for block in blocks {
+        match block {
+            B::Instruction(i) => {
+                let at = i as *const W as usize;
+                match i {
+                    W::I32Const(_) | W::I64Const(_) | W::GlobalGet(_) => stack.push(true),
+                    W::LocalGet(l) => stack.push(!written.contains(l)),
+                    W::LocalTee(_) => {}
+                    W::I32Load(_)
+                    | W::I64Load(_)
+                    | W::I32Load8S(_)
+                    | W::I32Load8U(_)
+                    | W::I32Load16S(_)
+                    | W::I32Load16U(_)
+                    | W::I64Load8S(_)
+                    | W::I64Load8U(_)
+                    | W::I64Load16S(_)
+                    | W::I64Load16U(_)
+                    | W::I64Load32S(_)
+                    | W::I64Load32U(_) => {
+                        if stack.pop() == Some(true) {
+                            out.0.insert(at);
+                        }
+                        stack.push(false);
+                    }
+                    W::I32Store(_)
+                    | W::I64Store(_)
+                    | W::I32Store8(_)
+                    | W::I32Store16(_)
+                    | W::I64Store8(_)
+                    | W::I64Store16(_)
+                    | W::I64Store32(_) => {
+                        stack.pop();
+                        if stack.pop() == Some(true) {
+                            out.1.insert(at);
+                        }
+                    }
+                    _ => match super::restructure::stack_effect(i, call_arity) {
+                        // Arithmetic on operands that stay put stays put.
+                        Some((n @ 1..=2, 1)) if !matches!(i, W::Call(_) | W::MemoryGrow) => {
+                            let mut same = true;
+                            for _ in 0..n {
+                                same &= stack.pop() == Some(true);
+                            }
+                            stack.push(same);
+                        }
+                        Some((n, m)) => {
+                            for _ in 0..n {
+                                stack.pop();
+                            }
+                            stack.extend(std::iter::repeat_n(false, m as usize));
+                        }
+                        None => stack.clear(),
+                    },
+                }
+            }
+            B::Block { block_type, body } | B::Loop { block_type, body } => {
+                walk_invariant_accesses(body, written, call_arity, out);
+                if !matches!(block_type, BlockType::Empty) {
+                    stack.push(false);
+                }
+            }
+            B::IfElse {
+                block_type,
+                then_body,
+                else_body,
+            } => {
+                stack.pop();
+                walk_invariant_accesses(then_body, written, call_arity, out);
+                walk_invariant_accesses(else_body, written, call_arity, out);
+                if !matches!(block_type, BlockType::Empty) {
+                    stack.push(false);
+                }
+            }
+            B::SafetyNetUnreachable => stack.clear(),
+        }
+    }
+}
+
 fn collect_instrs<'a>(
     blocks: &'a [super::structurize::StructuredBlock],
     out: &mut Vec<&'a crate::wasm::ir::WasmInstr>,
@@ -38621,10 +39784,264 @@ struct SlotWrite {
     /// fold reads all depths (a callee legitimately re-derives its caller's
     /// descriptor through a passed pointer).
     depth: u32,
+    /// The store instruction, by address; 0 where no one store made it.
+    at: usize,
 }
 
 /// Type alias for the ordered static-slot write log.
 type SlotWriteLog = Vec<SlotWrite>;
+
+/// `block { .. if c { A; br 1 } R } next`: the arm leaves the block, and
+/// `R` runs only when it is not taken. The walk drops the `br` and runs `R`
+/// after `A`, so a frame slot both write holds `R`'s value at `next`
+/// whatever `c` was (issue #80: blend's positions loader is `if has {
+/// unpack the stored maps into out; br 1 } default(out)`, and the default's
+/// three `map_new()`s replaced what it loaded, so `bad_debt` wrote the
+/// backstop's positions back as empty maps). The slots at the `br` are
+/// kept, and at `next` a slot holding another value is unknown, in the
+/// write log too (an enclosing `if` joins its arms from it). `next` is
+/// every first instruction the block can continue into: into a following
+/// block, loop or either arm of an `if`, or past the end of the enclosing
+/// body. See [`LiftContext::before_instruction`].
+type SlotMap = HashMap<(u32, i32), StackVal>;
+
+/// One inlined body's registrations (see [`register_inline_body_arms`]).
+type InlineArms = (Vec<usize>, HashMap<usize, usize>, SlotExitCloses);
+
+/// A first instruction after blocks (address) → their keys.
+type SlotExitCloses = HashMap<usize, Vec<usize>>;
+
+#[derive(Default)]
+struct SlotExitArms {
+    /// The arm's closing `br 1` (address) → its block (key).
+    branches: HashMap<usize, usize>,
+    /// The first instructions after a block (address) → its key, and the
+    /// keys of the other blocks that continue there.
+    closes: SlotExitCloses,
+    /// The frame slots at each `br` out of a block, by key, with the first
+    /// frame id not allocated yet: a frame allocated later (a helper called
+    /// after the `br`) is scratch the `br` path never had.
+    snapshots: HashMap<usize, Vec<(SlotMap, u32)>>,
+    /// The registrations of the inlined bodies being lifted, innermost last:
+    /// their niche-proof arms, branches and closes.
+    inlined: Vec<InlineArms>,
+}
+
+/// An inlined body's address-keyed tables, its [`NICHE_PROOF_ARMS`] and
+/// [`SlotExitArms`], registered for its own lift (its tree is freed after
+/// it, and another tree may reuse the addresses) and kept on
+/// [`SlotExitArms::inlined`] until [`unregister_inline_body_arms`]. Out of
+/// line, and nothing in the inlining frame: it is on the lifter's
+/// recursion, at the stack limit.
+///
+/// Returns the address standing for the body's end, where the blocks it
+/// ends with close (no instruction runs after them): odd, so no
+/// instruction's.
+#[inline(never)]
+fn register_inline_body_arms(seq: &[super::structurize::StructuredBlock]) -> usize {
+    let end = seq.as_ptr() as usize | 1;
+    let mut niche = HashMap::new();
+    niche_proof_arms(seq, &mut niche);
+    NICHE_PROOF_ARMS.with(|t| t.borrow_mut().extend(niche.iter().map(|(k, v)| (*k, *v))));
+    let (mut branches, mut closes) = (HashMap::new(), HashMap::new());
+    register_slot_exit_arms(seq, &[end], &mut branches, &mut closes);
+    SLOT_EXIT_ARMS.with(|r| {
+        let mut r = r.borrow_mut();
+        r.branches.extend(branches.iter().map(|(k, v)| (*k, *v)));
+        for (k, keys) in &closes {
+            r.closes.entry(*k).or_default().extend(keys);
+        }
+        r.inlined
+            .push((niche.into_keys().collect(), branches, closes));
+    });
+    end
+}
+
+/// Removes what the last [`register_inline_body_arms`] registered.
+#[inline(never)]
+fn unregister_inline_body_arms() {
+    let Some((niche, branches, closes)) = SLOT_EXIT_ARMS.with(|r| r.borrow_mut().inlined.pop())
+    else {
+        return;
+    };
+    NICHE_PROOF_ARMS.with(|t| {
+        let mut t = t.borrow_mut();
+        for k in &niche {
+            t.remove(k);
+        }
+    });
+    SLOT_EXIT_ARMS.with(|r| {
+        let mut r = r.borrow_mut();
+        for k in branches.keys() {
+            r.branches.remove(k);
+        }
+        for (k, keys) in &closes {
+            r.closes.remove(k);
+            for key in keys {
+                r.snapshots.remove(key);
+            }
+        }
+    });
+}
+
+/// Registers the [`SlotExitArms`] of `seq` (nested ones included) into
+/// `branches` and `closes`; `cont` is where control goes past `seq`'s end
+/// (the first instructions after it, empty at a function's end). A
+/// worklist, not recursion: an inlined helper's body is registered deep in
+/// the lifter's recursion, at the stack limit.
+fn register_slot_exit_arms(
+    seq: &[super::structurize::StructuredBlock],
+    cont: &[usize],
+    branches: &mut HashMap<usize, usize>,
+    closes: &mut SlotExitCloses,
+) {
+    use super::structurize::StructuredBlock as B;
+    use crate::wasm::ir::{BlockType, WasmInstr as W};
+    if !has_slot_exit_arm(seq) {
+        return;
+    }
+    let mut work: Vec<(&[B], Vec<usize>)> = vec![(seq, cont.to_vec())];
+    while let Some((seq, cont)) = work.pop() {
+        for (i, b) in seq.iter().enumerate() {
+            if !matches!(b, B::Block { .. } | B::Loop { .. } | B::IfElse { .. }) {
+                continue;
+            }
+            let next = slot_exit_entries(&seq[i + 1..], &cont);
+            if let B::Block {
+                block_type: BlockType::Empty,
+                body,
+            } = b
+            {
+                let key = body.as_ptr() as usize;
+                let mut exits = false;
+                for (j, item) in body.iter().enumerate() {
+                    if j + 1 < body.len()
+                        && let B::IfElse {
+                            block_type: BlockType::Empty,
+                            then_body,
+                            ..
+                        } = item
+                        && let Some(B::Instruction(br @ W::Br(1))) = then_body.last()
+                    {
+                        branches.insert(br as *const W as usize, key);
+                        exits = true;
+                    }
+                }
+                if exits {
+                    for &n in &next {
+                        closes.entry(n).or_default().push(key);
+                    }
+                }
+            }
+            match b {
+                B::Block { body, .. } | B::Loop { body, .. } => work.push((body, next)),
+                B::IfElse {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    work.push((then_body, next.clone()));
+                    work.push((else_body, next));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Whether `seq` holds a block an `if` arm leaves with `br 1` (the shape
+/// [`register_slot_exit_arms`] registers), at any depth.
+fn has_slot_exit_arm(seq: &[super::structurize::StructuredBlock]) -> bool {
+    use super::structurize::StructuredBlock as B;
+    use crate::wasm::ir::WasmInstr as W;
+    let mut work: Vec<&[B]> = vec![seq];
+    while let Some(seq) = work.pop() {
+        for b in seq {
+            match b {
+                B::Block { body, .. } => {
+                    if body.iter().any(|item| {
+                        matches!(item, B::IfElse { then_body, .. }
+                            if matches!(then_body.last(), Some(B::Instruction(W::Br(1)))))
+                    }) {
+                        return true;
+                    }
+                    work.push(body);
+                }
+                B::Loop { body, .. } => work.push(body),
+                B::IfElse {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    work.push(then_body);
+                    work.push(else_body);
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// The first instructions (addresses) running `seq` can reach, falling
+/// through into nested blocks and both arms of an `if`; `cont` where it
+/// runs none (it is empty, or an empty arm or body falls past it). Each
+/// path is the stack of what is left to run, innermost last; a path
+/// already walked is not walked again (two empty arms rejoin, and `n`
+/// empty `if`s would otherwise fork `2^n` times).
+fn slot_exit_entries(seq: &[super::structurize::StructuredBlock], cont: &[usize]) -> Vec<usize> {
+    use super::structurize::StructuredBlock as B;
+    let mut out: Vec<usize> = Vec::new();
+    let add = |out: &mut Vec<usize>, a: usize| {
+        if !out.contains(&a) {
+            out.push(a);
+        }
+    };
+    let key = |path: &Vec<&[B]>| -> Vec<(usize, usize)> {
+        path.iter()
+            .map(|s| (s.as_ptr() as usize, s.len()))
+            .collect()
+    };
+    let mut seen: HashSet<Vec<(usize, usize)>> = HashSet::new();
+    let mut paths: Vec<Vec<&[B]>> = vec![vec![seq]];
+    while let Some(mut path) = paths.pop() {
+        loop {
+            if !seen.insert(key(&path)) {
+                break;
+            }
+            let Some(top) = path.pop() else {
+                for &a in cont {
+                    add(&mut out, a);
+                }
+                break;
+            };
+            match top.first() {
+                None => continue,
+                Some(B::Instruction(i)) => {
+                    add(&mut out, i as *const crate::wasm::ir::WasmInstr as usize);
+                    break;
+                }
+                Some(B::Block { body, .. } | B::Loop { body, .. }) => {
+                    path.push(&top[1..]);
+                    path.push(body);
+                }
+                Some(B::IfElse {
+                    then_body,
+                    else_body,
+                    ..
+                }) => {
+                    path.push(&top[1..]);
+                    let mut other = path.clone();
+                    other.push(else_body);
+                    paths.push(other);
+                    path.push(then_body);
+                }
+                Some(_) => break,
+            }
+        }
+    }
+    out
+}
 
 /// The value blocks of a function body whose result the function returns
 /// (issue #80): the walk passes a `br` out of such a block as if not taken,
@@ -40248,6 +41665,97 @@ mod tests {
     //! land here first.
     use super::*;
 
+    /// A caller binding passed to a helper inside an enum payload, a map or
+    /// `Some(..)` is the caller's (Greptile on PR #194).
+    #[test]
+    fn caller_bindings_nested_in_an_argument_are_the_callers() {
+        let arg = |e: SorobanExpr| StackVal::HostCallResult(Box::new(e));
+        let args = [
+            arg(SorobanExpr::EnumConstruct {
+                type_name: "DataKey".into(),
+                variant: "Balance".into(),
+                fields: vec![SorobanExpr::Local(2)],
+            }),
+            arg(SorobanExpr::MapConstruct(vec![(
+                SorobanExpr::U32Literal(1),
+                SorobanExpr::NamedLocal("var_3".into()),
+            )])),
+            arg(SorobanExpr::Some(Box::new(SorobanExpr::Local(4)))),
+        ];
+        let refs = caller_binding_refs(&args, &HashMap::new());
+        for k in [2, 3, 4] {
+            assert!(refs.contains(&k), "{k} missing from {refs:?}");
+        }
+    }
+
+    // ----- split_shared_in_stmts (Greptile P1 on PR #194) ---------------
+
+    /// A helper is passed the caller's `var_2` and sets its own local 2: a
+    /// read before that is the caller's; after it, a read of the parameter
+    /// and one of the helper's local render alike, so both are holes; the
+    /// helper's definition takes a fresh name.
+    #[test]
+    fn a_read_of_a_shared_binding_after_the_helpers_own_is_a_hole() {
+        let read = || SorobanStmt::Expr(SorobanExpr::Local(2));
+        let stmts = vec![
+            read(),
+            SorobanStmt::Let {
+                name: "var_2".into(),
+                mutable: false,
+                value: SorobanExpr::Local(2),
+            },
+            read(),
+        ];
+        let (out, owner) = split_shared_in_stmts(stmts, 2, 9);
+        assert!(matches!(&out[0], SorobanStmt::Expr(SorobanExpr::Local(2))));
+        assert!(matches!(
+            &out[1],
+            SorobanStmt::Let { name, value: SorobanExpr::Local(2), .. } if name == "var_9"
+        ));
+        assert!(matches!(
+            &out[2],
+            SorobanStmt::Expr(SorobanExpr::UnknownVal)
+        ));
+        assert!(owner == SharedOwner::Mixed);
+
+        // A definition on one path only: the reads inside and after it are
+        // holes too.
+        let stmts = vec![
+            SorobanStmt::If {
+                condition: SorobanExpr::BoolLiteral(true),
+                then_body: vec![SorobanStmt::Assign {
+                    target: "var_2".into(),
+                    value: SorobanExpr::I32Literal(1),
+                }],
+                else_body: vec![read()],
+            },
+            read(),
+        ];
+        let (out, _) = split_shared_in_stmts(stmts, 2, 9);
+        let SorobanStmt::If {
+            then_body,
+            else_body,
+            ..
+        } = &out[0]
+        else {
+            panic!("{out:?}")
+        };
+        assert!(matches!(&then_body[0], SorobanStmt::Assign { target, .. } if target == "var_9"));
+        assert!(matches!(
+            &else_body[0],
+            SorobanStmt::Expr(SorobanExpr::UnknownVal)
+        ));
+        assert!(matches!(
+            &out[1],
+            SorobanStmt::Expr(SorobanExpr::UnknownVal)
+        ));
+
+        // No definition of its own: every read stays the caller's.
+        let (out, owner) = split_shared_in_stmts(vec![read()], 2, 9);
+        assert!(matches!(&out[0], SorobanStmt::Expr(SorobanExpr::Local(2))));
+        assert!(owner == SharedOwner::Caller);
+    }
+
     /// Issue #66: a keyed get wrapper's variant comes from the parameter it
     /// hands its key constructor. The liquidity pool's func 20 passes its
     /// index parameter straight in; fxdao-oracle's func 48 stores its
@@ -41577,7 +43085,9 @@ mod tests {
         let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![], 1);
         ctx.store_frame_slot(0, 8, StackVal::I64(7), 8);
         let from = ctx.slot_write_log.borrow().len();
+        GUARD_HOLED_SLOTS.with(|r| r.borrow_mut().clear());
         ctx.clobber_frame(0, Some((8, 16)));
+        assert!(GUARD_HOLED_SLOTS.with(|r| r.borrow_mut().remove(&(0, 8))));
         let to = ctx.slot_write_log.borrow().len();
         let finals = ctx.arm_slot_finals(from, to);
         assert!(
@@ -47237,6 +48747,277 @@ mod tests {
         );
     }
 
+    /// The address of the first `i32.const n` in `seq`.
+    fn const_addr(seq: &[super::super::structurize::StructuredBlock], n: i32) -> Option<usize> {
+        use super::super::structurize::StructuredBlock as SB;
+        seq.iter().find_map(|b| match b {
+            SB::Instruction(i @ crate::wasm::ir::WasmInstr::I32Const(c)) if *c == n => {
+                Some(i as *const crate::wasm::ir::WasmInstr as usize)
+            }
+            SB::Block { body, .. } | SB::Loop { body, .. } => const_addr(body, n),
+            SB::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => const_addr(then_body, n).or_else(|| const_addr(else_body, n)),
+            _ => None,
+        })
+    }
+
+    /// A block an `if` arm leaves closes at every first instruction it can
+    /// continue into: inside a following block and loop, past the end of
+    /// the arm that holds it, into both arms of a following `if` (and past
+    /// one with an empty arm). Greptile on #196: only a following plain
+    /// instruction closed it.
+    #[test]
+    fn a_slot_exit_closes_wherever_its_block_continues() {
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
+        let (blk, iff) = (
+            WI::Block {
+                block_type: BlockType::Empty,
+            },
+            WI::If {
+                block_type: BlockType::Empty,
+            },
+        );
+        let lp = WI::Loop {
+            block_type: BlockType::Empty,
+        };
+        let seq = super::super::structurize::structurize(&[
+            // A: `block { if { br 1 } .. }`, then a block holding a loop.
+            blk.clone(),
+            WI::LocalGet(0),
+            iff.clone(),
+            WI::I32Const(1),
+            WI::Drop,
+            WI::Br(1),
+            WI::End,
+            WI::I32Const(2),
+            WI::Drop,
+            WI::End,
+            blk.clone(),
+            lp,
+            WI::I32Const(3),
+            WI::Drop,
+            WI::End,
+            WI::End,
+            // B: the last thing in an `if` arm.
+            WI::LocalGet(1),
+            iff.clone(),
+            blk.clone(),
+            WI::LocalGet(0),
+            iff.clone(),
+            WI::Br(1),
+            WI::End,
+            WI::Nop,
+            WI::End,
+            WI::Else,
+            WI::I32Const(6),
+            WI::Drop,
+            WI::End,
+            WI::I32Const(7),
+            WI::Drop,
+        ]);
+        let (mut branches, mut closes) = (HashMap::new(), HashMap::new());
+        register_slot_exit_arms(&seq, &[], &mut branches, &mut closes);
+        assert_eq!(branches.len(), 2, "both arms leave their blocks");
+        let closes_at = |n: i32| closes.get(&const_addr(&seq, n).unwrap()).cloned();
+        assert_eq!(
+            closes_at(3).map(|k| k.len()),
+            Some(1),
+            "A closes in the loop"
+        );
+        assert_eq!(
+            closes_at(7).map(|k| k.len()),
+            Some(1),
+            "B closes past its arm"
+        );
+        assert_eq!(closes_at(6), None, "the other arm is not after B");
+
+        // A following `if` is entered by both arms, or past an empty one.
+        let tail = super::super::structurize::structurize(&[
+            iff,
+            WI::I32Const(4),
+            WI::Drop,
+            WI::End,
+            WI::I32Const(9),
+            WI::Drop,
+        ]);
+        let entries = slot_exit_entries(&tail, &[]);
+        assert_eq!(
+            entries,
+            vec![const_addr(&tail, 4).unwrap(), const_addr(&tail, 9).unwrap()]
+        );
+    }
+
+    /// Empty `if`s after an exit block rejoin: each is walked once, not
+    /// `2^n` times (Greptile on #196: 40 of them stalled the walk). A body
+    /// with no exit block registers nothing.
+    #[test]
+    fn empty_ifs_after_a_slot_exit_are_walked_once() {
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
+        let iff = WI::If {
+            block_type: BlockType::Empty,
+        };
+        let mut instrs = vec![
+            WI::Block {
+                block_type: BlockType::Empty,
+            },
+            WI::LocalGet(0),
+            iff.clone(),
+            WI::Br(1),
+            WI::End,
+            WI::Nop,
+            WI::End,
+        ];
+        // The conditions first, then the empty `if`s that pop them.
+        instrs.extend(std::iter::repeat_n(WI::LocalGet(0), 40));
+        for _ in 0..40 {
+            instrs.extend([iff.clone(), WI::End]);
+        }
+        instrs.extend([WI::I32Const(9), WI::Drop]);
+        let seq = super::super::structurize::structurize(&instrs);
+        let (mut branches, mut closes) = (HashMap::new(), HashMap::new());
+        register_slot_exit_arms(&seq, &[], &mut branches, &mut closes);
+        assert_eq!((branches.len(), closes.len()), (1, 1));
+        let ifs = &seq[seq.len() - 42..];
+        assert!(matches!(
+            ifs[0],
+            super::super::structurize::StructuredBlock::IfElse { .. }
+        ));
+        assert_eq!(
+            slot_exit_entries(ifs, &[]),
+            vec![const_addr(&seq, 9).unwrap()],
+            "every path through the `if`s reaches the constant"
+        );
+
+        let plain = super::super::structurize::structurize(&instrs[7..]);
+        let (mut branches, mut closes) = (HashMap::new(), HashMap::new());
+        register_slot_exit_arms(&plain, &[], &mut branches, &mut closes);
+        assert!(branches.is_empty() && closes.is_empty());
+    }
+
+    /// The join at a [`SlotExitArms`] close is a write: an enclosing `if`
+    /// joins its arms from the write log, and read the default there
+    /// (Greptile on #196). A loop-carried slot is left alone.
+    #[test]
+    fn a_slot_exit_join_is_in_the_write_log() {
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![], 0);
+        SLOT_EXIT_ARMS.with(|r| {
+            let mut r = r.borrow_mut();
+            *r = SlotExitArms::default();
+            r.branches.insert(1, 100);
+            r.closes.insert(2, vec![100]);
+        });
+        ctx.promoted_slots.insert((0, 8), 3);
+        ctx.frame_slots
+            .borrow_mut()
+            .insert((0, 8), StackVal::I64(1));
+        ctx.frame_slots
+            .borrow_mut()
+            .insert((0, 0), StackVal::I64(5));
+        let pre = ctx.slot_write_log.borrow().len();
+        ctx.slot_exit_arms_at(1);
+        ctx.frame_slots
+            .borrow_mut()
+            .insert((0, 8), StackVal::I64(2));
+        ctx.store_frame_slot(0, 0, StackVal::I64(7), 8);
+        GUARD_HOLED_SLOTS.with(|r| r.borrow_mut().clear());
+        {
+            cov_mark::check!(slot_exit_arm_differs);
+            ctx.slot_exit_arms_at(2);
+        }
+        SLOT_EXIT_ARMS.with(|r| *r.borrow_mut() = SlotExitArms::default());
+        // A guard reading the joined slot keeps a hole (PR #193 review).
+        assert!(GUARD_HOLED_SLOTS.with(|r| r.borrow_mut().remove(&(0, 0))));
+        assert_eq!(
+            ctx.frame_slots.borrow().get(&(0, 0)),
+            Some(&StackVal::Unknown)
+        );
+        assert_eq!(
+            ctx.frame_slots.borrow().get(&(0, 8)),
+            Some(&StackVal::I64(2))
+        );
+        let end = ctx.slot_write_log.borrow().len();
+        let finals = ctx.arm_slot_finals(pre, end);
+        assert!(
+            finals
+                .iter()
+                .any(|(k, v, _)| *k == (0, 0) && *v == StackVal::Unknown),
+            "the arm's final is the join: {finals:?}"
+        );
+    }
+
+    /// A run of instructions a recognizer consumes still closes the block
+    /// exits at its first instruction (PR #193 review: a decoded `bool`
+    /// read right after the block skipped the join).
+    #[test]
+    fn a_skipped_instruction_still_closes_slot_exits() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::WasmInstr as WI;
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![], 0);
+        let run = [
+            SB::Instruction(WI::LocalGet(5)),
+            SB::Instruction(WI::I32Const(1)),
+            SB::Instruction(WI::I32And),
+        ];
+        let SB::Instruction(first) = &run[0] else {
+            unreachable!()
+        };
+        let first = first as *const WI as usize;
+        SLOT_EXIT_ARMS.with(|r| {
+            let mut r = r.borrow_mut();
+            *r = SlotExitArms::default();
+            r.branches.insert(1, 100);
+            r.closes.insert(first, vec![100]);
+        });
+        ctx.store_frame_slot(0, 0, StackVal::I64(5), 8);
+        ctx.slot_exit_arms_at(1);
+        ctx.store_frame_slot(0, 0, StackVal::I64(7), 8);
+        ctx.before_skipped_instructions(&run);
+        SLOT_EXIT_ARMS.with(|r| *r.borrow_mut() = SlotExitArms::default());
+        assert_eq!(
+            ctx.frame_slots.borrow().get(&(0, 0)),
+            Some(&StackVal::Unknown)
+        );
+    }
+
+    /// An inlined body ending with a block an `if` arm leaves closes that
+    /// block at the body's end (PR #193 review): the caller reads the slots
+    /// its exits left.
+    #[test]
+    fn an_inlined_body_closes_the_block_it_ends_with() {
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
+        let iff = WI::If {
+            block_type: BlockType::Empty,
+        };
+        let instrs = [
+            WI::Block {
+                block_type: BlockType::Empty,
+            },
+            WI::LocalGet(0),
+            iff,
+            WI::Br(1),
+            WI::End,
+            WI::Nop,
+            WI::End,
+        ];
+        let seq = super::super::structurize::structurize(&instrs);
+        SLOT_EXIT_ARMS.with(|r| *r.borrow_mut() = SlotExitArms::default());
+        let end = register_inline_body_arms(&seq);
+        let closes_at_end = SLOT_EXIT_ARMS.with(|r| r.borrow().closes.contains_key(&end));
+        unregister_inline_body_arms();
+        assert!(closes_at_end);
+        assert_eq!(end % 2, 1, "no instruction's address");
+        assert!(SLOT_EXIT_ARMS.with(|r| r.borrow().closes.is_empty()));
+    }
+
     /// A returned value block left by a `br_if` carrying a parameter and
     /// falling through with another: neither alone is the result (issue
     /// #80, PR #195 review). The block's handler consumes the leading
@@ -51128,6 +52909,230 @@ mod tests {
         let module = WasmModule::parse(&wasm).expect("parse");
         assert!(static_bytes_stored_to(&module, &[(1048576, 1048581)]));
         assert!(!static_bytes_stored_to(&module, &[(1048581, 1048586)]));
+    }
+
+    /// A guard that reads a slot left unknown as one of several values (a
+    /// loop body lifted again, a block's exits joined, an opaque call's
+    /// write) is kept with a hole, not dropped as a stale loop condition
+    /// (PR #193 reviews).
+    #[test]
+    fn a_guard_holed_slot_read_keeps_its_guard() {
+        use crate::wasm::ir::WasmInstr;
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        for relifted in [false, true] {
+            GUARD_HOLED_SLOTS.with(|r| {
+                let mut r = r.borrow_mut();
+                r.clear();
+                if relifted {
+                    r.insert((0, 8));
+                }
+            });
+            let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![], 1);
+            ctx.frame_slots
+                .borrow_mut()
+                .insert((0, 8), StackVal::Unknown);
+            ctx.stack.push(StackVal::FrameSlot(0, SlotOffset::at(0)));
+            ctx.lift_instruction(&WasmInstr::I64Load(8));
+            assert_eq!(ctx.reads_guard_holed, relifted);
+        }
+        GUARD_HOLED_SLOTS.with(|r| r.borrow_mut().clear());
+    }
+
+    #[test]
+    fn writes_on_every_path_and_the_blocks_a_loop_rewrites() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
+        // A loop body: 1 runs on every path; 2 only in an `if` arm; 3 after
+        // a `br_if` to the end of its block (passed by); 4 before that
+        // `br_if`; 5 after the block; 6 after a `br_if` back to the header.
+        let instrs = [
+            WI::I32Const(1),
+            WI::Drop,
+            WI::LocalGet(0),
+            WI::If {
+                block_type: BlockType::Empty,
+            },
+            WI::I32Const(2),
+            WI::Drop,
+            WI::End,
+            WI::Block {
+                block_type: BlockType::Empty,
+            },
+            WI::I32Const(4),
+            WI::Drop,
+            WI::LocalGet(0),
+            WI::BrIf(0),
+            WI::I32Const(3),
+            WI::Drop,
+            WI::End,
+            WI::I32Const(5),
+            WI::Drop,
+            WI::LocalGet(0),
+            WI::BrIf(0),
+            WI::I32Const(6),
+            WI::Drop,
+        ];
+        let seq = super::super::structurize::structurize(&instrs);
+        let dom = dominating_instructions(&seq);
+        let at = |n| const_addr(&seq, n).unwrap();
+        for (n, every) in [
+            (1, true),
+            (2, false),
+            (3, false),
+            (4, true),
+            (5, true),
+            (6, true),
+        ] {
+            assert_eq!(dom.contains(&at(n)), every, "{n}");
+        }
+        assert!(!rewrites_loop_blocks(&seq, 0));
+        // A block a branch leaves for the header is lifted from a copy.
+        let back = [
+            WI::Block {
+                block_type: BlockType::Empty,
+            },
+            WI::LocalGet(0),
+            WI::BrIf(1),
+            WI::End,
+        ];
+        let seq = super::super::structurize::structurize(&back);
+        assert!(matches!(seq[0], SB::Block { .. }));
+        assert!(rewrites_loop_blocks(&seq, 0));
+    }
+
+    /// Only a write on every path to a read gives it this pass's value; a
+    /// copy's accesses count as both (PR #198 review).
+    #[test]
+    fn a_conditional_or_copied_write_does_not_exempt_a_stale_read() {
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let key = (0, 8);
+        for (first_write_at, dominating, stale) in [
+            (0x100, true, false),
+            (0x100, false, true),
+            (UNCLASSIFIED_AT, false, true),
+        ] {
+            let ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![], 0);
+            let classes = LoopAccessClasses {
+                loads: [0x200].into_iter().collect(),
+                stores: [0x300].into_iter().collect(),
+                dominating: if dominating {
+                    [first_write_at].into_iter().collect()
+                } else {
+                    HashSet::new()
+                },
+            };
+            let write = |at| SlotWrite {
+                key,
+                prev: None,
+                new: StackVal::I64(1),
+                width: 8,
+                depth: 0,
+                at,
+            };
+            ctx.slot_write_log.borrow_mut().push(write(first_write_at));
+            ctx.slot_read_log.borrow_mut().push((key, 1, 0x200));
+            ctx.slot_write_log.borrow_mut().push(write(0x300));
+            assert_eq!(
+                ctx.loop_carried_stale_slots(&classes, 0, 0) == vec![key],
+                stale,
+                "{first_write_at:#x} dominating: {dominating}"
+            );
+        }
+        // A read in a copy, written later in the body: stale.
+        let ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![], 0);
+        let classes = LoopAccessClasses {
+            loads: HashSet::new(),
+            stores: HashSet::new(),
+            dominating: HashSet::new(),
+        };
+        ctx.slot_read_log
+            .borrow_mut()
+            .push((key, 0, UNCLASSIFIED_AT));
+        ctx.slot_write_log.borrow_mut().push(SlotWrite {
+            key,
+            prev: None,
+            new: StackVal::I64(1),
+            width: 8,
+            depth: 0,
+            at: UNCLASSIFIED_AT,
+        });
+        assert_eq!(ctx.loop_carried_stale_slots(&classes, 0, 0), vec![key]);
+    }
+
+    /// Issue #34: a loop's spilled counter is read and written at the same
+    /// address on every pass; the walk through a buffer moves. A write on
+    /// the path that leaves the loop is not seen by a later pass.
+    #[test]
+    fn loop_accesses_that_stay_put_and_writes_the_loop_repeats_after() {
+        use super::super::structurize::{StructuredBlock as SB, structurize};
+        use crate::wasm::ir::WasmInstr as W;
+        let wasm = wat::parse_str(
+            r#"(module (memory 1)
+                (func (param i32 i32)
+                    loop
+                        local.get 0
+                        local.get 0 i32.load offset=8 i32.const 1 i32.sub
+                        i32.store offset=8
+                        local.get 1 i32.load offset=4 drop
+                        local.get 1 i32.const 4 i32.add local.set 1
+                        local.get 0 i32.load offset=8 br_if 0
+                    end
+                    loop
+                        local.get 0 i32.load offset=16
+                        if
+                            local.get 0 i32.const 0 i32.store offset=16
+                            return
+                        end
+                        local.get 0 i32.const 1 i32.store offset=20
+                        br 0
+                    end))"#,
+        )
+        .expect("wat parses");
+        let module = WasmModule::parse(&wasm).expect("module parses");
+        let func = module.get_function(0).expect("function");
+        let body = structurize(&func.body);
+        let loops: Vec<&Vec<SB>> = body
+            .iter()
+            .filter_map(|b| match b {
+                SB::Loop { body, .. } => Some(body),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(loops.len(), 2);
+        let at = |body: &[SB], want: &dyn Fn(&W) -> bool| -> Vec<usize> {
+            let mut instrs = Vec::new();
+            collect_instrs(body, &mut instrs);
+            instrs
+                .into_iter()
+                .filter(|i| want(i))
+                .map(|i| i as *const W as usize)
+                .collect()
+        };
+        let no_calls = |_: u32| None;
+
+        let (loads, stores) = loop_invariant_accesses(loops[0], &no_calls);
+        let counter = at(loops[0], &|i| matches!(i, W::I32Load(8) | W::I32Store(8)));
+        let walk = at(loops[0], &|i| matches!(i, W::I32Load(4)));
+        assert_eq!(counter.len(), 3);
+        assert!(
+            counter
+                .iter()
+                .all(|a| loads.contains(a) || stores.contains(a))
+        );
+        assert_eq!((loads.len(), stores.len()), (2, 1));
+        assert!(!loads.contains(&walk[0]), "the buffer walk moves");
+        let reaching = reaching_loop_back_edge(loops[0]);
+        assert!(stores.iter().all(|s| reaching.contains(s)));
+
+        let reaching = reaching_loop_back_edge(loops[1]);
+        let leaving = at(loops[1], &|i| matches!(i, W::I32Store(16)));
+        let staying = at(loops[1], &|i| matches!(i, W::I32Store(20)));
+        assert!(!reaching.contains(&leaving[0]), "the store before `return`");
+        assert!(reaching.contains(&staying[0]), "the store before `br 0`");
     }
 
     #[test]
