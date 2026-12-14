@@ -870,8 +870,12 @@ use std::process::Command;
 /// `Result` getter had already removed the two errors main's field-read
 /// hole removes.
 ///
-/// 189 → 178: main's opaque-call frame writes (−11, above) on top.
-const ERROR_CEILING: u32 = 178;
+/// Unchanged at 189 with main's opaque-call frame writes (above): every
+/// contract keeps the count it has here without them, so main's −11 is
+/// not in this branch's count. Against main this branch is aqua-amm +5,
+/// aqua-rewards +2, each blend pool +6, band −1, blend-emitter −1 and
+/// soroban-domains −8, the same as before the merge.
+const ERROR_CEILING: u32 = 189;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
