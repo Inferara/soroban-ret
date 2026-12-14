@@ -808,7 +808,10 @@ use std::process::Command;
 /// keep proven tests, −10). blend-emitter 9 → 6: its `balance` reads
 /// compared two untyped `Val`s rendered twice each; they are one
 /// `invoke_contract::<i128>` each now.
-const ERROR_CEILING: u32 = 195;
+/// → 193 (issue #66: blend's pools read the backstop's `pool_data` as a
+/// placeholder struct, `invoke_contract::<PoolDataResult>`, −2). Each pool
+/// 9 → 8: the untyped call's lost decode checks are gone.
+const ERROR_CEILING: u32 = 193;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
