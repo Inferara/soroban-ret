@@ -36,6 +36,18 @@ soroswap-CAG5LRYQ returns `Ok` once (`Ok(())`), down from six; restoration
 tuple-`Result` rendering (#150) is pinned by a unit test, since no corpus
 function renders one any more.
 
+### Fixed — a call the lift does not follow leaves the frame it writes unknown (issue #66)
+
+- A call past the inline depth limit that received an address in the
+  caller's frame kept every slot there as it was before the call, so a load
+  after it read an earlier value. aqua-rewards matched a decoded status over
+  integer and `bool` literals the slot held for another read, and called
+  `contains_key` on that. The bytes such a callee can write through the
+  address are now bounded by a scan of its body (stores at constant offsets
+  from it, followed into the calls it makes), and the slots in them are
+  unknown after the call; a callee the scan can't follow clears every slot
+  from the address on. Corpus soundness ceiling 191 → 180.
+
 ### Fixed — a copy is not inlined past a `let` that shadows its source, and a field read off an empty collection is a hole (issue #80)
 
 - The optimizer inlined `let b = a;` into a later read of `b` even when a

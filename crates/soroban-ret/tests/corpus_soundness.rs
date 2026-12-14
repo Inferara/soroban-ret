@@ -828,7 +828,11 @@ use std::process::Command;
 /// `extend_ttl(vec.instance_threshold, vec.instance_ttl)` read two fields off
 /// a `Vec::new`; lightecho 6 → 5: `var_8_2.asset_u32` read a field off an
 /// integer literal, now `prices_elem.asset_u32`.
-const ERROR_CEILING: u32 = 191;
+/// → 180 (issue #66: a call the lift does not follow leaves the frame bytes
+/// it can write unknown, −11). aqua-rewards is the only contract whose output
+/// changes: a value matched over literals a slot held before the call — and
+/// the receivers read from it — are holes now.
+const ERROR_CEILING: u32 = 180;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
