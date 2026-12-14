@@ -828,6 +828,10 @@ use std::process::Command;
 /// `extend_ttl(vec.instance_threshold, vec.instance_ttl)` read two fields off
 /// a `Vec::new`; lightecho 6 → 5: `var_8_2.asset_u32` read a field off an
 /// integer literal, now `prices_elem.asset_u32`.
+/// → 180 (issue #66: a call the lift does not follow leaves the frame bytes
+/// it can write unknown, −11). aqua-rewards is the only contract whose output
+/// changes: a value matched over literals a slot held before the call — and
+/// the receivers read from it — are holes now.
 ///
 /// 195 → 194 (issue #80): band's per-symbol `Result` getter is lifted per
 /// path; the loop's test is its `Ok` tag, not a misread `symbol_rates`
@@ -865,7 +869,9 @@ use std::process::Command;
 /// lightecho 6 → 5. Band is unchanged at 4: this branch's per-path
 /// `Result` getter had already removed the two errors main's field-read
 /// hole removes.
-const ERROR_CEILING: u32 = 189;
+///
+/// 189 → 178: main's opaque-call frame writes (−11, above) on top.
+const ERROR_CEILING: u32 = 178;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
