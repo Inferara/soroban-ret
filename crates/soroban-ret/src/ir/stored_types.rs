@@ -1131,6 +1131,7 @@ mod tests {
             events: Default::default(),
             meta: Vec::new(),
             spec_entries: Vec::new(),
+            synthetic_structs: std::collections::BTreeMap::new(),
         };
         for name in ["Config", "Other"] {
             registry.structs.insert(
