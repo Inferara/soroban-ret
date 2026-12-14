@@ -17,10 +17,13 @@ from constants, globals and locals the body never writes) and whether a
 store lies on a path that comes back to the loop's header. Where the body
 reads such a slot before a repeating store to it, the body is lifted again
 from the state before the loop with that slot unknown. The re-lift runs in
-31 loops across the mainnet corpus; none of those values reaches the
-output today, so no corpus output changes. An earlier version that skipped
-the classification also holed per-iteration buffer reads, such as the
-SDK's argument conversion loops.
+31 loops across the mainnet corpus. A guard that reads such a slot keeps
+its condition as a hole rather than being dropped as a stale loop
+condition: band's `env.ledger().timestamp()` call after its ref-data loop
+is now under `if todo!()`, where it had run unconditionally. No other
+corpus output changes. An earlier version that skipped the classification
+also holed per-iteration buffer reads, such as the SDK's argument
+conversion loops.
 
 ### Fixed — a local a branch leaves with another value is not the fall-through's constant (issue #80)
 

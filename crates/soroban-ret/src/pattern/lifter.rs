@@ -2284,6 +2284,7 @@ impl<'a> LiftContext<'a> {
         drop(ctx);
         self.restore_shared(*snap);
         JOIN_BINDING_CTR.with(|c| c.set(join_ctr));
+        RELIFTED_SLOTS.with(|r| r.borrow_mut().extend(stale.iter().copied()));
         for key in stale {
             self.frame_slots.borrow_mut().insert(key, StackVal::Unknown);
         }
@@ -9742,6 +9743,9 @@ impl<'a> LiftContext<'a> {
                             // deliberately NOT poisoned: those resolutions
                             // happen under recognizer control, where adopted
                             // then-arm values are part of audited shapes.
+                            if matches!(v, StackVal::Unknown) && relifted_slot((id, slot)) {
+                                self.reads_guard_holed = true;
+                            }
                             if self.loop_depth > 0 || *DBG_LOOPRBW {
                                 let wpos = self.slot_write_log.borrow().len();
                                 self.slot_read_log.borrow_mut().push((
@@ -17002,6 +17006,7 @@ fn lift_function_body_once(
         t.clear();
         niche_proof_arms(&structured, &mut t);
     });
+    RELIFTED_SLOTS.with(|r| r.borrow_mut().clear());
     SLOT_EXIT_ARMS.with(|r| {
         let mut r = r.borrow_mut();
         *r = SlotExitArms::default();
@@ -33074,6 +33079,24 @@ thread_local! {
     /// How many rewritten copies of a loop's blocks are being lifted: their
     /// instructions are logged at [`UNCLASSIFIED_AT`].
     static CLONED_LIFT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The frame slots a loop body was lifted again with unknown, in the
+    /// function being lifted (see `lift_loop_body_relifting_stale`).
+    static RELIFTED_SLOTS: RefCell<HashSet<(u32, i32)>> = RefCell::new(HashSet::new());
+}
+
+/// Whether `key` is a slot a loop body was lifted again with unknown: a
+/// guard that reads it while it is still unknown may hold or not, so it is
+/// kept with a hole (PR #193 review), as for a local a guarded block's join
+/// left unknown. Not a stale loop condition: dropping the guard would run
+/// its body on every path. Out of line: the load handler is at the stack
+/// limit.
+#[cold]
+#[inline(never)]
+fn relifted_slot(key: (u32, i32)) -> bool {
+    RELIFTED_SLOTS.with(|r| {
+        let r = r.borrow();
+        !r.is_empty() && r.contains(&key)
+    })
 }
 
 /// A loop body's accesses, by instruction address (issue #34).
@@ -52473,6 +52496,34 @@ mod tests {
         let module = WasmModule::parse(&wasm).expect("parse");
         assert!(static_bytes_stored_to(&module, &[(1048576, 1048581)]));
         assert!(!static_bytes_stored_to(&module, &[(1048581, 1048586)]));
+    }
+
+    /// A guard that reads a slot a loop body was lifted again with unknown
+    /// is kept with a hole, not dropped as a stale loop condition (PR #193
+    /// review).
+    #[test]
+    fn a_relifted_slot_read_keeps_its_guard() {
+        use crate::wasm::ir::WasmInstr;
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        for relifted in [false, true] {
+            RELIFTED_SLOTS.with(|r| {
+                let mut r = r.borrow_mut();
+                r.clear();
+                if relifted {
+                    r.insert((0, 8));
+                }
+            });
+            let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![], 1);
+            ctx.frame_slots
+                .borrow_mut()
+                .insert((0, 8), StackVal::Unknown);
+            ctx.stack.push(StackVal::FrameSlot(0, SlotOffset::at(0)));
+            ctx.lift_instruction(&WasmInstr::I64Load(8));
+            assert_eq!(ctx.reads_guard_holed, relifted);
+        }
+        RELIFTED_SLOTS.with(|r| r.borrow_mut().clear());
     }
 
     #[test]
