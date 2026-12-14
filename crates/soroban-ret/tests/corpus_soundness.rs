@@ -823,7 +823,13 @@ use std::process::Command;
 /// mismatches were gone; the two blend pools +6 each are in-place
 /// mutations chained as values (`vec.push_back(..).first_index_of(..)`,
 /// E0599 on `()`), holes before only because the receiver's name was taken.
-const ERROR_CEILING: u32 = 190;
+///
+/// 190 → 188 (issue #80): a local a `br` out of a block leaves with another
+/// value is unknown after it, not the fall-through's constant.
+/// aqua-rewards −2: `deposit`'s two `min_shares` guards tested a value
+/// joined from a constant arm and a `u128 >= 0` arm (E0308); they are
+/// holes now.
+const ERROR_CEILING: u32 = 188;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

@@ -9221,6 +9221,7 @@ impl<'a> LiftContext<'a> {
                 if matches!(instr, WasmInstr::BrIf(_)) {
                     self.stack.pop(); // condition
                 }
+                self.note_block_exit(instr);
             }
             WasmInstr::BrTable { .. } => {
                 self.stack.pop();
@@ -10862,7 +10863,9 @@ impl<'a> LiftContext<'a> {
                         }
                     } else {
                         // Regular block - transparent pass-through
+                        let key = self.open_block_exits(body);
                         self.lift_structured(body);
+                        self.close_block_exits(key);
                     }
                 }
                 StructuredBlock::Loop { body, block_type } => {
@@ -12689,6 +12692,101 @@ impl<'a> LiftContext<'a> {
         } else {
             StackVal::Eqz(Box::new(test))
         })
+    }
+
+    /// Registers the branches in `body` that leave it (`br k` / `br_if k`
+    /// with `k` equal to their nesting depth inside it), keyed by the
+    /// body's address. Returns that key.
+    #[inline(never)]
+    fn open_block_exits(&self, body: &[super::structurize::StructuredBlock]) -> Vec<usize> {
+        use super::structurize::StructuredBlock as B;
+        use crate::wasm::ir::WasmInstr as W;
+        fn walk(seq: &[B], depth: u32, key: usize, out: &mut HashMap<usize, usize>) {
+            for b in seq {
+                match b {
+                    B::Instruction(i @ (W::Br(k) | W::BrIf(k))) if *k == depth => {
+                        out.insert(i as *const W as usize, key);
+                    }
+                    B::Block { body, .. } | B::Loop { body, .. } => walk(body, depth + 1, key, out),
+                    B::IfElse {
+                        then_body,
+                        else_body,
+                        ..
+                    } => {
+                        walk(then_body, depth + 1, key, out);
+                        walk(else_body, depth + 1, key, out);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let key = body.as_ptr() as usize;
+        let mut mine = HashMap::new();
+        walk(body, 0, key, &mut mine);
+        let addrs: Vec<usize> = mine.keys().copied().collect();
+        BLOCK_EXIT_BRANCHES.with(|m| m.borrow_mut().extend(mine));
+        BLOCK_EXIT_LOCALS.with(|m| m.borrow_mut().remove(&key));
+        let mut out = vec![key];
+        out.extend(addrs);
+        out
+    }
+
+    /// A branch the walk passes without taking: if it leaves a block
+    /// registered by [`Self::open_block_exits`], remember the locals it
+    /// carries there.
+    fn note_block_exit(&self, instr: &crate::wasm::ir::WasmInstr) {
+        let addr = instr as *const crate::wasm::ir::WasmInstr as usize;
+        if let Some(key) = BLOCK_EXIT_BRANCHES.with(|m| m.borrow().get(&addr).copied()) {
+            BLOCK_EXIT_LOCALS.with(|m| {
+                m.borrow_mut()
+                    .entry(key)
+                    .or_default()
+                    .push(self.locals.clone())
+            });
+        }
+    }
+
+    /// The end of a block registered by [`Self::open_block_exits`]: a local
+    /// the walk reaches the end with as a constant, which a branch out of it
+    /// carried with another value, is unknown. Only a constant: a value the
+    /// walk built is often already the join (a recognizer read
+    /// `get(k).unwrap_or(0)` off the branch that skips the read), but a
+    /// constant is one path's, and taken as the join it folds every test of
+    /// it (blend-backstop's `Option` tag set to `0` on a `br` path and `1`
+    /// on the fall-through, read as always `Some`).
+    #[inline(never)]
+    fn close_block_exits(&mut self, opened: Vec<usize>) {
+        // The block's own branches are forgotten here: addresses are reused
+        // by later bodies, and a stale entry would take another function's
+        // branch for one of these.
+        let Some((&key, branches)) = opened.split_first() else {
+            return;
+        };
+        BLOCK_EXIT_BRANCHES.with(|m| {
+            let mut m = m.borrow_mut();
+            for b in branches {
+                if m.get(b) == Some(&key) {
+                    m.remove(b);
+                }
+            }
+        });
+        let Some(exits) = BLOCK_EXIT_LOCALS.with(|m| m.borrow_mut().remove(&key)) else {
+            return;
+        };
+        for carried in &exits {
+            for (l, v) in carried.iter().enumerate() {
+                if let Some(cur) = self.locals.get_mut(l)
+                    && matches!(cur, StackVal::I32(_) | StackVal::I64(_))
+                    && cur != v
+                {
+                    cov_mark::hit!(block_exit_local_differs);
+                    *cur = StackVal::Unknown;
+                    // Unknown but not stale: a later guard that tests it
+                    // keeps a hole for its condition (PR #197 review).
+                    self.guard_holed_locals.borrow_mut().insert(l as u32);
+                }
+            }
+        }
     }
 
     fn join_if_result_values(&self, tv: &StackVal, ev: &StackVal) -> Option<StackVal> {
@@ -16115,6 +16213,8 @@ fn lift_function_body_once(
         register_slot_exit_arms(&structured, &[], branches, closes);
         register_slot_exit_arms(&unrewritten, &[], branches, closes);
     });
+    BLOCK_EXIT_BRANCHES.with(|m| m.borrow_mut().clear());
+    BLOCK_EXIT_LOCALS.with(|m| m.borrow_mut().clear());
     I128_LOWER_FAILURES.with(|c| c.set(0));
     ctx.exact_function = restructured;
     ctx.at_body_top = true;
@@ -20508,6 +20608,15 @@ thread_local! {
     /// [`SlotExitArms`]).
     static SLOT_EXIT_ARMS: RefCell<SlotExitArms> = RefCell::new(SlotExitArms::default());
     static TRAP_BRANCH_GUARDS: RefCell<HashMap<usize, Option<usize>>> =
+        RefCell::new(HashMap::new());
+    /// Branches out of a `block` the walk lifts as straight-line code, by
+    /// instruction address, to that block's address; and the locals each
+    /// such branch carried when the walk passed it (issue #80). The walk
+    /// consumes such a branch as a no-op, so at the block's end it sees
+    /// only the fall-through path's locals: a local whose value on a
+    /// branch path differs is unknown there.
+    static BLOCK_EXIT_BRANCHES: RefCell<HashMap<usize, usize>> = RefCell::new(HashMap::new());
+    static BLOCK_EXIT_LOCALS: RefCell<HashMap<usize, Vec<Vec<StackVal>>>> =
         RefCell::new(HashMap::new());
     /// The `if` arms of the function being lifted, inlined helpers
     /// included, that leave a local proven different from a constant, by
