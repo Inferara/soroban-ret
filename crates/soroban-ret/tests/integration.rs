@@ -5388,6 +5388,30 @@ fn a_void_helper_early_return_puts_its_error_in_the_else() {
     );
 }
 
+#[test]
+fn blend_reads_the_backstops_pool_data_as_a_placeholder_struct() {
+    // Issue #66: blend's pools call the backstop's `pool_data` and decode its
+    // `PoolBackstopData`, a type of the backstop's spec, not theirs. The call
+    // was untyped and each field's decode check a lost `if todo!() { panic!() }`.
+    // The struct is declared under a placeholder name, kept out of the spec,
+    // and the call is the typed call that decodes it.
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/blend-fixed-pool-CAJJZSGM.wasm");
+    let source = decompile(wasm).expect("decompilation failed");
+    assert!(source.contains(
+        "#[contracttype(export = false)]\n#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]\npub struct PoolDataResult {\n    pub blnd: i128,\n    pub q4w_pct: i128,\n    pub shares: i128,\n    pub token_spot_price: i128,\n    pub tokens: i128,\n    pub usdc: i128,\n}"
+    ));
+    assert_in_fn(
+        &source,
+        "pub fn update_status",
+        &[
+            "env.invoke_contract::<PoolDataResult>(\n            &backstop,\n            &symbol_short!(\"pool_data\"),\n            vec![&env, todo!(\"unknown value\")],\n        );\n        let mut var_3 = todo!(\"unknown value\");",
+        ],
+    );
+    // A local holding the high half of `q4w_pct` is not `q4w_pct`.
+    assert!(!source.contains("= pool_data.q4w_pct;"));
+    assert!(!source.contains("invoke_contract::<soroban_sdk::Val>(\n            &backstop,\n            &symbol_short!(\"pool_data\")"));
+}
+
 /// aqua-amm's `apply_upgrade` stores the result of reading `FutureWASM`,
 /// after `update_current_contract_wasm` with it. The store of the read's
 /// value turned the last statement into its `let` whatever that statement
