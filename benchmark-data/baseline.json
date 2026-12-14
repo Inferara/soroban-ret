@@ -22,7 +22,7 @@
       "fn_clean": 16,
       "fn_partial": 55,
       "fn_logic_lost": 5,
-      "artifacts_total": 1880,
+      "artifacts_total": 1878,
       "wasm_size": 54833,
       "error": null
     },
@@ -77,7 +77,7 @@
     {
       "file": "blend-fixed-pool-CAJJZSGM.wasm",
       "entity": "Blend Fixed Pool",
-      "restoration_pct": 84.5,
+      "restoration_pct": 84.6,
       "spec_functions": 27,
       "fn_clean": 4,
       "fn_partial": 20,
@@ -101,7 +101,7 @@
     {
       "file": "blend-yieldblox-pool-CCCCIQSD.wasm",
       "entity": "Blend Yieldblox Pool",
-      "restoration_pct": 84.5,
+      "restoration_pct": 84.6,
       "spec_functions": 27,
       "fn_clean": 4,
       "fn_partial": 20,
