@@ -77,12 +77,12 @@
     {
       "file": "blend-fixed-pool-CAJJZSGM.wasm",
       "entity": "Blend Fixed Pool",
-      "restoration_pct": 84.0,
+      "restoration_pct": 84.6,
       "spec_functions": 27,
       "fn_clean": 4,
       "fn_partial": 20,
       "fn_logic_lost": 3,
-      "artifacts_total": 590,
+      "artifacts_total": 575,
       "wasm_size": 57328,
       "error": null
     },
@@ -101,24 +101,24 @@
     {
       "file": "blend-yieldblox-pool-CCCCIQSD.wasm",
       "entity": "Blend Yieldblox Pool",
-      "restoration_pct": 84.0,
+      "restoration_pct": 84.6,
       "spec_functions": 27,
       "fn_clean": 4,
       "fn_partial": 20,
       "fn_logic_lost": 3,
-      "artifacts_total": 590,
+      "artifacts_total": 575,
       "wasm_size": 57328,
       "error": null
     },
     {
       "file": "comet-blnd-usdc-amm-CAS3FL6T.wasm",
       "entity": "Comet BLND-USDC AMM",
-      "restoration_pct": 89.6,
+      "restoration_pct": 89.9,
       "spec_functions": 30,
       "fn_clean": 5,
       "fn_partial": 25,
       "fn_logic_lost": 0,
-      "artifacts_total": 135,
+      "artifacts_total": 130,
       "wasm_size": 29046,
       "error": null
     },

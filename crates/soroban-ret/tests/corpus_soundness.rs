@@ -833,8 +833,10 @@ use std::process::Command;
 /// joined from a constant arm and a `u128 >= 0` arm (E0308); they are
 /// holes now.
 ///
-/// 188 → 186: the two blend pools' −1 each from main (above).
-const ERROR_CEILING: u32 = 186;
+/// Unchanged at 188 with main's `PoolDataResult` (above): each blend pool
+/// keeps the same 14 errors with it or without it here, so main's −2 is
+/// not in this branch's count.
+const ERROR_CEILING: u32 = 188;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
