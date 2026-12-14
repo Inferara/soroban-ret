@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a local a branch leaves with another value is not the fall-through's constant (issue #80)
+
+The lifter walks a plain `block` as straight-line code and passes each `br`
+out of it, so after the block every local holds the value the fall-through
+path left. Where that is a constant and a branch out of the block carried
+another value, the constant is one path's: taken as the join it folds every
+later test of the local and stores one path's value. lightecho's
+`add_prices` stored the decode failure path's encoded `134217736` as each
+record's `PriceData.timestamp`; aqua-rewards' `deposit` and
+`estimate_deposit` tested `min_shares >= 0` on an unsigned amount; blend's
+pools published a literal `1` in an event payload. Such a local is now
+unknown after the block (only a constant: a value the walk built is often
+already the join). In fxdao-oracle's `set_records` the asset's decode tag
+is now unknown, and the read keyed by it is no longer rendered: it was
+`get(&AssetsKeys::AssetsData).unwrap()`, a field-less key for the helper's
+`has`-guarded read of the asset's own entry, trapping where the contract
+returns `None`. No other corpus output changes. Hard compile errors
+190 → 188 (aqua-rewards); equivalence unchanged (0 divergences, 2929
+holes).
+
+### Fixed — a record loaded in an early-exit arm is not its default (issue #80)
+
+`block { if c { A; br 1 } R }`: the lifter walks past the `br` and runs `R`
+after `A`, so a frame slot both write held `R`'s value whatever `c` was.
+blend's positions loader is `if has(key) { unpack the stored maps; br 1 }
+default`, so the default's three empty maps replaced what it loaded:
+`bad_debt` wrote the backstop's positions back as `Positions { .. }` of
+fresh maps and tested `len() > 0` of a fresh map. A slot the arm and the
+rest of the block write differently is now unknown after the block. The
+corpus gains holes where it showed defaults (blend's pools, domains'
+partial records, one aqua `swaps_chain` loop whose payload is an error on
+the exit path) and recovers aqua's `get_liquidity` call. Compile-error
+ceiling 193 → 190; equivalence unchanged (0 divergences).
+
 ### Fixed — a `Result` getter left from a nested block keeps its paths (issue #80)
 
 A storage getter that writes its `Ok` / `Err` tag from a value block, and

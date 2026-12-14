@@ -660,7 +660,10 @@ fn test_decompile_errors() {
 
 #[test]
 fn test_decompile_events() {
-    cov_mark::check!(lost_muxed_id_is_a_hole);
+    // The muxed id's `Option` tag is `None` on the fall-through and the id's
+    // on the `br` path, so the lift leaves it unknown (issue #80) before the
+    // `lost_muxed_id_is_a_hole` pass would turn the constant into a hole.
+    cov_mark::check!(block_exit_local_differs);
     let wasm = include_bytes!("../../../tests/fixtures/test_events.wasm");
     let source = decompile(wasm).expect("decompilation failed");
     // Event struct + field order matters: `from` and `to` are topics; `amount`
@@ -5572,5 +5575,53 @@ fn a_helpers_joined_bool_used_as_a_number_is_one_or_zero() {
     assert!(
         flat.contains("(if var_") && flat.contains("{ 1 } else { 0 }) * b"),
         "the helper's flag is read as a number:\n{src}"
+    );
+}
+
+/// Issue #80: blend's positions loader is `block { if has(key) { unpack the
+/// stored maps into out; br 1 } default(out) }`. The walk passed the `br`,
+/// so the default's three `map_new()`s replaced what it loaded, and
+/// `bad_debt` wrote the backstop's positions back as empty maps (and tested
+/// `len() > 0` of a fresh map). A slot the arm and the default write
+/// differently is unknown after the block.
+#[test]
+fn a_loaded_record_is_not_its_default() {
+    cov_mark::check!(slot_exit_arm_differs);
+    let pool = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/blend-fixed-pool-CAJJZSGM.wasm"
+    ))
+    .expect("decompile blend pool");
+    let body = body_after(&pool, "pub fn bad_debt(");
+    assert!(
+        !body.contains("Positions {"),
+        "a fabricated record:\n{body}"
+    );
+    assert!(
+        !body.contains("map.len() > 0"),
+        "a fresh map's length:\n{body}"
+    );
+}
+
+/// Issue #80: a local a `br` out of a block carries with another value than
+/// the fall-through's constant is unknown after the block. lightecho's
+/// `add_prices` decodes each price's timestamp into a local that the decode
+/// failure path leaves at another value; the walk took the fall-through's
+/// constant (the encoded `134217736`) as the stored `PriceData.timestamp`.
+#[test]
+fn a_local_left_by_a_branch_is_not_the_fall_through_constant() {
+    cov_mark::check!(block_exit_local_differs);
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/lightecho-CDOR3QD2.wasm"
+    ))
+    .expect("decompile lightecho");
+    let body = body_after(&src, "pub fn add_prices(");
+    assert!(
+        !body.contains("timestamp: var_8_2") && !body.contains("timestamp: 134217736"),
+        "one path's constant stored:\n{body}"
+    );
+    // The record's write is kept, its lost value a hole.
+    assert!(
+        squashed(body).contains(".temporary() .set::<"),
+        "the record's write is gone:\n{body}"
     );
 }

@@ -261,8 +261,25 @@ const CALLEES: &[(&str, &str)] = &[("test_import_contract", "test_add_u64")];
 /// Max contracts that may hard-panic the harness (should be zero).
 const ERRORED_MAX: usize = 0;
 
+/// The stack the gate runs on: a main thread's 8 MiB, where the CLI runs,
+/// not a test thread's 2 MiB. The lifter recurses over a contract's
+/// structured blocks and a debug build's frames are large: blend-backstop
+/// needs about 1.8 MiB, so on 2 MiB any lifter change could tip the gate
+/// over without changing what it decompiles.
+const GATE_STACK: usize = 8 << 20;
+
 #[test]
 fn equivalence_within_ceiling() {
+    std::thread::Builder::new()
+        .name("equivalence".into())
+        .stack_size(GATE_STACK)
+        .spawn(equivalence_gate)
+        .expect("spawn the gate thread")
+        .join()
+        .unwrap_or_else(|e| std::panic::resume_unwind(e));
+}
+
+fn equivalence_gate() {
     if std::env::var("SOROBAN_RET_EQUIV").as_deref() != Ok("1") {
         eprintln!(
             "skipping equivalence: set SOROBAN_RET_EQUIV=1 to run the recompile→host→diff gate \
