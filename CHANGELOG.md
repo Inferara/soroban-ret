@@ -33,6 +33,43 @@ Equivalence unchanged (0 divergences, 2929 holes). Corpus errors 193 → 194:
 the reads expose a pre-existing wrong operand in aqua-rewards'
 `swap_strict_receive` and a wrong tuple in aqua-amm's `init_standard_pool`.
 
+### Fixed — a lifted value two unbound locals both reach is bound to neither (issue #80)
+
+- `bind_unbound_locals` binds a local the walk read but never bound to the
+  standalone call just before its first read. It visited the locals in a
+  hash set's order, which changes from run to run, so when two locals reached
+  back to the same call the first one visited took it: blend's `flash_loan`,
+  with the stack-frame slots known, named either of an inlined helper's two
+  collections `self_addr` depending on the run. The locals are now visited in
+  index order, and a call two of them would claim is bound to neither — which
+  one holds its value can't be told.
+
+No output change on main (corpus and fixtures byte-identical): the shared
+claim first appears with the stack-frame change in progress for issue #66.
+
+### Fixed — a missing-key trap through `Option::unwrap`'s panic is the read's `.unwrap()` (issue #66)
+
+- A helper that reads an optional storage value and then traps on `None`
+  through a panic helper whose message is exactly Rust's
+  ``called `Option::unwrap()` on a `None` value`` lifted as
+  `if todo!() { panic!() }` before the read. The guard tests the read's own
+  found/missing flag, so it is the read's `.unwrap()`: the guard is gone
+  and the read stays `get(&k).unwrap()`. A guard raising a contract error,
+  or a panic with any other message, is left as it was.
+- A keyed storage-get wrapper took "the first constant argument" as its key
+  variant. fxdao-oracle's func 48 stores its arguments as the key's fields
+  and sets the tag itself, so `set_records` read a made-up
+  `AssetsKeys::AssetsData` with `.unwrap()` that traps where the original
+  returns `None`. The variant now comes only from the parameter the
+  wrapper passes straight to its key constructor (the liquidity pool's
+  func 20); otherwise the wrapper is not lifted as a keyed get.
+
+5 guards removed and 1 wrong read dropped, all in fxdao-oracle (restoration
+88.5 → 90.0, clean functions 1 → 4; overall 87.0 → 87.1). Corpus errors
+unchanged (193). Equivalence: 0 divergences, hole cases 2929 → 2730.
+`set_records`' remaining writes are still wrong on main (lost loop,
+fieldless keys) and now sit behind a `todo!()` value.
+
 ### Fixed — a storage flag read through a defaulting `bool` getter is the condition it guards (issue #66)
 
 - Comet reads its `Freeze` flag through a helper that is
