@@ -20,8 +20,11 @@ from the state before the loop with that slot unknown. The re-lift runs in
 31 loops across the mainnet corpus. A guard that reads such a slot keeps
 its condition as a hole rather than being dropped as a stale loop
 condition: band's `env.ledger().timestamp()` call after its ref-data loop
-is now under `if todo!()`, where it had run unconditionally. No other
-corpus output changes. An earlier version that skipped the classification
+is now under `if todo!()`, where it had run unconditionally. The same
+holds for a slot a block's exits join to unknown, and one a call the lift
+does not follow overwrites: aqua-rewards' reward-token balance and reserve
+reads in two functions, and the blend pools' ledger timestamp read, are
+now behind the guard that skips them. No other corpus output changes. An earlier version that skipped the classification
 also holed per-iteration buffer reads, such as the SDK's argument
 conversion loops.
 

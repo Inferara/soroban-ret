@@ -2284,7 +2284,7 @@ impl<'a> LiftContext<'a> {
         drop(ctx);
         self.restore_shared(*snap);
         JOIN_BINDING_CTR.with(|c| c.set(join_ctr));
-        RELIFTED_SLOTS.with(|r| r.borrow_mut().extend(stale.iter().copied()));
+        GUARD_HOLED_SLOTS.with(|r| r.borrow_mut().extend(stale.iter().copied()));
         for key in stale {
             self.frame_slots.borrow_mut().insert(key, StackVal::Unknown);
         }
@@ -5152,6 +5152,7 @@ impl<'a> LiftContext<'a> {
                 // The call's: it is the write.
                 at: self.cur_instr,
             });
+            GUARD_HOLED_SLOTS.with(|r| r.borrow_mut().insert(key));
             self.slot_taints.borrow_mut().remove(&key);
         }
         let mut journal = self.slot_defs.borrow_mut();
@@ -9784,7 +9785,7 @@ impl<'a> LiftContext<'a> {
                             // deliberately NOT poisoned: those resolutions
                             // happen under recognizer control, where adopted
                             // then-arm values are part of audited shapes.
-                            if matches!(v, StackVal::Unknown) && relifted_slot((id, slot)) {
+                            if matches!(v, StackVal::Unknown) && guard_holed_slot((id, slot)) {
                                 self.reads_guard_holed = true;
                             }
                             if self.loop_depth > 0 || *DBG_LOOPRBW {
@@ -10753,6 +10754,7 @@ impl<'a> LiftContext<'a> {
                 }
             }
         }
+        GUARD_HOLED_SLOTS.with(|r| r.borrow_mut().extend(differs.iter().copied()));
         for k in differs {
             cov_mark::hit!(slot_exit_arm_differs);
             // An enclosing `if` joins its arms from the write log: logged,
@@ -17137,7 +17139,7 @@ fn lift_function_body_once(
         t.clear();
         niche_proof_arms(&structured, &mut t);
     });
-    RELIFTED_SLOTS.with(|r| r.borrow_mut().clear());
+    GUARD_HOLED_SLOTS.with(|r| r.borrow_mut().clear());
     SLOT_EXIT_ARMS.with(|r| {
         let mut r = r.borrow_mut();
         *r = SlotExitArms::default();
@@ -33283,21 +33285,24 @@ thread_local! {
     /// How many rewritten copies of a loop's blocks are being lifted: their
     /// instructions are logged at [`UNCLASSIFIED_AT`].
     static CLONED_LIFT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    /// The frame slots a loop body was lifted again with unknown, in the
-    /// function being lifted (see `lift_loop_body_relifting_stale`).
-    static RELIFTED_SLOTS: RefCell<HashSet<(u32, i32)>> = RefCell::new(HashSet::new());
+    /// The frame slots left unknown in the function being lifted because
+    /// they hold one of several values, not because a value was lost: a
+    /// loop body lifted again (see `lift_loop_body_relifting_stale`), a
+    /// block's exits joined (`slot_exit_arms_at`), a call the lift does not
+    /// follow (`clobber_frame`).
+    static GUARD_HOLED_SLOTS: RefCell<HashSet<(u32, i32)>> = RefCell::new(HashSet::new());
 }
 
-/// Whether `key` is a slot a loop body was lifted again with unknown: a
-/// guard that reads it while it is still unknown may hold or not, so it is
-/// kept with a hole (PR #193 review), as for a local a guarded block's join
-/// left unknown. Not a stale loop condition: dropping the guard would run
+/// Whether `key` is a slot left unknown as one of several values
+/// ([`GUARD_HOLED_SLOTS`]): a guard that reads it while it is still unknown
+/// may hold or not, so it is kept with a hole (PR #193 reviews), as for a
+/// local a guarded block's join left unknown. Not a stale loop condition: dropping the guard would run
 /// its body on every path. Out of line: the load handler is at the stack
 /// limit.
 #[cold]
 #[inline(never)]
-fn relifted_slot(key: (u32, i32)) -> bool {
-    RELIFTED_SLOTS.with(|r| {
+fn guard_holed_slot(key: (u32, i32)) -> bool {
+    GUARD_HOLED_SLOTS.with(|r| {
         let r = r.borrow();
         !r.is_empty() && r.contains(&key)
     })
@@ -43080,7 +43085,9 @@ mod tests {
         let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![], 1);
         ctx.store_frame_slot(0, 8, StackVal::I64(7), 8);
         let from = ctx.slot_write_log.borrow().len();
+        GUARD_HOLED_SLOTS.with(|r| r.borrow_mut().clear());
         ctx.clobber_frame(0, Some((8, 16)));
+        assert!(GUARD_HOLED_SLOTS.with(|r| r.borrow_mut().remove(&(0, 8))));
         let to = ctx.slot_write_log.borrow().len();
         let finals = ctx.arm_slot_finals(from, to);
         assert!(
@@ -48918,11 +48925,14 @@ mod tests {
             .borrow_mut()
             .insert((0, 8), StackVal::I64(2));
         ctx.store_frame_slot(0, 0, StackVal::I64(7), 8);
+        GUARD_HOLED_SLOTS.with(|r| r.borrow_mut().clear());
         {
             cov_mark::check!(slot_exit_arm_differs);
             ctx.slot_exit_arms_at(2);
         }
         SLOT_EXIT_ARMS.with(|r| *r.borrow_mut() = SlotExitArms::default());
+        // A guard reading the joined slot keeps a hole (PR #193 review).
+        assert!(GUARD_HOLED_SLOTS.with(|r| r.borrow_mut().remove(&(0, 0))));
         assert_eq!(
             ctx.frame_slots.borrow().get(&(0, 0)),
             Some(&StackVal::Unknown)
@@ -52901,17 +52911,18 @@ mod tests {
         assert!(!static_bytes_stored_to(&module, &[(1048581, 1048586)]));
     }
 
-    /// A guard that reads a slot a loop body was lifted again with unknown
-    /// is kept with a hole, not dropped as a stale loop condition (PR #193
-    /// review).
+    /// A guard that reads a slot left unknown as one of several values (a
+    /// loop body lifted again, a block's exits joined, an opaque call's
+    /// write) is kept with a hole, not dropped as a stale loop condition
+    /// (PR #193 reviews).
     #[test]
-    fn a_relifted_slot_read_keeps_its_guard() {
+    fn a_guard_holed_slot_read_keeps_its_guard() {
         use crate::wasm::ir::WasmInstr;
         let wasm = empty_lift_module();
         let reg = empty_registry();
         let rt = None;
         for relifted in [false, true] {
-            RELIFTED_SLOTS.with(|r| {
+            GUARD_HOLED_SLOTS.with(|r| {
                 let mut r = r.borrow_mut();
                 r.clear();
                 if relifted {
@@ -52926,7 +52937,7 @@ mod tests {
             ctx.lift_instruction(&WasmInstr::I64Load(8));
             assert_eq!(ctx.reads_guard_holed, relifted);
         }
-        RELIFTED_SLOTS.with(|r| r.borrow_mut().clear());
+        GUARD_HOLED_SLOTS.with(|r| r.borrow_mut().clear());
     }
 
     #[test]
