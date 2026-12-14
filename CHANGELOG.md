@@ -24,8 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A loop left from a nested loop (blend-backstop `distribute`) has that
     exit lifted as a `break` of the inner loop only; its other exits stay
     `break`s, or the code after the loop would be lost.
-- An SDK `Val`-tag trap with the rest of the code in its `else` is dropped
-  like the one without (it kept fxdao-oracle from compiling).
+- An SDK `Val`-tag trap with the rest of the code in its `else` keeps both
+  paths, with a hole for its condition (`Tag`/`get_tag()` are not public, so
+  it kept fxdao-oracle from compiling).
 
 Corpus hard errors unchanged at 185, equivalence unchanged (2584 hole
 cases, 0 divergences); no storage, call or event is lost in any function.
