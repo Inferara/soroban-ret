@@ -10311,6 +10311,18 @@ impl<'a> LiftContext<'a> {
         }
     }
 
+    /// What runs before each of `blocks`' instructions, for a run a
+    /// recognizer consumes without lifting them one by one.
+    #[cold]
+    #[inline(never)]
+    fn before_skipped_instructions(&mut self, blocks: &[super::structurize::StructuredBlock]) {
+        for b in blocks {
+            if let super::structurize::StructuredBlock::Instruction(instr) = b {
+                self.before_instruction(instr);
+            }
+        }
+    }
+
     /// A [`SlotExitArms`] `br` keeps the frame slots; the instruction after
     /// its block makes each slot that holds another value now unknown.
     #[cold]
@@ -10748,6 +10760,11 @@ impl<'a> LiftContext<'a> {
                     // decoded `bool` parameter is the parameter (issue #74).
                     if let Some(name) = self.bool_param_read(blocks, i) {
                         cov_mark::hit!(decoded_bool_param_read);
+                        // The three instructions are not lifted one by one:
+                        // what runs before each still runs, a block exit's
+                        // join closing at the first included (PR #193
+                        // review).
+                        self.before_skipped_instructions(&blocks[i..i + 3]);
                         self.stack.push(StackVal::Param(name));
                         i += 3;
                         continue;
@@ -17509,9 +17526,12 @@ fn lift_inline_call_in(
     let fid_start = *ctx.next_frame_id.borrow();
     // This body's arms, for its own lift only: its tree is freed after it,
     // and another tree may reuse the addresses.
-    register_inline_body_arms(&structured);
+    let body_end = register_inline_body_arms(&structured);
     ctx.at_body_top = true;
     ctx.lift_structured(&structured);
+    // The body's end closes the blocks it ends with: the caller reads the
+    // slots their exits left (PR #193 review).
+    ctx.slot_exit_arms_at(body_end);
     unregister_inline_body_arms();
     // A self-recursive helper is inlined only to a fixed depth, so what its
     // lift wrote into the CALLER's frame slots is one unrolled guess, not
@@ -38817,13 +38837,18 @@ struct SlotExitArms {
 /// [`SlotExitArms::inlined`] until [`unregister_inline_body_arms`]. Out of
 /// line, and nothing in the inlining frame: it is on the lifter's
 /// recursion, at the stack limit.
+///
+/// Returns the address standing for the body's end, where the blocks it
+/// ends with close (no instruction runs after them): odd, so no
+/// instruction's.
 #[inline(never)]
-fn register_inline_body_arms(seq: &[super::structurize::StructuredBlock]) {
+fn register_inline_body_arms(seq: &[super::structurize::StructuredBlock]) -> usize {
+    let end = seq.as_ptr() as usize | 1;
     let mut niche = HashMap::new();
     niche_proof_arms(seq, &mut niche);
     NICHE_PROOF_ARMS.with(|t| t.borrow_mut().extend(niche.iter().map(|(k, v)| (*k, *v))));
     let (mut branches, mut closes) = (HashMap::new(), HashMap::new());
-    register_slot_exit_arms(seq, &[], &mut branches, &mut closes);
+    register_slot_exit_arms(seq, &[end], &mut branches, &mut closes);
     SLOT_EXIT_ARMS.with(|r| {
         let mut r = r.borrow_mut();
         r.branches.extend(branches.iter().map(|(k, v)| (*k, *v)));
@@ -38833,6 +38858,7 @@ fn register_inline_body_arms(seq: &[super::structurize::StructuredBlock]) {
         r.inlined
             .push((niche.into_keys().collect(), branches, closes));
     });
+    end
 }
 
 /// Removes what the last [`register_inline_body_arms`] registered.
@@ -47758,6 +47784,73 @@ mod tests {
                 .any(|(k, v, _)| *k == (0, 0) && *v == StackVal::Unknown),
             "the arm's final is the join: {finals:?}"
         );
+    }
+
+    /// A run of instructions a recognizer consumes still closes the block
+    /// exits at its first instruction (PR #193 review: a decoded `bool`
+    /// read right after the block skipped the join).
+    #[test]
+    fn a_skipped_instruction_still_closes_slot_exits() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::WasmInstr as WI;
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![], 0);
+        let run = [
+            SB::Instruction(WI::LocalGet(5)),
+            SB::Instruction(WI::I32Const(1)),
+            SB::Instruction(WI::I32And),
+        ];
+        let SB::Instruction(first) = &run[0] else {
+            unreachable!()
+        };
+        let first = first as *const WI as usize;
+        SLOT_EXIT_ARMS.with(|r| {
+            let mut r = r.borrow_mut();
+            *r = SlotExitArms::default();
+            r.branches.insert(1, 100);
+            r.closes.insert(first, vec![100]);
+        });
+        ctx.store_frame_slot(0, 0, StackVal::I64(5), 8);
+        ctx.slot_exit_arms_at(1);
+        ctx.store_frame_slot(0, 0, StackVal::I64(7), 8);
+        ctx.before_skipped_instructions(&run);
+        SLOT_EXIT_ARMS.with(|r| *r.borrow_mut() = SlotExitArms::default());
+        assert_eq!(
+            ctx.frame_slots.borrow().get(&(0, 0)),
+            Some(&StackVal::Unknown)
+        );
+    }
+
+    /// An inlined body ending with a block an `if` arm leaves closes that
+    /// block at the body's end (PR #193 review): the caller reads the slots
+    /// its exits left.
+    #[test]
+    fn an_inlined_body_closes_the_block_it_ends_with() {
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
+        let iff = WI::If {
+            block_type: BlockType::Empty,
+        };
+        let instrs = [
+            WI::Block {
+                block_type: BlockType::Empty,
+            },
+            WI::LocalGet(0),
+            iff,
+            WI::Br(1),
+            WI::End,
+            WI::Nop,
+            WI::End,
+        ];
+        let seq = super::super::structurize::structurize(&instrs);
+        SLOT_EXIT_ARMS.with(|r| *r.borrow_mut() = SlotExitArms::default());
+        let end = register_inline_body_arms(&seq);
+        let closes_at_end = SLOT_EXIT_ARMS.with(|r| r.borrow().closes.contains_key(&end));
+        unregister_inline_body_arms();
+        assert!(closes_at_end);
+        assert_eq!(end % 2, 1, "no instruction's address");
+        assert!(SLOT_EXIT_ARMS.with(|r| r.borrow().closes.is_empty()));
     }
 
     #[test]
