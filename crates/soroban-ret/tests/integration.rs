@@ -5972,6 +5972,15 @@ fn a_loop_counter_stored_at_its_entry_value_is_a_hole() {
         !body.contains("data.len() <= 0"),
         "the bounds check reads the first pass's index:\n{body}"
     );
+    // The check itself stays, as the loop's first trap, on a hole: after the
+    // iterator's exhaustion test, before the record decode.
+    let squashed: String = body.split_whitespace().collect();
+    assert!(
+        squashed.contains(
+            "loop{iftodo!(\"unknownvalue\"){}else{iftodo!(\"unknownvalue\"){panic!();}else{"
+        ),
+        "the bounds check is gone or reads a value:\n{body}"
+    );
     let src = decompile(include_bytes!(
         "../../../benchmark-data/mainnet/phoenix-amm-CCLZRD4E.wasm"
     ))

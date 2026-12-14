@@ -12,10 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 A loop body is lifted once, so a local it advances holds its entry value
 until the body writes it. fxdao-oracle `set_records` stores its asset index
 into a frame slot from such a local, and its bounds check rendered as
-`if data.len() <= 0 { panic!() }`. A store of a loop-written local that this
-pass has not yet written, still at its entry value, now stores a hole. A
-local the pass wrote earlier holds that pass's value and is kept (phoenix
-`swap`'s `deadline`, stored the same way on every hop). Corpus: that one
+`if data.len() <= 0 { panic!() }`. A store of a loop-written local still at
+its entry value, when that value is an integer constant (a counter's
+start), now stores a hole. Other values are kept: one equal to the entry
+value may be the pass's own write of it (phoenix `swap`'s `deadline`,
+stored the same way on every hop). The plausibility gate now runs on an
+8 MiB thread, like the equivalence gate (a debug build's lift of
+blend-backstop is near a test thread's 2 MiB). Corpus: that one
 condition; hard errors 185, equivalence 2584 / 0 divergences, unchanged.
 
 ### Fixed — loops keep their iteration, and a trap inside one is a panic (issue #80)
