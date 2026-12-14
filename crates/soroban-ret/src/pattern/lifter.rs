@@ -10697,6 +10697,11 @@ impl<'a> LiftContext<'a> {
                     // decoded `bool` parameter is the parameter (issue #74).
                     if let Some(name) = self.bool_param_read(blocks, i) {
                         cov_mark::hit!(decoded_bool_param_read);
+                        // The three instructions are not lifted one by one:
+                        // what runs before each still runs, a value block's
+                        // join closing at the first included (PR #195
+                        // review).
+                        self.before_skipped_instructions(&blocks[i..i + 3]);
                         self.stack.push(StackVal::Param(name));
                         i += 3;
                         continue;
@@ -10707,6 +10712,7 @@ impl<'a> LiftContext<'a> {
                     self.loop_entry_index_hole(blocks, i, instr);
                 }
                 StructuredBlock::Block { body, block_type } => {
+                    self.note_value_block_entry(body);
                     // SDK 30's `v.first()` as an `Option<T>` return (issue #162).
                     if let Some(ret) =
                         self.try_recognize_option_front_set(&blocks[..i], body, &blocks[i + 1..])
@@ -13184,6 +13190,30 @@ impl<'a> LiftContext<'a> {
         }
     }
 
+    /// What runs before each of `blocks`' instructions, for a run a
+    /// recognizer consumes without lifting them one by one.
+    #[cold]
+    #[inline(never)]
+    fn before_skipped_instructions(&mut self, blocks: &[super::structurize::StructuredBlock]) {
+        for b in blocks {
+            if let super::structurize::StructuredBlock::Instruction(instr) = b {
+                self.before_instruction(instr);
+            }
+        }
+    }
+
+    /// A block registered by [`register_returned_value_blocks`] starts: the
+    /// `return`s emitted so far are not its exits (PR #195 review).
+    #[inline(never)]
+    fn note_value_block_entry(&self, body: &[super::structurize::StructuredBlock]) {
+        let key = body.as_ptr() as usize;
+        if !RETURNED_VALUE_BLOCKS.with(|r| r.borrow().keys.contains(&key)) {
+            return;
+        }
+        let returns = count_returns(&self.stmts);
+        RETURNED_VALUE_BLOCKS.with(|r| r.borrow_mut().returns_before.insert(key, returns));
+    }
+
     /// The end of a value block registered by
     /// [`register_returned_value_blocks`], its result on top: where a branch
     /// out of it carried another value, the result is unknown. So it is
@@ -13191,9 +13221,15 @@ impl<'a> LiftContext<'a> {
     /// it emitted: a guard handler that consumes a `br_if` (its value
     /// unseen) makes that exit a `return` of its own (soroswap factory's
     /// `fees_enabled`: `return Err(NotInitialized)`, `return Ok(false)`),
-    /// and one that does not has lost the value.
+    /// and one that does not has lost the value. Only the `return`s
+    /// emitted while the block was lifted count: one before it is no exit
+    /// of it (PR #195 review); a block the walk did not enter has none.
     fn join_returned_value_block(&mut self, key: usize) {
-        let returns = count_returns(&self.stmts);
+        let returns = RETURNED_VALUE_BLOCKS
+            .with(|r| r.borrow().returns_before.get(&key).copied())
+            .map_or(0, |before| {
+                count_returns(&self.stmts).saturating_sub(before)
+            });
         let differs = RETURNED_VALUE_BLOCKS.with(|r| {
             let r = r.borrow();
             let top = self.stack.last();
@@ -38302,6 +38338,10 @@ struct ReturnedValueBlocks {
     tails: Vec<usize>,
     /// The values the branches out of each block carried.
     exits: HashMap<usize, Vec<StackVal>>,
+    /// The registered blocks.
+    keys: HashSet<usize>,
+    /// The `return`s emitted before each block the walk entered.
+    returns_before: HashMap<usize, usize>,
 }
 
 /// Registers the value blocks of `seq` (and of the blocks and `if` arms in
@@ -38362,6 +38402,7 @@ fn register_returned_value_blocks(
                 };
                 if returned && !matches!(block_type, BlockType::Empty) {
                     let key = body.as_ptr() as usize;
+                    r.keys.insert(key);
                     exits(body, 0, key, r);
                     match rest.first() {
                         Some(B::Instruction(first)) => {
@@ -46870,6 +46911,54 @@ mod tests {
                 && !br_if.contains(r#"Return(Some(Param("b")))"#),
             "one exit's value: {br_if}"
         );
+    }
+
+    /// A value block's lost exit is not made up for by a `return` emitted
+    /// before the block (PR #195 review): only those emitted while it was
+    /// lifted count, and a run a recognizer consumes still closes it.
+    #[test]
+    fn a_value_block_counts_only_its_own_returns() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::WasmInstr as WI;
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let body = vec![SB::Instruction(WI::Nop)];
+        let key = body.as_ptr() as usize;
+        let after = [
+            SB::Instruction(WI::LocalGet(5)),
+            SB::Instruction(WI::I32Const(1)),
+            SB::Instruction(WI::I32And),
+        ];
+        let SB::Instruction(first) = &after[0] else {
+            unreachable!()
+        };
+        let close = first as *const WI as usize;
+        for return_inside in [false, true] {
+            RETURNED_VALUE_BLOCKS.with(|r| {
+                let mut r = r.borrow_mut();
+                *r = ReturnedValueBlocks::default();
+                r.keys.insert(key);
+                r.branches.insert(1, (key, 1));
+                r.closes.insert(close, key);
+            });
+            let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![], 0);
+            ctx.stmts
+                .push(SorobanStmt::Return(Some(SorobanExpr::BoolLiteral(true))));
+            ctx.note_value_block_entry(&body);
+            if return_inside {
+                ctx.stmts
+                    .push(SorobanStmt::Return(Some(SorobanExpr::BoolLiteral(false))));
+            }
+            ctx.stack.push(StackVal::Param("x".into()));
+            ctx.before_skipped_instructions(&after);
+            RETURNED_VALUE_BLOCKS.with(|r| *r.borrow_mut() = ReturnedValueBlocks::default());
+            assert_eq!(
+                matches!(ctx.stack.last(), Some(StackVal::Unknown)),
+                !return_inside,
+                "return inside: {return_inside}"
+            );
+        }
     }
 
     #[test]
