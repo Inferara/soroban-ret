@@ -33301,15 +33301,18 @@ fn loop_invariant_accesses(
 }
 
 /// Whether a block body never reaches its own end: its last instruction is
-/// a `br`, `return` or `unreachable`, so the block is left only by the
-/// branches that target its end.
+/// a `br` past the block, a `return` or an `unreachable`, so the block is
+/// left only by the branches that target its end. Not a `br 0`: that one
+/// targets the block's own end, and its path goes on after the block (PR
+/// #199 review).
 fn never_falls_through(body: &[super::structurize::StructuredBlock]) -> bool {
     use super::structurize::StructuredBlock as B;
     use crate::wasm::ir::WasmInstr as W;
-    matches!(
-        body.last(),
-        Some(B::Instruction(W::Br(_) | W::Return | W::Unreachable) | B::SafetyNetUnreachable)
-    )
+    match body.last() {
+        Some(B::Instruction(W::Br(k))) => *k > 0,
+        Some(B::Instruction(W::Return | W::Unreachable) | B::SafetyNetUnreachable) => true,
+        _ => false,
+    }
 }
 
 /// Lift-time address of an instruction lifted from a copy of the body (a
@@ -41700,6 +41703,24 @@ mod tests {
     //! for narrow unit tests of attacker-surface helpers so future regressions
     //! land here first.
     use super::*;
+
+    /// A block body ending in `br 0` reaches the block's own end; one ending
+    /// in a `br` past it, a `return` or an `unreachable` does not (PR #199
+    /// review).
+    #[test]
+    fn only_a_branch_past_the_block_never_falls_through() {
+        use crate::pattern::structurize::StructuredBlock as B;
+        use crate::wasm::ir::WasmInstr as W;
+        let ends = |i: W| super::never_falls_through(&[B::Instruction(W::Nop), B::Instruction(i)]);
+        assert!(!ends(W::Br(0)));
+        assert!(ends(W::Br(1)));
+        assert!(ends(W::Br(2)));
+        assert!(ends(W::Return));
+        assert!(ends(W::Unreachable));
+        assert!(!ends(W::Nop));
+        assert!(super::never_falls_through(&[B::SafetyNetUnreachable]));
+        assert!(!super::never_falls_through(&[]));
+    }
 
     /// A caller binding passed to a helper inside an enum payload, a map or
     /// `Some(..)` is the caller's (Greptile on PR #194).
