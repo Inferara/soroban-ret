@@ -875,7 +875,12 @@ use std::process::Command;
 /// not in this branch's count. Against main this branch is aqua-amm +5,
 /// aqua-rewards +2, each blend pool +6, band −1, blend-emitter −1 and
 /// soroban-domains −8, the same as before the merge.
-const ERROR_CEILING: u32 = 189;
+///
+/// 189 → 187: a decode arm that never reaches its block's end leaves its
+/// constants behind (issue #80). Each reflector −1: `set_price`'s update
+/// loop, which had no exit, has its (held) one, and the vector pushed to
+/// after it is no longer the `Vec::new` rustc could not type (E0283).
+const ERROR_CEILING: u32 = 187;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

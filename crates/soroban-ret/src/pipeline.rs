@@ -9994,6 +9994,33 @@ mod tests {
         }
     }
 
+    /// A stored value that is a lost Val encoding, where the old guess
+    /// would have named the one unused parameter, is a hole (issue #73).
+    #[test]
+    fn an_artifact_stored_value_is_a_hole() {
+        cov_mark::check!(stage_4h_artifact_holed);
+        let params = vec![FnParam {
+            name: "init_value".to_string(),
+            type_def: ScSpecTypeDef::I64,
+        }];
+        let mut body = vec![SorobanStmt::Expr(SorobanExpr::StorageSet {
+            storage_type: StorageType::Instance,
+            key: Box::new(SorobanExpr::SymbolLiteral("k".to_string())),
+            value: Box::new(SorobanExpr::Add(
+                Box::new(SorobanExpr::Mul(
+                    Box::new(SorobanExpr::I64Literal(3)),
+                    Box::new(SorobanExpr::UnknownVal),
+                )),
+                Box::new(SorobanExpr::UnknownVal),
+            )),
+        })];
+        resolve_unused_invoke_params(&mut body, &params);
+        let SorobanStmt::Expr(SorobanExpr::StorageSet { value, .. }) = &body[0] else {
+            panic!("{body:?}");
+        };
+        assert!(matches!(**value, SorobanExpr::UnknownVal), "{value:?}");
+    }
+
     #[test]
     fn coerce_i128_invoke_types_retypes_call_in_subtraction() {
         // `balance() - amount` where `balance` is an untyped cross-contract call:

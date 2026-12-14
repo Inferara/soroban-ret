@@ -11467,6 +11467,9 @@ impl<'a> LiftContext<'a> {
                         {
                             self.stack = body_ctx.stack;
                             self.locals = body_ctx.locals;
+                            if never_falls_through(post) {
+                                self.restore_dead_arm_constants(&pre_branch_locals);
+                            }
                             self.memory_stores = body_ctx.memory_stores;
                             // Filter Return(None)+Panic pairs when the outer
                             // block has a guard error path — these are block-exit
@@ -13706,6 +13709,27 @@ impl<'a> LiftContext<'a> {
                     // keeps a hole for its condition (PR #197 review).
                     self.guard_holed_locals.borrow_mut().insert(l as u32);
                 }
+            }
+        }
+    }
+
+    /// After a guard whose body never reaches its block's end (see
+    /// [`never_falls_through`]), the code after the block runs only when the
+    /// branch is taken, with `pre`, the locals it carried. A constant the
+    /// body wrote is that body's path alone, and goes back to its value in
+    /// `pre` (issue #80: fxdao-oracle's `u64` decode ran its error arm's
+    /// `ConversionError` into the small-value arm's `>> 8`, and
+    /// `set_records` stored `134217736`). A value the body computed is kept
+    /// as before: in the SDK's small/object `Val` split it is the value
+    /// either arm decodes, and the walk follows it to the result (taking
+    /// `pre` there lost `test_auth`'s typed `invoke` return).
+    #[cold]
+    #[inline(never)]
+    fn restore_dead_arm_constants(&mut self, pre: &[StackVal]) {
+        for (cur, was) in self.locals.iter_mut().zip(pre) {
+            if matches!(cur, StackVal::I32(_) | StackVal::I64(_)) && cur != was {
+                cov_mark::hit!(dead_arm_constant_restored);
+                *cur = was.clone();
             }
         }
     }
@@ -33274,6 +33298,18 @@ fn loop_invariant_accesses(
     let mut out = (HashSet::new(), HashSet::new());
     walk_invariant_accesses(body, &written, call_arity, &mut out);
     out
+}
+
+/// Whether a block body never reaches its own end: its last instruction is
+/// a `br`, `return` or `unreachable`, so the block is left only by the
+/// branches that target its end.
+fn never_falls_through(body: &[super::structurize::StructuredBlock]) -> bool {
+    use super::structurize::StructuredBlock as B;
+    use crate::wasm::ir::WasmInstr as W;
+    matches!(
+        body.last(),
+        Some(B::Instruction(W::Br(_) | W::Return | W::Unreachable) | B::SafetyNetUnreachable)
+    )
 }
 
 /// Lift-time address of an instruction lifted from a copy of the body (a

@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a decode arm that leaves its block no longer leaks its constants (issue #80)
+
+The SDK's `u64` decode is three arms in nested blocks: an error arm that
+sets `ConversionError` and leaves by a `br`, a small-value arm (`v >> 8`)
+reached only by a branch to the block's end, and the object arm. The lifter
+lifts the arm after a tag check as the path that runs and carried the error
+arm's constant into the small-value arm, so fxdao-oracle's `set_records`
+stored `ConversionError >> 8` (`134217736`) as a price timestamp. After an
+arm that never reaches its block's end, a local it set to a constant goes
+back to its value at the branch; a value it computed is kept, as before.
+
+- fxdao-oracle `set_records`: the stored `134217736` is a hole.
+- `test_constructor` / `contract_with_constructor`: `init_value` and
+  `init_value * 2` are stored where there were holes (the third value is
+  still one); `test_import_contract` passes the decoded `x` and `y`.
+- reflector `set_price`: its update loop, which had no exit, has a held one
+  and the push after it; lightecho `add_prices` stores a `PriceData` with
+  holes where it rendered an unrecognized host call.
+- Corpus hard errors 189 → 187, equivalence hole cases 2730 → 2584 with 0
+  divergences, restoration 87.1 → 87.0 (the reflector and lightecho holes).
+
 ### Added — loop reads of a slot the loop rewrites are lifted again (issue #34)
 
 The lifter lifts a loop body once, against the frame slots as they were

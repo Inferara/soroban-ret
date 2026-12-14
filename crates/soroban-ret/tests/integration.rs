@@ -760,11 +760,21 @@ fn test_decompile_constructor() {
             "DataKey::Instance(_) => env.storage().instance().get(&key)",
         ],
     );
-    // The constructor's three stored values (`init_value`, `init_value * 2`,
-    // `init_value * 3`) are lost Val encodings: three holes, and no guessed
-    // `&init_value` (issue #73).
-    assert_eq!(source.matches("todo!(").count(), 3, "{source}");
-    assert!(!source.contains("&init_value"), "{source}");
+    // The constructor stores `init_value`, `init_value * 2` and
+    // `init_value * 3`. The first two are decoded (issue #80: the encode's
+    // error arm no longer leaks into its small-value arm); the third is a
+    // lost Val encoding, a hole, not a guessed `&init_value` (issue #73).
+    assert_in_fn(
+        &source,
+        "pub fn __constructor",
+        &[
+            "DataKey::Persistent(init_key), &init_value)",
+            "&(init_value * 2))",
+            "todo!(",
+        ],
+    );
+    assert_eq!(source.matches("todo!(").count(), 1, "{source}");
+    assert_eq!(source.matches("&init_value)").count(), 1, "{source}");
 }
 
 // -------------------------------------------------------------------------
@@ -1307,9 +1317,8 @@ fn test_decompile_contract_with_constructor() {
     //  - DataKey enum with tuple variants
     //  - match expression dispatch over DataKey
     //  - __constructor host function
-    // The stored values are computed from `init_value`; the Val-encoding
-    // artifacts they leave are holes, not `&init_value` (issue #73).
-    cov_mark::check!(stage_4h_artifact_holed);
+    // The stored values are computed from `init_value`; a Val-encoding
+    // artifact one leaves is a hole, not `&init_value` (issue #73).
     let wasm = include_bytes!("../../../tests/fixtures/contract_with_constructor.wasm");
     let source = decompile(wasm).expect("decompilation failed");
     // DataKey variants must appear in declared order.
@@ -1332,29 +1341,29 @@ fn test_decompile_contract_with_constructor() {
         &[
             "env.storage()",
             ".persistent()",
-            "DataKey::Persistent(init_key)",
-            "todo!(\"unknown value\")",
+            "DataKey::Persistent(init_key), &init_value",
             "env.storage()",
             ".temporary()",
             // `* 2` compiled to a bare (wrapping) i32.shl; the wrapping-exact
             // render is `<< 1` — `* 2` would trap on overflow under the
             // canonical checked rebuild where the original wrapped (issue #38
             // t24). `* 3` below is a genuine multiply and keeps its render.
-            "DataKey::Temp(init_key << 1)",
-            "todo!(\"unknown value\")",
+            "DataKey::Temp(init_key << 1), &(init_value * 2)",
             "env.storage()",
             ".instance()",
             "DataKey::Instance(init_key * 3)",
             "todo!(\"unknown value\")",
         ],
     );
-    // The values are lost Val encodings, and the bytecode stores
-    // `init_value`, `init_value << 1` (overflow-checked) and `init_value * 3`
-    // (overflow-checked): naming the unused parameter in each place read
-    // back two wrong values, so each is a hole (issue #73).
-    assert!(
-        !source.contains("&init_value"),
-        "a stored value guessed as the unused parameter:\n{source}"
+    // The bytecode stores `init_value`, `init_value << 1` (overflow-checked)
+    // and `init_value * 3` (overflow-checked). Naming the parameter in each
+    // place read back two wrong values, so a value whose encoding is lost is
+    // a hole (issue #73). The first two are decoded (issue #80: the encode's
+    // error arm no longer leaks into its small-value arm); the third is not.
+    assert_eq!(
+        source.matches("&init_value)").count(),
+        1,
+        "the parameter named for another stored value:\n{source}"
     );
     // get_data: match-arm order mirrors the enum declaration.
     assert_in_fn(
@@ -1373,8 +1382,8 @@ fn test_decompile_contract_with_constructor() {
             ".get(&key)",
         ],
     );
-    // The constructor's three holes, nothing else.
-    assert_eq!(source.matches("todo!(").count(), 3, "{source}");
+    // The constructor's one hole, nothing else.
+    assert_eq!(source.matches("todo!(").count(), 1, "{source}");
 }
 
 #[test]
@@ -3640,12 +3649,15 @@ fn try_invoke_result_mapping_is_a_hole_not_an_unwrap() {
         !src.contains(".unwrap()"),
         "no fabricated unwrap of the try result:\n{src}"
     );
-    // One hole per try-invoking function's result, plus the `x` / `y`
-    // arguments of each of the three calls: re-encoded `u64`s, holes rather
-    // than guessed parameters (issue #73).
+    // One hole per try-invoking function's result. The `x` / `y` arguments
+    // of the three calls are the re-encoded `u64` parameters, decoded
+    // (issue #80: the encode's error arm no longer leaks into its
+    // small-value arm), where they were holes rather than guesses (#73).
+    assert_eq!(src.matches("todo!(\"unknown value\")").count(), 2, "{src}");
     assert_eq!(
-        src.matches("todo!(\"unknown value\")").count(),
-        2 + 3 * 2,
+        src.matches("vec![&env, x.into_val(&env), y.into_val(&env)]")
+            .count(),
+        3,
         "{src}"
     );
 }
@@ -5753,9 +5765,11 @@ fn a_local_left_by_a_branch_is_not_the_fall_through_constant() {
         !body.contains("timestamp: var_8_2") && !body.contains("timestamp: 134217736"),
         "one path's constant stored:\n{body}"
     );
-    // The record's write is kept, its lost value a hole.
+    // The record's write is kept, its lost values holes.
     assert!(
-        squashed(body).contains(".temporary() .set::<"),
+        squashed(body)
+            .replace(' ', "")
+            .contains(".temporary().set::<"),
         "the record's write is gone:\n{body}"
     );
 }
@@ -5803,5 +5817,26 @@ fn a_result_val_encoder_is_ok_only_under_a_proven_tag() {
     assert!(
         body.contains("todo!(\"decompiled return value\")"),
         "{body}"
+    );
+}
+
+/// Issue #80: an SDK `u64` decode is `block { block { tag == 64 → br_if;
+/// block { tag == 6 → br_if; err = ConversionError; br 2 } v >> 8; br 1 }
+/// obj_to_u64(v) }`. The guard handler lifts the arm after a tag check as
+/// the path that runs, and the error arm's constant ran into the
+/// small-value arm: fxdao-oracle's `set_records` stored
+/// `ConversionError >> 8` (`134217736`) as a price timestamp. An arm that
+/// never reaches its block's end leaves its constants behind.
+#[test]
+fn a_decode_error_arm_constant_does_not_reach_the_next_arm() {
+    cov_mark::check!(dead_arm_constant_restored);
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/fxdao-oracle-CB5OTV4G.wasm"
+    ))
+    .expect("decompile fxdao-oracle");
+    let body = body_after(&src, "pub fn set_records(");
+    assert!(
+        !body.contains("134217736"),
+        "a decode error stored:\n{body}"
     );
 }
