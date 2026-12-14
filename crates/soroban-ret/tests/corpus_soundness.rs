@@ -861,8 +861,11 @@ use std::process::Command;
 /// return-type error (an `Address` returned as its lost value) is gone,
 /// as it holds ambiguity errors back in a function with other errors.
 ///
-/// 190 → 187: main's field-read and shadowed-copy fixes (−3, above) on top.
-const ERROR_CEILING: u32 = 187;
+/// 190 → 189: main's field-read and shadowed-copy fixes (above) on top:
+/// lightecho 6 → 5. Band is unchanged at 4: this branch's per-path
+/// `Result` getter had already removed the two errors main's field-read
+/// hole removes.
+const ERROR_CEILING: u32 = 189;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
