@@ -5413,6 +5413,16 @@ pub(crate) fn is_bool_typed(e: &SorobanExpr) -> bool {
     ) {
         return true;
     }
+    // A storage read defaulting to `false`: `get(..).unwrap_or(false)` is a
+    // `bool` (issue #66, comet's `Freeze` flag).
+    if let SorobanExpr::StorageGet {
+        on_missing: Some(miss),
+        ..
+    } = e
+        && matches!(**miss, SorobanExpr::BoolLiteral(_))
+    {
+        return true;
+    }
     // Soroban methods that return `bool`: collection membership/emptiness queries
     // (`Map::contains_key`, `Vec::contains`, `*::is_empty`), crypto checks and
     // `Option`/`Result` tests. The lifter lowers the WASM `i32` result of these
