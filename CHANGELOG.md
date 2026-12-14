@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — an enum built from a runtime row is a hole, not its first variant (issue #80)
+
+The lifter recognizes a helper that builds an enum value (a `br_table` over
+the variant, `symbol_new` and `vec_new`) and takes the variant from its
+first argument when that is a constant. Any other first argument (a pointer
+to a row the caller builds in its frame) named variant 0, so keyed records
+were written and read under the wrong key, with no hole:
+
+- fxdao-oracle: `set_records` wrote both per-asset records under
+  `AssetsKeys::AssetsData` (they are `AssetRecord` and `AssetLastStamp`),
+  and three readers read `AssetsData` too.
+- blend-backstop: every `UserBalance(todo!())` key, in `deposit` also its
+  pool and emissions keys. `user_balance`'s own key was `UserBalance` by
+  luck; it is a hole like the rest.
+- blend pools: every `ResConfig(todo!())` key, with the `.eps` field read
+  off it in `gulp_emissions`.
+
+A variant no constant names, or an index past the last, is now a hole.
+Corpus hard errors 187 → 185, equivalence unchanged (2584 hole cases, 0
+divergences), restoration 87.0 → 86.8 (the keys are holes now).
+
 ### Fixed — a decode arm that leaves its block no longer leaks its constants (issue #80)
 
 The SDK's `u64` decode is three arms in nested blocks: an error arm that

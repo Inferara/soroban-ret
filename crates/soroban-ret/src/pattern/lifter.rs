@@ -7601,22 +7601,25 @@ impl<'a> LiftContext<'a> {
                                 },
                                 _ => None,
                             };
+                            // The variant is the constant first argument's.
+                            // Any other first argument (a pointer to a row
+                            // built at runtime, an unknown) names no variant,
+                            // and neither does an index past the last: the
+                            // enum is a hole, not its first variant (issue
+                            // #80: fxdao-oracle's `set_records` wrote both of
+                            // its per-asset keys as `AssetsKeys::AssetsData`).
+                            let constant_variant = args
+                                .first()
+                                .and_then(|a| match a {
+                                    StackVal::I32(v) => usize::try_from(*v).ok(),
+                                    _ => None,
+                                })
+                                .filter(|i| *i < enum_info.variants.len());
                             let enum_expr = if let Some(p) = decoded_param {
                                 cov_mark::hit!(enum_dispatch_reencode_folded);
-                                p
-                            } else {
-                                let variant_idx = args
-                                    .first()
-                                    .and_then(|a| match a {
-                                        StackVal::I32(v) => Some(*v as usize),
-                                        _ => None,
-                                    })
-                                    .unwrap_or(0);
-                                let variant_name = enum_info
-                                    .variants
-                                    .get(variant_idx)
-                                    .cloned()
-                                    .unwrap_or_else(|| enum_info.variants[0].clone());
+                                Some(p)
+                            } else if let Some(variant_idx) = constant_variant {
+                                let variant_name = enum_info.variants[variant_idx].clone();
                                 let has_data = enum_info
                                     .has_data
                                     .get(variant_idx)
@@ -7627,26 +7630,31 @@ impl<'a> LiftContext<'a> {
                                 } else {
                                     vec![]
                                 };
-                                SorobanExpr::EnumConstruct {
+                                Some(SorobanExpr::EnumConstruct {
                                     type_name: enum_info.union_name,
                                     variant: variant_name,
                                     fields,
-                                }
+                                })
+                            } else {
+                                cov_mark::hit!(enum_dispatch_variant_unknown);
+                                None
+                            };
+                            let enum_val = match enum_expr {
+                                Some(e) => StackVal::HostCallResult(Box::new(e)),
+                                None => StackVal::Unknown,
                             };
 
                             if num_results > 0 {
-                                self.stack
-                                    .push(StackVal::HostCallResult(Box::new(enum_expr)));
+                                self.stack.push(enum_val);
                             } else {
                                 // Void-returning wrapper: store at result_ptr frame slot
                                 if let Some(StackVal::FrameSlot(id, base)) = args.first() {
                                     self.frame_slots
                                         .borrow_mut()
                                         .insert((*id, base.base), StackVal::I64(0));
-                                    self.frame_slots.borrow_mut().insert(
-                                        (*id, base.base + 8),
-                                        StackVal::HostCallResult(Box::new(enum_expr)),
-                                    );
+                                    self.frame_slots
+                                        .borrow_mut()
+                                        .insert((*id, base.base + 8), enum_val);
                                 }
                             }
                             self.found_host_calls = true;

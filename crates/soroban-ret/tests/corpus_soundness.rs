@@ -880,7 +880,12 @@ use std::process::Command;
 /// constants behind (issue #80). Each reflector −1: `set_price`'s update
 /// loop, which had no exit, has its (held) one, and the vector pushed to
 /// after it is no longer the `Vec::new` rustc could not type (E0283).
-const ERROR_CEILING: u32 = 187;
+///
+/// 187 → 185: an enum dispatch whose variant no constant names is a hole,
+/// not the enum's first variant (issue #80). Each blend pool −1: the untyped
+/// `get(&ResConfig(..))` that `gulp_emissions` built on the guessed key is
+/// gone.
+const ERROR_CEILING: u32 = 185;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

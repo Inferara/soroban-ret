@@ -441,19 +441,18 @@ fn test_decompile_blend_backstop_user_balance_body() {
     let source = decompile(wasm).expect("decompilation failed");
 
     // The real persistent-storage protocol is recovered, NOT a bare `panic!()`.
-    // Since t16, the keyed `UserBalance` variant carries its (lost) payload as
-    // an honest `todo!()` hole — the registry declares it a tuple variant, so
-    // the earlier bare `BackstopDataKey::UserBalance` was an uncompilable fn
-    // item, not a value.
+    // The key is a hole: the constructor reads a `PoolUserKey` row the caller
+    // builds in its frame, and no constant names the variant. It rendered as
+    // `UserBalance(todo!())`, the enum's first variant, which is right here
+    // and wrong at `deposit`'s pool and emissions keys (issue #80).
     assert_in_fn(
         &source,
         "pub fn user_balance",
         &[
             ".persistent()",
-            ".has(&BackstopDataKey::UserBalance(",
-            ".get::<_, Val>(&BackstopDataKey::UserBalance(",
-            ".extend_ttl(",
-            "&BackstopDataKey::UserBalance(todo!(",
+            ".has::<soroban_sdk::Val>(todo!(",
+            ".get::<soroban_sdk::Val, Val>(todo!(",
+            ".extend_ttl::<soroban_sdk::Val>(",
         ],
     );
 
@@ -5838,5 +5837,25 @@ fn a_decode_error_arm_constant_does_not_reach_the_next_arm() {
     assert!(
         !body.contains("134217736"),
         "a decode error stored:\n{body}"
+    );
+}
+
+/// Issue #80: an enum-construction dispatch takes its variant from a
+/// constant first argument. fxdao-oracle's `AssetsKeys` constructor reads
+/// a row its caller builds in the frame (`AssetRecord`, `AssetLastStamp`),
+/// and the dispatch named the enum's first variant for it: `set_records`
+/// wrote both per-asset records under `AssetsKeys::AssetsData`. A variant
+/// no constant names is a hole.
+#[test]
+fn an_enum_dispatch_without_a_constant_variant_is_a_hole() {
+    cov_mark::check!(enum_dispatch_variant_unknown);
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/fxdao-oracle-CB5OTV4G.wasm"
+    ))
+    .expect("decompile fxdao-oracle");
+    let body = body_after(&src, "pub fn set_records(");
+    assert!(
+        !body.contains(".set::<_, soroban_sdk::Val>(&AssetsKeys::AssetsData"),
+        "a record written under the enum's first variant:\n{body}"
     );
 }

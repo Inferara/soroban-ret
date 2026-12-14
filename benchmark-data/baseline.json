@@ -1,6 +1,6 @@
 {
   "corpus": "benchmark-data/mainnet",
-  "overall_restoration": 87.0,
+  "overall_restoration": 86.8,
   "contracts": [
     {
       "file": "aqua-amm-CBQDHNBF.wasm",
@@ -53,7 +53,7 @@
     {
       "file": "blend-backstop-CAQQR5SW.wasm",
       "entity": "Blend Backstop",
-      "restoration_pct": 88.6,
+      "restoration_pct": 87.8,
       "spec_functions": 17,
       "fn_clean": 3,
       "fn_partial": 13,
@@ -77,12 +77,12 @@
     {
       "file": "blend-fixed-pool-CAJJZSGM.wasm",
       "entity": "Blend Fixed Pool",
-      "restoration_pct": 84.6,
+      "restoration_pct": 83.2,
       "spec_functions": 27,
       "fn_clean": 4,
       "fn_partial": 20,
       "fn_logic_lost": 3,
-      "artifacts_total": 576,
+      "artifacts_total": 572,
       "wasm_size": 57328,
       "error": null
     },
@@ -101,12 +101,12 @@
     {
       "file": "blend-yieldblox-pool-CCCCIQSD.wasm",
       "entity": "Blend Yieldblox Pool",
-      "restoration_pct": 84.6,
+      "restoration_pct": 83.2,
       "spec_functions": 27,
       "fn_clean": 4,
       "fn_partial": 20,
       "fn_logic_lost": 3,
-      "artifacts_total": 576,
+      "artifacts_total": 572,
       "wasm_size": 57328,
       "error": null
     },
@@ -149,12 +149,12 @@
     {
       "file": "fxdao-oracle-CB5OTV4G.wasm",
       "entity": "FxDAO Oracle",
-      "restoration_pct": 89.8,
+      "restoration_pct": 88.6,
       "spec_functions": 14,
       "fn_clean": 4,
       "fn_partial": 10,
       "fn_logic_lost": 0,
-      "artifacts_total": 23,
+      "artifacts_total": 30,
       "wasm_size": 17181,
       "error": null
     },
