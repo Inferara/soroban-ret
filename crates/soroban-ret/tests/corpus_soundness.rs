@@ -849,8 +849,13 @@ use std::process::Command;
 /// keeps the same 14 errors with it or without it here, so main's −2 is
 /// not in this branch's count.
 ///
-/// 188 → 189: main's keyed `u128` read (+1, above) on top.
-const ERROR_CEILING: u32 = 189;
+/// 188 → 190: main's keyed `u128` read (above) on top: aqua-amm −3,
+/// aqua-rewards +5. Of those, +4 are main's own; the fifth is `deposit`'s
+/// `reward_gauges_map`, the `Map<_, _>` ambiguity (E0283) the other eight
+/// reward functions already have. rustc reports it once `deposit`'s
+/// return-type error (an `Address` returned as its lost value) is gone,
+/// as it holds ambiguity errors back in a function with other errors.
+const ERROR_CEILING: u32 = 190;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
