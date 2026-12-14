@@ -5858,4 +5858,22 @@ fn an_enum_dispatch_without_a_constant_variant_is_a_hole() {
         !body.contains(".set::<_, soroban_sdk::Val>(&AssetsKeys::AssetsData"),
         "a record written under the enum's first variant:\n{body}"
     );
+    // Both per-asset writes stay, each keyed by a hole and extended for
+    // its own lifetime.
+    let squashed: String = body.split_whitespace().collect();
+    assert_eq!(
+        squashed
+            .matches(".temporary().set::<soroban_sdk::Val,soroban_sdk::Val>(todo!(")
+            .count(),
+        2,
+        "both per-asset records are written:\n{body}"
+    );
+    for ttl in ["4320,4320", "17280,17280"] {
+        assert!(
+            squashed.contains(&format!(
+                ".temporary().extend_ttl::<soroban_sdk::Val>(todo!(\"unknownvalue\"),{ttl}"
+            )),
+            "the record extended by {ttl} keeps its write:\n{body}"
+        );
+    }
 }
