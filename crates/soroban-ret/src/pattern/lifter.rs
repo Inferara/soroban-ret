@@ -958,9 +958,10 @@ struct LiftContext<'a> {
     /// pass, `false` for a value that may be the first pass's (a copy of a
     /// local still holding it, `j = i`). Any other write removes the local.
     /// A child context starts from a copy, so a write in one `if` arm never
-    /// marks the other; what the parent does not take back from a child only
-    /// costs a hole.
-    loop_pass_writes: Rc<HashMap<u32, bool>>,
+    /// marks the other. Each mark keeps the value written: a local that holds
+    /// another one was since adopted from a child context (after an `if`),
+    /// whose writes this context did not see.
+    loop_pass_writes: Rc<HashMap<u32, (bool, StackVal)>>,
     /// Ordered log of every generic static-slot store (issue #34 phase 2):
     /// `(key, previous_value, new_value)` in simulation order. Unlike
     /// `slot_defs` (per-key, unordered across keys) this preserves the
@@ -13068,11 +13069,11 @@ impl<'a> LiftContext<'a> {
                 // integer or an expression, may be computed from a stale
                 // local (`j = i + 1`).
                 let copied = if prev_const {
-                    Some(true)
+                    true
                 } else if let Some(src) = prev_get {
-                    Some(!self.loop_local_is_stale(src))
+                    !self.loop_local_is_stale(src)
                 } else {
-                    Some(matches!(
+                    matches!(
                         self.locals.get(*l as usize),
                         Some(
                             StackVal::LetBinding(_)
@@ -13081,15 +13082,14 @@ impl<'a> LiftContext<'a> {
                                 | StackVal::FrameSlotPhi(..)
                                 | StackVal::Unknown
                         )
-                    ))
+                    )
                 };
-                if self.loop_pass_writes.get(l).copied() != copied {
-                    let writes = Rc::make_mut(&mut self.loop_pass_writes);
-                    match copied {
-                        Some(fresh) => writes.insert(*l, fresh),
-                        None => writes.remove(l),
-                    };
-                }
+                let value = self
+                    .locals
+                    .get(*l as usize)
+                    .cloned()
+                    .unwrap_or(StackVal::Unknown);
+                Rc::make_mut(&mut self.loop_pass_writes).insert(*l, (copied, value));
                 if matches!(instr, WI::LocalTee(_)) {
                     self.prev_local_get = Some(*l);
                 }
@@ -13099,16 +13099,20 @@ impl<'a> LiftContext<'a> {
     }
 
     /// Whether loop-written local `l` may hold the first pass's value here:
-    /// this pass copied it one (`j = i`), or did not copy it a value of its
-    /// own and it still equals its entry value. A value the body computed
-    /// otherwise is taken as this pass's.
+    /// - this context's last write of it was stale (a copy of a stale local,
+    ///   `j = i`, or a computed integer or expression);
+    /// - it no longer holds what that write wrote: the value was adopted
+    ///   from a child context, after an `if` whose arms may have written it
+    ///   a stale one (PR #202 review);
+    /// - this context did not write it and it equals its entry value.
     fn loop_local_is_stale(&self, l: u32) -> bool {
         let Some(entry) = self.loop_entry_locals.get(&l) else {
             return false;
         };
+        let current = self.locals.get(l as usize);
         match self.loop_pass_writes.get(&l) {
-            Some(fresh) => !fresh,
-            None => self.locals.get(l as usize) == Some(entry),
+            Some((fresh, written)) => !fresh || current != Some(written),
+            None => current == Some(entry),
         }
     }
 
@@ -44108,7 +44112,8 @@ mod tests {
     /// A write carries the first pass's value on when it copies a local
     /// still holding it, or computes from one (PR #202 review): `j = i;
     /// *frame = j` and `j = i + 1; *frame = j` both store a hole, while
-    /// `j = 5; *frame = j` and `j = call(); *frame = j` do not.
+    /// `j = 5; *frame = j` and `j = call(); *frame = j` do not, and an `if`
+    /// whose arms copy `i` into `j` leaves `j` stale after it.
     #[test]
     fn a_loop_write_from_a_stale_local_stays_stale() {
         use super::super::structurize::StructuredBlock as SB;
@@ -44120,14 +44125,15 @@ mod tests {
         let lift = |write: Vec<SB>| {
             let locals = vec![
                 StackVal::I32(0),
-                StackVal::I32(0),
+                StackVal::I32(7),
                 StackVal::Param("frame".to_string()),
+                StackVal::Unknown,
             ];
             let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, locals, 0);
             ctx.loop_depth = 1;
             ctx.loop_entry_locals = Rc::new(HashMap::from([
                 (0, StackVal::I32(0)),
-                (1, StackVal::I32(0)),
+                (1, StackVal::I32(7)),
             ]));
             let mut blocks = write;
             blocks.extend([
@@ -44158,6 +44164,28 @@ mod tests {
         {
             cov_mark::check_count!(loop_entry_store_holed, 0);
             lift(vec![SB::Instruction(WI::Call(0))]);
+        }
+        // `j = 5; if c { j = i } else { j = i }; *frame = j`: the `if`
+        // leaves `j` the first pass's `i`, not the 5 this context wrote.
+        let copy_i = || {
+            vec![
+                SB::Instruction(WI::LocalGet(0)),
+                SB::Instruction(WI::LocalSet(1)),
+            ]
+        };
+        {
+            cov_mark::check!(loop_entry_store_holed);
+            lift(vec![
+                SB::Instruction(WI::I32Const(5)),
+                SB::Instruction(WI::LocalSet(1)),
+                SB::Instruction(WI::LocalGet(3)),
+                SB::IfElse {
+                    block_type: crate::wasm::ir::BlockType::Empty,
+                    then_body: copy_i(),
+                    else_body: copy_i(),
+                },
+                SB::Instruction(WI::LocalGet(1)),
+            ]);
         }
     }
 
