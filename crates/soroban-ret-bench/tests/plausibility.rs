@@ -22,8 +22,25 @@ use std::path::PathBuf;
 
 use soroban_ret_bench::metrics::{Baseline, run};
 
+/// The stack the gate runs on: a main thread's 8 MiB, where the CLI runs,
+/// not a test thread's 2 MiB. The lifter recurses over a contract's
+/// structured blocks and a debug build's frames are large: blend-backstop
+/// needs about 1.8 MiB, so on 2 MiB any lifter change could tip the gate
+/// over without changing what it decompiles (as in the equivalence gate).
+const GATE_STACK: usize = 8 << 20;
+
 #[test]
 fn corpus_plausibility_no_regression() {
+    std::thread::Builder::new()
+        .name("plausibility".into())
+        .stack_size(GATE_STACK)
+        .spawn(plausibility_gate)
+        .expect("spawn the gate thread")
+        .join()
+        .unwrap_or_else(|e| std::panic::resume_unwind(e));
+}
+
+fn plausibility_gate() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../");
     let corpus = root.join("benchmark-data/mainnet");
     let baseline_path = root.join("benchmark-data/baseline.json");

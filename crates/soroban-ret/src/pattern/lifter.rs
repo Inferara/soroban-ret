@@ -948,6 +948,20 @@ struct LiftContext<'a> {
     /// past the loop's own leads to, the innermost first (see
     /// [`LOOP_OUTER_ENDS`]). Empty where unknown.
     loop_outer_ends: Rc<Vec<LabelEnd>>,
+    /// The local the previous instruction lifted here read (`local.get L`),
+    /// for [`LiftContext::loop_entry_store_hole`].
+    prev_local_get: Option<u32>,
+    /// Whether the previous instruction lifted here pushed a constant.
+    prev_was_const: bool,
+    /// What this pass of the innermost loop body being lifted copied into a
+    /// local, on the way to here: `true` for a constant or a value of this
+    /// pass, `false` for a value that may be the first pass's (a copy of a
+    /// local still holding it, `j = i`). Any other write removes the local.
+    /// A child context starts from a copy, so a write in one `if` arm never
+    /// marks the other. Each mark keeps the value written: a local that holds
+    /// another one was since adopted from a child context (after an `if`),
+    /// whose writes this context did not see.
+    loop_pass_writes: Rc<HashMap<u32, (bool, StackVal)>>,
     /// Ordered log of every generic static-slot store (issue #34 phase 2):
     /// `(key, previous_value, new_value)` in simulation order. Unlike
     /// `slot_defs` (per-key, unordered across keys) this preserves the
@@ -1093,6 +1107,9 @@ impl<'a> LiftContext<'a> {
             loop_depth: 0,
             loop_label_depth: 0,
             loop_outer_ends: Rc::new(Vec::new()),
+            prev_local_get: None,
+            prev_was_const: false,
+            loop_pass_writes: Rc::default(),
             slot_write_log: Rc::new(RefCell::new(Vec::new())),
             slot_taints: Rc::new(RefCell::new(HashMap::new())),
             slot_read_log: Rc::new(RefCell::new(Vec::new())),
@@ -1150,6 +1167,9 @@ impl<'a> LiftContext<'a> {
             loop_depth: self.loop_depth,
             loop_label_depth: self.loop_label_depth,
             loop_outer_ends: Rc::clone(&self.loop_outer_ends),
+            prev_local_get: None,
+            prev_was_const: false,
+            loop_pass_writes: Rc::clone(&self.loop_pass_writes),
             slot_write_log: Rc::clone(&self.slot_write_log),
             slot_taints: Rc::clone(&self.slot_taints),
             slot_read_log: Rc::clone(&self.slot_read_log),
@@ -6425,6 +6445,7 @@ impl<'a> LiftContext<'a> {
         let stored_mark = STORED_TYPES.with(|t| t.borrow().len());
         sim.loop_label_depth = 0;
         sim.loop_outer_ends = Rc::new(Vec::new());
+        sim.loop_pass_writes = Rc::default();
         sim.lift_structured_loop(body);
         // A speculative run's observations are not facts about the body.
         STORED_TYPES.with(|t| t.borrow_mut().truncate(stored_mark));
@@ -6895,6 +6916,7 @@ impl<'a> LiftContext<'a> {
         let stored_mark = STORED_TYPES.with(|t| t.borrow().len());
         sim.loop_label_depth = 0;
         sim.loop_outer_ends = Rc::new(Vec::new());
+        sim.loop_pass_writes = Rc::default();
         sim.lift_structured_loop(body);
         // A speculative run's observations are not facts about the body.
         STORED_TYPES.with(|t| t.borrow_mut().truncate(stored_mark));
@@ -6932,7 +6954,9 @@ impl<'a> LiftContext<'a> {
         } else {
             instr as *const _ as usize
         };
+        self.loop_entry_store_hole(instr);
         self.lift_instruction_inner(instr);
+        self.note_local_get(instr);
         if matches!(
             instr,
             crate::wasm::ir::WasmInstr::Call(_) | crate::wasm::ir::WasmInstr::CallIndirect(_)
@@ -12094,6 +12118,7 @@ impl<'a> LiftContext<'a> {
                         c.loop_depth += 1;
                         c.loop_label_depth = 0;
                         c.loop_outer_ends = Rc::new(loop_outer_ends(body));
+                        c.loop_pass_writes = this.inner_loop_pass_writes(body);
                         c.relay_index = relay_index;
                         c
                     });
@@ -13023,6 +13048,135 @@ impl<'a> LiftContext<'a> {
             }
         }
         out
+    }
+
+    /// The write marks a loop `body` entered here starts from: the enclosing
+    /// pass's, so a value it left stale (`j = i + 1` in an outer loop) stays
+    /// stale inside (PR #202 review), less the locals `body` writes, which
+    /// it reads against their value on entering it.
+    fn inner_loop_pass_writes(
+        &self,
+        body: &[super::structurize::StructuredBlock],
+    ) -> Rc<HashMap<u32, (bool, StackVal)>> {
+        if self.loop_pass_writes.is_empty() {
+            return Rc::default();
+        }
+        let mut instrs = Vec::new();
+        collect_instrs(body, &mut instrs);
+        let mut writes = (*self.loop_pass_writes).clone();
+        for i in instrs {
+            if let crate::wasm::ir::WasmInstr::LocalSet(l)
+            | crate::wasm::ir::WasmInstr::LocalTee(l) = i
+            {
+                writes.remove(l);
+            }
+        }
+        Rc::new(writes)
+    }
+
+    /// Record the local `instr` read, if it is `local.get` (see
+    /// [`Self::loop_entry_store_hole`]). Out of line: `lift_instruction`
+    /// sits on the lifter's deepest recursion.
+    #[inline(never)]
+    fn note_local_get(&mut self, instr: &crate::wasm::ir::WasmInstr) {
+        use crate::wasm::ir::WasmInstr as WI;
+        let prev_get = self.prev_local_get.take();
+        let prev_const = std::mem::take(&mut self.prev_was_const);
+        match instr {
+            WI::LocalGet(l) => self.prev_local_get = Some(*l),
+            WI::I32Const(_) | WI::I64Const(_) => self.prev_was_const = true,
+            WI::LocalSet(l) | WI::LocalTee(l) if self.loop_depth > 0 => {
+                // A constant is this pass's; a copy is as fresh as its
+                // source; a value the body computed is this pass's only
+                // when it names a value bound or produced in the body (a
+                // binding, a call result, a loop phi). Anything else, an
+                // integer or an expression, may be computed from a stale
+                // local (`j = i + 1`).
+                let copied = if prev_const {
+                    true
+                } else if let Some(src) = prev_get {
+                    !self.loop_local_is_stale(src)
+                } else {
+                    matches!(
+                        self.locals.get(*l as usize),
+                        Some(
+                            StackVal::LetBinding(_)
+                                | StackVal::HostCallResult(_)
+                                | StackVal::LoopPhi(_)
+                                | StackVal::FrameSlotPhi(..)
+                                | StackVal::Unknown
+                        )
+                    )
+                };
+                let value = self
+                    .locals
+                    .get(*l as usize)
+                    .cloned()
+                    .unwrap_or(StackVal::Unknown);
+                Rc::make_mut(&mut self.loop_pass_writes).insert(*l, (copied, value));
+                if matches!(instr, WI::LocalTee(_)) {
+                    self.prev_local_get = Some(*l);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether loop-written local `l` may hold the first pass's value here:
+    /// - this context's last write of it was stale (a copy of a stale local,
+    ///   `j = i`, or a computed integer or expression);
+    /// - it no longer holds what that write wrote: the value was adopted
+    ///   from a child context, after an `if` whose arms may have written it
+    ///   a stale one (PR #202 review);
+    /// - this context did not write it and it equals its entry value.
+    fn loop_local_is_stale(&self, l: u32) -> bool {
+        let Some(entry) = self.loop_entry_locals.get(&l) else {
+            return false;
+        };
+        let current = self.locals.get(l as usize);
+        match self.loop_pass_writes.get(&l) {
+            Some((fresh, written)) => !fresh || current != Some(written),
+            None => current == Some(entry),
+        }
+    }
+
+    /// Before `instr` is lifted: when it stores the value the previous
+    /// instruction, `local.get L`, pushed, and `L` is a local the enclosing
+    /// loop body writes that still holds its entry value, the stored value is
+    /// unknown. The body is lifted once, so that value is the first pass's
+    /// only (issue #80: fxdao-oracle `set_records` keeps its asset index in a
+    /// frame slot, and the bounds check read `data.len() <= 0`).
+    #[inline(never)]
+    fn loop_entry_store_hole(&mut self, instr: &crate::wasm::ir::WasmInstr) {
+        use crate::wasm::ir::WasmInstr as WI;
+        if self.loop_entry_locals.is_empty()
+            || !matches!(
+                instr,
+                WI::I32Store(_)
+                    | WI::I64Store(_)
+                    | WI::I32Store8(_)
+                    | WI::I32Store16(_)
+                    | WI::I64Store8(_)
+                    | WI::I64Store16(_)
+                    | WI::I64Store32(_)
+            )
+        {
+            return;
+        }
+        let Some(l) = self.prev_local_get else {
+            return;
+        };
+        // A local this pass wrote on the way here from a constant or a fresh
+        // local holds this pass's value, even when it equals the entry one
+        // (phoenix `swap` copies its `deadline` parameter the same on every
+        // hop). Any other loop-written local may hold the first pass's: one
+        // not yet written, a copy of such a local (`j = i`), or a value the
+        // body computed (PR #202 review).
+        let holds_entry = self.loop_local_is_stale(l);
+        if holds_entry && let Some(top) = self.stack.last_mut() {
+            cov_mark::hit!(loop_entry_store_holed);
+            *top = StackVal::Unknown;
+        }
     }
 
     /// After `blocks[i]` (`instr`) was lifted: when it is a `vec_get` whose
@@ -15981,6 +16135,7 @@ impl<'a> LiftContext<'a> {
                         c.loop_depth += 1;
                         c.loop_label_depth = 0;
                         c.loop_outer_ends = Rc::new(loop_outer_ends(body));
+                        c.loop_pass_writes = this.inner_loop_pass_writes(body);
                         c
                     });
                     let mut inner_stmts = inner_ctx.stmts;
@@ -43927,6 +44082,174 @@ mod tests {
         );
         assert_eq!(both.len(), 2);
         assert_eq!(both[0], StackVal::I32(64));
+    }
+
+    /// A loop-written local stored at its entry value is a hole, a parameter
+    /// included, unless this pass wrote it on the way to the store: a write
+    /// in one `if` arm never marks the other (PR #202 review).
+    #[test]
+    fn a_loop_local_stored_at_its_entry_value_is_a_hole_per_path() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let entry = StackVal::Param("p".to_string());
+        let locals = vec![
+            StackVal::Unknown,
+            entry.clone(),
+            StackVal::Param("frame".to_string()),
+            entry.clone(),
+        ];
+        let store = || {
+            vec![
+                SB::Instruction(WI::LocalGet(2)),
+                SB::Instruction(WI::LocalGet(1)),
+                SB::Instruction(WI::I32Store(0)),
+            ]
+        };
+        // `if c { x = p; *frame = x } else { *frame = x }`, with `p` a local
+        // the loop does not write holding the entry value: the then arm
+        // stores this pass's write, the else arm the first pass's value.
+        let mut then_body = vec![
+            SB::Instruction(WI::LocalGet(3)),
+            SB::Instruction(WI::LocalSet(1)),
+        ];
+        then_body.extend(store());
+        let blocks = [
+            SB::Instruction(WI::LocalGet(0)),
+            SB::IfElse {
+                block_type: BlockType::Empty,
+                then_body,
+                else_body: store(),
+            },
+        ];
+        let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, locals, 0);
+        ctx.loop_depth = 1;
+        ctx.loop_entry_locals = Rc::new(HashMap::from([(1, entry)]));
+        {
+            cov_mark::check_count!(loop_entry_store_holed, 1);
+            ctx.lift_structured(&blocks);
+        }
+    }
+
+    /// A write carries the first pass's value on when it copies a local
+    /// still holding it, or computes from one (PR #202 review): `j = i;
+    /// *frame = j` and `j = i + 1; *frame = j` both store a hole, while
+    /// `j = 5; *frame = j` and `j = call(); *frame = j` do not, and an `if`
+    /// whose arms copy `i` into `j` leaves `j` stale after it.
+    #[test]
+    fn a_loop_write_from_a_stale_local_stays_stale() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::WasmInstr as WI;
+        let mut wasm = empty_lift_module();
+        wasm.imports.add("x", "_", 0);
+        let reg = empty_registry();
+        let rt = None;
+        let lift = |write: Vec<SB>| {
+            let locals = vec![
+                StackVal::I32(0),
+                StackVal::I32(7),
+                StackVal::Param("frame".to_string()),
+                StackVal::Unknown,
+            ];
+            let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, locals, 0);
+            ctx.loop_depth = 1;
+            ctx.loop_entry_locals = Rc::new(HashMap::from([
+                (0, StackVal::I32(0)),
+                (1, StackVal::I32(7)),
+            ]));
+            let mut blocks = write;
+            blocks.extend([
+                SB::Instruction(WI::LocalSet(1)),
+                SB::Instruction(WI::LocalGet(2)),
+                SB::Instruction(WI::LocalGet(1)),
+                SB::Instruction(WI::I32Store(0)),
+            ]);
+            ctx.lift_structured(&blocks);
+        };
+        let get_i = || SB::Instruction(WI::LocalGet(0));
+        {
+            cov_mark::check!(loop_entry_store_holed);
+            lift(vec![get_i()]);
+        }
+        {
+            cov_mark::check!(loop_entry_store_holed);
+            lift(vec![
+                get_i(),
+                SB::Instruction(WI::I32Const(1)),
+                SB::Instruction(WI::I32Add),
+            ]);
+        }
+        {
+            cov_mark::check_count!(loop_entry_store_holed, 0);
+            lift(vec![SB::Instruction(WI::I32Const(5))]);
+        }
+        {
+            cov_mark::check_count!(loop_entry_store_holed, 0);
+            lift(vec![SB::Instruction(WI::Call(0))]);
+        }
+        // `j = 5; if c { j = i } else { j = i }; *frame = j`: the `if`
+        // leaves `j` the first pass's `i`, not the 5 this context wrote.
+        let copy_i = || {
+            vec![
+                SB::Instruction(WI::LocalGet(0)),
+                SB::Instruction(WI::LocalSet(1)),
+            ]
+        };
+        {
+            cov_mark::check!(loop_entry_store_holed);
+            lift(vec![
+                SB::Instruction(WI::I32Const(5)),
+                SB::Instruction(WI::LocalSet(1)),
+                SB::Instruction(WI::LocalGet(3)),
+                SB::IfElse {
+                    block_type: crate::wasm::ir::BlockType::Empty,
+                    then_body: copy_i(),
+                    else_body: copy_i(),
+                },
+                SB::Instruction(WI::LocalGet(1)),
+            ]);
+        }
+    }
+
+    /// A value an outer loop's pass left stale stays stale in an inner loop
+    /// that does not write it (PR #202 review): `j = i + 1; loop { *frame =
+    /// j }` stores a hole, not the first outer pass's `1`.
+    #[test]
+    fn an_outer_loop_stale_value_stays_stale_in_an_inner_loop() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let locals = vec![
+            StackVal::I32(0),
+            StackVal::I32(0),
+            StackVal::Param("frame".to_string()),
+        ];
+        let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, locals, 0);
+        ctx.loop_depth = 1;
+        ctx.loop_entry_locals = Rc::new(HashMap::from([
+            (0, StackVal::I32(0)),
+            (1, StackVal::I32(0)),
+        ]));
+        let blocks = [
+            SB::Instruction(WI::LocalGet(0)),
+            SB::Instruction(WI::I32Const(1)),
+            SB::Instruction(WI::I32Add),
+            SB::Instruction(WI::LocalSet(1)),
+            SB::Loop {
+                block_type: BlockType::Empty,
+                body: vec![
+                    SB::Instruction(WI::LocalGet(2)),
+                    SB::Instruction(WI::LocalGet(1)),
+                    SB::Instruction(WI::I32Store(0)),
+                ],
+            },
+        ];
+        cov_mark::check!(loop_entry_store_holed);
+        ctx.lift_structured(&blocks);
     }
 
     #[test]

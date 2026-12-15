@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a loop counter stored at its first-pass value is a hole (issue #80)
+
+A loop body is lifted once, so a local it advances holds its entry value
+until the body writes it. fxdao-oracle `set_records` stores its asset index
+into a frame slot from such a local, and its bounds check rendered as
+`if data.len() <= 0 { panic!() }`. A store of a loop-written local still at
+its entry value now stores a hole, unless the pass wrote that local on the
+way to the store with a value of its own: a constant, a copy of a local
+holding this pass's value (phoenix `swap`'s `deadline`, copied from its
+parameter on every hop), or a binding or call result. A copy of a stale
+local (`j = i`) or an integer or expression the body computed (`j = i + 1`)
+stays stale. The record of a pass's writes is per path, so a write in one
+`if` arm never marks the other, and keeps the value written: a local that
+holds another one at the store took it from an `if`'s arms, and is stale.
+An inner loop starts from the enclosing pass's record, less the locals it
+writes, so a value an outer pass left stale stays stale inside it. The plausibility gate now runs on an
+8 MiB thread, like the equivalence gate (a debug build's lift of
+blend-backstop is near a test thread's 2 MiB). Corpus: that one
+condition; hard errors 185, equivalence 2584 / 0 divergences, unchanged.
+
 ### Fixed — a loop's `Val`-tag trap is kept on a hole (issue #80)
 
 A trap exit inside a loop lifts as `panic!()`, so a `Val`-tag test guarding
@@ -843,7 +863,6 @@ goes in the other arm. It is done when no branch the lift drops lands at the
 `if`'s own end: a branch out to a trap (comet's failed decodes) skips that
 code too. The ratchet holds at 232.
 
-
 ### Fixed — a bare `get(&key)` is not the plain value a getter returns (issue #80)
 
 A storage read without `.unwrap()` is an `Option`. Seven getters returned
@@ -856,7 +875,6 @@ divided by 1000) in both deployments. Each now keeps the read as a statement
 and returns `todo!()`. A getter that does return an `Option`
 (`history_retention_period -> Option<u64>`) keeps the read as its value.
 The ratchet drops 239 → 232.
-
 
 ### Fixed — a constant key index builds the key its constructor's bytecode builds (issue #80)
 
@@ -887,7 +905,6 @@ the constant's `u64` value (`timestamp <= 18446744073709292415`, not
 `<= -259201`). The ratchet rises from 235 to 239: an honest unmask of errors
 already in those functions, which the fake returns' type errors had hidden.
 
-
 ### Fixed — an event with one symbol topic publishes a one-element tuple (issue #73)
 
 The host takes an event's topics as a `Vec`. A contract that publishes one
@@ -910,7 +927,6 @@ Where the receiver is known to be a tuple (a parameter, the element of a
 constant within it, the read is now `t.N`. The ratchet falls from 261 to
 250. band's three reads now show what the lift compares them with (a
 `Symbol` against `0`), errors the missing method had hidden.
-
 
 ### Fixed — a `Result` whose `Err` arm the lift loses is not read as `Ok` (issue #80)
 
@@ -1955,7 +1971,6 @@ later passes as a `try_invoke_contract` function name), and soroban-domains'
 `vp = vp.adm` followed by `node = vp.col_asset`, where the read after the write
 wants the struct the slot held before it — provable only against the spec
 registry, which the optimizer does not have.
-
 
 ### Fixed — every value of a reused wasm local gets its own name (campaign stage 3c)
 

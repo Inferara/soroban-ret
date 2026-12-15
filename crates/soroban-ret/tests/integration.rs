@@ -5954,6 +5954,44 @@ fn a_loop_left_from_a_nested_loop_keeps_the_code_after_it() {
     );
 }
 
+/// Issue #80: fxdao-oracle `set_records` keeps its asset index in a frame
+/// slot, stored from a local its loop body advances. The body is lifted
+/// once, so the local held its entry value `0` there, and the bounds check
+/// read `if data.len() <= 0 { panic!() }`. Such a store is a hole. A local
+/// the pass wrote before the store holds that pass's value: phoenix
+/// `swap` stores `deadline` the same way on every hop, and keeps it.
+#[test]
+fn a_loop_counter_stored_at_its_entry_value_is_a_hole() {
+    cov_mark::check!(loop_entry_store_holed);
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/fxdao-oracle-CB5OTV4G.wasm"
+    ))
+    .expect("decompile fxdao-oracle");
+    let body = body_after(&src, "pub fn set_records(");
+    assert!(
+        !body.contains("data.len() <= 0"),
+        "the bounds check reads the first pass's index:\n{body}"
+    );
+    // The check itself stays, as the loop's first trap, on a hole: after the
+    // iterator's exhaustion test, before the record decode.
+    let squashed: String = body.split_whitespace().collect();
+    assert!(
+        squashed.contains(
+            "loop{iftodo!(\"unknownvalue\"){}else{iftodo!(\"unknownvalue\"){panic!();}else{"
+        ),
+        "the bounds check is gone or reads a value:\n{body}"
+    );
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/phoenix-amm-CCLZRD4E.wasm"
+    ))
+    .expect("decompile phoenix");
+    let body = body_after(&src, "pub fn swap(");
+    assert!(
+        body.contains("deadline.into_val(&env)"),
+        "a value the pass stored itself is lost:\n{body}"
+    );
+}
+
 /// PR #200 review: a loop's `Val`-tag test that traps reads as the SDK's
 /// conversion check, which the optimizer drops; the tested value may stay a
 /// raw `Val` the rendered code never checks. The trap stays, on a hole:
