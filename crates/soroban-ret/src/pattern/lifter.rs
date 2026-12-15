@@ -10347,6 +10347,57 @@ impl<'a> LiftContext<'a> {
         }
     }
 
+    /// For `seq` starting with a loop: when a branch leaves the loop to
+    /// `seq`'s own end and the rest of `seq` is straight-line code ending in
+    /// a trap, that code lifted (ending in a panic). Only falling off the
+    /// loop's end reaches it.
+    fn loop_trap_tail(
+        &self,
+        seq: &[super::structurize::StructuredBlock],
+    ) -> Option<Vec<SorobanStmt>> {
+        use super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::WasmInstr as WI;
+        let (lp, tail) = seq.split_first()?;
+        if !matches!(
+            tail.last(),
+            Some(SB::Instruction(WI::Unreachable) | SB::SafetyNetUnreachable)
+        ) || !tail.iter().all(|b| match b {
+            SB::Instruction(WI::Br(_) | WI::BrIf(_) | WI::BrTable { .. } | WI::Return) => false,
+            SB::Instruction(_) | SB::SafetyNetUnreachable => true,
+            _ => false,
+        }) || !super::restructure::nested_branch_reaches_end(std::slice::from_ref(lp))
+        {
+            return None;
+        }
+        let mut ctx = self.child_context();
+        ctx.lift_structured(tail);
+        let mut stmts = ctx.stmts;
+        if !stmts.last().is_some_and(is_terminator_stmt) {
+            stmts.push(SorobanStmt::Expr(SorobanExpr::Panic));
+        }
+        Some(stmts)
+    }
+
+    /// The function's own `return` in a loop-body block lifted as its exact
+    /// tree (issue #140). At depth 0 a `return` emits no statement: the
+    /// function lifter reads the result off its final stack, which a loop
+    /// body never reaches, so the exit path ran on every pass and the loop
+    /// went on. A `()` function's is `Return(Some(Void))`, which the
+    /// trailing-`return;` strip keeps (see
+    /// [`Self::make_arm_return_explicit`]); another's returns a hole: the
+    /// value on the stack is read once, at the locals' entry values, and a
+    /// loop's result is what its passes built (lightecho
+    /// `get_internal_assets` would return the empty vector it starts with).
+    fn push_loop_body_return(&mut self) {
+        cov_mark::hit!(loop_body_return_kept);
+        let value = if self.return_type.is_none() {
+            SorobanExpr::Void
+        } else {
+            SorobanExpr::UnknownVal
+        };
+        self.stmts.push(SorobanStmt::Return(Some(value)));
+    }
+
     /// Lift a structured tree of WASM blocks into Soroban IR.
     /// An exact `if` arm (issue #74) that ends in the function's `return`
     /// leaves its result on the arm's stack, which the join discards — at
@@ -11312,6 +11363,30 @@ impl<'a> LiftContext<'a> {
                         i += 3;
                         continue;
                     }
+                    // A helper's trailing trap that a branch out of an
+                    // earlier `if` or `block` skips (issue #140: the SDK's
+                    // `Asset` encode is `block { if ok { ..; br_if 1 }
+                    // unreachable }`). The walk drops that branch, so the
+                    // trap would read as unconditional and cut off all the
+                    // caller's code after the call; it is a trap on a
+                    // condition the lift does not see. Only under a
+                    // loop-body block lifted as its exact tree: elsewhere
+                    // the passes built on the unconditional trap read it.
+                    if self.inline_depth > 0
+                        && LOOP_TREE.with(|c| c.get()) > 0
+                        && matches!(instr, crate::wasm::ir::WasmInstr::Unreachable)
+                        && i + 1 == blocks.len()
+                        && super::restructure::nested_branch_reaches_end(&blocks[..i])
+                    {
+                        cov_mark::hit!(skipped_helper_trap_conditional);
+                        self.stmts.push(SorobanStmt::If {
+                            condition: SorobanExpr::UnknownVal,
+                            then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+                            else_body: Vec::new(),
+                        });
+                        i += 1;
+                        continue;
+                    }
                     self.raw_param_compare = self.raw_param_operand(blocks, i, instr);
                     self.lift_instruction(instr);
                     self.raw_param_compare = None;
@@ -12243,10 +12318,31 @@ impl<'a> LiftContext<'a> {
                     });
                     let mut loop_stmts = loop_ctx.stmts;
                     // A wasm `loop` that reaches its end leaves; a Rust
-                    // `loop` repeats.
+                    // `loop` repeats. When the loop's own exit branch
+                    // skips a trap right after it, only falling off the
+                    // end reaches that trap: it goes there, in place of the
+                    // `break`, which is then the exit alone (issue #140:
+                    // reflector's `add_assets` panics `AssetExists` when it
+                    // falls off, and its `break` jumped past that).
+                    let mut tail_moved = false;
+                    // Every exit must be in the body as a `break`: the walk
+                    // drops some multi-level branches, and with the trap
+                    // moved in, a path whose exit was dropped would panic
+                    // (aqua-amm `deposit`'s success return).
                     if loop_body_falls_through(body) {
-                        cov_mark::hit!(loop_fall_through_break_added);
-                        loop_stmts.push(SorobanStmt::Break);
+                        let exits = super::restructure::loop_exit_branches(body);
+                        if let Some(tail) = (exits > 0
+                            && crate::ir::optimizer::count_breaks(&loop_stmts) >= exits)
+                            .then(|| self.loop_trap_tail(&blocks[i..]))
+                            .flatten()
+                        {
+                            cov_mark::hit!(loop_fall_through_trap_moved_in);
+                            loop_stmts.extend(tail);
+                            tail_moved = true;
+                        } else {
+                            cov_mark::hit!(loop_fall_through_break_added);
+                            loop_stmts.push(SorobanStmt::Break);
+                        }
                     }
                     self.memory_stores = loop_ctx.memory_stores;
                     self.found_host_calls |= loop_ctx.found_host_calls;
@@ -12472,6 +12568,10 @@ impl<'a> LiftContext<'a> {
 
                     if !loop_stmts.is_empty() {
                         self.push_loop(body, loop_stmts);
+                    }
+                    // The trap after the loop is in its body now.
+                    if tail_moved {
+                        break;
                     }
 
                     // Issue #38 t23: arm the relay for the next loop. Armed
@@ -16083,6 +16183,27 @@ impl<'a> LiftContext<'a> {
                                 else_body: Vec::new(),
                             });
                         }
+                        // A trap in a loop-body block lifted as its exact
+                        // tree: the tree puts it only on the paths that reach
+                        // it, where at depth 0 `unreachable` lifts to nothing
+                        // once anything precedes it (issue #140: lightecho's
+                        // element decode checks rendered with empty arms).
+                        crate::wasm::ir::WasmInstr::Unreachable
+                            if self.inline_depth == 0 && LOOP_TREE.with(|c| c.get()) > 0 =>
+                        {
+                            cov_mark::hit!(loop_tree_trap_kept);
+                            self.stmts.push(SorobanStmt::Expr(SorobanExpr::Panic));
+                            return;
+                        }
+                        // The function's own `return`, in a loop-body block
+                        // lifted as its exact tree (issue #140).
+                        crate::wasm::ir::WasmInstr::Return
+                            if self.inline_depth == 0 && LOOP_TREE.with(|c| c.get()) > 0 =>
+                        {
+                            self.push_loop_body_return();
+                            // Whatever follows in this sequence never runs.
+                            return;
+                        }
                         _ => {
                             self.lift_instruction(instr);
                             self.loop_entry_index_hole(blocks, bi, instr);
@@ -16108,16 +16229,34 @@ impl<'a> LiftContext<'a> {
                     // counts below are off by this block's own label (the
                     // `continue` read as a `break`), so lift it as the exact
                     // branch-free tree it is, in its place (issue #139).
+                    // In the function's own body, so is a block holding its
+                    // `return` or a `br_table`: the generic handling below
+                    // runs a `return`'s path on every pass and a
+                    // `br_table`'s arms one after another (issue #140).
+                    let needs_tree =
+                        super::restructure::block_continues_loop(body, self.loop_label_depth)
+                            || (self.inline_depth == 0
+                                && super::restructure::block_needs_exact_tree(body));
                     if matches!(block_type, crate::wasm::ir::BlockType::Empty)
-                        && super::restructure::block_continues_loop(body, self.loop_label_depth)
-                        && let Ok(tree) =
-                            super::restructure::rewrite_loop_block(body, self.loop_label_depth)
+                        && needs_tree
+                        && let Ok((tree, selector_used)) = super::restructure::rewrite_loop_block(
+                            body,
+                            self.loop_label_depth,
+                            Some(self.locals.len() as u32),
+                        )
                     {
                         cov_mark::hit!(loop_block_rewritten);
+                        // The local the tree saves a `br_table` selector to.
+                        if selector_used {
+                            cov_mark::hit!(loop_block_br_table_tested);
+                            self.locals.push(StackVal::Unknown);
+                        }
                         // Copies of the body's instructions, at addresses the
                         // loop's access classes do not hold (PR #198 review).
                         CLONED_LIFT.with(|c| c.set(c.get() + 1));
+                        LOOP_TREE.with(|c| c.set(c.get() + 1));
                         self.lift_structured_loop(&tree);
+                        LOOP_TREE.with(|c| c.set(c.get() - 1));
                         CLONED_LIFT.with(|c| c.set(c.get() - 1));
                         continue;
                     }
@@ -33775,6 +33914,10 @@ thread_local! {
     /// How many rewritten copies of a loop's blocks are being lifted: their
     /// instructions are logged at [`UNCLASSIFIED_AT`].
     static CLONED_LIFT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// How many loop-body blocks are being lifted as their exact tree
+    /// ([`super::restructure::rewrite_loop_block`]): there the function's
+    /// `return` is one (issue #140).
+    static LOOP_TREE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// The frame slots left unknown in the function being lifted because
     /// they hold one of several values, not because a value was lost: a
     /// loop body lifted again (see `lift_loop_body_relifting_stale`), a

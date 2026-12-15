@@ -397,6 +397,11 @@ struct Builder {
     /// label maps); exact mode refuses what it cannot rewrite.
     analysis: bool,
     far: Vec<Far>,
+    /// A local no code reads, for the selector of a `br_table` exact mode
+    /// writes as a chain of tests (`None`: refuse a `br_table`).
+    selector: Option<u32>,
+    /// A `br_table` saved its selector to `selector`.
+    selector_used: bool,
 }
 
 impl Builder {
@@ -451,10 +456,42 @@ impl Builder {
                         fall,
                     };
                 }
-                StructuredBlock::Instruction(WasmInstr::BrTable { targets, default }) => {
-                    if !self.analysis {
+                StructuredBlock::Instruction(WasmInstr::BrTable { targets, default })
+                    if !self.analysis =>
+                {
+                    // As the tests it makes: the selector is saved to a local
+                    // of its own, then `if s == 0 { br t0 } else if s == 1 {
+                    // br t1 } .. else { br default }` (issue #140).
+                    let Some(s) = self.selector else {
                         return Err(Refusal::BrTable);
+                    };
+                    self.selector_used = true;
+                    for k in targets.iter().chain(std::iter::once(default)) {
+                        if *k >= 1 {
+                            self.far.push(Far {
+                                target: at(labels, *k),
+                            });
+                        }
                     }
+                    let mut fall = at(labels, *default).node;
+                    for (i, k) in targets.iter().enumerate().rev() {
+                        let test = vec![
+                            StructuredBlock::Instruction(WasmInstr::LocalGet(s)),
+                            StructuredBlock::Instruction(WasmInstr::I32Const(i as i32)),
+                            StructuredBlock::Instruction(WasmInstr::I32Eq),
+                        ];
+                        fall = self.push(
+                            test,
+                            Term::Cond {
+                                taken: at(labels, *k).node,
+                                fall,
+                            },
+                        );
+                    }
+                    instrs = vec![StructuredBlock::Instruction(WasmInstr::LocalSet(s))];
+                    term = Term::Goto(fall);
+                }
+                StructuredBlock::Instruction(WasmInstr::BrTable { targets, default }) => {
                     instrs = Vec::new();
                     term = Term::Multi(
                         targets
@@ -725,6 +762,58 @@ fn loop_escapes(body: &[StructuredBlock], depth: u32, out: &mut Vec<u32>) {
     }
 }
 
+/// How many branch instructions in a loop body leave the loop (a
+/// `br_table` with any target outside counts once).
+pub fn loop_exit_branches(body: &[StructuredBlock]) -> usize {
+    fn count(body: &[StructuredBlock], depth: u32) -> usize {
+        body.iter()
+            .map(|b| match b {
+                StructuredBlock::Instruction(WasmInstr::Br(k) | WasmInstr::BrIf(k)) => {
+                    usize::from(*k > depth)
+                }
+                StructuredBlock::Instruction(WasmInstr::BrTable { targets, default }) => {
+                    usize::from(
+                        targets
+                            .iter()
+                            .chain(std::iter::once(default))
+                            .any(|k| *k > depth),
+                    )
+                }
+                StructuredBlock::Block { body, .. } | StructuredBlock::Loop { body, .. } => {
+                    count(body, depth + 1)
+                }
+                StructuredBlock::IfElse {
+                    then_body,
+                    else_body,
+                    ..
+                } => count(then_body, depth + 1) + count(else_body, depth + 1),
+                _ => 0,
+            })
+            .sum()
+    }
+    count(body, 0)
+}
+
+/// True when a branch nested in one of `seq`'s `block`s, `if`s or loops
+/// leaves to `seq`'s own end (its label 0), skipping what follows it in
+/// `seq`. A branch at `seq`'s top level does not count.
+pub fn nested_branch_reaches_end(seq: &[StructuredBlock]) -> bool {
+    let reaches = |body: &[StructuredBlock]| {
+        let mut out = Vec::new();
+        loop_escapes(body, 0, &mut out);
+        out.contains(&0)
+    };
+    seq.iter().any(|b| match b {
+        StructuredBlock::Block { body, .. } | StructuredBlock::Loop { body, .. } => reaches(body),
+        StructuredBlock::IfElse {
+            then_body,
+            else_body,
+            ..
+        } => reaches(then_body) || reaches(else_body),
+        _ => false,
+    })
+}
+
 /// `must_trap[i]`: every path from node `i` ends in a trap.
 fn must_trap(nodes: &[Node]) -> Vec<bool> {
     let mut mt = vec![false; nodes.len()];
@@ -884,10 +973,22 @@ fn rewrite_region(
     body: &[StructuredBlock],
     outer: &[Outer],
 ) -> Result<Vec<StructuredBlock>, Refusal> {
+    rewrite_region_with_selector(body, outer, None).map(|(tree, _)| tree)
+}
+
+/// [`rewrite_region`], writing a `br_table` as a chain of tests on
+/// `selector` when there is one. Also says whether it did.
+fn rewrite_region_with_selector(
+    body: &[StructuredBlock],
+    outer: &[Outer],
+    selector: Option<u32>,
+) -> Result<(Vec<StructuredBlock>, bool), Refusal> {
     let mut b = Builder {
         nodes: Vec::new(),
         analysis: false,
         far: Vec::new(),
+        selector,
+        selector_used: false,
     };
     let mut labels: Vec<Label> = outer
         .iter()
@@ -906,7 +1007,7 @@ fn rewrite_region(
         block: None,
     });
     let entry = b.build(body, exit, &mut labels)?;
-    emit_tree(&b.nodes, entry)
+    Ok((emit_tree(&b.nodes, entry)?, b.selector_used))
 }
 
 /// Rewrite a plain `block` in a loop body that a branch leaves into an exact
@@ -917,10 +1018,14 @@ fn rewrite_region(
 /// header. In the tree, the loop header is `br arm_depth` (plus the `if`s
 /// the tree opens) and a label past the loop one more for each step out; a
 /// branch to an enclosing arm's end refuses.
+///
+/// A `br_table` in the block becomes a chain of tests on `selector`, a local
+/// no code reads; the `bool` says the tree uses it.
 pub fn rewrite_loop_block(
     body: &[StructuredBlock],
     arm_depth: u32,
-) -> Result<Vec<StructuredBlock>, Refusal> {
+    selector: Option<u32>,
+) -> Result<(Vec<StructuredBlock>, bool), Refusal> {
     // As many labels past the loop as the block's branches name (PR #141
     // review: a fixed count let a farther branch index past the stack).
     let mut escapes = Vec::new();
@@ -935,7 +1040,7 @@ pub fn rewrite_loop_block(
         .collect();
     outer.push(Outer::Jump(arm_depth));
     outer.extend((0..arm_depth).map(|_| Outer::Refuse));
-    let tree = rewrite_region(body, &outer)?;
+    let (tree, selector_used) = rewrite_region_with_selector(body, &outer, selector)?;
     // The loop lifter takes the tree's `if`s and instructions, and a
     // `block { loop }` the build kept whole (`single_exit_loop`). The
     // function-level lifter lifts that one, and knows nothing of the tree's
@@ -971,7 +1076,7 @@ pub fn rewrite_loop_block(
     }
     let mut tree = tree;
     if flat(&mut tree) {
-        Ok(tree)
+        Ok((tree, selector_used))
     } else {
         Err(Refusal::EscapingLoop)
     }
@@ -984,6 +1089,26 @@ pub fn block_continues_loop(body: &[StructuredBlock], arm_depth: u32) -> bool {
     let mut out = Vec::new();
     loop_escapes(body, 0, &mut out);
     out.contains(&arm_depth)
+}
+
+/// True when `body` holds the function's `return` or a `br_table`, nested
+/// constructs included. In a loop body the lifter's own block handling
+/// splices a `return`'s path into every pass and runs a `br_table`'s arms
+/// one after another, so such a block is lifted as its exact tree instead
+/// (issue #140: lightecho `remove_assets` saved its result on every pass).
+pub fn block_needs_exact_tree(body: &[StructuredBlock]) -> bool {
+    body.iter().any(|b| match b {
+        StructuredBlock::Instruction(WasmInstr::Return | WasmInstr::BrTable { .. }) => true,
+        StructuredBlock::Block { body, .. } | StructuredBlock::Loop { body, .. } => {
+            block_needs_exact_tree(body)
+        }
+        StructuredBlock::IfElse {
+            then_body,
+            else_body,
+            ..
+        } => block_needs_exact_tree(then_body) || block_needs_exact_tree(else_body),
+        _ => false,
+    })
 }
 
 /// What [`restructure_regions`] did.
@@ -1139,6 +1264,8 @@ pub fn restructure_regions_with_locals(
         nodes: Vec::new(),
         analysis: true,
         far: Vec::new(),
+        selector: None,
+        selector_used: false,
     };
     let end = a.push(Vec::new(), Term::Return);
     let mut labels = vec![Label {
@@ -2390,7 +2517,7 @@ mod tests {
         ];
         let body = loop_block_body(&code);
         assert!(block_continues_loop(&body, 0));
-        let tree = rewrite_loop_block(&body, 0).expect("rewritten");
+        let (tree, _) = rewrite_loop_block(&body, 0, None).expect("rewritten");
         let mut brs = Vec::new();
         branches(&tree, 0, &mut brs);
         // Each `br` reaches the loop header: `k` labels up equals the
@@ -2414,6 +2541,105 @@ mod tests {
         assert_eq!(calls(&tree), 1, "{tree:#?}");
     }
 
+    /// A `br_table` in a loop-body block (issue #140: lightecho's `Asset`
+    /// decode): with a selector local, the rewrite saves the selector and
+    /// tests it in a chain; without one it refuses. `block { block {
+    /// br_table [0 (work), 1 (skip)] default 2 (loop header) } call 5; br 1 }`.
+    #[test]
+    fn a_br_table_in_a_loop_block_becomes_a_chain_of_tests() {
+        let code = [
+            Loop {
+                block_type: BlockType::Empty,
+            },
+            blk(),
+            blk(),
+            LocalGet(0),
+            BrTable {
+                targets: vec![0, 1],
+                default: 2,
+            },
+            End,
+            Call(5),
+            Br(1),
+            End,
+            End,
+            Unreachable,
+        ];
+        let body = loop_block_body(&code);
+        assert!(block_needs_exact_tree(&body));
+        assert_eq!(
+            rewrite_loop_block(&body, 0, None).err(),
+            Some(Refusal::BrTable)
+        );
+        let (tree, used) = rewrite_loop_block(&body, 0, Some(7)).expect("rewritten");
+        assert!(used);
+        let mut flat = Vec::new();
+        fn walk(seq: &[StructuredBlock], out: &mut Vec<WasmInstr>) {
+            for b in seq {
+                match b {
+                    StructuredBlock::Instruction(i) => out.push(i.clone()),
+                    StructuredBlock::IfElse {
+                        then_body,
+                        else_body,
+                        ..
+                    } => {
+                        walk(then_body, out);
+                        walk(else_body, out);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        walk(&tree, &mut flat);
+        assert!(
+            matches!(flat.as_slice(), [LocalGet(0), LocalSet(7), ..]),
+            "{tree:#?}"
+        );
+        let tests = flat
+            .windows(3)
+            .filter(|w| matches!(w, [LocalGet(7), I32Const(_), I32Eq]))
+            .count();
+        assert_eq!(tests, 2, "{tree:#?}");
+        assert_eq!(
+            flat.iter().filter(|i| matches!(i, Call(5))).count(),
+            1,
+            "{tree:#?}"
+        );
+        // The default and the work's `br 1` both reach the loop header.
+        let mut brs = Vec::new();
+        branches(&tree, 0, &mut brs);
+        assert_eq!(brs.len(), 2, "{tree:#?}");
+        assert!(brs.iter().all(|(k, nest)| k == nest), "{brs:?} {tree:#?}");
+    }
+
+    /// The exits a loop body has, and whether a nested branch skips what
+    /// follows in a sequence (issue #140).
+    #[test]
+    fn loop_exits_and_nested_branches_to_a_sequence_end_are_found() {
+        let body = vec![
+            StructuredBlock::IfElse {
+                block_type: BlockType::Empty,
+                then_body: vec![StructuredBlock::Instruction(BrIf(2))],
+                else_body: vec![StructuredBlock::Instruction(Br(1))],
+            },
+            StructuredBlock::Instruction(BrIf(0)),
+            StructuredBlock::Instruction(BrTable {
+                targets: vec![0],
+                default: 1,
+            }),
+        ];
+        // `br_if 2` from the arm and the `br_table` leave; `br 1` from the arm
+        // and `br_if 0` stay at the loop header.
+        assert_eq!(loop_exit_branches(&body), 2);
+        assert!(nested_branch_reaches_end(&body[..1]));
+        let inner = vec![StructuredBlock::IfElse {
+            block_type: BlockType::Empty,
+            then_body: vec![StructuredBlock::Instruction(BrIf(0))],
+            else_body: vec![],
+        }];
+        assert!(!nested_branch_reaches_end(&inner));
+    }
+
     /// A branch past the loop by more labels than any fixed allowance is
     /// counted from the block's own branches (PR #141 review): the rewrite
     /// keeps it as a `br` that far out, and never indexes past the labels.
@@ -2435,7 +2661,7 @@ mod tests {
         ];
         let body = loop_block_body(&code);
         assert!(block_continues_loop(&body, 0));
-        let tree = rewrite_loop_block(&body, 0).expect("rewritten");
+        let (tree, _) = rewrite_loop_block(&body, 0, None).expect("rewritten");
         let mut brs = Vec::new();
         branches(&tree, 0, &mut brs);
         // `br_if 40` from the block is 39 labels past the loop's; from
@@ -2481,7 +2707,7 @@ mod tests {
         ];
         let body = loop_block_body(&code);
         assert!(block_continues_loop(&body, 0));
-        assert!(rewrite_loop_block(&body, 0).is_err());
+        assert!(rewrite_loop_block(&body, 0, None).is_err());
     }
 
     /// A loop that leaves only to the end of the block around it (the
@@ -2515,7 +2741,7 @@ mod tests {
         ];
         let body = loop_block_body(&code);
         assert!(block_continues_loop(&body, 0));
-        let tree = rewrite_loop_block(&body, 0).expect("rewritten");
+        let (tree, _) = rewrite_loop_block(&body, 0, None).expect("rewritten");
         fn kept(seq: &[StructuredBlock]) -> bool {
             seq.iter().any(|b| match b {
                 StructuredBlock::Block { block_type, body } => {

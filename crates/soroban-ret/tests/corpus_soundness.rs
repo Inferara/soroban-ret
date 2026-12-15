@@ -885,7 +885,10 @@ use std::process::Command;
 /// not the enum's first variant (issue #80). Each blend pool −1: the untyped
 /// `get(&ResConfig(..))` that `gulp_emissions` built on the guessed key is
 /// gone.
-const ERROR_CEILING: u32 = 185;
+/// 185 → 182: loop-body blocks holding the function's `return` or a
+/// `br_table` are lifted as their exact trees (issue #140). aqua-amm −2 and
+/// lightecho −1: loop exits whose stray tails no longer compile wrongly.
+const ERROR_CEILING: u32 = 182;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

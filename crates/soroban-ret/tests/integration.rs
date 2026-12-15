@@ -5972,12 +5972,15 @@ fn a_loop_counter_stored_at_its_entry_value_is_a_hole() {
         !body.contains("data.len() <= 0"),
         "the bounds check reads the first pass's index:\n{body}"
     );
-    // The check itself stays, as the loop's first trap, on a hole: after the
-    // iterator's exhaustion test, before the record decode.
+    // The check itself stays, on a hole: after the iterator's exhaustion
+    // test, before the record decode. Before them, the asset decode's block
+    // (it holds a `br_table`) is lifted as its exact tree: its overflow and
+    // decode traps, on holes (issue #140).
     let squashed: String = body.split_whitespace().collect();
     assert!(
         squashed.contains(
-            "loop{iftodo!(\"unknownvalue\"){}else{iftodo!(\"unknownvalue\"){panic!();}else{"
+            "loop{iftodo!(\"unknownvalue\"){iftodo!(\"unknownvalue\"){panic!();}}\
+             iftodo!(\"unknownvalue\"){}else{iftodo!(\"unknownvalue\"){panic!();}else{"
         ),
         "the bounds check is gone or reads a value:\n{body}"
     );
@@ -6039,7 +6042,9 @@ fn a_loop_val_tag_trap_is_kept_on_a_hole() {
     let squashed: String = body.split_whitespace().collect();
     assert!(
         squashed.contains(
-            "iftodo!(\"unknownvalue\"){panic!();}iftodo!(\"unknownvalue\"){panic!();}sources.first_index_of("
+            // The lookup's discarded `first_index_of(todo!())` is dropped
+            // (issue #140); its result's test follows.
+            "iftodo!(\"unknownvalue\"){panic!();}iftodo!(\"unknownvalue\"){panic!();}iftodo!(\"unknownvalue\"){vec.push_back("
         ),
         "the tag check before the lookup is gone:\n{body}"
     );
@@ -6063,5 +6068,46 @@ fn a_trailing_panic_the_passes_moved_is_a_hole() {
         body.trim_end_matches(|c: char| c == '}' || c.is_whitespace())
             .ends_with("todo!(\"unknown value\");"),
         "the lost loop leaves no mark:\n{body}"
+    );
+}
+
+/// Issue #140: reflector's `add_assets` loop. The asset encode's trap
+/// (skipped by a branch the walk drops) no longer cuts off the loop's work,
+/// the `br_table` on `first_index_of` is tested in a chain, and falling off
+/// the loop panics with `AssetAlreadyExists`, which the `break` to the
+/// storage writes skips.
+#[test]
+fn a_loop_that_falls_off_into_a_trap_panics_in_place() {
+    cov_mark::check!(loop_fall_through_trap_moved_in);
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/reflector-CAFJZQWS.wasm"
+    ))
+    .expect("decompile reflector");
+    let body = body_after(&src, "pub fn add_assets(");
+    assert_eq!(body.matches(".push_back(").count(), 2, "{body}");
+    assert!(body.contains("Error::AssetLimitExceeded"), "{body}");
+    let squashed: String = body.split_whitespace().collect();
+    assert!(
+        squashed.contains("break;}panic_with_error!(&env,Error::AssetAlreadyExists);}"),
+        "the loop's fall-off trap is not where the body falls off:\n{body}"
+    );
+}
+
+/// Issue #140: lightecho's `remove_assets` loop. Its exit path writes the
+/// kept assets and returns; it used to run at the top of every pass.
+#[test]
+fn a_loop_exit_path_returns_behind_its_test() {
+    cov_mark::check!(loop_body_return_kept);
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/lightecho-CDOR3QD2.wasm"
+    ))
+    .expect("decompile lightecho");
+    let body = body_after(&src, "pub fn remove_assets(");
+    let squashed: String = body.split_whitespace().collect();
+    assert!(
+        squashed.contains(
+            "loop{iftodo!(\"unknownvalue\"){env.storage().instance().set(&String::from_str(&env,\"assets\"),&vec);return;}"
+        ),
+        "the exit path is not behind its test:\n{body}"
     );
 }
