@@ -2062,7 +2062,7 @@ impl<'a> LiftContext<'a> {
             let mut types = types.borrow_mut();
             let ty = {
                 let local = |i: u32| types.get(&i).copied().flatten();
-                int128_type_of(value, self.params, &local)
+                FUNCTION_PARAMS.with(|p| int128_type_of(value, &p.borrow(), &local))
             };
             let entry = types.entry(idx).or_insert(ty);
             if *entry != ty {
@@ -4138,7 +4138,9 @@ impl<'a> LiftContext<'a> {
                 let ty = INT128_BINDINGS.with(|types| {
                     let types = types.borrow();
                     let local = |idx: u32| types.get(&idx).copied().flatten();
-                    int128_type_of(&expr, self.params, &local)
+                    // `Param` names the exported function's parameters,
+                    // also inside an inlined helper's context.
+                    FUNCTION_PARAMS.with(|p| int128_type_of(&expr, &p.borrow(), &local))
                 });
                 match ty {
                     Some(t) if t == want => {
