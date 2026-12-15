@@ -7,6 +7,11 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # Test threads get the stack the CLI's main thread has (8 MiB), not
+  # the 2 MiB default: the lifter recurses as deep as a contract's block
+  # nesting, and debug builds use large frames. macOS's debug integration
+  # test overflowed at 2 MiB.
+  RUST_MIN_STACK: 8388608
 
 jobs:
   coverage:
