@@ -5991,3 +5991,24 @@ fn a_loop_counter_stored_at_its_entry_value_is_a_hole() {
         "a value the pass stored itself is lost:\n{body}"
     );
 }
+
+/// PR #200 review: a loop's `Val`-tag test that traps reads as the SDK's
+/// conversion check, which the optimizer drops; the tested value may stay a
+/// raw `Val` the rendered code never checks. The trap stays, on a hole:
+/// lightecho `remove_sources` checks each source's tag before its lookup.
+#[test]
+fn a_loop_val_tag_trap_is_kept_on_a_hole() {
+    cov_mark::check!(loop_trap_exit_val_tag_condition_holed);
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/lightecho-CDOR3QD2.wasm"
+    ))
+    .expect("decompile lightecho");
+    let body = body_after(&src, "pub fn remove_sources(");
+    let squashed: String = body.split_whitespace().collect();
+    assert!(
+        squashed.contains(
+            "iftodo!(\"unknownvalue\"){panic!();}iftodo!(\"unknownvalue\"){panic!();}sources.first_index_of("
+        ),
+        "the tag check before the lookup is gone:\n{body}"
+    );
+}

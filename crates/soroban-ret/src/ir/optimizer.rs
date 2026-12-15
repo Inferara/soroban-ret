@@ -3789,7 +3789,7 @@ fn remove_val_tag_guard(stmt: SorobanStmt) -> Option<SorobanStmt> {
 
 /// True when `expr` is an (optionally negated) equality/inequality comparison
 /// against a recovered `Val` tag (`ValTag` / `ValTagName`).
-fn is_val_tag_guard_condition(expr: &SorobanExpr) -> bool {
+pub(crate) fn is_val_tag_guard_condition(expr: &SorobanExpr) -> bool {
     match expr {
         SorobanExpr::Not(inner) => is_val_tag_guard_condition(inner),
         SorobanExpr::Eq(a, b) | SorobanExpr::Ne(a, b) => is_val_tag_expr(a) || is_val_tag_expr(b),
