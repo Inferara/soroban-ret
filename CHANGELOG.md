@@ -13,10 +13,10 @@ A loop body is lifted once, so a local it advances holds its entry value
 until the body writes it. fxdao-oracle `set_records` stores its asset index
 into a frame slot from such a local, and its bounds check rendered as
 `if data.len() <= 0 { panic!() }`. A store of a loop-written local still at
-its entry value, when that value is an integer constant (a counter's
-start), now stores a hole. Other values are kept: one equal to the entry
-value may be the pass's own write of it (phoenix `swap`'s `deadline`,
-stored the same way on every hop). The plausibility gate now runs on an
+its entry value now stores a hole, unless the pass wrote that local on the
+way to the store: then it holds the pass's own value (phoenix `swap`'s
+`deadline`, stored the same way on every hop). The record of a pass's
+writes is per path, so a write in one `if` arm never marks the other. The plausibility gate now runs on an
 8 MiB thread, like the equivalence gate (a debug build's lift of
 blend-backstop is near a test thread's 2 MiB). Corpus: that one
 condition; hard errors 185, equivalence 2584 / 0 divergences, unchanged.
