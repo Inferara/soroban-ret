@@ -441,19 +441,18 @@ fn test_decompile_blend_backstop_user_balance_body() {
     let source = decompile(wasm).expect("decompilation failed");
 
     // The real persistent-storage protocol is recovered, NOT a bare `panic!()`.
-    // Since t16, the keyed `UserBalance` variant carries its (lost) payload as
-    // an honest `todo!()` hole — the registry declares it a tuple variant, so
-    // the earlier bare `BackstopDataKey::UserBalance` was an uncompilable fn
-    // item, not a value.
+    // The key is a hole: the constructor reads a `PoolUserKey` row the caller
+    // builds in its frame, and no constant names the variant. It rendered as
+    // `UserBalance(todo!())`, the enum's first variant, which is right here
+    // and wrong at `deposit`'s pool and emissions keys (issue #80).
     assert_in_fn(
         &source,
         "pub fn user_balance",
         &[
             ".persistent()",
-            ".has(&BackstopDataKey::UserBalance(",
-            ".get::<_, Val>(&BackstopDataKey::UserBalance(",
-            ".extend_ttl(",
-            "&BackstopDataKey::UserBalance(todo!(",
+            ".has::<soroban_sdk::Val>(todo!(",
+            ".get::<soroban_sdk::Val, Val>(todo!(",
+            ".extend_ttl::<soroban_sdk::Val>(",
         ],
     );
 
@@ -5838,5 +5837,140 @@ fn a_decode_error_arm_constant_does_not_reach_the_next_arm() {
     assert!(
         !body.contains("134217736"),
         "a decode error stored:\n{body}"
+    );
+}
+
+/// Issue #80: an enum-construction dispatch takes its variant from a
+/// constant first argument. fxdao-oracle's `AssetsKeys` constructor reads
+/// a row its caller builds in the frame (`AssetRecord`, `AssetLastStamp`),
+/// and the dispatch named the enum's first variant for it: `set_records`
+/// wrote both per-asset records under `AssetsKeys::AssetsData`. A variant
+/// no constant names is a hole.
+#[test]
+fn an_enum_dispatch_without_a_constant_variant_is_a_hole() {
+    cov_mark::check!(enum_dispatch_variant_unknown);
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/fxdao-oracle-CB5OTV4G.wasm"
+    ))
+    .expect("decompile fxdao-oracle");
+    let body = body_after(&src, "pub fn set_records(");
+    assert!(
+        !body.contains(".set::<_, soroban_sdk::Val>(&AssetsKeys::AssetsData"),
+        "a record written under the enum's first variant:\n{body}"
+    );
+    // Both per-asset writes stay, each keyed by a hole and extended for
+    // its own lifetime.
+    let squashed: String = body.split_whitespace().collect();
+    assert_eq!(
+        squashed
+            .matches(".temporary().set::<soroban_sdk::Val,soroban_sdk::Val>(todo!(")
+            .count(),
+        2,
+        "both per-asset records are written:\n{body}"
+    );
+    for ttl in ["4320,4320", "17280,17280"] {
+        assert!(
+            squashed.contains(&format!(
+                ".temporary().extend_ttl::<soroban_sdk::Val>(todo!(\"unknownvalue\"),{ttl}"
+            )),
+            "the record extended by {ttl} keeps its write:\n{body}"
+        );
+    }
+}
+
+/// Issue #80: fxdao-oracle `set_records` walks `assets` and `data` together.
+/// Its per-asset block holds the SDK's `[Val; N]` fill loop, so the loop
+/// lifter's exact rewrite of the block refused, and the block's exit test
+/// and its `continue` were spliced away: the loop rendered as one pass.
+/// The fill loop is closed (no branch leaves it), so the rewrite keeps it.
+/// The loop's decode and bounds checks lead to traps, so they are panics,
+/// not normal loop exits.
+#[test]
+fn a_loop_block_holding_a_closed_loop_keeps_its_iteration() {
+    cov_mark::check!(loop_block_kept_loop_is_closed);
+    cov_mark::check!(loop_exit_to_trap_label);
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/fxdao-oracle-CB5OTV4G.wasm"
+    ))
+    .expect("decompile fxdao-oracle");
+    let body = body_after(&src, "pub fn set_records(");
+    let squashed: String = body.split_whitespace().collect();
+    let in_loop = squashed
+        .split_once("loop{")
+        .map(|(_, rest)| rest)
+        .unwrap_or_else(|| panic!("the per-asset loop is gone:\n{body}"));
+    let writes = in_loop
+        .split_once("continue;")
+        .map(|(writes, _)| writes)
+        .unwrap_or_else(|| panic!("the loop never repeats:\n{body}"));
+    assert_eq!(
+        writes.matches(".temporary().set::<").count(),
+        2,
+        "both per-asset records are written in the loop:\n{body}"
+    );
+    assert!(
+        !writes.contains("break;"),
+        "a trap inside the loop read as a normal exit:\n{body}"
+    );
+}
+
+/// Issue #80: a loop exit to a trap whose condition folded to a literal
+/// read a value at loop entry (band `relay`: its decode error flag read
+/// `false == 0`). As an unconditional `panic!()` it took the whole loop
+/// body with it, writes included; it is a hole.
+#[test]
+fn a_literal_loop_trap_exit_condition_is_a_hole() {
+    cov_mark::check!(loop_trap_exit_literal_condition_holed);
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/band-protocol-CCQXWMZV.wasm"
+    ))
+    .expect("decompile band");
+    let body = body_after(&src, "pub fn relay(");
+    let squashed: String = body.split_whitespace().collect();
+    assert!(
+        squashed.contains(".temporary().set(&DataKey::RefData("),
+        "relay's rate writes are lost:\n{body}"
+    );
+}
+
+/// Issue #80: blend-backstop `distribute` leaves its reward-zone loop from
+/// a nested loop, a branch the lifter takes as a `break` of the inner loop
+/// only. Its other exits trap; as `panic!()`s they would leave the loop
+/// with no exit, and the `LastDist` write and event after it would be
+/// lost. Such a loop keeps its exits as `break`s.
+#[test]
+fn a_loop_left_from_a_nested_loop_keeps_the_code_after_it() {
+    cov_mark::check!(loop_left_by_inner_loop_keeps_breaks);
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/blend-backstop-CAQQR5SW.wasm"
+    ))
+    .expect("decompile blend-backstop");
+    let body = body_after(&src, "pub fn distribute(");
+    let squashed: String = body.split_whitespace().collect();
+    assert!(
+        squashed.contains("&symbol_short!(\"LastDist\"),todo!(")
+            && squashed.contains("env.events().publish"),
+        "the code after the loop is lost:\n{body}"
+    );
+}
+
+/// PR #200 review: a loop's `Val`-tag test that traps reads as the SDK's
+/// conversion check, which the optimizer drops; the tested value may stay a
+/// raw `Val` the rendered code never checks. The trap stays, on a hole:
+/// lightecho `remove_sources` checks each source's tag before its lookup.
+#[test]
+fn a_loop_val_tag_trap_is_kept_on_a_hole() {
+    cov_mark::check!(loop_trap_exit_val_tag_condition_holed);
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/lightecho-CDOR3QD2.wasm"
+    ))
+    .expect("decompile lightecho");
+    let body = body_after(&src, "pub fn remove_sources(");
+    let squashed: String = body.split_whitespace().collect();
+    assert!(
+        squashed.contains(
+            "iftodo!(\"unknownvalue\"){panic!();}iftodo!(\"unknownvalue\"){panic!();}sources.first_index_of("
+        ),
+        "the tag check before the lookup is gone:\n{body}"
     );
 }

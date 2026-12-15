@@ -7,6 +7,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a loop's `Val`-tag trap is kept on a hole (issue #80)
+
+A trap exit inside a loop lifts as `panic!()`, so a `Val`-tag test guarding
+one read as the SDK's conversion check the optimizer drops, though the tested
+value may stay a raw `Val` the rendered code never checks. Such a condition
+is now a hole and the trap stays (`if todo!() { panic!() }`): blend pools,
+comet, fxdao vault and locking pool, lightecho.
+
+### Fixed — loops keep their iteration, and a trap inside one is a panic (issue #80)
+
+- fxdao-oracle `set_records` walks its assets and prices together. Its
+  per-asset block holds the SDK's `[Val; N]` fill loop, so the loop
+  lifter's exact rewrite of that block refused. The block's exit test and
+  its `continue` were then spliced away, and the loop rendered as one pass.
+  A nested loop that no branch leaves is now kept in the rewrite.
+- A branch from a loop body past the loop to a label that traps was a
+  `break`: a decode or bounds trap read as a normal loop exit. It is a
+  `panic!()` now (13 contracts). Two cases stay holes or `break`s:
+  - A trap exit whose condition folded to a literal read a stale value
+    (band `relay`'s decode error flag read `false == 0`); as an
+    unconditional panic it took the loop body and its writes with it. Its
+    condition is a hole.
+  - A loop left from a nested loop (blend-backstop `distribute`) has that
+    exit lifted as a `break` of the inner loop only; its other exits stay
+    `break`s, or the code after the loop would be lost.
+- An SDK `Val`-tag trap with the rest of the code in its `else` keeps both
+  paths, with a hole for its condition (`Tag`/`get_tag()` are not public, so
+  it kept fxdao-oracle from compiling).
+
+Corpus hard errors unchanged at 185, equivalence unchanged (2584 hole
+cases, 0 divergences); no storage, call or event is lost in any function.
+
+### Fixed — an enum built from a runtime row is a hole, not its first variant (issue #80)
+
+The lifter recognizes a helper that builds an enum value (a `br_table` over
+the variant, `symbol_new` and `vec_new`) and takes the variant from its
+first argument when that is a constant. Any other first argument (a pointer
+to a row the caller builds in its frame) named variant 0, so keyed records
+were written and read under the wrong key, with no hole:
+
+- fxdao-oracle: `set_records` wrote both per-asset records under
+  `AssetsKeys::AssetsData` (they are `AssetRecord` and `AssetLastStamp`),
+  and three readers read `AssetsData` too.
+- blend-backstop: every `UserBalance(todo!())` key, in `deposit` also its
+  pool and emissions keys. `user_balance`'s own key was `UserBalance` by
+  luck; it is a hole like the rest.
+- blend pools: every `ResConfig(todo!())` key, with the `.eps` field read
+  off it in `gulp_emissions`.
+
+A variant no constant names, or an index past the last, is now a hole.
+Corpus hard errors 187 → 185, equivalence unchanged (2584 hole cases, 0
+divergences), restoration 87.0 → 86.8 (the keys are holes now).
+
 ### Fixed — a decode arm that leaves its block no longer leaks its constants (issue #80)
 
 The SDK's `u64` decode is three arms in nested blocks: an error arm that

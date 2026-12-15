@@ -3703,7 +3703,35 @@ fn invert_guard_clauses_nested(stmt: SorobanStmt) -> SorobanStmt {
 fn remove_val_tag_guards(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
     stmts
         .into_iter()
-        .filter_map(|stmt| match stmt {
+        .flat_map(|stmt| match stmt {
+            // The same trap with the rest of the code in its `else` (issue
+            // #80: a loop's decode trap, `panic!()` where it read `break`).
+            // Nothing proves the check redundant, so both paths stay; only
+            // the condition, which cannot compile (`Tag`/`get_tag()` are not
+            // public), is a hole (PR #201 review).
+            SorobanStmt::If {
+                condition,
+                then_body,
+                else_body,
+            } if !else_body.is_empty()
+                && is_val_tag_guard_condition(&condition)
+                && is_panic_body(&then_body) =>
+            {
+                vec![SorobanStmt::If {
+                    condition: SorobanExpr::UnknownVal,
+                    then_body,
+                    else_body: remove_val_tag_guards(else_body),
+                }]
+            }
+            other => remove_val_tag_guard(other).into_iter().collect(),
+        })
+        .collect()
+}
+
+/// [`remove_val_tag_guards`] for one statement without an `else`.
+fn remove_val_tag_guard(stmt: SorobanStmt) -> Option<SorobanStmt> {
+    {
+        match stmt {
             SorobanStmt::If {
                 condition,
                 then_body,
@@ -3755,13 +3783,13 @@ fn remove_val_tag_guards(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
                 None
             }
             other => Some(remove_val_tag_guards_nested(other)),
-        })
-        .collect()
+        }
+    }
 }
 
 /// True when `expr` is an (optionally negated) equality/inequality comparison
 /// against a recovered `Val` tag (`ValTag` / `ValTagName`).
-fn is_val_tag_guard_condition(expr: &SorobanExpr) -> bool {
+pub(crate) fn is_val_tag_guard_condition(expr: &SorobanExpr) -> bool {
     match expr {
         SorobanExpr::Not(inner) => is_val_tag_guard_condition(inner),
         SorobanExpr::Eq(a, b) | SorobanExpr::Ne(a, b) => is_val_tag_expr(a) || is_val_tag_expr(b),
@@ -11694,6 +11722,39 @@ mod tests {
         let out = remove_val_tag_guards(vec![guard, ret(param("v"))]);
         assert_eq!(out.len(), 1, "guard not removed: {out:?}");
         assert!(matches!(&out[0], SorobanStmt::Return(Some(SorobanExpr::Param(n))) if n == "v"));
+    }
+
+    #[test]
+    fn val_tag_guard_with_the_rest_in_its_else_keeps_both_paths() {
+        // `if v.get_tag() != Tag::MapObject { panic!() } else { return v; }`:
+        // nothing proves the check redundant, so it stays, with a hole for
+        // its condition.
+        let guard = SorobanStmt::If {
+            condition: SorobanExpr::Ne(
+                Box::new(SorobanExpr::ValTag(Box::new(param("v")))),
+                Box::new(SorobanExpr::ValTagName("MapObject".to_string())),
+            ),
+            then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+            else_body: vec![ret(param("v"))],
+        };
+        let out = remove_val_tag_guards(vec![guard]);
+        assert_eq!(out.len(), 1, "{out:?}");
+        let SorobanStmt::If {
+            condition,
+            then_body,
+            else_body,
+        } = &out[0]
+        else {
+            panic!("{out:?}")
+        };
+        assert!(matches!(condition, SorobanExpr::UnknownVal), "{out:?}");
+        assert!(matches!(
+            then_body.as_slice(),
+            [SorobanStmt::Expr(SorobanExpr::Panic)]
+        ));
+        assert!(
+            matches!(else_body.as_slice(), [SorobanStmt::Return(Some(SorobanExpr::Param(n)))] if n == "v")
+        );
     }
 
     #[test]
