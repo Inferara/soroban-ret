@@ -176,6 +176,14 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
 
     // Stage 4: Optimize IR
     log::info!("Stage 4: Optimizing IR");
+    // The functions whose lifted body ends in a bare `panic!()` at its top
+    // level: the only ones whose trailing panic stage 4r may strip (see there).
+    let lifted_ends_in_panic: std::collections::HashSet<String> = contract_module
+        .functions
+        .iter()
+        .filter(|f| matches!(f.body.last(), Some(SorobanStmt::Expr(SorobanExpr::Panic))))
+        .map(|f| f.name.clone())
+        .collect();
     // Taken before optimisation: a discarded read is removed there.
     let reads_muxed_id: std::collections::HashSet<String> = contract_module
         .functions
@@ -869,8 +877,18 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
                     Some(SorobanStmt::Expr(SorobanExpr::Panic))
                 )
             {
-                cov_mark::hit!(stage_4r_trailing_panic_stripped);
                 func.body.pop();
+                // The lift's own trailing trap is an artifact of a lost return
+                // path, and nothing follows it. One the passes moved here, from
+                // a body they cut short at it, stands for the code they cut
+                // (issue #80: lightecho `remove_assets` lost its whole loop and
+                // the write after it with no mark): a hole.
+                if lifted_ends_in_panic.contains(&func.name) {
+                    cov_mark::hit!(stage_4r_trailing_panic_stripped);
+                } else {
+                    cov_mark::hit!(stage_4r_moved_trailing_panic_holed);
+                    func.body.push(SorobanStmt::Expr(SorobanExpr::UnknownVal));
+                }
             }
         }
         log::trace!("Pipeline pass: stage_4r strip_non_wrapper_trailing_panic");
