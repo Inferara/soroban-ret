@@ -10358,6 +10358,12 @@ impl<'a> LiftContext<'a> {
         use super::structurize::StructuredBlock as SB;
         use crate::wasm::ir::WasmInstr as WI;
         let (lp, tail) = seq.split_first()?;
+        let SB::Loop {
+            body: loop_body, ..
+        } = lp
+        else {
+            return None;
+        };
         if !matches!(
             tail.last(),
             Some(SB::Instruction(WI::Unreachable) | SB::SafetyNetUnreachable)
@@ -10369,7 +10375,33 @@ impl<'a> LiftContext<'a> {
         {
             return None;
         }
+        // The tail runs where the body falls off, after any number of
+        // passes: a local the loop writes is not its value before the loop
+        // (PR #205 review), and memory the loop may have written is not
+        // read at all.
+        let mut tail_instrs = Vec::new();
+        collect_instrs(tail, &mut tail_instrs);
+        if tail_instrs.iter().any(|i| {
+            matches!(
+                i,
+                WI::I32Load(_)
+                    | WI::I64Load(_)
+                    | WI::I32Load8U(_)
+                    | WI::I32Load8S(_)
+                    | WI::I32Load16U(_)
+                    | WI::I32Load16S(_)
+                    | WI::I64Load8U(_)
+                    | WI::I64Load8S(_)
+                    | WI::I64Load16U(_)
+                    | WI::I64Load16S(_)
+                    | WI::I64Load32U(_)
+                    | WI::I64Load32S(_)
+            )
+        }) {
+            return None;
+        }
         let mut ctx = self.child_context();
+        hole_locals_written_in(&mut ctx.locals, loop_body);
         ctx.lift_structured(tail);
         let mut stmts = ctx.stmts;
         if !stmts.last().is_some_and(is_terminator_stmt) {
@@ -35602,6 +35634,20 @@ enum CmpOp {
 /// such comparisons likely use stale initial values of loop variables.
 /// Whether a wasm `loop` body can reach its end, where the loop is left
 /// (a branch to the loop's label is the only way back to its start).
+/// Every local `body` writes (nested constructs included) becomes a hole:
+/// read after any number of passes, it is not its value before them.
+fn hole_locals_written_in(locals: &mut [StackVal], body: &[super::structurize::StructuredBlock]) {
+    let mut instrs = Vec::new();
+    collect_instrs(body, &mut instrs);
+    for i in &instrs {
+        if let crate::wasm::ir::WasmInstr::LocalSet(l) | crate::wasm::ir::WasmInstr::LocalTee(l) = i
+            && let Some(v) = locals.get_mut(*l as usize)
+        {
+            *v = StackVal::Unknown;
+        }
+    }
+}
+
 fn loop_body_falls_through(body: &[super::structurize::StructuredBlock]) -> bool {
     use super::structurize::StructuredBlock as SB;
     use crate::wasm::ir::WasmInstr as WI;
@@ -52440,6 +52486,50 @@ mod tests {
     /// `vec.get(0)` and advances; in any other state its outputs are holes.
     /// Either way it is lowered, and its overflow trap is gone (issue #149).
     /// In a loop, the index must have been written on this pass.
+    #[test]
+    fn a_trap_moved_into_a_loop_reads_no_value_from_before_it() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
+        // PR #205 review: a local the loop writes is a hole in the tail.
+        let body = vec![SB::IfElse {
+            block_type: BlockType::Empty,
+            then_body: vec![SB::Instruction(WI::LocalTee(1))],
+            else_body: vec![],
+        }];
+        let mut locals = vec![StackVal::I32(5), StackVal::I64(7)];
+        hole_locals_written_in(&mut locals, &body);
+        assert_eq!(locals, vec![StackVal::I32(5), StackVal::Unknown]);
+
+        // A loop that leaves to the sequence's end, then a trap: moved in,
+        // unless the trap's code reads memory the loop may have written.
+        let m = vec_iter_module();
+        let reg = empty_registry();
+        let rt = None;
+        let ctx = LiftContext::new(&m, &reg, &[], &rt, vec![], 0);
+        let lp = SB::Loop {
+            block_type: BlockType::Empty,
+            body: vec![
+                SB::Instruction(WI::LocalGet(0)),
+                SB::Instruction(WI::BrIf(1)),
+                SB::Instruction(WI::Br(0)),
+            ],
+        };
+        let plain = [lp.clone(), SB::Instruction(WI::Unreachable)];
+        let tail = ctx.loop_trap_tail(&plain).expect("moved");
+        assert!(matches!(
+            tail.as_slice(),
+            [SorobanStmt::Expr(SorobanExpr::Panic)]
+        ));
+        let loads = [
+            lp,
+            SB::Instruction(WI::I32Const(0)),
+            SB::Instruction(WI::I64Load(0)),
+            SB::Instruction(WI::Drop),
+            SB::Instruction(WI::Unreachable),
+        ];
+        assert!(ctx.loop_trap_tail(&loads).is_none());
+    }
+
     #[test]
     fn an_iterator_next_call_is_lowered_without_its_trap() {
         let m = vec_iter_module();
