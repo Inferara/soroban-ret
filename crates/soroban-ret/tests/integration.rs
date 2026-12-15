@@ -5992,6 +5992,38 @@ fn a_loop_counter_stored_at_its_entry_value_is_a_hole() {
     );
 }
 
+/// Issue #149: lightecho decodes each stored `Asset` with the SDK's `Vec`
+/// iterator `next()`, inlined, whose overflow trap lifted as a bare
+/// `panic!()` that cut `remove_assets`'s loop. The call is lowered: the
+/// first element read is `vec.get(0)`, a read at any other index a hole,
+/// and the trap, unreachable, is gone. The per-element filter is back, and
+/// nothing reads a third element, picks a variant for an element the walk
+/// cannot tell, or stores the loop's first-pass timestamp.
+#[test]
+fn an_iterator_next_inside_a_loop_keeps_the_loop() {
+    cov_mark::check!(iter_next_at_known_index_lowered);
+    cov_mark::check!(iter_next_unknown_state_holed);
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/lightecho-CDOR3QD2.wasm"
+    ))
+    .expect("decompile lightecho");
+    let remove = body_after(&src, "pub fn remove_assets(");
+    assert!(
+        remove.contains(".push_back(") && remove.contains("first_index_of("),
+        "the filter is lost:\n{remove}"
+    );
+    for f in ["remove_assets", "add_prices", "add_prices_light"] {
+        let body = body_after(&src, &format!("pub fn {f}("));
+        for wrong in [
+            "get_unchecked(2)",
+            "Asset::Stellar(",
+            "\"last_timestamp\"), &0)",
+        ] {
+            assert!(!body.contains(wrong), "{f} renders `{wrong}`:\n{body}");
+        }
+    }
+}
+
 /// PR #200 review: a loop's `Val`-tag test that traps reads as the SDK's
 /// conversion check, which the optimizer drops; the tested value may stay a
 /// raw `Val` the rendered code never checks. The trap stays, on a hole:
@@ -6014,23 +6046,21 @@ fn a_loop_val_tag_trap_is_kept_on_a_hole() {
 }
 
 /// Issue #80: stage 4r strips a function's trailing bare `panic!()`, the
-/// lift's artifact of a lost return path. lightecho `remove_assets` lifted a
-/// stray trap from its iterator's `next()` inside its loop (#149); the passes
-/// cut the loop body at it, collapsed the loop, and moved the trap to the
-/// end, where 4r stripped it: the loop and the write after it were gone
-/// with no mark. A trailing trap the lift did not put there is now a hole.
+/// lift's artifact of a lost return path. A stray trap lifted inside a loop
+/// (#149) was cut at, the loop collapsed, and the trap moved to the end,
+/// where 4r stripped it: the loop and the write after it were gone with no
+/// mark. A trailing trap the lift did not put there is now a hole: the blend
+/// pools' `bad_debt` keeps one.
 #[test]
 fn a_trailing_panic_the_passes_moved_is_a_hole() {
     cov_mark::check!(stage_4r_moved_trailing_panic_holed);
     let src = decompile(include_bytes!(
-        "../../../benchmark-data/mainnet/lightecho-CDOR3QD2.wasm"
+        "../../../benchmark-data/mainnet/blend-yieldblox-pool-CCCCIQSD.wasm"
     ))
-    .expect("decompile lightecho");
-    let body = body_after(&src, "pub fn remove_assets(");
+    .expect("decompile blend pool");
+    let body = body_after(&src, "pub fn bad_debt(");
     assert!(
-        body.trim_end()
-            .trim_end_matches('}')
-            .trim_end()
+        body.trim_end_matches(|c: char| c == '}' || c.is_whitespace())
             .ends_with("todo!(\"unknown value\");"),
         "the lost loop leaves no mark:\n{body}"
     );

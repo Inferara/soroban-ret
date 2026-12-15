@@ -974,6 +974,10 @@ struct LiftContext<'a> {
     /// like `slot_defs`; throwaway simulation contexts swap in a detached
     /// copy.
     slot_write_log: Rc<RefCell<SlotWriteLog>>,
+    /// `slot_write_log`'s length when this pass of the innermost loop body
+    /// being lifted began (0 outside loops): an entry past it was written in
+    /// this pass.
+    loop_pass_wpos: usize,
     /// Slots currently holding a value the abstract state took from a then
     /// arm (see [`SlotTaintKind`]). A generic load that observes a tainted
     /// slot's exact value degrades it to `Unknown` (and reports the class
@@ -1111,6 +1115,7 @@ impl<'a> LiftContext<'a> {
             prev_was_const: false,
             loop_pass_writes: Rc::default(),
             slot_write_log: Rc::new(RefCell::new(Vec::new())),
+            loop_pass_wpos: 0,
             slot_taints: Rc::new(RefCell::new(HashMap::new())),
             slot_read_log: Rc::new(RefCell::new(Vec::new())),
             in_analysis_sim: false,
@@ -1171,6 +1176,7 @@ impl<'a> LiftContext<'a> {
             prev_was_const: false,
             loop_pass_writes: Rc::clone(&self.loop_pass_writes),
             slot_write_log: Rc::clone(&self.slot_write_log),
+            loop_pass_wpos: self.loop_pass_wpos,
             slot_taints: Rc::clone(&self.slot_taints),
             slot_read_log: Rc::clone(&self.slot_read_log),
             in_analysis_sim: self.in_analysis_sim,
@@ -3641,6 +3647,109 @@ impl<'a> LiftContext<'a> {
             })
         });
         cov_mark::hit!(iter_next_call_lowered);
+        Some(true)
+    }
+
+    /// Lower a call to a proven SDK `Vec` iterator `next`
+    /// ([`classify_vec_iter_next`]) on an iterator whose fields sit in known
+    /// frame slots (issue #149).
+    ///
+    /// Inlined, the helper's normal path leaves by a multi-level `br` over
+    /// its index-overflow trap; the walk drops the `br`, and the trap
+    /// rendered as a bare `panic!()` that cut the caller's code after it
+    /// (lightecho decodes each stored `Asset` with it, inside a loop). The
+    /// trap cannot run: `idx <u len <= u32::MAX` on the path that reaches
+    /// it, so `idx + 1` does not wrap.
+    ///
+    /// With the index the constant 0 written on this path (outside a loop,
+    /// or by this pass of the loop body: one left by an earlier store would
+    /// be the first pass's only), the element slot gets `vec.get(0)` and the
+    /// index 1. In any other state the element, the index and the
+    /// discriminant are holes: the walk merges paths at multi-level
+    /// branches, and a constant index read there may be another path's
+    /// (lightecho read `elem.get(2)`, the next element of the other
+    /// variant's path, as an `Asset` payload). The discriminant is a hole
+    /// either way: whether there was an element and it converted is the
+    /// caller's test.
+    #[inline(never)]
+    fn try_lower_iter_next_at_known_index(
+        &mut self,
+        target: u32,
+        args: &[StackVal],
+    ) -> Option<bool> {
+        let [
+            StackVal::FrameSlot(out_id, out_base),
+            StackVal::FrameSlot(it_id, it_base),
+        ] = args
+        else {
+            return None;
+        };
+        if !out_base.is_static() || !it_base.is_static() {
+            return None;
+        }
+        let next = proto_summarize(self.wasm_module, target)
+            .as_deref()
+            .and_then(classify_vec_iter_next)?;
+        let vec_key = (*it_id, it_base.base + next.vec_off as i32);
+        let idx_key = (*it_id, it_base.base + next.idx_off as i32);
+        let (vec, idx) = {
+            let slots = self.frame_slots.borrow();
+            (slots.get(&vec_key)?.clone(), slots.get(&idx_key)?.clone())
+        };
+        // Any other state: the overflow trap is still unreachable (`idx <u
+        // len <= u32::MAX`), but which element is read is not known.
+        let written_this_pass = |ctx: &Self| {
+            let log = ctx.slot_write_log.borrow();
+            let this_pass = log.get(ctx.loop_pass_wpos..).unwrap_or(&[]);
+            let written = |key| this_pass.iter().any(|w| w.key == key);
+            written(idx_key) && written(vec_key)
+        };
+        let vec_expr = {
+            let slots = self.frame_slots.borrow();
+            stack_val_to_expr(&vec, self.params, self.registry, Some(&slots))
+        };
+        // A vector the walk cannot name: the inlined walk may still read it
+        // through the frame (aqua's `pool_tokens.get(0)`), so it keeps the
+        // call.
+        if vec_expr.is_never_rooted() || matches!(vec_expr, SorobanExpr::Void) {
+            return None;
+        }
+        let known =
+            matches!(idx, StackVal::I32(0)) && (self.loop_depth == 0 || written_this_pass(self));
+        if !known {
+            let mut slots = self.frame_slots.borrow_mut();
+            slots.insert((*out_id, out_base.base), StackVal::Unknown);
+            slots.insert((*out_id, out_base.base + 8), StackVal::Unknown);
+            slots.insert(idx_key, StackVal::Unknown);
+            drop(slots);
+            self.note_slot_written((*out_id, out_base.base));
+            self.note_slot_written((*out_id, out_base.base + 8));
+            cov_mark::hit!(iter_next_unknown_state_holed);
+            return Some(true);
+        }
+        let var_idx = {
+            let mut ctr = self.next_frame_id.borrow_mut();
+            *ctr += 1;
+            PROTO_BINDING_BASE + *ctr
+        };
+        self.stmts.push(SorobanStmt::Let {
+            name: format!("var_{var_idx}"),
+            mutable: false,
+            value: SorobanExpr::MethodCall {
+                object: Box::new(vec_expr),
+                method: "get".to_string(),
+                args: vec![SorobanExpr::U32Literal(0)],
+            },
+        });
+        self.found_host_calls = true;
+        let mut slots = self.frame_slots.borrow_mut();
+        slots.insert((*out_id, out_base.base), StackVal::Unknown);
+        slots.insert((*out_id, out_base.base + 8), StackVal::LetBinding(var_idx));
+        slots.insert(idx_key, StackVal::I32(1));
+        drop(slots);
+        self.note_slot_written((*out_id, out_base.base));
+        self.note_slot_written((*out_id, out_base.base + 8));
+        cov_mark::hit!(iter_next_at_known_index_lowered);
         Some(true)
     }
 
@@ -8642,8 +8751,9 @@ impl<'a> LiftContext<'a> {
                             // argument's payload, the same for every
                             // variant (issue #73).
                             handled
-                        } else if let Some(handled) =
-                            self.try_lower_iter_next_call(*target_idx, &args)
+                        } else if let Some(handled) = self
+                            .try_lower_iter_next_call(*target_idx, &args)
+                            .or_else(|| self.try_lower_iter_next_at_known_index(*target_idx, &args))
                         {
                             // A proven SDK `Vec` iterator `next` called in
                             // straight-line code (issue #73: the wrapper's
@@ -12119,6 +12229,7 @@ impl<'a> LiftContext<'a> {
                         c.loop_label_depth = 0;
                         c.loop_outer_ends = Rc::new(loop_outer_ends(body));
                         c.loop_pass_writes = this.inner_loop_pass_writes(body);
+                        c.loop_pass_wpos = this.slot_write_log.borrow().len();
                         c.relay_index = relay_index;
                         c
                     });
@@ -13159,6 +13270,7 @@ impl<'a> LiftContext<'a> {
                     | WI::I64Store8(_)
                     | WI::I64Store16(_)
                     | WI::I64Store32(_)
+                    | WI::Call(_)
             )
         {
             return;
@@ -13173,6 +13285,17 @@ impl<'a> LiftContext<'a> {
         // not yet written, a copy of such a local (`j = i`), or a value the
         // body computed (PR #202 review).
         let holds_entry = self.loop_local_is_stale(l);
+        // A call's argument: only a constant. Any other value renders as the
+        // variable that holds it, which each pass reads anew (soroswap's
+        // `create_pair` stores its deployed `pair` inside a loop); a constant
+        // is the first pass's value written out (lightecho's
+        // `add_prices_light` stored its running timestamp as `&0`).
+        let holds_entry = holds_entry
+            && (!matches!(instr, WI::Call(_))
+                || matches!(
+                    self.locals.get(l as usize),
+                    Some(StackVal::I32(_) | StackVal::I64(_))
+                ));
         if holds_entry && let Some(top) = self.stack.last_mut() {
             cov_mark::hit!(loop_entry_store_holed);
             *top = StackVal::Unknown;
@@ -13871,7 +13994,7 @@ impl<'a> LiftContext<'a> {
         for carried in &exits {
             for (l, v) in carried.iter().enumerate() {
                 if let Some(cur) = self.locals.get_mut(l)
-                    && matches!(cur, StackVal::I32(_) | StackVal::I64(_))
+                    && is_path_constant(cur)
                     && cur != v
                 {
                     cov_mark::hit!(block_exit_local_differs);
@@ -16136,6 +16259,7 @@ impl<'a> LiftContext<'a> {
                         c.loop_label_depth = 0;
                         c.loop_outer_ends = Rc::new(loop_outer_ends(body));
                         c.loop_pass_writes = this.inner_loop_pass_writes(body);
+                        c.loop_pass_wpos = this.slot_write_log.borrow().len();
                         c
                     });
                     let mut inner_stmts = inner_ctx.stmts;
@@ -23116,6 +23240,18 @@ fn iter_marker_eval(v: &StackVal, m: i64) -> Option<i64> {
 fn byte_ranges_overlap(a: u32, aw: u32, b: u32, bw: u32) -> bool {
     let (a, aw, b, bw) = (a as u64, aw as u64, b as u64, bw as u64);
     a < b + bw && b < a + aw
+}
+
+/// A value one path of the walk set as a literal: an integer, or a symbol
+/// (the SDK's enum encoder picks its variant's name in an `if`, and the walk
+/// reaching the join with one arm's name built every element as that
+/// variant, issue #149: lightecho's `Asset::Stellar` for an `Other` too).
+fn is_path_constant(v: &StackVal) -> bool {
+    match v {
+        StackVal::I32(_) | StackVal::I64(_) => true,
+        StackVal::HostCallResult(e) => matches!(**e, SorobanExpr::SymbolLiteral(_)),
+        _ => false,
+    }
 }
 
 /// A helper PROVEN to be the SDK's `Vec` iterator `next` (issue #69):
@@ -44213,6 +44349,38 @@ mod tests {
         }
     }
 
+    /// A call's argument read from a loop local still holding its entry
+    /// value is a hole when that value is a constant, which renders as the
+    /// first pass's literal (issue #149: lightecho's `add_prices_light`
+    /// stored its running timestamp as `&0`); any other value renders as
+    /// the variable, which each pass reads anew.
+    #[test]
+    fn a_loop_constant_passed_to_a_call_at_its_entry_value_is_a_hole() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::WasmInstr as WI;
+        let mut wasm = empty_lift_module();
+        wasm.imports.add("x", "_", 0);
+        let reg = empty_registry();
+        let rt = None;
+        let lift = |entry: StackVal| {
+            let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![entry.clone()], 0);
+            ctx.loop_depth = 1;
+            ctx.loop_entry_locals = Rc::new(HashMap::from([(0, entry)]));
+            ctx.lift_structured(&[
+                SB::Instruction(WI::LocalGet(0)),
+                SB::Instruction(WI::Call(0)),
+            ]);
+        };
+        {
+            cov_mark::check!(loop_entry_store_holed);
+            lift(StackVal::I64(0));
+        }
+        {
+            cov_mark::check_count!(loop_entry_store_holed, 0);
+            lift(StackVal::Param("p".to_string()));
+        }
+    }
+
     /// A value an outer loop's pass left stale stays stale in an inner loop
     /// that does not write it (PR #202 review): `j = i + 1; loop { *frame =
     /// j }` stores a hole, not the first outer pass's `1`.
@@ -52115,6 +52283,78 @@ mod tests {
         );
         let wasm = wat::parse_str(&wat).expect("wat parses");
         WasmModule::parse(&wasm).expect("module parses")
+    }
+
+    /// A proven iterator `next` whose index is known to be 0 reads
+    /// `vec.get(0)` and advances; in any other state its outputs are holes.
+    /// Either way it is lowered, and its overflow trap is gone (issue #149).
+    /// In a loop, the index must have been written on this pass.
+    #[test]
+    fn an_iterator_next_call_is_lowered_without_its_trap() {
+        let m = vec_iter_module();
+        let reg = empty_registry();
+        let rt = None;
+        let lift = |idx: StackVal, in_loop: Option<bool>| {
+            let mut ctx = LiftContext::new(&m, &reg, &[], &rt, vec![], 0);
+            ctx.store_frame_slot(1, 16, StackVal::LetBinding(5), 8);
+            ctx.store_frame_slot(1, 24, idx, 4);
+            if let Some(written_this_pass) = in_loop {
+                ctx.loop_depth = 1;
+                ctx.loop_pass_wpos = if written_this_pass {
+                    0
+                } else {
+                    ctx.slot_write_log.borrow().len()
+                };
+            }
+            let args = [
+                StackVal::FrameSlot(1, SlotOffset::at(0)),
+                StackVal::FrameSlot(1, SlotOffset::at(16)),
+            ];
+            let handled = ctx.try_lower_iter_next_at_known_index(2, &args);
+            let slots = ctx.frame_slots.borrow().clone();
+            (handled, ctx.stmts.len(), slots)
+        };
+        // Index 0: element 0, bound once; the index advances.
+        for in_loop in [None, Some(true)] {
+            let (handled, stmts, slots) = lift(StackVal::I32(0), in_loop);
+            assert_eq!(handled, Some(true));
+            assert_eq!(stmts, 1, "{in_loop:?}");
+            assert!(matches!(slots.get(&(1, 8)), Some(StackVal::LetBinding(_))));
+            assert_eq!(slots.get(&(1, 24)), Some(&StackVal::I32(1)));
+            assert_eq!(slots.get(&(1, 0)), Some(&StackVal::Unknown));
+        }
+        // Another index, or a 0 left by an earlier pass: holes, no read.
+        for (idx, in_loop) in [(StackVal::I32(2), None), (StackVal::I32(0), Some(false))] {
+            let (handled, stmts, slots) = lift(idx, in_loop);
+            assert_eq!(handled, Some(true));
+            assert_eq!(stmts, 0);
+            for k in [(1, 0), (1, 8), (1, 24)] {
+                assert_eq!(slots.get(&k), Some(&StackVal::Unknown), "{k:?}");
+            }
+        }
+    }
+
+    /// A branch out of a block that carried another symbol than the walk's
+    /// fall-through leaves the local unknown at the block's end, as for an
+    /// integer (issue #149: the SDK's enum encoder picks its variant's name
+    /// in such a block, and every element was built as the first variant).
+    #[test]
+    fn a_block_exit_with_another_symbol_leaves_the_local_unknown() {
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let sym =
+            |s: &str| StackVal::HostCallResult(Box::new(SorobanExpr::SymbolLiteral(s.to_string())));
+        for (carried, joined) in [
+            (sym("Other"), StackVal::Unknown),
+            (sym("Stellar"), sym("Stellar")),
+        ] {
+            let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![sym("Stellar")], 0);
+            let key = 0x10_usize;
+            BLOCK_EXIT_LOCALS.with(|m| m.borrow_mut().insert(key, vec![vec![carried]]));
+            ctx.close_block_exits(vec![key]);
+            assert_eq!(ctx.locals[0], joined);
+        }
     }
 
     #[test]

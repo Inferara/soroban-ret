@@ -7047,6 +7047,9 @@ fn void_to_none_expr(
                     if is_void(&value) && is_option_field(registry, &type_name, &name) {
                         return (name, SorobanExpr::None);
                     }
+                    if is_variant_lost_union_value(registry, &type_name, &name, &value) {
+                        return (name, SorobanExpr::UnknownVal);
+                    }
                     (name, value)
                 })
                 .collect();
@@ -7086,6 +7089,16 @@ fn void_to_none_expr(
                 .map(|f| void_to_none_expr(f, registry))
                 .collect(),
         ),
+        // A struct written to storage (issue #149: fxdao-oracle's `init`).
+        SorobanExpr::StorageSet {
+            storage_type,
+            key,
+            value,
+        } => SorobanExpr::StorageSet {
+            storage_type,
+            key,
+            value: Box::new(void_to_none_expr(*value, registry)),
+        },
         SorobanExpr::VecConstruct(elements) => SorobanExpr::VecConstruct(
             elements
                 .into_iter()
@@ -7106,6 +7119,34 @@ fn is_void(expr: &SorobanExpr) -> bool {
         SorobanExpr::ValConvert { value, .. } => is_void(value),
         _ => false,
     }
+}
+
+/// A struct field typed as a `contracttype` enum holding the raw `[variant,
+/// payload]` vector the SDK encodes it as, with a variant the walk could not
+/// name: the enum value is unknown, and a `Vec` there does not compile
+/// (issue #149: fxdao-oracle's `init` re-encodes a decoded `Asset` whose
+/// variant the lift cannot tell).
+fn is_variant_lost_union_value(
+    registry: &crate::spec::registry::TypeRegistry,
+    type_name: &str,
+    field_name: &str,
+    value: &SorobanExpr,
+) -> bool {
+    use stellar_xdr::ScSpecTypeDef;
+    let SorobanExpr::VecConstruct(elements) = value else {
+        return false;
+    };
+    if matches!(elements.first(), Some(SorobanExpr::SymbolLiteral(_))) {
+        return false;
+    }
+    let Some(spec) = registry.structs.get(type_name) else {
+        return false;
+    };
+    spec.fields.iter().any(|f| {
+        f.name.to_utf8_string().is_ok_and(|n| n == field_name)
+            && matches!(&f.type_, ScSpecTypeDef::Udt(u)
+                if u.name.to_utf8_string().is_ok_and(|u| registry.unions.contains_key(&u)))
+    })
 }
 
 /// Check if a field in a struct or event is typed `Option<T>` in the XDR spec.
