@@ -11467,6 +11467,9 @@ impl<'a> LiftContext<'a> {
                         {
                             self.stack = body_ctx.stack;
                             self.locals = body_ctx.locals;
+                            if never_falls_through(post) {
+                                self.restore_dead_arm_constants(&pre_branch_locals);
+                            }
                             self.memory_stores = body_ctx.memory_stores;
                             // Filter Return(None)+Panic pairs when the outer
                             // block has a guard error path — these are block-exit
@@ -13706,6 +13709,27 @@ impl<'a> LiftContext<'a> {
                     // keeps a hole for its condition (PR #197 review).
                     self.guard_holed_locals.borrow_mut().insert(l as u32);
                 }
+            }
+        }
+    }
+
+    /// After a guard whose body never reaches its block's end (see
+    /// [`never_falls_through`]), the code after the block runs only when the
+    /// branch is taken, with `pre`, the locals it carried. A constant the
+    /// body wrote is that body's path alone, and goes back to its value in
+    /// `pre` (issue #80: fxdao-oracle's `u64` decode ran its error arm's
+    /// `ConversionError` into the small-value arm's `>> 8`, and
+    /// `set_records` stored `134217736`). A value the body computed is kept
+    /// as before: in the SDK's small/object `Val` split it is the value
+    /// either arm decodes, and the walk follows it to the result (taking
+    /// `pre` there lost `test_auth`'s typed `invoke` return).
+    #[cold]
+    #[inline(never)]
+    fn restore_dead_arm_constants(&mut self, pre: &[StackVal]) {
+        for (cur, was) in self.locals.iter_mut().zip(pre) {
+            if matches!(cur, StackVal::I32(_) | StackVal::I64(_)) && cur != was {
+                cov_mark::hit!(dead_arm_constant_restored);
+                *cur = was.clone();
             }
         }
     }
@@ -33276,6 +33300,21 @@ fn loop_invariant_accesses(
     out
 }
 
+/// Whether a block body never reaches its own end: its last instruction is
+/// a `br` past the block, a `return` or an `unreachable`, so the block is
+/// left only by the branches that target its end. Not a `br 0`: that one
+/// targets the block's own end, and its path goes on after the block (PR
+/// #199 review).
+fn never_falls_through(body: &[super::structurize::StructuredBlock]) -> bool {
+    use super::structurize::StructuredBlock as B;
+    use crate::wasm::ir::WasmInstr as W;
+    match body.last() {
+        Some(B::Instruction(W::Br(k))) => *k > 0,
+        Some(B::Instruction(W::Return | W::Unreachable) | B::SafetyNetUnreachable) => true,
+        _ => false,
+    }
+}
+
 /// Lift-time address of an instruction lifted from a copy of the body (a
 /// block [`super::restructure::rewrite_loop_block`] rewrote): no
 /// instruction's (they are aligned).
@@ -41664,6 +41703,24 @@ mod tests {
     //! for narrow unit tests of attacker-surface helpers so future regressions
     //! land here first.
     use super::*;
+
+    /// A block body ending in `br 0` reaches the block's own end; one ending
+    /// in a `br` past it, a `return` or an `unreachable` does not (PR #199
+    /// review).
+    #[test]
+    fn only_a_branch_past_the_block_never_falls_through() {
+        use crate::pattern::structurize::StructuredBlock as B;
+        use crate::wasm::ir::WasmInstr as W;
+        let ends = |i: W| super::never_falls_through(&[B::Instruction(W::Nop), B::Instruction(i)]);
+        assert!(!ends(W::Br(0)));
+        assert!(ends(W::Br(1)));
+        assert!(ends(W::Br(2)));
+        assert!(ends(W::Return));
+        assert!(ends(W::Unreachable));
+        assert!(!ends(W::Nop));
+        assert!(super::never_falls_through(&[B::SafetyNetUnreachable]));
+        assert!(!super::never_falls_through(&[]));
+    }
 
     /// A caller binding passed to a helper inside an enum payload, a map or
     /// `Some(..)` is the caller's (Greptile on PR #194).

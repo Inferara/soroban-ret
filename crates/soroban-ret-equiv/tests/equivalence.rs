@@ -188,7 +188,12 @@ const EXECUTED_FN_FLOOR: usize = 140;
 /// entry points no longer stop at `if todo!() { panic!() }` before their
 /// `CoreData` read, so their cases run to completion (199 fewer hole cases).
 /// `set_records` now stops at the `todo!()` value of its first record write.
-const HOLE_CASE_CEILING: usize = 2730;
+///
+/// 2584 with a decode arm that leaves its block no longer leaking its
+/// constants (issue #80): `test_constructor` stores the decoded
+/// `init_value` and `init_value * 2`, and `test_import_contract` passes the
+/// decoded `x` and `y`, so their cases run past those values (146 fewer).
+const HOLE_CASE_CEILING: usize = 2584;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
