@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a loop's `Val`-tag trap is kept on a hole (issue #80)
+
+A trap exit inside a loop lifts as `panic!()`, so a `Val`-tag test guarding
+one read as the SDK's conversion check the optimizer drops, though the tested
+value may stay a raw `Val` the rendered code never checks. Such a condition
+is now a hole and the trap stays (`if todo!() { panic!() }`): blend pools,
+comet, fxdao vault and locking pool, lightecho.
+
 ### Fixed — loops keep their iteration, and a trap inside one is a panic (issue #80)
 
 - fxdao-oracle `set_records` walks its assets and prices together. Its

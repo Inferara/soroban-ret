@@ -20854,8 +20854,18 @@ fn loop_trap_exit_condition(condition: SorobanExpr, exit: &SorobanStmt) -> Sorob
             _ => false,
         }
     }
-    if matches!(exit, SorobanStmt::Expr(SorobanExpr::Panic)) && literal_only(&condition) {
+    if !matches!(exit, SorobanStmt::Expr(SorobanExpr::Panic)) {
+        return condition;
+    }
+    if literal_only(&condition) {
         cov_mark::hit!(loop_trap_exit_literal_condition_holed);
+        SorobanExpr::UnknownVal
+    } else if crate::ir::optimizer::is_val_tag_guard_condition(&condition) {
+        // A `Val`-tag test that traps reads as the SDK's conversion check,
+        // which the optimizer drops (`remove_val_tag_guards`); in a loop the
+        // tested value may stay a raw `Val` the rendered code never checks
+        // (PR #200 review). Keep the trap on a hole.
+        cov_mark::hit!(loop_trap_exit_val_tag_condition_holed);
         SorobanExpr::UnknownVal
     } else {
         condition
