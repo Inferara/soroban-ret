@@ -1,28 +1,28 @@
 {
   "corpus": "benchmark-data/mainnet",
-  "overall_restoration": 86.4,
+  "overall_restoration": 86.5,
   "contracts": [
     {
       "file": "aqua-amm-CBQDHNBF.wasm",
       "entity": "Aqua AMM",
-      "restoration_pct": 89.3,
+      "restoration_pct": 89.7,
       "spec_functions": 75,
       "fn_clean": 13,
       "fn_partial": 61,
       "fn_logic_lost": 1,
-      "artifacts_total": 586,
+      "artifacts_total": 574,
       "wasm_size": 44514,
       "error": null
     },
     {
       "file": "aqua-rewards-CCY2PXGM.wasm",
       "entity": "Aqua Rewards",
-      "restoration_pct": 85.5,
+      "restoration_pct": 85.8,
       "spec_functions": 76,
-      "fn_clean": 16,
-      "fn_partial": 55,
+      "fn_clean": 17,
+      "fn_partial": 54,
       "fn_logic_lost": 5,
-      "artifacts_total": 2519,
+      "artifacts_total": 2487,
       "wasm_size": 54833,
       "error": null
     },
@@ -185,12 +185,12 @@
     {
       "file": "phoenix-amm-CCLZRD4E.wasm",
       "entity": "Phoenix AMM",
-      "restoration_pct": 89.5,
+      "restoration_pct": 89.9,
       "spec_functions": 12,
       "fn_clean": 5,
       "fn_partial": 7,
       "fn_logic_lost": 0,
-      "artifacts_total": 39,
+      "artifacts_total": 38,
       "wasm_size": 18492,
       "error": null
     },
