@@ -6012,3 +6012,26 @@ fn a_loop_val_tag_trap_is_kept_on_a_hole() {
         "the tag check before the lookup is gone:\n{body}"
     );
 }
+
+/// Issue #80: stage 4r strips a function's trailing bare `panic!()`, the
+/// lift's artifact of a lost return path. lightecho `remove_assets` lifted a
+/// stray trap from its iterator's `next()` inside its loop (#149); the passes
+/// cut the loop body at it, collapsed the loop, and moved the trap to the
+/// end, where 4r stripped it: the loop and the write after it were gone
+/// with no mark. A trailing trap the lift did not put there is now a hole.
+#[test]
+fn a_trailing_panic_the_passes_moved_is_a_hole() {
+    cov_mark::check!(stage_4r_moved_trailing_panic_holed);
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/lightecho-CDOR3QD2.wasm"
+    ))
+    .expect("decompile lightecho");
+    let body = body_after(&src, "pub fn remove_assets(");
+    assert!(
+        body.trim_end()
+            .trim_end_matches('}')
+            .trim_end()
+            .ends_with("todo!(\"unknown value\");"),
+        "the lost loop leaves no mark:\n{body}"
+    );
+}

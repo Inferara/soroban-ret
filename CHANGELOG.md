@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — code the passes cut at a stray trap leaves a hole (issue #80)
+
+Stage 4r strips a function's trailing bare `panic!()`, the lift's artifact of
+a lost return path. The passes can also move a trap there: lightecho
+`remove_assets` lifted a stray trap from its iterator's `next()` in its loop
+(#149), the loop body was cut at it, the loop collapsed, and 4r stripped the
+trap, so the loop and its write vanished with no mark. 4r now strips only a
+trap that ended the lifted body; a moved one becomes `todo!()` (lightecho
+`remove_assets` and `add_prices_light`, both blend pools' `bad_debt`).
+
 ### Fixed — a loop counter stored at its first-pass value is a hole (issue #80)
 
 A loop body is lifted once, so a local it advances holds its entry value
