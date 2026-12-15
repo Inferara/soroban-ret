@@ -20,7 +20,9 @@ parameter on every hop), or a binding or call result. A copy of a stale
 local (`j = i`) or an integer or expression the body computed (`j = i + 1`)
 stays stale. The record of a pass's writes is per path, so a write in one
 `if` arm never marks the other, and keeps the value written: a local that
-holds another one at the store took it from an `if`'s arms, and is stale. The plausibility gate now runs on an
+holds another one at the store took it from an `if`'s arms, and is stale.
+An inner loop starts from the enclosing pass's record, less the locals it
+writes, so a value an outer pass left stale stays stale inside it. The plausibility gate now runs on an
 8 MiB thread, like the equivalence gate (a debug build's lift of
 blend-backstop is near a test thread's 2 MiB). Corpus: that one
 condition; hard errors 185, equivalence 2584 / 0 divergences, unchanged.

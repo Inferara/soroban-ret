@@ -12118,7 +12118,7 @@ impl<'a> LiftContext<'a> {
                         c.loop_depth += 1;
                         c.loop_label_depth = 0;
                         c.loop_outer_ends = Rc::new(loop_outer_ends(body));
-                        c.loop_pass_writes = Rc::default();
+                        c.loop_pass_writes = this.inner_loop_pass_writes(body);
                         c.relay_index = relay_index;
                         c
                     });
@@ -13048,6 +13048,30 @@ impl<'a> LiftContext<'a> {
             }
         }
         out
+    }
+
+    /// The write marks a loop `body` entered here starts from: the enclosing
+    /// pass's, so a value it left stale (`j = i + 1` in an outer loop) stays
+    /// stale inside (PR #202 review), less the locals `body` writes, which
+    /// it reads against their value on entering it.
+    fn inner_loop_pass_writes(
+        &self,
+        body: &[super::structurize::StructuredBlock],
+    ) -> Rc<HashMap<u32, (bool, StackVal)>> {
+        if self.loop_pass_writes.is_empty() {
+            return Rc::default();
+        }
+        let mut instrs = Vec::new();
+        collect_instrs(body, &mut instrs);
+        let mut writes = (*self.loop_pass_writes).clone();
+        for i in instrs {
+            if let crate::wasm::ir::WasmInstr::LocalSet(l)
+            | crate::wasm::ir::WasmInstr::LocalTee(l) = i
+            {
+                writes.remove(l);
+            }
+        }
+        Rc::new(writes)
     }
 
     /// Record the local `instr` read, if it is `local.get` (see
@@ -16111,7 +16135,7 @@ impl<'a> LiftContext<'a> {
                         c.loop_depth += 1;
                         c.loop_label_depth = 0;
                         c.loop_outer_ends = Rc::new(loop_outer_ends(body));
-                        c.loop_pass_writes = Rc::default();
+                        c.loop_pass_writes = this.inner_loop_pass_writes(body);
                         c
                     });
                     let mut inner_stmts = inner_ctx.stmts;
@@ -44187,6 +44211,45 @@ mod tests {
                 SB::Instruction(WI::LocalGet(1)),
             ]);
         }
+    }
+
+    /// A value an outer loop's pass left stale stays stale in an inner loop
+    /// that does not write it (PR #202 review): `j = i + 1; loop { *frame =
+    /// j }` stores a hole, not the first outer pass's `1`.
+    #[test]
+    fn an_outer_loop_stale_value_stays_stale_in_an_inner_loop() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let locals = vec![
+            StackVal::I32(0),
+            StackVal::I32(0),
+            StackVal::Param("frame".to_string()),
+        ];
+        let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, locals, 0);
+        ctx.loop_depth = 1;
+        ctx.loop_entry_locals = Rc::new(HashMap::from([
+            (0, StackVal::I32(0)),
+            (1, StackVal::I32(0)),
+        ]));
+        let blocks = [
+            SB::Instruction(WI::LocalGet(0)),
+            SB::Instruction(WI::I32Const(1)),
+            SB::Instruction(WI::I32Add),
+            SB::Instruction(WI::LocalSet(1)),
+            SB::Loop {
+                block_type: BlockType::Empty,
+                body: vec![
+                    SB::Instruction(WI::LocalGet(2)),
+                    SB::Instruction(WI::LocalGet(1)),
+                    SB::Instruction(WI::I32Store(0)),
+                ],
+            },
+        ];
+        cov_mark::check!(loop_entry_store_holed);
+        ctx.lift_structured(&blocks);
     }
 
     #[test]
