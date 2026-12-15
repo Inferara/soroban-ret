@@ -149,12 +149,12 @@
     {
       "file": "fxdao-oracle-CB5OTV4G.wasm",
       "entity": "FxDAO Oracle",
-      "restoration_pct": 87.6,
+      "restoration_pct": 88.1,
       "spec_functions": 14,
       "fn_clean": 4,
       "fn_partial": 10,
       "fn_logic_lost": 0,
-      "artifacts_total": 37,
+      "artifacts_total": 35,
       "wasm_size": 17181,
       "error": null
     },
@@ -197,24 +197,24 @@
     {
       "file": "reflector-CAFJZQWS.wasm",
       "entity": "Reflector",
-      "restoration_pct": 84.4,
+      "restoration_pct": 84.2,
       "spec_functions": 23,
       "fn_clean": 10,
       "fn_partial": 12,
       "fn_logic_lost": 1,
-      "artifacts_total": 100,
+      "artifacts_total": 101,
       "wasm_size": 19418,
       "error": null
     },
     {
       "file": "reflector-CALI2BYU.wasm",
       "entity": "Reflector",
-      "restoration_pct": 84.4,
+      "restoration_pct": 84.2,
       "spec_functions": 23,
       "fn_clean": 10,
       "fn_partial": 12,
       "fn_logic_lost": 1,
-      "artifacts_total": 100,
+      "artifacts_total": 101,
       "wasm_size": 19418,
       "error": null
     },

@@ -3714,16 +3714,26 @@ impl<'a> LiftContext<'a> {
         if vec_expr.is_never_rooted() || matches!(vec_expr, SorobanExpr::Void) {
             return None;
         }
-        let known =
-            matches!(idx, StackVal::I32(0)) && (self.loop_depth == 0 || written_this_pass(self));
+        // A slot still holding the value an `if` arm left in it (see
+        // [`SlotTaintKind`]) is not known here: a generic load would read it
+        // as a hole (PR #204 review).
+        let tainted = {
+            let taints = self.slot_taints.borrow();
+            let holds = |k: (u32, i32), v: &StackVal| taints.get(&k).is_some_and(|t| t.val == *v);
+            holds(vec_key, &vec) || holds(idx_key, &idx)
+        };
+        let known = matches!(idx, StackVal::I32(0))
+            && !tainted
+            && (self.loop_depth == 0 || written_this_pass(self));
+        // The writes go through `store_frame_slot`, logged, so an `if` whose
+        // arm alone calls `next` joins them (PR #204 review).
+        let (out0, out1) = ((*out_id, out_base.base), (*out_id, out_base.base + 8));
         if !known {
-            let mut slots = self.frame_slots.borrow_mut();
-            slots.insert((*out_id, out_base.base), StackVal::Unknown);
-            slots.insert((*out_id, out_base.base + 8), StackVal::Unknown);
-            slots.insert(idx_key, StackVal::Unknown);
-            drop(slots);
-            self.note_slot_written((*out_id, out_base.base));
-            self.note_slot_written((*out_id, out_base.base + 8));
+            self.store_frame_slot(out0.0, out0.1, StackVal::Unknown, 8);
+            self.store_frame_slot(out1.0, out1.1, StackVal::Unknown, 8);
+            self.store_frame_slot(idx_key.0, idx_key.1, StackVal::Unknown, 4);
+            self.note_slot_written(out0);
+            self.note_slot_written(out1);
             cov_mark::hit!(iter_next_unknown_state_holed);
             return Some(true);
         }
@@ -3742,13 +3752,11 @@ impl<'a> LiftContext<'a> {
             },
         });
         self.found_host_calls = true;
-        let mut slots = self.frame_slots.borrow_mut();
-        slots.insert((*out_id, out_base.base), StackVal::Unknown);
-        slots.insert((*out_id, out_base.base + 8), StackVal::LetBinding(var_idx));
-        slots.insert(idx_key, StackVal::I32(1));
-        drop(slots);
-        self.note_slot_written((*out_id, out_base.base));
-        self.note_slot_written((*out_id, out_base.base + 8));
+        self.store_frame_slot(out0.0, out0.1, StackVal::Unknown, 8);
+        self.store_frame_slot(out1.0, out1.1, StackVal::LetBinding(var_idx), 8);
+        self.store_frame_slot(idx_key.0, idx_key.1, StackVal::I32(1), 4);
+        self.note_slot_written(out0);
+        self.note_slot_written(out1);
         cov_mark::hit!(iter_next_at_known_index_lowered);
         Some(true)
     }
@@ -52294,10 +52302,20 @@ mod tests {
         let m = vec_iter_module();
         let reg = empty_registry();
         let rt = None;
-        let lift = |idx: StackVal, in_loop: Option<bool>| {
+        let lift_with = |idx: StackVal, in_loop: Option<bool>, tainted: bool| {
             let mut ctx = LiftContext::new(&m, &reg, &[], &rt, vec![], 0);
             ctx.store_frame_slot(1, 16, StackVal::LetBinding(5), 8);
             ctx.store_frame_slot(1, 24, idx, 4);
+            if tainted {
+                // The vector an `if` arm left in the slot (PR #204 review).
+                ctx.slot_taints.borrow_mut().insert(
+                    (1, 16),
+                    SlotTaint {
+                        kind: SlotTaintKind::Conditional,
+                        val: StackVal::LetBinding(5),
+                    },
+                );
+            }
             if let Some(written_this_pass) = in_loop {
                 ctx.loop_depth = 1;
                 ctx.loop_pass_wpos = if written_this_pass {
@@ -52310,10 +52328,18 @@ mod tests {
                 StackVal::FrameSlot(1, SlotOffset::at(0)),
                 StackVal::FrameSlot(1, SlotOffset::at(16)),
             ];
+            let log_before = ctx.slot_write_log.borrow().len();
             let handled = ctx.try_lower_iter_next_at_known_index(2, &args);
+            // Every write is logged, so a join sees it (PR #204 review).
+            let logged: Vec<(u32, i32)> = ctx.slot_write_log.borrow()[log_before..]
+                .iter()
+                .map(|w| w.key)
+                .collect();
+            assert_eq!(logged, vec![(1, 0), (1, 8), (1, 24)]);
             let slots = ctx.frame_slots.borrow().clone();
             (handled, ctx.stmts.len(), slots)
         };
+        let lift = |idx: StackVal, in_loop: Option<bool>| lift_with(idx, in_loop, false);
         // Index 0: element 0, bound once; the index advances.
         for in_loop in [None, Some(true)] {
             let (handled, stmts, slots) = lift(StackVal::I32(0), in_loop);
@@ -52323,9 +52349,14 @@ mod tests {
             assert_eq!(slots.get(&(1, 24)), Some(&StackVal::I32(1)));
             assert_eq!(slots.get(&(1, 0)), Some(&StackVal::Unknown));
         }
-        // Another index, or a 0 left by an earlier pass: holes, no read.
-        for (idx, in_loop) in [(StackVal::I32(2), None), (StackVal::I32(0), Some(false))] {
-            let (handled, stmts, slots) = lift(idx, in_loop);
+        // Another index, a 0 left by an earlier pass, or a vector one `if`
+        // arm left: holes, no read.
+        for (idx, in_loop, tainted) in [
+            (StackVal::I32(2), None, false),
+            (StackVal::I32(0), Some(false), false),
+            (StackVal::I32(0), None, true),
+        ] {
+            let (handled, stmts, slots) = lift_with(idx, in_loop, tainted);
             assert_eq!(handled, Some(true));
             assert_eq!(stmts, 0);
             for k in [(1, 0), (1, 8), (1, 24)] {
