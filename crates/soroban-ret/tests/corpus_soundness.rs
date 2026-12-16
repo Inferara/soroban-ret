@@ -888,7 +888,10 @@ use std::process::Command;
 /// 185 → 182: loop-body blocks holding the function's `return` or a
 /// `br_table` are lifted as their exact trees (issue #140). aqua-amm −2 and
 /// lightecho −1: loop exits whose stray tails no longer compile wrongly.
-const ERROR_CEILING: u32 = 182;
+/// 182 → 181: event data built from parameters of different types is their
+/// tuple (issue #66). blend-backstop −1: its reward-zone event's
+/// `vec![&env, to_add, to_remove]` is `(to_add, to_remove)`.
+const ERROR_CEILING: u32 = 181;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
