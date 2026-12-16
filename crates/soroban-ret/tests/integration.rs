@@ -4543,11 +4543,11 @@ fn a_constant_role_key_is_the_one_its_constructor_builds() {
         body.contains(".set(&vec![&env, symbol_short!(\"Admin\")], &account)"),
         "{body}"
     );
-    assert!(
-        !src.contains("WASMDataKey::TokenHash)"),
-        "a role key reads TokenHash"
-    );
+    // A role key is not `TokenHash` (the pool deploy's read of the LP
+    // token's hash, keyed by the `TokenHash` symbol itself, is).
+    assert!(!body.contains("TokenHash"), "a role key reads TokenHash");
     let body = body_after(&src, "pub fn apply_upgrade(");
+    assert!(!body.contains("TokenHash"), "a role key reads TokenHash");
     assert!(
         body.contains("Symbol::new(&env, \"UpgradeDeadline\")"),
         "{body}"
@@ -4669,7 +4669,9 @@ fn a_collection_mutated_in_place_is_stored_itself() {
     ))
     .expect("comet should decompile");
     let body = body_after(&src, "pub fn gulp(");
-    assert!(body.contains("all_record_data.set(t.clone(), "), "{body}");
+    // The record read, its `balance` replaced by the token's, stored back.
+    assert!(body.contains("all_record_data.set(\n"), "{body}");
+    assert!(body.contains("                balance,\n"), "{body}");
     assert!(
         body.contains(".set(&DataKey::AllRecordData, &all_record_data);"),
         "{body}"

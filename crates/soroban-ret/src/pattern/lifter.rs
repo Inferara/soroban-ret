@@ -5456,7 +5456,7 @@ impl<'a> LiftContext<'a> {
         off: i32,
     ) -> Option<&'static str> {
         let layout = info.field_offsets.as_ref()?;
-        let Some(ty) = info
+        let ty = info
             .type_name
             .as_deref()
             .and_then(|t| self.registry.get_struct(t))
@@ -5465,10 +5465,7 @@ impl<'a> LiftContext<'a> {
                     .iter()
                     .find(|f| f.name.to_utf8_string().ok().as_deref() == Some(&info.field_names[i]))
             })
-            .map(|f| &f.type_)
-        else {
-            return None;
-        };
+            .map(|f| &f.type_)?;
         let t = match ty {
             ScSpecTypeDef::I128 => "i128",
             ScSpecTypeDef::U128 => "u128",

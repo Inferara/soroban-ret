@@ -902,7 +902,14 @@ use std::process::Command;
 /// Each reflector +1: `extend_asset_ttl` reaches its asset lookup. blend-
 /// backstop +1: `gulp_emissions`'s untyped read. blend-emitter −2:
 /// `distribute`'s moved `backstop` reads are behind their guards.
-const ERROR_CEILING: u32 = 197;
+/// 197 → 195 (issue #66): a getter's decoded wide field is its value, and
+/// a void helper's guarded return is its trap. comet −7 (its record
+/// getters and gulp type, the swaps no longer end at the spot-price
+/// helper); honest unmasks of recovered code: aqua-amm +2 (the pool
+/// deploy's `create_contract_with_constructor` render), blend-backstop and
+/// the two blend pools +1 each (event payloads of real parameters,
+/// `(to, amount)`, rendered as a `vec!` of mixed types).
+const ERROR_CEILING: u32 = 195;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
