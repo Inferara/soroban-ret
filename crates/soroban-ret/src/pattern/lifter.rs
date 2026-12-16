@@ -5445,9 +5445,8 @@ impl<'a> LiftContext<'a> {
     /// aqua-rewards' `swap_strict_receive` read a reserve as a decode
     /// status). Out of line: the instruction lifter's frame is at the stack
     /// limit.
-    /// The type of field `i` of a decoded struct when it is an `i128`/`u128`
-    /// whose two words fit at `off`: no other field's word lies in them, and
-    /// the decoder's stores reach past them.
+    /// The type of field `i` of a decoded struct when it is an `i128` whose
+    /// two words the decoder is proven to store at `off` and `off + 8`.
     #[inline(never)]
     fn decoded_field_is_int128(
         &self,
@@ -5466,18 +5465,10 @@ impl<'a> LiftContext<'a> {
                     .find(|f| f.name.to_utf8_string().ok().as_deref() == Some(&info.field_names[i]))
             })
             .map(|f| &f.type_)?;
-        let t = match ty {
-            ScSpecTypeDef::I128 => "i128",
-            ScSpecTypeDef::U128 => "u128",
-            _ => return None,
-        };
-        (off + 16 <= layout.extent
-            && layout
-                .offsets
-                .iter()
-                .enumerate()
-                .all(|(j, o)| j == i || o.is_none_or(|o| o < off || o >= off + 16)))
-        .then_some(t)
+        // The high word proven by the decoder's own stores, right above
+        // the low one (Greptile P1 on PR #210: room for it is not proof).
+        (matches!(ty, ScSpecTypeDef::I128) && layout.hi_offsets.get(i) == Some(&Some(off + 8)))
+            .then_some("i128")
     }
 
     #[inline(never)]
@@ -22595,8 +22586,12 @@ const SDK_I128_INTO_VAL_SHAPES: [&str; 6] = [
 ];
 const SDK_U64_TRY_FROM_VAL_SHAPE: &str =
     include_str!("known_shapes/soroban_sdk_u64_try_from_val.txt");
-const SDK_I128_TRY_FROM_VAL_SHAPE: &str =
-    include_str!("known_shapes/soroban_sdk_i128_try_from_val.txt");
+/// `i128`'s `TryFromVal`, likewise (comet's build tests the object tag
+/// first and lays its blocks out differently).
+const SDK_I128_TRY_FROM_VAL_SHAPES: [&str; 2] = [
+    include_str!("known_shapes/soroban_sdk_i128_try_from_val.txt"),
+    include_str!("known_shapes/soroban_sdk_i128_try_from_val_b.txt"),
+];
 const SDK_RESULT_I128_INTO_VAL_SHAPE: &str =
     include_str!("known_shapes/soroban_sdk_result_i128_into_val.txt");
 const SDK_LEDGER_TIMESTAMP_SHAPE: &str =
@@ -22613,9 +22608,6 @@ const FIXED_MUL_FLOOR_I128_SHAPE: &str =
 /// compiled closure.
 fn is_fixed_mul_floor_i128(module: &WasmModule, func_idx: u32) -> bool {
     use crate::wasm::ir::WasmType as WT;
-    thread_local! {
-        static SEEN: RefCell<HashMap<(usize, u32), bool>> = RefCell::new(HashMap::new());
-    }
     if func_idx < module.num_imported_functions
         || !module.get_func_type(func_idx).is_some_and(|ft| {
             ft.results.is_empty()
@@ -22624,14 +22616,10 @@ fn is_fixed_mul_floor_i128(module: &WasmModule, func_idx: u32) -> bool {
     {
         return false;
     }
-    let key = (module as *const WasmModule as usize, func_idx);
-    if let Some(&known) = SEEN.with(|c| c.borrow().get(&key).copied()).as_ref() {
-        return known;
-    }
-    let known = sdk_helper_shape(module, func_idx)
-        .is_some_and(|sh| sh == FIXED_MUL_FLOOR_I128_SHAPE.replace('\r', ""));
-    SEEN.with(|c| c.borrow_mut().insert(key, known));
-    known
+    // Not cached: a cache outlives the module it was asked about (Greptile
+    // P1 on PR #210). The signature above is rare, so this runs seldom.
+    sdk_helper_shape(module, func_idx)
+        .is_some_and(|sh| sh == FIXED_MUL_FLOOR_I128_SHAPE.replace('\r', ""))
 }
 
 /// Which SDK value conversion `func_idx` is, by its exact compiled shape
@@ -22666,7 +22654,7 @@ fn sdk_helper_kind(module: &WasmModule, func_idx: u32) -> Option<SdkHelper> {
         Some(SdkHelper::I128Encode)
     } else if is(SDK_U64_TRY_FROM_VAL_SHAPE) {
         Some(SdkHelper::U64Decode)
-    } else if is(SDK_I128_TRY_FROM_VAL_SHAPE) {
+    } else if SDK_I128_TRY_FROM_VAL_SHAPES.iter().any(|k| is(k)) {
         Some(SdkHelper::I128Decode)
     } else if is(SDK_RESULT_I128_INTO_VAL_SHAPE) {
         Some(SdkHelper::ResultI128Encode)
@@ -28779,6 +28767,9 @@ enum DecodeSym {
     ValFrame(i32),
     /// Unpacked field `i`, or a value computed from it and constants only.
     Field(usize),
+    /// The high word of unpacked field `i`, decoded by the SDK's `i128`
+    /// `try_from_val` ([`SdkHelper::I128Decode`]: `[status, lo, hi]`).
+    FieldHi(usize),
     /// The status word of the path's `k`-th field decode (`0` = decoded),
     /// and its tests: `TagOk(k)` is true when it decoded, `TagErr(k)` when
     /// it failed.
@@ -29206,6 +29197,17 @@ fn trace_decode_field_offsets_in(
                                 Some(offs) => {
                                     for (off, width) in offs {
                                         let v = match (&decoded, tag) {
+                                            // The SDK's `i128` decode writes
+                                            // the high word at 16.
+                                            (Some((i, out, slots)), _)
+                                                if *out == o
+                                                    && off == 16
+                                                    && slots.contains(&off)
+                                                    && sdk_helper_kind(module, *idx)
+                                                        == Some(SdkHelper::I128Decode) =>
+                                            {
+                                                D::FieldHi(*i)
+                                            }
                                             (Some((i, out, slots)), _)
                                                 if *out == o && slots.contains(&off) =>
                                             {
@@ -29411,6 +29413,39 @@ fn trace_decode_field_offsets_in(
             *slot = None;
         }
     }
+    // A placed field's high word: where every path that returns stores it,
+    // eight bytes wide, with nothing else over it, and only on paths that
+    // store the field itself.
+    let hi_offsets: Vec<Option<i32>> = (0..n)
+        .map(|i| {
+            offsets[i]?;
+            let mut at: Option<i32> = None;
+            for w in done.iter().filter(|w| !w.trapped) {
+                let lo = w.stores.iter().any(|(f, ..)| *f == D::Field(i));
+                let his: Vec<(i32, i32)> = w
+                    .stores
+                    .iter()
+                    .filter(|(f, ..)| *f == D::FieldHi(i))
+                    .map(|(_, o, sw)| (*o, *sw))
+                    .collect();
+                if !lo && his.is_empty() {
+                    continue;
+                }
+                let [(h, 8)] = his.as_slice() else {
+                    return None;
+                };
+                if at.is_some_and(|a| a != *h)
+                    || w.stores
+                        .iter()
+                        .any(|(f, so, sw)| *f != D::FieldHi(i) && *so < h + 8 && *h < *so + *sw)
+                {
+                    return None;
+                }
+                at = Some(*h);
+            }
+            at
+        })
+        .collect();
     let extent = done.iter().map(|w| w.extent).max().unwrap_or(0);
     let decoders = decoded_by
         .into_iter()
@@ -29426,7 +29461,9 @@ fn trace_decode_field_offsets_in(
             w.trapped
                 || (u32::from(w.decodes) <= 64
                     && w.decoded_ok.count_ones() == u32::from(w.decodes)
-                    && w.stores.iter().all(|(f, ..)| matches!(f, D::Field(_)))
+                    && w.stores
+                        .iter()
+                        .all(|(f, ..)| matches!(f, D::Field(_) | D::FieldHi(_)))
                     && offsets.iter().enumerate().all(|(i, o)| {
                         o.is_some_and(|o| {
                             w.stores
@@ -29440,6 +29477,7 @@ fn trace_decode_field_offsets_in(
     }
     Some(DecodeLayout {
         offsets,
+        hi_offsets,
         extent,
         decoders,
         count_proven,
@@ -30044,6 +30082,9 @@ pub(crate) fn synthesize_invoke_result_structs(module: &WasmModule, registry: &m
 struct DecodeLayout {
     /// Each field's offset in the result, `None` where it is not proven.
     offsets: Vec<Option<i32>>,
+    /// Each field's high word's offset, where it is a proven `i128` high
+    /// word (see [`DecodeSym::FieldHi`]).
+    hi_offsets: Vec<Option<i32>>,
     /// One past the last byte any store to the result writes.
     extent: i32,
     /// The one decoder each field is passed to, `None` where it is passed
@@ -53612,6 +53653,13 @@ mod tests {
             "../../../../benchmark-data/mainnet/ybx-claim-contract-CBBM3WOK.wasm"
         ));
         assert_eq!(sdk_helper_kind(&ybx, 42), Some(SdkHelper::I128Encode));
+        // comet's: `i128`'s decoder, and its `TryIntoVal` to an out pointer.
+        let comet = parse(include_bytes!(
+            "../../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm"
+        ));
+        assert_eq!(sdk_helper_kind(&comet, 75), Some(SdkHelper::I128Decode));
+        assert_eq!(sdk_helper_kind(&comet, 45), Some(SdkHelper::I128EncodeOut));
+        assert!(is_fixed_mul_floor_i128(&comet, 141));
         // `u64`'s encoder (func 25) and the asset index read are not.
         assert_eq!(sdk_helper_kind(&m, 25), None);
         assert_eq!(sdk_helper_kind(&m, 47), None);
