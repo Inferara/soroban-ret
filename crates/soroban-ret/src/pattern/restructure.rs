@@ -1798,9 +1798,21 @@ fn apply(
 /// - a branch out of `X` before its tail, or to a further label: the walk
 ///   would run the code after the `else` on a path that skips it;
 /// - a `return`;
-/// - an arm with no trap: a getter's or decode's early exit, which the
-///   walk's recognizers read off that shape;
+/// - an arm with no trap, unless `Y` itself is only a trap: a getter's or
+///   decode's early exit before real code, which the walk's recognizers
+///   read off that shape;
 /// - a loop body, whose end is the loop's next iteration.
+///
+/// When `Y` is only a trap, `X` may also end in a `br_if` out: falling
+/// through it reaches `Y` too, so it becomes the guard `if !c { Y }`
+/// (`close_tail_br_ifs`). This is the storage getter's unwrap,
+/// `if has { v = get(k); br_if 1 (v's tag) } unreachable`, and the SDK
+/// iterator's `if idx + 1 != 0 { ..; br 1 } unreachable`. Read as
+/// unconditional, their traps cut blend's reserve loops and comet's pool
+/// reads off at the first element. An `X` that tees a value (the getter's
+/// `v`) moves out of the `if` instead, as `if !C { Y } X` with its branches
+/// one label nearer, so the binding stays in scope for the code after
+/// (`untee`); comet's `gulp` updates its record map in place.
 ///
 /// `Y`'s branches past it are retargeted for the new label. Applied in
 /// every nested sequence; returns how many it rewrote.
@@ -1849,15 +1861,47 @@ fn else_the_rest_in(seq: &mut Vec<StructuredBlock>, loop_body: bool, same: u32) 
             i += 1;
             continue;
         };
-        if !else_body.is_empty() || !leaves_to_the_end(then_body, same) {
+        if !else_body.is_empty() || !leaves_to_the_end(then_body, same, only_traps(&seq[i + 1..])) {
             i += 1;
             continue;
+        }
+        let rest_traps = only_traps(&seq[i + 1..]);
+        // `if C { X } trap` is `if !C { trap } X` when `X` binds a value it
+        // tees: `X` stays at this level, where the walk keeps the binding
+        // for the code after (the getter's `v = get(k)`). Other arms keep
+        // their `if`, which the SDK's decode recognizers read (a `Val`'s
+        // tag check, then its length).
+        if rest_traps
+            && then_body
+                .iter()
+                .any(|b| matches!(b, StructuredBlock::Instruction(WasmInstr::LocalTee(_))))
+            && let Some(mut x) = unshift_branches(then_body, 0)
+        {
+            let trap = seq.split_off(i + 1);
+            close_tail_br_ifs(&mut x, &trap);
+            untee(&mut x);
+            seq.pop();
+            seq.push(StructuredBlock::Instruction(WasmInstr::I32Eqz));
+            seq.push(StructuredBlock::IfElse {
+                block_type: BlockType::Empty,
+                then_body: trap,
+                else_body: Vec::new(),
+            });
+            let from = seq.len();
+            seq.extend(x);
+            let mut tail = seq.split_off(from);
+            n += 1 + else_the_rest_in(&mut tail, false, same);
+            seq.extend(tail);
+            break;
         }
         let Some(rest) = shift_free_branches(&seq[i + 1..], 0) else {
             i += 1;
             continue;
         };
         seq.truncate(i + 1);
+        if rest_traps {
+            close_tail_br_ifs(then_body_mut(&mut seq[i]), &rest);
+        }
         let StructuredBlock::IfElse { else_body, .. } = &mut seq[i] else {
             unreachable!("matched above")
         };
@@ -1873,7 +1917,7 @@ fn else_the_rest_in(seq: &mut Vec<StructuredBlock>, loop_body: bool, same: u32) 
 /// past it that end at the same point), with both kinds present; no branch
 /// leaves the arm anywhere else. The arm's tail is a nest of `if`s whose
 /// arms end so.
-fn leaves_to_the_end(arm: &[StructuredBlock], same: u32) -> bool {
+fn leaves_to_the_end(arm: &[StructuredBlock], same: u32, rest_traps: bool) -> bool {
     use StructuredBlock as SB;
     // Some branch in `seq`, `depth` labels below the `if`, leaves the arm.
     fn leaves(seq: &[SB], depth: u32) -> bool {
@@ -1895,7 +1939,7 @@ fn leaves_to_the_end(arm: &[StructuredBlock], same: u32) -> bool {
     }
     // `(traps, branches)` over the paths through `seq`, which sits `depth`
     // labels below the `if`; `None` when one can end any other way.
-    fn ends(seq: &[SB], depth: u32, same: u32) -> Option<(bool, bool)> {
+    fn ends(seq: &[SB], depth: u32, same: u32, rest_traps: bool) -> Option<(bool, bool)> {
         let (last, init) = seq.split_last()?;
         if leaves(init, depth) {
             return None;
@@ -1907,20 +1951,168 @@ fn leaves_to_the_end(arm: &[StructuredBlock], same: u32) -> bool {
             SB::Instruction(WasmInstr::Br(k)) if (depth + 1..=depth + 1 + same).contains(k) => {
                 Some((false, true))
             }
+            // Falling through it reaches the trap after the `if` (see
+            // `close_tail_br_ifs`).
+            SB::Instruction(WasmInstr::BrIf(k))
+                if rest_traps && (depth + 1..=depth + 1 + same).contains(k) =>
+            {
+                Some((true, true))
+            }
             SB::IfElse {
                 then_body,
                 else_body,
                 ..
             } => {
-                let (t1, b1) = ends(then_body, depth + 1, same)?;
-                let (t2, b2) = ends(else_body, depth + 1, same)?;
+                let (t1, b1) = ends(then_body, depth + 1, same, rest_traps)?;
+                let (t2, b2) = ends(else_body, depth + 1, same, rest_traps)?;
                 Some((t1 || t2, b1 || b2))
             }
             _ => None,
         }
     }
-    ends(arm, 0, same) == Some((true, true))
+    match ends(arm, 0, same, rest_traps) {
+        Some((traps, true)) => traps || rest_traps,
+        _ => false,
+    }
 }
+fn then_body_mut(b: &mut StructuredBlock) -> &mut Vec<StructuredBlock> {
+    match b {
+        StructuredBlock::IfElse { then_body, .. } => then_body,
+        _ => unreachable!("an if"),
+    }
+}
+
+/// `local.tee` in `seq`, the arm moved out of its `if`, becomes `local.set`
+/// then `local.get`, the same in wasm. The getter tees the value it read
+/// into its type check; set, it is a binding (`let v = get(k)`) the code
+/// after reads, where a tee left the read inlined, repeated at every use,
+/// and a map updated in place a temporary (comet's `gulp`). Inside the
+/// `if`, the join after it made the binding.
+fn untee(seq: &mut Vec<StructuredBlock>) {
+    let mut i = 0;
+    while i < seq.len() {
+        match &mut seq[i] {
+            StructuredBlock::Instruction(WasmInstr::LocalTee(l)) => {
+                let l = *l;
+                seq[i] = StructuredBlock::Instruction(WasmInstr::LocalSet(l));
+                seq.insert(i + 1, StructuredBlock::Instruction(WasmInstr::LocalGet(l)));
+                i += 1;
+            }
+            StructuredBlock::Block { body, .. } | StructuredBlock::Loop { body, .. } => untee(body),
+            StructuredBlock::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                untee(then_body);
+                untee(else_body);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// `seq`, an `if` arm, moved out of its `if`: every branch past the `if`
+/// (a target `> depth` labels below the arm's top) goes one label less
+/// far. `None` for a branch to the `if`'s own end, or a `br_table` leaving.
+fn unshift_branches(seq: &[StructuredBlock], depth: u32) -> Option<Vec<StructuredBlock>> {
+    use StructuredBlock as SB;
+    let k_of = |k: u32| -> Option<u32> {
+        match k.cmp(&depth) {
+            std::cmp::Ordering::Less => Some(k),
+            std::cmp::Ordering::Equal => None,
+            std::cmp::Ordering::Greater => Some(k - 1),
+        }
+    };
+    seq.iter()
+        .map(|b| {
+            Some(match b {
+                SB::Instruction(WasmInstr::Br(k)) => SB::Instruction(WasmInstr::Br(k_of(*k)?)),
+                SB::Instruction(WasmInstr::BrIf(k)) => SB::Instruction(WasmInstr::BrIf(k_of(*k)?)),
+                SB::Instruction(WasmInstr::BrTable { targets, default })
+                    if targets
+                        .iter()
+                        .chain(std::iter::once(default))
+                        .any(|k| *k >= depth) =>
+                {
+                    return None;
+                }
+                SB::Block { block_type, body } => SB::Block {
+                    block_type: block_type.clone(),
+                    body: unshift_branches(body, depth + 1)?,
+                },
+                SB::Loop { block_type, body } => SB::Loop {
+                    block_type: block_type.clone(),
+                    body: unshift_branches(body, depth + 1)?,
+                },
+                SB::IfElse {
+                    block_type,
+                    then_body,
+                    else_body,
+                } => SB::IfElse {
+                    block_type: block_type.clone(),
+                    then_body: unshift_branches(then_body, depth + 1)?,
+                    else_body: unshift_branches(else_body, depth + 1)?,
+                },
+                other => other.clone(),
+            })
+        })
+        .collect()
+}
+
+/// A `br_if` at the tail of `arm` (an arm [`leaves_to_the_end`] accepted)
+/// falls through to the end of the arm, and from there to `trap`, the code
+/// after the `if`. Once `trap` is the `else`, falling off the arm reaches
+/// where the branch goes, so the branch is the guard `if !c { trap }`: the
+/// getter's `if has { v = get(k); br_if 1 (v is a map) } unreachable`. A
+/// guard keeps `v` for the code after; `if c { br } else { trap }` would
+/// end the arm on two diverging paths, and the walk would lose it (comet's
+/// record map, which `gulp` updates in place).
+fn close_tail_br_ifs(arm: &mut Vec<StructuredBlock>, trap: &[StructuredBlock]) {
+    match arm.last_mut() {
+        Some(StructuredBlock::Instruction(WasmInstr::BrIf(_))) => {
+            arm.pop();
+            arm.push(StructuredBlock::Instruction(WasmInstr::I32Eqz));
+            arm.push(StructuredBlock::IfElse {
+                block_type: BlockType::Empty,
+                then_body: trap.to_vec(),
+                else_body: Vec::new(),
+            });
+        }
+        Some(StructuredBlock::IfElse {
+            then_body,
+            else_body,
+            ..
+        }) => {
+            close_tail_br_ifs(then_body, trap);
+            close_tail_br_ifs(else_body, trap);
+        }
+        _ => {}
+    }
+}
+
+/// `seq` is straight-line code ending in a trap: the failing path of a
+/// guard (`i64.const e; call fail; unreachable`, or a bare `unreachable`).
+fn only_traps(seq: &[StructuredBlock]) -> bool {
+    matches!(
+        seq.last(),
+        Some(StructuredBlock::Instruction(WasmInstr::Unreachable))
+    ) && seq.iter().all(|b| match b {
+        StructuredBlock::Instruction(w) => !matches!(
+            w,
+            WasmInstr::Br(_)
+                | WasmInstr::BrIf(_)
+                | WasmInstr::BrTable { .. }
+                | WasmInstr::Return
+                | WasmInstr::LocalSet(_)
+                | WasmInstr::LocalTee(_)
+                | WasmInstr::GlobalSet(_)
+        ),
+        _ => false,
+    })
+}
+
 /// `seq` with every branch past its own labels (a target `>= depth`)
 /// moved one label further out; `None` for a `br_table` with such a
 /// target.
@@ -3117,5 +3309,76 @@ mod tests {
         let before = format!("{body:?}");
         assert_eq!(else_the_rest(&mut body), 0);
         assert_eq!(format!("{body:?}"), before);
+    }
+
+    /// Before code that only traps, an arm that only branches out is a
+    /// guard too: the SDK iterator's `if idx + 1 != 0 { ..; br 1 }
+    /// unreachable` gets the trap as its `else`. The getter's unwrap tees
+    /// the value it read, so its arm follows the guard `if !C { trap }` at
+    /// the same level, its branches one label nearer, and its tail `br_if`,
+    /// which falls through to the trap, is the guard `if !c { trap }`.
+    #[test]
+    fn a_branch_only_arm_before_a_lone_trap_is_guarded_by_it() {
+        let mut next = vec![
+            block(vec![
+                ins(LocalGet(2)),
+                if_(vec![ins(LocalSet(3)), ins(Br(1))], vec![]),
+                ins(Unreachable),
+            ]),
+            ins(LocalGet(3)),
+        ];
+        assert_eq!(else_the_rest(&mut next), 1);
+        let StructuredBlock::Block { body, .. } = &next[0] else {
+            panic!("{next:?}")
+        };
+        assert_eq!(
+            format!("{body:?}"),
+            format!(
+                "{:?}",
+                vec![
+                    ins(LocalGet(2)),
+                    if_(vec![ins(LocalSet(3)), ins(Br(1))], vec![ins(Unreachable)]),
+                ]
+            )
+        );
+
+        // The value the getter read and teed into its check is set, so the
+        // code after reads one binding.
+        let mut unwrap = vec![block(vec![
+            ins(LocalGet(0)),
+            if_(vec![ins(Call(177)), ins(LocalTee(3)), ins(BrIf(1))], vec![]),
+            ins(Unreachable),
+        ])];
+        assert_eq!(else_the_rest(&mut unwrap), 1);
+        let StructuredBlock::Block { body, .. } = &unwrap[0] else {
+            panic!("{unwrap:?}")
+        };
+        assert_eq!(
+            format!("{body:?}"),
+            format!(
+                "{:?}",
+                vec![
+                    ins(LocalGet(0)),
+                    ins(I32Eqz),
+                    if_(vec![ins(Unreachable)], vec![]),
+                    ins(Call(177)),
+                    ins(LocalSet(3)),
+                    ins(LocalGet(3)),
+                    ins(I32Eqz),
+                    if_(vec![ins(Unreachable)], vec![]),
+                ]
+            )
+        );
+
+        // Real code after the `if` (a getter's default): left alone.
+        let mut getter = vec![block(vec![
+            ins(LocalGet(0)),
+            if_(vec![ins(Call(5)), ins(Br(1))], vec![]),
+            ins(I64Const(0)),
+            ins(LocalSet(1)),
+        ])];
+        let before = format!("{getter:?}");
+        assert_eq!(else_the_rest(&mut getter), 0);
+        assert_eq!(format!("{getter:?}"), before);
     }
 }

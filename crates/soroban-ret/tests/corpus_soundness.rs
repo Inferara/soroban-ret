@@ -891,7 +891,18 @@ use std::process::Command;
 /// 182 → 181: event data built from parameters of different types is their
 /// tuple (issue #66). blend-backstop −1: its reward-zone event's
 /// `vec![&env, to_add, to_remove]` is `(to_add, to_remove)`.
-const ERROR_CEILING: u32 = 181;
+/// 181 → 197 (a rise, all unmasked by recovered code): the SDK iterator's
+/// and the storage getter's missing-key traps are conditional, and error
+/// tails that branch to a shared `unreachable` are their errors (issue #66).
+/// 17 functions no longer panic on every path; the code after their reads
+/// compiles to what it was all along. comet +15: its join/exit/swap/deposit
+/// functions reach their record-map read, whose value type nothing names
+/// (E0282/E0283/E0284, the error 7 of its getters already had), and
+/// `swap_exact_amount_in` a local read as `extend_ttl`'s `()` (E0599 ×7).
+/// Each reflector +1: `extend_asset_ttl` reaches its asset lookup. blend-
+/// backstop +1: `gulp_emissions`'s untyped read. blend-emitter −2:
+/// `distribute`'s moved `backstop` reads are behind their guards.
+const ERROR_CEILING: u32 = 197;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
