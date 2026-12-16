@@ -464,7 +464,7 @@ fn stmts_tail_is_unit(body: &[SorobanStmt]) -> bool {
 /// `MethodCall`/value expr is **not** assumed unit (it may legitimately be the
 /// value). Never-typed exprs (`Panic`/`PanicWithError`/`UnknownVal`) are excluded
 /// — they already type-check as the tail, so we must not append a dead `todo!()`.
-fn expr_is_unit_typed(e: &SorobanExpr) -> bool {
+pub(crate) fn expr_is_unit_typed(e: &SorobanExpr) -> bool {
     matches!(
         e,
         SorobanExpr::StorageSet { .. }
