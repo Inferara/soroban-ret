@@ -3658,6 +3658,7 @@ impl<'a> LiftContext<'a> {
         drop(slots);
         self.note_slot_written((*out_id, out_base.base));
         self.note_slot_written((*out_id, out_base.base + 8));
+        LOWERED_ENUM_PARAMS.with(|c| c.borrow_mut().insert(name.clone()));
         LOWERED_ENUM_ITER.with(|c| {
             *c.borrow_mut() = Some(LoweredEnumIter {
                 next_func: target,
@@ -14857,6 +14858,12 @@ impl<'a> LiftContext<'a> {
                     _ => false,
                 })
             });
+        // A block whose value a `local.set` takes, and the value is not the
+        // discriminant: absorbing it would leave that local unwritten (PR
+        // #213 review).
+        if value_to.is_some() && !disc_is_value {
+            return false;
+        }
         let mut disc_local: Option<u32> = None;
         let mut payload_local: Option<u32> = None;
         for (k, tail) in tails.iter().enumerate() {
@@ -17671,9 +17678,11 @@ fn lift_function_body_parts(
     // then not absorbed: the rest of the decode was walked from a half-
     // lowered iterator (its later `next`s read elements the walk no longer
     // knows). Lift it as before.
-    let lowered_unabsorbed = LOWERED_ENUM_ITER
-        .with(|c| c.borrow().clone())
-        .is_some_and(|it| absorbed_enum_arg_union(&it.param).is_none());
+    let lowered_unabsorbed = LOWERED_ENUM_PARAMS.with(|c| {
+        c.borrow()
+            .iter()
+            .any(|p| absorbed_enum_arg_union(p).is_none())
+    });
     if lowered_unabsorbed {
         cov_mark::hit!(enum_arg_iter_lowered_unabsorbed_relifted);
     }
@@ -17848,6 +17857,7 @@ fn lift_function_body_once(
     INT128_BINDINGS.with(|b| b.borrow_mut().clear());
     U64_LOOP_VARS.with(|b| b.borrow_mut().clear());
     LOWERED_ENUM_ITER.with(|c| *c.borrow_mut() = None);
+    LOWERED_ENUM_PARAMS.with(|c| c.borrow_mut().clear());
     ABSORBED_ENUM_ARGS.with(|m| m.borrow_mut().clear());
     FUNCTION_PARAMS.with(|m| *m.borrow_mut() = params.to_vec());
     STRUCT_OPTION_BINDINGS.with(|m| m.borrow_mut().clear());
@@ -22826,6 +22836,11 @@ thread_local! {
     /// [`LiftContext::try_lower_iter_next_call`] lowered last in the function
     /// being lifted; reset per function.
     static LOWERED_ENUM_ITER: RefCell<Option<LoweredEnumIter>> = const { RefCell::new(None) };
+    /// Every enum argument whose decode's first `next` was lowered in this
+    /// lift ([`LOWERED_ENUM_ITER`] keeps only the last): each must be
+    /// absorbed, or the function is lifted again without the lowering (PR
+    /// #213 review).
+    static LOWERED_ENUM_PARAMS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     /// The enum arguments whose decode
     /// [`LiftContext::try_absorb_enum_param_decode`] absorbed in the function
     /// being lifted: parameter name → union name. Read where the marks are
