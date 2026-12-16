@@ -22586,12 +22586,25 @@ const SDK_I128_INTO_VAL_SHAPES: [&str; 6] = [
 ];
 const SDK_U64_TRY_FROM_VAL_SHAPE: &str =
     include_str!("known_shapes/soroban_sdk_u64_try_from_val.txt");
-/// `i128`'s `TryFromVal`, likewise (comet's build tests the object tag
-/// first and lays its blocks out differently).
-const SDK_I128_TRY_FROM_VAL_SHAPES: [&str; 2] = [
-    include_str!("known_shapes/soroban_sdk_i128_try_from_val.txt"),
-    include_str!("known_shapes/soroban_sdk_i128_try_from_val_b.txt"),
-];
+const SDK_I128_TRY_FROM_VAL_SHAPE: &str =
+    include_str!("known_shapes/soroban_sdk_i128_try_from_val.txt");
+/// comet's build of `i128`'s `TryFromVal`: the same `[status, lo, hi]`, its
+/// object tag tested first and its blocks laid out differently. Known only
+/// to the field-offset trace ([`is_sdk_i128_decode`]); the lifter's other
+/// readers of [`SdkHelper::I128Decode`] are not tuned to comet's getters.
+const SDK_I128_TRY_FROM_VAL_B_SHAPE: &str =
+    include_str!("known_shapes/soroban_sdk_i128_try_from_val_b.txt");
+
+/// The SDK's `i128` `TryFromVal` (`[status, lo, hi]`), by exact shape.
+fn is_sdk_i128_decode(module: &WasmModule, idx: u32) -> bool {
+    sdk_helper_kind(module, idx) == Some(SdkHelper::I128Decode)
+        || (idx >= module.num_imported_functions
+            && module
+                .get_function(idx)
+                .is_some_and(|f| f.body.len() <= SDK_HELPER_MAX_BODY)
+            && sdk_helper_shape(module, idx)
+                .is_some_and(|sh| sh == SDK_I128_TRY_FROM_VAL_B_SHAPE.replace('\r', "")))
+}
 const SDK_RESULT_I128_INTO_VAL_SHAPE: &str =
     include_str!("known_shapes/soroban_sdk_result_i128_into_val.txt");
 const SDK_LEDGER_TIMESTAMP_SHAPE: &str =
@@ -22654,7 +22667,7 @@ fn sdk_helper_kind(module: &WasmModule, func_idx: u32) -> Option<SdkHelper> {
         Some(SdkHelper::I128Encode)
     } else if is(SDK_U64_TRY_FROM_VAL_SHAPE) {
         Some(SdkHelper::U64Decode)
-    } else if SDK_I128_TRY_FROM_VAL_SHAPES.iter().any(|k| is(k)) {
+    } else if is(SDK_I128_TRY_FROM_VAL_SHAPE) {
         Some(SdkHelper::I128Decode)
     } else if is(SDK_RESULT_I128_INTO_VAL_SHAPE) {
         Some(SdkHelper::ResultI128Encode)
@@ -29203,8 +29216,7 @@ fn trace_decode_field_offsets_in(
                                                 if *out == o
                                                     && off == 16
                                                     && slots.contains(&off)
-                                                    && sdk_helper_kind(module, *idx)
-                                                        == Some(SdkHelper::I128Decode) =>
+                                                    && is_sdk_i128_decode(module, *idx) =>
                                             {
                                                 D::FieldHi(*i)
                                             }
@@ -53657,7 +53669,7 @@ mod tests {
         let comet = parse(include_bytes!(
             "../../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm"
         ));
-        assert_eq!(sdk_helper_kind(&comet, 75), Some(SdkHelper::I128Decode));
+        assert!(is_sdk_i128_decode(&comet, 75));
         assert_eq!(sdk_helper_kind(&comet, 45), Some(SdkHelper::I128EncodeOut));
         assert!(is_fixed_mul_floor_i128(&comet, 141));
         // `u64`'s encoder (func 25) and the asset index read are not.
