@@ -2092,8 +2092,8 @@ fn digicus_rebuilds_vec_iterator_loops() {
         &[
             // The missing repo's error is a guard before the read.
             ".contains_key(",
-            ".unwrap()",
             "panic_with_error!(&env, Error::RepoMissing)",
+            ".unwrap()",
         ],
     );
     for f in [

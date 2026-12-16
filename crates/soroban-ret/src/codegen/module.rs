@@ -417,7 +417,14 @@ fn tail_is_unit(stmt: &SorobanStmt) -> bool {
             if else_body.is_empty() {
                 true
             } else {
-                stmts_tail_is_unit(then_body) && stmts_tail_is_unit(else_body)
+                // A diverging arm takes the other arm's type: `if c { .. ;
+                // check() } else { panic!() }` is `()` (issue #66: comet's
+                // `decimals`, once its getter's missing-key trap was the
+                // `else`).
+                let (tu, eu) = (stmts_tail_is_unit(then_body), stmts_tail_is_unit(else_body));
+                (tu || stmts_tail_diverges(then_body))
+                    && (eu || stmts_tail_diverges(else_body))
+                    && (tu || eu)
             }
         }
         SorobanStmt::Loop { .. } | SorobanStmt::For { .. } => true,
@@ -428,6 +435,20 @@ fn tail_is_unit(stmt: &SorobanStmt) -> bool {
         // diverging panic/todo tail already type-checks). Leave untouched.
         _ => false,
     }
+}
+
+/// A statement block whose tail never completes: a panic, a `todo!()` or
+/// a `return`.
+fn stmts_tail_diverges(body: &[SorobanStmt]) -> bool {
+    matches!(
+        body.last(),
+        Some(
+            SorobanStmt::Return(_)
+                | SorobanStmt::Expr(
+                    SorobanExpr::Panic | SorobanExpr::PanicWithError(_) | SorobanExpr::UnknownVal
+                )
+        )
+    )
 }
 
 /// `()`-ness of a statement block's tail (an empty block is `()`).
