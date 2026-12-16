@@ -24415,8 +24415,8 @@ fn symbol_index_forwarder(module: &WasmModule, func_idx: u32) -> Option<(CaseTab
     use crate::wasm::ir::WasmInstr as WI;
     let func = module.get_function(func_idx)?;
     let body = func.body.iter().collect::<Vec<_>>();
-    let (table, count, imp) = match &body[..] {
-        &[
+    let (table, count, imp) = match body[..] {
+        [
             WI::LocalGet(0),
             WI::I32Const(ptr),
             WI::I64ExtendI32U,
@@ -24428,7 +24428,7 @@ fn symbol_index_forwarder(module: &WasmModule, func_idx: u32) -> Option<(CaseTab
             WI::Call(imp),
             WI::End,
         ] => (CaseTable::At(*ptr as u32), count, imp),
-        &[
+        [
             WI::LocalGet(0),
             WI::LocalGet(1),
             WI::I64ExtendI32U,

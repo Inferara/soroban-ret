@@ -902,7 +902,9 @@ use std::process::Command;
 /// Each reflector +1: `extend_asset_ttl` reaches its asset lookup. blend-
 /// backstop +1: `gulp_emissions`'s untyped read. blend-emitter −2:
 /// `distribute`'s moved `backstop` reads are behind their guards.
-const ERROR_CEILING: u32 = 197;
+/// 197 → 192 (issue #66): soroban-domains' decoded `OffersDataKeys`
+/// argument is the key itself, not `OffersDataKeys::SaleOffer(key)` (E0308).
+const ERROR_CEILING: u32 = 192;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
