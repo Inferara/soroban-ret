@@ -2697,7 +2697,7 @@ fn a_guarded_helper_return_before_its_trap_is_its_value() {
         &[
             "extend_ttl(&DataKey::TotalShares",
             "panic_with_error!(&env, Error::ErrMathApprox);",
-            ".set(&DataKey::AllRecordData, &vp_",
+            ".set(&DataKey::AllRecordData, &all_record_data);",
             "&DataKeyToken::Balance(user.clone()),",
             "+ pool_amount_out),",
             "panic_with_error!(&env, Error::ErrFreezeOnlyWithdrawals);",
@@ -4669,12 +4669,12 @@ fn a_collection_mutated_in_place_is_stored_itself() {
     ))
     .expect("comet should decompile");
     let body = body_after(&src, "pub fn gulp(");
-    assert!(body.contains("vp.set(t.clone(), "), "{body}");
+    assert!(body.contains("all_record_data.set(t.clone(), "), "{body}");
     assert!(
-        body.contains(".set(&DataKey::AllRecordData, &vp);"),
+        body.contains(".set(&DataKey::AllRecordData, &all_record_data);"),
         "{body}"
     );
-    assert!(!body.contains("&vp.set("), "{body}");
+    assert!(!body.contains("&all_record_data.set("), "{body}");
     let src = decompile(include_bytes!(
         "../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm"
     ))
@@ -6050,25 +6050,46 @@ fn a_loop_val_tag_trap_is_kept_on_a_hole() {
     );
 }
 
-/// Issue #80: stage 4r strips a function's trailing bare `panic!()`, the
-/// lift's artifact of a lost return path. A stray trap lifted inside a loop
-/// (#149) was cut at, the loop collapsed, and the trap moved to the end,
-/// where 4r stripped it: the loop and the write after it were gone with no
-/// mark. A trailing trap the lift did not put there is now a hole: the blend
-/// pools' `bad_debt` keeps one.
+/// rustc ends a `panic_with_error!` tail in a branch to the function's one
+/// shared `unreachable` (`i64.const err; call fail; br 1`), or lets it fall
+/// off into it. Neither ended in a trap, so the branches to it stayed
+/// branches, which the walk drops: blend's `bad_debt` ran its checks, its
+/// work, then `AuctionInProgress` and `BadRequest` on every path (issue
+/// #66). An unconditional branch to such a tail is the tail.
 #[test]
-fn a_trailing_panic_the_passes_moved_is_a_hole() {
-    cov_mark::check!(stage_4r_moved_trailing_panic_holed);
+fn a_branch_to_an_error_tail_is_the_error() {
+    cov_mark::check!(failing_tail_branch_made_trap);
+    cov_mark::check!(layer_b_br_to_fail_with_error);
     let src = decompile(include_bytes!(
         "../../../benchmark-data/mainnet/blend-yieldblox-pool-CCCCIQSD.wasm"
     ))
     .expect("decompile blend pool");
     let body = body_after(&src, "pub fn bad_debt(");
+    let tail = body.trim_end_matches(|c: char| c == '}' || c.is_whitespace());
     assert!(
-        body.trim_end_matches(|c: char| c == '}' || c.is_whitespace())
-            .ends_with("todo!(\"unknown value\");"),
-        "the lost loop leaves no mark:\n{body}"
+        !tail.ends_with("PoolError::BadRequest);")
+            && !tail.ends_with("PoolError::AuctionInProgress);")
+            && !tail.ends_with("todo!(\"unknown value\");"),
+        "an error tail runs after the work:\n{body}"
     );
+    assert!(
+        body.contains("set::<_, soroban_sdk::Val>(\n            &PoolDataKey::Positions("),
+        "{body}"
+    );
+}
+
+/// The balance helpers' amount is their argument: comet's `init` mints a
+/// constant initial supply. The lift took the function's first `i128`
+/// parameter instead, `swap_fee` (issue #66).
+#[test]
+fn a_minted_constant_is_the_constant() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm"
+    ))
+    .expect("comet should decompile");
+    let body = body_after(&src, "pub fn init(");
+    assert!(body.contains("+ 1000000000),"), "{body}");
+    assert!(!body.contains("+ swap_fee"), "{body}");
 }
 
 /// Issue #140: reflector's `add_assets` loop. The asset encode's trap
@@ -6213,15 +6234,11 @@ fn a_getter_unwrap_traps_only_when_the_key_is_missing() {
     .expect("decompile blend-fixed-pool");
     let body = body_after(&src, "pub fn claim(");
     let squashed: String = body.split_whitespace().collect();
-    let read =
-        "if env.storage().persistent().has(&PoolDataKey::ResConfig(todo!(\"unknown value\"))) {";
+    let read = "if !env.storage().persistent().has(&PoolDataKey::ResConfig(todo!(\"unknown value\"))) { panic!(); }";
     let read: String = read.split_whitespace().collect();
-    let at = squashed
-        .find(&read)
-        .unwrap_or_else(|| panic!("claim no longer reads ResConfig behind has():\n{body}"));
     assert!(
-        squashed[at..].contains("}else{panic!();}"),
-        "the missing-key trap is not the getter's else:\n{body}"
+        squashed.contains(&read),
+        "the missing-key trap is not the getter's guard:\n{body}"
     );
     assert!(
         !squashed

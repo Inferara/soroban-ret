@@ -8516,22 +8516,29 @@ impl<'a> LiftContext<'a> {
                             };
 
                             // Try to find the original i128 amount parameter by type.
-                            let amount_expr = self
-                                .params
-                                .iter()
-                                .find(|p| {
-                                    matches!(p.type_def, ScSpecTypeDef::I128 | ScSpecTypeDef::U128)
-                                })
-                                .map(|p| SorobanExpr::Param(p.name.clone()))
-                                .unwrap_or_else(|| {
-                                    // Fallback: use the raw lo arg (3rd arg = index 2)
-                                    stack_val_to_expr(
-                                        args.get(2).unwrap_or(&StackVal::Unknown),
-                                        self.params,
-                                        self.registry,
-                                        Some(&self.frame_slots.borrow()),
-                                    )
-                                });
+                            // The argument itself, when its limbs are a whole value or a
+                            // constant (issue #66: comet's `init` mints a constant initial
+                            // supply, which the parameter guess below read as `swap_fee`).
+                            let amount_expr = self.i128_arg(&args, 2).unwrap_or_else(|| {
+                                self.params
+                                    .iter()
+                                    .find(|p| {
+                                        matches!(
+                                            p.type_def,
+                                            ScSpecTypeDef::I128 | ScSpecTypeDef::U128
+                                        )
+                                    })
+                                    .map(|p| SorobanExpr::Param(p.name.clone()))
+                                    .unwrap_or_else(|| {
+                                        // Fallback: use the raw lo arg (3rd arg = index 2)
+                                        stack_val_to_expr(
+                                            args.get(2).unwrap_or(&StackVal::Unknown),
+                                            self.params,
+                                            self.registry,
+                                            Some(&self.frame_slots.borrow()),
+                                        )
+                                    })
+                            });
 
                             // Emit: let allowance = get(&key).unwrap();
                             let get_expr = SorobanExpr::StorageGet {
@@ -8643,21 +8650,28 @@ impl<'a> LiftContext<'a> {
                             };
 
                             // Resolve amount and expiration_ledger params
-                            let amount_expr = self
-                                .params
-                                .iter()
-                                .find(|p| {
-                                    matches!(p.type_def, ScSpecTypeDef::I128 | ScSpecTypeDef::U128)
-                                })
-                                .map(|p| SorobanExpr::Param(p.name.clone()))
-                                .unwrap_or_else(|| {
-                                    stack_val_to_expr(
-                                        args.get(2).unwrap_or(&StackVal::Unknown),
-                                        self.params,
-                                        self.registry,
-                                        Some(&self.frame_slots.borrow()),
-                                    )
-                                });
+                            // The argument itself, when its limbs are a whole value or a
+                            // constant (issue #66: comet's `init` mints a constant initial
+                            // supply, which the parameter guess below read as `swap_fee`).
+                            let amount_expr = self.i128_arg(&args, 2).unwrap_or_else(|| {
+                                self.params
+                                    .iter()
+                                    .find(|p| {
+                                        matches!(
+                                            p.type_def,
+                                            ScSpecTypeDef::I128 | ScSpecTypeDef::U128
+                                        )
+                                    })
+                                    .map(|p| SorobanExpr::Param(p.name.clone()))
+                                    .unwrap_or_else(|| {
+                                        stack_val_to_expr(
+                                            args.get(2).unwrap_or(&StackVal::Unknown),
+                                            self.params,
+                                            self.registry,
+                                            Some(&self.frame_slots.borrow()),
+                                        )
+                                    })
+                            });
 
                             let exp_ledger_expr = self
                                 .params
@@ -8741,22 +8755,29 @@ impl<'a> LiftContext<'a> {
                             );
 
                             // Try to find the original i128 amount parameter by type.
-                            let amount_expr = self
-                                .params
-                                .iter()
-                                .find(|p| {
-                                    matches!(p.type_def, ScSpecTypeDef::I128 | ScSpecTypeDef::U128)
-                                })
-                                .map(|p| SorobanExpr::Param(p.name.clone()))
-                                .unwrap_or_else(|| {
-                                    // Fallback: use the raw lo arg
-                                    stack_val_to_expr(
-                                        args.get(1).unwrap_or(&StackVal::Unknown),
-                                        self.params,
-                                        self.registry,
-                                        Some(&self.frame_slots.borrow()),
-                                    )
-                                });
+                            // The argument itself, when its limbs are a whole value or a
+                            // constant (issue #66: comet's `init` mints a constant initial
+                            // supply, which the parameter guess below read as `swap_fee`).
+                            let amount_expr = self.i128_arg(&args, 1).unwrap_or_else(|| {
+                                self.params
+                                    .iter()
+                                    .find(|p| {
+                                        matches!(
+                                            p.type_def,
+                                            ScSpecTypeDef::I128 | ScSpecTypeDef::U128
+                                        )
+                                    })
+                                    .map(|p| SorobanExpr::Param(p.name.clone()))
+                                    .unwrap_or_else(|| {
+                                        // Fallback: use the raw lo arg
+                                        stack_val_to_expr(
+                                            args.get(1).unwrap_or(&StackVal::Unknown),
+                                            self.params,
+                                            self.registry,
+                                            Some(&self.frame_slots.borrow()),
+                                        )
+                                    })
+                            });
 
                             let key_expr = SorobanExpr::EnumConstruct {
                                 type_name: balance_info.union_name,
@@ -10500,6 +10521,20 @@ impl<'a> LiftContext<'a> {
     /// depth 0 a `return` emits no statement and the function's result is
     /// read off the final stack. Make that arm's result an explicit
     /// `return <value>`.
+    /// The `i128` whose `(lo, hi)` limbs are `args[lo]` and `args[lo + 1]`,
+    /// when they are exactly a constant or one whole value
+    /// ([`exact_i128_pair`]).
+    fn i128_arg(&self, args: &[StackVal], lo: usize) -> Option<SorobanExpr> {
+        let v = exact_i128_pair(args.get(lo)?, args.get(lo + 1)?)?;
+        let e = stack_val_to_expr(
+            &v,
+            self.params,
+            self.registry,
+            Some(&self.frame_slots.borrow()),
+        );
+        (!matches!(e, SorobanExpr::UnknownVal)).then_some(e)
+    }
+
     fn make_arm_return_explicit(
         &self,
         exact: bool,
@@ -17658,6 +17693,7 @@ fn lift_function_body_once(
     // Layer B (issue #12): rewrite multi-level `br_if` to a `fail_with_error`
     // tail into a nested `if cond { panic_with_error!(…) }` (see
     // `recover_fail_with_error_branches`).
+    end_failing_tails_in_trap(&mut structured, wasm_module);
     recover_fail_with_error_branches(&mut structured, wasm_module, true);
     recover_skipped_fail_with_error(&mut structured, wasm_module, true);
     // Layer B leaves each inlined tail in place; drop the ones nothing can
@@ -18461,6 +18497,7 @@ fn lift_inline_call_in(
     // as `if cond { panic_with_error!(…) }` so the contract error survives
     // inlining instead of leaking as a stray (see
     // `recover_fail_with_error_branches`).
+    end_failing_tails_in_trap(&mut structured, wasm_module);
     recover_fail_with_error_branches(&mut structured, wasm_module, false);
     recover_skipped_fail_with_error(&mut structured, wasm_module, false);
     // Layer B leaves each inlined tail in place; drop the ones nothing can
@@ -37080,7 +37117,8 @@ enum BranchExitTarget {
 /// branching to it is semantically `if cond { panic_with_error!(…) }`.
 ///
 /// Gated tightly: no nested control flow, ends in `unreachable` (raw or the
-/// issue-#11 safety-net reclassification), short, and reaches a
+/// issue-#11 safety-net reclassification) or in a call that always fails
+/// ([`always_fails`]), short, and reaches a
 /// `fail_with_error` wrapper. The `fail_with_error` requirement is the
 /// load-bearing gate — it fires only on genuine contract error reporting,
 /// never on SDK dispatch preambles or compiler safety nets.
@@ -37100,12 +37138,25 @@ fn is_fail_with_error_tail(
     if tail.is_empty() || tail.len() > MAX_TAIL_LEN {
         return false;
     }
-    // The tail must end in a divergence (raw `unreachable` or its safety-net form).
+    // The tail must end in a divergence (raw `unreachable` or its safety-net
+    // form), or in the call that always fails, when the trap after it is the
+    // enclosing block's (blend's `bad_debt`: `i64.const err; call fail` then
+    // the function's shared `unreachable`).
+    let ends_failing = || match tail {
+        [.., StructuredBlock::Instruction(WasmInstr::Call(f))]
+        | [
+            ..,
+            StructuredBlock::Instruction(WasmInstr::Call(f)),
+            StructuredBlock::Instruction(WasmInstr::Drop),
+        ] => always_fails(module, *f, FAIL_WRAPPER_CHAIN_DEPTH),
+        _ => false,
+    };
     if !matches!(
         tail.last(),
         Some(StructuredBlock::Instruction(WasmInstr::Unreachable))
             | Some(StructuredBlock::SafetyNetUnreachable)
-    ) {
+    ) && !ends_failing()
+    {
         return false;
     }
     // Every node must be a plain instruction (or the safety-net marker): nested
@@ -37150,9 +37201,10 @@ fn is_fail_with_error_tail(
 /// now-unreachable original tail is left in place and dropped downstream by the
 /// optimizer's stray-panic pass, exactly as before.
 ///
-/// Scope is deliberately narrow: only `BrIf` (not unconditional `Br`), only
-/// `fail_with_error` tails. Every other branch keeps its current break/continue
-/// lifting byte-for-byte.
+/// Scope is deliberately narrow: `BrIf`, and an unconditional `Br` past its
+/// own block (which becomes the tail itself), only to `fail_with_error`
+/// tails. Every other branch keeps its current break/continue lifting
+/// byte-for-byte.
 ///
 /// `message_panics` (the exported function itself, not an inlined helper)
 /// also takes a `panic!("msg")` tail (see [`is_message_panic_tail`]): `if
@@ -37226,6 +37278,23 @@ fn rewrite_branch_seq(
     // (one `BrIf` node becomes one `IfElse` node), preserving indices so
     // `child_targets` stays aligned for Phase 3.
     for block in blocks.iter_mut() {
+        // An unconditional `br` to a contract-error tail, past its own
+        // block, is that tail: the same program, with the error where the
+        // branch is (blend's `bad_debt` reaches `BadRequest` from inside the
+        // checks that precede its work). Read as a no-op, the walk ran the
+        // work, then the tail after it, on every path (issue #66).
+        if let StructuredBlock::Instruction(WasmInstr::Br(k)) = block
+            && *k >= 1
+            && let Some(BranchExitTarget::FailWithError(tail)) =
+                enclosing.get(enclosing.len().wrapping_sub(1 + *k as usize))
+        {
+            cov_mark::hit!(layer_b_br_to_fail_with_error);
+            *block = StructuredBlock::Block {
+                block_type: BlockType::Empty,
+                body: tail.clone(),
+            };
+            continue;
+        }
         if let StructuredBlock::Instruction(WasmInstr::BrIf(k)) = block {
             let depth = *k as usize;
             let tail = match enclosing.get(enclosing.len().wrapping_sub(1 + depth)) {
@@ -37946,6 +38015,88 @@ fn is_bare_panic_handler(module: &WasmModule, idx: u32) -> bool {
                 .as_slice(),
             [WasmInstr::Unreachable]
         )
+}
+
+/// The function at `idx` always fails: it is the `fail_with_error` import,
+/// which traps whatever its argument, or its body has no branch, block or
+/// `return` and calls such a function (control reaches that call). Unlike
+/// [`never_returns`], the body need not end in `unreachable`: the SDK's
+/// `panic_with_error!` helper is `call fail_with_error; drop`.
+fn always_fails(module: &WasmModule, idx: u32, fuel: u32) -> bool {
+    use crate::wasm::ir::WasmInstr;
+    if let Some(host_fn) = module.imports.get_by_index(idx) {
+        return host_fn.module == HostModule::Context && host_fn.name == "fail_with_error";
+    }
+    if fuel == 0 {
+        return false;
+    }
+    let Some(func) = module.get_function(idx) else {
+        return false;
+    };
+    !func.body.iter().any(|i| {
+        matches!(
+            i,
+            WasmInstr::Block { .. }
+                | WasmInstr::Loop { .. }
+                | WasmInstr::If { .. }
+                | WasmInstr::Else
+                | WasmInstr::Br(_)
+                | WasmInstr::BrIf(_)
+                | WasmInstr::BrTable { .. }
+                | WasmInstr::Return
+        )
+    }) && func
+        .body
+        .iter()
+        .any(|i| matches!(i, WasmInstr::Call(g) if always_fails(module, *g, fuel - 1)))
+}
+
+/// A `br` right after a call that always fails ([`always_fails`]), with at
+/// most a `drop` between, is never taken: it becomes `unreachable`, the same
+/// program. rustc ends each `panic_with_error!` tail in a branch to one
+/// shared `unreachable` (`i64.const err; call fail; br 1`), and the tail
+/// recognizers ([`is_fail_with_error_tail`]) want it to end in the trap:
+/// blend's `bad_debt` kept its `AuctionInProgress` check as a branch the
+/// walk drops, and the check's panic after the function's work (issue #66).
+fn end_failing_tails_in_trap(
+    blocks: &mut [super::structurize::StructuredBlock],
+    module: &WasmModule,
+) {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr;
+    for j in 0..blocks.len() {
+        match &mut blocks[j] {
+            SB::Block { body, .. } | SB::Loop { body, .. } => {
+                end_failing_tails_in_trap(body, module);
+                continue;
+            }
+            SB::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                end_failing_tails_in_trap(then_body, module);
+                end_failing_tails_in_trap(else_body, module);
+                continue;
+            }
+            SB::Instruction(WasmInstr::Br(_)) => {}
+            _ => continue,
+        }
+        let before = &blocks[..j];
+        let call = match before {
+            [
+                ..,
+                SB::Instruction(WasmInstr::Call(f)),
+                SB::Instruction(WasmInstr::Drop),
+            ]
+            | [.., SB::Instruction(WasmInstr::Call(f))] => *f,
+            _ => continue,
+        };
+        if always_fails(module, call, FAIL_WRAPPER_CHAIN_DEPTH) {
+            cov_mark::hit!(failing_tail_branch_made_trap);
+            blocks[j] = SB::Instruction(WasmInstr::Unreachable);
+        }
+    }
 }
 
 /// The function at `idx` cannot return: its body has no branch, block or
