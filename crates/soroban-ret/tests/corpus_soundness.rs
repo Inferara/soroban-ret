@@ -902,7 +902,9 @@ use std::process::Command;
 /// Each reflector +1: `extend_asset_ttl` reaches its asset lookup. blend-
 /// backstop +1: `gulp_emissions`'s untyped read. blend-emitter −2:
 /// `distribute`'s moved `backstop` reads are behind their guards.
-const ERROR_CEILING: u32 = 197;
+/// 197 → 193 (issue #66): an integer flag written a hole is still tested
+/// against zero; soroban-domains rendered `if var_N` on an integer (E0308).
+const ERROR_CEILING: u32 = 193;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
