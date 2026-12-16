@@ -21,7 +21,8 @@ use std::collections::{HashMap, HashSet};
 use stellar_xdr::ScSpecTypeDef;
 
 use super::high_level_ir::FnParam;
-use super::soroban_ir::{MatchArm, SorobanExpr, SorobanStmt, StorageType};
+use super::soroban_ir::{MatchArm, MatchPattern, SorobanExpr, SorobanStmt, StorageType};
+use crate::spec::registry::TypeRegistry;
 
 /// Guard a single function body. Order is irrelevant — the detectors target
 /// disjoint shapes — but expression husking runs first so a later statement
@@ -1791,6 +1792,89 @@ pub fn lifetime_extensions_under_has(
 /// such as a `Result` getter's `0` / `1` tag) and tested bare as an `if`
 /// condition reads `if x != 0`, and `if !x` reads `if x == 0`: Rust tests a
 /// `bool`, and the WASM `if` tests the integer for non-zero.
+/// A `match` on a hole over some of an enum's variants gets a `_ =>
+/// todo!()` arm (issue #149). The walk built arms for the variants it
+/// followed; which one runs is unknown, and so is what the others do. Left
+/// out, the `match` does not compile (E0004), and an empty arm would claim
+/// the other variants do nothing (reflector's `base()` decodes a stored
+/// `Asset` and followed only `Stellar`).
+pub fn complete_hole_scrutinee_matches(
+    stmts: Vec<SorobanStmt>,
+    registry: &TypeRegistry,
+) -> Vec<SorobanStmt> {
+    stmts
+        .into_iter()
+        .map(|s| complete_hole_match_stmt(s, registry))
+        .collect()
+}
+
+fn complete_hole_match_stmt(stmt: SorobanStmt, registry: &TypeRegistry) -> SorobanStmt {
+    let rec = |b: Vec<SorobanStmt>| complete_hole_scrutinee_matches(b, registry);
+    match stmt {
+        SorobanStmt::Match { scrutinee, arms } => {
+            let mut arms: Vec<MatchArm> = arms
+                .into_iter()
+                .map(|a| MatchArm {
+                    pattern: a.pattern,
+                    body: rec(a.body),
+                })
+                .collect();
+            if matches!(scrutinee, SorobanExpr::UnknownVal)
+                && let Some(MatchPattern::EnumVariant { type_name, .. }) =
+                    arms.first().map(|a| &a.pattern)
+                && let Some(spec) = registry.unions.get(type_name)
+            {
+                let mut covered: Vec<&str> = Vec::new();
+                let all_variants = arms.iter().all(|a| match &a.pattern {
+                    MatchPattern::EnumVariant {
+                        type_name: t,
+                        variant,
+                        ..
+                    } if t == type_name => {
+                        covered.push(variant);
+                        true
+                    }
+                    _ => false,
+                });
+                covered.sort_unstable();
+                covered.dedup();
+                if all_variants && covered.len() < spec.cases.len() {
+                    arms.push(MatchArm {
+                        pattern: MatchPattern::Wildcard,
+                        body: vec![SorobanStmt::Expr(SorobanExpr::UnknownVal)],
+                    });
+                }
+            }
+            SorobanStmt::Match { scrutinee, arms }
+        }
+        SorobanStmt::If {
+            condition,
+            then_body,
+            else_body,
+        } => SorobanStmt::If {
+            condition,
+            then_body: rec(then_body),
+            else_body: rec(else_body),
+        },
+        SorobanStmt::Loop { body } => SorobanStmt::Loop { body: rec(body) },
+        SorobanStmt::For {
+            var,
+            start,
+            end,
+            step,
+            body,
+        } => SorobanStmt::For {
+            var,
+            start,
+            end,
+            step,
+            body: rec(body),
+        },
+        SorobanStmt::Block(body) => SorobanStmt::Block(rec(body)),
+        other => other,
+    }
+}
+
 pub fn integer_flag_conditions(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
     use std::collections::HashMap;
     fn is_int_literal(e: &SorobanExpr) -> bool {
@@ -4493,6 +4577,81 @@ mod tests {
     /// A constant element read of a tuple is its field: of a tuple
     /// parameter, of a `Vec`-of-tuples element, and through a `let`
     /// (issue #73).
+    /// A `match` on a hole over some of an enum's variants gets a `_ =>
+    /// todo!()` arm; one over all of them, or on a known value, is kept as
+    /// it is (issue #149).
+    #[test]
+    fn a_hole_match_over_some_variants_gets_a_hole_arm() {
+        use stellar_xdr::{
+            ScSpecUdtUnionCaseTupleV0, ScSpecUdtUnionCaseV0, ScSpecUdtUnionV0, StringM, VecM,
+        };
+        let case = |n: &str| {
+            ScSpecUdtUnionCaseV0::TupleV0(ScSpecUdtUnionCaseTupleV0 {
+                doc: StringM::default(),
+                name: n.try_into().unwrap(),
+                type_: VecM::try_from(vec![ScSpecTypeDef::Address]).unwrap(),
+            })
+        };
+        let mut registry = TypeRegistry {
+            functions: Default::default(),
+            structs: Default::default(),
+            unions: Default::default(),
+            enums: Default::default(),
+            error_enums: Default::default(),
+            events: Default::default(),
+            meta: Vec::new(),
+            spec_entries: Vec::new(),
+            synthetic_structs: std::collections::BTreeMap::new(),
+        };
+        registry.unions.insert(
+            "Asset".into(),
+            ScSpecUdtUnionV0 {
+                doc: StringM::default(),
+                lib: StringM::default(),
+                name: "Asset".try_into().unwrap(),
+                cases: VecM::try_from(vec![case("Stellar"), case("Other")]).unwrap(),
+            },
+        );
+        let arm = |v: &str| MatchArm {
+            pattern: MatchPattern::EnumVariant {
+                type_name: "Asset".into(),
+                variant: v.into(),
+                bindings: vec![],
+            },
+            body: vec![SorobanStmt::Return(Some(SorobanExpr::UnknownVal))],
+        };
+        let arms_after = |scrutinee: SorobanExpr, arms: Vec<MatchArm>| {
+            let out = complete_hole_scrutinee_matches(
+                vec![SorobanStmt::Loop {
+                    body: vec![SorobanStmt::Match { scrutinee, arms }],
+                }],
+                &registry,
+            );
+            let [SorobanStmt::Loop { body }] = out.as_slice() else {
+                panic!("{out:?}")
+            };
+            let [SorobanStmt::Match { arms, .. }] = body.as_slice() else {
+                panic!("{body:?}")
+            };
+            arms.clone()
+        };
+        let arms = arms_after(SorobanExpr::UnknownVal, vec![arm("Stellar")]);
+        assert_eq!(arms.len(), 2);
+        assert!(matches!(arms[1].pattern, MatchPattern::Wildcard));
+        assert!(matches!(
+            arms[1].body.as_slice(),
+            [SorobanStmt::Expr(SorobanExpr::UnknownVal)]
+        ));
+        assert_eq!(
+            arms_after(SorobanExpr::UnknownVal, vec![arm("Stellar"), arm("Other")]).len(),
+            2
+        );
+        assert_eq!(
+            arms_after(SorobanExpr::Param("a".into()), vec![arm("Stellar")]).len(),
+            1
+        );
+    }
+
     #[test]
     fn reads_a_tuple_field_by_constant_index() {
         let pair = tuple_of(vec![ScSpecTypeDef::Address, ScSpecTypeDef::I128]);
