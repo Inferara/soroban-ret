@@ -6200,3 +6200,32 @@ fn a_role_check_passes_on_to_the_writes_after_it() {
         "the event data is not the tuple of the roles:\n{body}"
     );
 }
+
+/// Issue #66: blend's `claim` reads each reserve's config with a getter
+/// that traps when the key is missing (`if has { ..; br_if 1 } unreachable`).
+/// Read with the branch as a no-op, the trap ran on every path and cut the
+/// reserve loop off after the read. The trap is now the getter's `else`.
+#[test]
+fn a_getter_unwrap_traps_only_when_the_key_is_missing() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/blend-fixed-pool-CAJJZSGM.wasm"
+    ))
+    .expect("decompile blend-fixed-pool");
+    let body = body_after(&src, "pub fn claim(");
+    let squashed: String = body.split_whitespace().collect();
+    let read =
+        "if env.storage().persistent().has(&PoolDataKey::ResConfig(todo!(\"unknown value\"))) {";
+    let read: String = read.split_whitespace().collect();
+    let at = squashed
+        .find(&read)
+        .unwrap_or_else(|| panic!("claim no longer reads ResConfig behind has():\n{body}"));
+    assert!(
+        squashed[at..].contains("}else{panic!();}"),
+        "the missing-key trap is not the getter's else:\n{body}"
+    );
+    assert!(
+        !squashed
+            .contains(".get::<_,Val>(&PoolDataKey::ResConfig(todo!(\"unknownvalue\")));panic!();"),
+        "an unconditional trap still follows the read:\n{body}"
+    );
+}
