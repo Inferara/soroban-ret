@@ -1803,17 +1803,18 @@ fn apply(
 ///   read off that shape;
 /// - a loop body, whose end is the loop's next iteration.
 ///
-/// When `Y` is only a trap, the rewrite is `if !C { Y } X` instead, `X`
-/// moved out of the `if` with its branches one label nearer, so what `X`
-/// binds stays in scope for the code after (`untee`). `X` may then also end
-/// in a `br_if` out: falling through it reaches `Y` too, so it becomes the
-/// guard `if !c { Y }` (`close_tail_br_ifs`). This is the storage getter's
-/// unwrap, `if has { v = get(k); br_if 1 (v's tag) } unreachable`, and the
-/// SDK iterator's `if idx + 1 != 0 { ..; br 1 } unreachable`. Read as
+/// When `Y` is only a trap, `X` may also end in a `br_if` out: falling
+/// through it reaches `Y` too, so it becomes the guard `if !c { Y }`
+/// (`close_tail_br_ifs`). This is the storage getter's unwrap,
+/// `if has { v = get(k); br_if 1 (v's tag) } unreachable`, and the SDK
+/// iterator's `if idx + 1 != 0 { ..; br 1 } unreachable`. Read as
 /// unconditional, their traps cut blend's reserve loops and comet's pool
-/// reads off at the first element.
+/// reads off at the first element. An `X` that tees a value (the getter's
+/// `v`) moves out of the `if` instead, as `if !C { Y } X` with its branches
+/// one label nearer, so the binding stays in scope for the code after
+/// (`untee`); comet's `gulp` updates its record map in place.
 ///
-/// Otherwise `Y`'s branches past it are retargeted for the new label. Applied in
+/// `Y`'s branches past it are retargeted for the new label. Applied in
 /// every nested sequence; returns how many it rewrote.
 pub fn else_the_rest(seq: &mut Vec<StructuredBlock>) -> usize {
     else_the_rest_in(seq, false, 0)
@@ -1864,13 +1865,18 @@ fn else_the_rest_in(seq: &mut Vec<StructuredBlock>, loop_body: bool, same: u32) 
             i += 1;
             continue;
         }
-        if only_traps(&seq[i + 1..]) {
-            // `if C { X } trap` is `if !C { trap } X`: `X` stays at this
-            // level, where the walk keeps what it binds for the code after.
-            let Some(mut x) = unshift_branches(then_body, 0) else {
-                i += 1;
-                continue;
-            };
+        let rest_traps = only_traps(&seq[i + 1..]);
+        // `if C { X } trap` is `if !C { trap } X` when `X` binds a value it
+        // tees: `X` stays at this level, where the walk keeps the binding
+        // for the code after (the getter's `v = get(k)`). Other arms keep
+        // their `if`, which the SDK's decode recognizers read (a `Val`'s
+        // tag check, then its length).
+        if rest_traps
+            && then_body
+                .iter()
+                .any(|b| matches!(b, StructuredBlock::Instruction(WasmInstr::LocalTee(_))))
+            && let Some(mut x) = unshift_branches(then_body, 0)
+        {
             let trap = seq.split_off(i + 1);
             close_tail_br_ifs(&mut x, &trap);
             untee(&mut x);
@@ -1893,6 +1899,9 @@ fn else_the_rest_in(seq: &mut Vec<StructuredBlock>, loop_body: bool, same: u32) 
             continue;
         };
         seq.truncate(i + 1);
+        if rest_traps {
+            close_tail_br_ifs(then_body_mut(&mut seq[i]), &rest);
+        }
         let StructuredBlock::IfElse { else_body, .. } = &mut seq[i] else {
             unreachable!("matched above")
         };
@@ -1966,6 +1975,13 @@ fn leaves_to_the_end(arm: &[StructuredBlock], same: u32, rest_traps: bool) -> bo
         _ => false,
     }
 }
+fn then_body_mut(b: &mut StructuredBlock) -> &mut Vec<StructuredBlock> {
+    match b {
+        StructuredBlock::IfElse { then_body, .. } => then_body,
+        _ => unreachable!("an if"),
+    }
+}
+
 /// `local.tee` in `seq`, the arm moved out of its `if`, becomes `local.set`
 /// then `local.get`, the same in wasm. The getter tees the value it read
 /// into its type check; set, it is a binding (`let v = get(k)`) the code
@@ -3297,10 +3313,10 @@ mod tests {
 
     /// Before code that only traps, an arm that only branches out is a
     /// guard too: the SDK iterator's `if idx + 1 != 0 { ..; br 1 }
-    /// unreachable`, and the getter's unwrap, whose tail `br_if` falls
-    /// through to the trap. The trap becomes the guard `if !C { trap }`, and
-    /// the arm follows it at the same level, its branches one label nearer
-    /// (the tail `br_if` is the guard `if !c { trap }`).
+    /// unreachable` gets the trap as its `else`. The getter's unwrap tees
+    /// the value it read, so its arm follows the guard `if !C { trap }` at
+    /// the same level, its branches one label nearer, and its tail `br_if`,
+    /// which falls through to the trap, is the guard `if !c { trap }`.
     #[test]
     fn a_branch_only_arm_before_a_lone_trap_is_guarded_by_it() {
         let mut next = vec![
@@ -3321,10 +3337,7 @@ mod tests {
                 "{:?}",
                 vec![
                     ins(LocalGet(2)),
-                    ins(I32Eqz),
-                    if_(vec![ins(Unreachable)], vec![]),
-                    ins(LocalSet(3)),
-                    ins(Br(0)),
+                    if_(vec![ins(LocalSet(3)), ins(Br(1))], vec![ins(Unreachable)]),
                 ]
             )
         );

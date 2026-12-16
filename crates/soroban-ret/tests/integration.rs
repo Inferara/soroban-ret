@@ -2090,8 +2090,8 @@ fn digicus_rebuilds_vec_iterator_loops() {
         &src,
         "pub fn get_issues_for_repo",
         &[
+            // The missing repo's error is a guard before the read.
             ".contains_key(",
-            "return ",
             ".unwrap()",
             "panic_with_error!(&env, Error::RepoMissing)",
         ],
@@ -6183,9 +6183,14 @@ fn a_guard_whose_passing_path_branches_out_keeps_its_failing_path() {
     ] {
         let squashed: String = body_after(&src, func).split_whitespace().collect();
         assert!(
-            squashed.contains(&format!("if{rate}<=9999999{{if"))
+            // As the `else` of the check, or (once the branch to its error
+            // tail is the tail itself) as a guard before the rest.
+            (squashed.contains(&format!("if{rate}<=9999999{{if"))
                 && squashed
-                    .contains("}else{panic_with_error!(&env,PoolError::InvalidPoolConfigArgs);}"),
+                    .contains("}else{panic_with_error!(&env,PoolError::InvalidPoolConfigArgs);}"))
+                || squashed.contains(&format!(
+                    "if{rate}>9999999{{panic_with_error!(&env,PoolError::InvalidPoolConfigArgs);}}"
+                )),
             "{func} lost the rate check's failing path:\n{}",
             body_after(&src, func)
         );
