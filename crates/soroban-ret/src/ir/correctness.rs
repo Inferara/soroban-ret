@@ -2035,14 +2035,36 @@ pub fn integer_flag_conditions(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
             })
             .collect()
     }
+    // A value a flag may hold: an integer literal, another flag (`flag`
+    // decides), a hole (the same `i32` in the bytecode, whatever it is; `!`
+    // takes the literal's type), or a `select` of those.
+    fn admissible(v: &SorobanExpr, flag: &dyn Fn(&str) -> bool) -> bool {
+        match v {
+            SorobanExpr::Select {
+                then_val, else_val, ..
+            } => admissible(then_val, flag) && admissible(else_val, flag),
+            v if v.is_never_rooted() => true,
+            v => is_int_literal(v) || name_of(v).is_some_and(|m| flag(&m)),
+        }
+    }
+    // Does `v` carry an integer (not only holes)?
+    fn has_integer(v: &SorobanExpr) -> bool {
+        match v {
+            SorobanExpr::Select {
+                then_val, else_val, ..
+            } => has_integer(then_val) || has_integer(else_val),
+            v => is_int_literal(v) || name_of(v).is_some(),
+        }
+    }
     let mut written = HashMap::new();
     writes(&stmts, &mut written);
-    // A flag is written integer literals, or copies of other flags (a join
-    // of joins); refine to the greatest fixpoint.
+    // A flag is written integer literals, copies of other flags (a join of
+    // joins) or holes, and at least once an integer; refine to the greatest
+    // fixpoint.
     let mut flags: HashMap<String, bool> = written
         .iter()
         .map(|(n, vs)| {
-            let ok = vs.iter().all(|v| is_int_literal(v) || name_of(v).is_some());
+            let ok = vs.iter().all(|v| admissible(v, &|_| true)) && vs.iter().any(has_integer);
             (n.clone(), ok)
         })
         .collect();
@@ -2050,9 +2072,9 @@ pub fn integer_flag_conditions(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
         let mut changed = false;
         for (n, vs) in &written {
             if flags[n]
-                && !vs.iter().all(|v| {
-                    is_int_literal(v) || name_of(v).is_some_and(|m| flags.get(&m) == Some(&true))
-                })
+                && !vs
+                    .iter()
+                    .all(|v| admissible(v, &|m| flags.get(m) == Some(&true)))
             {
                 flags.insert(n.clone(), false);
                 changed = true;
@@ -7309,6 +7331,82 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// A flag set `1` and maybe a hole (`todo!()` is the same `i32`) is still
+    /// an integer flag; one only ever written holes is left bare (#66).
+    #[test]
+    fn integer_flag_written_a_hole_reads_against_zero() {
+        let test = |c: SorobanExpr| SorobanStmt::If {
+            condition: c,
+            then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+            else_body: vec![],
+        };
+        let flag = || SorobanExpr::NamedLocal("f".into());
+        let body = |first: SorobanExpr| {
+            vec![
+                SorobanStmt::Let {
+                    name: "f".into(),
+                    mutable: true,
+                    value: first,
+                },
+                SorobanStmt::If {
+                    condition: SorobanExpr::UnknownVal,
+                    then_body: vec![SorobanStmt::Assign {
+                        target: "f".into(),
+                        value: SorobanExpr::UnknownVal,
+                    }],
+                    else_body: vec![],
+                },
+                test(flag()),
+            ]
+        };
+        let out = integer_flag_conditions(body(SorobanExpr::I64Literal(1)));
+        assert!(
+            matches!(
+                &out[2],
+                SorobanStmt::If {
+                    condition: SorobanExpr::Ne(..),
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
+        // `let f = if h { todo!() } else { 1 }`.
+        let select = SorobanExpr::Select {
+            cond: Box::new(SorobanExpr::UnknownVal),
+            then_val: Box::new(SorobanExpr::UnknownVal),
+            else_val: Box::new(SorobanExpr::I64Literal(1)),
+        };
+        let out = integer_flag_conditions(vec![
+            SorobanStmt::Let {
+                name: "f".into(),
+                mutable: false,
+                value: select,
+            },
+            test(flag()),
+        ]);
+        assert!(
+            matches!(
+                &out[1],
+                SorobanStmt::If {
+                    condition: SorobanExpr::Ne(..),
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
+        let out = integer_flag_conditions(body(SorobanExpr::UnknownVal));
+        assert!(
+            matches!(
+                &out[2],
+                SorobanStmt::If {
+                    condition: SorobanExpr::NamedLocal(_),
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
     }
 
     /// Parameters of different types as event data become a tuple; of one

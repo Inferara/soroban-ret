@@ -6078,6 +6078,33 @@ fn a_branch_to_an_error_tail_is_the_error() {
     );
 }
 
+/// A flag set `1` and perhaps overwritten by a lost value is tested against
+/// zero, as the bytecode tests it: `if var_N` on an integer is an E0308
+/// (soroban-domains' record and offer checks, issue #66).
+#[test]
+fn an_integer_flag_written_a_hole_is_tested_against_zero() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/soroban-domains-CATRNPHY.wasm"
+    ))
+    .expect("soroban-domains should decompile");
+    let mut flags = 0;
+    for line in src.lines() {
+        if let Some(name) = line
+            .trim()
+            .strip_prefix("let mut ")
+            .and_then(|r| r.strip_suffix(" = 1;"))
+            .filter(|n| n.starts_with("var_"))
+        {
+            flags += 1;
+            assert!(
+                !src.contains(&format!("if {name} {{")),
+                "bare integer flag {name}"
+            );
+        }
+    }
+    assert!(flags >= 2, "{src}");
+}
+
 /// The balance helpers' amount is their argument: comet's `init` mints a
 /// constant initial supply. The lift took the function's first `i128`
 /// parameter instead, `swap_fee` (issue #66).
