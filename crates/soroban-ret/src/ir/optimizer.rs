@@ -2095,16 +2095,27 @@ fn remove_empty_matches(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
                 cov_mark::hit!(empty_match_removed);
                 // Skip — both branches empty, if does nothing
             }
-            // Recurse into nested bodies
+            // Recurse into nested bodies first: an `if` holding only empty
+            // `if`s is empty too, in this same pass (issue #140: an exact
+            // loop-body tree nests them deeper than the fixpoint's
+            // iterations, one level going per pass).
             SorobanStmt::If {
                 condition,
                 then_body,
                 else_body,
-            } => result.push(SorobanStmt::If {
-                condition,
-                then_body: remove_empty_matches(then_body),
-                else_body: remove_empty_matches(else_body),
-            }),
+            } => {
+                let then_body = remove_empty_matches(then_body);
+                let else_body = remove_empty_matches(else_body);
+                if then_body.is_empty() && else_body.is_empty() {
+                    cov_mark::hit!(empty_match_removed);
+                } else {
+                    result.push(SorobanStmt::If {
+                        condition,
+                        then_body,
+                        else_body,
+                    });
+                }
+            }
             SorobanStmt::Match { scrutinee, arms } => result.push(SorobanStmt::Match {
                 scrutinee,
                 arms: arms
@@ -2171,6 +2182,20 @@ fn remove_orphan_host_calls(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
                 ..
             }) if (method == "id" || method == "address") && args.is_empty() => {
                 // Skip — pure accessor artifact
+            }
+            // A discarded search whose needle was lost (issue #140: an exact
+            // loop tree reached reflector's `first_index_of(todo!())`, where
+            // the hole's `!` falls back to `()` against `impl Borrow<T>`). A
+            // pure read: dropping it changes nothing the contract does.
+            SorobanStmt::Expr(SorobanExpr::MethodCall {
+                ref object,
+                ref method,
+                ref args,
+            }) if matches!(method.as_str(), "first_index_of" | "last_index_of")
+                && matches!(args.as_slice(), [SorobanExpr::UnknownVal])
+                && !expr_has_side_effects(object) =>
+            {
+                cov_mark::hit!(discarded_search_for_a_hole_removed);
             }
             // Method call on a discarded temporary collection (e.g.
             // `Vec::new(&env).push_back(todo!(...));` where the Vec is
@@ -3568,6 +3593,24 @@ fn stmts_contain_break(stmts: &[SorobanStmt]) -> bool {
     stmts.iter().any(stmt_contains_break)
 }
 
+/// How many `Break`s a statement list holds, outside nested loops.
+pub(crate) fn count_breaks(stmts: &[SorobanStmt]) -> usize {
+    stmts
+        .iter()
+        .map(|s| match s {
+            SorobanStmt::Break => 1,
+            SorobanStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => count_breaks(then_body) + count_breaks(else_body),
+            SorobanStmt::Match { arms, .. } => arms.iter().map(|a| count_breaks(&a.body)).sum(),
+            SorobanStmt::Block(body) => count_breaks(body),
+            _ => 0,
+        })
+        .sum()
+}
+
 fn stmt_contains_break(stmt: &SorobanStmt) -> bool {
     match stmt {
         SorobanStmt::Break => true,
@@ -3717,6 +3760,26 @@ fn remove_val_tag_guards(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
                 && is_val_tag_guard_condition(&condition)
                 && is_panic_body(&then_body) =>
             {
+                vec![SorobanStmt::If {
+                    condition: SorobanExpr::UnknownVal,
+                    then_body,
+                    else_body: remove_val_tag_guards(else_body),
+                }]
+            }
+            // A decode check whose failing path the lift left empty (issue
+            // #140: an exact loop tree's `if elem.get_tag() != MapObject {}
+            // else { .. }`, where a failed decode sets a flag the code after
+            // reads). Both paths stay; the condition, which cannot compile,
+            // is a hole.
+            SorobanStmt::If {
+                condition,
+                then_body,
+                else_body,
+            } if then_body.is_empty()
+                && !else_body.is_empty()
+                && is_val_tag_guard_condition(&condition) =>
+            {
+                cov_mark::hit!(val_tag_check_with_empty_arm_holed);
                 vec![SorobanStmt::If {
                     condition: SorobanExpr::UnknownVal,
                     then_body,

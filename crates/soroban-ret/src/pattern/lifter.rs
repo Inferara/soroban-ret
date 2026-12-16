@@ -2054,11 +2054,29 @@ impl<'a> LiftContext<'a> {
     /// the mutable variable the Loop arm declared before the loop. If `value` is
     /// a host call that was speculatively emitted as a trailing `Expr(call)`,
     /// rewrite that statement in place rather than duplicating the call.
+    /// Record the 128-bit integer type `value` gives the binding `var_{idx}`
+    /// ([`int128_type_of`]); a definition without one, or with another,
+    /// leaves the binding untyped for good.
+    fn note_binding_type(&self, idx: u32, value: &SorobanExpr) {
+        INT128_BINDINGS.with(|types| {
+            let mut types = types.borrow_mut();
+            let ty = {
+                let local = |i: u32| types.get(&i).copied().flatten();
+                FUNCTION_PARAMS.with(|p| int128_type_of(value, &p.borrow(), &local))
+            };
+            let entry = types.entry(idx).or_insert(ty);
+            if *entry != ty {
+                *entry = None;
+            }
+        });
+    }
+
     fn emit_loop_carried_assign(&mut self, idx: u32, val: &StackVal) {
         let value = {
             let slots = self.frame_slots.borrow();
             stack_val_to_expr(val, self.params, self.registry, Some(&slots))
         };
+        self.note_binding_type(idx, &value);
         // A functional collection self-update (`v = vec_push_back(v, x)`,
         // issue #38 t21) renders as the SDK's mutable API — `v.push_back(x);`
         // as a statement. The SDK mutators are `&mut self -> ()`, so the
@@ -4092,22 +4110,61 @@ impl<'a> LiftContext<'a> {
         args: &[StackVal],
         num_results: usize,
     ) -> Option<bool> {
-        if num_results != 1
-            || !matches!(
-                sdk_helper_kind(self.wasm_module, target_idx)?,
-                SdkHelper::I128Encode | SdkHelper::U128Encode
-            )
-        {
+        if num_results != 1 {
             return None;
         }
+        let want = match sdk_helper_kind(self.wasm_module, target_idx)? {
+            SdkHelper::I128Encode => "i128",
+            SdkHelper::U128Encode => "u128",
+            _ => return None,
+        };
         let [lo, hi] = args else {
             return None;
         };
+        // Only the builds whose unproven case was settled (issue #73) make
+        // that case a hole; for the others it is left to the walk.
+        let settled = is_lightecho_or_xycloans_int_encode(self.wasm_module, target_idx);
         match exact_i128_operand(lo, hi) {
             Some(v) => {
-                cov_mark::hit!(sdk_int_encode_folded);
-                self.stack.push(v);
+                // The encoder makes a `want` of the 128 bits: a value of the
+                // other width's type is the same bits `as want` (an `i128`
+                // balance stored as `u128`), not itself.
+                let expr = stack_val_to_expr(
+                    &v,
+                    self.params,
+                    self.registry,
+                    Some(&self.frame_slots.borrow()),
+                );
+                let ty = INT128_BINDINGS.with(|types| {
+                    let types = types.borrow();
+                    let local = |idx: u32| types.get(&idx).copied().flatten();
+                    // `Param` names the exported function's parameters,
+                    // also inside an inlined helper's context.
+                    FUNCTION_PARAMS.with(|p| int128_type_of(&expr, &p.borrow(), &local))
+                });
+                match ty {
+                    Some(t) if t == want => {
+                        cov_mark::hit!(sdk_int_encode_folded);
+                        self.stack.push(v);
+                    }
+                    Some(_) => {
+                        cov_mark::hit!(sdk_int_encode_reinterpreted);
+                        self.stack
+                            .push(StackVal::HostCallResult(Box::new(SorobanExpr::CastAs {
+                                value: Box::new(expr),
+                                target_type: want.to_string(),
+                            })));
+                    }
+                    None if settled => {
+                        cov_mark::hit!(sdk_int_encode_folded);
+                        self.stack.push(v);
+                    }
+                    None => {
+                        return None;
+                    }
+                }
             }
+            None if !settled => return None,
             None => {
                 cov_mark::hit!(sdk_int_encode_unknown);
                 self.stack.push(StackVal::Unknown);
@@ -5877,6 +5934,9 @@ impl<'a> LiftContext<'a> {
                 .to_string(),
             },
         });
+        if let Some(SorobanStmt::Let { value, .. }) = self.stmts.last() {
+            self.note_binding_type(var_idx, value);
+        }
         if let Some((out_id, out_base)) = out {
             let value = StackVal::LetBinding(var_idx);
             let mut slots = self.frame_slots.borrow_mut();
@@ -5984,6 +6044,9 @@ impl<'a> LiftContext<'a> {
                 },
             },
         );
+        if let Some(SorobanStmt::Let { value, .. }) = stmts.last() {
+            self.note_binding_type(var_idx, value);
+        }
         let limb_source = StackVal::LetBinding(var_idx);
         let mut slots = self.frame_slots.borrow_mut();
         slots.insert(
@@ -7134,6 +7197,7 @@ impl<'a> LiftContext<'a> {
                     && let StackVal::HostCallResult(ref expr) = val
                     && !is_option_part_read(expr)
                 {
+                    self.note_binding_type(*idx, expr);
                     let let_stmt = SorobanStmt::Let {
                         name: format!("var_{}", idx),
                         mutable: false,
@@ -10347,6 +10411,89 @@ impl<'a> LiftContext<'a> {
         }
     }
 
+    /// For `seq` starting with a loop: when a branch leaves the loop to
+    /// `seq`'s own end and the rest of `seq` is straight-line code ending in
+    /// a trap, that code lifted (ending in a panic). Only falling off the
+    /// loop's end reaches it.
+    fn loop_trap_tail(
+        &self,
+        seq: &[super::structurize::StructuredBlock],
+    ) -> Option<Vec<SorobanStmt>> {
+        use super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::WasmInstr as WI;
+        let (lp, tail) = seq.split_first()?;
+        let SB::Loop {
+            body: loop_body, ..
+        } = lp
+        else {
+            return None;
+        };
+        if !matches!(
+            tail.last(),
+            Some(SB::Instruction(WI::Unreachable) | SB::SafetyNetUnreachable)
+        ) || !tail.iter().all(|b| match b {
+            SB::Instruction(WI::Br(_) | WI::BrIf(_) | WI::BrTable { .. } | WI::Return) => false,
+            SB::Instruction(_) | SB::SafetyNetUnreachable => true,
+            _ => false,
+        }) || !super::restructure::nested_branch_reaches_end(std::slice::from_ref(lp))
+        {
+            return None;
+        }
+        // The tail runs where the body falls off, after any number of
+        // passes: a local the loop writes is not its value before the loop
+        // (PR #205 review), and memory the loop may have written is not
+        // read at all.
+        let mut tail_instrs = Vec::new();
+        collect_instrs(tail, &mut tail_instrs);
+        if tail_instrs.iter().any(|i| {
+            matches!(
+                i,
+                WI::I32Load(_)
+                    | WI::I64Load(_)
+                    | WI::I32Load8U(_)
+                    | WI::I32Load8S(_)
+                    | WI::I32Load16U(_)
+                    | WI::I32Load16S(_)
+                    | WI::I64Load8U(_)
+                    | WI::I64Load8S(_)
+                    | WI::I64Load16U(_)
+                    | WI::I64Load16S(_)
+                    | WI::I64Load32U(_)
+                    | WI::I64Load32S(_)
+            )
+        }) {
+            return None;
+        }
+        let mut ctx = self.child_context();
+        hole_locals_written_in(&mut ctx.locals, loop_body);
+        ctx.lift_structured(tail);
+        let mut stmts = ctx.stmts;
+        if !stmts.last().is_some_and(is_terminator_stmt) {
+            stmts.push(SorobanStmt::Expr(SorobanExpr::Panic));
+        }
+        Some(stmts)
+    }
+
+    /// The function's own `return` in a loop-body block lifted as its exact
+    /// tree (issue #140). At depth 0 a `return` emits no statement: the
+    /// function lifter reads the result off its final stack, which a loop
+    /// body never reaches, so the exit path ran on every pass and the loop
+    /// went on. A `()` function's is `Return(Some(Void))`, which the
+    /// trailing-`return;` strip keeps (see
+    /// [`Self::make_arm_return_explicit`]); another's returns a hole: the
+    /// value on the stack is read once, at the locals' entry values, and a
+    /// loop's result is what its passes built (lightecho
+    /// `get_internal_assets` would return the empty vector it starts with).
+    fn push_loop_body_return(&mut self) {
+        cov_mark::hit!(loop_body_return_kept);
+        let value = if self.return_type.is_none() {
+            SorobanExpr::Void
+        } else {
+            SorobanExpr::UnknownVal
+        };
+        self.stmts.push(SorobanStmt::Return(Some(value)));
+    }
+
     /// Lift a structured tree of WASM blocks into Soroban IR.
     /// An exact `if` arm (issue #74) that ends in the function's `return`
     /// leaves its result on the arm's stack, which the join discards — at
@@ -11312,6 +11459,30 @@ impl<'a> LiftContext<'a> {
                         i += 3;
                         continue;
                     }
+                    // A helper's trailing trap that a branch out of an
+                    // earlier `if` or `block` skips (issue #140: the SDK's
+                    // `Asset` encode is `block { if ok { ..; br_if 1 }
+                    // unreachable }`). The walk drops that branch, so the
+                    // trap would read as unconditional and cut off all the
+                    // caller's code after the call; it is a trap on a
+                    // condition the lift does not see. Only under a
+                    // loop-body block lifted as its exact tree: elsewhere
+                    // the passes built on the unconditional trap read it.
+                    if self.inline_depth > 0
+                        && LOOP_TREE.with(|c| c.get()) > 0
+                        && matches!(instr, crate::wasm::ir::WasmInstr::Unreachable)
+                        && i + 1 == blocks.len()
+                        && super::restructure::nested_branch_reaches_end(&blocks[..i])
+                    {
+                        cov_mark::hit!(skipped_helper_trap_conditional);
+                        self.stmts.push(SorobanStmt::If {
+                            condition: SorobanExpr::UnknownVal,
+                            then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+                            else_body: Vec::new(),
+                        });
+                        i += 1;
+                        continue;
+                    }
                     self.raw_param_compare = self.raw_param_operand(blocks, i, instr);
                     self.lift_instruction(instr);
                     self.raw_param_compare = None;
@@ -12243,10 +12414,31 @@ impl<'a> LiftContext<'a> {
                     });
                     let mut loop_stmts = loop_ctx.stmts;
                     // A wasm `loop` that reaches its end leaves; a Rust
-                    // `loop` repeats.
+                    // `loop` repeats. When the loop's own exit branch
+                    // skips a trap right after it, only falling off the
+                    // end reaches that trap: it goes there, in place of the
+                    // `break`, which is then the exit alone (issue #140:
+                    // reflector's `add_assets` panics `AssetExists` when it
+                    // falls off, and its `break` jumped past that).
+                    let mut tail_moved = false;
+                    // Every exit must be in the body as a `break`: the walk
+                    // drops some multi-level branches, and with the trap
+                    // moved in, a path whose exit was dropped would panic
+                    // (aqua-amm `deposit`'s success return).
                     if loop_body_falls_through(body) {
-                        cov_mark::hit!(loop_fall_through_break_added);
-                        loop_stmts.push(SorobanStmt::Break);
+                        let exits = super::restructure::loop_exit_branches(body);
+                        if let Some(tail) = (exits > 0
+                            && crate::ir::optimizer::count_breaks(&loop_stmts) >= exits)
+                            .then(|| self.loop_trap_tail(&blocks[i..]))
+                            .flatten()
+                        {
+                            cov_mark::hit!(loop_fall_through_trap_moved_in);
+                            loop_stmts.extend(tail);
+                            tail_moved = true;
+                        } else {
+                            cov_mark::hit!(loop_fall_through_break_added);
+                            loop_stmts.push(SorobanStmt::Break);
+                        }
                     }
                     self.memory_stores = loop_ctx.memory_stores;
                     self.found_host_calls |= loop_ctx.found_host_calls;
@@ -12472,6 +12664,10 @@ impl<'a> LiftContext<'a> {
 
                     if !loop_stmts.is_empty() {
                         self.push_loop(body, loop_stmts);
+                    }
+                    // The trap after the loop is in its body now.
+                    if tail_moved {
+                        break;
                     }
 
                     // Issue #38 t23: arm the relay for the next loop. Armed
@@ -16083,6 +16279,27 @@ impl<'a> LiftContext<'a> {
                                 else_body: Vec::new(),
                             });
                         }
+                        // A trap in a loop-body block lifted as its exact
+                        // tree: the tree puts it only on the paths that reach
+                        // it, where at depth 0 `unreachable` lifts to nothing
+                        // once anything precedes it (issue #140: lightecho's
+                        // element decode checks rendered with empty arms).
+                        crate::wasm::ir::WasmInstr::Unreachable
+                            if self.inline_depth == 0 && LOOP_TREE.with(|c| c.get()) > 0 =>
+                        {
+                            cov_mark::hit!(loop_tree_trap_kept);
+                            self.stmts.push(SorobanStmt::Expr(SorobanExpr::Panic));
+                            return;
+                        }
+                        // The function's own `return`, in a loop-body block
+                        // lifted as its exact tree (issue #140).
+                        crate::wasm::ir::WasmInstr::Return
+                            if self.inline_depth == 0 && LOOP_TREE.with(|c| c.get()) > 0 =>
+                        {
+                            self.push_loop_body_return();
+                            // Whatever follows in this sequence never runs.
+                            return;
+                        }
                         _ => {
                             self.lift_instruction(instr);
                             self.loop_entry_index_hole(blocks, bi, instr);
@@ -16108,16 +16325,34 @@ impl<'a> LiftContext<'a> {
                     // counts below are off by this block's own label (the
                     // `continue` read as a `break`), so lift it as the exact
                     // branch-free tree it is, in its place (issue #139).
+                    // In the function's own body, so is a block holding its
+                    // `return` or a `br_table`: the generic handling below
+                    // runs a `return`'s path on every pass and a
+                    // `br_table`'s arms one after another (issue #140).
+                    let needs_tree =
+                        super::restructure::block_continues_loop(body, self.loop_label_depth)
+                            || (self.inline_depth == 0
+                                && super::restructure::block_needs_exact_tree(body));
                     if matches!(block_type, crate::wasm::ir::BlockType::Empty)
-                        && super::restructure::block_continues_loop(body, self.loop_label_depth)
-                        && let Ok(tree) =
-                            super::restructure::rewrite_loop_block(body, self.loop_label_depth)
+                        && needs_tree
+                        && let Ok((tree, selector_used)) = super::restructure::rewrite_loop_block(
+                            body,
+                            self.loop_label_depth,
+                            Some(self.locals.len() as u32),
+                        )
                     {
                         cov_mark::hit!(loop_block_rewritten);
+                        // The local the tree saves a `br_table` selector to.
+                        if selector_used {
+                            cov_mark::hit!(loop_block_br_table_tested);
+                            self.locals.push(StackVal::Unknown);
+                        }
                         // Copies of the body's instructions, at addresses the
                         // loop's access classes do not hold (PR #198 review).
                         CLONED_LIFT.with(|c| c.set(c.get() + 1));
+                        LOOP_TREE.with(|c| c.set(c.get() + 1));
                         self.lift_structured_loop(&tree);
+                        LOOP_TREE.with(|c| c.set(c.get() - 1));
                         CLONED_LIFT.with(|c| c.set(c.get() - 1));
                         continue;
                     }
@@ -17372,6 +17607,7 @@ fn lift_function_body_once(
     OPTION_GETTER_BINDINGS.with(|b| b.borrow_mut().clear());
     U32_OPTION_BINDINGS.with(|b| b.borrow_mut().clear());
     U64_OPTION_BINDINGS.with(|b| b.borrow_mut().clear());
+    INT128_BINDINGS.with(|b| b.borrow_mut().clear());
     U64_LOOP_VARS.with(|b| b.borrow_mut().clear());
     LOWERED_ENUM_ITER.with(|c| *c.borrow_mut() = None);
     ABSORBED_ENUM_ARGS.with(|m| m.borrow_mut().clear());
@@ -22063,8 +22299,76 @@ fn is_result_val_encode(module: &WasmModule, func_idx: u32) -> bool {
 /// No known SDK helper shape has a longer body (see [`sdk_helper_kind`]).
 const SDK_HELPER_MAX_BODY: usize = 64;
 
-const SDK_U128_INTO_VAL_SHAPE: &str = include_str!("known_shapes/soroban_sdk_u128_into_val.txt");
-const SDK_I128_INTO_VAL_SHAPE: &str = include_str!("known_shapes/soroban_sdk_i128_into_val.txt");
+/// The 128-bit integer type `e` provably has: a parameter of that spec
+/// type, a typed cross-contract call, a typed read or conversion, or
+/// arithmetic on two operands of the same such type.
+fn int128_type_of(
+    e: &SorobanExpr,
+    params: &[FnParam],
+    local: &dyn Fn(u32) -> Option<&'static str>,
+) -> Option<&'static str> {
+    let named = |t: &str| match t {
+        "i128" => Some("i128"),
+        "u128" => Some("u128"),
+        _ => None,
+    };
+    match e {
+        SorobanExpr::Param(p) => match params.iter().find(|x| &x.name == p)?.type_def {
+            ScSpecTypeDef::I128 => Some("i128"),
+            ScSpecTypeDef::U128 => Some("u128"),
+            _ => None,
+        },
+        SorobanExpr::InvokeContract {
+            return_type: Some(t),
+            ..
+        } => named(t),
+        SorobanExpr::CastAs { target_type, .. } | SorobanExpr::ValConvert { target_type, .. } => {
+            named(target_type)
+        }
+        SorobanExpr::Add(a, b)
+        | SorobanExpr::Sub(a, b)
+        | SorobanExpr::Mul(a, b)
+        | SorobanExpr::Div(a, b) => {
+            let t = int128_type_of(a, params, local)?;
+            (int128_type_of(b, params, local)? == t).then_some(t)
+        }
+        SorobanExpr::Local(idx) => local(*idx),
+        // A read defaulting to a typed zero is a read of that type.
+        SorobanExpr::StorageGet {
+            on_missing: Some(d),
+            ..
+        } => match d.as_ref() {
+            SorobanExpr::U128Literal(_) => Some("u128"),
+            SorobanExpr::I128Literal(_) => Some("i128"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_lightecho_or_xycloans_int_encode(module: &WasmModule, f: u32) -> bool {
+    sdk_helper_shape(module, f)
+        .is_some_and(|sh| sh == SDK_U128_INTO_VAL_SHAPES[0] || sh == SDK_I128_INTO_VAL_SHAPES[0])
+}
+
+/// `u128`'s `IntoVal` as the corpus's builds compile it: directly, or as
+/// `try_into_val(..).unwrap()` whose `Result` is always `Ok` (its trap is
+/// never taken).
+const SDK_U128_INTO_VAL_SHAPES: [&str; 3] = [
+    include_str!("known_shapes/soroban_sdk_u128_into_val.txt"),
+    include_str!("known_shapes/soroban_sdk_u128_into_val_b.txt"),
+    include_str!("known_shapes/soroban_sdk_u128_into_val_unwrapped.txt"),
+];
+/// `i128`'s `IntoVal`, likewise (the variants differ in operand order and
+/// in how the small-value test branches).
+const SDK_I128_INTO_VAL_SHAPES: [&str; 6] = [
+    include_str!("known_shapes/soroban_sdk_i128_into_val.txt"),
+    include_str!("known_shapes/soroban_sdk_i128_into_val_b.txt"),
+    include_str!("known_shapes/soroban_sdk_i128_into_val_c.txt"),
+    include_str!("known_shapes/soroban_sdk_i128_into_val_unwrapped.txt"),
+    include_str!("known_shapes/soroban_sdk_i128_into_val_unwrapped_b.txt"),
+    include_str!("known_shapes/soroban_sdk_i128_into_val_unwrapped_c.txt"),
+];
 const SDK_U64_TRY_FROM_VAL_SHAPE: &str =
     include_str!("known_shapes/soroban_sdk_u64_try_from_val.txt");
 const SDK_I128_TRY_FROM_VAL_SHAPE: &str =
@@ -22099,9 +22403,9 @@ fn sdk_helper_kind(module: &WasmModule, func_idx: u32) -> Option<SdkHelper> {
     }
     let shape = sdk_helper_shape(module, func_idx)?;
     let is = |known: &str| shape == known.replace('\r', "");
-    if is(SDK_U128_INTO_VAL_SHAPE) {
+    if SDK_U128_INTO_VAL_SHAPES.iter().any(|k| is(k)) {
         Some(SdkHelper::U128Encode)
-    } else if is(SDK_I128_INTO_VAL_SHAPE) {
+    } else if SDK_I128_INTO_VAL_SHAPES.iter().any(|k| is(k)) {
         Some(SdkHelper::I128Encode)
     } else if is(SDK_U64_TRY_FROM_VAL_SHAPE) {
         Some(SdkHelper::U64Decode)
@@ -22252,6 +22556,10 @@ thread_local! {
     /// The subset of [`OPTION_GETTER_BINDINGS`] whose value the SDK's `u64`
     /// decoder produced: `var_N.unwrap()` is a `u64`.
     static U64_OPTION_BINDINGS: RefCell<std::collections::HashSet<u32>> = RefCell::new(std::collections::HashSet::new());
+    /// The 128-bit integer type of each `var_N` binding of the function
+    /// being lifted ([`LiftContext::note_binding_type`]): `None` once a
+    /// definition gives it no such type or another one; reset per function.
+    static INT128_BINDINGS: RefCell<HashMap<u32, Option<&'static str>>> = RefCell::new(HashMap::new());
     /// Whether join regions around a loop that leaves itself are rewritten
     /// (see `restructure_regions`' `loop_call`); off for the re-lift of a
     /// function where such a loop could not be lifted exactly.
@@ -33775,6 +34083,10 @@ thread_local! {
     /// How many rewritten copies of a loop's blocks are being lifted: their
     /// instructions are logged at [`UNCLASSIFIED_AT`].
     static CLONED_LIFT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// How many loop-body blocks are being lifted as their exact tree
+    /// ([`super::restructure::rewrite_loop_block`]): there the function's
+    /// `return` is one (issue #140).
+    static LOOP_TREE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// The frame slots left unknown in the function being lifted because
     /// they hold one of several values, not because a value was lost: a
     /// loop body lifted again (see `lift_loop_body_relifting_stale`), a
@@ -35459,6 +35771,20 @@ enum CmpOp {
 /// such comparisons likely use stale initial values of loop variables.
 /// Whether a wasm `loop` body can reach its end, where the loop is left
 /// (a branch to the loop's label is the only way back to its start).
+/// Every local `body` writes (nested constructs included) becomes a hole:
+/// read after any number of passes, it is not its value before them.
+fn hole_locals_written_in(locals: &mut [StackVal], body: &[super::structurize::StructuredBlock]) {
+    let mut instrs = Vec::new();
+    collect_instrs(body, &mut instrs);
+    for i in &instrs {
+        if let crate::wasm::ir::WasmInstr::LocalSet(l) | crate::wasm::ir::WasmInstr::LocalTee(l) = i
+            && let Some(v) = locals.get_mut(*l as usize)
+        {
+            *v = StackVal::Unknown;
+        }
+    }
+}
+
 fn loop_body_falls_through(body: &[super::structurize::StructuredBlock]) -> bool {
     use super::structurize::StructuredBlock as SB;
     use crate::wasm::ir::WasmInstr as WI;
@@ -52298,6 +52624,50 @@ mod tests {
     /// Either way it is lowered, and its overflow trap is gone (issue #149).
     /// In a loop, the index must have been written on this pass.
     #[test]
+    fn a_trap_moved_into_a_loop_reads_no_value_from_before_it() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
+        // PR #205 review: a local the loop writes is a hole in the tail.
+        let body = vec![SB::IfElse {
+            block_type: BlockType::Empty,
+            then_body: vec![SB::Instruction(WI::LocalTee(1))],
+            else_body: vec![],
+        }];
+        let mut locals = vec![StackVal::I32(5), StackVal::I64(7)];
+        hole_locals_written_in(&mut locals, &body);
+        assert_eq!(locals, vec![StackVal::I32(5), StackVal::Unknown]);
+
+        // A loop that leaves to the sequence's end, then a trap: moved in,
+        // unless the trap's code reads memory the loop may have written.
+        let m = vec_iter_module();
+        let reg = empty_registry();
+        let rt = None;
+        let ctx = LiftContext::new(&m, &reg, &[], &rt, vec![], 0);
+        let lp = SB::Loop {
+            block_type: BlockType::Empty,
+            body: vec![
+                SB::Instruction(WI::LocalGet(0)),
+                SB::Instruction(WI::BrIf(1)),
+                SB::Instruction(WI::Br(0)),
+            ],
+        };
+        let plain = [lp.clone(), SB::Instruction(WI::Unreachable)];
+        let tail = ctx.loop_trap_tail(&plain).expect("moved");
+        assert!(matches!(
+            tail.as_slice(),
+            [SorobanStmt::Expr(SorobanExpr::Panic)]
+        ));
+        let loads = [
+            lp,
+            SB::Instruction(WI::I32Const(0)),
+            SB::Instruction(WI::I64Load(0)),
+            SB::Instruction(WI::Drop),
+            SB::Instruction(WI::Unreachable),
+        ];
+        assert!(ctx.loop_trap_tail(&loads).is_none());
+    }
+
+    #[test]
     fn an_iterator_next_call_is_lowered_without_its_trap() {
         let m = vec_iter_module();
         let reg = empty_registry();
@@ -52698,6 +53068,52 @@ mod tests {
     }
 
     #[test]
+    fn a_128_bit_type_comes_from_a_parameter_call_read_or_binding() {
+        let params = vec![
+            FnParam {
+                name: "a".into(),
+                type_def: ScSpecTypeDef::U128,
+            },
+            FnParam {
+                name: "b".into(),
+                type_def: ScSpecTypeDef::I128,
+            },
+        ];
+        let none = |_: u32| None;
+        let ty = |e: &SorobanExpr| int128_type_of(e, &params, &none);
+        let a = || SorobanExpr::Param("a".into());
+        let b = || SorobanExpr::Param("b".into());
+        assert_eq!(ty(&a()), Some("u128"));
+        assert_eq!(ty(&b()), Some("i128"));
+        assert_eq!(
+            ty(&SorobanExpr::Add(Box::new(a()), Box::new(a()))),
+            Some("u128")
+        );
+        // Operands of two types, or an untyped one: no type.
+        assert_eq!(ty(&SorobanExpr::Sub(Box::new(a()), Box::new(b()))), None);
+        assert_eq!(ty(&SorobanExpr::Local(3)), None);
+        let invoke = SorobanExpr::InvokeContract {
+            address: Box::new(a()),
+            function: Box::new(SorobanExpr::SymbolLiteral("balance".into())),
+            args: vec![],
+            return_type: Some("i128".into()),
+        };
+        assert_eq!(ty(&invoke), Some("i128"));
+        let read = SorobanExpr::StorageGet {
+            storage_type: StorageType::Instance,
+            key: Box::new(a()),
+            unwrap: false,
+            on_missing: Some(Box::new(SorobanExpr::U128Literal(0))),
+        };
+        assert_eq!(ty(&read), Some("u128"));
+        let typed = |i: u32| (i == 3).then_some("i128");
+        assert_eq!(
+            int128_type_of(&SorobanExpr::Local(3), &params, &typed),
+            Some("i128")
+        );
+    }
+
+    #[test]
     fn sdk_helpers_are_known_by_exact_shape() {
         let (m, _) = lightecho();
         assert_eq!(sdk_helper_kind(&m, 40), Some(SdkHelper::U128Encode));
@@ -52710,6 +53126,32 @@ mod tests {
         .expect("module parses");
         assert_eq!(sdk_helper_kind(&x, 22), Some(SdkHelper::I128Encode));
         assert_eq!(sdk_helper_kind(&x, 19), Some(SdkHelper::I128Decode));
+        // The other builds' encoders: direct, or `try_into_val().unwrap()`.
+        let parse = |b: &[u8]| WasmModule::parse(b).expect("module parses");
+        let aqua = parse(include_bytes!(
+            "../../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm"
+        ));
+        assert_eq!(sdk_helper_kind(&aqua, 74), Some(SdkHelper::U128Encode));
+        assert_eq!(sdk_helper_kind(&aqua, 196), Some(SdkHelper::I128Encode));
+        let amm = parse(include_bytes!(
+            "../../../../benchmark-data/mainnet/aqua-amm-CBQDHNBF.wasm"
+        ));
+        assert_eq!(sdk_helper_kind(&amm, 140), Some(SdkHelper::I128Encode));
+        // Its `u128` encoder followed by `to_xdr` is not an encoder.
+        assert_eq!(sdk_helper_kind(&amm, 101), None);
+        let refl = parse(include_bytes!(
+            "../../../../benchmark-data/mainnet/reflector-CAFJZQWS.wasm"
+        ));
+        assert_eq!(sdk_helper_kind(&refl, 77), Some(SdkHelper::I128Encode));
+        assert_eq!(sdk_helper_kind(&refl, 120), Some(SdkHelper::U128Encode));
+        let phoenix = parse(include_bytes!(
+            "../../../../benchmark-data/mainnet/phoenix-amm-CCLZRD4E.wasm"
+        ));
+        assert_eq!(sdk_helper_kind(&phoenix, 68), Some(SdkHelper::I128Encode));
+        let ybx = parse(include_bytes!(
+            "../../../../benchmark-data/mainnet/ybx-claim-contract-CBBM3WOK.wasm"
+        ));
+        assert_eq!(sdk_helper_kind(&ybx, 42), Some(SdkHelper::I128Encode));
         // `u64`'s encoder (func 25) and the asset index read are not.
         assert_eq!(sdk_helper_kind(&m, 25), None);
         assert_eq!(sdk_helper_kind(&m, 47), None);
