@@ -6078,6 +6078,27 @@ fn a_branch_to_an_error_tail_is_the_error() {
     );
 }
 
+/// A match on a lost value is a hole condition, not a compare of the hole
+/// with the arm's guessed constant: aqua's role checks rendered
+/// `if todo!() == DataKey::TokenA` (issue #66).
+#[test]
+fn a_match_on_a_lost_value_is_a_hole_condition() {
+    for wasm in [
+        &include_bytes!("../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm")[..],
+        &include_bytes!("../../../benchmark-data/mainnet/aqua-amm-CBQDHNBF.wasm")[..],
+    ] {
+        let src = decompile(wasm).expect("aqua should decompile");
+        assert!(
+            !src.contains("todo!(\"unknown value\") == DataKey::"),
+            "{src}"
+        );
+        assert!(
+            !src.contains("todo!(\"unknown value\") == LiquidityPoolType::"),
+            "{src}"
+        );
+    }
+}
+
 /// The balance helpers' amount is their argument: comet's `init` mints a
 /// constant initial supply. The lift took the function's first `i128`
 /// parameter instead, `swap_fee` (issue #66).
