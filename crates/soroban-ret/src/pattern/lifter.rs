@@ -4096,6 +4096,82 @@ impl<'a> LiftContext<'a> {
         Some(true)
     }
 
+    /// `fixed_mul_floor` ([`is_fixed_mul_floor_i128`]) floors its quotient
+    /// on a separate path for a negative product, and the walk, which runs
+    /// one path, read `x * y / d`: truncated, which a negative product is
+    /// not. Its result (`[some, lo, hi]` at the out pointer) is left
+    /// unknown.
+    #[inline(never)]
+    fn try_hole_fixed_mul_floor(
+        &mut self,
+        target_idx: u32,
+        args: &[StackVal],
+        num_results: usize,
+    ) -> Option<bool> {
+        if num_results != 0 || !is_fixed_mul_floor_i128(self.wasm_module, target_idx) {
+            return None;
+        }
+        let Some(StackVal::FrameSlot(id, base)) = args.first() else {
+            return None;
+        };
+        cov_mark::hit!(fixed_mul_floor_result_unknown);
+        let (id, base) = (*id, base.base);
+        for off in [0, 8, 16] {
+            self.frame_slots
+                .borrow_mut()
+                .insert((id, base + off), StackVal::Unknown);
+            self.note_slot_written((id, base + off));
+        }
+        Some(true)
+    }
+
+    /// The SDK's `i128` `TryIntoVal` to an out pointer
+    /// ([`SdkHelper::I128EncodeOut`], known by exact shape) writes `Ok` and
+    /// the value its `(lo, hi)` limbs make up. Lowered only when both limbs
+    /// are proven halves of an `i128` ([`exact_i128_operand`],
+    /// [`int128_type_of`]); otherwise the walk goes on as before.
+    #[inline(never)]
+    fn try_lower_sdk_int128_encode_out(
+        &mut self,
+        target_idx: u32,
+        args: &[StackVal],
+        num_results: usize,
+    ) -> Option<bool> {
+        if num_results != 0
+            || sdk_helper_kind(self.wasm_module, target_idx)? != SdkHelper::I128EncodeOut
+        {
+            return None;
+        }
+        let [StackVal::FrameSlot(id, base), lo, hi] = args else {
+            return None;
+        };
+        let v = exact_i128_operand(lo, hi)?;
+        let expr = stack_val_to_expr(
+            &v,
+            self.params,
+            self.registry,
+            Some(&self.frame_slots.borrow()),
+        );
+        let ty = INT128_BINDINGS.with(|types| {
+            let types = types.borrow();
+            let local = |idx: u32| types.get(&idx).copied().flatten();
+            FUNCTION_PARAMS.with(|p| int128_type_of(&expr, &p.borrow(), &local))
+        });
+        if ty != Some("i128") {
+            return None;
+        }
+        cov_mark::hit!(sdk_int128_encode_out_folded);
+        let (id, base) = (*id, base.base);
+        {
+            let mut slots = self.frame_slots.borrow_mut();
+            slots.insert((id, base), StackVal::I64(0));
+            slots.insert((id, base + 8), v);
+        }
+        self.note_slot_written((id, base));
+        self.note_slot_written((id, base + 8));
+        Some(true)
+    }
+
     /// The SDK's `i128`/`u128` `IntoVal` ([`SdkHelper::I128Encode`],
     /// [`SdkHelper::U128Encode`], known by exact shape) encodes exactly the
     /// value its `(lo, hi)` limbs make up. Walked, its small-value arm
@@ -5369,6 +5445,44 @@ impl<'a> LiftContext<'a> {
     /// aqua-rewards' `swap_strict_receive` read a reserve as a decode
     /// status). Out of line: the instruction lifter's frame is at the stack
     /// limit.
+    /// The type of field `i` of a decoded struct when it is an `i128`/`u128`
+    /// whose two words fit at `off`: no other field's word lies in them, and
+    /// the decoder's stores reach past them.
+    #[inline(never)]
+    fn decoded_field_is_int128(
+        &self,
+        info: &MapUnpackDecodeInfo,
+        i: usize,
+        off: i32,
+    ) -> Option<&'static str> {
+        let layout = info.field_offsets.as_ref()?;
+        let Some(ty) = info
+            .type_name
+            .as_deref()
+            .and_then(|t| self.registry.get_struct(t))
+            .and_then(|st| {
+                st.fields
+                    .iter()
+                    .find(|f| f.name.to_utf8_string().ok().as_deref() == Some(&info.field_names[i]))
+            })
+            .map(|f| &f.type_)
+        else {
+            return None;
+        };
+        let t = match ty {
+            ScSpecTypeDef::I128 => "i128",
+            ScSpecTypeDef::U128 => "u128",
+            _ => return None,
+        };
+        (off + 16 <= layout.extent
+            && layout
+                .offsets
+                .iter()
+                .enumerate()
+                .all(|(j, o)| j == i || o.is_none_or(|o| o < off || o >= off + 16)))
+        .then_some(t)
+    }
+
     #[inline(never)]
     fn settle_decode_status_slot(&self, id: u32, base: i32, status_ok: bool) {
         let mut slots = self.frame_slots.borrow_mut();
@@ -8228,10 +8342,35 @@ impl<'a> LiftContext<'a> {
                                             object: Box::new(struct_expr.clone()),
                                             field: name.clone(),
                                         };
-                                        self.frame_slots.borrow_mut().insert(
-                                            (*id, base.base + off),
-                                            StackVal::HostCallResult(Box::new(field_expr)),
-                                        );
+                                        let value =
+                                            StackVal::HostCallResult(Box::new(field_expr.clone()));
+                                        // A 128-bit field is two words, its
+                                        // low one first (issue #66: comet's
+                                        // `get_balance` encodes a record's
+                                        // `balance` from both). Only where
+                                        // the layout leaves it the room.
+                                        let wide = self
+                                            .decoded_field_is_int128(&unpack_info, i, off)
+                                            .filter(|_| decoded_struct_is_read(&struct_expr));
+                                        if let Some(t) = wide {
+                                            DECODED_INT128_FIELDS
+                                                .with(|f| f.borrow_mut().push((field_expr, t)));
+                                        }
+                                        let mut slots = self.frame_slots.borrow_mut();
+                                        if wide.is_some() {
+                                            cov_mark::hit!(decoded_int128_field_has_both_limbs);
+                                            for hi in [false, true] {
+                                                slots.insert(
+                                                    (*id, base.base + off + 8 * hi as i32),
+                                                    StackVal::I128Limb {
+                                                        value: Box::new(value.clone()),
+                                                        hi,
+                                                    },
+                                                );
+                                            }
+                                        } else {
+                                            slots.insert((*id, base.base + off), value);
+                                        }
                                     }
                                 }
                             }
@@ -8877,6 +9016,18 @@ impl<'a> LiftContext<'a> {
                             // frame slot that already holds a reconstructed i128
                             // (from a checked-arith composite): return that value
                             // directly instead of inlining the deep unwrap chain.
+                            handled
+                        } else if let Some(handled) =
+                            self.try_hole_fixed_mul_floor(*target_idx, &args, num_results)
+                        {
+                            // A floored `x * y / d`: its result unknown
+                            // (issue #66).
+                            handled
+                        } else if let Some(handled) =
+                            self.try_lower_sdk_int128_encode_out(*target_idx, &args, num_results)
+                        {
+                            // `i128`'s `TryIntoVal` to an out pointer: `Ok`
+                            // and the value (issue #66).
                             handled
                         } else if let Some(handled) =
                             self.try_lower_sdk_int_encode(*target_idx, &args, num_results)
@@ -11517,6 +11668,14 @@ impl<'a> LiftContext<'a> {
                         });
                         i += 1;
                         continue;
+                    }
+                    if self.inline_depth == 0
+                        && matches!(instr, crate::wasm::ir::WasmInstr::Return)
+                        && TOP_BLOCK_RETURN.with(|r| r.get())
+                    {
+                        cov_mark::hit!(top_block_return_value_kept);
+                        let top = self.stack.last().cloned();
+                        TOP_BLOCK_RETURN_VALUE.with(|v| *v.borrow_mut() = top);
                     }
                     self.raw_param_compare = self.raw_param_operand(blocks, i, instr);
                     self.lift_instruction(instr);
@@ -17749,6 +17908,11 @@ fn lift_function_body_once(
         trap_label_value_blocks(&structured, &mut t);
         trap_label_value_blocks(&unrewritten, &mut t);
     });
+    TOP_BLOCK_RETURN.with(|r| {
+        r.set(return_type.is_some() && top_block_return(&structured));
+    });
+    TOP_BLOCK_RETURN_VALUE.with(|v| *v.borrow_mut() = None);
+    DECODED_INT128_FIELDS.with(|f| f.borrow_mut().clear());
     ARM_TRAP_LABELS.with(|t| {
         TRAP_BRANCH_GUARDS.with(|g| {
             let (mut t, mut g) = (t.borrow_mut(), g.borrow_mut());
@@ -18053,8 +18217,11 @@ fn lift_function_body_once(
     // Check for implicit return: if the function has a return type and there's
     // a meaningful value left on the stack, emit it as a return statement.
     let mut value_return = false;
+    // The value at the function's one normal exit, when the walk lost it at
+    // the top-level `return` (see [`top_block_return`]).
+    let exit_value = TOP_BLOCK_RETURN_VALUE.with(|v| v.borrow_mut().take());
     if return_type.is_some()
-        && let Some(top) = ctx.stack.last()
+        && let Some(top) = exit_value.as_ref().or(ctx.stack.last())
     {
         let expr = stack_val_to_expr(top, params, registry, Some(&ctx.frame_slots.borrow()));
         let expr = narrow_to_bool(expr, return_type);
@@ -18754,7 +18921,11 @@ fn lift_inline_call_in(
     // `__muloti4`, when its flag is not a known constant). Left in place,
     // the `return` is spliced into the caller as the caller's own and the
     // caller's remaining code is lost. The same paths, made explicit, are
-    // `if !c { panic!() } ..` with `v` as the call's value.
+    // `if !c { panic!() } ..` with `v` as the call's value. A helper that
+    // returns nothing (its result written through an out pointer) is the
+    // same with a bare `return`, and `..` may hold trap guards of its own
+    // (issue #66: comet's spot-price helper, `if c { if overflow { panic }
+    // ..; return } panic!()`, made `swap_exact_amount_in` end in a panic).
     if let [.., guard, SorobanStmt::Expr(SorobanExpr::Panic)] = ctx.stmts.as_slice()
         && let SorobanStmt::If {
             then_body,
@@ -18762,22 +18933,30 @@ fn lift_inline_call_in(
             ..
         } = guard
         && else_body.is_empty()
-        && matches!(then_body.last(), Some(SorobanStmt::Return(Some(_))))
+        && match then_body.last() {
+            Some(SorobanStmt::Return(Some(_))) => true,
+            Some(SorobanStmt::Return(None)) => func_type.results.is_empty(),
+            _ => false,
+        }
         && then_body[..then_body.len() - 1].iter().all(|s| {
             matches!(
                 s,
                 SorobanStmt::Expr(_) | SorobanStmt::Let { .. } | SorobanStmt::Assign { .. }
-            )
+            ) || stmt_is_panic_guard(s) && matches!(s, SorobanStmt::If { .. })
         })
     {
         cov_mark::hit!(inline_guarded_return_before_trap_inverted);
         ctx.stmts.pop();
         if let Some(SorobanStmt::If {
             condition,
-            then_body,
+            mut then_body,
             ..
         }) = ctx.stmts.pop()
         {
+            if matches!(then_body.last(), Some(SorobanStmt::Return(None))) {
+                cov_mark::hit!(inline_guarded_bare_return_before_trap_inverted);
+                then_body.pop();
+            }
             ctx.stmts.push(SorobanStmt::If {
                 condition: SorobanExpr::Not(Box::new(condition)),
                 then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
@@ -22294,6 +22473,9 @@ enum SdkHelper {
     /// decoded to a `u64` (tag 6 `v >> 8`, tag 64 `obj_to_u64(v)`, else a
     /// trap). The host returns a `u64` `Val`, so the trap is never taken.
     LedgerTimestamp,
+    /// `(out, lo: i64, hi: i64)`: `i128`'s `TryIntoVal`, the `Val` as
+    /// [`SdkHelper::I128Encode`] makes it; `out = [0, val]`, always `Ok`.
+    I128EncodeOut,
 }
 
 /// The SDK's `Result<T, E>` `IntoVal` for a `T` held as one `Val` (a
@@ -22374,6 +22556,10 @@ fn int128_type_of(
             (int128_type_of(b, params, local)? == t).then_some(t)
         }
         SorobanExpr::Local(idx) => local(*idx),
+        // A field a decoder unpacked has its struct's spec type.
+        SorobanExpr::FieldAccess { .. } => {
+            DECODED_INT128_FIELDS.with(|f| f.borrow().iter().find(|(x, _)| x == e).map(|(_, t)| *t))
+        }
         // A read defaulting to a typed zero is a read of that type.
         SorobanExpr::StorageGet {
             on_missing: Some(d),
@@ -22418,6 +22604,38 @@ const SDK_RESULT_I128_INTO_VAL_SHAPE: &str =
     include_str!("known_shapes/soroban_sdk_result_i128_into_val.txt");
 const SDK_LEDGER_TIMESTAMP_SHAPE: &str =
     include_str!("known_shapes/soroban_sdk_ledger_timestamp.txt");
+const SDK_I128_TRY_INTO_VAL_OUT_SHAPE: &str =
+    include_str!("known_shapes/soroban_sdk_i128_try_into_val_out.txt");
+/// `soroban-fixed-point-math`'s `i128` `fixed_mul_floor` as comet's build
+/// compiles it (the denominator's high word a constant `0`): `Some(x * y
+/// / d)` rounded toward negative infinity, `None` on overflow.
+const FIXED_MUL_FLOOR_I128_SHAPE: &str =
+    include_str!("known_shapes/soroban_fixed_point_math_i128_mul_div_floor.txt");
+
+/// Whether `func_idx` is [`FIXED_MUL_FLOOR_I128_SHAPE`], by its exact
+/// compiled closure.
+fn is_fixed_mul_floor_i128(module: &WasmModule, func_idx: u32) -> bool {
+    use crate::wasm::ir::WasmType as WT;
+    thread_local! {
+        static SEEN: RefCell<HashMap<(usize, u32), bool>> = RefCell::new(HashMap::new());
+    }
+    if func_idx < module.num_imported_functions
+        || !module.get_func_type(func_idx).is_some_and(|ft| {
+            ft.results.is_empty()
+                && ft.params == [WT::I32, WT::I64, WT::I64, WT::I64, WT::I64, WT::I64]
+        })
+    {
+        return false;
+    }
+    let key = (module as *const WasmModule as usize, func_idx);
+    if let Some(&known) = SEEN.with(|c| c.borrow().get(&key).copied()).as_ref() {
+        return known;
+    }
+    let known = sdk_helper_shape(module, func_idx)
+        .is_some_and(|sh| sh == FIXED_MUL_FLOOR_I128_SHAPE.replace('\r', ""));
+    SEEN.with(|c| c.borrow_mut().insert(key, known));
+    known
+}
 
 /// Which SDK value conversion `func_idx` is, by its exact compiled shape
 /// (see [`sdk_helper_shape`]): identical code, not similar behaviour. The
@@ -22437,6 +22655,7 @@ fn sdk_helper_kind(module: &WasmModule, func_idx: u32) -> Option<SdkHelper> {
         ([WT::I64, WT::I64], [WT::I64])
             | ([WT::I32, WT::I64], [])
             | ([WT::I32, WT::I64, WT::I32], [WT::I64])
+            | ([WT::I32, WT::I64, WT::I64], [])
             | ([], [WT::I64])
     );
     if !signature_fits || module.get_function(func_idx)?.body.len() > SDK_HELPER_MAX_BODY {
@@ -22456,6 +22675,8 @@ fn sdk_helper_kind(module: &WasmModule, func_idx: u32) -> Option<SdkHelper> {
         Some(SdkHelper::ResultI128Encode)
     } else if is(SDK_LEDGER_TIMESTAMP_SHAPE) {
         Some(SdkHelper::LedgerTimestamp)
+    } else if is(SDK_I128_TRY_INTO_VAL_OUT_SHAPE) {
+        Some(SdkHelper::I128EncodeOut)
     } else {
         None
     }
@@ -22635,6 +22856,15 @@ thread_local! {
     /// the arm: whether a branch to each label around it, the `if`'s own
     /// first, runs nothing that lasts (see [`arm_trap_labels`]).
     static ARM_TRAP_LABELS: RefCell<HashMap<usize, Vec<bool>>> = RefCell::new(HashMap::new());
+    /// Whether the value function's one `return` is its exit (see
+    /// [`top_block_return`]).
+    static TOP_BLOCK_RETURN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The 128-bit fields of the structs a decoder unpacked in the function
+    /// being lifted, with their spec types (see
+    /// [`LiftContext::decoded_field_is_int128`]).
+    static DECODED_INT128_FIELDS: RefCell<Vec<(SorobanExpr, &'static str)>> = const { RefCell::new(Vec::new()) };
+    /// The value on the stack when the walk reached that `return`.
+    static TOP_BLOCK_RETURN_VALUE: RefCell<Option<StackVal>> = const { RefCell::new(None) };
     /// For each `loop` of the function being lifted, by the address of its
     /// body: what a branch to each label around it leads to, the innermost
     /// first (see [`arm_trap_labels`]).
@@ -25700,9 +25930,10 @@ impl DkEval<'_> {
         }
         match kind {
             // Not modeled here: interpreted as before it was known.
-            SdkHelper::I128Encode | SdkHelper::ResultI128Encode | SdkHelper::LedgerTimestamp => {
-                None
-            }
+            SdkHelper::I128Encode
+            | SdkHelper::ResultI128Encode
+            | SdkHelper::LedgerTimestamp
+            | SdkHelper::I128EncodeOut => None,
             SdkHelper::U128Encode => {
                 let (DkVal::Sym(lo), DkVal::Sym(hi)) = (&stack[n - 2], &stack[n - 1]) else {
                     return None;
@@ -37864,6 +38095,83 @@ fn branch_escapes(blocks: &[super::structurize::StructuredBlock], depth: u32) ->
 
 /// Does any branch inside `blocks` target `depth`, counted the way WASM counts
 /// it — every enclosing block, loop and `if` adds one level?
+/// Whether a decoded struct is a value the lift read, not one it lost or
+/// made up: a parameter, a storage read, or a keyed lookup in one of those
+/// or in a binding. A struct taken off a collection by position
+/// (`pop_back`, `first`), or out of an empty one the lift built in place of
+/// a lost one, is not (issue #66: blend's backstop compared an amount with
+/// `Vec::new(&env).first().amount`).
+fn decoded_struct_is_read(e: &SorobanExpr) -> bool {
+    let collection = |o: &SorobanExpr| {
+        matches!(
+            o,
+            SorobanExpr::Param(_) | SorobanExpr::Local(_) | SorobanExpr::StorageGet { .. }
+        )
+    };
+    match e {
+        SorobanExpr::Param(_) | SorobanExpr::StorageGet { .. } => true,
+        SorobanExpr::MethodCall {
+            object,
+            method,
+            args,
+        } => {
+            matches!(method.as_str(), "get" | "get_unchecked")
+                && collection(object)
+                && matches!(args.as_slice(), [SorobanExpr::Param(_)])
+        }
+        _ => false,
+    }
+}
+
+/// Whether the function's one `return` ends its outermost `block`, only a
+/// trap follows that block, and no branch inside it leaves the function: a
+/// branch to the block's end traps, and the block cannot fall through, so
+/// the `return` is the function's one normal exit and its value is the
+/// function's (issue #66: comet's `get_balance` returns the decoded record's
+/// `balance` there; the walk, which emits nothing for a top-level `return`,
+/// lost it and took the map lookup before it for the value). One `return`
+/// in all, so the walk knows it by kind alone: it lifts parts of the body
+/// from copies.
+fn top_block_return(body: &[super::structurize::StructuredBlock]) -> bool {
+    fn returns(blocks: &[super::structurize::StructuredBlock]) -> usize {
+        use super::structurize::StructuredBlock as SB;
+        blocks
+            .iter()
+            .map(|b| match b {
+                SB::Instruction(crate::wasm::ir::WasmInstr::Return) => 1,
+                SB::Block { body, .. } | SB::Loop { body, .. } => returns(body),
+                SB::IfElse {
+                    then_body,
+                    else_body,
+                    ..
+                } => returns(then_body) + returns(else_body),
+                _ => 0,
+            })
+            .sum()
+    }
+    returns(body) == 1 && top_block_ends_in_return(body)
+}
+
+fn top_block_ends_in_return(body: &[super::structurize::StructuredBlock]) -> bool {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr;
+    let traps = |b: &SB| {
+        matches!(
+            b,
+            SB::Instruction(WasmInstr::Unreachable) | SB::SafetyNetUnreachable
+        )
+    };
+    let Some(k) = body.iter().rposition(|b| !traps(b)) else {
+        return false;
+    };
+    let SB::Block { body: inner, .. } = &body[k] else {
+        return false;
+    };
+    k + 1 < body.len()
+        && !branch_targets_depth(inner, 1)
+        && matches!(inner.last(), Some(SB::Instruction(WasmInstr::Return)))
+}
+
 fn branch_targets_depth(blocks: &[super::structurize::StructuredBlock], depth: u32) -> bool {
     use super::structurize::StructuredBlock;
     use crate::wasm::ir::WasmInstr;
