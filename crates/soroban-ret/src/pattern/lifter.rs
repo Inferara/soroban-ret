@@ -17664,6 +17664,9 @@ fn lift_function_body_once(
     // reach any more, so they do not render as an unconditional panic after
     // the recovered body (issue #80).
     drop_unreachable_fail_tails(&mut structured, wasm_module, true);
+    // A guard whose passing path branches out of the `if` (issue #66):
+    // the code after the `if` is its failing path, so it goes in the `else`.
+    super::restructure::else_the_rest(&mut structured);
     // Multi-level branches the walk below has no model for (issue #74).
     let mut restructured = false;
     let unrewritten = structured.clone();
@@ -18464,6 +18467,7 @@ fn lift_inline_call_in(
     // reach any more, so they do not render as an unconditional panic after
     // the recovered body (issue #80).
     drop_unreachable_fail_tails(&mut structured, wasm_module, false);
+    super::restructure::else_the_rest(&mut structured);
     // A join inside a helper doing `i128` arithmetic, called from a function
     // lifted exactly (issue #74: the liquidity pool's invariant closure): the
     // walk would run both paths one after the other, so lift it exactly too.

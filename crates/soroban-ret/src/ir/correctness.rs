@@ -1394,6 +1394,61 @@ pub fn husk_handle_int_comparisons(
     map_exprs_in_stmts(stmts, &|e| husk_handle_int_cmp_expr(e, &handles))
 }
 
+/// Event data that is a vector of parameters of different spec types
+/// becomes the tuple of them (issue #66): aqua-rewards's
+/// `set_privileged_addrs` publishes `(rewards_admin, .., emergency_pause_admins,
+/// system_fee_admin)`, `Address`es beside a `Vec<Address>`, which no
+/// `vec![&env, ..]` can type. The SDK encodes a tuple as the vector of its
+/// elements' `Val`s, the same `ScVec` the lift read.
+pub fn tuple_mixed_param_event_data(
+    stmts: Vec<SorobanStmt>,
+    params: &[FnParam],
+) -> Vec<SorobanStmt> {
+    let types: HashMap<&str, &ScSpecTypeDef> = params
+        .iter()
+        .map(|p| (p.name.as_str(), &p.type_def))
+        .collect();
+    map_exprs_in_stmts(stmts, &|e| tuple_mixed_param_event_expr(e, &types))
+}
+
+fn tuple_mixed_param_event_expr(
+    expr: SorobanExpr,
+    types: &HashMap<&str, &ScSpecTypeDef>,
+) -> SorobanExpr {
+    let expr = map_subexprs(expr, &|e| tuple_mixed_param_event_expr(e, types));
+    let SorobanExpr::PublishEvent {
+        event_name,
+        topics,
+        data,
+    } = expr
+    else {
+        return expr;
+    };
+    let data = match *data {
+        SorobanExpr::VecConstruct(elems)
+            if elems.len() >= 2
+                && elems.iter().all(
+                    |e| matches!(e, SorobanExpr::Param(p) if types.contains_key(p.as_str())),
+                )
+                && elems.iter().any(|e| {
+                    let (SorobanExpr::Param(a), SorobanExpr::Param(b)) = (e, &elems[0]) else {
+                        return false;
+                    };
+                    types[a.as_str()] != types[b.as_str()]
+                }) =>
+        {
+            cov_mark::hit!(mixed_param_event_data_tupled);
+            SorobanExpr::TupleConstruct(elems)
+        }
+        other => other,
+    };
+    SorobanExpr::PublishEvent {
+        event_name,
+        topics,
+        data: Box::new(data),
+    }
+}
+
 fn husk_handle_int_cmp_expr(expr: SorobanExpr, handles: &HashSet<String>) -> SorobanExpr {
     if let SorobanExpr::Eq(a, b) | SorobanExpr::Ne(a, b) = &expr
         && (is_handle_vs_int(a, b, handles) || is_handle_vs_int(b, a, handles))
@@ -7254,5 +7309,57 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// Parameters of different types as event data become a tuple; of one
+    /// type, or beside anything but a parameter, they stay a vector.
+    #[test]
+    fn event_data_of_mixed_parameters_is_a_tuple() {
+        cov_mark::check!(mixed_param_event_data_tupled);
+        let params = vec![
+            FnParam {
+                name: "admin".into(),
+                type_def: ScSpecTypeDef::Address,
+            },
+            FnParam {
+                name: "other".into(),
+                type_def: ScSpecTypeDef::Address,
+            },
+            FnParam {
+                name: "admins".into(),
+                type_def: ScSpecTypeDef::Vec(Box::new(stellar_xdr::ScSpecTypeVec {
+                    element_type: Box::new(ScSpecTypeDef::Address),
+                })),
+            },
+        ];
+        let p = |n: &str| SorobanExpr::Param(n.into());
+        let event = |elems: Vec<SorobanExpr>| {
+            vec![SorobanStmt::Expr(SorobanExpr::PublishEvent {
+                event_name: None,
+                topics: vec![],
+                data: Box::new(SorobanExpr::VecConstruct(elems)),
+            })]
+        };
+        let data = |stmts: Vec<SorobanStmt>| match stmts.into_iter().next() {
+            Some(SorobanStmt::Expr(SorobanExpr::PublishEvent { data, .. })) => *data,
+            other => panic!("{other:?}"),
+        };
+        assert!(matches!(
+            data(tuple_mixed_param_event_data(
+                event(vec![p("admin"), p("admins")]),
+                &params
+            )),
+            SorobanExpr::TupleConstruct(_)
+        ));
+        for keep in [
+            vec![p("admin"), p("other")],
+            vec![p("admin"), SorobanExpr::U32Literal(1)],
+            vec![p("admin"), p("unknown")],
+        ] {
+            assert!(matches!(
+                data(tuple_mixed_param_event_data(event(keep), &params)),
+                SorobanExpr::VecConstruct(_)
+            ));
+        }
     }
 }

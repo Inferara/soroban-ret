@@ -17,12 +17,12 @@
     {
       "file": "aqua-rewards-CCY2PXGM.wasm",
       "entity": "Aqua Rewards",
-      "restoration_pct": 85.8,
+      "restoration_pct": 86.0,
       "spec_functions": 76,
       "fn_clean": 17,
       "fn_partial": 54,
       "fn_logic_lost": 5,
-      "artifacts_total": 2487,
+      "artifacts_total": 2497,
       "wasm_size": 54833,
       "error": null
     },

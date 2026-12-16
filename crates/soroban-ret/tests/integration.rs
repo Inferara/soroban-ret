@@ -6145,3 +6145,58 @@ fn a_u128_argument_encoded_as_i128_is_cast_in_parentheses() {
         "the swap's max_in is not passed as an i128"
     );
 }
+
+/// Issue #66: blend's pool config check is `if rate <= MAX { ..; if ok
+/// { br } panic } panic`. The walk read the branch as a no-op, and the
+/// trap after the `if` — the check of the rate itself — was lost: a pool
+/// accepted any backstop rate. It is the `else` of the rate check now.
+#[test]
+fn a_guard_whose_passing_path_branches_out_keeps_its_failing_path() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/blend-fixed-pool-CAJJZSGM.wasm"
+    ))
+    .expect("decompile blend-fixed-pool");
+    for (func, rate) in [
+        ("pub fn __constructor(", "bstop_rate"),
+        ("pub fn update_pool(", "backstop_take_rate"),
+    ] {
+        let squashed: String = body_after(&src, func).split_whitespace().collect();
+        assert!(
+            squashed.contains(&format!("if{rate}<=9999999{{if"))
+                && squashed
+                    .contains("}else{panic_with_error!(&env,PoolError::InvalidPoolConfigArgs);}"),
+            "{func} lost the rate check's failing path:\n{}",
+            body_after(&src, func)
+        );
+    }
+}
+
+/// Issue #66: aqua-rewards's `set_privileged_addrs` checks each role with
+/// `if role != 5 { ..; if ok { br } panic } panic`. Read with the branch as
+/// a no-op, every path panicked after the first check. It now writes each
+/// role and publishes their tuple (`Address`es beside a `Vec<Address>`).
+#[test]
+fn a_role_check_passes_on_to_the_writes_after_it() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm"
+    ))
+    .expect("decompile aqua-rewards");
+    let body = body_after(&src, "pub fn set_privileged_addrs(");
+    let squashed: String = body.split_whitespace().collect();
+    for write in [
+        "&rewards_admin);",
+        "&operations_admin,);",
+        "&pause_admin);",
+        "&emergency_pause_admins,);",
+        "&system_fee_admin,);",
+    ] {
+        assert!(
+            squashed.contains(write),
+            "missing the write of {write}:\n{body}"
+        );
+    }
+    assert!(
+        squashed.contains("(rewards_admin,operations_admin,pause_admin,emergency_pause_admins,system_fee_admin,),);"),
+        "the event data is not the tuple of the roles:\n{body}"
+    );
+}
