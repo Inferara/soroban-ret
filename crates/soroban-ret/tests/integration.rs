@@ -6111,3 +6111,37 @@ fn a_loop_exit_path_returns_behind_its_test() {
         "the exit path is not behind its test:\n{body}"
     );
 }
+
+/// Issue #68: aqua-rewards's build encodes a `u128` through
+/// `try_into_val(..).unwrap()`, a shape the lifter now knows. The working
+/// balance it seeds is the share token's `i128` balance, stored as the
+/// `u128` the encoder makes of the same bits.
+#[test]
+fn an_i128_encoded_as_u128_is_stored_as_u128() {
+    cov_mark::check!(sdk_int_encode_reinterpreted);
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm"
+    ))
+    .expect("decompile aqua-rewards");
+    let body = body_after(&src, "pub fn deposit(");
+    let squashed: String = body.split_whitespace().collect();
+    assert!(
+        squashed.contains("IntoVal::<_,Val>::into_val(&(user),&env),],&(balanceasu128),);"),
+        "the working balance is not the u128 of the balance:\n{body}"
+    );
+}
+
+/// Issue #68: aqua-amm passes its `u128` pool payment to the token as the
+/// `i128` the encoder makes of it; as a method receiver the cast needs
+/// its parentheses.
+#[test]
+fn a_u128_argument_encoded_as_i128_is_cast_in_parentheses() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/aqua-amm-CBQDHNBF.wasm"
+    ))
+    .expect("decompile aqua-amm");
+    assert!(
+        src.contains("(max_in as i128).into_val(&env)"),
+        "the swap's max_in is not passed as an i128"
+    );
+}

@@ -614,6 +614,7 @@ fn generate_expr_base(expr: &SorobanExpr) -> TokenStream {
                     if is_never_rooted(a) {
                         e
                     } else {
+                        let e = receiver(a);
                         quote! { #e.into_val(&env) }
                     }
                 })
@@ -643,6 +644,7 @@ fn generate_expr_base(expr: &SorobanExpr) -> TokenStream {
                     if is_never_rooted(a) {
                         e
                     } else {
+                        let e = receiver(a);
                         quote! { #e.into_val(&env) }
                     }
                 })
@@ -780,7 +782,7 @@ fn generate_expr_base(expr: &SorobanExpr) -> TokenStream {
             if let Some(toks) = try_fresh_collection_chain(expr) {
                 return toks;
             }
-            let obj = generate_expr(object);
+            let obj = receiver(object);
             let method_ident = safe_ident(method);
             // `ToXdr::to_xdr(self, env: &Env)` — the env argument is part of
             // the trait signature, appended here so the IR stays a plain
@@ -1979,10 +1981,33 @@ fn is_never_rooted(e: &SorobanExpr) -> bool {
 /// `todo!()` coerces to any expected type, `&T` included. Only used at sites
 /// whose parameter type is concrete (an unconstrained generic would be left
 /// uninferable by a bare `!`).
+/// `e` renders as an `as` cast (not one of the `CastAs` turbofish forms).
+fn is_as_cast(e: &SorobanExpr) -> bool {
+    matches!(e, SorobanExpr::CastAs { value, .. }
+    if !matches!(
+        value.as_ref(),
+        SorobanExpr::StorageGet { .. } | SorobanExpr::CollectionNew(_)
+    ))
+}
+
+/// `e` as the receiver of a method call: an `as` cast in parentheses, since
+/// `x as T.m()` parses as `x as (T.m())`.
+fn receiver(e: &SorobanExpr) -> TokenStream {
+    let toks = generate_expr(e);
+    if is_as_cast(e) {
+        quote! { (#toks) }
+    } else {
+        toks
+    }
+}
+
 fn ref_arg(e: &SorobanExpr) -> TokenStream {
     let toks = generate_expr(e);
     if is_never_rooted(e) {
         toks
+    } else if is_as_cast(e) {
+        // `&` binds tighter than `as`: `&x as u128` casts the reference.
+        quote! { &(#toks) }
     } else {
         quote! { &#toks }
     }
@@ -3315,6 +3340,37 @@ mod generate_expr_tests {
             out.contains("set (& symbol_short ! (\"K\") , & v)"),
             "got: {out}"
         );
+    }
+
+    #[test]
+    fn an_as_cast_is_parenthesized_where_something_follows_it() {
+        // Issue #68: `&x as u128` casts the reference and `x as i128.m()`
+        // does not parse.
+        let cast = SorobanExpr::CastAs {
+            value: boxed(SorobanExpr::Param("x".into())),
+            target_type: "u128".into(),
+        };
+        assert_eq!(collapse(&s(ref_arg(&cast))), "& (x as u128)");
+        let call = SorobanExpr::MethodCall {
+            object: boxed(cast.clone()),
+            method: "to_xdr".into(),
+            args: vec![],
+        };
+        assert_eq!(
+            collapse(&s(generate_expr(&call))),
+            "(x as u128) . to_xdr (& env)"
+        );
+        // A read annotated with its type is not a cast.
+        let read = SorobanExpr::CastAs {
+            value: boxed(SorobanExpr::StorageGet {
+                storage_type: StorageType::Instance,
+                key: boxed(SorobanExpr::Param("k".into())),
+                unwrap: true,
+                on_missing: None,
+            }),
+            target_type: "u128".into(),
+        };
+        assert!(!collapse(&s(ref_arg(&read))).starts_with("& ("));
     }
 
     #[test]

@@ -2054,11 +2054,29 @@ impl<'a> LiftContext<'a> {
     /// the mutable variable the Loop arm declared before the loop. If `value` is
     /// a host call that was speculatively emitted as a trailing `Expr(call)`,
     /// rewrite that statement in place rather than duplicating the call.
+    /// Record the 128-bit integer type `value` gives the binding `var_{idx}`
+    /// ([`int128_type_of`]); a definition without one, or with another,
+    /// leaves the binding untyped for good.
+    fn note_binding_type(&self, idx: u32, value: &SorobanExpr) {
+        INT128_BINDINGS.with(|types| {
+            let mut types = types.borrow_mut();
+            let ty = {
+                let local = |i: u32| types.get(&i).copied().flatten();
+                FUNCTION_PARAMS.with(|p| int128_type_of(value, &p.borrow(), &local))
+            };
+            let entry = types.entry(idx).or_insert(ty);
+            if *entry != ty {
+                *entry = None;
+            }
+        });
+    }
+
     fn emit_loop_carried_assign(&mut self, idx: u32, val: &StackVal) {
         let value = {
             let slots = self.frame_slots.borrow();
             stack_val_to_expr(val, self.params, self.registry, Some(&slots))
         };
+        self.note_binding_type(idx, &value);
         // A functional collection self-update (`v = vec_push_back(v, x)`,
         // issue #38 t21) renders as the SDK's mutable API — `v.push_back(x);`
         // as a statement. The SDK mutators are `&mut self -> ()`, so the
@@ -4092,22 +4110,61 @@ impl<'a> LiftContext<'a> {
         args: &[StackVal],
         num_results: usize,
     ) -> Option<bool> {
-        if num_results != 1
-            || !matches!(
-                sdk_helper_kind(self.wasm_module, target_idx)?,
-                SdkHelper::I128Encode | SdkHelper::U128Encode
-            )
-        {
+        if num_results != 1 {
             return None;
         }
+        let want = match sdk_helper_kind(self.wasm_module, target_idx)? {
+            SdkHelper::I128Encode => "i128",
+            SdkHelper::U128Encode => "u128",
+            _ => return None,
+        };
         let [lo, hi] = args else {
             return None;
         };
+        // Only the builds whose unproven case was settled (issue #73) make
+        // that case a hole; for the others it is left to the walk.
+        let settled = is_lightecho_or_xycloans_int_encode(self.wasm_module, target_idx);
         match exact_i128_operand(lo, hi) {
             Some(v) => {
-                cov_mark::hit!(sdk_int_encode_folded);
-                self.stack.push(v);
+                // The encoder makes a `want` of the 128 bits: a value of the
+                // other width's type is the same bits `as want` (an `i128`
+                // balance stored as `u128`), not itself.
+                let expr = stack_val_to_expr(
+                    &v,
+                    self.params,
+                    self.registry,
+                    Some(&self.frame_slots.borrow()),
+                );
+                let ty = INT128_BINDINGS.with(|types| {
+                    let types = types.borrow();
+                    let local = |idx: u32| types.get(&idx).copied().flatten();
+                    // `Param` names the exported function's parameters,
+                    // also inside an inlined helper's context.
+                    FUNCTION_PARAMS.with(|p| int128_type_of(&expr, &p.borrow(), &local))
+                });
+                match ty {
+                    Some(t) if t == want => {
+                        cov_mark::hit!(sdk_int_encode_folded);
+                        self.stack.push(v);
+                    }
+                    Some(_) => {
+                        cov_mark::hit!(sdk_int_encode_reinterpreted);
+                        self.stack
+                            .push(StackVal::HostCallResult(Box::new(SorobanExpr::CastAs {
+                                value: Box::new(expr),
+                                target_type: want.to_string(),
+                            })));
+                    }
+                    None if settled => {
+                        cov_mark::hit!(sdk_int_encode_folded);
+                        self.stack.push(v);
+                    }
+                    None => {
+                        return None;
+                    }
+                }
             }
+            None if !settled => return None,
             None => {
                 cov_mark::hit!(sdk_int_encode_unknown);
                 self.stack.push(StackVal::Unknown);
@@ -5877,6 +5934,9 @@ impl<'a> LiftContext<'a> {
                 .to_string(),
             },
         });
+        if let Some(SorobanStmt::Let { value, .. }) = self.stmts.last() {
+            self.note_binding_type(var_idx, value);
+        }
         if let Some((out_id, out_base)) = out {
             let value = StackVal::LetBinding(var_idx);
             let mut slots = self.frame_slots.borrow_mut();
@@ -5984,6 +6044,9 @@ impl<'a> LiftContext<'a> {
                 },
             },
         );
+        if let Some(SorobanStmt::Let { value, .. }) = stmts.last() {
+            self.note_binding_type(var_idx, value);
+        }
         let limb_source = StackVal::LetBinding(var_idx);
         let mut slots = self.frame_slots.borrow_mut();
         slots.insert(
@@ -7134,6 +7197,7 @@ impl<'a> LiftContext<'a> {
                     && let StackVal::HostCallResult(ref expr) = val
                     && !is_option_part_read(expr)
                 {
+                    self.note_binding_type(*idx, expr);
                     let let_stmt = SorobanStmt::Let {
                         name: format!("var_{}", idx),
                         mutable: false,
@@ -17543,6 +17607,7 @@ fn lift_function_body_once(
     OPTION_GETTER_BINDINGS.with(|b| b.borrow_mut().clear());
     U32_OPTION_BINDINGS.with(|b| b.borrow_mut().clear());
     U64_OPTION_BINDINGS.with(|b| b.borrow_mut().clear());
+    INT128_BINDINGS.with(|b| b.borrow_mut().clear());
     U64_LOOP_VARS.with(|b| b.borrow_mut().clear());
     LOWERED_ENUM_ITER.with(|c| *c.borrow_mut() = None);
     ABSORBED_ENUM_ARGS.with(|m| m.borrow_mut().clear());
@@ -22234,8 +22299,76 @@ fn is_result_val_encode(module: &WasmModule, func_idx: u32) -> bool {
 /// No known SDK helper shape has a longer body (see [`sdk_helper_kind`]).
 const SDK_HELPER_MAX_BODY: usize = 64;
 
-const SDK_U128_INTO_VAL_SHAPE: &str = include_str!("known_shapes/soroban_sdk_u128_into_val.txt");
-const SDK_I128_INTO_VAL_SHAPE: &str = include_str!("known_shapes/soroban_sdk_i128_into_val.txt");
+/// The 128-bit integer type `e` provably has: a parameter of that spec
+/// type, a typed cross-contract call, a typed read or conversion, or
+/// arithmetic on two operands of the same such type.
+fn int128_type_of(
+    e: &SorobanExpr,
+    params: &[FnParam],
+    local: &dyn Fn(u32) -> Option<&'static str>,
+) -> Option<&'static str> {
+    let named = |t: &str| match t {
+        "i128" => Some("i128"),
+        "u128" => Some("u128"),
+        _ => None,
+    };
+    match e {
+        SorobanExpr::Param(p) => match params.iter().find(|x| &x.name == p)?.type_def {
+            ScSpecTypeDef::I128 => Some("i128"),
+            ScSpecTypeDef::U128 => Some("u128"),
+            _ => None,
+        },
+        SorobanExpr::InvokeContract {
+            return_type: Some(t),
+            ..
+        } => named(t),
+        SorobanExpr::CastAs { target_type, .. } | SorobanExpr::ValConvert { target_type, .. } => {
+            named(target_type)
+        }
+        SorobanExpr::Add(a, b)
+        | SorobanExpr::Sub(a, b)
+        | SorobanExpr::Mul(a, b)
+        | SorobanExpr::Div(a, b) => {
+            let t = int128_type_of(a, params, local)?;
+            (int128_type_of(b, params, local)? == t).then_some(t)
+        }
+        SorobanExpr::Local(idx) => local(*idx),
+        // A read defaulting to a typed zero is a read of that type.
+        SorobanExpr::StorageGet {
+            on_missing: Some(d),
+            ..
+        } => match d.as_ref() {
+            SorobanExpr::U128Literal(_) => Some("u128"),
+            SorobanExpr::I128Literal(_) => Some("i128"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_lightecho_or_xycloans_int_encode(module: &WasmModule, f: u32) -> bool {
+    sdk_helper_shape(module, f)
+        .is_some_and(|sh| sh == SDK_U128_INTO_VAL_SHAPES[0] || sh == SDK_I128_INTO_VAL_SHAPES[0])
+}
+
+/// `u128`'s `IntoVal` as the corpus's builds compile it: directly, or as
+/// `try_into_val(..).unwrap()` whose `Result` is always `Ok` (its trap is
+/// never taken).
+const SDK_U128_INTO_VAL_SHAPES: [&str; 3] = [
+    include_str!("known_shapes/soroban_sdk_u128_into_val.txt"),
+    include_str!("known_shapes/soroban_sdk_u128_into_val_b.txt"),
+    include_str!("known_shapes/soroban_sdk_u128_into_val_unwrapped.txt"),
+];
+/// `i128`'s `IntoVal`, likewise (the variants differ in operand order and
+/// in how the small-value test branches).
+const SDK_I128_INTO_VAL_SHAPES: [&str; 6] = [
+    include_str!("known_shapes/soroban_sdk_i128_into_val.txt"),
+    include_str!("known_shapes/soroban_sdk_i128_into_val_b.txt"),
+    include_str!("known_shapes/soroban_sdk_i128_into_val_c.txt"),
+    include_str!("known_shapes/soroban_sdk_i128_into_val_unwrapped.txt"),
+    include_str!("known_shapes/soroban_sdk_i128_into_val_unwrapped_b.txt"),
+    include_str!("known_shapes/soroban_sdk_i128_into_val_unwrapped_c.txt"),
+];
 const SDK_U64_TRY_FROM_VAL_SHAPE: &str =
     include_str!("known_shapes/soroban_sdk_u64_try_from_val.txt");
 const SDK_I128_TRY_FROM_VAL_SHAPE: &str =
@@ -22270,9 +22403,9 @@ fn sdk_helper_kind(module: &WasmModule, func_idx: u32) -> Option<SdkHelper> {
     }
     let shape = sdk_helper_shape(module, func_idx)?;
     let is = |known: &str| shape == known.replace('\r', "");
-    if is(SDK_U128_INTO_VAL_SHAPE) {
+    if SDK_U128_INTO_VAL_SHAPES.iter().any(|k| is(k)) {
         Some(SdkHelper::U128Encode)
-    } else if is(SDK_I128_INTO_VAL_SHAPE) {
+    } else if SDK_I128_INTO_VAL_SHAPES.iter().any(|k| is(k)) {
         Some(SdkHelper::I128Encode)
     } else if is(SDK_U64_TRY_FROM_VAL_SHAPE) {
         Some(SdkHelper::U64Decode)
@@ -22423,6 +22556,10 @@ thread_local! {
     /// The subset of [`OPTION_GETTER_BINDINGS`] whose value the SDK's `u64`
     /// decoder produced: `var_N.unwrap()` is a `u64`.
     static U64_OPTION_BINDINGS: RefCell<std::collections::HashSet<u32>> = RefCell::new(std::collections::HashSet::new());
+    /// The 128-bit integer type of each `var_N` binding of the function
+    /// being lifted ([`LiftContext::note_binding_type`]): `None` once a
+    /// definition gives it no such type or another one; reset per function.
+    static INT128_BINDINGS: RefCell<HashMap<u32, Option<&'static str>>> = RefCell::new(HashMap::new());
     /// Whether join regions around a loop that leaves itself are rewritten
     /// (see `restructure_regions`' `loop_call`); off for the re-lift of a
     /// function where such a loop could not be lifted exactly.
@@ -52931,6 +53068,52 @@ mod tests {
     }
 
     #[test]
+    fn a_128_bit_type_comes_from_a_parameter_call_read_or_binding() {
+        let params = vec![
+            FnParam {
+                name: "a".into(),
+                type_def: ScSpecTypeDef::U128,
+            },
+            FnParam {
+                name: "b".into(),
+                type_def: ScSpecTypeDef::I128,
+            },
+        ];
+        let none = |_: u32| None;
+        let ty = |e: &SorobanExpr| int128_type_of(e, &params, &none);
+        let a = || SorobanExpr::Param("a".into());
+        let b = || SorobanExpr::Param("b".into());
+        assert_eq!(ty(&a()), Some("u128"));
+        assert_eq!(ty(&b()), Some("i128"));
+        assert_eq!(
+            ty(&SorobanExpr::Add(Box::new(a()), Box::new(a()))),
+            Some("u128")
+        );
+        // Operands of two types, or an untyped one: no type.
+        assert_eq!(ty(&SorobanExpr::Sub(Box::new(a()), Box::new(b()))), None);
+        assert_eq!(ty(&SorobanExpr::Local(3)), None);
+        let invoke = SorobanExpr::InvokeContract {
+            address: Box::new(a()),
+            function: Box::new(SorobanExpr::SymbolLiteral("balance".into())),
+            args: vec![],
+            return_type: Some("i128".into()),
+        };
+        assert_eq!(ty(&invoke), Some("i128"));
+        let read = SorobanExpr::StorageGet {
+            storage_type: StorageType::Instance,
+            key: Box::new(a()),
+            unwrap: false,
+            on_missing: Some(Box::new(SorobanExpr::U128Literal(0))),
+        };
+        assert_eq!(ty(&read), Some("u128"));
+        let typed = |i: u32| (i == 3).then_some("i128");
+        assert_eq!(
+            int128_type_of(&SorobanExpr::Local(3), &params, &typed),
+            Some("i128")
+        );
+    }
+
+    #[test]
     fn sdk_helpers_are_known_by_exact_shape() {
         let (m, _) = lightecho();
         assert_eq!(sdk_helper_kind(&m, 40), Some(SdkHelper::U128Encode));
@@ -52943,6 +53126,32 @@ mod tests {
         .expect("module parses");
         assert_eq!(sdk_helper_kind(&x, 22), Some(SdkHelper::I128Encode));
         assert_eq!(sdk_helper_kind(&x, 19), Some(SdkHelper::I128Decode));
+        // The other builds' encoders: direct, or `try_into_val().unwrap()`.
+        let parse = |b: &[u8]| WasmModule::parse(b).expect("module parses");
+        let aqua = parse(include_bytes!(
+            "../../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm"
+        ));
+        assert_eq!(sdk_helper_kind(&aqua, 74), Some(SdkHelper::U128Encode));
+        assert_eq!(sdk_helper_kind(&aqua, 196), Some(SdkHelper::I128Encode));
+        let amm = parse(include_bytes!(
+            "../../../../benchmark-data/mainnet/aqua-amm-CBQDHNBF.wasm"
+        ));
+        assert_eq!(sdk_helper_kind(&amm, 140), Some(SdkHelper::I128Encode));
+        // Its `u128` encoder followed by `to_xdr` is not an encoder.
+        assert_eq!(sdk_helper_kind(&amm, 101), None);
+        let refl = parse(include_bytes!(
+            "../../../../benchmark-data/mainnet/reflector-CAFJZQWS.wasm"
+        ));
+        assert_eq!(sdk_helper_kind(&refl, 77), Some(SdkHelper::I128Encode));
+        assert_eq!(sdk_helper_kind(&refl, 120), Some(SdkHelper::U128Encode));
+        let phoenix = parse(include_bytes!(
+            "../../../../benchmark-data/mainnet/phoenix-amm-CCLZRD4E.wasm"
+        ));
+        assert_eq!(sdk_helper_kind(&phoenix, 68), Some(SdkHelper::I128Encode));
+        let ybx = parse(include_bytes!(
+            "../../../../benchmark-data/mainnet/ybx-claim-contract-CBBM3WOK.wasm"
+        ));
+        assert_eq!(sdk_helper_kind(&ybx, 42), Some(SdkHelper::I128Encode));
         // `u64`'s encoder (func 25) and the asset index read are not.
         assert_eq!(sdk_helper_kind(&m, 25), None);
         assert_eq!(sdk_helper_kind(&m, 47), None);
