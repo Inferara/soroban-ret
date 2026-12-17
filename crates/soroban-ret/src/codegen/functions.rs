@@ -782,6 +782,10 @@ fn generate_expr_base(expr: &SorobanExpr) -> TokenStream {
             if let Some(toks) = try_fresh_collection_chain(expr) {
                 return toks;
             }
+            // A method on the value of a `set`/`push_back` on a local is left
+            // as is: whether the code went on with the modified copy or
+            // with the local, changed in place (the SDK's reading of a
+            // discarded `map.set(..)`), is not decided here.
             let obj = receiver(object);
             let method_ident = safe_ident(method);
             // `ToXdr::to_xdr(self, env: &Env)` — the env argument is part of
@@ -1265,7 +1269,7 @@ pub fn generate_stmt(stmt: &SorobanStmt) -> TokenStream {
                     quote! { let #ident; }
                 };
             }
-            let value = generate_expr(value);
+            let value = try_mutator_value(value).unwrap_or_else(|| generate_expr(value));
             if *mutable {
                 quote! { let mut #ident = #value; }
             } else {
@@ -1274,7 +1278,7 @@ pub fn generate_stmt(stmt: &SorobanStmt) -> TokenStream {
         }
         SorobanStmt::Assign { target, value } => {
             let ident = safe_ident(target);
-            let value = generate_expr(value);
+            let value = try_mutator_value(value).unwrap_or_else(|| generate_expr(value));
             quote! { #ident = #value; }
         }
         // `Void` is the lifter's explicit exit of a `()` function (see
@@ -1283,7 +1287,7 @@ pub fn generate_stmt(stmt: &SorobanStmt) -> TokenStream {
             quote! { return; }
         }
         SorobanStmt::Return(Some(expr)) => {
-            let e = generate_expr(expr);
+            let e = try_mutator_value(expr).unwrap_or_else(|| generate_expr(expr));
             quote! { return #e; }
         }
         SorobanStmt::If {
@@ -2051,6 +2055,9 @@ fn ref_arg(e: &SorobanExpr) -> TokenStream {
 /// (aqua's pool info is a `Map<Symbol, Val>` of a `Symbol` and a `u32`), and
 /// the accumulator would take the first value's type instead.
 fn try_fresh_collection_chain(e: &SorobanExpr) -> Option<TokenStream> {
+    if let Some(toks) = try_fresh_map_chain(e) {
+        return Some(toks);
+    }
     let mut rev: Vec<(&str, &[SorobanExpr])> = Vec::new();
     let mut cur = e;
     loop {
@@ -2084,6 +2091,140 @@ fn try_fresh_collection_chain(e: &SorobanExpr) -> Option<TokenStream> {
     Some(quote! {
         {
             let mut #acc = #init;
+            #(#links)*
+            #acc
+        }
+    })
+}
+
+/// The `set` links of a chain rooted at a fresh `Map`, innermost first, or
+/// `None` when `e` is not such a chain.
+pub(super) fn fresh_map_set_chain(e: &SorobanExpr) -> Option<Vec<(&SorobanExpr, &SorobanExpr)>> {
+    let mut rev = Vec::new();
+    let mut cur = e;
+    loop {
+        match cur {
+            SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            } if method == "set" && args.len() == 2 => {
+                rev.push((&args[0], &args[1]));
+                cur = object;
+            }
+            SorobanExpr::CollectionNew(name) if name == "Map" && !rev.is_empty() => {
+                rev.reverse();
+                return Some(rev);
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// A chain of `map_put`s on a fresh `Map` (issue #66): the host fn returns
+/// the new map, the SDK's `Map::set(&mut self, ..)` returns `()`, so
+/// `Map::new(&env).set(a, x).set(b, y)` is E0599. Rendered as the SDK
+/// wrapper's accumulator. The values go in as `Val`: the host stores every
+/// value as a `Val`, so the map is the same, and a map built of values of
+/// different types (aqua's pool info: a `Symbol` and a `u32`) still
+/// type-checks:
+///
+/// ```text
+/// { let mut map_acc: Map<_, Val> = Map::new(&env); map_acc.set(a, x.into_val()); …; map_acc }
+/// ```
+fn try_fresh_map_chain(e: &SorobanExpr) -> Option<TokenStream> {
+    let links = fresh_map_set_chain(e)?;
+    let rendered: Vec<(TokenStream, TokenStream)> = links
+        .iter()
+        .map(|(k, v)| {
+            let v = if is_never_rooted(v) {
+                generate_expr(v)
+            } else {
+                generate_val_elem(v)
+            };
+            (generate_expr(k), v)
+        })
+        .collect();
+    let parts: Vec<&TokenStream> = rendered.iter().flat_map(|(k, v)| [k, v]).collect();
+    let acc = fresh_acc_ident("map_acc", &parts);
+    let sets = rendered.iter().map(|(k, v)| quote! { #acc.set(#k, #v); });
+    Some(quote! {
+        {
+            let mut #acc: Map<_, Val> = Map::new(&env);
+            #(#sets)*
+            #acc
+        }
+    })
+}
+
+/// Is `e` a call of an SDK collection mutator (`set`, `push_back`,
+/// `push_front`, `insert`)? The SDK's versions take `&mut self` and return
+/// `()`; the host fns the lifter read them from return the modified copy.
+fn is_collection_mutator(e: &SorobanExpr) -> bool {
+    matches!(
+        e,
+        SorobanExpr::MethodCall { object, method, args }
+            if !is_never_rooted(object)
+                && match method.as_str() {
+                    "set" | "insert" => args.len() == 2,
+                    "push_back" | "push_front" => args.len() == 1,
+                    _ => false,
+                }
+    )
+}
+
+/// The VALUE of a collection mutator call bound by a `let`, an assignment
+/// or a return: the host's modified copy of the collection, which the
+/// original keeps unchanged (issue #66). The walk binds it to its own name
+/// only where the bytecode stored the host's result in another local than
+/// the collection's. The SDK's mutators return `()`, so the call cannot render as
+/// is (E0599); the exact rendering is a mutated clone:
+///
+/// ```text
+/// { let mut acc = map.clone(); acc.set(k, v); acc }
+/// ```
+///
+/// A chain on a fresh collection is [`try_fresh_collection_chain`]'s.
+fn try_mutator_value(e: &SorobanExpr) -> Option<TokenStream> {
+    if !is_collection_mutator(e) {
+        return None;
+    }
+    if let Some(toks) = try_fresh_collection_chain(e) {
+        return Some(toks);
+    }
+    let mut rev: Vec<(&str, &[SorobanExpr])> = Vec::new();
+    let mut cur = e;
+    while is_collection_mutator(cur) {
+        let SorobanExpr::MethodCall {
+            object,
+            method,
+            args,
+        } = cur
+        else {
+            unreachable!()
+        };
+        rev.push((method.as_str(), args.as_slice()));
+        cur = object;
+    }
+    if matches!(cur, SorobanExpr::CollectionNew(_)) {
+        return None;
+    }
+    let init = receiver(cur);
+    let rendered: Vec<(proc_macro2::Ident, Vec<TokenStream>)> = rev
+        .iter()
+        .rev()
+        .map(|(m, args)| (safe_ident(m), args.iter().map(generate_expr).collect()))
+        .collect();
+    let parts: Vec<&TokenStream> = std::iter::once(&init)
+        .chain(rendered.iter().flat_map(|(_, a)| a.iter()))
+        .collect();
+    let acc = fresh_acc_ident("acc", &parts);
+    let links = rendered
+        .iter()
+        .map(|(m, args)| quote! { #acc.#m(#(#args),*); });
+    Some(quote! {
+        {
+            let mut #acc = #init.clone();
             #(#links)*
             #acc
         }
@@ -3482,8 +3623,9 @@ mod generate_expr_tests {
     }
 
     /// A functional push chain on a fresh `Vec` is a block with a mutable
-    /// accumulator (the SDK's `push_*` return `()`); on a local, and a `Map`
-    /// chain, it is left as it was (issue #73).
+    /// accumulator (the SDK's `push_*` return `()`); on a local it is left
+    /// as it was (issue #73). A `Map` chain is a `Map<_, Val>` accumulator
+    /// (issue #66).
     #[test]
     fn fresh_vec_push_chain_renders_as_an_accumulator() {
         let push = |object, method: &str, x: &str| SorobanExpr::MethodCall {
@@ -3533,7 +3675,49 @@ mod generate_expr_tests {
         };
         assert_eq!(
             collapse(&s(generate_expr(&map))),
-            "Map :: new (& env) . set (k , x)"
+            "{ let mut map_acc : Map < _ , Val > = Map :: new (& env) ; map_acc . set (k , IntoVal :: < _ , Val > :: into_val (& (x) , & env)) ; map_acc }"
+        );
+    }
+
+    /// The value of a `set` on a local, bound by a `let`, is the host's
+    /// modified copy: a mutated clone, the local unchanged. A discarded
+    /// `set` on a local, and a method on such a value, stay as they were:
+    /// whether the code changed the local in place is not decided there
+    /// (issue #66).
+    #[test]
+    fn a_bound_collection_mutator_is_a_mutated_clone() {
+        let set = |object| SorobanExpr::MethodCall {
+            object: boxed(object),
+            method: "set".into(),
+            args: vec![
+                SorobanExpr::Param("k".into()),
+                SorobanExpr::Param("x".into()),
+            ],
+        };
+        let bound = SorobanStmt::Let {
+            name: "m2".into(),
+            mutable: false,
+            value: set(SorobanExpr::NamedLocal("m".into())),
+        };
+        assert_eq!(
+            collapse(&s(generate_stmt(&bound))),
+            "let m2 = { let mut acc = m . clone () ; acc . set (k , x) ; acc } ;"
+        );
+        let returned = SorobanStmt::Return(Some(set(set(SorobanExpr::Param("m".into())))));
+        assert_eq!(
+            collapse(&s(generate_stmt(&returned))),
+            "return { let mut acc = m . clone () ; acc . set (k , x) ; acc . set (k , x) ; acc } ;"
+        );
+        let discarded = SorobanStmt::Expr(set(SorobanExpr::NamedLocal("m".into())));
+        assert_eq!(collapse(&s(generate_stmt(&discarded))), "m . set (k , x) ;");
+        let read = SorobanExpr::MethodCall {
+            object: boxed(set(SorobanExpr::NamedLocal("m".into()))),
+            method: "len".into(),
+            args: vec![],
+        };
+        assert_eq!(
+            collapse(&s(generate_expr(&read))),
+            "m . set (k , x) . len ()"
         );
     }
 

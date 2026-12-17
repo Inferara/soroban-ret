@@ -935,7 +935,12 @@ use std::process::Command;
 /// (E0599). aqua-amm −3.
 /// Merged with main at 175 (#213): 172 (aqua-amm −3).
 /// Merged with main at 171 (#214): 168 (aqua-amm −3).
-const ERROR_CEILING: u32 = 168;
+/// 171 → 166 (issue #66): a map built from scratch is the SDK's `Map<_, Val>`
+/// accumulator, and a `set` bound to its own name a mutated clone, not a
+/// `.set(..)` chain on the `()` the SDK's `Map::set` returns (E0599).
+/// aqua-rewards −5.
+/// Merged with main at 168 (#215): 163 (aqua-rewards −5).
+const ERROR_CEILING: u32 = 163;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

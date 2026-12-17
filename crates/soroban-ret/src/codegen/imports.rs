@@ -464,6 +464,14 @@ fn scan_expr(expr: &SorobanExpr, needs: &mut ImportNeeds) {
             if method == "to_xdr" {
                 needs.to_xdr = true;
             }
+            // A `set` chain on a fresh `Map` renders its values via
+            // `IntoVal::<_, Val>::into_val(..)` into a `Map<_, Val>` (see
+            // `functions::try_fresh_map_chain`).
+            if super::functions::fresh_map_set_chain(expr).is_some() {
+                needs.map_type = true;
+                needs.into_val = true;
+                needs.val = true;
+            }
             scan_expr(object, needs);
             for a in args {
                 scan_expr(a, needs);
