@@ -930,7 +930,12 @@ use std::process::Command;
 /// Merged with main at 196 (#210): 192 (soroban-domains −4).
 /// Merged with main at 180 (#212): 176 (soroban-domains −4).
 /// Merged with main at 175 (#213): 171 (soroban-domains −4).
-const ERROR_CEILING: u32 = 171;
+/// 180 → 177 (issue #66): `create_contract_with_constructor` is the SDK's
+/// `env.deployer().with_address(..).deploy_v2(..)`, not a `Ledger` method
+/// (E0599). aqua-amm −3.
+/// Merged with main at 175 (#213): 172 (aqua-amm −3).
+/// Merged with main at 171 (#214): 168 (aqua-amm −3).
+const ERROR_CEILING: u32 = 168;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
