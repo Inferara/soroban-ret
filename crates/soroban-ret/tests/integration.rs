@@ -6102,6 +6102,44 @@ fn a_decoded_enum_key_argument_is_the_key() {
     );
 }
 
+/// A flag set `1` and perhaps overwritten by a lost value is tested against
+/// zero, as the bytecode tests it: `if var_N` on an integer is an E0308
+/// (soroban-domains' record and offer checks, issue #66).
+#[test]
+fn an_integer_flag_written_a_hole_is_tested_against_zero() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/soroban-domains-CATRNPHY.wasm"
+    ))
+    .expect("soroban-domains should decompile");
+    let mut flags = 0;
+    for line in src.lines() {
+        if let Some(name) = line
+            .trim()
+            .strip_prefix("let mut ")
+            .and_then(|r| r.strip_suffix(" = 1;"))
+            .filter(|n| n.starts_with("var_"))
+        {
+            flags += 1;
+            assert!(
+                !src.contains(&format!("if {name} {{")),
+                "bare integer flag {name}"
+            );
+            // The check is still there, as a test against zero.
+            assert!(
+                src.contains(&format!("if {name} != 0 {{\n")),
+                "flag {name} lost its test"
+            );
+        }
+    }
+    assert!(flags >= 3, "{src}");
+    // `set_record`'s flag is a select: `let var_N = if .. { todo!() } else { 1 };`.
+    assert_in_fn(
+        &src,
+        "pub fn set_record",
+        &["} else {\n                1\n            };", " != 0 {"],
+    );
+}
+
 /// A match on a lost value is a hole condition, not a compare of the hole
 /// with the arm's guessed constant: aqua's role checks rendered
 /// `if todo!() == DataKey::TokenA` (issue #66).
