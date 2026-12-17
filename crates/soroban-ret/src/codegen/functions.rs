@@ -1063,6 +1063,14 @@ fn generate_expr_base(expr: &SorobanExpr) -> TokenStream {
             };
             let coll_ident = safe_ident(coll);
             let ty: syn::Type = syn::parse_str(target_type).expect("checked by guard");
+            // The collection's whole type (`Map<Val, Val>`): every param pinned.
+            if let syn::Type::Path(tp) = &ty
+                && let Some(last) = tp.path.segments.last()
+                && last.ident == coll.as_str()
+                && let syn::PathArguments::AngleBracketed(generics) = &last.arguments
+            {
+                return quote! { #coll_ident::#generics::new(&env) };
+            }
             if coll == "Map" {
                 quote! { #coll_ident::<_, #ty>::new(&env) }
             } else {
@@ -3131,6 +3139,15 @@ mod generate_expr_tests {
         };
         let out = collapse(&s(generate_expr(&v)));
         assert!(out.contains("Vec :: < Val > :: new"), "got: {out}");
+        // The whole type pins every param (issue #66).
+        let full = SorobanExpr::CastAs {
+            value: boxed(SorobanExpr::CollectionNew("Map".into())),
+            target_type: "Map<Val, Val>".into(),
+        };
+        assert_eq!(
+            collapse(&s(generate_expr(&full))),
+            "Map :: < Val , Val > :: new (& env)"
+        );
     }
 
     #[test]

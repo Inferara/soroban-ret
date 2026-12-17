@@ -940,7 +940,11 @@ use std::process::Command;
 /// `.set(..)` chain on the `()` the SDK's `Map::set` returns (E0599).
 /// aqua-rewards −5.
 /// Merged with main at 168 (#215): 163 (aqua-rewards −5).
-const ERROR_CEILING: u32 = 163;
+/// 163 → 146 (issue #66): a collection no use types (an unused
+/// `Map::new`, a defaulting read only `.values()`-ed) is pinned to
+/// `Map<Val, Val>` / `Vec<Val>` (E0283). aqua-rewards −9, blend pools −4
+/// each.
+const ERROR_CEILING: u32 = 146;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
