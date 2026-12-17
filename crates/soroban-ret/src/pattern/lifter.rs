@@ -3582,9 +3582,10 @@ impl<'a> LiftContext<'a> {
         if !out_base.is_static() || !it_base.is_static() {
             return None;
         }
-        let next = proto_summarize(self.wasm_module, target)
-            .as_deref()
-            .and_then(classify_vec_iter_next)?;
+        PROTO_GE_U.with(|c| c.set(true));
+        let summary = proto_summarize(self.wasm_module, target);
+        PROTO_GE_U.with(|c| c.set(false));
+        let next = summary.as_deref().and_then(classify_vec_iter_next)?;
         let (vec, idx) = {
             let slots = self.frame_slots.borrow();
             (
@@ -3657,6 +3658,7 @@ impl<'a> LiftContext<'a> {
         drop(slots);
         self.note_slot_written((*out_id, out_base.base));
         self.note_slot_written((*out_id, out_base.base + 8));
+        LOWERED_ENUM_PARAMS.with(|c| c.borrow_mut().insert(name.clone()));
         LOWERED_ENUM_ITER.with(|c| {
             *c.borrow_mut() = Some(LoweredEnumIter {
                 next_func: target,
@@ -11718,8 +11720,19 @@ impl<'a> LiftContext<'a> {
                     // The `#[contractimpl]` wrapper's decode of a
                     // `contracttype` enum argument (issue #73): no `match`,
                     // the decoded parts are the argument's own.
-                    if self.try_absorb_enum_param_decode(body) {
-                        i += 1;
+                    // A block whose `i64` value is the discriminant hands it
+                    // to the `local.set` right after it.
+                    let value_to = match (block_type, blocks.get(i + 1)) {
+                        (
+                            crate::wasm::ir::BlockType::Value(crate::wasm::ir::WasmType::I64),
+                            Some(StructuredBlock::Instruction(
+                                crate::wasm::ir::WasmInstr::LocalSet(l),
+                            )),
+                        ) => Some(*l),
+                        _ => None,
+                    };
+                    if self.try_absorb_enum_param_decode(body, value_to) {
+                        i += if value_to.is_some() { 2 } else { 1 };
                         continue;
                     }
                     // Try to recognize br_table match pattern first
@@ -14879,6 +14892,7 @@ impl<'a> LiftContext<'a> {
     fn try_absorb_enum_param_decode(
         &mut self,
         body: &[super::structurize::StructuredBlock],
+        value_to: Option<u32>,
     ) -> bool {
         use super::structurize::StructuredBlock;
         use crate::wasm::ir::WasmInstr as WI;
@@ -14922,8 +14936,16 @@ impl<'a> LiftContext<'a> {
         let mut helper_cases: Option<(Vec<String>, SorobanExpr)> = None;
         for b in &current[..pos] {
             if let StructuredBlock::Instruction(WI::Call(f)) = b
-                && let Some((ptr, count)) = symbol_index_forwarder(self.wasm_module, *f)
-                && let Some(arg) = pre.stack.last()
+                && let Some((table, count)) = symbol_index_forwarder(self.wasm_module, *f)
+                && let Some((ptr, arg)) = match table {
+                    CaseTable::At(ptr) => pre.stack.last().map(|a| (ptr, a)),
+                    // `(sym, ptr)`: the table is the caller's constant.
+                    CaseTable::Arg => match pre.stack.len().checked_sub(2).map(|k| &pre.stack[k..])
+                    {
+                        Some([a, StackVal::I32(p)]) => Some((*p as u32, a)),
+                        _ => None,
+                    },
+                }
                 && let Some(names) = self
                     .wasm_module
                     .data_sections
@@ -14967,7 +14989,43 @@ impl<'a> LiftContext<'a> {
         if !param_is_union {
             return false;
         }
-        // The case bodies: no effect, and the two locals.
+        // The case bodies: no effect, and the two locals. Or, in a block
+        // with an `i64` result, the discriminant is that result: each case
+        // body is straight-line code that ends `i64.const k` and leaves the
+        // block (soroban-domains' `burn_offer`), with no other branch to it.
+        let disc_is_value = value_to.is_some()
+            && tails.iter().enumerate().all(|(k, tail)| {
+                let Some(instrs) = tail
+                    .iter()
+                    .map(|b| match b {
+                        StructuredBlock::Instruction(i) => Some(i),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<&WI>>>()
+                else {
+                    return false;
+                };
+                // The value block, from inside case `k`'s tail.
+                let exit = (n - 1 - k) as u32;
+                let body_end = match instrs.as_slice() {
+                    [.., WI::I64Const(c), WI::Br(t)] if *c == k as i64 && *t == exit => {
+                        instrs.len() - 2
+                    }
+                    [.., WI::I64Const(c)] if *c == k as i64 && k == n - 1 => instrs.len() - 1,
+                    _ => return false,
+                };
+                !instrs[..body_end].iter().any(|i| match i {
+                    WI::Br(t) | WI::BrIf(t) => *t <= exit,
+                    WI::BrTable { .. } => true,
+                    _ => false,
+                })
+            });
+        // A block whose value a `local.set` takes, and the value is not the
+        // discriminant: absorbing it would leave that local unwritten (PR
+        // #213 review).
+        if value_to.is_some() && !disc_is_value {
+            return false;
+        }
         let mut disc_local: Option<u32> = None;
         let mut payload_local: Option<u32> = None;
         for (k, tail) in tails.iter().enumerate() {
@@ -15007,6 +15065,15 @@ impl<'a> LiftContext<'a> {
                 .filter(|(l, c)| c.is_none() && !d.contains(l))
                 .map(|(l, _)| *l)
                 .collect();
+            if disc_is_value {
+                let [v] = v.as_slice() else {
+                    return false;
+                };
+                if payload_local.replace(*v).is_some_and(|x| x != *v) {
+                    return false;
+                }
+                continue;
+            }
             let ([d], [v]) = (d.as_slice(), v.as_slice()) else {
                 return false;
             };
@@ -15016,6 +15083,8 @@ impl<'a> LiftContext<'a> {
                 return false;
             }
         }
+        // The block's value goes to `value_to`.
+        let disc_local = if disc_is_value { value_to } else { disc_local };
         let (Some(d), Some(v)) = (disc_local, payload_local) else {
             return false;
         };
@@ -15049,8 +15118,11 @@ impl<'a> LiftContext<'a> {
                 args: Vec::new(),
             }))
         };
-        if (d as usize) >= self.locals.len() || (v as usize) >= self.locals.len() {
+        if (d as usize) >= self.locals.len() || (v as usize) >= self.locals.len() || d == v {
             return false;
+        }
+        if disc_is_value {
+            cov_mark::hit!(enum_param_disc_is_block_value);
         }
         self.locals[d as usize] = mark(ENUM_DISC_MARK);
         self.locals[v as usize] = mark(ENUM_PAYLOAD_MARK);
@@ -17752,7 +17824,9 @@ fn lift_function_body_parts(
     return_type: &Option<ScSpecTypeDef>,
 ) -> LiftBodyResult {
     ENUM_ARG_DECODE.with(|c| c.set(true));
-    let lifted = lift_function_body_once(wasm_module, registry, func_index, params, return_type);
+    let mut lifted =
+        lift_function_body_once(wasm_module, registry, func_index, params, return_type);
+    lifted.stmts = variant_tests_as_matches(std::mem::take(&mut lifted.stmts), registry);
     // A decoded enum argument's discriminant or payload read by the body
     // itself (a `match` on the argument): the lifter does not model the parts
     // apart from the argument, and the code around such a read is lifted
@@ -17762,6 +17836,19 @@ fn lift_function_body_parts(
         let dump = format!("{:?}", lifted.stmts);
         dump.contains(ENUM_DISC_MARK) || dump.contains(ENUM_PAYLOAD_MARK)
     };
+    // The first `next` of an enum argument's decode lowered, and the decode
+    // then not absorbed: the rest of the decode was walked from a half-
+    // lowered iterator (its later `next`s read elements the walk no longer
+    // knows). Lift it as before.
+    let lowered_unabsorbed = LOWERED_ENUM_PARAMS.with(|c| {
+        c.borrow()
+            .iter()
+            .any(|p| absorbed_enum_arg_union(p).is_none())
+    });
+    if lowered_unabsorbed {
+        cov_mark::hit!(enum_arg_iter_lowered_unabsorbed_relifted);
+    }
+    let reads_parts = reads_parts || lowered_unabsorbed;
     if !reads_parts {
         return lifted;
     }
@@ -17770,6 +17857,131 @@ fn lift_function_body_parts(
     let plain = lift_function_body_once(wasm_module, registry, func_index, params, return_type);
     ENUM_ARG_DECODE.with(|c| c.set(true));
     plain
+}
+
+/// `if <p's discriminant> == k { a } else { b }`, `p` a decoded enum
+/// argument (see `try_absorb_enum_param_decode`), is `match p { V_k(..) => a,
+/// _ => b }`: the discriminant is the index of `p`'s variant. (`!=` swaps the
+/// arms.) soroban-domains' offer getter decodes a `BuyOffer` record for a
+/// `BuyOffer` key, a `SaleOffer` one otherwise (issue #66).
+fn variant_tests_as_matches(stmts: Vec<SorobanStmt>, registry: &TypeRegistry) -> Vec<SorobanStmt> {
+    let go = |b: Vec<SorobanStmt>| variant_tests_as_matches(b, registry);
+    // `(param, k, is_eq)` of a test of a discriminant against a constant.
+    let test = |c: &SorobanExpr| -> Option<(String, i64, bool)> {
+        let (SorobanExpr::Eq(a, b) | SorobanExpr::Ne(a, b)) = c else {
+            return None;
+        };
+        let SorobanExpr::MethodCall {
+            object,
+            method,
+            args,
+        } = a.as_ref()
+        else {
+            return None;
+        };
+        let (SorobanExpr::Param(p), true) =
+            (object.as_ref(), method == ENUM_DISC_MARK && args.is_empty())
+        else {
+            return None;
+        };
+        let k = match b.as_ref() {
+            SorobanExpr::I32Literal(k) => i64::from(*k),
+            SorobanExpr::I64Literal(k) => *k,
+            _ => return None,
+        };
+        Some((p.clone(), k, matches!(c, SorobanExpr::Eq(..))))
+    };
+    stmts
+        .into_iter()
+        .map(|s| match s {
+            SorobanStmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => {
+                let pattern = test(&condition).and_then(|(p, k, eq)| {
+                    let union = absorbed_enum_arg_union(&p)?;
+                    let case = registry
+                        .unions
+                        .get(&union)?
+                        .cases
+                        .get(usize::try_from(k).ok()?)?;
+                    let (variant, bindings) = match case {
+                        stellar_xdr::ScSpecUdtUnionCaseV0::VoidV0(c) => {
+                            (c.name.to_utf8_string().ok()?, Vec::new())
+                        }
+                        stellar_xdr::ScSpecUdtUnionCaseV0::TupleV0(c) => (
+                            c.name.to_utf8_string().ok()?,
+                            vec!["_".to_string(); c.type_.len()],
+                        ),
+                    };
+                    Some((
+                        p,
+                        eq,
+                        MatchPattern::EnumVariant {
+                            type_name: union,
+                            variant,
+                            bindings,
+                        },
+                    ))
+                });
+                match pattern {
+                    Some((p, eq, pattern)) => {
+                        cov_mark::hit!(enum_arg_variant_test_matched);
+                        let (hit, miss) = if eq {
+                            (then_body, else_body)
+                        } else {
+                            (else_body, then_body)
+                        };
+                        SorobanStmt::Match {
+                            scrutinee: SorobanExpr::Param(p),
+                            arms: vec![
+                                MatchArm {
+                                    pattern,
+                                    body: go(hit),
+                                },
+                                MatchArm {
+                                    pattern: MatchPattern::Wildcard,
+                                    body: go(miss),
+                                },
+                            ],
+                        }
+                    }
+                    None => SorobanStmt::If {
+                        condition,
+                        then_body: go(then_body),
+                        else_body: go(else_body),
+                    },
+                }
+            }
+            SorobanStmt::Match { scrutinee, arms } => SorobanStmt::Match {
+                scrutinee,
+                arms: arms
+                    .into_iter()
+                    .map(|a| MatchArm {
+                        pattern: a.pattern,
+                        body: go(a.body),
+                    })
+                    .collect(),
+            },
+            SorobanStmt::Loop { body } => SorobanStmt::Loop { body: go(body) },
+            SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body,
+            } => SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body: go(body),
+            },
+            SorobanStmt::Block(b) => SorobanStmt::Block(go(b)),
+            other => other,
+        })
+        .collect()
 }
 
 fn lift_function_body_once(
@@ -17807,6 +18019,7 @@ fn lift_function_body_once(
     INT128_BINDINGS.with(|b| b.borrow_mut().clear());
     U64_LOOP_VARS.with(|b| b.borrow_mut().clear());
     LOWERED_ENUM_ITER.with(|c| *c.borrow_mut() = None);
+    LOWERED_ENUM_PARAMS.with(|c| c.borrow_mut().clear());
     ABSORBED_ENUM_ARGS.with(|m| m.borrow_mut().clear());
     FUNCTION_PARAMS.with(|m| *m.borrow_mut() = params.to_vec());
     STRUCT_OPTION_BINDINGS.with(|m| m.borrow_mut().clear());
@@ -22830,6 +23043,13 @@ thread_local! {
     /// function whose body reads the decoded parts other than through the
     /// proven re-encode (see [`lift_function_body`]).
     static ENUM_ARG_DECODE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// Summaries model `a >=u b` on two symbols (as `!(a <u b)`). Only for
+    /// the first `next` of an enum argument's decode
+    /// (`try_lower_iter_next_call`), whose lowering the decode's absorption
+    /// checks, or the function is lifted again without it. The other
+    /// consumers of a summarized `next` were proven on the `<u` build and
+    /// keep it (soroban-domains' SDK tests exhaustion with `>=u`).
+    static PROTO_GE_U: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The `var_N` bindings [`LiftContext::try_lower_option_getter_out`]
     /// made in the function being lifted (read by
     /// [`fold_checked_option_reads`]); reset per function.
@@ -22859,6 +23079,11 @@ thread_local! {
     /// [`LiftContext::try_lower_iter_next_call`] lowered last in the function
     /// being lifted; reset per function.
     static LOWERED_ENUM_ITER: RefCell<Option<LoweredEnumIter>> = const { RefCell::new(None) };
+    /// Every enum argument whose decode's first `next` was lowered in this
+    /// lift ([`LOWERED_ENUM_ITER`] keeps only the last): each must be
+    /// absorbed, or the function is lifted again without the lowering (PR
+    /// #213 review).
+    static LOWERED_ENUM_PARAMS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     /// The enum arguments whose decode
     /// [`LiftContext::try_absorb_enum_param_decode`] absorbed in the function
     /// being lifted: parameter name → union name. Read where the marks are
@@ -23916,7 +24141,21 @@ fn classify_vec_iter_next(paths: &[ProtoPath]) -> Option<VecIterNext> {
     };
     let (mut none, mut overflow, mut some) = (None, false, None);
     for p in paths {
-        match p.decisions.as_slice() {
+        // A branch on `!(idx <u len)` is the branch on `idx <u len`, the
+        // other way.
+        let decisions: Vec<(u32, bool)> = p
+            .decisions
+            .iter()
+            .map(|&(n, take)| match p.nodes.get(n as usize) {
+                Some(ProtoNode::Eqz(m))
+                    if matches!(p.nodes.get(*m as usize), Some(ProtoNode::LtU(..))) =>
+                {
+                    (*m, !take)
+                }
+                _ => (n, take),
+            })
+            .collect();
+        match decisions.as_slice() {
             [(c, false)] => {
                 let (io, lo) = bound(p, *c)?;
                 if !p.effects.is_empty() || !matches!(p.end, Ok(None)) {
@@ -24363,6 +24602,16 @@ fn copies_arg_to_out8(module: &WasmModule, func_idx: u32) -> bool {
     for (j, ins) in body.iter().enumerate() {
         let width = match ins {
             WI::LocalSet(0 | 1) | WI::LocalTee(0 | 1) => return false,
+            // The `BytesN<N>` conversion's length check: `bytes_len` writes
+            // no guest memory (soroban-domains, issue #66).
+            WI::Call(f)
+                if module
+                    .imports
+                    .get_by_index(*f)
+                    .is_some_and(|hf| hf.module == HostModule::Buf && hf.name == "bytes_len") =>
+            {
+                continue;
+            }
             WI::Call(_) | WI::CallIndirect(_) | WI::Unknown(_) => return false,
             WI::I64Store(_) | WI::I64Store32(_) | WI::I32Store(_) => match ins {
                 WI::I64Store(_) => 8,
@@ -24415,26 +24664,59 @@ fn copies_arg_to_out8(module: &WasmModule, func_idx: u32) -> bool {
     copies == 1
 }
 
+/// Where a [`symbol_index_forwarder`] takes its case table from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CaseTable {
+    /// A constant in the helper itself.
+    At(u32),
+    /// The helper's second argument (`(sym, ptr)`): the caller's constant.
+    Arg,
+}
+
 /// `func_idx` only forwards its argument to `symbol_index_in_linear_memory`
-/// with a constant case table: `(sym) -> symbol_index(sym, U32Val(ptr),
-/// U32Val(count))`. Returns `(ptr, count)`.
-fn symbol_index_forwarder(module: &WasmModule, func_idx: u32) -> Option<(u32, u32)> {
+/// with a constant case count: `(sym) -> symbol_index(sym, U32Val(ptr),
+/// U32Val(count))`, the table `ptr` a constant of the helper, or `(sym, ptr)
+/// -> ..` taking it from the caller (soroban-domains). Returns the table and
+/// the count.
+fn symbol_index_forwarder(module: &WasmModule, func_idx: u32) -> Option<(CaseTable, u32)> {
     use crate::wasm::ir::WasmInstr as WI;
     let func = module.get_function(func_idx)?;
-    let &[
-        WI::LocalGet(0),
-        WI::I32Const(ptr),
-        WI::I64ExtendI32U,
-        WI::I64Const(32),
-        WI::I64Shl,
-        WI::I64Const(4),
-        WI::I64Or,
-        WI::I64Const(count),
-        WI::Call(imp),
-        WI::End,
-    ] = &func.body.iter().collect::<Vec<_>>()[..]
-    else {
-        return None;
+    let body = func.body.iter().collect::<Vec<_>>();
+    let (table, count, imp) = match body[..] {
+        [
+            WI::LocalGet(0),
+            WI::I32Const(ptr),
+            WI::I64ExtendI32U,
+            WI::I64Const(32),
+            WI::I64Shl,
+            WI::I64Const(4),
+            WI::I64Or,
+            WI::I64Const(count),
+            WI::Call(imp),
+            WI::End,
+        ] => (CaseTable::At(*ptr as u32), count, imp),
+        [
+            WI::LocalGet(0),
+            WI::LocalGet(1),
+            WI::I64ExtendI32U,
+            WI::I64Const(32),
+            WI::I64Shl,
+            WI::I64Const(4),
+            WI::I64Or,
+            WI::I64Const(count),
+            WI::Call(imp),
+            WI::End,
+        ] if module.get_func_type(func_idx).is_some_and(|ft| {
+            ft.params[..]
+                == [
+                    crate::wasm::ir::WasmType::I64,
+                    crate::wasm::ir::WasmType::I32,
+                ]
+        }) =>
+        {
+            (CaseTable::Arg, count, imp)
+        }
+        _ => return None,
     };
     let hf = module.imports.get_by_index(*imp)?;
     if hf.module != HostModule::Buf || hf.name != "symbol_index_in_linear_memory" {
@@ -24443,7 +24725,7 @@ fn symbol_index_forwarder(module: &WasmModule, func_idx: u32) -> Option<(u32, u3
     if *count & 0xff != 4 {
         return None;
     }
-    Some((*ptr as u32, (*count >> 32) as u32))
+    Some((table, (*count >> 32) as u32))
 }
 
 /// A helper PROVEN to be an `Option` storage getter writing through an
@@ -26037,6 +26319,23 @@ impl DkEval<'_> {
             };
             stack.pop();
             return Some(self.proto_node(node).map(|v| stack.push(v)));
+        }
+        // `a >=u b` is `!(a <u b)`: the SDK's iterator `next` tests
+        // exhaustion either way round (soroban-domains', issue #66).
+        if n >= 2
+            && let (WI::I32GeU, true, DkVal::Sym(a), DkVal::Sym(b)) = (
+                ins,
+                PROTO_GE_U.with(|c| c.get()),
+                &stack[n - 2],
+                &stack[n - 1],
+            )
+        {
+            let (a, b) = (*a, *b);
+            stack.truncate(n - 2);
+            let Some(DkVal::Sym(lt)) = self.proto_node(ProtoNode::LtU(a, b)) else {
+                return Some(None);
+            };
+            return Some(self.proto_node(ProtoNode::Eqz(lt)).map(|v| stack.push(v)));
         }
         if !binary || n < 2 {
             return None;
@@ -53488,6 +53787,40 @@ mod tests {
             "../../../../benchmark-data/mainnet/aqua-amm-CBQDHNBF.wasm"
         ))
         .expect("module parses")
+    }
+
+    /// soroban-domains' SDK build of an enum argument's decode (issue #66):
+    /// its variant-index helper takes the case table from the caller, its
+    /// `BytesN<32>` check calls `bytes_len` and stores the element itself,
+    /// and its iterator `next` tests exhaustion with `>=u` (modeled only for
+    /// the decode's own lowering).
+    #[test]
+    fn soroban_domains_enum_argument_decode_helpers_are_known() {
+        let m = WasmModule::parse(include_bytes!(
+            "../../../../benchmark-data/mainnet/soroban-domains-CATRNPHY.wasm"
+        ))
+        .expect("module parses");
+        assert_eq!(symbol_index_forwarder(&m, 41), Some((CaseTable::Arg, 2)));
+        assert!(copies_arg_to_out8(&m, 43));
+        let next = || {
+            proto_summarize(&m, 39)
+                .as_deref()
+                .and_then(classify_vec_iter_next)
+        };
+        assert_eq!(next(), None);
+        PROTO_GE_U.with(|c| c.set(true));
+        let got = next();
+        PROTO_GE_U.with(|c| c.set(false));
+        assert_eq!(
+            got,
+            Some(VecIterNext {
+                vec_off: 0,
+                idx_off: 8,
+                len_off: 12,
+                none_disc: 2,
+                conv_tag: None,
+            })
+        );
     }
 
     fn lightecho() -> (WasmModule, TypeRegistry) {
