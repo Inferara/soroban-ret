@@ -944,7 +944,11 @@ use std::process::Command;
 /// `Map::new`, a defaulting read only `.values()`-ed) is pinned to
 /// `Map<Val, Val>` / `Vec<Val>` (E0283). aqua-rewards −9, blend pools −4
 /// each.
-const ERROR_CEILING: u32 = 146;
+/// 146 → 139 (issue #66): `p.get(i)` of a parameter (or a parameter's
+/// field) of a contract union or struct type is the SDK decoding its vec
+/// encoding, a hole like the same fragment of a typed read (E0599).
+/// soroban-domains −5 (`key: RecordKeys`), each reflector −1 (`Asset`).
+const ERROR_CEILING: u32 = 139;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
