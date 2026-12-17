@@ -6118,6 +6118,27 @@ fn an_integer_flag_written_a_hole_is_tested_against_zero() {
     );
 }
 
+/// A match on a lost value is a hole condition, not a compare of the hole
+/// with the arm's guessed constant: aqua's role checks rendered
+/// `if todo!() == DataKey::TokenA` (issue #66).
+#[test]
+fn a_match_on_a_lost_value_is_a_hole_condition() {
+    for wasm in [
+        &include_bytes!("../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm")[..],
+        &include_bytes!("../../../benchmark-data/mainnet/aqua-amm-CBQDHNBF.wasm")[..],
+    ] {
+        let src = decompile(wasm).expect("aqua should decompile");
+        assert!(
+            !src.contains("todo!(\"unknown value\") == DataKey::"),
+            "{src}"
+        );
+        assert!(
+            !src.contains("todo!(\"unknown value\") == LiquidityPoolType::"),
+            "{src}"
+        );
+    }
+}
+
 /// A local whose binding was lost is not bound to the statement before
 /// its first use when that statement returns `()`: comet's
 /// `swap_exact_amount_in` read its i256 product as `extend_ttl(..)`'s
