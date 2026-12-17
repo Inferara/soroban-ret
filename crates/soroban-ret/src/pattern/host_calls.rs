@@ -163,6 +163,22 @@ fn lift_ledger_call(name: &str, mut args: Vec<SorobanExpr>) -> SorobanExpr {
                 args: vec![wasm_hash],
             }
         }
+        // `create_contract_with_constructor(deployer, wasm_hash, salt, args)`
+        // is what `DeployerWithAddress::deploy_v2(wasm_hash, args)` calls
+        // (soroban-sdk `deploy.rs`). As a raw call it rendered
+        // `env.ledger().create_contract_with_constructor(..)`, which has no
+        // such method (E0599, issue #66).
+        "create_contract_with_constructor" if args.len() == 4 => {
+            let constructor_args = args.pop().unwrap_or(SorobanExpr::Void);
+            let salt = args.pop().unwrap_or(SorobanExpr::Void);
+            let wasm_hash = args.pop().unwrap_or(SorobanExpr::Void);
+            let deployer = args.pop().unwrap_or(SorobanExpr::Void);
+            SorobanExpr::MethodCall {
+                object: Box::new(deployer_with_address(deployer, salt)),
+                method: "deploy_v2".to_string(),
+                args: vec![wasm_hash, constructor_args],
+            }
+        }
         _ => SorobanExpr::RawHostCall {
             module: "Ledger".to_string(),
             function: name.to_string(),
@@ -1152,6 +1168,24 @@ mod tests {
             } => {
                 assert_eq!(method, "deploy");
                 assert!(matches!(args.as_slice(), [SorobanExpr::Param(h)] if h == "hash"));
+                with_address(&object);
+            }
+            other => panic!("{other:?}"),
+        }
+        match lift_host_call(
+            &hf(HostModule::Ledger, "create_contract_with_constructor"),
+            vec![p("factory"), p("hash"), p("salt"), p("ctor_args")],
+        ) {
+            SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            } => {
+                assert_eq!(method, "deploy_v2");
+                assert!(matches!(
+                    args.as_slice(),
+                    [SorobanExpr::Param(h), SorobanExpr::Param(a)] if h == "hash" && a == "ctor_args"
+                ));
                 with_address(&object);
             }
             other => panic!("{other:?}"),
