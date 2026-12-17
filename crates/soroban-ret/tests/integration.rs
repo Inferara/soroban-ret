@@ -6455,3 +6455,28 @@ fn a_constructor_deploy_is_deploy_v2() {
         "{src}"
     );
 }
+
+/// A collection no use types is pinned to `Val`s: aqua's
+/// `reward_gauges_map`, read with an empty default and only `.values()`-ed,
+/// and the blend pools' unused `let map = Map::new(&env)` left both params
+/// to an inference nothing feeds (E0283, issue #66).
+#[test]
+fn a_collection_nothing_types_is_a_val_collection() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm"
+    ))
+    .expect("aqua-rewards should decompile");
+    // The eight reads only `.values()`-ed; one whose `contains_key` fixes
+    // the key type stays to inference.
+    let read = ".get::<_, Map<Val, Val>>(&vec![&env, Symbol::new(&env, \"RewardGaugesMap\")])";
+    assert_eq!(src.matches(read).count(), 8, "{src}");
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/blend-fixed-pool-CAJJZSGM.wasm"
+    ))
+    .expect("blend pool should decompile");
+    assert_eq!(
+        src.matches(" = Map::<Val, Val>::new(&env);").count(),
+        3,
+        "{src}"
+    );
+}

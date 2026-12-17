@@ -1018,9 +1018,171 @@ pub fn annotate_uninferable_collections(stmts: Vec<SorobanStmt>) -> Vec<SorobanS
     collect_value_pinning_names(&stmts, &mut value_pinned);
     // 1) Inline receivers — `Map::new(&env).keys()`, `Map::new(&env).contains_key(k)`.
     let stmts = map_exprs_in_stmts(stmts, &annotate_inline_collection);
-    // 2) Let-bound collections used only value-agnostically:
+    // 2) Let-bound collections no use types at all (issue #66): both
+    //    params pinned, `Map::<Val, Val>`.
+    let mut type_fixed = HashSet::new();
+    collect_type_fixing_names(&stmts, &mut type_fixed);
+    let stmts = annotate_type_free_lets(stmts, &type_fixed);
+    // 3) Let-bound collections used only value-agnostically:
     //    `let m = Map::new(&env); … m.contains_key(k)`.
     annotate_let_collections(stmts, &referenced, &value_pinned)
+}
+
+/// The full `Val` type of an empty collection, or of a storage read that
+/// defaults to one, whose key and value types nothing fixes: an unused
+/// `let m = Map::new(&env)`, or aqua's `let reward_gauges_map =
+/// get(&k).unwrap_or(Map::new(&env)); reward_gauges_map.values();` (E0282 /
+/// E0283, issue #66). Faithful: the host stores a map of `Val`s, and the
+/// SDK's conversion to any `Map<K, V>` / `Vec<T>` checks only that the
+/// object is a map / vector, so a read traps exactly where the original's
+/// did.
+fn type_free_collection_type(value: &SorobanExpr) -> Option<&'static str> {
+    let empty = |e: &SorobanExpr| match e {
+        SorobanExpr::CollectionNew(c) if c == "Map" => Some("Map<Val, Val>"),
+        SorobanExpr::CollectionNew(c) if c == "Vec" => Some("Vec<Val>"),
+        _ => None,
+    };
+    match value {
+        SorobanExpr::StorageGet {
+            on_missing: Some(miss),
+            ..
+        } => empty(miss),
+        other => empty(other),
+    }
+}
+
+/// Annotate each `let` of a [`type_free_collection_type`] value whose name
+/// is not in `type_fixed`.
+fn annotate_type_free_lets(
+    stmts: Vec<SorobanStmt>,
+    type_fixed: &HashSet<String>,
+) -> Vec<SorobanStmt> {
+    let rec = |body: Vec<SorobanStmt>| annotate_type_free_lets(body, type_fixed);
+    stmts
+        .into_iter()
+        .map(|stmt| match stmt {
+            SorobanStmt::Let {
+                name,
+                mutable,
+                value,
+            } if !type_fixed.contains(&name) && type_free_collection_type(&value).is_some() => {
+                cov_mark::hit!(type_free_collection_annotated);
+                let ty = type_free_collection_type(&value).expect("guarded");
+                SorobanStmt::Let {
+                    name,
+                    mutable,
+                    value: annotate_with(value, ty),
+                }
+            }
+            SorobanStmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => SorobanStmt::If {
+                condition,
+                then_body: rec(then_body),
+                else_body: rec(else_body),
+            },
+            SorobanStmt::Match { scrutinee, arms } => SorobanStmt::Match {
+                scrutinee,
+                arms: arms
+                    .into_iter()
+                    .map(|a| MatchArm {
+                        pattern: a.pattern,
+                        body: rec(a.body),
+                    })
+                    .collect(),
+            },
+            SorobanStmt::Loop { body } => SorobanStmt::Loop { body: rec(body) },
+            SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body,
+            } => SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body: rec(body),
+            },
+            SorobanStmt::Block(body) => SorobanStmt::Block(rec(body)),
+            other => other,
+        })
+        .collect()
+}
+
+/// Names a use of which can fix a collection's key or value type: every
+/// occurrence except as the receiver of `len()` / `is_empty()`, or of a
+/// `values()` / `keys()` statement whose result is thrown away; and every
+/// assignment target (the assigned value has a type of its own).
+fn collect_type_fixing_names(stmts: &[SorobanStmt], out: &mut HashSet<String>) {
+    for stmt in stmts {
+        match stmt {
+            SorobanStmt::Expr(SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            }) if matches!(method.as_str(), "values" | "keys")
+                && args.is_empty()
+                && var_name_of(object).is_some() => {}
+            SorobanStmt::Expr(e)
+            | SorobanStmt::Let { value: e, .. }
+            | SorobanStmt::Return(Some(e)) => visit_expr_type_fixing(e, out),
+            SorobanStmt::Assign { target, value } => {
+                out.insert(target.clone());
+                visit_expr_type_fixing(value, out);
+            }
+            SorobanStmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => {
+                visit_expr_type_fixing(condition, out);
+                collect_type_fixing_names(then_body, out);
+                collect_type_fixing_names(else_body, out);
+            }
+            SorobanStmt::Match { scrutinee, arms } => {
+                visit_expr_type_fixing(scrutinee, out);
+                for a in arms {
+                    collect_type_fixing_names(&a.body, out);
+                }
+            }
+            SorobanStmt::Loop { body } | SorobanStmt::Block(body) => {
+                collect_type_fixing_names(body, out)
+            }
+            SorobanStmt::For {
+                start, end, body, ..
+            } => {
+                visit_expr_type_fixing(start, out);
+                visit_expr_type_fixing(end, out);
+                collect_type_fixing_names(body, out);
+            }
+            SorobanStmt::Return(None)
+            | SorobanStmt::Comment(_)
+            | SorobanStmt::Break
+            | SorobanStmt::Continue => {}
+        }
+    }
+}
+
+fn visit_expr_type_fixing(expr: &SorobanExpr, out: &mut HashSet<String>) {
+    if let SorobanExpr::MethodCall {
+        object,
+        method,
+        args,
+    } = expr
+        && matches!(method.as_str(), "len" | "is_empty")
+        && args.is_empty()
+        && var_name_of(object).is_some()
+    {
+        return;
+    }
+    if let Some(n) = var_name_of(expr) {
+        out.insert(n);
+    }
+    for_each_subexpr(expr, &mut |child| visit_expr_type_fixing(child, out));
 }
 
 /// Wrap the receiver of `Map::new(&env).<agnostic>()` (and `Vec`) in
@@ -6091,24 +6253,76 @@ mod tests {
         );
     }
 
+    fn is_full_val_type(e: &SorobanExpr, ty: &str) -> bool {
+        matches!(e, SorobanExpr::CastAs { target_type, .. } if target_type == ty)
+    }
+
     #[test]
-    fn leaves_unused_let_map() {
-        // A never-referenced `let m = Map::new()` has both params unconstrained;
-        // pinning only `V` would not help, so leave it (out of scope, no-op).
+    fn annotates_unused_let_map_fully() {
+        // A never-referenced `let m = Map::new()` has both params unconstrained
+        // (E0283): both are pinned, `Map::<Val, Val>` (issue #66).
         let out = annotate_uninferable_collections(vec![SorobanStmt::Let {
             name: "m".into(),
             mutable: false,
             value: map_new(),
         }]);
         assert!(
+            matches!(&out[0], SorobanStmt::Let { value, .. } if is_full_val_type(value, "Map<Val, Val>")),
+            "unused let map must be fully Val-annotated: {out:?}"
+        );
+    }
+
+    #[test]
+    fn annotates_defaulting_map_read_used_only_by_discarded_values() {
+        // aqua's `let r = get(&k).unwrap_or(Map::new(&env)); r.values();`.
+        let read = SorobanExpr::StorageGet {
+            storage_type: StorageType::Instance,
+            key: Box::new(SorobanExpr::Param("k".into())),
+            unwrap: false,
+            on_missing: Some(Box::new(map_new())),
+        };
+        let let_r = SorobanStmt::Let {
+            name: "r".into(),
+            mutable: false,
+            value: read,
+        };
+        let values = SorobanStmt::Expr(method(SorobanExpr::Param("r".into()), "values", vec![]));
+        let out = annotate_uninferable_collections(vec![let_r.clone(), values.clone()]);
+        assert!(
+            matches!(&out[0], SorobanStmt::Let { value, .. } if is_full_val_type(value, "Map<Val, Val>")),
+            "{out:?}"
+        );
+        // Its `values()` read, or an assignment, can fix the types: left alone.
+        let bound = SorobanStmt::Let {
+            name: "vs".into(),
+            mutable: false,
+            value: method(SorobanExpr::Param("r".into()), "values", vec![]),
+        };
+        let out = annotate_uninferable_collections(vec![let_r.clone(), bound]);
+        assert!(
             matches!(
                 &out[0],
                 SorobanStmt::Let {
-                    value: SorobanExpr::CollectionNew(_),
+                    value: SorobanExpr::StorageGet { .. },
                     ..
                 }
             ),
-            "unused let map must stay un-annotated: {out:?}"
+            "{out:?}"
+        );
+        let assigned = SorobanStmt::Assign {
+            target: "r".into(),
+            value: SorobanExpr::Param("other".into()),
+        };
+        let out = annotate_uninferable_collections(vec![let_r, values, assigned]);
+        assert!(
+            matches!(
+                &out[0],
+                SorobanStmt::Let {
+                    value: SorobanExpr::StorageGet { .. },
+                    ..
+                }
+            ),
+            "{out:?}"
         );
     }
 
