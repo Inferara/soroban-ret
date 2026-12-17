@@ -925,7 +925,12 @@ use std::process::Command;
 /// argument is the key itself, not `OffersDataKeys::SaleOffer(key)` (E0308).
 /// Merged with main at 196 (#210): 191 (soroban-domains −5).
 /// Merged with main at 180 (#212): 175 (soroban-domains −5).
-const ERROR_CEILING: u32 = 175;
+/// 197 → 193 (issue #66): an integer flag written a hole is still tested
+/// against zero; soroban-domains rendered `if var_N` on an integer (E0308).
+/// Merged with main at 196 (#210): 192 (soroban-domains −4).
+/// Merged with main at 180 (#212): 176 (soroban-domains −4).
+/// Merged with main at 175 (#213): 171 (soroban-domains −4).
+const ERROR_CEILING: u32 = 171;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
