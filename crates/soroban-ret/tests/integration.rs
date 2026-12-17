@@ -6414,3 +6414,26 @@ fn a_getter_unwrap_traps_only_when_the_key_is_missing() {
         "an unconditional trap still follows the read:\n{body}"
     );
 }
+
+/// A map built from scratch and returned is the SDK's accumulator of
+/// `Val`s: aqua's `get_info` returned `Map::new(&env).set(..).set(..)`, a
+/// chain the SDK's `()`-returning `Map::set` cannot form (issue #66).
+#[test]
+fn a_fresh_map_chain_is_an_accumulator() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm"
+    ))
+    .expect("aqua-rewards should decompile");
+    assert_in_fn(
+        &src,
+        "pub fn get_info(env: Env) -> Map<Symbol, soroban_sdk::Val>",
+        &[
+            "let mut map_acc: Map<_, Val> = Map::new(&env);",
+            "IntoVal::<_, Val>::into_val(&fee_fraction, &env)",
+        ],
+    );
+    assert!(
+        !src.contains(".set(symbol_short!(\"fee\"), fee_fraction)"),
+        "{src}"
+    );
+}
