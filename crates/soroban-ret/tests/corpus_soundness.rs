@@ -909,7 +909,11 @@ use std::process::Command;
 /// deploy's `create_contract_with_constructor` render), blend-backstop and
 /// the two blend pools +1 each (event payloads of real parameters,
 /// `(to, amount)`, rendered as a `vec!` of mixed types).
-const ERROR_CEILING: u32 = 195;
+/// 195 → 196 (issue #66): fields of an empty collection's element are
+/// unknown. blend-backstop: its `Vec::new(&env).first().exp` read (E0609)
+/// is a hole, which unmasks the two errors rustc reported nowhere while it
+/// stood, of the `panic_with_error!(&env, todo!())` after it (+2, −1).
+const ERROR_CEILING: u32 = 196;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

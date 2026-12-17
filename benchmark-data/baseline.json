@@ -1,6 +1,6 @@
 {
   "corpus": "benchmark-data/mainnet",
-  "overall_restoration": 86.4,
+  "overall_restoration": 86.3,
   "contracts": [
     {
       "file": "aqua-amm-CBQDHNBF.wasm",
@@ -53,12 +53,12 @@
     {
       "file": "blend-backstop-CAQQR5SW.wasm",
       "entity": "Blend Backstop",
-      "restoration_pct": 88.3,
+      "restoration_pct": 88.2,
       "spec_functions": 17,
       "fn_clean": 3,
       "fn_partial": 13,
       "fn_logic_lost": 1,
-      "artifacts_total": 210,
+      "artifacts_total": 211,
       "wasm_size": 30772,
       "error": null
     },

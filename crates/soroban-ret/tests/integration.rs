@@ -6117,8 +6117,8 @@ fn a_struct_taken_by_position_has_no_known_fields() {
         "../../../benchmark-data/mainnet/blend-backstop-CAQQR5SW.wasm"
     ))
     .expect("backstop should decompile");
-    // (A one-word field's read, `Vec::new(&env).first().exp`, is older.)
-    assert!(!src.contains("Vec::new(&env).first().amount"), "{src}");
+    // Nor of any width: an element of a collection built empty is no value.
+    assert!(!src.contains("Vec::new(&env).first()."), "{src}");
     assert!(!src.contains("pop_back().last().amount"), "{src}");
 }
 

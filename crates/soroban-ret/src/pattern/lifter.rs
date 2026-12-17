@@ -8302,6 +8302,21 @@ impl<'a> LiftContext<'a> {
                                     SorobanExpr::Param(p) if self.params.iter().any(|fp| {
                                         fp.name == *p && !matches!(&fp.type_def, ScSpecTypeDef::Udt(_))
                                     }));
+                                    // An element of a collection the lift
+                                    // built empty, in place of one it lost,
+                                    // is no value: an empty collection has
+                                    // none (blend's backstop read
+                                    // `Vec::new(&env).first().exp`). Its
+                                    // fields are unknown.
+                                    let other_param = other_param || {
+                                        let empty = element_of_empty_collection(&struct_expr);
+                                        if empty {
+                                            cov_mark::hit!(
+                                                decode_wrapper_input_from_empty_collection
+                                            );
+                                        }
+                                        empty
+                                    };
                                     if other_param {
                                         cov_mark::hit!(decode_wrapper_input_is_another_param);
                                     }
@@ -38145,6 +38160,19 @@ fn branch_escapes(blocks: &[super::structurize::StructuredBlock], depth: u32) ->
 
 /// Does any branch inside `blocks` target `depth`, counted the way WASM counts
 /// it — every enclosing block, loop and `if` adds one level?
+/// Whether `e` is taken out of a collection built empty right there
+/// (`Vec::new(&env).first()`, `Map::new(&env).get(k)`): there is nothing to
+/// take, so it stands for a value the lift lost.
+fn element_of_empty_collection(e: &SorobanExpr) -> bool {
+    match e {
+        SorobanExpr::MethodCall { object, .. } => {
+            matches!(object.as_ref(), SorobanExpr::CollectionNew(_))
+                || element_of_empty_collection(object)
+        }
+        _ => false,
+    }
+}
+
 /// Whether a decoded struct is a value the lift read, not one it lost or
 /// made up: a parameter, a storage read, or a keyed lookup in one of those
 /// or in a binding. A struct taken off a collection by position
