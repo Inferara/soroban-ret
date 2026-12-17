@@ -905,7 +905,20 @@ use std::process::Command;
 /// 197 → 190: a lost local is not bound to a statement that returns `()`
 /// (issue #66). comet −7: `swap_exact_amount_in`'s i256 product, bound as
 /// `extend_ttl(..)` and sliced, is a hole.
-const ERROR_CEILING: u32 = 190;
+/// 197 → 195 (issue #66): a getter's decoded wide field is its value, and
+/// a void helper's guarded return is its trap. comet −7 (its record
+/// getters and gulp type, the swaps no longer end at the spot-price
+/// helper); honest unmasks of recovered code: aqua-amm +2 (the pool
+/// deploy's `create_contract_with_constructor` render), blend-backstop and
+/// the two blend pools +1 each (event payloads of real parameters,
+/// `(to, amount)`, rendered as a `vec!` of mixed types).
+/// 195 → 196 (issue #66): fields of an empty collection's element are
+/// unknown. blend-backstop: its `Vec::new(&env).first().exp` read (E0609)
+/// is a hole, which unmasks the two errors rustc reported nowhere while it
+/// stood, of the `panic_with_error!(&env, todo!())` after it (+2, −1).
+/// Merged with the change above (#209): 196. Its comet −7 are errors of
+/// the same swap code this one's comet −7 removed.
+const ERROR_CEILING: u32 = 196;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
