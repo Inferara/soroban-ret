@@ -6437,3 +6437,21 @@ fn a_fresh_map_chain_is_an_accumulator() {
         "{src}"
     );
 }
+
+/// A deploy with constructor arguments renders as the SDK's
+/// `deploy_v2`: aqua-amm's pool deploys rendered
+/// `env.ledger().create_contract_with_constructor(..)`, which the `Ledger`
+/// does not have (issue #66).
+#[test]
+fn a_constructor_deploy_is_deploy_v2() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/aqua-amm-CBQDHNBF.wasm"
+    ))
+    .expect("aqua-amm should decompile");
+    assert!(!src.contains("create_contract_with_constructor"), "{src}");
+    assert_eq!(src.matches(".deploy_v2(").count(), 3, "{src}");
+    assert!(
+        src.contains(".with_address(env.current_contract_address(), "),
+        "{src}"
+    );
+}
