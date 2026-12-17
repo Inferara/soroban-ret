@@ -1,6 +1,6 @@
 {
   "corpus": "benchmark-data/mainnet",
-  "overall_restoration": 86.4,
+  "overall_restoration": 86.3,
   "contracts": [
     {
       "file": "aqua-amm-CBQDHNBF.wasm",
@@ -41,11 +41,11 @@
     {
       "file": "band-protocol-CCQXWMZV.wasm",
       "entity": "Band Protocol",
-      "restoration_pct": 82.1,
+      "restoration_pct": 81.6,
       "spec_functions": 15,
       "fn_clean": 4,
-      "fn_partial": 10,
-      "fn_logic_lost": 1,
+      "fn_partial": 11,
+      "fn_logic_lost": 0,
       "artifacts_total": 193,
       "wasm_size": 13616,
       "error": null

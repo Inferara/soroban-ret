@@ -944,7 +944,10 @@ use std::process::Command;
 /// `Map::new`, a defaulting read only `.values()`-ed) is pinned to
 /// `Map<Val, Val>` / `Vec<Val>` (E0283). aqua-rewards −9, blend pools −4
 /// each.
-const ERROR_CEILING: u32 = 146;
+/// 146 → 144 (issue #66): a tautological tag guard folded before
+/// optimisation is folded in the pre-optimisation copy an emptied body is
+/// rebuilt from too. band −2 (`is_relayer`'s `get_tag`/`Tag`).
+const ERROR_CEILING: u32 = 144;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

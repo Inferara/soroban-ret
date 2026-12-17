@@ -191,6 +191,9 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         .filter(|f| reads_a_muxed_id(f))
         .map(|f| f.name.clone())
         .collect();
+    // Functions rebuilt from a tag-folded pre-optimisation copy, whose value
+    // is a hole (see below).
+    let mut folded_rebuilds: std::collections::HashSet<String> = Default::default();
     for func in &mut contract_module.functions {
         let pre_opt_body = if func.had_host_calls {
             Some(func.body.clone())
@@ -300,6 +303,28 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
             && func.had_host_calls
             && let Some(stmts) = pre_opt_body
         {
+            // The saved body predates the pre-optimisation rewrites; a
+            // tautological tag guard folded there must be folded here too, or
+            // the guard it cleared comes back (band `is_relayer`, issue #66).
+            // The guard's body then ends the function, and its last call
+            // would read as the returned value. It is not known to be: the
+            // lift lost what emptied the body (band traps first when it has
+            // no admin), so a value-returning function keeps an honest hole,
+            // added after stage 4t (which would read the hole as a broken
+            // getter to guess from the function's name).
+            let before = format!("{stmts:?}");
+            let stmts = fold_tautological_tag_guards(stmts, &func.params);
+            // (A unit return, `()` or `Result<(), E>`, has no value to lose.)
+            let loses_value = match &func.return_type {
+                None | Some(ScSpecTypeDef::Void) => false,
+                Some(ScSpecTypeDef::Result(r)) => {
+                    !crate::codegen::module::is_unit_ok_type(&r.ok_type)
+                }
+                Some(_) => true,
+            };
+            if loses_value && format!("{stmts:?}") != before {
+                folded_rebuilds.insert(func.name.clone());
+            }
             func.body = optimize_stmts_preserve_host_calls(stmts);
         }
 
@@ -908,6 +933,13 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
             recover_broken_struct_getter(func, &registry);
         }
         log::trace!("Pipeline pass: stage_4t recover_broken_struct_getter");
+        for func in &mut contract_module.functions {
+            if folded_rebuilds.contains(&func.name) {
+                cov_mark::hit!(folded_rebuild_keeps_value_hole);
+                func.body
+                    .push(SorobanStmt::Return(Some(SorobanExpr::UnknownVal)));
+            }
+        }
 
         // Stage 4t2: Bind orphan StorageGet to a named variable.
         for func in &mut contract_module.functions {
