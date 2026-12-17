@@ -902,9 +902,13 @@ use std::process::Command;
 /// Each reflector +1: `extend_asset_ttl` reaches its asset lookup. blend-
 /// backstop +1: `gulp_emissions`'s untyped read. blend-emitter −2:
 /// `distribute`'s moved `backstop` reads are behind their guards.
+/// 197 → 190: a lost local is not bound to a statement that returns `()`
+/// (issue #66). comet −7: `swap_exact_amount_in`'s i256 product, bound as
+/// `extend_ttl(..)` and sliced, is a hole.
 /// 197 → 181 (issue #66): a two-arm match on a lost value is an `if` on
 /// the hole, not `todo!() == p` (E0277). aqua-amm −8, aqua-rewards −8.
-const ERROR_CEILING: u32 = 181;
+/// Both, merged: 174 (comet −7, aqua −16).
+const ERROR_CEILING: u32 = 174;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
