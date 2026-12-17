@@ -17955,6 +17955,10 @@ fn lift_function_body_once(
     ctx.at_body_top = true;
     ctx.lift_structured(&structured);
     ctx.join_tail_value_blocks();
+    // The value each walk saw at its body's one `return` is that walk's
+    // (its bindings, its frame slots): only the kept body's is read below
+    // (PR #210 review).
+    let structured_exit = TOP_BLOCK_RETURN_VALUE.with(|v| v.borrow_mut().take());
     let unlowered = I128_LOWER_FAILURES.with(|c| c.get());
     // The arm returns each walk records belong to that walk's body: the
     // walk of the original shape below records its own, and only the kept
@@ -17982,8 +17986,10 @@ fn lift_function_body_once(
         plain.bool_param_locals = Rc::clone(&bool_param_locals);
         plain.func_index = Some(func_index);
         plain.at_body_top = true;
+        TOP_BLOCK_RETURN.with(|r| r.set(return_type.is_some() && top_block_return(&unrewritten)));
         plain.lift_structured(&unrewritten);
         plain.join_tail_value_blocks();
+        let plain_exit = TOP_BLOCK_RETURN_VALUE.with(|v| v.borrow_mut().take());
         let plain_arm_returns = ARM_STACK_RETURNS.with(|m| std::mem::take(&mut *m.borrow_mut()));
         let plain_struct_invokes =
             STRUCT_INVOKE_BINDINGS.with(|m| std::mem::take(&mut *m.borrow_mut()));
@@ -18010,14 +18016,17 @@ fn lift_function_body_once(
             }
             ctx = plain;
             restructured = false;
+            TOP_BLOCK_RETURN_VALUE.with(|v| *v.borrow_mut() = plain_exit);
             ARM_STACK_RETURNS.with(|m| *m.borrow_mut() = plain_arm_returns);
             struct_invokes = plain_struct_invokes;
             BOOL_JOIN_BINDINGS.with(|m| *m.borrow_mut() = plain_bools);
         } else {
+            TOP_BLOCK_RETURN_VALUE.with(|v| *v.borrow_mut() = structured_exit);
             ARM_STACK_RETURNS.with(|m| *m.borrow_mut() = structured_arm_returns);
             BOOL_JOIN_BINDINGS.with(|m| *m.borrow_mut() = structured_bools);
         }
     } else {
+        TOP_BLOCK_RETURN_VALUE.with(|v| *v.borrow_mut() = structured_exit);
         ARM_STACK_RETURNS.with(|m| *m.borrow_mut() = structured_arm_returns);
         BOOL_JOIN_BINDINGS.with(|m| *m.borrow_mut() = structured_bools);
     }
