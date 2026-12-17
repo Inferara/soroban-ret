@@ -918,7 +918,10 @@ use std::process::Command;
 /// stood, of the `panic_with_error!(&env, todo!())` after it (+2, −1).
 /// Merged with the change above (#209): 196. Its comet −7 are errors of
 /// the same swap code this one's comet −7 removed.
-const ERROR_CEILING: u32 = 196;
+/// 197 → 181 (issue #66): a two-arm match on a lost value is an `if` on
+/// the hole, not `todo!() == p` (E0277). aqua-amm −8, aqua-rewards −8.
+/// Merged with main at 196 (#210): 180 (aqua −16).
+const ERROR_CEILING: u32 = 180;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
