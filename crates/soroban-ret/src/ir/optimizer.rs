@@ -9177,6 +9177,13 @@ fn bind_unbound_locals(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
                 SorobanStmt::Expr(SorobanExpr::Panic | SorobanExpr::PanicWithError(_)) => {
                     i = i.checked_sub(1)?;
                 }
+                // An operation that returns `()` holds no value a local
+                // could have kept (issue #66: comet's `swap_exact_amount_in`
+                // bound its lost i256 product as `extend_ttl(..)`).
+                SorobanStmt::Expr(e) if crate::codegen::module::expr_is_unit_typed(e) => {
+                    cov_mark::hit!(unbound_local_not_bound_to_unit_op);
+                    return None;
+                }
                 SorobanStmt::Expr(_) => return Some(i),
                 _ => return None,
             }
@@ -9212,6 +9219,9 @@ fn bind_unbound_locals(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
                 // Skip expressions that are obviously not host-call results
                 if matches!(expr, SorobanExpr::Panic | SorobanExpr::PanicWithError(_)) {
                     continue;
+                }
+                if crate::codegen::module::expr_is_unit_typed(expr) {
+                    break;
                 }
                 expr_pos = Some(i);
                 break;
@@ -10016,6 +10026,25 @@ mod tests {
         let out = bind_unbound_locals(stmts);
         assert!(
             matches!(&out[0], SorobanStmt::Let { name, .. } if name == "var_4"),
+            "{out:?}"
+        );
+    }
+
+    /// An operation that returns `()` is not a value a local held: the
+    /// local stays unbound (issue #66).
+    #[test]
+    fn an_unbound_local_is_not_bound_to_a_unit_operation() {
+        cov_mark::check!(unbound_local_not_bound_to_unit_op);
+        let stmts = vec![
+            SorobanStmt::Expr(SorobanExpr::RequireAuth(Box::new(SorobanExpr::Param(
+                "user".into(),
+            )))),
+            SorobanStmt::Return(Some(SorobanExpr::Local(4))),
+        ];
+        let out = bind_unbound_locals(stmts);
+        assert!(
+            !out.iter()
+                .any(|s| matches!(s, SorobanStmt::Let { name, .. } if name == "var_4")),
             "{out:?}"
         );
     }

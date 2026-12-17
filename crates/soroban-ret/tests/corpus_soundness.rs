@@ -902,9 +902,13 @@ use std::process::Command;
 /// Each reflector +1: `extend_asset_ttl` reaches its asset lookup. blend-
 /// backstop +1: `gulp_emissions`'s untyped read. blend-emitter −2:
 /// `distribute`'s moved `backstop` reads are behind their guards.
+/// 197 → 190: a lost local is not bound to a statement that returns `()`
+/// (issue #66). comet −7: `swap_exact_amount_in`'s i256 product, bound as
+/// `extend_ttl(..)` and sliced, is a hole.
 /// 197 → 192 (issue #66): soroban-domains' decoded `OffersDataKeys`
 /// argument is the key itself, not `OffersDataKeys::SaleOffer(key)` (E0308).
-const ERROR_CEILING: u32 = 192;
+/// Both, merged: 185 (comet −7, soroban-domains −5).
+const ERROR_CEILING: u32 = 185;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
