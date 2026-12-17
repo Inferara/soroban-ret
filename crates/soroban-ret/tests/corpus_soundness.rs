@@ -902,9 +902,13 @@ use std::process::Command;
 /// Each reflector +1: `extend_asset_ttl` reaches its asset lookup. blend-
 /// backstop +1: `gulp_emissions`'s untyped read. blend-emitter −2:
 /// `distribute`'s moved `backstop` reads are behind their guards.
+/// 197 → 190: a lost local is not bound to a statement that returns `()`
+/// (issue #66). comet −7: `swap_exact_amount_in`'s i256 product, bound as
+/// `extend_ttl(..)` and sliced, is a hole.
 /// 197 → 193 (issue #66): an integer flag written a hole is still tested
 /// against zero; soroban-domains rendered `if var_N` on an integer (E0308).
-const ERROR_CEILING: u32 = 193;
+/// Both, merged: 186 (comet −7, soroban-domains −4).
+const ERROR_CEILING: u32 = 186;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
