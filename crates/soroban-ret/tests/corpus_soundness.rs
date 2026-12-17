@@ -902,6 +902,9 @@ use std::process::Command;
 /// Each reflector +1: `extend_asset_ttl` reaches its asset lookup. blend-
 /// backstop +1: `gulp_emissions`'s untyped read. blend-emitter −2:
 /// `distribute`'s moved `backstop` reads are behind their guards.
+/// 197 → 190: a lost local is not bound to a statement that returns `()`
+/// (issue #66). comet −7: `swap_exact_amount_in`'s i256 product, bound as
+/// `extend_ttl(..)` and sliced, is a hole.
 /// 197 → 195 (issue #66): a getter's decoded wide field is its value, and
 /// a void helper's guarded return is its trap. comet −7 (its record
 /// getters and gulp type, the swaps no longer end at the spot-price
@@ -913,6 +916,8 @@ use std::process::Command;
 /// unknown. blend-backstop: its `Vec::new(&env).first().exp` read (E0609)
 /// is a hole, which unmasks the two errors rustc reported nowhere while it
 /// stood, of the `panic_with_error!(&env, todo!())` after it (+2, −1).
+/// Merged with the change above (#209): 196. Its comet −7 are errors of
+/// the same swap code this one's comet −7 removed.
 const ERROR_CEILING: u32 = 196;
 
 #[test]

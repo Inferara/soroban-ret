@@ -6080,6 +6080,24 @@ fn a_branch_to_an_error_tail_is_the_error() {
     );
 }
 
+/// A local whose binding was lost is not bound to the statement before
+/// its first use when that statement returns `()`: comet's
+/// `swap_exact_amount_in` read its i256 product as `extend_ttl(..)`'s
+/// result, then sliced it (issue #66).
+#[test]
+fn a_lost_binding_is_not_a_unit_operation() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm"
+    ))
+    .expect("comet should decompile");
+    let body = body_after(&src, "pub fn swap_exact_amount_in(");
+    assert!(
+        !body.contains("= env.storage().instance().extend_ttl("),
+        "{body}"
+    );
+    assert!(!body.contains("var_35.slice("), "{body}");
+}
+
 /// A getter whose one `return` ends its outermost block returns the value
 /// there: comet's `get_balance` decodes the token's record (both words of
 /// its `i128` balance) and returns `balance`, not the map lookup before it
