@@ -4543,11 +4543,11 @@ fn a_constant_role_key_is_the_one_its_constructor_builds() {
         body.contains(".set(&vec![&env, symbol_short!(\"Admin\")], &account)"),
         "{body}"
     );
-    assert!(
-        !src.contains("WASMDataKey::TokenHash)"),
-        "a role key reads TokenHash"
-    );
+    // A role key is not `TokenHash` (the pool deploy's read of the LP
+    // token's hash, keyed by the `TokenHash` symbol itself, is).
+    assert!(!body.contains("TokenHash"), "a role key reads TokenHash");
     let body = body_after(&src, "pub fn apply_upgrade(");
+    assert!(!body.contains("TokenHash"), "a role key reads TokenHash");
     assert!(
         body.contains("Symbol::new(&env, \"UpgradeDeadline\")"),
         "{body}"
@@ -4669,7 +4669,9 @@ fn a_collection_mutated_in_place_is_stored_itself() {
     ))
     .expect("comet should decompile");
     let body = body_after(&src, "pub fn gulp(");
-    assert!(body.contains("all_record_data.set(t.clone(), "), "{body}");
+    // The record read, its `balance` replaced by the token's, stored back.
+    assert!(body.contains("all_record_data.set(\n"), "{body}");
+    assert!(body.contains("                balance,\n"), "{body}");
     assert!(
         body.contains(".set(&DataKey::AllRecordData, &all_record_data);"),
         "{body}"
@@ -6115,6 +6117,68 @@ fn a_lost_binding_is_not_a_unit_operation() {
         "{body}"
     );
     assert!(!body.contains("var_35.slice("), "{body}");
+}
+
+/// A getter whose one `return` ends its outermost block returns the value
+/// there: comet's `get_balance` decodes the token's record (both words of
+/// its `i128` balance) and returns `balance`, not the map lookup before it
+/// (issue #66).
+#[test]
+fn a_decoded_records_wide_field_is_the_getters_value() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm"
+    ))
+    .expect("comet should decompile");
+    for f in ["get_balance", "get_normalized_weight"] {
+        let body = body_after(&src, &format!("pub fn {f}("));
+        assert!(
+            body.contains("all_record_data.get_unchecked(token.clone())."),
+            "{body}"
+        );
+        assert!(
+            !body.contains("all_record_data.get(token.clone()).unwrap()\n"),
+            "{body}"
+        );
+    }
+    // `fixed_mul_floor` floors a negative product, so its result is not
+    // `x * y / d` (truncated): it is unknown.
+    let body = body_after(&src, "pub fn swap_exact_amount_in(");
+    assert!(!body.contains(" / "), "{body}");
+}
+
+/// A decoded struct the lift did not read (taken off a collection by
+/// position, or out of an empty one built in place of a lost one) has no
+/// known fields: blend's backstop compared an amount with
+/// `Vec::new(&env).first().amount` (issue #66).
+#[test]
+fn a_struct_taken_by_position_has_no_known_fields() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/blend-backstop-CAQQR5SW.wasm"
+    ))
+    .expect("backstop should decompile");
+    // Nor of any width: an element of a collection built empty is no value.
+    assert!(!src.contains("Vec::new(&env).first()."), "{src}");
+    assert!(!src.contains("pop_back().last().amount"), "{src}");
+}
+
+/// A void helper's `if c { ..; return } panic!()` is `if !c { panic!() }
+/// ..` in the caller: fxdao's vault traps when the ledger sequence plus the
+/// TTL overflows, it does not skip the extension (issue #66).
+#[test]
+fn a_void_helpers_guarded_return_is_its_trap() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/fxdao-vault-CCUN4RXU.wasm"
+    ))
+    .expect("vault should decompile");
+    let body = body_after(&src, "pub fn evict(");
+    assert!(
+        body.contains("if env.ledger().sequence() > 4294483455 {\n            panic!();"),
+        "{body}"
+    );
+    assert!(
+        !body.contains("if env.ledger().sequence() <= 4294483455 {"),
+        "{body}"
+    );
 }
 
 /// The balance helpers' amount is their argument: comet's `init` mints a

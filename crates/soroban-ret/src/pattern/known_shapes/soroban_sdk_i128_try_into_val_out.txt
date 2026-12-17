@@ -1,0 +1,31 @@
+fn #0 [I32, I64, I64] -> [] locals []
+  LocalGet(0)
+  LocalGet(2)
+  LocalGet(1)
+  I64Const(63)
+  I64ShrS
+  I64Xor
+  I64Const(0)
+  I64Ne
+  LocalGet(1)
+  I64Const(-36028797018963968)
+  I64Sub
+  I64Const(72057594037927935)
+  I64GtU
+  I32Or
+  If { block_type: Value(I64) }
+  LocalGet(2)
+  LocalGet(1)
+  Host(Int.obj_from_i128_pieces)
+  Else
+  LocalGet(1)
+  I64Const(8)
+  I64Shl
+  I64Const(11)
+  I64Or
+  End
+  I64Store(8)
+  LocalGet(0)
+  I64Const(0)
+  I64Store(0)
+  End
