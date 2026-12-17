@@ -6080,6 +6080,28 @@ fn a_branch_to_an_error_tail_is_the_error() {
     );
 }
 
+/// soroban-domains' `burn_offer` takes its `OffersDataKeys` argument apart
+/// and builds the same key again for every storage access: the key is the
+/// argument, not `OffersDataKeys::SaleOffer(key)` (the variant the walk saw
+/// last, around the whole key, issue #66).
+#[test]
+fn a_decoded_enum_key_argument_is_the_key() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/soroban-domains-CATRNPHY.wasm"
+    ))
+    .expect("soroban-domains should decompile");
+    assert!(!src.contains("OffersDataKeys::SaleOffer(key"), "{src}");
+    assert_in_fn(
+        &src,
+        "pub fn burn_offer",
+        &[
+            "match key {",
+            "OffersDataKeys::BuyOffer(_) =>",
+            "env.storage().persistent().remove(&key);",
+        ],
+    );
+}
+
 /// A match on a lost value is a hole condition, not a compare of the hole
 /// with the arm's guessed constant: aqua's role checks rendered
 /// `if todo!() == DataKey::TokenA` (issue #66).
