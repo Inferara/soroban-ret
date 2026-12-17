@@ -1,6 +1,6 @@
 {
   "corpus": "benchmark-data/mainnet",
-  "overall_restoration": 86.2,
+  "overall_restoration": 86.4,
   "contracts": [
     {
       "file": "aqua-amm-CBQDHNBF.wasm",
@@ -10,7 +10,7 @@
       "fn_clean": 13,
       "fn_partial": 61,
       "fn_logic_lost": 1,
-      "artifacts_total": 567,
+      "artifacts_total": 575,
       "wasm_size": 44514,
       "error": null
     },
@@ -41,24 +41,24 @@
     {
       "file": "band-protocol-CCQXWMZV.wasm",
       "entity": "Band Protocol",
-      "restoration_pct": 80.9,
+      "restoration_pct": 82.1,
       "spec_functions": 15,
       "fn_clean": 4,
       "fn_partial": 10,
       "fn_logic_lost": 1,
-      "artifacts_total": 191,
+      "artifacts_total": 193,
       "wasm_size": 13616,
       "error": null
     },
     {
       "file": "blend-backstop-CAQQR5SW.wasm",
       "entity": "Blend Backstop",
-      "restoration_pct": 88.0,
+      "restoration_pct": 88.2,
       "spec_functions": 17,
       "fn_clean": 3,
       "fn_partial": 13,
       "fn_logic_lost": 1,
-      "artifacts_total": 215,
+      "artifacts_total": 211,
       "wasm_size": 30772,
       "error": null
     },
@@ -77,12 +77,12 @@
     {
       "file": "blend-fixed-pool-CAJJZSGM.wasm",
       "entity": "Blend Fixed Pool",
-      "restoration_pct": 81.2,
+      "restoration_pct": 80.9,
       "spec_functions": 27,
       "fn_clean": 4,
       "fn_partial": 20,
       "fn_logic_lost": 3,
-      "artifacts_total": 752,
+      "artifacts_total": 817,
       "wasm_size": 57328,
       "error": null
     },
@@ -101,24 +101,24 @@
     {
       "file": "blend-yieldblox-pool-CCCCIQSD.wasm",
       "entity": "Blend Yieldblox Pool",
-      "restoration_pct": 81.2,
+      "restoration_pct": 80.9,
       "spec_functions": 27,
       "fn_clean": 4,
       "fn_partial": 20,
       "fn_logic_lost": 3,
-      "artifacts_total": 752,
+      "artifacts_total": 817,
       "wasm_size": 57328,
       "error": null
     },
     {
       "file": "comet-blnd-usdc-amm-CAS3FL6T.wasm",
       "entity": "Comet BLND-USDC AMM",
-      "restoration_pct": 88.7,
+      "restoration_pct": 89.5,
       "spec_functions": 30,
       "fn_clean": 9,
       "fn_partial": 21,
       "fn_logic_lost": 0,
-      "artifacts_total": 259,
+      "artifacts_total": 247,
       "wasm_size": 29046,
       "error": null
     },
@@ -161,7 +161,7 @@
     {
       "file": "fxdao-vault-CCUN4RXU.wasm",
       "entity": "FxDAO Vault",
-      "restoration_pct": 88.4,
+      "restoration_pct": 88.6,
       "spec_functions": 2,
       "fn_clean": 0,
       "fn_partial": 2,
@@ -245,12 +245,12 @@
     {
       "file": "soroswap-CAG5LRYQ.wasm",
       "entity": "Soroswap",
-      "restoration_pct": 47.7,
+      "restoration_pct": 48.9,
       "spec_functions": 20,
       "fn_clean": 0,
       "fn_partial": 10,
       "fn_logic_lost": 10,
-      "artifacts_total": 216,
+      "artifacts_total": 210,
       "wasm_size": 34253,
       "error": null
     },
