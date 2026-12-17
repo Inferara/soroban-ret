@@ -6100,9 +6100,20 @@ fn an_integer_flag_written_a_hole_is_tested_against_zero() {
                 !src.contains(&format!("if {name} {{")),
                 "bare integer flag {name}"
             );
+            // The check is still there, as a test against zero.
+            assert!(
+                src.contains(&format!("if {name} != 0 {{\n")),
+                "flag {name} lost its test"
+            );
         }
     }
-    assert!(flags >= 2, "{src}");
+    assert!(flags >= 3, "{src}");
+    // `set_record`'s flag is a select: `let var_N = if .. { todo!() } else { 1 };`.
+    assert_in_fn(
+        &src,
+        "pub fn set_record",
+        &["} else {\n                1\n            };", " != 0 {"],
+    );
 }
 
 /// The balance helpers' amount is their argument: comet's `init` mints a
