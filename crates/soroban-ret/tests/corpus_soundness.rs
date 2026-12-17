@@ -918,10 +918,14 @@ use std::process::Command;
 /// stood, of the `panic_with_error!(&env, todo!())` after it (+2, −1).
 /// Merged with the change above (#209): 196. Its comet −7 are errors of
 /// the same swap code this one's comet −7 removed.
+/// 197 → 181 (issue #66): a two-arm match on a lost value is an `if` on
+/// the hole, not `todo!() == p` (E0277). aqua-amm −8, aqua-rewards −8.
+/// Merged with main at 196 (#210): 180 (aqua −16).
 /// 197 → 192 (issue #66): soroban-domains' decoded `OffersDataKeys`
 /// argument is the key itself, not `OffersDataKeys::SaleOffer(key)` (E0308).
 /// Merged with main at 196 (#210): 191 (soroban-domains −5).
-const ERROR_CEILING: u32 = 191;
+/// Merged with main at 180 (#212): 175 (soroban-domains −5).
+const ERROR_CEILING: u32 = 175;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

@@ -86,6 +86,33 @@ fn husk_integer_conditions(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
                 then_body: husk_integer_conditions(then_body),
                 else_body: husk_integer_conditions(else_body),
             },
+            // A match on a `!`-rooted scrutinee panics before any arm is
+            // tested, so which arm runs is the hole's: `match todo!() { p =>
+            // a, _ => b }` IS `if todo!() { a } else { b }`. Kept a match, it
+            // renders `if todo!() == p` (`()` cannot be compared with `p`),
+            // and `p` is a guess where the lift named the arm's constant
+            // (aqua's role checks matched a lost role against
+            // `DataKey::TokenA`, issue #66).
+            SorobanStmt::Match {
+                scrutinee,
+                mut arms,
+            } if scrutinee.is_never_rooted()
+                    && arms.len() == 2
+                    && !matches!(arms[0].pattern, MatchPattern::Wildcard)
+                    // A binding the arm reads would be left undeclared.
+                    && !matches!(&arms[0].pattern,
+                        MatchPattern::EnumVariant { bindings, .. } if !bindings.is_empty())
+                    && matches!(arms[1].pattern, MatchPattern::Wildcard) =>
+            {
+                cov_mark::hit!(never_rooted_match_is_a_hole_condition);
+                let else_body = arms.pop().map(|a| a.body).unwrap_or_default();
+                let then_body = arms.pop().map(|a| a.body).unwrap_or_default();
+                SorobanStmt::If {
+                    condition: SorobanExpr::UnknownVal,
+                    then_body: husk_integer_conditions(then_body),
+                    else_body: husk_integer_conditions(else_body),
+                }
+            }
             SorobanStmt::Match { scrutinee, arms } => SorobanStmt::Match {
                 scrutinee,
                 arms: arms
@@ -5342,6 +5369,40 @@ mod tests {
             &out[0],
             SorobanStmt::Expr(SorobanExpr::FieldAccess { .. })
         ));
+    }
+
+    /// `match todo!() { p => a, _ => b }` panics before testing `p`: it is
+    /// `if todo!() { a } else { b }`, and the guessed `p` is gone (#66).
+    #[test]
+    fn a_match_on_a_hole_is_an_if_on_it() {
+        cov_mark::check!(never_rooted_match_is_a_hole_condition);
+        let stmts = vec![SorobanStmt::Match {
+            scrutinee: SorobanExpr::UnknownVal,
+            arms: vec![
+                MatchArm {
+                    pattern: MatchPattern::EnumVariant {
+                        type_name: "DataKey".into(),
+                        variant: "TokenA".into(),
+                        bindings: vec![],
+                    },
+                    body: vec![],
+                },
+                MatchArm {
+                    pattern: MatchPattern::Wildcard,
+                    body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+                },
+            ],
+        }];
+        let out = husk_integer_conditions(stmts);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [SorobanStmt::If { condition: SorobanExpr::UnknownVal, then_body, else_body }]
+                    if then_body.is_empty()
+                        && matches!(else_body.as_slice(), [SorobanStmt::Expr(SorobanExpr::Panic)])
+            ),
+            "{out:?}"
+        );
     }
 
     #[test]
