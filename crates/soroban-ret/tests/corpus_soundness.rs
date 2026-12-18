@@ -953,10 +953,14 @@ use std::process::Command;
 /// decoding its vec encoding, a hole like the same fragment of a typed read
 /// (E0599). soroban-domains −5 (`key: RecordKeys`), each reflector −1
 /// (`Asset`).
-/// 132 → 128 (issue #66, merged with #219): a two-argument `slice` (the host function's
+/// 132 → 130 (issue #66, merged with #219): a tautological tag guard
+/// folded before optimisation is folded in the pre-optimisation copy an
+/// emptied body is rebuilt from too. band −2 (`is_relayer`'s
+/// `get_tag`/`Tag`).
+/// 130 → 126 (issue #66, merged with #220): a two-argument `slice` (the host function's
 /// `start, end`) renders as the SDK's one range argument. soroban-domains −4
 /// (two `slice` calls, E0061 + E0277 each).
-const ERROR_CEILING: u32 = 128;
+const ERROR_CEILING: u32 = 126;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

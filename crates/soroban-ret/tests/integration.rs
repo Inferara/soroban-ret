@@ -6519,3 +6519,24 @@ fn a_map_read_takes_its_elements_struct() {
         "{src}"
     );
 }
+
+/// A tautological tag guard folded before optimisation stays folded when an
+/// emptied body is rebuilt from its pre-optimisation copy (issue #66). band
+/// `is_relayer(address: Address) -> bool` checks `address`'s tag; the
+/// rebuilt body kept the guard (`address.get_tag() == Tag::AddressObject`,
+/// E0599/E0433). Its value stays a hole: the function traps first when it
+/// has no admin, which the lift lost (see `an_if_arm_returns_the_call_it_made`).
+#[test]
+fn a_folded_tag_guard_survives_the_host_call_rebuild() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/band-protocol-CCQXWMZV.wasm"
+    ))
+    .expect("band should decompile");
+    let body = body_after(&src, "pub fn is_relayer(");
+    assert!(!body.contains("get_tag"), "{body}");
+    assert!(
+        body.contains("env.storage().instance().has(&DataKey::Relayer(address));"),
+        "{body}"
+    );
+    assert!(body.contains("todo!("), "{body}");
+}
