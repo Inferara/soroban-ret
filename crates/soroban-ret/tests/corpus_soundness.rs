@@ -944,7 +944,11 @@ use std::process::Command;
 /// `Map::new`, a defaulting read only `.values()`-ed) is pinned to
 /// `Map<Val, Val>` / `Vec<Val>` (E0283). aqua-rewards −9, blend pools −4
 /// each.
-const ERROR_CEILING: u32 = 146;
+/// 146 → 139 (issue #66): a map read whose elements' fields are read is a
+/// `Map<_, S>` of the one struct with them (E0282). comet −7: nine reads
+/// typed (−9); two `while todo!() >= 1` loops the inference error had kept
+/// rustc from checking are reached (+2, E0277, pre-existing).
+const ERROR_CEILING: u32 = 139;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

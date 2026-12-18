@@ -641,7 +641,184 @@ pub fn annotate_gets_by_field_reads(
         struct_with(wanted).filter(|ty| key_admits(get, ty))
     };
     let stmts = annotate_bound_field_gets(stmts, &fields, &binds, &struct_for);
-    map_exprs_in_stmts(stmts, &|e| annotate_direct_field_get(e, &struct_for))
+    let stmts = map_exprs_in_stmts(stmts, &|e| annotate_direct_field_get(e, &struct_for));
+    // A binding read as a map whose ELEMENTS' fields are read (issue #66):
+    // comet's `let all_record_data = get(&DataKey::AllRecordData).unwrap();
+    // all_record_data.contains_key(t); .. all_record_data.get_unchecked(t).scalar`.
+    let mut uses = MapUses::default();
+    collect_map_uses(&stmts, &mut uses);
+    let map_for = |name: &str, get: &SorobanExpr| -> Option<String> {
+        if !uses.proven_map.contains(name) || uses.other.contains(name) || fields.contains_key(name)
+        {
+            return None;
+        }
+        let ty = format!("Map<_, {}>", struct_with(uses.element_fields.get(name)?)?);
+        key_admits(get, &ty).then_some(ty)
+    };
+    annotate_bound_map_gets(stmts, &binds, &map_for)
+}
+
+/// How each name is used as a map (see [`annotate_gets_by_field_reads`]).
+#[derive(Default)]
+struct MapUses {
+    /// Fields read off the name's elements: `m.get_unchecked(k).f`,
+    /// `m.get(k).unwrap().f`.
+    element_fields: HashMap<String, HashSet<String>>,
+    /// Names with a `contains_key` call: an SDK `Map` (a `Vec` has none).
+    proven_map: HashSet<String>,
+    /// Names used any other way than as the receiver of a map method or the
+    /// value of a storage write: such a use may fix the type differently.
+    other: HashSet<String>,
+}
+
+const MAP_METHODS: &[&str] = &[
+    "contains_key",
+    "get",
+    "get_unchecked",
+    "set",
+    "remove",
+    "keys",
+    "values",
+    "len",
+    "is_empty",
+];
+
+fn collect_map_uses(stmts: &[SorobanStmt], uses: &mut MapUses) {
+    for_each_expr_in_stmts(stmts, &mut |e| visit_map_uses(e, uses));
+}
+
+/// The map an element read is taken from: `m.get_unchecked(k)`,
+/// `m.get(k).unwrap()`, or the IR's `m.get(k)` under a field read (which
+/// codegen renders `get_unchecked`).
+fn element_read_of(e: &SorobanExpr) -> Option<(String, &SorobanExpr)> {
+    match e {
+        SorobanExpr::MethodCall {
+            object,
+            method,
+            args,
+        } if matches!(method.as_str(), "get_unchecked" | "get") && args.len() == 1 => {
+            Some((var_name_of(object)?, &args[0]))
+        }
+        SorobanExpr::MethodCall {
+            object,
+            method,
+            args,
+        } if method == "unwrap" && args.is_empty() => match object.as_ref() {
+            SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            } if method == "get" && args.len() == 1 => Some((var_name_of(object)?, &args[0])),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Record `e`'s uses of names as maps. A name reached in any other position
+/// than the receiver of a [`MAP_METHODS`] call, an element read's object or a
+/// storage write's value is an `other` use.
+fn visit_map_uses(e: &SorobanExpr, uses: &mut MapUses) {
+    if let SorobanExpr::FieldAccess { object, field } = e
+        && let Some((name, key)) = element_read_of(object)
+    {
+        uses.element_fields
+            .entry(name)
+            .or_default()
+            .insert(field.clone());
+        visit_map_uses(key, uses);
+        return;
+    }
+    if let SorobanExpr::MethodCall {
+        object,
+        method,
+        args,
+    } = e
+        && MAP_METHODS.contains(&method.as_str())
+        && let Some(name) = var_name_of(object)
+    {
+        if method == "contains_key" {
+            uses.proven_map.insert(name);
+        }
+        for a in args {
+            visit_map_uses(a, uses);
+        }
+        return;
+    }
+    if let SorobanExpr::StorageSet { key, value, .. } = e
+        && var_name_of(value).is_some()
+    {
+        visit_map_uses(key, uses);
+        return;
+    }
+    if let Some(n) = var_name_of(e) {
+        uses.other.insert(n);
+        return;
+    }
+    for_each_subexpr(e, &mut |x| visit_map_uses(x, uses));
+}
+
+fn annotate_bound_map_gets(
+    stmts: Vec<SorobanStmt>,
+    binds: &HashMap<String, usize>,
+    map_for: &dyn Fn(&str, &SorobanExpr) -> Option<String>,
+) -> Vec<SorobanStmt> {
+    let rec = |body: Vec<SorobanStmt>| annotate_bound_map_gets(body, binds, map_for);
+    stmts
+        .into_iter()
+        .map(|stmt| match stmt {
+            SorobanStmt::Let {
+                name,
+                mutable,
+                value,
+            } if is_bare_unwrapped_get(&value)
+                && binds.get(&name) == Some(&1)
+                && let Some(ty) = map_for(&name, &value) =>
+            {
+                cov_mark::hit!(map_get_typed_by_element_fields);
+                SorobanStmt::Let {
+                    name,
+                    mutable,
+                    value: annotate_with(value, &ty),
+                }
+            }
+            SorobanStmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => SorobanStmt::If {
+                condition,
+                then_body: rec(then_body),
+                else_body: rec(else_body),
+            },
+            SorobanStmt::Match { scrutinee, arms } => SorobanStmt::Match {
+                scrutinee,
+                arms: arms
+                    .into_iter()
+                    .map(|a| MatchArm {
+                        pattern: a.pattern,
+                        body: rec(a.body),
+                    })
+                    .collect(),
+            },
+            SorobanStmt::Loop { body } => SorobanStmt::Loop { body: rec(body) },
+            SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body,
+            } => SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body: rec(body),
+            },
+            SorobanStmt::Block(body) => SorobanStmt::Block(rec(body)),
+            other => other,
+        })
+        .collect()
 }
 
 /// Whether a storage key is, or contains, a `!`-rooted hole (`todo!()`,
@@ -5880,6 +6057,73 @@ mod tests {
             panic!("expected a field read, got {out:?}");
         };
         assert!(annotated_as(object, "Pool"), "{out:?}");
+    }
+
+    /// `let m = get(&k).unwrap(); m.contains_key(t); m.get(t).total`: a
+    /// map (only a `Map` has `contains_key`) of the one struct with `total`
+    /// (issue #66). Without the `contains_key`, or with another use of `m`,
+    /// it is left alone.
+    #[test]
+    fn a_map_read_takes_the_struct_its_elements_fields_name() {
+        let m = || SorobanExpr::NamedLocal("m".into());
+        let t = || SorobanExpr::Param("t".into());
+        let bind = SorobanStmt::Let {
+            name: "m".into(),
+            mutable: false,
+            value: get("k"),
+        };
+        let has = SorobanStmt::Expr(method(m(), "contains_key", vec![t()]));
+        let read = SorobanStmt::Expr(field(method(m(), "get", vec![t()]), "total"));
+        let run = |stmts: Vec<SorobanStmt>| {
+            annotate_gets_by_field_reads(stmts, &field_registry(), &Default::default())
+        };
+        let out = run(vec![bind.clone(), has.clone(), read.clone()]);
+        assert!(
+            matches!(&out[0], SorobanStmt::Let { value, .. } if annotated_as(value, "Map<_, Pool>")),
+            "{out:?}"
+        );
+        // No `contains_key`: a `Vec` also has `get`.
+        let out = run(vec![bind.clone(), read.clone()]);
+        assert!(
+            matches!(
+                &out[0],
+                SorobanStmt::Let {
+                    value: SorobanExpr::StorageGet { .. },
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
+        // `m` passed on elsewhere: that use may type it.
+        let other = SorobanStmt::Expr(method(
+            SorobanExpr::Param("x".into()),
+            "push_back",
+            vec![m()],
+        ));
+        let out = run(vec![bind.clone(), has.clone(), read.clone(), other]);
+        assert!(
+            matches!(
+                &out[0],
+                SorobanStmt::Let {
+                    value: SorobanExpr::StorageGet { .. },
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
+        // A field two structs share names neither.
+        let shared = SorobanStmt::Expr(field(method(m(), "get", vec![t()]), "asset"));
+        let out = run(vec![bind, has, shared]);
+        assert!(
+            matches!(
+                &out[0],
+                SorobanStmt::Let {
+                    value: SorobanExpr::StorageGet { .. },
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
     }
 
     #[test]
