@@ -948,10 +948,15 @@ use std::process::Command;
 /// `Map<_, S>` of the one struct with them (E0282). comet −7: nine reads
 /// typed (−9); two `while todo!() >= 1` loops the inference error had kept
 /// rustc from checking are reached (+2, E0277, pre-existing).
-/// 139 → 137 (issue #66): a local bound once to a typed read of a host
+/// 139 → 132 (issue #66, merged with #218): `p.get(i)` of a parameter
+/// (or a parameter's field) of a contract union or struct type is the SDK
+/// decoding its vec encoding, a hole like the same fragment of a typed read
+/// (E0599). soroban-domains −5 (`key: RecordKeys`), each reflector −1
+/// (`Asset`).
+/// 132 → 130 (issue #66, merged with #219): a local bound once to a typed read of a host
 /// handle and moved into two keys is cloned like a parameter (E0382).
 /// blend-emitter −2 (`backstop`).
-const ERROR_CEILING: u32 = 137;
+const ERROR_CEILING: u32 = 130;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

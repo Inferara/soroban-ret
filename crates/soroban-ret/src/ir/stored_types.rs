@@ -568,20 +568,49 @@ fn hole_in_stmts(stmts: Vec<SorobanStmt>, want: &str, is_tail: bool) -> Vec<Soro
 /// value becomes `todo!()` after the read, never the read itself: returning
 /// the whole struct from a field getter would be a value the original never
 /// returned (PR #95 review).
+///
+/// The same holds for a parameter of such a type, or a field of one that
+/// has such a type (issue #66): soroban-domains `key.get(2)` of a
+/// `key: RecordKeys` union parameter, reflector `config.base_asset.get(0)`
+/// of an `Asset` field. The SDK decoded the parameter's vec encoding; the
+/// source matched on it. A parameter has no read to keep, so only the hole
+/// remains.
 pub fn hole_decode_fragments(
     stmts: Vec<SorobanStmt>,
     registry: &TypeRegistry,
+    params: &[FnParam],
     value_tail: bool,
 ) -> Vec<SorobanStmt> {
-    holed_fragments(stmts, registry, value_tail)
-}
-
-fn holed_fragments(
-    stmts: Vec<SorobanStmt>,
-    registry: &TypeRegistry,
-    is_tail: bool,
-) -> Vec<SorobanStmt> {
-    let fragment = |e: &SorobanExpr| -> Option<SorobanExpr> {
+    let is_udt = |ty: &str| registry.unions.contains_key(ty) || registry.structs.contains_key(ty);
+    let udt_name = |t: &ScSpecTypeDef| match t {
+        ScSpecTypeDef::Udt(u) => u.name.to_utf8_string().ok(),
+        _ => None,
+    };
+    let param_type = |name: &str| {
+        params
+            .iter()
+            .find(|p| p.name == name)
+            .and_then(|p| udt_name(&p.type_def))
+    };
+    // The type of a parameter, or of a field of a struct parameter.
+    let object_type = |e: &SorobanExpr| -> Option<String> {
+        match e {
+            SorobanExpr::Param(name) => param_type(name),
+            SorobanExpr::FieldAccess { object, field } => {
+                let SorobanExpr::Param(name) = object.as_ref() else {
+                    return None;
+                };
+                let st = registry.structs.get(&param_type(name)?)?;
+                let f = st
+                    .fields
+                    .iter()
+                    .find(|f| f.name.to_utf8_string().ok().as_deref() == Some(field.as_str()))?;
+                udt_name(&f.type_)
+            }
+            _ => None,
+        }
+    };
+    let fragment = |e: &SorobanExpr| -> Option<Option<SorobanExpr>> {
         let SorobanExpr::MethodCall {
             object,
             method,
@@ -590,7 +619,16 @@ fn holed_fragments(
         else {
             return None;
         };
-        if method != "get" || args.len() != 1 {
+        if args.len() != 1 {
+            return None;
+        }
+        if matches!(method.as_str(), "get" | "get_unchecked")
+            && object_type(object).is_some_and(|ty| is_udt(&ty))
+        {
+            cov_mark::hit!(param_decode_fragment_holed);
+            return Some(None);
+        }
+        if method != "get" {
             return None;
         }
         let SorobanExpr::CastAs { value, target_type } = object.as_ref() else {
@@ -604,9 +642,20 @@ fn holed_fragments(
         else {
             return None;
         };
-        (registry.unions.contains_key(target_type) || registry.structs.contains_key(target_type))
-            .then(|| (**object).clone())
+        is_udt(target_type).then(|| Some((**object).clone()))
     };
+    holed_fragments(stmts, &fragment, value_tail)
+}
+
+/// `fragment(e)`: `None` when `e` is no decode fragment; `Some(kept)` when it
+/// is, with `kept` the read to keep as a statement, if any.
+type Fragment<'a> = dyn Fn(&SorobanExpr) -> Option<Option<SorobanExpr>> + 'a;
+
+fn holed_fragments(
+    stmts: Vec<SorobanStmt>,
+    fragment: &Fragment<'_>,
+    is_tail: bool,
+) -> Vec<SorobanStmt> {
     let last = stmts.len().saturating_sub(1);
     let mut out = Vec::with_capacity(stmts.len());
     for (i, stmt) in stmts.into_iter().enumerate() {
@@ -616,33 +665,33 @@ fn holed_fragments(
                 name,
                 mutable,
                 value,
-            } if fragment(&value).is_some() => {
+            } if let Some(kept) = fragment(&value) => {
                 cov_mark::hit!(decode_fragment_holed);
-                out.push(SorobanStmt::Expr(fragment(&value).unwrap()));
+                out.extend(kept.map(SorobanStmt::Expr));
                 out.push(SorobanStmt::Let {
                     name,
                     mutable,
                     value: SorobanExpr::UnknownVal,
                 });
             }
-            SorobanStmt::Assign { target, value } if fragment(&value).is_some() => {
+            SorobanStmt::Assign { target, value } if let Some(kept) = fragment(&value) => {
                 cov_mark::hit!(decode_fragment_holed);
-                out.push(SorobanStmt::Expr(fragment(&value).unwrap()));
+                out.extend(kept.map(SorobanStmt::Expr));
                 out.push(SorobanStmt::Assign {
                     target,
                     value: SorobanExpr::UnknownVal,
                 });
             }
-            SorobanStmt::Expr(e) if fragment(&e).is_some() => {
+            SorobanStmt::Expr(e) if let Some(kept) = fragment(&e) => {
                 cov_mark::hit!(decode_fragment_holed);
-                out.push(SorobanStmt::Expr(fragment(&e).unwrap()));
+                out.extend(kept.map(SorobanStmt::Expr));
                 if tail {
                     out.push(SorobanStmt::Expr(SorobanExpr::UnknownVal));
                 }
             }
-            SorobanStmt::Return(Some(e)) if fragment(&e).is_some() => {
+            SorobanStmt::Return(Some(e)) if let Some(kept) = fragment(&e) => {
                 cov_mark::hit!(decode_fragment_holed);
-                out.push(SorobanStmt::Expr(fragment(&e).unwrap()));
+                out.extend(kept.map(SorobanStmt::Expr));
                 out.push(SorobanStmt::Return(Some(SorobanExpr::UnknownVal)));
             }
             SorobanStmt::If {
@@ -651,8 +700,8 @@ fn holed_fragments(
                 else_body,
             } => out.push(SorobanStmt::If {
                 condition,
-                then_body: holed_fragments(then_body, registry, tail),
-                else_body: holed_fragments(else_body, registry, tail),
+                then_body: holed_fragments(then_body, fragment, tail),
+                else_body: holed_fragments(else_body, fragment, tail),
             }),
             SorobanStmt::Match { scrutinee, arms } => out.push(SorobanStmt::Match {
                 scrutinee,
@@ -660,15 +709,15 @@ fn holed_fragments(
                     .into_iter()
                     .map(|a| super::soroban_ir::MatchArm {
                         pattern: a.pattern,
-                        body: holed_fragments(a.body, registry, tail),
+                        body: holed_fragments(a.body, fragment, tail),
                     })
                     .collect(),
             }),
             SorobanStmt::Loop { body } => out.push(SorobanStmt::Loop {
-                body: holed_fragments(body, registry, false),
+                body: holed_fragments(body, fragment, false),
             }),
             SorobanStmt::Block(body) => {
-                out.push(SorobanStmt::Block(holed_fragments(body, registry, tail)))
+                out.push(SorobanStmt::Block(holed_fragments(body, fragment, tail)))
             }
             SorobanStmt::For {
                 var,
@@ -681,7 +730,7 @@ fn holed_fragments(
                 start,
                 end,
                 step,
-                body: holed_fragments(body, registry, false),
+                body: holed_fragments(body, fragment, false),
             }),
             other => out.push(other),
         }
@@ -1613,6 +1662,7 @@ mod tests {
                 },
             }],
             &registry(),
+            &[],
             true,
         );
         assert!(
@@ -1627,6 +1677,57 @@ mod tests {
         );
     }
 
+    /// `p.get(i)` of a parameter of a contract struct or union type is the
+    /// SDK decoding its vec encoding: a hole, with no read to keep (issue
+    /// #66). A parameter of a scalar type, or a scalar field of a struct
+    /// parameter, is left alone.
+    #[test]
+    fn a_decode_fragment_of_a_udt_param_is_a_hole() {
+        let param = |name: &str, ty: ScSpecTypeDef| FnParam {
+            name: name.into(),
+            type_def: ty,
+        };
+        let udt = ScSpecTypeDef::Udt(stellar_xdr::ScSpecTypeUdt {
+            name: "Config".try_into().unwrap(),
+        });
+        let params = [param("cfg", udt), param("n", ScSpecTypeDef::U32)];
+        let get = |object: SorobanExpr| SorobanExpr::MethodCall {
+            object: Box::new(object),
+            method: "get".into(),
+            args: vec![SorobanExpr::U32Literal(1)],
+        };
+        let bind = |value: SorobanExpr| SorobanStmt::Let {
+            name: "x".into(),
+            mutable: false,
+            value,
+        };
+        let out = hole_decode_fragments(
+            vec![bind(get(SorobanExpr::Param("cfg".into())))],
+            &registry(),
+            &params,
+            false,
+        );
+        assert!(
+            matches!(
+                out.as_slice(),
+                [SorobanStmt::Let {
+                    value: SorobanExpr::UnknownVal,
+                    ..
+                }]
+            ),
+            "{out:?}"
+        );
+        let kept = vec![
+            bind(get(SorobanExpr::Param("n".into()))),
+            bind(get(SorobanExpr::FieldAccess {
+                object: Box::new(SorobanExpr::Param("cfg".into())),
+                field: "a".into(),
+            })),
+        ];
+        let out = hole_decode_fragments(kept.clone(), &registry(), &params, false);
+        assert_eq!(format!("{out:?}"), format!("{kept:?}"));
+    }
+
     #[test]
     fn a_decode_fragment_returned_as_the_value_becomes_a_hole() {
         let read = SorobanExpr::CastAs {
@@ -1638,8 +1739,12 @@ mod tests {
             method: "get".into(),
             args: vec![SorobanExpr::U32Literal(1)],
         };
-        let tail =
-            hole_decode_fragments(vec![SorobanStmt::Expr(fragment.clone())], &registry(), true);
+        let tail = hole_decode_fragments(
+            vec![SorobanStmt::Expr(fragment.clone())],
+            &registry(),
+            &[],
+            true,
+        );
         assert!(
             matches!(
                 tail.as_slice(),
@@ -1650,6 +1755,7 @@ mod tests {
         let ret = hole_decode_fragments(
             vec![SorobanStmt::Return(Some(fragment.clone()))],
             &registry(),
+            &[],
             false,
         );
         assert!(
@@ -1659,7 +1765,8 @@ mod tests {
             ),
             "{ret:?}"
         );
-        let stmt = hole_decode_fragments(vec![SorobanStmt::Expr(fragment)], &registry(), false);
+        let stmt =
+            hole_decode_fragments(vec![SorobanStmt::Expr(fragment)], &registry(), &[], false);
         assert!(
             matches!(stmt.as_slice(), [SorobanStmt::Expr(r)] if *r == read),
             "a discarded fragment adds no trap: {stmt:?}"
