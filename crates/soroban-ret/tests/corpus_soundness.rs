@@ -948,7 +948,10 @@ use std::process::Command;
 /// `Map<_, S>` of the one struct with them (E0282). comet −7: nine reads
 /// typed (−9); two `while todo!() >= 1` loops the inference error had kept
 /// rustc from checking are reached (+2, E0277, pre-existing).
-const ERROR_CEILING: u32 = 139;
+/// 139 → 137 (issue #66): a local bound once to a typed read of a host
+/// handle and moved into two keys is cloned like a parameter (E0382).
+/// blend-emitter −2 (`backstop`).
+const ERROR_CEILING: u32 = 137;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

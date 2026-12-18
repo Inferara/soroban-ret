@@ -6498,3 +6498,23 @@ fn a_map_read_takes_its_elements_struct() {
         "{src}"
     );
 }
+
+/// A local bound once to a typed read of an `Address` and moved into two
+/// storage keys is cloned like a parameter (issue #66): blend-emitter's
+/// `backstop` keys both the `has` and the `get` of
+/// `EmitterDataKey::LastDistro(backstop)` (E0382).
+#[test]
+fn a_reused_handle_local_is_cloned_into_its_keys() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/blend-emitter-CCOQM6S7.wasm"
+    ))
+    .expect("blend-emitter should decompile");
+    assert!(
+        !src.contains("EmitterDataKey::LastDistro(backstop)"),
+        "{src}"
+    );
+    assert!(
+        src.contains(".has(&EmitterDataKey::LastDistro(backstop.clone()))"),
+        "{src}"
+    );
+}
