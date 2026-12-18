@@ -953,10 +953,14 @@ use std::process::Command;
 /// decoding its vec encoding, a hole like the same fragment of a typed read
 /// (E0599). soroban-domains −5 (`key: RecordKeys`), each reflector −1
 /// (`Asset`).
-/// 132 → 130 (issue #66, merged with #219): a local bound once to a typed read of a host
+/// 132 → 130 (issue #66, merged with #219): a tautological tag guard
+/// folded before optimisation is folded in the pre-optimisation copy an
+/// emptied body is rebuilt from too. band −2 (`is_relayer`'s
+/// `get_tag`/`Tag`).
+/// 130 → 128 (issue #66, merged with #220): a local bound once to a typed read of a host
 /// handle and moved into two keys is cloned like a parameter (E0382).
 /// blend-emitter −2 (`backstop`).
-const ERROR_CEILING: u32 = 130;
+const ERROR_CEILING: u32 = 128;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

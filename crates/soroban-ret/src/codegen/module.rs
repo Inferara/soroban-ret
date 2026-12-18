@@ -330,7 +330,7 @@ pub(crate) fn codegen_synthesizes_tail(
 
 /// Whether a Result ok-type is the unit type `()` — modeled either as `Void` or
 /// (as the SDK emits for `Result<(), E>`) an empty tuple.
-fn is_unit_ok_type(ok_type: &ScSpecTypeDef) -> bool {
+pub(crate) fn is_unit_ok_type(ok_type: &ScSpecTypeDef) -> bool {
     match ok_type {
         ScSpecTypeDef::Void => true,
         ScSpecTypeDef::Tuple(t) => t.value_types.is_empty(),
