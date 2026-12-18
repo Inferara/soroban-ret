@@ -197,24 +197,24 @@
     {
       "file": "reflector-CAFJZQWS.wasm",
       "entity": "Reflector",
-      "restoration_pct": 83.7,
+      "restoration_pct": 83.1,
       "spec_functions": 23,
       "fn_clean": 10,
       "fn_partial": 12,
       "fn_logic_lost": 1,
-      "artifacts_total": 112,
+      "artifacts_total": 113,
       "wasm_size": 19418,
       "error": null
     },
     {
       "file": "reflector-CALI2BYU.wasm",
       "entity": "Reflector",
-      "restoration_pct": 83.7,
+      "restoration_pct": 83.1,
       "spec_functions": 23,
       "fn_clean": 10,
       "fn_partial": 12,
       "fn_logic_lost": 1,
-      "artifacts_total": 112,
+      "artifacts_total": 113,
       "wasm_size": 19418,
       "error": null
     },
