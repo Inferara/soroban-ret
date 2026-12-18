@@ -1,6 +1,6 @@
 {
   "corpus": "benchmark-data/mainnet",
-  "overall_restoration": 86.2,
+  "overall_restoration": 86.3,
   "contracts": [
     {
       "file": "aqua-amm-CBQDHNBF.wasm",
@@ -65,7 +65,7 @@
     {
       "file": "blend-emitter-CCOQM6S7.wasm",
       "entity": "Blend Emitter",
-      "restoration_pct": 92.4,
+      "restoration_pct": 92.7,
       "spec_functions": 9,
       "fn_clean": 1,
       "fn_partial": 7,
@@ -197,24 +197,24 @@
     {
       "file": "reflector-CAFJZQWS.wasm",
       "entity": "Reflector",
-      "restoration_pct": 83.1,
+      "restoration_pct": 83.7,
       "spec_functions": 23,
       "fn_clean": 10,
       "fn_partial": 12,
       "fn_logic_lost": 1,
-      "artifacts_total": 113,
+      "artifacts_total": 112,
       "wasm_size": 19418,
       "error": null
     },
     {
       "file": "reflector-CALI2BYU.wasm",
       "entity": "Reflector",
-      "restoration_pct": 83.1,
+      "restoration_pct": 83.7,
       "spec_functions": 23,
       "fn_clean": 10,
       "fn_partial": 12,
       "fn_logic_lost": 1,
-      "artifacts_total": 113,
+      "artifacts_total": 112,
       "wasm_size": 19418,
       "error": null
     },
