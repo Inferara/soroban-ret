@@ -807,6 +807,23 @@ fn generate_expr_base(expr: &SorobanExpr) -> TokenStream {
                     quote! { #obj.append(&#e) }
                 };
             }
+            // The SDK's `Vec<T>` search methods take `impl Borrow<T>`: a bare
+            // `todo!()` there falls back to `()`, which is no `Borrow<T>`
+            // (E0277, issue #66). Where the receiver is a read typed
+            // `Vec<T>`, the hole is pinned to `T` (`todo!() as T`, a cast
+            // rustc allows from `!`): the same hole, typed by the SDK
+            // signature.
+            if matches!(
+                method.as_str(),
+                "first_index_of" | "last_index_of" | "contains" | "binary_search"
+            ) && let [a] = args.as_slice()
+                && is_never_rooted(a)
+                && let Some(elem) = typed_vec_element(object)
+            {
+                cov_mark::hit!(borrow_arg_hole_typed);
+                let e = generate_expr(a);
+                return quote! { #obj.#method_ident(#e as #elem) };
+            }
             // The `vec_slice` / `bytes_slice` host functions take `start, end`;
             // the SDK's `Vec::slice` / `Bytes::slice` take one
             // `impl RangeBounds<u32>` (E0061/E0277 with two arguments): the
@@ -2012,6 +2029,31 @@ fn is_as_cast(e: &SorobanExpr) -> bool {
         value.as_ref(),
         SorobanExpr::StorageGet { .. } | SorobanExpr::CollectionNew(_)
     ))
+}
+
+/// The element type `T` of a receiver the IR types `Vec<T>`: a storage read
+/// (or a defaulting one) annotated `Vec<T>`.
+fn typed_vec_element(e: &SorobanExpr) -> Option<TokenStream> {
+    let SorobanExpr::CastAs { value, target_type } = e else {
+        return None;
+    };
+    if !matches!(value.as_ref(), SorobanExpr::StorageGet { .. }) {
+        return None;
+    }
+    let syn::Type::Path(path) = syn::parse_str::<syn::Type>(target_type).ok()? else {
+        return None;
+    };
+    let last = path.path.segments.last()?;
+    if path.qself.is_some() || last.ident != "Vec" {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(generics) = &last.arguments else {
+        return None;
+    };
+    match generics.args.iter().collect::<Vec<_>>().as_slice() {
+        [syn::GenericArgument::Type(t)] if !matches!(t, syn::Type::Infer(_)) => Some(quote! { #t }),
+        _ => None,
+    }
 }
 
 /// `e` as the receiver of a method call: an `as` cast in parentheses, since
@@ -3391,6 +3433,41 @@ mod generate_expr_tests {
             args: vec![SorobanExpr::U128Literal(1)],
         };
         assert!(collapse(&s(generate_expr(&cast))).contains("checked_add"));
+    }
+
+    /// A hole passed to a `Vec<T>` search method of a read typed `Vec<T>`
+    /// is pinned to `T`: the SDK's `impl Borrow<T>` parameter leaves a bare
+    /// `todo!()` to fall back to `()` (E0277, issue #66). An untyped
+    /// receiver is left alone.
+    #[test]
+    fn a_hole_searched_for_in_a_typed_vec_is_typed() {
+        let read = |target: &str| SorobanExpr::CastAs {
+            value: boxed(SorobanExpr::StorageGet {
+                storage_type: StorageType::Instance,
+                key: boxed(SorobanExpr::SymbolLiteral("assets".into())),
+                unwrap: true,
+                on_missing: None,
+            }),
+            target_type: target.into(),
+        };
+        let search = |object| SorobanExpr::MethodCall {
+            object: boxed(object),
+            method: "first_index_of".into(),
+            args: vec![SorobanExpr::UnknownVal],
+        };
+        let typed = {
+            cov_mark::check!(borrow_arg_hole_typed);
+            collapse(&s(generate_expr(&search(read("Vec < Asset >")))))
+        };
+        assert!(
+            typed.contains("first_index_of (todo ! (\"unknown value\") as Asset)"),
+            "{typed}"
+        );
+        let untyped = collapse(&s(generate_expr(&search(read("Val")))));
+        assert!(
+            untyped.contains("first_index_of (todo ! (\"unknown value\"))"),
+            "{untyped}"
+        );
     }
 
     #[test]

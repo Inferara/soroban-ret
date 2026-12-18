@@ -960,7 +960,11 @@ use std::process::Command;
 /// 130 → 126 (issue #66, merged with #220): a two-argument `slice` (the host function's
 /// `start, end`) renders as the SDK's one range argument. soroban-domains −4
 /// (two `slice` calls, E0061 + E0277 each).
-const ERROR_CEILING: u32 = 126;
+/// 126 → 124 (issue #66): a hole passed to a `Vec<T>` search method
+/// (`first_index_of`, ..) of a read typed `Vec<T>` is pinned to `T`; the
+/// SDK's `impl Borrow<T>` parameter left a bare `todo!()` to fall back to
+/// `()` (E0277). Each reflector −1 (`Asset`).
+const ERROR_CEILING: u32 = 124;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
