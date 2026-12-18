@@ -948,10 +948,15 @@ use std::process::Command;
 /// `Map<_, S>` of the one struct with them (E0282). comet −7: nine reads
 /// typed (−9); two `while todo!() >= 1` loops the inference error had kept
 /// rustc from checking are reached (+2, E0277, pre-existing).
-/// 139 → 135 (issue #66, merged with #218): a two-argument `slice` (the host function's
+/// 139 → 132 (issue #66, merged with #218): `p.get(i)` of a parameter
+/// (or a parameter's field) of a contract union or struct type is the SDK
+/// decoding its vec encoding, a hole like the same fragment of a typed read
+/// (E0599). soroban-domains −5 (`key: RecordKeys`), each reflector −1
+/// (`Asset`).
+/// 132 → 128 (issue #66, merged with #219): a two-argument `slice` (the host function's
 /// `start, end`) renders as the SDK's one range argument. soroban-domains −4
 /// (two `slice` calls, E0061 + E0277 each).
-const ERROR_CEILING: u32 = 135;
+const ERROR_CEILING: u32 = 128;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
