@@ -1736,6 +1736,16 @@ fn is_non_copy_param_type(t: &ScSpecTypeDef) -> bool {
     )
 }
 
+/// The Rust name of a non-Copy host handle type (see
+/// [`is_non_copy_param_type`]), as a storage read is annotated with it.
+fn is_non_copy_handle_type_name(ty: &str) -> bool {
+    let head = ty.split('<').next().unwrap_or(ty).trim();
+    matches!(
+        head,
+        "Address" | "Bytes" | "BytesN" | "String" | "Vec" | "Map"
+    )
+}
+
 /// Husk a *type-impossible* comparison `<non-Copy-handle param> ==/!= <int
 /// literal>` to an honest `UnknownVal`. An `Address`/`Bytes`/`Vec`/`Map`/… can
 /// never be compared to an integer in real source (it would not type-check), so
@@ -1898,12 +1908,26 @@ fn tuple_payload_from_vec(
 /// Fires only when a non-Copy param appears in **≥2** enum-construct fields, so
 /// it never touches a single-use or Copy param (a correctly-lifted body cannot
 /// contain an un-cloned double-move, so this is a no-op on compiling output).
+///
+/// A local bound once to a typed read of such a handle is a by-value move
+/// the same way (issue #66): blend-emitter's `let backstop = get::<_,
+/// Address>(..).unwrap()` keys both `has` and `get` of
+/// `EmitterDataKey::LastDistro(backstop)`.
 pub fn clone_reused_move_params(stmts: Vec<SorobanStmt>, params: &[FnParam]) -> Vec<SorobanStmt> {
-    let eligible: HashSet<String> = params
+    let mut eligible: HashSet<String> = params
         .iter()
         .filter(|p| is_non_copy_param_type(&p.type_def))
         .map(|p| p.name.clone())
         .collect();
+    for (name, value) in crate::ir::stored_types::single_lets(&stmts) {
+        if let SorobanExpr::CastAs { value, target_type } = &value
+            && matches!(**value, SorobanExpr::StorageGet { unwrap: true, .. })
+            && is_non_copy_handle_type_name(target_type)
+            && !params.iter().any(|p| p.name == name)
+        {
+            eligible.insert(name);
+        }
+    }
     if eligible.is_empty() {
         return stmts;
     }
@@ -6794,6 +6818,49 @@ mod tests {
                 if matches!(fields[0].1, SorobanExpr::Param(_))),
             "a single nested use must not be cloned: {out:?}"
         );
+    }
+
+    /// A local bound once to a typed read of an `Address` is moved into
+    /// each key the same way as a parameter (issue #66, blend-emitter's
+    /// `backstop`). A local read as `u32`, or bound twice, is left alone.
+    #[test]
+    fn clones_handle_local_reused_in_enum_fields() {
+        let bind = |name: &str, ty: &str| SorobanStmt::Let {
+            name: name.into(),
+            mutable: false,
+            value: SorobanExpr::CastAs {
+                value: Box::new(get("k")),
+                target_type: ty.into(),
+            },
+        };
+        let local = |name: &str| SorobanExpr::NamedLocal(name.into());
+        let out = clone_reused_move_params(
+            vec![
+                bind("backstop", "Address"),
+                datakey(local("backstop")),
+                datakey(local("backstop")),
+            ],
+            &[],
+        );
+        assert!(
+            enum_field_is_clone(&out[1]) && enum_field_is_clone(&out[2]),
+            "{out:?}"
+        );
+        let out = clone_reused_move_params(
+            vec![bind("n", "u32"), datakey(local("n")), datakey(local("n"))],
+            &[],
+        );
+        assert!(!enum_field_is_clone(&out[1]), "{out:?}");
+        let out = clone_reused_move_params(
+            vec![
+                bind("a", "Address"),
+                bind("a", "Address"),
+                datakey(local("a")),
+                datakey(local("a")),
+            ],
+            &[],
+        );
+        assert!(!enum_field_is_clone(&out[2]), "{out:?}");
     }
 
     #[test]
