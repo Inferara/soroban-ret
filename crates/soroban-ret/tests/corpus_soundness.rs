@@ -960,7 +960,10 @@ use std::process::Command;
 /// 130 → 126 (issue #66, merged with #220): a two-argument `slice` (the host function's
 /// `start, end`) renders as the SDK's one range argument. soroban-domains −4
 /// (two `slice` calls, E0061 + E0277 each).
-const ERROR_CEILING: u32 = 126;
+/// 126 → 124 (issue #66, merged with #221): a local bound once to a typed read of a host
+/// handle and moved into two keys is cloned like a parameter (E0382).
+/// blend-emitter −2 (`backstop`).
+const ERROR_CEILING: u32 = 124;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
