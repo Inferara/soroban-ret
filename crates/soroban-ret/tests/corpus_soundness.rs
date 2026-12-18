@@ -953,7 +953,11 @@ use std::process::Command;
 /// decoding its vec encoding, a hole like the same fragment of a typed read
 /// (E0599). soroban-domains −5 (`key: RecordKeys`), each reflector −1
 /// (`Asset`).
-const ERROR_CEILING: u32 = 132;
+/// 132 → 130 (issue #66, merged with #219): a tautological tag guard
+/// folded before optimisation is folded in the pre-optimisation copy an
+/// emptied body is rebuilt from too. band −2 (`is_relayer`'s
+/// `get_tag`/`Tag`).
+const ERROR_CEILING: u32 = 130;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
