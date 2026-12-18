@@ -6560,3 +6560,22 @@ fn a_reused_handle_local_is_cloned_into_its_keys() {
         "{src}"
     );
 }
+
+/// A comparison of two integers of proven, different types is a hole, and
+/// the guard it was keeps its body (issue #66): aqua-rewards'
+/// `swap_strict_receive` compared its `ReserveA` read, a `u128`, with the
+/// `u32` indices `in_idx`/`out_idx` (E0308/E0277).
+#[test]
+fn a_comparison_of_two_integer_widths_is_a_hole() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm"
+    ))
+    .expect("aqua-rewards should decompile");
+    let body = body_after(&src, "pub fn swap_strict_receive(");
+    assert!(!body.contains("reserve_a == out_idx"), "{body}");
+    assert!(!body.contains("reserve_a < in_idx"), "{body}");
+    assert!(
+        body.contains("if todo!(\"unknown value\") {\n            panic!();"),
+        "{body}"
+    );
+}
