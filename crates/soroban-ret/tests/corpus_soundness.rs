@@ -944,10 +944,14 @@ use std::process::Command;
 /// `Map::new`, a defaulting read only `.values()`-ed) is pinned to
 /// `Map<Val, Val>` / `Vec<Val>` (E0283). aqua-rewards −9, blend pools −4
 /// each.
-/// 146 → 142 (issue #66): a two-argument `slice` (the host function's
+/// 146 → 139 (issue #66): a map read whose elements' fields are read is a
+/// `Map<_, S>` of the one struct with them (E0282). comet −7: nine reads
+/// typed (−9); two `while todo!() >= 1` loops the inference error had kept
+/// rustc from checking are reached (+2, E0277, pre-existing).
+/// 139 → 135 (issue #66, merged with #218): a two-argument `slice` (the host function's
 /// `start, end`) renders as the SDK's one range argument. soroban-domains −4
 /// (two `slice` calls, E0061 + E0277 each).
-const ERROR_CEILING: u32 = 142;
+const ERROR_CEILING: u32 = 135;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
