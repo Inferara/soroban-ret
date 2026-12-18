@@ -6541,6 +6541,26 @@ fn a_folded_tag_guard_survives_the_host_call_rebuild() {
     assert!(body.contains("todo!("), "{body}");
 }
 
+/// A local bound once to a typed read of an `Address` and moved into two
+/// storage keys is cloned like a parameter (issue #66): blend-emitter's
+/// `backstop` keys both the `has` and the `get` of
+/// `EmitterDataKey::LastDistro(backstop)` (E0382).
+#[test]
+fn a_reused_handle_local_is_cloned_into_its_keys() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/blend-emitter-CCOQM6S7.wasm"
+    ))
+    .expect("blend-emitter should decompile");
+    assert!(
+        !src.contains("EmitterDataKey::LastDistro(backstop)"),
+        "{src}"
+    );
+    assert!(
+        src.contains(".has(&EmitterDataKey::LastDistro(backstop.clone()))"),
+        "{src}"
+    );
+}
+
 /// A hole searched for in a read typed `Vec<T>` is typed `T` (issue #66):
 /// reflector's `first_index_of(todo!())` on its `Vec<Asset>` of assets
 /// left the SDK's `impl Borrow<Asset>` parameter to fall back to `()`
