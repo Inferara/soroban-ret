@@ -957,13 +957,16 @@ use std::process::Command;
 /// folded before optimisation is folded in the pre-optimisation copy an
 /// emptied body is rebuilt from too. band −2 (`is_relayer`'s
 /// `get_tag`/`Tag`).
-/// 130 → 129 (issue #66): a digest a function returns for a declared
+/// 130 → 126 (issue #66, merged with #220): a two-argument `slice` (the host function's
+/// `start, end`) renders as the SDK's one range argument. soroban-domains −4
+/// (two `slice` calls, E0061 + E0277 each).
+/// 126 → 125 (issue #66, merged with #221): a digest a function returns for a declared
 /// `BytesN<N>` (or a tuple element so declared) is `h.to_bytes()`, as a
 /// construct field already was (E0308, `Hash<32>`). soroban-domains −1;
 /// aqua-amm −1 +1 (its `init_concentrated_pool` body is now checked past
 /// the digest, reaching a pre-existing `deploy_v2(.., Vec::new(&env))`,
 /// E0277).
-const ERROR_CEILING: u32 = 129;
+const ERROR_CEILING: u32 = 125;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
