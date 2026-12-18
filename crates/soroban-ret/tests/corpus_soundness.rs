@@ -948,7 +948,12 @@ use std::process::Command;
 /// `Map<_, S>` of the one struct with them (E0282). comet −7: nine reads
 /// typed (−9); two `while todo!() >= 1` loops the inference error had kept
 /// rustc from checking are reached (+2, E0277, pre-existing).
-const ERROR_CEILING: u32 = 139;
+/// 139 → 132 (issue #66, merged with #218): `p.get(i)` of a parameter
+/// (or a parameter's field) of a contract union or struct type is the SDK
+/// decoding its vec encoding, a hole like the same fragment of a typed read
+/// (E0599). soroban-domains −5 (`key: RecordKeys`), each reflector −1
+/// (`Asset`).
+const ERROR_CEILING: u32 = 132;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

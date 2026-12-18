@@ -6481,6 +6481,27 @@ fn a_collection_nothing_types_is_a_val_collection() {
     );
 }
 
+/// A union parameter's vec decoding is no value of the source: soroban-domains
+/// `key.get_unchecked(2)` of a `key: RecordKeys` parameter, reflector
+/// `config.base_asset.get_unchecked(0)` of an `Asset` field. Each is a hole
+/// (E0599, issue #66).
+#[test]
+fn a_union_param_decode_fragment_is_a_hole() {
+    for (wasm, fragment) in [
+        (
+            &include_bytes!("../../../benchmark-data/mainnet/soroban-domains-CATRNPHY.wasm")[..],
+            ".get_unchecked(2)",
+        ),
+        (
+            &include_bytes!("../../../benchmark-data/mainnet/reflector-CALI2BYU.wasm")[..],
+            "config.base_asset.get_unchecked(0)",
+        ),
+    ] {
+        let src = decompile(wasm).expect("should decompile");
+        assert!(!src.contains(fragment), "{src}");
+    }
+}
+
 /// A map read whose elements' fields are read is a map of the one struct
 /// with those fields: comet's `AllRecordData` reads, `contains_key`-ed and
 /// read `.get(t).scalar`, left their value type to an inference nothing

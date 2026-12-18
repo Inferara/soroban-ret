@@ -1037,8 +1037,12 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
             body,
             func.return_type.as_ref(),
         );
-        let body =
-            crate::ir::stored_types::hole_decode_fragments(body, &registry, body_supplies_tail);
+        let body = crate::ir::stored_types::hole_decode_fragments(
+            body,
+            &registry,
+            &func.params,
+            body_supplies_tail,
+        );
         let body =
             crate::ir::correctness::annotate_gets_by_field_reads(body, &registry, &stored_types);
         let body = crate::ir::stored_types::rebind_struct_slots(body, &registry);
