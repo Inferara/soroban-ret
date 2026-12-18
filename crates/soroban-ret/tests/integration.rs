@@ -6501,3 +6501,21 @@ fn a_union_param_decode_fragment_is_a_hole() {
         assert!(!src.contains(fragment), "{src}");
     }
 }
+
+/// A map read whose elements' fields are read is a map of the one struct
+/// with those fields: comet's `AllRecordData` reads, `contains_key`-ed and
+/// read `.get(t).scalar`, left their value type to an inference nothing
+/// feeds (E0282, issue #66).
+#[test]
+fn a_map_read_takes_its_elements_struct() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm"
+    ))
+    .expect("comet should decompile");
+    assert_eq!(
+        src.matches(".get::<_, Map<_, Record>>(&DataKey::AllRecordData)")
+            .count(),
+        9,
+        "{src}"
+    );
+}
