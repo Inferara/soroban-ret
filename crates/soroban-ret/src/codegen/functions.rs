@@ -807,6 +807,18 @@ fn generate_expr_base(expr: &SorobanExpr) -> TokenStream {
                     quote! { #obj.append(&#e) }
                 };
             }
+            // The `vec_slice` / `bytes_slice` host functions take `start, end`;
+            // the SDK's `Vec::slice` / `Bytes::slice` take one
+            // `impl RangeBounds<u32>` (E0061/E0277 with two arguments): the
+            // half-open range `start..end` is the same slice. `..` binds
+            // looser than any operator an argument holds.
+            if method == "slice"
+                && let [start, end] = args.as_slice()
+            {
+                let start = generate_expr(start);
+                let end = generate_expr(end);
+                return quote! { #obj.slice(#start..#end) };
+            }
             // BLS12-381 methods take references for most args
             if is_bls_method_chain(object) && is_bls_ref_method(method) {
                 let arg_exprs: Vec<_> = args
@@ -3637,6 +3649,25 @@ mod generate_expr_tests {
         };
         let out = collapse(&s(generate_expr(&local_append)));
         assert_eq!(out, "salt . append (& x)");
+    }
+
+    /// The `vec_slice` / `bytes_slice` host functions' `start, end` is the
+    /// SDK's one range argument (issue #66): `b.slice(1, n)` does not compile.
+    #[test]
+    fn a_two_argument_slice_renders_as_a_range() {
+        let slice = SorobanExpr::MethodCall {
+            object: boxed(SorobanExpr::Param("b".into())),
+            method: "slice".into(),
+            args: vec![
+                SorobanExpr::U32Literal(1),
+                SorobanExpr::Add(
+                    boxed(SorobanExpr::Param("n".into())),
+                    boxed(SorobanExpr::U32Literal(1)),
+                ),
+            ],
+        };
+        let out = collapse(&s(generate_expr(&slice)));
+        assert_eq!(out, "b . slice (1 .. (n + 1))");
     }
 
     /// A functional push chain on a fresh `Vec` is a block with a mutable

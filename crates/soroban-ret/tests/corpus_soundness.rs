@@ -957,7 +957,10 @@ use std::process::Command;
 /// folded before optimisation is folded in the pre-optimisation copy an
 /// emptied body is rebuilt from too. band −2 (`is_relayer`'s
 /// `get_tag`/`Tag`).
-const ERROR_CEILING: u32 = 130;
+/// 130 → 126 (issue #66, merged with #220): a two-argument `slice` (the host function's
+/// `start, end`) renders as the SDK's one range argument. soroban-domains −4
+/// (two `slice` calls, E0061 + E0277 each).
+const ERROR_CEILING: u32 = 126;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
