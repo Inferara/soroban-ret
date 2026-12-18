@@ -960,13 +960,16 @@ use std::process::Command;
 /// 130 → 126 (issue #66, merged with #220): a two-argument `slice` (the host function's
 /// `start, end`) renders as the SDK's one range argument. soroban-domains −4
 /// (two `slice` calls, E0061 + E0277 each).
-/// 126 → 125 (issue #66, merged with #221): a digest a function returns for a declared
+/// 126 → 124 (issue #66, merged with #221): a local bound once to a typed read of a host
+/// handle and moved into two keys is cloned like a parameter (E0382).
+/// blend-emitter −2 (`backstop`).
+/// 124 → 123 (issue #66, merged with #222): a digest a function returns for a declared
 /// `BytesN<N>` (or a tuple element so declared) is `h.to_bytes()`, as a
 /// construct field already was (E0308, `Hash<32>`). soroban-domains −1;
 /// aqua-amm −1 +1 (its `init_concentrated_pool` body is now checked past
 /// the digest, reaching a pre-existing `deploy_v2(.., Vec::new(&env))`,
 /// E0277).
-const ERROR_CEILING: u32 = 125;
+const ERROR_CEILING: u32 = 123;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
