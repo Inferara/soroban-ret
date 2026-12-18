@@ -1081,6 +1081,14 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         let body = crate::ir::correctness::tuple_payloads_from_vecs(body, &registry);
         let body = annotate_uninferable_gets(body, body_supplies_tail);
         let body = annotate_uninferable_collections(body);
+        // A digest returned where the function declares `BytesN<N>` (or a
+        // tuple element so declared) is a `Hash<N>` to coerce, as stage 4m3
+        // does for construct fields (issue #66). Here, on the finished body,
+        // a returned tuple is built.
+        let mut body = body;
+        if let Some(ret) = &func.return_type {
+            coerce_returned_hashes(&mut body, ret, true);
+        }
         let body = crate::ir::correctness::unchecked_element_reads(body);
         let body = crate::ir::correctness::tuple_field_reads(body, &func.params);
         let body = crate::ir::correctness::hole_non_integer_length_writes(body, &func.params);
@@ -4386,6 +4394,62 @@ fn coerce_or_hole_field(fexpr: &mut SorobanExpr, fspec: &ScSpecTypeDef, registry
     if provably_mistyped(fexpr, fspec, registry) {
         cov_mark::hit!(mistyped_construct_field_holed);
         *fexpr = SorobanExpr::UnknownVal;
+    }
+}
+
+/// `h.to_bytes()` for a digest `h` the declared type `ty` wants as a
+/// `BytesN<N>`, element-wise through a tuple.
+fn coerce_hash_to_declared(e: &mut SorobanExpr, ty: &ScSpecTypeDef) {
+    if matches!(ty, ScSpecTypeDef::BytesN(_)) && is_crypto_hash_expr(e) {
+        cov_mark::hit!(returned_hash_coerced_to_bytes);
+        let inner = std::mem::replace(e, SorobanExpr::UnknownVal);
+        *e = SorobanExpr::MethodCall {
+            object: Box::new(inner),
+            method: "to_bytes".to_string(),
+            args: Vec::new(),
+        };
+        return;
+    }
+    if let (ScSpecTypeDef::Tuple(t), SorobanExpr::TupleConstruct(items)) = (ty, e)
+        && t.value_types.len() == items.len()
+    {
+        for (item, ty) in items.iter_mut().zip(t.value_types.iter()) {
+            coerce_hash_to_declared(item, ty);
+        }
+    }
+}
+
+/// Coerce the digests a function returns to its declared `BytesN<N>`
+/// (issue #66): soroban-domains `parse_domain(..) -> BytesN<32>` ends in
+/// `env.crypto().keccak256(..)`, aqua-amm returns `(env.crypto().sha256(..),
+/// ..)` for a `(BytesN<32>, ..)` (E0308, `Hash<32>`). Every `return` and the
+/// body's tail (through `if`/`match`/block tails) are return positions.
+fn coerce_returned_hashes(stmts: &mut [SorobanStmt], ret: &ScSpecTypeDef, is_tail: bool) {
+    let last = stmts.len().saturating_sub(1);
+    for (i, stmt) in stmts.iter_mut().enumerate() {
+        let tail = is_tail && i == last;
+        match stmt {
+            SorobanStmt::Return(Some(e)) => coerce_hash_to_declared(e, ret),
+            SorobanStmt::Expr(e) if tail => coerce_hash_to_declared(e, ret),
+            SorobanStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                coerce_returned_hashes(then_body, ret, tail);
+                coerce_returned_hashes(else_body, ret, tail);
+            }
+            SorobanStmt::Match { arms, .. } => {
+                for arm in arms {
+                    coerce_returned_hashes(&mut arm.body, ret, tail);
+                }
+            }
+            SorobanStmt::Block(body) => coerce_returned_hashes(body, ret, tail),
+            SorobanStmt::Loop { body } | SorobanStmt::For { body, .. } => {
+                coerce_returned_hashes(body, ret, false)
+            }
+            _ => {}
+        }
     }
 }
 
@@ -9815,6 +9879,51 @@ fn returned_tuple_arity(return_type: &Option<ScSpecTypeDef>) -> Option<usize> {
 mod tests {
     use super::*;
     use stellar_xdr::ScSpecTypeDef;
+
+    /// A digest a function returns for a declared `BytesN<32>` (or a tuple
+    /// element so declared) is `h.to_bytes()` (issue #66): `Hash<32>` is
+    /// not `BytesN<32>` (E0308). A digest returned as `Bytes`, or in a
+    /// non-tail statement, is left alone.
+    #[test]
+    fn a_returned_digest_is_coerced_to_its_declared_bytes() {
+        use stellar_xdr::{ScSpecTypeBytesN, ScSpecTypeTuple};
+        let digest = || SorobanExpr::CryptoSha256(Box::new(SorobanExpr::Param("b".into())));
+        let to_bytes = |e: &SorobanExpr| {
+            matches!(e, SorobanExpr::MethodCall { method, object, .. }
+                if method == "to_bytes" && matches!(**object, SorobanExpr::CryptoSha256(_)))
+        };
+        let bytes32 = || ScSpecTypeDef::BytesN(ScSpecTypeBytesN { n: 32 });
+        let mut body = vec![
+            SorobanStmt::Expr(digest()),
+            SorobanStmt::Return(Some(digest())),
+            SorobanStmt::Expr(digest()),
+        ];
+        coerce_returned_hashes(&mut body, &bytes32(), true);
+        assert!(
+            matches!(&body[0], SorobanStmt::Expr(e) if !to_bytes(e)),
+            "{body:?}"
+        );
+        assert!(
+            matches!(&body[1], SorobanStmt::Return(Some(e)) if to_bytes(e)),
+            "{body:?}"
+        );
+        assert!(
+            matches!(&body[2], SorobanStmt::Expr(e) if to_bytes(e)),
+            "{body:?}"
+        );
+        let pair = ScSpecTypeDef::Tuple(Box::new(ScSpecTypeTuple {
+            value_types: vec![bytes32(), ScSpecTypeDef::Bytes].try_into().unwrap(),
+        }));
+        let mut body = vec![SorobanStmt::Expr(SorobanExpr::TupleConstruct(vec![
+            digest(),
+            digest(),
+        ]))];
+        coerce_returned_hashes(&mut body, &pair, true);
+        let SorobanStmt::Expr(SorobanExpr::TupleConstruct(items)) = &body[0] else {
+            panic!("{body:?}");
+        };
+        assert!(to_bytes(&items[0]) && !to_bytes(&items[1]), "{body:?}");
+    }
 
     /// A `Result` whose ok value is a tuple returns that tuple, as a plain
     /// tuple return does (issue #73: soroswap's `remove_liquidity` rendered
