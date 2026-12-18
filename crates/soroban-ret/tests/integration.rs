@@ -6481,6 +6481,45 @@ fn a_collection_nothing_types_is_a_val_collection() {
     );
 }
 
+/// A union parameter's vec decoding is no value of the source: soroban-domains
+/// `key.get_unchecked(2)` of a `key: RecordKeys` parameter, reflector
+/// `config.base_asset.get_unchecked(0)` of an `Asset` field. Each is a hole
+/// (E0599, issue #66).
+#[test]
+fn a_union_param_decode_fragment_is_a_hole() {
+    for (wasm, fragment) in [
+        (
+            &include_bytes!("../../../benchmark-data/mainnet/soroban-domains-CATRNPHY.wasm")[..],
+            ".get_unchecked(2)",
+        ),
+        (
+            &include_bytes!("../../../benchmark-data/mainnet/reflector-CALI2BYU.wasm")[..],
+            "config.base_asset.get_unchecked(0)",
+        ),
+    ] {
+        let src = decompile(wasm).expect("should decompile");
+        assert!(!src.contains(fragment), "{src}");
+    }
+}
+
+/// A map read whose elements' fields are read is a map of the one struct
+/// with those fields: comet's `AllRecordData` reads, `contains_key`-ed and
+/// read `.get(t).scalar`, left their value type to an inference nothing
+/// feeds (E0282, issue #66).
+#[test]
+fn a_map_read_takes_its_elements_struct() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm"
+    ))
+    .expect("comet should decompile");
+    assert_eq!(
+        src.matches(".get::<_, Map<_, Record>>(&DataKey::AllRecordData)")
+            .count(),
+        9,
+        "{src}"
+    );
+}
+
 /// A tautological tag guard folded before optimisation stays folded when an
 /// emptied body is rebuilt from its pre-optimisation copy (issue #66). band
 /// `is_relayer(address: Address) -> bool` checks `address`'s tag; the
@@ -6500,22 +6539,4 @@ fn a_folded_tag_guard_survives_the_host_call_rebuild() {
         "{body}"
     );
     assert!(body.contains("todo!("), "{body}");
-}
-
-/// A map read whose elements' fields are read is a map of the one struct
-/// with those fields: comet's `AllRecordData` reads, `contains_key`-ed and
-/// read `.get(t).scalar`, left their value type to an inference nothing
-/// feeds (E0282, issue #66).
-#[test]
-fn a_map_read_takes_its_elements_struct() {
-    let src = decompile(include_bytes!(
-        "../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm"
-    ))
-    .expect("comet should decompile");
-    assert_eq!(
-        src.matches(".get::<_, Map<_, Record>>(&DataKey::AllRecordData)")
-            .count(),
-        9,
-        "{src}"
-    );
 }
