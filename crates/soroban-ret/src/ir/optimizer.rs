@@ -3024,29 +3024,22 @@ fn fold_has_get_pattern(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
                     && on_missing.is_none()
                 {
                     cov_mark::hit!(fold_has_get_merged);
-                    // Keeping the unwrap claims the missing key traps. Where
-                    // the next statement raises a contract error instead,
-                    // the missing path reaches that check (fxdao-llp's
-                    // `clone_pool`: `PoolDoesntExist`), and an unwrap here
-                    // would trap before it. (A later presence test of the
-                    // key is seen before optimizing, by
-                    // `unwrap_reads_only_where_missing_traps`.)
-                    let missing_path_checked = matches!(
-                        stmts.get(i + 1),
-                        Some(SorobanStmt::If { then_body, else_body, .. })
-                            if else_body.is_empty()
-                                && matches!(
-                                    then_body.as_slice(),
-                                    [SorobanStmt::Expr(SorobanExpr::PanicWithError(_))]
-                                )
-                    );
-                    if *unwrap && missing_path_checked {
-                        cov_mark::hit!(fold_has_get_missing_path_checked);
+                    // The read keeps no unwrap: an unwrap claims a missing
+                    // key traps, and here nothing shows it does. The `if`
+                    // has no `else` (the optimizer never deletes a trap), so
+                    // the lift saw the missing path go on past it: to a
+                    // default (aqua's `get_emergency_mode` returns `false`,
+                    // reflector's `fee_config` `FeeConfig::None`), or to a
+                    // contract error raised next (fxdao-llp's `clone_pool`:
+                    // `PoolDoesntExist`). The read alone is all the arm did
+                    // where the key is present (issue #66).
+                    if *unwrap {
+                        cov_mark::hit!(fold_has_get_unwrap_dropped);
                     }
                     result.push(SorobanStmt::Expr(SorobanExpr::StorageGet {
                         storage_type: *get_st,
                         key: get_key.clone(),
-                        unwrap: *unwrap && !missing_path_checked,
+                        unwrap: false,
                         on_missing: None,
                     }));
                     i += 1;
@@ -9589,9 +9582,11 @@ mod tests {
             Some(SorobanStmt::Expr(SorobanExpr::StorageGet { unwrap, .. })) => *unwrap,
             other => panic!("not a read: {other:?}"),
         };
-        assert!(unwrapped(&fold_has_get_pattern(vec![get.clone()])));
+        // Folded, the read keeps no unwrap: the empty `else` is the
+        // missing key's path, and it does not trap (issue #66).
         {
-            cov_mark::check!(fold_has_get_missing_path_checked);
+            cov_mark::check_count!(fold_has_get_unwrap_dropped, 2);
+            assert!(!unwrapped(&fold_has_get_pattern(vec![get.clone()])));
             assert!(!unwrapped(&fold_has_get_pattern(vec![get.clone(), guard])));
         }
         // A later `if` tests the key's presence again: the code goes on
