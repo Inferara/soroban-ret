@@ -6540,3 +6540,29 @@ fn a_folded_tag_guard_survives_the_host_call_rebuild() {
     );
     assert!(body.contains("todo!("), "{body}");
 }
+
+/// A read the lift guarded by its key's presence, with nothing on the
+/// missing path, keeps no `.unwrap()` when the guard is folded away (issue
+/// #66): the missing path goes on. reflector's `fee_config` returns
+/// `FeeConfig::None` where `"retention"` is missing, aqua's
+/// `get_emergency_mode` returns `false`; each rendered `.unwrap()`, a trap
+/// the bytecode does not have.
+#[test]
+fn a_presence_guarded_read_keeps_no_unwrap_it_did_not_have() {
+    for (wasm, sig) in [
+        (
+            &include_bytes!("../../../benchmark-data/mainnet/reflector-CALI2BYU.wasm")[..],
+            "pub fn fee_config(",
+        ),
+        (
+            &include_bytes!("../../../benchmark-data/mainnet/aqua-amm-CBQDHNBF.wasm")[..],
+            "pub fn get_emergency_mode(",
+        ),
+    ] {
+        let src = decompile(wasm).expect("should decompile");
+        let body = body_after(&src, sig);
+        assert!(body.contains(".get::<_, Val>("), "{body}");
+        assert!(!body.contains(".unwrap()"), "{body}");
+        assert!(body.contains("todo!("), "{body}");
+    }
+}
