@@ -3929,6 +3929,35 @@ fn is_raw_val_invoke(e: &SorobanExpr) -> bool {
         if crate::pipeline::is_raw_val_type(return_type))
 }
 
+/// A `Val` tag check the earlier passes could not prove redundant, nor
+/// recognize as a trap to drop, still reads `x.get_tag() == Tag::Name`:
+/// neither `get_tag()` nor `Tag` is public SDK surface, so it can never
+/// compile (E0433, and E0599 when `x` is itself a hole). Which way the check
+/// goes is what the lift did not recover, so the comparison is a hole and
+/// both paths it chooses between are kept (issue #66: soroswap's
+/// `create_pair`, aqua-amm, blend-backstop).
+pub fn hole_val_tag_comparisons(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    fn is_tag(e: &SorobanExpr) -> bool {
+        matches!(e, SorobanExpr::ValTag(_) | SorobanExpr::ValTagName(_))
+    }
+    fn rewrite(e: SorobanExpr) -> SorobanExpr {
+        match e {
+            SorobanExpr::Eq(a, b) | SorobanExpr::Ne(a, b) if is_tag(&a) || is_tag(&b) => {
+                cov_mark::hit!(val_tag_comparison_holed);
+                SorobanExpr::UnknownVal
+            }
+            other => match map_subexprs(other, &rewrite) {
+                // `!todo!()` does not compile; the negated hole is a hole.
+                SorobanExpr::Not(inner) if matches!(*inner, SorobanExpr::UnknownVal) => {
+                    SorobanExpr::UnknownVal
+                }
+                other => other,
+            },
+        }
+    }
+    map_exprs_in_stmts(stmts, &rewrite)
+}
+
 /// A comparison of two integers of proven, different types cannot be what
 /// the contract computed: a `u128` and a `u32` are different values to the
 /// host, and Rust compares neither (E0308/E0277). One operand is a value
@@ -5196,6 +5225,49 @@ mod tests {
         };
         assert_eq!(cond(0), SorobanExpr::UnknownVal, "{out:?}");
         assert!(matches!(cond(1), SorobanExpr::Ne(..)), "{out:?}");
+    }
+
+    #[test]
+    fn a_val_tag_comparison_is_a_hole_and_both_paths_stay() {
+        let tag = |e: SorobanExpr| {
+            SorobanExpr::Eq(
+                Box::new(SorobanExpr::ValTag(Box::new(e))),
+                Box::new(SorobanExpr::ValTagName("VecObject".into())),
+            )
+        };
+        let publish = || SorobanStmt::Expr(SorobanExpr::Param("publish".into()));
+        let body = vec![
+            SorobanStmt::If {
+                condition: tag(SorobanExpr::UnknownVal),
+                then_body: vec![publish()],
+                else_body: vec![SorobanStmt::Return(None)],
+            },
+            SorobanStmt::If {
+                condition: SorobanExpr::Not(Box::new(tag(SorobanExpr::Param("x".into())))),
+                then_body: vec![publish()],
+                else_body: vec![],
+            },
+            SorobanStmt::If {
+                condition: SorobanExpr::Param("c".into()),
+                then_body: vec![publish()],
+                else_body: vec![],
+            },
+        ];
+        let out = {
+            cov_mark::check!(val_tag_comparison_holed);
+            hole_val_tag_comparisons(body)
+        };
+        let parts = |i: usize| match &out[i] {
+            SorobanStmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => (condition.clone(), then_body.len(), else_body.len()),
+            other => panic!("not an if: {other:?}"),
+        };
+        assert_eq!(parts(0), (SorobanExpr::UnknownVal, 1, 1), "{out:?}");
+        assert_eq!(parts(1), (SorobanExpr::UnknownVal, 1, 0), "{out:?}");
+        assert_eq!(parts(2), (SorobanExpr::Param("c".into()), 1, 0), "{out:?}");
     }
 
     #[test]

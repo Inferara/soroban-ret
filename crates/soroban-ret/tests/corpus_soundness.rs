@@ -991,7 +991,11 @@ use std::process::Command;
 /// condition reads the variable is no longer folded. soroswap −6
 /// (`create_pair`'s `vp`: key, pair hash, digest, deployed pair; E0308 ×4,
 /// E0277, E0599 `get_tag` on the key).
-const ERROR_CEILING: u32 = 96;
+/// 96 → 90 (issue #66): a `Val` tag check left in the output
+/// (`x.get_tag() == Tag::Name`, neither of which is public SDK surface) is a
+/// hole, and both paths it chooses between stay. aqua-amm −2, blend-backstop
+/// −1, soroswap −3 (E0433 `Tag`, E0599 `get_tag` on a hole).
+const ERROR_CEILING: u32 = 90;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

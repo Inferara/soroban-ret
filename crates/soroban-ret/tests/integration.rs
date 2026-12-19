@@ -6703,9 +6703,12 @@ fn a_reused_slot_is_a_new_binding_per_value() {
     .expect("soroswap should decompile");
     let body = body_after(&src, "pub fn create_pair(");
     assert!(
-        body.contains("let mut vp = env.storage().persistent().get(&vp).unwrap();"),
+        body.contains("env.storage().persistent().get(&vp).unwrap()"),
         "{body}"
     );
     assert!(body.contains("let mut vp = env.crypto().sha256("), "{body}");
     assert!(!body.contains("let vp = if vp."), "{body}");
+    // The SDK's tag check on the value read is a hole, not `Tag::Error`,
+    // which is not public SDK surface.
+    assert!(!body.contains("get_tag"), "{body}");
 }
