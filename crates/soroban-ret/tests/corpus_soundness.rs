@@ -963,11 +963,22 @@ use std::process::Command;
 /// 126 → 124 (issue #66, merged with #221): a local bound once to a typed read of a host
 /// handle and moved into two keys is cloned like a parameter (E0382).
 /// blend-emitter −2 (`backstop`).
-/// 124 → 118 (issue #66): a comparison of two integers of proven,
+/// 124 → 123 (issue #66, merged with #222): a digest a function returns for a declared
+/// `BytesN<N>` (or a tuple element so declared) is `h.to_bytes()`, as a
+/// construct field already was (E0308, `Hash<32>`). soroban-domains −1;
+/// aqua-amm −1 +1 (its `init_concentrated_pool` body is now checked past
+/// the digest, reaching a pre-existing `deploy_v2(.., Vec::new(&env))`,
+/// E0277).
+/// 123 → 119 (issue #66, merged with #224 and #225): a hole passed to a `Vec<T>` search method
+/// (`first_index_of`, ..) of a read typed `Vec<T>` is pinned to `T`; the
+/// SDK's `impl Borrow<T>` parameter left a bare `todo!()` to fall back to
+/// `()` (E0277). Each reflector −2 (`Asset`, in `expires` and
+/// `extend_asset_ttl`; #225's holed tail exposed the one in `expires`).
+/// 119 → 113 (issue #66, merged with #224, #225 and #226): a comparison of two integers of proven,
 /// different types (a `u128` read against a `u32` parameter) is a hole; the
 /// code it guards is kept. aqua-rewards −6 (`swap_strict_receive`: three
 /// comparisons, E0308 + E0277 each).
-const ERROR_CEILING: u32 = 118;
+const ERROR_CEILING: u32 = 113;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
