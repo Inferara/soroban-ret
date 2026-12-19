@@ -1562,6 +1562,13 @@ fn visit_stmt_names(stmts: &[SorobanStmt], out: &mut HashSet<String>) {
     }
 }
 
+/// Whether `expr` reads the variable `name` (a parameter or local) anywhere.
+pub(crate) fn expr_reads_name(expr: &SorobanExpr, name: &str) -> bool {
+    let mut names = HashSet::new();
+    visit_expr_names(expr, &mut names);
+    names.contains(name)
+}
+
 fn visit_expr_names(expr: &SorobanExpr, out: &mut HashSet<String>) {
     match expr {
         SorobanExpr::Param(n) | SorobanExpr::NamedLocal(n) => {

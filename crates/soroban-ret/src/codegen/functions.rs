@@ -1771,6 +1771,16 @@ fn try_combine_let_match(
     if has_assign_to_in(remaining, name) {
         return None;
     }
+    // The scrutinee and the assigned values are evaluated before `x` is
+    // bound (see `try_combine_let_if`).
+    let reads = |e: &SorobanExpr| crate::ir::correctness::expr_reads_name(e, name);
+    if reads(scrutinee)
+        || arm_values
+            .iter()
+            .any(|(_, v)| !std::ptr::eq(*v, init) && reads(v))
+    {
+        return None;
+    }
 
     let ident = safe_ident(name);
     let scrut = generate_expr(scrutinee);
@@ -1826,6 +1836,14 @@ fn try_combine_let_if(
     };
     // Don't combine if the variable is re-assigned later.
     if has_assign_to_in(remaining, name) {
+        return None;
+    }
+    // In `let x = if c { a } else { b }` the condition and both values are
+    // evaluated before `x` is bound: one that reads `x` would read an outer
+    // `x` (or none), not the value `let mut x = init` gave it.
+    let reads = |e: &SorobanExpr| crate::ir::correctness::expr_reads_name(e, name);
+    if reads(condition) || reads(then_value) || (!else_body.is_empty() && reads(else_value)) {
+        cov_mark::hit!(let_if_reading_its_binding_kept);
         return None;
     }
 
@@ -2525,6 +2543,51 @@ mod generate_expr_tests {
     }
     fn boxed(e: SorobanExpr) -> Box<SorobanExpr> {
         Box::new(e)
+    }
+
+    /// `let mut x = init; if c { x = v }` folds to `let x = if c { v } else
+    /// { init }` only when `c` and `v` do not read `x`: they are evaluated
+    /// before the new `x` is bound (issue #66, soroswap's `create_pair`
+    /// tested the value it had just read, `if vp.get_tag() == Tag::Error`).
+    #[test]
+    fn a_let_if_reading_its_own_binding_is_not_folded() {
+        use SorobanExpr as E;
+        let stmts = |cond: E| {
+            vec![
+                SorobanStmt::Let {
+                    name: "x".into(),
+                    mutable: true,
+                    value: E::Param("a".into()),
+                },
+                SorobanStmt::If {
+                    condition: cond,
+                    then_body: vec![SorobanStmt::Assign {
+                        target: "x".into(),
+                        value: E::U32Literal(1),
+                    }],
+                    else_body: vec![],
+                },
+            ]
+        };
+        let render = |v: Vec<SorobanStmt>| {
+            collapse(
+                &generate_stmt_list_with(&v, generate_stmt)
+                    .into_iter()
+                    .map(s)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            )
+        };
+        let folded = render(stmts(E::Param("c".into())));
+        assert!(folded.contains("let x = if c"), "{folded}");
+        let kept = {
+            cov_mark::check!(let_if_reading_its_binding_kept);
+            render(stmts(E::Eq(
+                boxed(E::NamedLocal("x".into())),
+                boxed(E::U32Literal(0)),
+            )))
+        };
+        assert!(kept.contains("let mut x = a"), "{kept}");
     }
 
     // ----- Heterogeneous key vecs -> Vec<Val> -----
