@@ -3917,6 +3917,111 @@ pub fn tuple_field_reads(stmts: Vec<SorobanStmt>, params: &[FnParam]) -> Vec<Sor
     map_exprs_in_stmts(stmts, &|e| rewrite_tuple_field_reads(e, &types))
 }
 
+/// A comparison of two integers of proven, different types cannot be what
+/// the contract computed: a `u128` and a `u32` are different values to the
+/// host, and Rust compares neither (E0308/E0277). One operand is a value
+/// the lift lost (issue #66: aqua-rewards' `swap_strict_receive` compares
+/// its `ReserveA` read, a `u128`, with the `u32` indices `in_idx` and
+/// `out_idx`). The comparison is a hole; the code it guards is kept.
+///
+/// A type is proven only for a parameter the body never rebinds (its spec
+/// type), a local bound once to a typed storage read, or such a read
+/// itself. An untyped operand, a literal, or arithmetic is never judged.
+pub fn hole_cross_width_comparisons(
+    stmts: Vec<SorobanStmt>,
+    params: &[FnParam],
+) -> Vec<SorobanStmt> {
+    fn int_name(t: &ScSpecTypeDef) -> Option<&'static str> {
+        Some(match t {
+            ScSpecTypeDef::U32 => "u32",
+            ScSpecTypeDef::I32 => "i32",
+            ScSpecTypeDef::U64 => "u64",
+            ScSpecTypeDef::I64 => "i64",
+            ScSpecTypeDef::U128 => "u128",
+            ScSpecTypeDef::I128 => "i128",
+            _ => return None,
+        })
+    }
+    fn read_int(e: &SorobanExpr) -> Option<String> {
+        let SorobanExpr::CastAs { value, target_type } = e else {
+            return None;
+        };
+        if !matches!(value.as_ref(), SorobanExpr::StorageGet { .. }) {
+            return None;
+        }
+        let t: String = target_type.chars().filter(|c| !c.is_whitespace()).collect();
+        matches!(t.as_str(), "u32" | "i32" | "u64" | "i64" | "u128" | "i128").then_some(t)
+    }
+    fn rebound(stmts: &[SorobanStmt], out: &mut HashSet<String>) {
+        for s in stmts {
+            match s {
+                SorobanStmt::Let { name, .. } => {
+                    out.insert(name.clone());
+                }
+                SorobanStmt::Assign { target, .. } => {
+                    out.insert(target.clone());
+                }
+                SorobanStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    rebound(then_body, out);
+                    rebound(else_body, out);
+                }
+                SorobanStmt::Match { arms, .. } => {
+                    for a in arms {
+                        rebound(&a.body, out);
+                    }
+                }
+                SorobanStmt::Loop { body }
+                | SorobanStmt::Block(body)
+                | SorobanStmt::For { body, .. } => rebound(body, out),
+                _ => {}
+            }
+        }
+    }
+    let mut rebinds = HashSet::new();
+    rebound(&stmts, &mut rebinds);
+    let mut types: HashMap<String, String> = params
+        .iter()
+        .filter(|p| !rebinds.contains(&p.name))
+        .filter_map(|p| Some((p.name.clone(), int_name(&p.type_def)?.to_string())))
+        .collect();
+    for (name, value) in crate::ir::stored_types::single_lets(&stmts) {
+        if params.iter().any(|p| p.name == name) {
+            continue;
+        }
+        if let Some(t) = read_int(&value) {
+            types.insert(name, t);
+        }
+    }
+    let type_of = |e: &SorobanExpr| -> Option<String> {
+        match e {
+            SorobanExpr::Param(n) | SorobanExpr::NamedLocal(n) => types.get(n).cloned(),
+            SorobanExpr::Local(i) => types.get(&format!("var_{i}")).cloned(),
+            other => read_int(other),
+        }
+    };
+    fn rewrite(e: SorobanExpr, type_of: &dyn Fn(&SorobanExpr) -> Option<String>) -> SorobanExpr {
+        match &e {
+            SorobanExpr::Eq(a, b)
+            | SorobanExpr::Ne(a, b)
+            | SorobanExpr::Lt(a, b)
+            | SorobanExpr::Le(a, b)
+            | SorobanExpr::Gt(a, b)
+            | SorobanExpr::Ge(a, b)
+                if matches!((type_of(a), type_of(b)), (Some(x), Some(y)) if x != y) =>
+            {
+                cov_mark::hit!(cross_width_comparison_holed);
+                SorobanExpr::UnknownVal
+            }
+            _ => map_subexprs(e, &|c| rewrite(c, type_of)),
+        }
+    }
+    map_exprs_in_stmts(stmts, &|e| rewrite(e, &type_of))
+}
+
 /// A local bound to a length (`let mut len = calls.len();`, a `u32`) and
 /// later assigned a value the function declares as no integer at all (a
 /// `Val`, an `Address`, a tuple, ..) holds the wrong value: the lift wrote
@@ -5019,6 +5124,78 @@ fn materialize_nested(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A comparison of two integers of proven, different types is a hole
+    /// (issue #66): a `u128` read against a `u32` parameter. Same-type
+    /// comparisons, a rebound parameter, and a literal operand are left
+    /// alone; the `if` keeps its body.
+    #[test]
+    fn a_comparison_of_two_integer_widths_is_a_hole() {
+        let param = |name: &str, t| FnParam {
+            name: name.into(),
+            type_def: t,
+        };
+        let params = [
+            param("idx", ScSpecTypeDef::U32),
+            param("other", ScSpecTypeDef::U32),
+        ];
+        let read = SorobanExpr::CastAs {
+            value: Box::new(SorobanExpr::StorageGet {
+                storage_type: StorageType::Instance,
+                key: Box::new(SorobanExpr::SymbolLiteral("R".into())),
+                unwrap: true,
+                on_missing: None,
+            }),
+            target_type: "u128".into(),
+        };
+        let guard = |cond| SorobanStmt::If {
+            condition: cond,
+            then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+            else_body: vec![],
+        };
+        let r = || Box::new(SorobanExpr::NamedLocal("reserve".into()));
+        let body = vec![
+            SorobanStmt::Let {
+                name: "reserve".into(),
+                mutable: false,
+                value: read,
+            },
+            guard(SorobanExpr::Select {
+                cond: Box::new(SorobanExpr::Eq(
+                    r(),
+                    Box::new(SorobanExpr::Param("idx".into())),
+                )),
+                then_val: Box::new(SorobanExpr::BoolLiteral(true)),
+                else_val: Box::new(SorobanExpr::BoolLiteral(false)),
+            }),
+            guard(SorobanExpr::Lt(r(), Box::new(SorobanExpr::U32Literal(3)))),
+            guard(SorobanExpr::Eq(
+                Box::new(SorobanExpr::Param("idx".into())),
+                Box::new(SorobanExpr::Param("other".into())),
+            )),
+        ];
+        let out = {
+            cov_mark::check!(cross_width_comparison_holed);
+            hole_cross_width_comparisons(body, &params)
+        };
+        let cond = |i: usize| match &out[i] {
+            SorobanStmt::If {
+                condition,
+                then_body,
+                ..
+            } => {
+                assert_eq!(then_body.len(), 1, "{out:?}");
+                condition.clone()
+            }
+            other => panic!("not an if: {other:?}"),
+        };
+        assert!(
+            matches!(cond(1), SorobanExpr::Select { cond, .. } if *cond == SorobanExpr::UnknownVal),
+            "{out:?}"
+        );
+        assert!(matches!(cond(2), SorobanExpr::Lt(..)), "{out:?}");
+        assert!(matches!(cond(3), SorobanExpr::Eq(..)), "{out:?}");
+    }
 
     fn tuple_of(types: Vec<ScSpecTypeDef>) -> ScSpecTypeDef {
         ScSpecTypeDef::Tuple(Box::new(stellar_xdr::ScSpecTypeTuple {
