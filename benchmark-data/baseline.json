@@ -1,16 +1,16 @@
 {
   "corpus": "benchmark-data/mainnet",
-  "overall_restoration": 86.1,
+  "overall_restoration": 86.0,
   "contracts": [
     {
       "file": "aqua-amm-CBQDHNBF.wasm",
       "entity": "Aqua AMM",
-      "restoration_pct": 89.3,
+      "restoration_pct": 89.0,
       "spec_functions": 75,
       "fn_clean": 11,
       "fn_partial": 63,
       "fn_logic_lost": 1,
-      "artifacts_total": 577,
+      "artifacts_total": 584,
       "wasm_size": 44514,
       "error": null
     },

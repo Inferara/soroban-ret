@@ -6657,3 +6657,25 @@ fn a_comparison_of_two_integer_widths_is_a_hole() {
         "{body}"
     );
 }
+
+/// A returned search index (`u32`) or untyped contract call (`Val`) under
+/// another declared type is a hole, and so is a comparison with that `Val`
+/// (issue #66): aqua-amm's `swap(..) -> u128` ended in
+/// `tokens.first_index_of(token_out).unwrap()` (E0308), and its `get_value`
+/// readers returned `invoke::<Val>(..)` under `invoke::<Val>(..) != 2`
+/// (E0308, E0369).
+#[test]
+fn a_returned_index_or_untyped_call_result_is_a_hole() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/aqua-amm-CBQDHNBF.wasm"
+    ))
+    .expect("aqua-amm should decompile");
+    let body = body_after(&src, "pub fn swap(");
+    assert!(
+        body.trim_end().ends_with("todo!(\"unknown value\")\n    }"),
+        "{body}"
+    );
+    let body = body_after(&src, "pub fn pool_gauge_get_min_duration(");
+    assert!(!body.contains(") != 2"), "{body}");
+    assert!(!body.contains("return env.invoke_contract"), "{body}");
+}
