@@ -6618,3 +6618,23 @@ fn a_returned_digest_is_converted_to_its_declared_bytes() {
     let body = body_after(&src, "pub fn parse_domain(");
     assert!(body.trim_end().ends_with(".to_bytes()\n    }"), "{body}");
 }
+
+/// A hole searched for in a read typed `Vec<T>` is typed `T` (issue #66):
+/// reflector's `first_index_of(todo!())` on its `Vec<Asset>` of assets
+/// left the SDK's `impl Borrow<Asset>` parameter to fall back to `()`
+/// (E0277).
+#[test]
+fn a_hole_searched_for_in_a_typed_vec_is_typed() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/reflector-CALI2BYU.wasm"
+    ))
+    .expect("reflector should decompile");
+    assert!(
+        src.contains(".first_index_of(todo!(\"unknown value\") as Asset)"),
+        "{src}"
+    );
+    assert!(
+        !src.contains(".first_index_of(todo!(\"unknown value\"))"),
+        "{src}"
+    );
+}

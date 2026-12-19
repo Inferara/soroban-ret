@@ -969,7 +969,12 @@ use std::process::Command;
 /// aqua-amm −1 +1 (its `init_concentrated_pool` body is now checked past
 /// the digest, reaching a pre-existing `deploy_v2(.., Vec::new(&env))`,
 /// E0277).
-const ERROR_CEILING: u32 = 123;
+/// 123 → 119 (issue #66, merged with #224 and #225): a hole passed to a `Vec<T>` search method
+/// (`first_index_of`, ..) of a read typed `Vec<T>` is pinned to `T`; the
+/// SDK's `impl Borrow<T>` parameter left a bare `todo!()` to fall back to
+/// `()` (E0277). Each reflector −2 (`Asset`, in `expires` and
+/// `extend_asset_ttl`; #225's holed tail exposed the one in `expires`).
+const ERROR_CEILING: u32 = 119;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
