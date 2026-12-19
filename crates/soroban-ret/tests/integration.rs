@@ -6604,3 +6604,17 @@ fn a_returned_value_of_an_impossible_type_is_a_hole() {
         "{body}"
     );
 }
+
+/// A digest a function returns for its declared `BytesN<32>` is converted
+/// with `.to_bytes()`, as a struct field already was (issue #66):
+/// soroban-domains `parse_domain` ended in a bare `keccak256(..)`, a
+/// `Hash<32>` (E0308).
+#[test]
+fn a_returned_digest_is_converted_to_its_declared_bytes() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/soroban-domains-CATRNPHY.wasm"
+    ))
+    .expect("soroban-domains should decompile");
+    let body = body_after(&src, "pub fn parse_domain(");
+    assert!(body.trim_end().ends_with(".to_bytes()\n    }"), "{body}");
+}
