@@ -1099,6 +1099,10 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         // scalar `Result<T, E>` ok-type (e.g. `Ok(false)` in `-> Result<u128, E>`) →
         // honest `todo!()`. Guaranteed-mismatch only; never touches a coercing value.
         let body = husk_type_mismatched_ok_literal(body, func.return_type.as_ref());
+        let mut body = body;
+        if let Some(ret) = &func.return_type {
+            hole_mistyped_returns(&mut body, ret, &registry, true);
+        }
         // Stage 3c: a literal written into a local whose type a typed read pins
         // (`oracle = 10` where `oracle` is an `Address`) is a fabricated value
         // and a guaranteed E0308 → an honest hole.
@@ -4503,6 +4507,14 @@ fn provably_mistyped(e: &SorobanExpr, spec: &ScSpecTypeDef, registry: &TypeRegis
         E::CollectionNew(k) if k == "Vec" => Family::VecKind,
         E::CollectionNew(k) if k == "Map" => Family::MapKind,
         E::ContractError { .. } | E::ErrorFromCode(_) => Family::Error,
+        // `get(k).unwrap_or(d)` has `d`'s type (a defaulting read; one that
+        // raises an error where the key is missing has the stored type).
+        E::StorageGet {
+            on_missing: Some(d),
+            ..
+        } if !matches!(d.as_ref(), E::PanicWithError(_) | E::ContractError { .. }) => {
+            return provably_mistyped(d, spec, registry);
+        }
         _ => return false,
     };
     use ScSpecTypeDef as T;
@@ -4546,6 +4558,58 @@ fn provably_mistyped(e: &SorobanExpr, spec: &ScSpecTypeDef, registry: &TypeRegis
         // (the dk_result_to_key_expr precedent).
         (Family::Error, T::Error) => false,
         (Family::Error, _) => true,
+    }
+}
+
+/// A value the function returns (a `return e`, or its tail) whose own shape
+/// fixes a type the declared return type can never be is a wrong value: a
+/// hole (issue #66). reflector's `expires(..) -> Option<u64>` ended in
+/// `get(&"expiration").unwrap_or(Vec::new(&env))`, a `Vec` (E0308). For an
+/// `Option<T>` return the value is judged against `T`: the SDK returns
+/// `Some(v)` as `v`'s own value, so a bare `T` can be right. Only what
+/// [`provably_mistyped`] proves; a `Result` return is left alone.
+fn hole_mistyped_returns(
+    stmts: &mut [SorobanStmt],
+    ret: &ScSpecTypeDef,
+    registry: &TypeRegistry,
+    is_tail: bool,
+) {
+    let wrong = |e: &SorobanExpr| match ret {
+        ScSpecTypeDef::Result(_) | ScSpecTypeDef::Void => false,
+        ScSpecTypeDef::Option(o) => provably_mistyped(e, &o.value_type, registry),
+        ty => provably_mistyped(e, ty, registry),
+    };
+    let last = stmts.len().saturating_sub(1);
+    for (i, stmt) in stmts.iter_mut().enumerate() {
+        let tail = is_tail && i == last;
+        match stmt {
+            SorobanStmt::Return(Some(e)) if wrong(e) => {
+                cov_mark::hit!(mistyped_return_holed);
+                *e = SorobanExpr::UnknownVal;
+            }
+            SorobanStmt::Expr(e) if tail && wrong(e) => {
+                cov_mark::hit!(mistyped_return_holed);
+                *e = SorobanExpr::UnknownVal;
+            }
+            SorobanStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                hole_mistyped_returns(then_body, ret, registry, tail);
+                hole_mistyped_returns(else_body, ret, registry, tail);
+            }
+            SorobanStmt::Match { arms, .. } => {
+                for arm in arms {
+                    hole_mistyped_returns(&mut arm.body, ret, registry, tail);
+                }
+            }
+            SorobanStmt::Block(body) => hole_mistyped_returns(body, ret, registry, tail),
+            SorobanStmt::Loop { body } | SorobanStmt::For { body, .. } => {
+                hole_mistyped_returns(body, ret, registry, false);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -9879,6 +9943,74 @@ fn returned_tuple_arity(return_type: &Option<ScSpecTypeDef>) -> Option<usize> {
 mod tests {
     use super::*;
     use stellar_xdr::ScSpecTypeDef;
+
+    /// A returned value whose own shape fixes a type the declared return
+    /// type can never be is a hole (issue #66): `get(k).unwrap_or(Vec::new)`
+    /// under `Option<u64>`. The same value under `Option<Vec<u32>>` (the SDK
+    /// returns `Some(v)` as `v`) and under a `Result` is left alone.
+    #[test]
+    fn a_returned_value_of_an_impossible_type_is_a_hole() {
+        use stellar_xdr::{ScSpecTypeOption, ScSpecTypeResult, ScSpecTypeVec};
+        let defaulted = || SorobanExpr::StorageGet {
+            storage_type: StorageType::Instance,
+            key: Box::new(SorobanExpr::SymbolLiteral("k".into())),
+            unwrap: false,
+            on_missing: Some(Box::new(SorobanExpr::CollectionNew("Vec".into()))),
+        };
+        let option = |t| {
+            ScSpecTypeDef::Option(Box::new(ScSpecTypeOption {
+                value_type: Box::new(t),
+            }))
+        };
+        let registry = TypeRegistry {
+            functions: Default::default(),
+            structs: Default::default(),
+            unions: Default::default(),
+            enums: Default::default(),
+            error_enums: Default::default(),
+            events: Default::default(),
+            meta: Vec::new(),
+            spec_entries: Vec::new(),
+            synthetic_structs: Default::default(),
+        };
+        let run = |ret: &ScSpecTypeDef| {
+            let mut body = vec![
+                SorobanStmt::Return(Some(defaulted())),
+                SorobanStmt::Expr(defaulted()),
+            ];
+            hole_mistyped_returns(&mut body, ret, &registry, true);
+            body
+        };
+        let holed = run(&option(ScSpecTypeDef::U64));
+        assert!(
+            matches!(
+                holed.as_slice(),
+                [
+                    SorobanStmt::Return(Some(SorobanExpr::UnknownVal)),
+                    SorobanStmt::Expr(SorobanExpr::UnknownVal)
+                ]
+            ),
+            "{holed:?}"
+        );
+        let vec_u32 = ScSpecTypeDef::Vec(Box::new(ScSpecTypeVec {
+            element_type: Box::new(ScSpecTypeDef::U32),
+        }));
+        let result = ScSpecTypeDef::Result(Box::new(ScSpecTypeResult {
+            ok_type: Box::new(ScSpecTypeDef::U64),
+            error_type: Box::new(ScSpecTypeDef::U32),
+        }));
+        for ret in [option(vec_u32), result] {
+            let kept = run(&ret);
+            assert!(
+                kept.iter().all(|s| !matches!(
+                    s,
+                    SorobanStmt::Return(Some(SorobanExpr::UnknownVal))
+                        | SorobanStmt::Expr(SorobanExpr::UnknownVal)
+                )),
+                "{kept:?}"
+            );
+        }
+    }
 
     /// A digest a function returns for a declared `BytesN<32>` (or a tuple
     /// element so declared) is `h.to_bytes()` (issue #66): `Hash<32>` is

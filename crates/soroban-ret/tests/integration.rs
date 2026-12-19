@@ -6587,6 +6587,24 @@ fn a_presence_guarded_read_keeps_no_unwrap_it_did_not_have() {
     }
 }
 
+/// A returned value whose own shape fixes a type the declared return type
+/// can never be is a hole (issue #66): reflector's `expires(..) ->
+/// Option<u64>` returned `get(&"expiration").unwrap_or(Vec::new(&env))`, a
+/// `Vec` (E0308).
+#[test]
+fn a_returned_value_of_an_impossible_type_is_a_hole() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/reflector-CALI2BYU.wasm"
+    ))
+    .expect("reflector should decompile");
+    let body = body_after(&src, "pub fn expires(");
+    assert!(!body.contains("\"expiration\""), "{body}");
+    assert!(
+        body.trim_end().ends_with("todo!(\"unknown value\")\n    }"),
+        "{body}"
+    );
+}
+
 /// A digest a function returns for its declared `BytesN<32>` is converted
 /// with `.to_bytes()`, as a struct field already was (issue #66):
 /// soroban-domains `parse_domain` ended in a bare `keccak256(..)`, a
