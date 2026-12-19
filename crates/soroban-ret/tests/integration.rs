@@ -6658,8 +6658,8 @@ fn a_comparison_of_two_integer_widths_is_a_hole() {
     );
 }
 
-/// A returned search index (`u32`) or untyped contract call (`Val`) under
-/// another declared type is a hole, and so is a comparison with that `Val`
+/// A returned search index or ledger read (a Rust `u32`) or untyped
+/// contract call (`Val`) under another declared type is a hole, and so is a comparison with that `Val`
 /// (issue #66): aqua-amm's `swap(..) -> u128` ended in
 /// `tokens.first_index_of(token_out).unwrap()` (E0308), and its `get_value`
 /// readers returned `invoke::<Val>(..)` under `invoke::<Val>(..) != 2`
@@ -6678,4 +6678,15 @@ fn a_returned_index_or_untyped_call_result_is_a_hole() {
     let body = body_after(&src, "pub fn pool_gauge_get_min_duration(");
     assert!(!body.contains(") != 2"), "{body}");
     assert!(!body.contains("return env.invoke_contract"), "{body}");
+    // comet's `allowance(..) -> i128` ended in `env.ledger().sequence()`, a
+    // `u32` (E0308).
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm"
+    ))
+    .expect("comet should decompile");
+    let body = body_after(&src, "pub fn allowance(");
+    assert!(
+        body.trim_end().ends_with("todo!(\"unknown value\")\n    }"),
+        "{body}"
+    );
 }

@@ -4492,8 +4492,9 @@ fn provably_mistyped(e: &SorobanExpr, spec: &ScSpecTypeDef, registry: &TypeRegis
         VecKind,
         MapKind,
         Error,
-        /// A Rust-typed `u32`: a search index (`first_index_of(..).unwrap()`).
-        U32,
+        /// A Rust-typed integer: a search index (`first_index_of(..).unwrap()`,
+        /// `u32`) or a ledger read (`sequence()` `u32`, `timestamp()` `u64`).
+        TypedInt(&'static str),
         /// A contract call left untyped, rendered `invoke_contract::<Val>`.
         RawVal,
     }
@@ -4521,8 +4522,10 @@ fn provably_mistyped(e: &SorobanExpr, spec: &ScSpecTypeDef, registry: &TypeRegis
             && matches!(object.as_ref(), E::MethodCall { method: m, .. }
                 if m == "first_index_of" || m == "last_index_of") =>
         {
-            Family::U32
+            Family::TypedInt("u32")
         }
+        E::LedgerSequence => Family::TypedInt("u32"),
+        E::LedgerTimestamp => Family::TypedInt("u64"),
         E::InvokeContract { return_type, .. } if is_raw_val_type(return_type) => Family::RawVal,
         // `get(k).unwrap_or(d)` has `d`'s type (a defaulting read; one that
         // raises an error where the key is missing has the stored type).
@@ -4575,11 +4578,14 @@ fn provably_mistyped(e: &SorobanExpr, spec: &ScSpecTypeDef, registry: &TypeRegis
         // (the dk_result_to_key_expr precedent).
         (Family::Error, T::Error) => false,
         (Family::Error, _) => true,
-        // A typed `u32` does not widen implicitly: under another integer
+        // A typed integer does not widen implicitly: under another integer
         // (or any object) type it is a different value. An integer enum is
         // u32-backed, so leave a UDT alone.
-        (Family::U32, T::U32 | T::Val | T::Udt(_)) => false,
-        (Family::U32, _) => true,
+        (Family::TypedInt(_), T::Val | T::Udt(_)) => false,
+        (Family::TypedInt(t), spec) => {
+            let same = matches!((*t, spec), ("u32", T::U32) | ("u64", T::U64));
+            !same
+        }
         (Family::RawVal, T::Val) => false,
         (Family::RawVal, _) => true,
     }
@@ -10064,10 +10070,11 @@ mod tests {
         }
     }
 
-    /// A search index (`u32`) or an untyped contract call (`Val`) the
-    /// function returns under another declared type is mistyped (issue
-    /// #66): aqua-amm's `swap(..) -> u128` ended in
-    /// `tokens.first_index_of(t).unwrap()`. A `u32` index under `u32` or an
+    /// A search index or ledger read (a Rust `u32`/`u64`) or an untyped
+    /// contract call (`Val`) the function returns under another declared
+    /// type is mistyped (issue #66): aqua-amm's `swap(..) -> u128` ended in
+    /// `tokens.first_index_of(t).unwrap()`, comet's `allowance(..) -> i128`
+    /// in `env.ledger().sequence()`. A `u32` index under `u32` or an
     /// integer-enum UDT, a `Val` under `Val`, and a typed call are kept.
     #[test]
     fn a_returned_index_or_untyped_call_of_another_type_is_mistyped() {
@@ -10112,6 +10119,14 @@ mod tests {
         ));
         assert!(!mistyped(&call(None), &ScSpecTypeDef::Val));
         assert!(!mistyped(&call(Some("u128")), &ScSpecTypeDef::U128));
+        // A ledger read is a `u32` (`sequence`) or `u64` (`timestamp`).
+        assert!(mistyped(&SorobanExpr::LedgerSequence, &ScSpecTypeDef::I128));
+        assert!(!mistyped(&SorobanExpr::LedgerSequence, &ScSpecTypeDef::U32));
+        assert!(mistyped(&SorobanExpr::LedgerTimestamp, &ScSpecTypeDef::U32));
+        assert!(!mistyped(
+            &SorobanExpr::LedgerTimestamp,
+            &ScSpecTypeDef::U64
+        ));
     }
 
     /// A digest a function returns for a declared `BytesN<32>` (or a tuple
