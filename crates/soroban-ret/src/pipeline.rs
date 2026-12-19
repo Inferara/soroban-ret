@@ -4492,6 +4492,11 @@ fn provably_mistyped(e: &SorobanExpr, spec: &ScSpecTypeDef, registry: &TypeRegis
         VecKind,
         MapKind,
         Error,
+        /// A Rust-typed integer: a search index (`first_index_of(..).unwrap()`,
+        /// `u32`) or a ledger read (`sequence()` `u32`, `timestamp()` `u64`).
+        TypedInt(&'static str),
+        /// A contract call left untyped, rendered `invoke_contract::<Val>`.
+        RawVal,
     }
     let fam = match e {
         E::StructConstruct { type_name, .. } => Family::Udt(type_name.clone()),
@@ -4508,6 +4513,20 @@ fn provably_mistyped(e: &SorobanExpr, spec: &ScSpecTypeDef, registry: &TypeRegis
         E::CollectionNew(k) if k == "Vec" => Family::VecKind,
         E::CollectionNew(k) if k == "Map" => Family::MapKind,
         E::ContractError { .. } | E::ErrorFromCode(_) => Family::Error,
+        E::MethodCall {
+            object,
+            method,
+            args,
+        } if method == "unwrap"
+            && args.is_empty()
+            && matches!(object.as_ref(), E::MethodCall { method: m, .. }
+                if m == "first_index_of" || m == "last_index_of") =>
+        {
+            Family::TypedInt("u32")
+        }
+        E::LedgerSequence => Family::TypedInt("u32"),
+        E::LedgerTimestamp => Family::TypedInt("u64"),
+        E::InvokeContract { return_type, .. } if is_raw_val_type(return_type) => Family::RawVal,
         // `get(k).unwrap_or(d)` has `d`'s type (a defaulting read; one that
         // raises an error where the key is missing has the stored type).
         E::StorageGet {
@@ -4559,6 +4578,27 @@ fn provably_mistyped(e: &SorobanExpr, spec: &ScSpecTypeDef, registry: &TypeRegis
         // (the dk_result_to_key_expr precedent).
         (Family::Error, T::Error) => false,
         (Family::Error, _) => true,
+        // A typed integer does not widen implicitly: under another integer
+        // (or any object) type it is a different value. An integer enum is
+        // u32-backed, so leave a UDT alone.
+        (Family::TypedInt(_), T::Val | T::Udt(_)) => false,
+        (Family::TypedInt(t), spec) => {
+            let same = matches!((*t, spec), ("u32", T::U32) | ("u64", T::U64));
+            !same
+        }
+        (Family::RawVal, T::Val) => false,
+        (Family::RawVal, _) => true,
+    }
+}
+
+/// An `invoke_contract` return type that renders as `soroban_sdk::Val`.
+pub(crate) fn is_raw_val_type(return_type: &Option<String>) -> bool {
+    match return_type {
+        None => true,
+        Some(t) => {
+            let t: String = t.chars().filter(|c| !c.is_whitespace()).collect();
+            t == "Val" || t == "soroban_sdk::Val"
+        }
     }
 }
 
@@ -4570,7 +4610,7 @@ fn provably_mistyped(e: &SorobanExpr, spec: &ScSpecTypeDef, registry: &TypeRegis
 /// `Some(v)` as `v`'s own value, so a bare `T` can be right. Only what
 /// [`provably_mistyped`] proves; a `Result` return is left alone.
 fn hole_mistyped_returns(
-    stmts: &mut [SorobanStmt],
+    stmts: &mut Vec<SorobanStmt>,
     ret: &ScSpecTypeDef,
     registry: &TypeRegistry,
     is_tail: bool,
@@ -4580,17 +4620,32 @@ fn hole_mistyped_returns(
         ScSpecTypeDef::Option(o) => provably_mistyped(e, &o.value_type, registry),
         ty => provably_mistyped(e, ty, registry),
     };
+    // A call (a contract call, or a search that `.unwrap()`s and so traps on
+    // a missing element) is still evaluated: only its value is the hole.
+    let evaluated = |e: &SorobanExpr| {
+        matches!(
+            e,
+            SorobanExpr::MethodCall { .. } | SorobanExpr::InvokeContract { .. }
+        )
+    };
     let last = stmts.len().saturating_sub(1);
-    for (i, stmt) in stmts.iter_mut().enumerate() {
+    let mut out = Vec::with_capacity(stmts.len());
+    for (i, mut stmt) in std::mem::take(stmts).into_iter().enumerate() {
         let tail = is_tail && i == last;
-        match stmt {
+        match &mut stmt {
             SorobanStmt::Return(Some(e)) if wrong(e) => {
                 cov_mark::hit!(mistyped_return_holed);
-                *e = SorobanExpr::UnknownVal;
+                let e = std::mem::replace(e, SorobanExpr::UnknownVal);
+                if evaluated(&e) {
+                    out.push(SorobanStmt::Expr(e));
+                }
             }
             SorobanStmt::Expr(e) if tail && wrong(e) => {
                 cov_mark::hit!(mistyped_return_holed);
-                *e = SorobanExpr::UnknownVal;
+                let e = std::mem::replace(e, SorobanExpr::UnknownVal);
+                if evaluated(&e) {
+                    out.push(SorobanStmt::Expr(e));
+                }
             }
             SorobanStmt::If {
                 then_body,
@@ -4611,7 +4666,9 @@ fn hole_mistyped_returns(
             }
             _ => {}
         }
+        out.push(stmt);
     }
+    *stmts = out;
 }
 
 /// See the Stage 4b4 comment at the call site. Rewrites a misrouted
@@ -10011,6 +10068,65 @@ mod tests {
                 "{kept:?}"
             );
         }
+    }
+
+    /// A search index or ledger read (a Rust `u32`/`u64`) or an untyped
+    /// contract call (`Val`) the function returns under another declared
+    /// type is mistyped (issue #66): aqua-amm's `swap(..) -> u128` ended in
+    /// `tokens.first_index_of(t).unwrap()`, comet's `allowance(..) -> i128`
+    /// in `env.ledger().sequence()`. A `u32` index under `u32` or an
+    /// integer-enum UDT, a `Val` under `Val`, and a typed call are kept.
+    #[test]
+    fn a_returned_index_or_untyped_call_of_another_type_is_mistyped() {
+        use stellar_xdr::ScSpecTypeUdt;
+        let registry = TypeRegistry {
+            functions: Default::default(),
+            structs: Default::default(),
+            unions: Default::default(),
+            enums: Default::default(),
+            error_enums: Default::default(),
+            events: Default::default(),
+            meta: Vec::new(),
+            spec_entries: Vec::new(),
+            synthetic_structs: Default::default(),
+        };
+        let index = SorobanExpr::MethodCall {
+            object: Box::new(SorobanExpr::MethodCall {
+                object: Box::new(SorobanExpr::Param("tokens".into())),
+                method: "first_index_of".into(),
+                args: vec![SorobanExpr::Param("t".into())],
+            }),
+            method: "unwrap".into(),
+            args: vec![],
+        };
+        let call = |return_type: Option<&str>| SorobanExpr::InvokeContract {
+            address: Box::new(SorobanExpr::Param("c".into())),
+            function: Box::new(SorobanExpr::SymbolLiteral("get_value".into())),
+            args: vec![],
+            return_type: return_type.map(Into::into),
+        };
+        let udt = ScSpecTypeDef::Udt(ScSpecTypeUdt {
+            name: "Kind".try_into().unwrap(),
+        });
+        let mistyped = |e: &SorobanExpr, t: &ScSpecTypeDef| provably_mistyped(e, t, &registry);
+        assert!(mistyped(&index, &ScSpecTypeDef::U128));
+        assert!(!mistyped(&index, &ScSpecTypeDef::U32));
+        assert!(!mistyped(&index, &udt));
+        assert!(mistyped(&call(None), &ScSpecTypeDef::U128));
+        assert!(mistyped(
+            &call(Some("soroban_sdk::Val")),
+            &ScSpecTypeDef::Address
+        ));
+        assert!(!mistyped(&call(None), &ScSpecTypeDef::Val));
+        assert!(!mistyped(&call(Some("u128")), &ScSpecTypeDef::U128));
+        // A ledger read is a `u32` (`sequence`) or `u64` (`timestamp`).
+        assert!(mistyped(&SorobanExpr::LedgerSequence, &ScSpecTypeDef::I128));
+        assert!(!mistyped(&SorobanExpr::LedgerSequence, &ScSpecTypeDef::U32));
+        assert!(mistyped(&SorobanExpr::LedgerTimestamp, &ScSpecTypeDef::U32));
+        assert!(!mistyped(
+            &SorobanExpr::LedgerTimestamp,
+            &ScSpecTypeDef::U64
+        ));
     }
 
     /// A digest a function returns for a declared `BytesN<32>` (or a tuple

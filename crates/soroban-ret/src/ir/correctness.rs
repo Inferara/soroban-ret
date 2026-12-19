@@ -3917,6 +3917,11 @@ pub fn tuple_field_reads(stmts: Vec<SorobanStmt>, params: &[FnParam]) -> Vec<Sor
     map_exprs_in_stmts(stmts, &|e| rewrite_tuple_field_reads(e, &types))
 }
 
+fn is_raw_val_invoke(e: &SorobanExpr) -> bool {
+    matches!(e, SorobanExpr::InvokeContract { return_type, .. }
+        if crate::pipeline::is_raw_val_type(return_type))
+}
+
 /// A comparison of two integers of proven, different types cannot be what
 /// the contract computed: a `u128` and a `u32` are different values to the
 /// host, and Rust compares neither (E0308/E0277). One operand is a value
@@ -4014,6 +4019,20 @@ pub fn hole_cross_width_comparisons(
                 if matches!((type_of(a), type_of(b)), (Some(x), Some(y)) if x != y) =>
             {
                 cov_mark::hit!(cross_width_comparison_holed);
+                SorobanExpr::UnknownVal
+            }
+            // A contract call's untyped result is a `Val`, which Rust does
+            // not compare at all (E0369): `invoke::<Val>(..) != 2` tests the
+            // raw Void payload, a check the lift did not recover.
+            SorobanExpr::Eq(a, b)
+            | SorobanExpr::Ne(a, b)
+            | SorobanExpr::Lt(a, b)
+            | SorobanExpr::Le(a, b)
+            | SorobanExpr::Gt(a, b)
+            | SorobanExpr::Ge(a, b)
+                if is_raw_val_invoke(a) || is_raw_val_invoke(b) =>
+            {
+                cov_mark::hit!(raw_val_comparison_holed);
                 SorobanExpr::UnknownVal
             }
             _ => map_subexprs(e, &|c| rewrite(c, type_of)),
@@ -5129,6 +5148,49 @@ mod tests {
     /// (issue #66): a `u128` read against a `u32` parameter. Same-type
     /// comparisons, a rebound parameter, and a literal operand are left
     /// alone; the `if` keeps its body.
+    /// A comparison with a contract call's untyped (`Val`) result is a
+    /// hole (issue #66): aqua-amm's `get_value` readers tested
+    /// `invoke::<Val>(..) != 2`, the raw Void payload (E0369). A typed
+    /// call's result is compared as written.
+    #[test]
+    fn a_comparison_with_an_untyped_call_result_is_a_hole() {
+        let call = |return_type: Option<&str>| {
+            Box::new(SorobanExpr::InvokeContract {
+                address: Box::new(SorobanExpr::Param("c".into())),
+                function: Box::new(SorobanExpr::SymbolLiteral("get_value".into())),
+                args: vec![],
+                return_type: return_type.map(Into::into),
+            })
+        };
+        let guard = |cond| SorobanStmt::If {
+            condition: cond,
+            then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+            else_body: vec![],
+        };
+        let two = || Box::new(SorobanExpr::U32Literal(2));
+        let body = vec![
+            guard(SorobanExpr::Ne(call(None), two())),
+            guard(SorobanExpr::Ne(call(Some("u128")), two())),
+        ];
+        let out = {
+            cov_mark::check!(raw_val_comparison_holed);
+            hole_cross_width_comparisons(body, &[])
+        };
+        let cond = |i: usize| match &out[i] {
+            SorobanStmt::If {
+                condition,
+                then_body,
+                ..
+            } => {
+                assert_eq!(then_body.len(), 1, "{out:?}");
+                condition.clone()
+            }
+            other => panic!("not an if: {other:?}"),
+        };
+        assert_eq!(cond(0), SorobanExpr::UnknownVal, "{out:?}");
+        assert!(matches!(cond(1), SorobanExpr::Ne(..)), "{out:?}");
+    }
+
     #[test]
     fn a_comparison_of_two_integer_widths_is_a_hole() {
         let param = |name: &str, t| FnParam {

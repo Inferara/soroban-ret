@@ -978,7 +978,14 @@ use std::process::Command;
 /// different types (a `u128` read against a `u32` parameter) is a hole; the
 /// code it guards is kept. aqua-rewards −6 (`swap_strict_receive`: three
 /// comparisons, E0308 + E0277 each).
-const ERROR_CEILING: u32 = 113;
+/// 113 → 102 (issue #66): a returned search index or ledger read (a Rust
+/// `u32`/`u64`) or untyped contract call (`Val`) under another declared
+/// type is a hole (a call is still evaluated), and so is a comparison with
+/// that `Val`. aqua-amm −10 (`estimate_swap`/`swap` ended in a `u32` index
+/// under `u128`, E0308; five `get_value` readers returned `invoke::<Val>`
+/// under `invoke::<Val> != 2`, E0369 + E0308); comet −1 (`allowance(..) ->
+/// i128` ended in `env.ledger().sequence()`).
+const ERROR_CEILING: u32 = 102;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
