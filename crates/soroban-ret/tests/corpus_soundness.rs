@@ -963,11 +963,18 @@ use std::process::Command;
 /// 126 → 124 (issue #66, merged with #221): a local bound once to a typed read of a host
 /// handle and moved into two keys is cloned like a parameter (E0382).
 /// blend-emitter −2 (`backstop`).
-/// 124 → 122 (issue #66, merged with #222): a hole passed to a `Vec<T>` search method
+/// 124 → 123 (issue #66, merged with #222): a digest a function returns for a declared
+/// `BytesN<N>` (or a tuple element so declared) is `h.to_bytes()`, as a
+/// construct field already was (E0308, `Hash<32>`). soroban-domains −1;
+/// aqua-amm −1 +1 (its `init_concentrated_pool` body is now checked past
+/// the digest, reaching a pre-existing `deploy_v2(.., Vec::new(&env))`,
+/// E0277).
+/// 123 → 119 (issue #66, merged with #224 and #225): a hole passed to a `Vec<T>` search method
 /// (`first_index_of`, ..) of a read typed `Vec<T>` is pinned to `T`; the
 /// SDK's `impl Borrow<T>` parameter left a bare `todo!()` to fall back to
-/// `()` (E0277). Each reflector −1 (`Asset`).
-const ERROR_CEILING: u32 = 122;
+/// `()` (E0277). Each reflector −2 (`Asset`, in `expires` and
+/// `extend_asset_ttl`; #225's holed tail exposed the one in `expires`).
+const ERROR_CEILING: u32 = 119;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
