@@ -985,7 +985,13 @@ use std::process::Command;
 /// under `u128`, E0308; five `get_value` readers returned `invoke::<Val>`
 /// under `invoke::<Val> != 2`, E0369 + E0308); comet −1 (`allowance(..) ->
 /// i128` ended in `env.ledger().sequence()`).
-const ERROR_CEILING: u32 = 102;
+/// 102 → 96 (issue #66): a straight-line redefinition of a local in the
+/// block that declares it is a new binding, so a WASM slot reused for
+/// successive values gets one type per value; a `let`+`if` fold whose
+/// condition reads the variable is no longer folded. soroswap −6
+/// (`create_pair`'s `vp`: key, pair hash, digest, deployed pair; E0308 ×4,
+/// E0277, E0599 `get_tag` on the key).
+const ERROR_CEILING: u32 = 96;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
