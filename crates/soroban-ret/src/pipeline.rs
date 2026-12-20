@@ -1079,6 +1079,8 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
             crate::ir::correctness::annotate_gets_by_field_reads(body, &registry, &stored_types);
         let body = crate::ir::stored_types::rebind_struct_slots(body, &registry);
         let body = crate::ir::correctness::tuple_payloads_from_vecs(body, &registry);
+        let body =
+            crate::ir::correctness::annotate_round_trip_and_membership_gets(body, &func.params);
         let body = annotate_uninferable_gets(body, body_supplies_tail);
         let body = annotate_uninferable_collections(body);
         // A digest returned where the function declares `BytesN<N>` (or a
@@ -1127,6 +1129,8 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         // rustc picks. Collapsing each read to the hole it is drops the conflict
         // and loses nothing: there was no value in the slot to name.
         let body = husk_unbound_local_uses(body, &func.params);
+        // After the husk: an unbound local it holed may be compared.
+        let body = crate::ir::correctness::hole_hole_literal_comparisons(body);
         let body = clone_reused_move_params(body, &func.params);
         func.body = shadow_straight_line_redefinitions(body);
     }

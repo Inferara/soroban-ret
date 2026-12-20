@@ -1009,7 +1009,11 @@ use std::process::Command;
 /// (E0609). phoenix-amm: an untyped call whose result is the next call's
 /// address returns an `Address` (E0308). fxdao-vault: a `match` on an
 /// argument the walk followed into only some arms gets a hole arm (E0004).
-const ERROR_CEILING: u32 = 74;
+/// 74 → 67 (issue #66): comet 8 → 1. A comparison of a hole (or a chain
+/// rooted at one) with an integer literal is a hole (E0277 ×2); a storage
+/// read only written back to its key is read as `Val`, and one only tested
+/// with `contains_key(param)` as `Map<ParamType, Val>` (E0282/E0283/E0284).
+const ERROR_CEILING: u32 = 67;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
