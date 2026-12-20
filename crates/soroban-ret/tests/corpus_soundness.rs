@@ -999,7 +999,12 @@ use std::process::Command;
 /// collection (`vec.push_back(x).first_index_of(y)`, `map.set(k, v)
 /// .contains_key(k)`) is a hole; the SDK's mutators return `()`. The blend
 /// pools −4 each (E0599).
-const ERROR_CEILING: u32 = 82;
+/// 82 → 77 (issue #66): arithmetic on a `bool` literal (an integer the lift
+/// typed `false`) is a hole; an unread `len()` of a contract-type argument
+/// is dropped; empty `deploy_v2` constructor arguments are a `Vec<Val>`.
+/// reflector −2 each (E0369, E0599 `len` on `FeeConfig`); aqua-amm −1
+/// (E0369 `false + false`, and the E0283 it hid on `Vec::new(&env)`).
+const ERROR_CEILING: u32 = 77;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
