@@ -233,12 +233,12 @@
     {
       "file": "soroswap-CA4HEQTL.wasm",
       "entity": "Soroswap",
-      "restoration_pct": 89.1,
+      "restoration_pct": 88.9,
       "spec_functions": 12,
       "fn_clean": 4,
       "fn_partial": 8,
       "fn_logic_lost": 0,
-      "artifacts_total": 37,
+      "artifacts_total": 38,
       "wasm_size": 9894,
       "error": null
     },
