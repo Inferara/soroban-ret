@@ -805,6 +805,19 @@ fn generate_expr_base(expr: &SorobanExpr) -> TokenStream {
             if method == "to_xdr" && args.is_empty() {
                 return quote! { #obj.to_xdr(&env) };
             }
+            // The host's `create_contract_with_constructor` takes a vector
+            // of `Val`s, and `Vec<Val>` is the SDK's `ConstructorArgs` for
+            // it. An empty one built in place has nothing else to type its
+            // elements (E0283, issue #66: aqua-amm's `init_standard_pool`):
+            // pin them to `Val`, the type the host reads.
+            if method == "deploy_v2"
+                && let [hash, SorobanExpr::CollectionNew(c)] = args.as_slice()
+                && c == "Vec"
+            {
+                cov_mark::hit!(empty_constructor_args_typed);
+                let hash = generate_expr(hash);
+                return quote! { #obj.deploy_v2(#hash, Vec::<soroban_sdk::Val>::new(&env)) };
+            }
             // The SDK's `append` (`Bytes`, `Vec`) takes the other collection
             // by reference: `append(&mut self, other: &Self)`. A `!`-rooted
             // argument stays bare — it coerces to the reference (issue #73).
@@ -2660,6 +2673,24 @@ mod generate_expr_tests {
             vec![],
         ))));
         assert!(fresh.contains("push_front"), "{fresh}");
+    }
+
+    #[test]
+    fn empty_constructor_args_are_a_vec_of_val() {
+        use SorobanExpr as E;
+        let deploy = E::MethodCall {
+            object: boxed(E::Param("deployer".into())),
+            method: "deploy_v2".into(),
+            args: vec![E::Param("hash".into()), E::CollectionNew("Vec".into())],
+        };
+        let out = {
+            cov_mark::check!(empty_constructor_args_typed);
+            collapse(&s(generate_expr(&deploy)))
+        };
+        assert_eq!(
+            out,
+            "deployer . deploy_v2 (hash , Vec :: < soroban_sdk :: Val > :: new (& env))"
+        );
     }
 
     // ----- Heterogeneous key vecs -> Vec<Val> -----

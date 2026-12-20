@@ -3929,6 +3929,113 @@ fn is_raw_val_invoke(e: &SorobanExpr) -> bool {
         if crate::pipeline::is_raw_val_type(return_type))
 }
 
+/// Arithmetic on a `bool` literal: the lift typed an integer it lost as
+/// `false`/`true` (issue #66: reflector's `false - resolution * records <
+/// false`, aqua-amm's `false + false`). Rust has no arithmetic on `bool`
+/// (E0369), and which integer it was is not known, so the arithmetic is a
+/// hole.
+pub fn hole_bool_arithmetic(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    fn is_bool(e: &SorobanExpr) -> bool {
+        matches!(e, SorobanExpr::BoolLiteral(_))
+    }
+    fn rewrite(e: SorobanExpr) -> SorobanExpr {
+        match e {
+            SorobanExpr::Add(a, b)
+            | SorobanExpr::Sub(a, b)
+            | SorobanExpr::Mul(a, b)
+            | SorobanExpr::Div(a, b)
+            | SorobanExpr::Rem(a, b)
+                if is_bool(&a) || is_bool(&b) =>
+            {
+                cov_mark::hit!(bool_arithmetic_holed);
+                SorobanExpr::UnknownVal
+            }
+            other => map_subexprs(other, &rewrite),
+        }
+    }
+    map_exprs_in_stmts(stmts, &rewrite)
+}
+
+/// `let n = arg.len();` where `arg` is a parameter of a contract type and
+/// nothing reads `n`: the SDK's decode of an enum argument reads the length
+/// of its encoding (issue #66: reflector's `set_fee_config`), which the
+/// typed argument already did. The SDK type has no `len()` (E0599), and the
+/// unread length has no effect, so the binding goes.
+pub fn drop_unread_contract_type_lengths(
+    stmts: Vec<SorobanStmt>,
+    params: &[FnParam],
+) -> Vec<SorobanStmt> {
+    let mut read = HashSet::new();
+    for_each_expr_in_stmts(&stmts, &mut |e| visit_expr_names(e, &mut read));
+    fn walk(
+        stmts: Vec<SorobanStmt>,
+        params: &[FnParam],
+        read: &HashSet<String>,
+    ) -> Vec<SorobanStmt> {
+        let go = |b: Vec<SorobanStmt>| walk(b, params, read);
+        stmts
+            .into_iter()
+            .filter_map(|stmt| match stmt {
+                SorobanStmt::Let {
+                    ref name,
+                    value:
+                        SorobanExpr::MethodCall {
+                            ref object,
+                            ref method,
+                            ref args,
+                        },
+                    ..
+                } if method == "len"
+                    && args.is_empty()
+                    && !read.contains(name)
+                    && matches!(object.as_ref(), SorobanExpr::Param(p)
+                        if params.iter().any(|fp| fp.name == *p
+                            && matches!(fp.type_def, ScSpecTypeDef::Udt(_)))) =>
+                {
+                    cov_mark::hit!(unread_contract_type_length_dropped);
+                    None
+                }
+                SorobanStmt::If {
+                    condition,
+                    then_body,
+                    else_body,
+                } => Some(SorobanStmt::If {
+                    condition,
+                    then_body: go(then_body),
+                    else_body: go(else_body),
+                }),
+                SorobanStmt::Match { scrutinee, arms } => Some(SorobanStmt::Match {
+                    scrutinee,
+                    arms: arms
+                        .into_iter()
+                        .map(|a| MatchArm {
+                            pattern: a.pattern,
+                            body: go(a.body),
+                        })
+                        .collect(),
+                }),
+                SorobanStmt::Loop { body } => Some(SorobanStmt::Loop { body: go(body) }),
+                SorobanStmt::Block(body) => Some(SorobanStmt::Block(go(body))),
+                SorobanStmt::For {
+                    var,
+                    start,
+                    end,
+                    step,
+                    body,
+                } => Some(SorobanStmt::For {
+                    var,
+                    start,
+                    end,
+                    step,
+                    body: go(body),
+                }),
+                other => Some(other),
+            })
+            .collect()
+    }
+    walk(stmts, params, &read)
+}
+
 /// A `Val` tag check the earlier passes could not prove redundant, nor
 /// recognize as a trap to drop, still reads `x.get_tag() == Tag::Name`:
 /// neither `get_tag()` nor `Tag` is public SDK surface, so it can never
@@ -5268,6 +5375,75 @@ mod tests {
         assert_eq!(parts(0), (SorobanExpr::UnknownVal, 1, 1), "{out:?}");
         assert_eq!(parts(1), (SorobanExpr::UnknownVal, 1, 0), "{out:?}");
         assert_eq!(parts(2), (SorobanExpr::Param("c".into()), 1, 0), "{out:?}");
+    }
+
+    #[test]
+    fn arithmetic_on_a_bool_literal_is_a_hole() {
+        let b = |e| Box::new(e);
+        let body = vec![SorobanStmt::Return(Some(SorobanExpr::Lt(
+            b(SorobanExpr::Sub(
+                b(SorobanExpr::BoolLiteral(false)),
+                b(SorobanExpr::Param("x".into())),
+            )),
+            b(SorobanExpr::Add(
+                b(SorobanExpr::Param("x".into())),
+                b(SorobanExpr::U32Literal(1)),
+            )),
+        )))];
+        let out = {
+            cov_mark::check!(bool_arithmetic_holed);
+            hole_bool_arithmetic(body)
+        };
+        let SorobanStmt::Return(Some(SorobanExpr::Lt(l, r))) = &out[0] else {
+            panic!("{out:?}");
+        };
+        assert_eq!(**l, SorobanExpr::UnknownVal, "{out:?}");
+        assert!(matches!(**r, SorobanExpr::Add(..)), "{out:?}");
+    }
+
+    #[test]
+    fn an_unread_length_of_a_contract_type_argument_is_dropped() {
+        let udt = ScSpecTypeDef::Udt(stellar_xdr::ScSpecTypeUdt {
+            name: "FeeConfig".try_into().unwrap(),
+        });
+        let params = [
+            FnParam {
+                name: "cfg".into(),
+                type_def: udt,
+            },
+            FnParam {
+                name: "v".into(),
+                type_def: ScSpecTypeDef::Vec(Box::new(stellar_xdr::ScSpecTypeVec {
+                    element_type: Box::new(ScSpecTypeDef::U32),
+                })),
+            },
+        ];
+        let len_of = |name: &str, of: &str| SorobanStmt::Let {
+            name: name.into(),
+            mutable: false,
+            value: SorobanExpr::MethodCall {
+                object: Box::new(SorobanExpr::Param(of.into())),
+                method: "len".into(),
+                args: vec![],
+            },
+        };
+        let body = vec![
+            len_of("len", "cfg"),
+            len_of("n", "cfg"),
+            len_of("m", "v"),
+            SorobanStmt::Return(Some(SorobanExpr::Add(
+                Box::new(SorobanExpr::NamedLocal("n".into())),
+                Box::new(SorobanExpr::NamedLocal("m".into())),
+            ))),
+        ];
+        let out = {
+            cov_mark::check!(unread_contract_type_length_dropped);
+            drop_unread_contract_type_lengths(body, &params)
+        };
+        // `len` goes; `n` is read; `m` is the length of a real `Vec`.
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert!(matches!(&out[0], SorobanStmt::Let { name, .. } if name == "n"));
+        assert!(matches!(&out[1], SorobanStmt::Let { name, .. } if name == "m"));
     }
 
     #[test]
