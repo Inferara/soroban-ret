@@ -6690,3 +6690,22 @@ fn a_returned_index_or_untyped_call_result_is_a_hole() {
         "{body}"
     );
 }
+
+/// A slot the WASM reuses for successive values is a new binding at each
+/// straight-line redefinition, and the value read is tested, not the key
+/// (issue #66): soroswap's `create_pair` kept a key, the stored pair hash, a
+/// digest and the deployed pair in one `vp` (E0308 ×4, E0277).
+#[test]
+fn a_reused_slot_is_a_new_binding_per_value() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/soroswap-CA4HEQTL.wasm"
+    ))
+    .expect("soroswap should decompile");
+    let body = body_after(&src, "pub fn create_pair(");
+    assert!(
+        body.contains("let mut vp = env.storage().persistent().get(&vp).unwrap();"),
+        "{body}"
+    );
+    assert!(body.contains("let mut vp = env.crypto().sha256("), "{body}");
+    assert!(!body.contains("let vp = if vp."), "{body}");
+}

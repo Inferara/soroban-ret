@@ -1122,7 +1122,8 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         // rustc picks. Collapsing each read to the hole it is drops the conflict
         // and loses nothing: there was no value in the slot to name.
         let body = husk_unbound_local_uses(body, &func.params);
-        func.body = clone_reused_move_params(body, &func.params);
+        let body = clone_reused_move_params(body, &func.params);
+        func.body = shadow_straight_line_redefinitions(body);
     }
 
     // Stage 5: Generate Rust source
@@ -4600,6 +4601,104 @@ pub(crate) fn is_raw_val_type(return_type: &Option<String>) -> bool {
             t == "Val" || t == "soroban_sdk::Val"
         }
     }
+}
+
+/// A straight-line redefinition `x = v;` in the block that declares
+/// `let mut x` is a new binding `let x = v;` (issue #66). The WASM reuses
+/// one local for successive values (soroswap's `create_pair` keeps a key, a
+/// stored hash, a digest and a deployed address in one slot); one Rust
+/// variable cannot have all their types. A `let` in the same block shadows
+/// the earlier binding from that point on, which is exactly what the
+/// assignment did: nothing before it reads the new value, and nothing
+/// outside the block sees either. An assignment under a branch or loop
+/// merges values and is left alone.
+fn shadow_straight_line_redefinitions(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    fn assigned_in(stmts: &[SorobanStmt], name: &str) -> bool {
+        stmts.iter().any(|s| match s {
+            SorobanStmt::Assign { target, .. } => target == name,
+            SorobanStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => assigned_in(then_body, name) || assigned_in(else_body, name),
+            SorobanStmt::Match { arms, .. } => arms.iter().any(|a| assigned_in(&a.body, name)),
+            SorobanStmt::Loop { body }
+            | SorobanStmt::Block(body)
+            | SorobanStmt::For { body, .. } => assigned_in(body, name),
+            _ => false,
+        })
+    }
+    let mut declared: HashSet<String> = HashSet::new();
+    let mut out: Vec<SorobanStmt> = Vec::with_capacity(stmts.len());
+    let mut rest: Vec<SorobanStmt> = stmts;
+    rest.reverse();
+    while let Some(stmt) = rest.pop() {
+        let stmt = match stmt {
+            SorobanStmt::Let {
+                name,
+                mutable,
+                value,
+            } => {
+                declared.insert(name.clone());
+                SorobanStmt::Let {
+                    name,
+                    mutable,
+                    value,
+                }
+            }
+            SorobanStmt::Assign { target, value } if declared.contains(&target) => {
+                cov_mark::hit!(straight_line_redefinition_shadowed);
+                // `rest` is reversed: everything after this statement.
+                let mutable = assigned_in(&rest, &target);
+                SorobanStmt::Let {
+                    name: target,
+                    mutable,
+                    value,
+                }
+            }
+            SorobanStmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => SorobanStmt::If {
+                condition,
+                then_body: shadow_straight_line_redefinitions(then_body),
+                else_body: shadow_straight_line_redefinitions(else_body),
+            },
+            SorobanStmt::Match { scrutinee, arms } => SorobanStmt::Match {
+                scrutinee,
+                arms: arms
+                    .into_iter()
+                    .map(|mut a| {
+                        a.body = shadow_straight_line_redefinitions(std::mem::take(&mut a.body));
+                        a
+                    })
+                    .collect(),
+            },
+            SorobanStmt::Loop { body } => SorobanStmt::Loop {
+                body: shadow_straight_line_redefinitions(body),
+            },
+            SorobanStmt::Block(body) => {
+                SorobanStmt::Block(shadow_straight_line_redefinitions(body))
+            }
+            SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body,
+            } => SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body: shadow_straight_line_redefinitions(body),
+            },
+            other => other,
+        };
+        out.push(stmt);
+    }
+    out
 }
 
 /// A value the function returns (a `return e`, or its tail) whose own shape
@@ -10127,6 +10226,61 @@ mod tests {
             &SorobanExpr::LedgerTimestamp,
             &ScSpecTypeDef::U64
         ));
+    }
+
+    /// A straight-line `x = v;` in the block that declares `let mut x` is a
+    /// new binding (issue #66); one under a branch, or to a name declared in
+    /// an outer block, is left an assignment. The new binding is `mut` only
+    /// when something after it still assigns.
+    #[test]
+    fn a_straight_line_redefinition_is_a_new_binding() {
+        use SorobanExpr as E;
+        let assign = |v: u32| SorobanStmt::Assign {
+            target: "x".into(),
+            value: E::U32Literal(v),
+        };
+        let body = vec![
+            SorobanStmt::Let {
+                name: "x".into(),
+                mutable: true,
+                value: E::U32Literal(0),
+            },
+            SorobanStmt::If {
+                condition: E::Param("c".into()),
+                then_body: vec![assign(1)],
+                else_body: vec![],
+            },
+            assign(2),
+            SorobanStmt::If {
+                condition: E::Param("c".into()),
+                then_body: vec![assign(3)],
+                else_body: vec![],
+            },
+            assign(4),
+            SorobanStmt::Block(vec![assign(5)]),
+        ];
+        let out = {
+            cov_mark::check!(straight_line_redefinition_shadowed);
+            shadow_straight_line_redefinitions(body)
+        };
+        let is_let = |s: &SorobanStmt, mutable: bool, v: u32| {
+            matches!(s, SorobanStmt::Let { name, mutable: m, value: E::U32Literal(x) }
+                if name == "x" && *m == mutable && *x == v)
+        };
+        let branch_assigns = |s: &SorobanStmt| {
+            matches!(s, SorobanStmt::If { then_body, .. }
+                if matches!(then_body.as_slice(), [SorobanStmt::Assign { .. }]))
+        };
+        assert!(is_let(&out[0], true, 0), "{out:?}");
+        assert!(branch_assigns(&out[1]), "{out:?}");
+        assert!(is_let(&out[2], true, 2), "{out:?}");
+        assert!(branch_assigns(&out[3]), "{out:?}");
+        // `x = 5` in the nested block still assigns the outer `x`.
+        assert!(is_let(&out[4], true, 4), "{out:?}");
+        assert!(
+            matches!(&out[5], SorobanStmt::Block(b) if matches!(b.as_slice(), [SorobanStmt::Assign { .. }])),
+            "{out:?}"
+        );
     }
 
     /// A digest a function returns for a declared `BytesN<32>` (or a tuple
