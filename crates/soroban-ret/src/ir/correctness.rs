@@ -3920,8 +3920,10 @@ fn never_rooted_with(e: &SorobanExpr, never: &HashSet<String>) -> bool {
         return never.contains(&name);
     }
     match e {
+        // `e.is_never_rooted()` too: a push chain on a fresh `Vec` whose
+        // first effect is a hole has no `!` root of its own.
         SorobanExpr::MethodCall { object, .. } | SorobanExpr::FieldAccess { object, .. } => {
-            never_rooted_with(object, never)
+            never_rooted_with(object, never) || e.is_never_rooted()
         }
         SorobanExpr::ValConvert { value, .. } => never_rooted_with(value, never),
         SorobanExpr::Add(a, b)
