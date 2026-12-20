@@ -2249,7 +2249,10 @@ pub fn lifetime_extensions_under_has(
 /// followed; which one runs is unknown, and so is what the others do. Left
 /// out, the `match` does not compile (E0004), and an empty arm would claim
 /// the other variants do nothing (reflector's `base()` decodes a stored
-/// `Asset` and followed only `Stellar`).
+/// `Asset` and followed only `Stellar`). The same holds for a `match` on a
+/// known value (issue #66: fxdao-vault's `evict` matches its `prev_key`
+/// argument and followed only `Some`): which arm runs is known, what the
+/// variants the walk did not follow do is not.
 pub fn complete_hole_scrutinee_matches(
     stmts: Vec<SorobanStmt>,
     registry: &TypeRegistry,
@@ -2271,9 +2274,8 @@ fn complete_hole_match_stmt(stmt: SorobanStmt, registry: &TypeRegistry) -> Sorob
                     body: rec(a.body),
                 })
                 .collect();
-            if matches!(scrutinee, SorobanExpr::UnknownVal)
-                && let Some(MatchPattern::EnumVariant { type_name, .. }) =
-                    arms.first().map(|a| &a.pattern)
+            if let Some(MatchPattern::EnumVariant { type_name, .. }) =
+                arms.first().map(|a| &a.pattern)
                 && let Some(spec) = registry.unions.get(type_name)
             {
                 let mut covered: Vec<&str> = Vec::new();
@@ -3929,6 +3931,294 @@ fn is_raw_val_invoke(e: &SorobanExpr) -> bool {
         if crate::pipeline::is_raw_val_type(return_type))
 }
 
+/// An untyped contract call whose result is the address of the very next
+/// call: `let q = invoke::<Val>(..); <invoke>(&q, ..)`, or the same with
+/// `q` copied into `v` as the whole body of an `if` right before
+/// `<invoke>(&v, ..)` (issue #66: phoenix-amm's `swap` calls the pool its
+/// factory's `query_for_pool_by_token_pair` returned). Every path from the
+/// result reaches the call, and the host traps calling anything but an
+/// address, so the call returns an `Address`: typing it so traps on the
+/// same states. Rust needs it to (E0308, `&Val` for `&Address`).
+pub fn type_called_addresses(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    fn call_on(stmt: &SorobanStmt) -> Option<String> {
+        let e = match stmt {
+            SorobanStmt::Expr(e) | SorobanStmt::Return(Some(e)) => e,
+            SorobanStmt::Let { value, .. } | SorobanStmt::Assign { value, .. } => value,
+            _ => return None,
+        };
+        let e = match e {
+            SorobanExpr::CastAs { value, .. } => value.as_ref(),
+            e => e,
+        };
+        match e {
+            SorobanExpr::InvokeContract { address, .. }
+            | SorobanExpr::TryInvokeContract { address, .. } => match address.as_ref() {
+                SorobanExpr::NamedLocal(n) => Some(n.clone()),
+                SorobanExpr::Local(i) => Some(format!("var_{i}")),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    fn type_let(stmt: &mut SorobanStmt, want: &str) -> bool {
+        if let SorobanStmt::Let {
+            name,
+            value: SorobanExpr::InvokeContract { return_type, .. },
+            ..
+        } = stmt
+            && name == want
+            && crate::pipeline::is_raw_val_type(return_type)
+        {
+            cov_mark::hit!(called_address_typed);
+            *return_type = Some("Address".into());
+            return true;
+        }
+        false
+    }
+    fn walk(mut stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+        for i in 0..stmts.len().saturating_sub(1) {
+            let Some(target) = call_on(&stmts[i + 1]) else {
+                continue;
+            };
+            match &mut stmts[i] {
+                SorobanStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } if else_body.is_empty() && then_body.len() == 2 => {
+                    let copied = match &then_body[1] {
+                        SorobanStmt::Assign {
+                            target: v,
+                            value: SorobanExpr::NamedLocal(q),
+                        } if *v == target => q.clone(),
+                        _ => continue,
+                    };
+                    type_let(&mut then_body[0], &copied);
+                }
+                stmt => {
+                    type_let(stmt, &target);
+                }
+            }
+        }
+        stmts
+            .into_iter()
+            .map(|stmt| match stmt {
+                SorobanStmt::If {
+                    condition,
+                    then_body,
+                    else_body,
+                } => SorobanStmt::If {
+                    condition,
+                    then_body: walk(then_body),
+                    else_body: walk(else_body),
+                },
+                SorobanStmt::Match { scrutinee, arms } => SorobanStmt::Match {
+                    scrutinee,
+                    arms: arms
+                        .into_iter()
+                        .map(|a| MatchArm {
+                            pattern: a.pattern,
+                            body: walk(a.body),
+                        })
+                        .collect(),
+                },
+                SorobanStmt::Loop { body } => SorobanStmt::Loop { body: walk(body) },
+                SorobanStmt::Block(body) => SorobanStmt::Block(walk(body)),
+                SorobanStmt::For {
+                    var,
+                    start,
+                    end,
+                    step,
+                    body,
+                } => SorobanStmt::For {
+                    var,
+                    start,
+                    end,
+                    step,
+                    body: walk(body),
+                },
+                other => other,
+            })
+            .collect()
+    }
+    walk(stmts)
+}
+
+/// `let x = get(&k);` inside `if has(&k) { .. }` (or `if exists`, with
+/// `let exists = has(&k)`), where every use of `x` reads a field: the read
+/// is `Some` there, and a field is read off the value, so the read is
+/// `get(&k).unwrap()` (issue #66: blend-emitter's `get_queued_swap`, whose
+/// twin `cancel_swap_backstop` already lifts with the unwrap). Rust has no
+/// field on the `Option` (E0609). A removal of a key ends what its `has`
+/// proved for the rest of that block.
+pub fn unwrap_present_field_read_gets(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    type Guard = (StorageType, SorobanExpr);
+    fn count(
+        e: &SorobanExpr,
+        total: &mut HashMap<String, usize>,
+        field: &mut HashMap<String, usize>,
+    ) {
+        match e {
+            SorobanExpr::FieldAccess { object, .. } => {
+                if let SorobanExpr::NamedLocal(n) = object.as_ref() {
+                    *field.entry(n.clone()).or_default() += 1;
+                    *total.entry(n.clone()).or_default() += 1;
+                    return;
+                }
+            }
+            SorobanExpr::NamedLocal(n) => *total.entry(n.clone()).or_default() += 1,
+            _ => {}
+        }
+        for_each_subexpr(e, &mut |c| count(c, total, field));
+    }
+    fn guard_of(cond: &SorobanExpr, lets: &HashMap<String, SorobanExpr>) -> Option<Guard> {
+        match cond {
+            SorobanExpr::StorageHas { storage_type, key } => Some((*storage_type, (**key).clone())),
+            SorobanExpr::NamedLocal(n) => match lets.get(n)? {
+                SorobanExpr::StorageHas { storage_type, key } => {
+                    Some((*storage_type, (**key).clone()))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    fn removes(stmt: &SorobanStmt) -> bool {
+        let mut found = false;
+        let body = std::slice::from_ref(stmt);
+        for_each_expr_in_stmts(body, &mut |e| {
+            fn walk(e: &SorobanExpr, found: &mut bool) {
+                if matches!(e, SorobanExpr::StorageRemove { .. }) {
+                    *found = true;
+                }
+                for_each_subexpr(e, &mut |c| walk(c, found));
+            }
+            walk(e, &mut found);
+        });
+        found
+    }
+    fn unwrapped(value: &SorobanExpr, guards: &[Guard]) -> Option<SorobanExpr> {
+        match value {
+            SorobanExpr::StorageGet {
+                storage_type,
+                key,
+                unwrap: false,
+                on_missing: None,
+            } if guards
+                .iter()
+                .any(|(st, k)| st == storage_type && k == key.as_ref()) =>
+            {
+                Some(SorobanExpr::StorageGet {
+                    storage_type: *storage_type,
+                    key: key.clone(),
+                    unwrap: true,
+                    on_missing: None,
+                })
+            }
+            SorobanExpr::CastAs { value, target_type } => Some(SorobanExpr::CastAs {
+                value: Box::new(unwrapped(value, guards)?),
+                target_type: target_type.clone(),
+            }),
+            _ => None,
+        }
+    }
+    struct Ctx<'a> {
+        lets: &'a HashMap<String, SorobanExpr>,
+        total: &'a HashMap<String, usize>,
+        field: &'a HashMap<String, usize>,
+    }
+    fn walk(stmts: Vec<SorobanStmt>, guards: &[Guard], cx: &Ctx) -> Vec<SorobanStmt> {
+        let mut guards = guards.to_vec();
+        let mut out = Vec::with_capacity(stmts.len());
+        for stmt in stmts {
+            if removes(&stmt) {
+                guards.clear();
+            }
+            out.push(match stmt {
+                SorobanStmt::Let {
+                    name,
+                    mutable,
+                    value,
+                } => {
+                    let all_fields = cx
+                        .total
+                        .get(&name)
+                        .is_some_and(|t| *t > 0 && cx.field.get(&name) == Some(t))
+                        && cx.lets.contains_key(&name);
+                    match unwrapped(&value, &guards).filter(|_| all_fields) {
+                        Some(value) => {
+                            cov_mark::hit!(present_field_read_get_unwrapped);
+                            SorobanStmt::Let {
+                                name,
+                                mutable,
+                                value,
+                            }
+                        }
+                        None => SorobanStmt::Let {
+                            name,
+                            mutable,
+                            value,
+                        },
+                    }
+                }
+                SorobanStmt::If {
+                    condition,
+                    then_body,
+                    else_body,
+                } => {
+                    let mut inner = guards.clone();
+                    inner.extend(guard_of(&condition, cx.lets));
+                    SorobanStmt::If {
+                        condition,
+                        then_body: walk(then_body, &inner, cx),
+                        else_body: walk(else_body, &guards, cx),
+                    }
+                }
+                SorobanStmt::Match { scrutinee, arms } => SorobanStmt::Match {
+                    scrutinee,
+                    arms: arms
+                        .into_iter()
+                        .map(|a| MatchArm {
+                            pattern: a.pattern,
+                            body: walk(a.body, &guards, cx),
+                        })
+                        .collect(),
+                },
+                SorobanStmt::Block(body) => SorobanStmt::Block(walk(body, &guards, cx)),
+                // A loop body runs again after its own removals: no guard
+                // from outside is carried in.
+                SorobanStmt::Loop { body } => SorobanStmt::Loop {
+                    body: walk(body, &[], cx),
+                },
+                SorobanStmt::For {
+                    var,
+                    start,
+                    end,
+                    step,
+                    body,
+                } => SorobanStmt::For {
+                    var,
+                    start,
+                    end,
+                    step,
+                    body: walk(body, &[], cx),
+                },
+                other => other,
+            });
+        }
+        out
+    }
+    let lets = super::stored_types::single_lets(&stmts);
+    let (mut total, mut field) = (HashMap::new(), HashMap::new());
+    for_each_expr_in_stmts(&stmts, &mut |e| count(e, &mut total, &mut field));
+    let cx = Ctx {
+        lets: &lets,
+        total: &total,
+        field: &field,
+    };
+    walk(stmts, &[], &cx)
+}
+
 /// Arithmetic on a `bool` literal: the lift typed an integer it lost as
 /// `false`/`true` (issue #66: reflector's `false - resolution * records <
 /// false`, aqua-amm's `false + false`). Rust has no arithmetic on `bool`
@@ -5378,6 +5668,116 @@ mod tests {
     }
 
     #[test]
+    fn a_field_read_of_a_get_its_has_guards_is_unwrapped() {
+        let key = || SorobanExpr::SymbolLiteral("Swap".into());
+        let get = || SorobanExpr::CastAs {
+            value: Box::new(SorobanExpr::StorageGet {
+                storage_type: StorageType::Persistent,
+                key: Box::new(key()),
+                unwrap: false,
+                on_missing: None,
+            }),
+            target_type: "Swap".into(),
+        };
+        let has = || SorobanExpr::StorageHas {
+            storage_type: StorageType::Persistent,
+            key: Box::new(key()),
+        };
+        let field = |n: &str| SorobanExpr::FieldAccess {
+            object: Box::new(SorobanExpr::NamedLocal(n.into())),
+            field: "unlock_time".into(),
+        };
+        let let_ = |n: &str, value| SorobanStmt::Let {
+            name: n.into(),
+            mutable: false,
+            value,
+        };
+        let body = vec![
+            let_("exists", has()),
+            SorobanStmt::If {
+                condition: SorobanExpr::NamedLocal("exists".into()),
+                then_body: vec![
+                    let_("swap", get()),
+                    let_("t", field("swap")),
+                    // Read whole: stays an `Option`.
+                    let_("whole", get()),
+                    SorobanStmt::Return(Some(SorobanExpr::NamedLocal("whole".into()))),
+                ],
+                else_body: vec![],
+            },
+            // Not under the guard.
+            let_("bare", get()),
+            let_("u", field("bare")),
+        ];
+        let out = {
+            cov_mark::check!(present_field_read_get_unwrapped);
+            unwrap_present_field_read_gets(body)
+        };
+        let unwraps = |s: &SorobanStmt| {
+            matches!(s, SorobanStmt::Let { value: SorobanExpr::CastAs { value, .. }, .. }
+                if matches!(value.as_ref(), SorobanExpr::StorageGet { unwrap: true, .. }))
+        };
+        let SorobanStmt::If { then_body, .. } = &out[1] else {
+            panic!("{out:?}")
+        };
+        assert!(unwraps(&then_body[0]), "{out:?}");
+        assert!(!unwraps(&then_body[2]), "{out:?}");
+        assert!(!unwraps(&out[2]), "{out:?}");
+    }
+
+    #[test]
+    fn an_untyped_call_result_called_next_is_an_address() {
+        let call = |address: SorobanExpr, f: &str| SorobanExpr::InvokeContract {
+            address: Box::new(address),
+            function: Box::new(SorobanExpr::SymbolLiteral(f.into())),
+            args: vec![],
+            return_type: None,
+        };
+        let let_call = |n: &str| SorobanStmt::Let {
+            name: n.into(),
+            mutable: false,
+            value: call(SorobanExpr::Param("factory".into()), "query"),
+        };
+        let body = vec![
+            SorobanStmt::If {
+                condition: SorobanExpr::Param("c".into()),
+                then_body: vec![
+                    let_call("q"),
+                    SorobanStmt::Assign {
+                        target: "var_17".into(),
+                        value: SorobanExpr::NamedLocal("q".into()),
+                    },
+                ],
+                else_body: vec![],
+            },
+            SorobanStmt::Expr(call(SorobanExpr::Local(17), "swap")),
+            let_call("p"),
+            SorobanStmt::Expr(call(SorobanExpr::NamedLocal("p".into()), "swap")),
+            // Not called next: left alone.
+            let_call("r"),
+            SorobanStmt::Expr(SorobanExpr::Param("other".into())),
+            SorobanStmt::Expr(call(SorobanExpr::NamedLocal("r".into()), "swap")),
+        ];
+        let out = {
+            cov_mark::check!(called_address_typed);
+            type_called_addresses(body)
+        };
+        let ret = |s: &SorobanStmt| match s {
+            SorobanStmt::Let {
+                value: SorobanExpr::InvokeContract { return_type, .. },
+                ..
+            } => return_type.clone(),
+            other => panic!("{other:?}"),
+        };
+        let SorobanStmt::If { then_body, .. } = &out[0] else {
+            panic!("{out:?}")
+        };
+        assert_eq!(ret(&then_body[0]).as_deref(), Some("Address"));
+        assert_eq!(ret(&out[2]).as_deref(), Some("Address"));
+        assert_eq!(ret(&out[4]), None);
+    }
+
+    #[test]
     fn arithmetic_on_a_bool_literal_is_a_hole() {
         let b = |e| Box::new(e);
         let body = vec![SorobanStmt::Return(Some(SorobanExpr::Lt(
@@ -5607,9 +6007,11 @@ mod tests {
             arms_after(SorobanExpr::UnknownVal, vec![arm("Stellar"), arm("Other")]).len(),
             2
         );
+        // A match on a known value the walk followed into only some arms of
+        // gets the same hole arm (issue #66, fxdao-vault's `evict`).
         assert_eq!(
             arms_after(SorobanExpr::Param("a".into()), vec![arm("Stellar")]).len(),
-            1
+            2
         );
     }
 

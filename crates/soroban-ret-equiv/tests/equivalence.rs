@@ -122,6 +122,9 @@ const MUST_EXECUTE_CONTRACTS: &[&str] = &[
     "ybx-claim-contract-CBBM3WOK",
     "arb-bot-contract-CCBVCCNP",
     "fxdao-oracle-CB5OTV4G",
+    "blend-emitter-CCOQM6S7",
+    "phoenix-amm-CCLZRD4E",
+    "fxdao-vault-CCUN4RXU",
 ];
 
 /// Minimum functions differentially executed. Guards against silent coverage
@@ -193,7 +196,18 @@ const EXECUTED_FN_FLOOR: usize = 140;
 /// constants (issue #80): `test_constructor` stores the decoded
 /// `init_value` and `init_value * 2`, and `test_import_contract` passes the
 /// decoded `x` and `y`, so their cases run past those values (146 fewer).
-const HOLE_CASE_CEILING: usize = 2584;
+///
+/// 3597 at issue #66's three one-error contracts, up from 2584:
+/// blend-emitter, phoenix-amm and fxdao-vault compile and are executed for
+/// the first time (22 functions, 1897 cases, 0 divergences). 1013 of their
+/// cases reach a hole, in 16 functions: blend-emitter's `distribute`,
+/// `drop`, `get_last_distro`, `get_queued_swap`, `initialize`,
+/// `queue_swap_backstop` and `swap_backstop`; fxdao-vault's `evict` and
+/// `upgrade`; phoenix-amm's `__constructor` (while registering),
+/// `accept_admin`, `propose_admin`, `revoke_admin_change`,
+/// `simulate_reverse_swap`, `simulate_swap` and `swap`. The other
+/// contracts' count is unchanged at 2584.
+const HOLE_CASE_CEILING: usize = 3597;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -227,7 +241,10 @@ const HOLE_CASE_CEILING: usize = 2584;
 ///
 /// 38 with issue #162's SDK 30 fixtures on top: `sdk30/test_events`'s
 /// `transfer` (see [`HOLE_CASE_CEILING`]).
-const HOLE_FN_CEILING: usize = 38;
+///
+/// 50 at issue #66's three one-error contracts, up from 34 measured (38
+/// allowed): the sixteen functions listed at [`HOLE_CASE_CEILING`].
+const HOLE_FN_CEILING: usize = 50;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against

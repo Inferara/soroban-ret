@@ -6712,3 +6712,36 @@ fn a_reused_slot_is_a_new_binding_per_value() {
     // which is not public SDK surface.
     assert!(!body.contains("get_tag"), "{body}");
 }
+
+/// Three contracts one error from compiling (issue #66): blend-emitter reads
+/// a field of a `get` its `has` guards (the read is `Some`, so unwrapped),
+/// phoenix-amm calls the pool its factory returned (the call returns an
+/// `Address`), fxdao-vault matches its `prev_key` argument and followed
+/// only `Some` (the other variant is a hole arm).
+#[test]
+fn three_one_error_contracts_get_their_last_fix() {
+    let emitter = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/blend-emitter-CCOQM6S7.wasm"
+    ))
+    .expect("blend-emitter should decompile");
+    let body = body_after(&emitter, "pub fn get_queued_swap(");
+    assert!(
+        body.contains(".get::<_, Swap>(&symbol_short!(\"Swap\"))\n                .unwrap();"),
+        "{body}"
+    );
+    let phoenix = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/phoenix-amm-CCLZRD4E.wasm"
+    ))
+    .expect("phoenix-amm should decompile");
+    assert!(
+        phoenix.contains("let query_for_pool_by_token_pair = env.invoke_contract::<Address>("),
+        "{phoenix}"
+    );
+    let vault = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/fxdao-vault-CCUN4RXU.wasm"
+    ))
+    .expect("fxdao-vault should decompile");
+    let body = body_after(&vault, "pub fn evict(");
+    assert!(body.contains("OptionalVaultKey::Some(_) =>"), "{body}");
+    assert!(body.contains("_ => {"), "{body}");
+}

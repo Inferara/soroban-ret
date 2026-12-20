@@ -1095,6 +1095,8 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         let body = crate::ir::correctness::hole_cross_width_comparisons(body, &func.params);
         let body = crate::ir::correctness::hole_val_tag_comparisons(body);
         let body = crate::ir::correctness::hole_bool_arithmetic(body);
+        let body = crate::ir::correctness::unwrap_present_field_read_gets(body);
+        let body = crate::ir::correctness::type_called_addresses(body);
         let body = crate::ir::correctness::drop_unread_contract_type_lengths(body, &func.params);
         // The reads are typed now: a struct rebuilt field by field from a
         // read of its own type is that read.
