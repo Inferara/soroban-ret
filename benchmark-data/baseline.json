@@ -161,12 +161,12 @@
     {
       "file": "fxdao-vault-CCUN4RXU.wasm",
       "entity": "FxDAO Vault",
-      "restoration_pct": 88.6,
+      "restoration_pct": 88.0,
       "spec_functions": 2,
       "fn_clean": 0,
       "fn_partial": 2,
       "fn_logic_lost": 0,
-      "artifacts_total": 13,
+      "artifacts_total": 14,
       "wasm_size": 10930,
       "error": null
     },

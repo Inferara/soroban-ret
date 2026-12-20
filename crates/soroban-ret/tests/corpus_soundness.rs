@@ -1004,7 +1004,12 @@ use std::process::Command;
 /// is dropped; empty `deploy_v2` constructor arguments are a `Vec<Val>`.
 /// reflector −2 each (E0369, E0599 `len` on `FeeConfig`); aqua-amm −1
 /// (E0369 `false + false`, and the E0283 it hid on `Vec::new(&env)`).
-const ERROR_CEILING: u32 = 77;
+/// 77 → 74 (issue #66): three contracts lose their last error and compile.
+/// blend-emitter: a field read of a `get` its `has` guards is unwrapped
+/// (E0609). phoenix-amm: an untyped call whose result is the next call's
+/// address returns an `Address` (E0308). fxdao-vault: a `match` on an
+/// argument the walk followed into only some arms gets a hole arm (E0004).
+const ERROR_CEILING: u32 = 74;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
