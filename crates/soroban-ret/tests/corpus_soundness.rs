@@ -1019,7 +1019,10 @@ use std::process::Command;
 /// 65 → 62 (issue #66): a panic with a lost error is the hole itself
 /// (blend-backstop `panic_with_error!(&env, todo!())`, E0277 ×2), and a
 /// presence-only `get(&k).is_none()` reads a `Val` (lightecho, E0284).
-const ERROR_CEILING: u32 = 62;
+/// 62 → 54 (issue #66): a field read off a storage read keyed by a hole is
+/// a hole (E0282: band 2, both blend pools 2, both reflectors 1), and band
+/// compiles once its holes-only vec is a `Vec<Val>`.
+const ERROR_CEILING: u32 = 54;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
