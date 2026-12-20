@@ -3931,6 +3931,220 @@ fn is_raw_val_invoke(e: &SorobanExpr) -> bool {
         if crate::pipeline::is_raw_val_type(return_type))
 }
 
+/// A comparison of a hole with an integer literal is a hole: the hole is
+/// evaluated whichever side it is on (a literal has no effect), so the
+/// comparison never completes. That includes a chain rooted at a hole
+/// (`todo!().slice(0, 16).len()`, rendered `todo!()`): its root is
+/// evaluated first. Rust cannot type it (`!` falls back to `()`, E0277;
+/// issue #66: comet's `while todo!() >= 1`).
+pub fn hole_hole_literal_comparisons(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    fn int_lit(e: &SorobanExpr) -> bool {
+        matches!(
+            e,
+            SorobanExpr::U32Literal(_)
+                | SorobanExpr::I32Literal(_)
+                | SorobanExpr::U64Literal(_)
+                | SorobanExpr::I64Literal(_)
+                | SorobanExpr::U128Literal(_)
+                | SorobanExpr::I128Literal(_)
+        )
+    }
+    fn rewrite(e: SorobanExpr) -> SorobanExpr {
+        match map_subexprs(e, &rewrite) {
+            SorobanExpr::Eq(a, b)
+            | SorobanExpr::Ne(a, b)
+            | SorobanExpr::Lt(a, b)
+            | SorobanExpr::Le(a, b)
+            | SorobanExpr::Gt(a, b)
+            | SorobanExpr::Ge(a, b)
+                if (a.is_never_rooted() && int_lit(&b)) || (int_lit(&a) && b.is_never_rooted()) =>
+            {
+                cov_mark::hit!(hole_literal_comparison_holed);
+                SorobanExpr::UnknownVal
+            }
+            SorobanExpr::Not(inner) if matches!(*inner, SorobanExpr::UnknownVal) => {
+                SorobanExpr::UnknownVal
+            }
+            other => other,
+        }
+    }
+    map_exprs_in_stmts(stmts, &rewrite)
+}
+
+/// `let d = get(&k).unwrap();` whose every use writes it back to the same
+/// key (`set(&k, &d)`) is read as a `Val`: the stored value goes back
+/// unchanged, whatever its type. One whose every use is
+/// `d.contains_key(p)`, `p` a parameter of spec type `T`, is read as a
+/// `Map<T, Val>`: the keys are what the parameter proves, and the values
+/// are never read (issue #66: comet's `AllRecordData` reads). Neither has a
+/// use that fixes the value type (E0282/E0283/E0284). Like the `Val` read
+/// of a discarded get, the read accepts any stored value where the
+/// original's decode might trap; the contract stores only what it decodes.
+pub fn annotate_round_trip_and_membership_gets(
+    stmts: Vec<SorobanStmt>,
+    params: &[FnParam],
+) -> Vec<SorobanStmt> {
+    #[derive(Default)]
+    struct Uses {
+        total: usize,
+        writes_back: Vec<(StorageType, SorobanExpr)>,
+        member_keys: Vec<Option<String>>,
+    }
+    fn key_type(e: &SorobanExpr, params: &[FnParam]) -> Option<String> {
+        let p = match e {
+            SorobanExpr::Param(p) => p,
+            SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            } if method == "clone" && args.is_empty() => match object.as_ref() {
+                SorobanExpr::Param(p) => p,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let fp = params.iter().find(|fp| fp.name == *p)?;
+        crate::pipeline::spec_type_to_string(&fp.type_def)
+    }
+    fn count(e: &SorobanExpr, params: &[FnParam], uses: &mut HashMap<String, Uses>) {
+        match e {
+            SorobanExpr::StorageSet {
+                storage_type,
+                key,
+                value,
+            } if matches!(value.as_ref(), SorobanExpr::NamedLocal(_)) => {
+                let SorobanExpr::NamedLocal(n) = value.as_ref() else {
+                    unreachable!()
+                };
+                let u = uses.entry(n.clone()).or_default();
+                u.total += 1;
+                u.writes_back.push((*storage_type, (**key).clone()));
+                count(key, params, uses);
+                return;
+            }
+            SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            } if method == "contains_key"
+                && args.len() == 1
+                && matches!(object.as_ref(), SorobanExpr::NamedLocal(_)) =>
+            {
+                let SorobanExpr::NamedLocal(n) = object.as_ref() else {
+                    unreachable!()
+                };
+                let t = key_type(&args[0], params);
+                let u = uses.entry(n.clone()).or_default();
+                u.total += 1;
+                u.member_keys.push(t);
+                count(&args[0], params, uses);
+                return;
+            }
+            SorobanExpr::NamedLocal(n) => uses.entry(n.clone()).or_default().total += 1,
+            _ => {}
+        }
+        for_each_subexpr(e, &mut |c| count(c, params, uses));
+    }
+    let lets = super::stored_types::single_lets(&stmts);
+    let mut uses: HashMap<String, Uses> = HashMap::new();
+    for_each_expr_in_stmts(&stmts, &mut |e| count(e, params, &mut uses));
+    // The annotation for each binding, decided once.
+    let mut ann: HashMap<String, String> = HashMap::new();
+    for (name, value) in &lets {
+        let SorobanExpr::StorageGet {
+            storage_type,
+            key,
+            unwrap: true,
+            on_missing: None,
+        } = value
+        else {
+            continue;
+        };
+        let Some(u) = uses.get(name) else { continue };
+        if u.total == 0 {
+            continue;
+        }
+        if u.writes_back.len() == u.total
+            && u.writes_back
+                .iter()
+                .all(|(st, k)| st == storage_type && k == key.as_ref())
+        {
+            ann.insert(name.clone(), "Val".into());
+        } else if u.member_keys.len() == u.total
+            && let Some(Some(t)) = u.member_keys.first()
+            && u.member_keys
+                .iter()
+                .all(|k| k.as_deref() == Some(t.as_str()))
+        {
+            ann.insert(name.clone(), format!("Map<{t}, Val>"));
+        }
+    }
+    if ann.is_empty() {
+        return stmts;
+    }
+    fn walk(stmts: Vec<SorobanStmt>, ann: &HashMap<String, String>) -> Vec<SorobanStmt> {
+        stmts
+            .into_iter()
+            .map(|stmt| match stmt {
+                SorobanStmt::Let {
+                    name,
+                    mutable,
+                    value,
+                } if ann.contains_key(&name) && matches!(value, SorobanExpr::StorageGet { .. }) => {
+                    cov_mark::hit!(round_trip_or_membership_get_annotated);
+                    let ty = ann[&name].clone();
+                    SorobanStmt::Let {
+                        name,
+                        mutable,
+                        value: SorobanExpr::CastAs {
+                            value: Box::new(value),
+                            target_type: ty,
+                        },
+                    }
+                }
+                SorobanStmt::If {
+                    condition,
+                    then_body,
+                    else_body,
+                } => SorobanStmt::If {
+                    condition,
+                    then_body: walk(then_body, ann),
+                    else_body: walk(else_body, ann),
+                },
+                SorobanStmt::Match { scrutinee, arms } => SorobanStmt::Match {
+                    scrutinee,
+                    arms: arms
+                        .into_iter()
+                        .map(|a| MatchArm {
+                            pattern: a.pattern,
+                            body: walk(a.body, ann),
+                        })
+                        .collect(),
+                },
+                SorobanStmt::Loop { body } => SorobanStmt::Loop {
+                    body: walk(body, ann),
+                },
+                SorobanStmt::Block(body) => SorobanStmt::Block(walk(body, ann)),
+                SorobanStmt::For {
+                    var,
+                    start,
+                    end,
+                    step,
+                    body,
+                } => SorobanStmt::For {
+                    var,
+                    start,
+                    end,
+                    step,
+                    body: walk(body, ann),
+                },
+                other => other,
+            })
+            .collect()
+    }
+    walk(stmts, &ann)
+}
+
 /// An untyped contract call whose result is the address of the very next
 /// call: `let q = invoke::<Val>(..); <invoke>(&q, ..)`, or the same with
 /// `q` copied into `v` as the whole body of an `if` right before
@@ -5775,6 +5989,100 @@ mod tests {
         assert_eq!(ret(&then_body[0]).as_deref(), Some("Address"));
         assert_eq!(ret(&out[2]).as_deref(), Some("Address"));
         assert_eq!(ret(&out[4]), None);
+    }
+
+    #[test]
+    fn a_comparison_of_a_hole_with_a_literal_is_a_hole() {
+        let b = |e| Box::new(e);
+        let rooted = SorobanExpr::MethodCall {
+            object: b(SorobanExpr::ValConvert {
+                value: b(SorobanExpr::UnknownVal),
+                target_type: "i256_div".into(),
+            }),
+            method: "len".into(),
+            args: vec![],
+        };
+        let body = vec![
+            SorobanStmt::Expr(SorobanExpr::Ge(b(rooted), b(SorobanExpr::I64Literal(1)))),
+            SorobanStmt::Expr(SorobanExpr::Lt(
+                b(SorobanExpr::Param("x".into())),
+                b(SorobanExpr::I64Literal(1)),
+            )),
+        ];
+        let out = {
+            cov_mark::check!(hole_literal_comparison_holed);
+            hole_hole_literal_comparisons(body)
+        };
+        assert!(
+            matches!(out[0], SorobanStmt::Expr(SorobanExpr::UnknownVal)),
+            "{out:?}"
+        );
+        assert!(
+            matches!(out[1], SorobanStmt::Expr(SorobanExpr::Lt(..))),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn a_round_trip_or_membership_only_read_is_typed() {
+        let key = || SorobanExpr::EnumConstruct {
+            type_name: "DataKey".into(),
+            variant: "AllRecordData".into(),
+            fields: vec![],
+        };
+        let get = || SorobanExpr::StorageGet {
+            storage_type: StorageType::Persistent,
+            key: Box::new(key()),
+            unwrap: true,
+            on_missing: None,
+        };
+        let let_ = |n: &str| SorobanStmt::Let {
+            name: n.into(),
+            mutable: false,
+            value: get(),
+        };
+        let set = |n: &str| {
+            SorobanStmt::Expr(SorobanExpr::StorageSet {
+                storage_type: StorageType::Persistent,
+                key: Box::new(key()),
+                value: Box::new(SorobanExpr::NamedLocal(n.into())),
+            })
+        };
+        let has = |n: &str, p: &str| {
+            SorobanStmt::Expr(SorobanExpr::MethodCall {
+                object: Box::new(SorobanExpr::NamedLocal(n.into())),
+                method: "contains_key".into(),
+                args: vec![SorobanExpr::Param(p.into())],
+            })
+        };
+        let params = [FnParam {
+            name: "token".into(),
+            type_def: ScSpecTypeDef::Address,
+        }];
+        let body = vec![
+            let_("rt"),
+            set("rt"),
+            let_("m"),
+            has("m", "token"),
+            // Used otherwise as well: left to inference.
+            let_("other"),
+            has("other", "token"),
+            SorobanStmt::Return(Some(SorobanExpr::NamedLocal("other".into()))),
+        ];
+        let out = {
+            cov_mark::check!(round_trip_or_membership_get_annotated);
+            annotate_round_trip_and_membership_gets(body, &params)
+        };
+        let ann = |i: usize| match &out[i] {
+            SorobanStmt::Let {
+                value: SorobanExpr::CastAs { target_type, .. },
+                ..
+            } => Some(target_type.clone()),
+            _ => None,
+        };
+        assert_eq!(ann(0).as_deref(), Some("Val"));
+        assert_eq!(ann(2).as_deref(), Some("Map<Address, Val>"));
+        assert_eq!(ann(4), None);
     }
 
     #[test]

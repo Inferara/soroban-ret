@@ -1,6 +1,6 @@
 {
   "corpus": "benchmark-data/mainnet",
-  "overall_restoration": 86.0,
+  "overall_restoration": 85.8,
   "contracts": [
     {
       "file": "aqua-amm-CBQDHNBF.wasm",
@@ -53,7 +53,7 @@
     {
       "file": "blend-backstop-CAQQR5SW.wasm",
       "entity": "Blend Backstop",
-      "restoration_pct": 88.2,
+      "restoration_pct": 88.1,
       "spec_functions": 17,
       "fn_clean": 3,
       "fn_partial": 13,
@@ -77,7 +77,7 @@
     {
       "file": "blend-fixed-pool-CAJJZSGM.wasm",
       "entity": "Blend Fixed Pool",
-      "restoration_pct": 80.9,
+      "restoration_pct": 79.9,
       "spec_functions": 27,
       "fn_clean": 4,
       "fn_partial": 20,
@@ -101,7 +101,7 @@
     {
       "file": "blend-yieldblox-pool-CCCCIQSD.wasm",
       "entity": "Blend Yieldblox Pool",
-      "restoration_pct": 80.9,
+      "restoration_pct": 79.9,
       "spec_functions": 27,
       "fn_clean": 4,
       "fn_partial": 20,
@@ -113,7 +113,7 @@
     {
       "file": "comet-blnd-usdc-amm-CAS3FL6T.wasm",
       "entity": "Comet BLND-USDC AMM",
-      "restoration_pct": 89.2,
+      "restoration_pct": 88.9,
       "spec_functions": 30,
       "fn_clean": 9,
       "fn_partial": 21,
@@ -197,7 +197,7 @@
     {
       "file": "reflector-CAFJZQWS.wasm",
       "entity": "Reflector",
-      "restoration_pct": 81.4,
+      "restoration_pct": 81.2,
       "spec_functions": 23,
       "fn_clean": 9,
       "fn_partial": 13,
@@ -209,7 +209,7 @@
     {
       "file": "reflector-CALI2BYU.wasm",
       "entity": "Reflector",
-      "restoration_pct": 81.4,
+      "restoration_pct": 81.2,
       "spec_functions": 23,
       "fn_clean": 9,
       "fn_partial": 13,
@@ -221,7 +221,7 @@
     {
       "file": "soroban-domains-CATRNPHY.wasm",
       "entity": "Soroban Domains",
-      "restoration_pct": 81.7,
+      "restoration_pct": 80.6,
       "spec_functions": 15,
       "fn_clean": 1,
       "fn_partial": 14,
