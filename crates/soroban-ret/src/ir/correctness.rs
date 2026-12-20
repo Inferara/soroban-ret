@@ -3096,12 +3096,94 @@ pub fn hole_try_invoke_results(
 /// place: blend's `gulp` reads its `Config`'s `status`, decoded into the
 /// frame, through a local the lift last bound to a fabricated `Map::new`. The
 /// read is a hole; the code around it is kept.
+///
+/// The same holds for an element read (`get`, `first`, `last`, or their
+/// `_unchecked` forms) off such a local whose every use is an element read:
+/// nothing ever fills it, so what the read stands for is a lost value, not
+/// the absent element of an empty collection (blend-backstop's `distribute`
+/// keys its `RzEmis` writes by an element of a fresh `Vec::new(&env)` no
+/// code pushes to; the binding was un-inferable, E0282). A hole never
+/// stands for a wrong value, whatever the original held.
 pub fn hole_field_reads_of_empty_collections(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
     let mut empty = HashSet::new();
     let mut other = HashSet::new();
     collect_empty_collection_names(&stmts, &mut empty, &mut other);
     let names: HashSet<String> = empty.difference(&other).cloned().collect();
+    // Element reads only off a local nothing but such reads uses.
+    let (mut total, mut reads) = (HashMap::new(), HashMap::new());
+    for_each_expr_in_stmts(&stmts, &mut |e| {
+        count_element_reads(e, &mut total, &mut reads)
+    });
+    let read_only: HashSet<String> = names
+        .iter()
+        .filter(|n| {
+            total
+                .get(*n)
+                .is_some_and(|t| *t > 0 && reads.get(*n) == Some(t))
+        })
+        .cloned()
+        .collect();
+    let stmts = map_exprs_in_stmts(stmts, &|e| {
+        hole_empty_collection_element_read(e, &read_only)
+    });
     map_exprs_in_stmts(stmts, &|e| hole_empty_collection_field_read(e, &names))
+}
+
+fn is_unchecked_element_read(method: &str) -> bool {
+    matches!(
+        method,
+        "get" | "get_unchecked" | "first" | "first_unchecked" | "last" | "last_unchecked"
+    )
+}
+
+fn local_name(e: &SorobanExpr) -> Option<String> {
+    match e {
+        SorobanExpr::NamedLocal(n) => Some(n.clone()),
+        SorobanExpr::Local(i) => Some(format!("var_{i}")),
+        _ => None,
+    }
+}
+
+fn count_element_reads(
+    e: &SorobanExpr,
+    total: &mut HashMap<String, usize>,
+    reads: &mut HashMap<String, usize>,
+) {
+    if let SorobanExpr::MethodCall {
+        object,
+        method,
+        args,
+    } = e
+        && is_unchecked_element_read(method)
+        && let Some(n) = local_name(object)
+    {
+        *total.entry(n.clone()).or_default() += 1;
+        *reads.entry(n).or_default() += 1;
+        for a in args {
+            count_element_reads(a, total, reads);
+        }
+        return;
+    }
+    if let Some(n) = local_name(e) {
+        *total.entry(n).or_default() += 1;
+    }
+    for_each_subexpr(e, &mut |c| count_element_reads(c, total, reads));
+}
+
+fn hole_empty_collection_element_read(e: SorobanExpr, names: &HashSet<String>) -> SorobanExpr {
+    match e {
+        SorobanExpr::MethodCall {
+            ref object,
+            ref method,
+            ..
+        } if is_unchecked_element_read(method)
+            && local_name(object).is_some_and(|n| names.contains(&n)) =>
+        {
+            cov_mark::hit!(empty_collection_element_read_holed);
+            SorobanExpr::UnknownVal
+        }
+        other => map_subexprs(other, &|x| hole_empty_collection_element_read(x, names)),
+    }
 }
 
 fn hole_empty_collection_field_read(e: SorobanExpr, names: &HashSet<String>) -> SorobanExpr {
@@ -8299,6 +8381,42 @@ mod tests {
             value(2),
             &SorobanExpr::I32Literal(3),
             "a `Val` holds any literal"
+        );
+    }
+
+    #[test]
+    fn element_read_of_a_never_filled_local_is_a_hole() {
+        let new = |n: &str| SorobanStmt::Let {
+            name: n.into(),
+            mutable: false,
+            value: SorobanExpr::CollectionNew("Vec".into()),
+        };
+        let call = |n: &str, method: &str, args: Vec<SorobanExpr>| {
+            SorobanStmt::Expr(SorobanExpr::MethodCall {
+                object: Box::new(SorobanExpr::NamedLocal(n.into())),
+                method: method.into(),
+                args,
+            })
+        };
+        let body = vec![
+            new("read_only"),
+            call("read_only", "get", vec![SorobanExpr::U32Literal(0)]),
+            // Filled before it is read: a genuine collection, left alone.
+            new("filled"),
+            call("filled", "push_back", vec![SorobanExpr::U32Literal(7)]),
+            call("filled", "get", vec![SorobanExpr::U32Literal(0)]),
+        ];
+        let out = {
+            cov_mark::check!(empty_collection_element_read_holed);
+            hole_field_reads_of_empty_collections(body)
+        };
+        assert!(
+            matches!(out[1], SorobanStmt::Expr(SorobanExpr::UnknownVal)),
+            "{out:?}"
+        );
+        assert!(
+            matches!(out[4], SorobanStmt::Expr(SorobanExpr::MethodCall { .. })),
+            "{out:?}"
         );
     }
 
