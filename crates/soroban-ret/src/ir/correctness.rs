@@ -487,6 +487,7 @@ pub fn annotate_uninferable_gets(
     // Address-from-require_auth first, so the Val pass below skips a get already
     // wrapped as an auth target (it is no longer a bare `StorageGet`).
     let stmts = annotate_auth_target_gets(stmts);
+    let stmts = map_exprs_in_stmts(stmts, &annotate_presence_only_gets);
     let used = collect_value_used_names(&stmts, body_supplies_tail);
     // An assigned get is left alone when its variable's value is used, or
     // when the variable is declared from, or assigned, anything but a hole
@@ -494,6 +495,37 @@ pub fn annotate_uninferable_gets(
     let mut assign_kept = used.clone();
     collect_non_get_typed_names(&stmts, &mut assign_kept);
     annotate_gets(stmts, body_supplies_tail, &used, &assign_kept)
+}
+
+/// `get(&k).is_none()` / `.is_some()` tests presence only: the value is never
+/// read, so nothing fixes its type (E0282/E0284). Read it as a `Val`, like a
+/// discarded get (issue #66: lightecho's `admin` check).
+fn annotate_presence_only_gets(e: SorobanExpr) -> SorobanExpr {
+    match map_subexprs(e, &annotate_presence_only_gets) {
+        SorobanExpr::MethodCall {
+            object,
+            method,
+            args,
+        } if matches!(method.as_str(), "is_none" | "is_some")
+            && args.is_empty()
+            && matches!(
+                object.as_ref(),
+                SorobanExpr::StorageGet {
+                    unwrap: false,
+                    on_missing: None,
+                    ..
+                }
+            ) =>
+        {
+            cov_mark::hit!(presence_only_get_is_val);
+            SorobanExpr::MethodCall {
+                object: Box::new(annotate_with(*object, "Val")),
+                method,
+                args,
+            }
+        }
+        other => other,
+    }
 }
 
 /// Names a `let` declares from something other than a hole (`todo!()`) or a
@@ -8381,6 +8413,39 @@ mod tests {
             value(2),
             &SorobanExpr::I32Literal(3),
             "a `Val` holds any literal"
+        );
+    }
+
+    #[test]
+    fn a_presence_only_get_is_read_as_val() {
+        let get = |unwrap| SorobanExpr::StorageGet {
+            storage_type: StorageType::Instance,
+            key: Box::new(SorobanExpr::Param("k".into())),
+            unwrap,
+            on_missing: None,
+        };
+        let test = |object| {
+            SorobanStmt::Expr(SorobanExpr::MethodCall {
+                object: Box::new(object),
+                method: "is_none".into(),
+                args: vec![],
+            })
+        };
+        let out = {
+            cov_mark::check!(presence_only_get_is_val);
+            annotate_uninferable_gets(vec![test(get(false)), test(get(true))], false)
+        };
+        let object = |i: usize| match &out[i] {
+            SorobanStmt::Expr(SorobanExpr::MethodCall { object, .. }) => object.as_ref().clone(),
+            other => panic!("{other:?}"),
+        };
+        assert!(
+            matches!(&object(0), SorobanExpr::CastAs { target_type, .. } if target_type == "Val"),
+            "{out:?}"
+        );
+        assert!(
+            matches!(object(1), SorobanExpr::StorageGet { .. }),
+            "an unwrapped get is a value, not a presence test: {out:?}"
         );
     }
 

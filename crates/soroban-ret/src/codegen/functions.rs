@@ -905,6 +905,20 @@ fn generate_expr_base(expr: &SorobanExpr) -> TokenStream {
             let e = generate_expr(expr);
             quote! { soroban_sdk::Error::from_contract_error(#e) }
         }
+        // A lost error is the hole itself: the hole is evaluated before the
+        // panic, so the panic never runs, and `panic_with_error!(&env,
+        // todo!())` does not type (`!` falls back to `()`, which is no
+        // `Into<Error>`, E0277; issue #66: blend-backstop).
+        SorobanExpr::PanicWithError(err)
+            if is_never_rooted(err)
+                && !matches!(
+                    err.as_ref(),
+                    SorobanExpr::Panic | SorobanExpr::PanicWithError(_)
+                ) =>
+        {
+            cov_mark::hit!(panic_with_lost_error_is_the_hole);
+            quote! { todo!("unknown value") }
+        }
         SorobanExpr::PanicWithError(err) => {
             let e = generate_expr(err);
             quote! { panic_with_error!(&env, #e) }
@@ -2673,6 +2687,24 @@ mod generate_expr_tests {
             vec![],
         ))));
         assert!(fresh.contains("push_front"), "{fresh}");
+    }
+
+    #[test]
+    fn a_panic_with_a_lost_error_is_the_hole() {
+        use SorobanExpr as E;
+        let lost = {
+            cov_mark::check!(panic_with_lost_error_is_the_hole);
+            collapse(&s(generate_expr(&E::PanicWithError(boxed(E::UnknownVal)))))
+        };
+        assert_eq!(lost, "todo ! (\"unknown value\")");
+        let known = collapse(&s(generate_expr(&E::PanicWithError(boxed(
+            E::ContractError {
+                error_code: 3,
+                error_type: Some("Error".into()),
+                variant_name: Some("Paused".into()),
+            },
+        )))));
+        assert!(known.contains("panic_with_error"), "{known}");
     }
 
     #[test]

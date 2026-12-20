@@ -1016,7 +1016,10 @@ use std::process::Command;
 /// 67 → 65 (issue #66): an element read off a fresh `Vec::new` local that
 /// nothing ever fills is a hole, so the local is no longer un-inferable
 /// (aqua-amm E0283, blend-backstop E0282).
-const ERROR_CEILING: u32 = 65;
+/// 65 → 62 (issue #66): a panic with a lost error is the hole itself
+/// (blend-backstop `panic_with_error!(&env, todo!())`, E0277 ×2), and a
+/// presence-only `get(&k).is_none()` reads a `Val` (lightecho, E0284).
+const ERROR_CEILING: u32 = 62;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
