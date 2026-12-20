@@ -212,8 +212,10 @@ pub fn generate_struct(spec: &ScSpecUdtStructV0) -> TokenStream {
 }
 
 /// Generate a struct this contract decodes but its spec does not declare
-/// (issue #66): its name is a placeholder, so it is documented as one and
-/// kept out of the rebuilt contract's spec (`export = false`).
+/// (issue #66): its name is a placeholder, so it is documented as one. It is
+/// a plain `#[contracttype]`: SDK 30 rejects `export = false` and exports a
+/// type only when it is reachable from the contract boundary, which a type
+/// that is only decoded from a call is not.
 pub fn generate_placeholder_struct(spec: &ScSpecUdtStructV0, doc: &str) -> TokenStream {
     let tokens = generate_struct(spec);
     let source = tokens.to_string();
@@ -222,7 +224,7 @@ pub fn generate_placeholder_struct(spec: &ScSpecUdtStructV0, doc: &str) -> Token
     };
     let doc = proc_macro2::Literal::string(doc).to_string();
     let source = format!(
-        "# [doc = {doc}] # [contracttype (export = false)]{}",
+        "# [doc = {doc}] # [contracttype]{}",
         &source[at + "# [contracttype]".len()..]
     );
     source.parse().unwrap_or(tokens)
