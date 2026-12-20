@@ -18093,13 +18093,23 @@ fn lift_function_body_once(
         // And regions reading a decoded `i128` argument: the contract's own
         // checks and arithmetic on it (xycloans's `amount`, issue #73).
         let i128_locals = decoded_i128_param_locals(wasm_module, func, params, num_wasm_params);
-        let o = super::restructure::restructure_regions(
+        // A region that is a value block (`block (result i64)`: the
+        // function's shared error epilogue, issue #239) moves its result
+        // through a fresh local, as in an inlined helper.
+        let o = super::restructure::restructure_regions_with_locals(
             &mut structured,
             &|f| detect_i128_intrinsic(wasm_module, f).is_some(),
             &bool_locals,
             &i128_locals,
             &|f| LOOP_REGIONS.with(|c| c.get()) && reads_contract_storage(wasm_module, f),
+            Some(ctx.locals.len() as u32),
+            &|f| {
+                let ft = wasm_module.get_func_type(f)?;
+                Some((ft.params.len() as u32, ft.results.len() as u32))
+            },
         );
+        ctx.locals
+            .extend((0..o.synthetic_locals).map(|_| StackVal::Unknown));
         // A function with guards and no join (every multi-level branch
         // goes to a panic) is lifted exactly too, under the same acceptance
         // checks.
