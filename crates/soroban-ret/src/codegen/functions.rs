@@ -782,10 +782,21 @@ fn generate_expr_base(expr: &SorobanExpr) -> TokenStream {
             if let Some(toks) = try_fresh_collection_chain(expr) {
                 return toks;
             }
-            // A method on the value of a `set`/`push_back` on a local is left
-            // as is: whether the code went on with the modified copy or
-            // with the local, changed in place (the SDK's reading of a
-            // discarded `map.set(..)`), is not decided here.
+            // A method on the value of a `set`/`push_back` on a local: the
+            // host returned a modified copy, the SDK's mutator returns `()`
+            // (E0599). Whether the code went on with the copy or with the
+            // local changed in place is not decided here: a clone could
+            // compile and be wrong. The call is a hole instead, which stops
+            // where the lift lost track (issue #66: the blend pools'
+            // `vec.push_back(x).first_index_of(y)`, `map.set(k, v)
+            // .contains_key(k)`).
+            // Only a query on the value (a further mutator is the SDK's
+            // in-place reading, kept), and only on a local's chain (a fresh
+            // collection's is the accumulator above).
+            if !is_collection_mutator(expr) && is_mutated_local_value(object) {
+                cov_mark::hit!(method_on_mutator_value_holed);
+                return quote! { todo!("unknown value") };
+            }
             let obj = receiver(object);
             let method_ident = safe_ident(method);
             // `ToXdr::to_xdr(self, env: &Env)` — the env argument is part of
@@ -1854,6 +1865,25 @@ fn try_combine_let_if(
     Some(quote! { let #ident = if #cond { #then_val } else { #else_val }; })
 }
 
+/// `local.set(..)`, `local.push_back(..).push_back(..)`, ...: the host's
+/// modified copy of a local collection.
+fn is_mutated_local_value(expr: &SorobanExpr) -> bool {
+    let mut e = expr;
+    let mut links = 0;
+    while is_collection_mutator(e) {
+        let SorobanExpr::MethodCall { object, .. } = e else {
+            unreachable!()
+        };
+        links += 1;
+        e = object;
+    }
+    links > 0
+        && matches!(
+            e,
+            SorobanExpr::NamedLocal(_) | SorobanExpr::Local(_) | SorobanExpr::Param(_)
+        )
+}
+
 /// Generate a list of statements, combining `let mut + match/if` patterns into
 /// expression forms when possible.
 fn generate_stmt_list_with(
@@ -2588,6 +2618,48 @@ mod generate_expr_tests {
             )))
         };
         assert!(kept.contains("let mut x = a"), "{kept}");
+    }
+
+    /// A query on the host's modified copy of a local collection
+    /// (`map.set(k, v).contains_key(k)`) is a hole: the SDK's mutator
+    /// returns `()`, and whether the code went on with the copy or the local
+    /// is not decided (issue #66, the blend pools). A further mutator, and a
+    /// chain on a fresh collection, render as before.
+    #[test]
+    fn a_query_on_a_mutated_local_is_a_hole() {
+        use SorobanExpr as E;
+        let call = |object: E, method: &str, args: Vec<E>| E::MethodCall {
+            object: boxed(object),
+            method: method.into(),
+            args,
+        };
+        let set = |object: E| {
+            call(
+                object,
+                "set",
+                vec![E::Param("k".into()), E::Param("v".into())],
+            )
+        };
+        let query = |object: E| call(object, "contains_key", vec![E::Param("k".into())]);
+        let holed = {
+            cov_mark::check!(method_on_mutator_value_holed);
+            collapse(&s(generate_expr(&query(set(set(E::NamedLocal(
+                "map".into(),
+            )))))))
+        };
+        assert_eq!(holed, "todo ! (\"unknown value\")");
+        let chained = collapse(&s(generate_expr(&set(set(E::NamedLocal("map".into()))))));
+        assert!(!chained.contains("todo"), "{chained}");
+        let fresh = collapse(&s(generate_expr(&call(
+            call(
+                E::CollectionNew("Vec".into()),
+                "push_front",
+                vec![E::Param("x".into())],
+            ),
+            "len",
+            vec![],
+        ))));
+        assert!(fresh.contains("push_front"), "{fresh}");
     }
 
     // ----- Heterogeneous key vecs -> Vec<Val> -----
@@ -3869,9 +3941,9 @@ mod generate_expr_tests {
 
     /// The value of a `set` on a local, bound by a `let`, is the host's
     /// modified copy: a mutated clone, the local unchanged. A discarded
-    /// `set` on a local, and a method on such a value, stay as they were:
-    /// whether the code changed the local in place is not decided there
-    /// (issue #66).
+    /// `set` on a local stays as it was, and a query on such a value is a
+    /// hole: whether the code changed the local in place is not decided
+    /// there (issue #66).
     #[test]
     fn a_bound_collection_mutator_is_a_mutated_clone() {
         let set = |object| SorobanExpr::MethodCall {
@@ -3905,7 +3977,7 @@ mod generate_expr_tests {
         };
         assert_eq!(
             collapse(&s(generate_expr(&read))),
-            "m . set (k , x) . len ()"
+            "todo ! (\"unknown value\")"
         );
     }
 

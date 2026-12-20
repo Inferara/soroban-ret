@@ -995,7 +995,11 @@ use std::process::Command;
 /// (`x.get_tag() == Tag::Name`, neither of which is public SDK surface) is a
 /// hole, and both paths it chooses between stay. aqua-amm −2, blend-backstop
 /// −1, soroswap −3 (E0433 `Tag`, E0599 `get_tag` on a hole).
-const ERROR_CEILING: u32 = 90;
+/// 90 → 82 (issue #66): a query on the host's modified copy of a local
+/// collection (`vec.push_back(x).first_index_of(y)`, `map.set(k, v)
+/// .contains_key(k)`) is a hole; the SDK's mutators return `()`. The blend
+/// pools −4 each (E0599).
+const ERROR_CEILING: u32 = 82;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
