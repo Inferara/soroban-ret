@@ -1070,7 +1070,14 @@ use std::process::Command;
 /// written instead of rebuilt from templates that dropped their checks; a
 /// helper of only trap guards (`check_nonnegative_amount`) keeps them; a
 /// returned map element of another proven type is a hole.
-const ERROR_CEILING: u32 = 59;
+/// 59 → 83 (issue #243, an honest unmask, approved): a `panic!()` still
+/// followed by a write, event or contract call after the optimizer drops
+/// the SDK's own traps lost its condition, and the condition is a hole
+/// (`if todo!() { panic!() }`) instead of the code after it being cut.
+/// The code that comes back was never checked by rustc: blend pools 3 → 11
+/// each, aqua-rewards 20 → 25, reflectors 2 → 3 each, blend-backstop
+/// 11 → 12. Equivalence is unchanged (no new holes reached, 0 divergences).
+const ERROR_CEILING: u32 = 83;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

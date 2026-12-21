@@ -320,6 +320,11 @@ fn optimize_stmts_inner(stmts: Vec<SorobanStmt>, preserve_orphans: bool) -> Vec<
         "Optimizer pass: drop_stray_panic_before_continuation ({} stmts)",
         stmts.len()
     );
+    // A trap still followed by writes lost its condition (issue #243): a
+    // hole, before `remove_dead_code` would cut the writes. After the passes
+    // above drop the SDK's own traps (a parameter's tag check, a proven
+    // decode failure, a stray loop-exit trap).
+    let stmts = crate::ir::correctness::hole_conditions_of_mid_block_traps(stmts);
     let stmts = remove_dead_code(stmts);
     log::trace!("Optimizer pass: remove_dead_code ({} stmts)", stmts.len());
     // A promoted loop-carried counter that nothing ever reads (`let mut
