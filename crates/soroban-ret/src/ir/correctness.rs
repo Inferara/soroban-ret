@@ -3006,6 +3006,146 @@ pub fn husk_type_mismatched_ok_literal(
     stmts
 }
 
+/// A storage read whose own key is a hole, used as the key of another
+/// storage operation (`get(&get(todo!()).unwrap())`), is typed `Val`: a key
+/// takes any type, so nothing else types it (E0283; issue #66: lightecho's
+/// `get_internal_assets`). The read never runs (its key panics first).
+pub fn type_hole_keyed_reads_used_as_keys(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    fn type_key(key: SorobanExpr) -> Box<SorobanExpr> {
+        let hole_keyed = matches!(
+            &key,
+            SorobanExpr::StorageGet { key, unwrap: true, on_missing: None, .. }
+                if key.is_never_rooted()
+        );
+        if hole_keyed {
+            cov_mark::hit!(hole_keyed_read_used_as_key_is_val);
+            Box::new(SorobanExpr::CastAs {
+                value: Box::new(key),
+                target_type: "Val".into(),
+            })
+        } else {
+            Box::new(key)
+        }
+    }
+    fn rewrite(e: SorobanExpr) -> SorobanExpr {
+        let e = map_subexprs(e, &rewrite);
+        match e {
+            SorobanExpr::StorageGet {
+                storage_type,
+                key,
+                unwrap,
+                on_missing,
+            } => SorobanExpr::StorageGet {
+                storage_type,
+                key: type_key(*key),
+                unwrap,
+                on_missing,
+            },
+            SorobanExpr::StorageHas { storage_type, key } => SorobanExpr::StorageHas {
+                storage_type,
+                key: type_key(*key),
+            },
+            SorobanExpr::StorageRemove { storage_type, key } => SorobanExpr::StorageRemove {
+                storage_type,
+                key: type_key(*key),
+            },
+            e => e,
+        }
+    }
+    map_exprs_in_stmts(stmts, &rewrite)
+}
+
+/// A hole passed where a parameter's collection takes an element or key
+/// (`assets.first_index_of(todo!())` on `assets: Vec<Asset>`) is typed as
+/// that element or key: the method is generic over `impl Borrow<T>` /
+/// `IntoVal`, so an untyped hole leaves rustc nothing to infer from
+/// (never-type fallback, E0277; issue #66: lightecho's `remove_assets`). The
+/// hole still panics where it did, before the call.
+pub fn type_holes_from_param_collections(
+    stmts: Vec<SorobanStmt>,
+    params: &[FnParam],
+) -> Vec<SorobanStmt> {
+    if params.is_empty() {
+        return stmts;
+    }
+    map_exprs_in_stmts(stmts, &|e| type_hole_args(e, params))
+}
+
+fn type_hole_args(e: SorobanExpr, params: &[FnParam]) -> SorobanExpr {
+    let e = map_subexprs(e, &|c| type_hole_args(c, params));
+    let SorobanExpr::MethodCall {
+        object,
+        method,
+        mut args,
+    } = e
+    else {
+        return e;
+    };
+    let receiver = match object.as_ref() {
+        SorobanExpr::Param(p) => Some(p),
+        SorobanExpr::MethodCall {
+            object: o,
+            method: m,
+            args: a,
+        } if m == "clone" && a.is_empty() => match o.as_ref() {
+            SorobanExpr::Param(p) => Some(p),
+            _ => None,
+        },
+        _ => None,
+    };
+    let def = receiver.and_then(|p| params.iter().find(|fp| fp.name == *p));
+    // (argument index, the spec type it takes) per method.
+    let slots: Vec<(usize, &ScSpecTypeDef)> = match def.map(|fp| &fp.type_def) {
+        Some(ScSpecTypeDef::Vec(v)) => match (method.as_str(), args.len()) {
+            (
+                "push_back" | "push_front" | "first_index_of" | "last_index_of" | "contains"
+                | "binary_search",
+                1,
+            ) => vec![(0, &v.element_type)],
+            ("set" | "insert", 2) => vec![(1, &v.element_type)],
+            _ => vec![],
+        },
+        Some(ScSpecTypeDef::Map(m)) => match (method.as_str(), args.len()) {
+            ("contains_key" | "get" | "get_unchecked" | "remove" | "remove_unchecked", 1) => {
+                vec![(0, &m.key_type)]
+            }
+            ("set", 2) => vec![(0, &m.key_type), (1, &m.value_type)],
+            _ => vec![],
+        },
+        _ => vec![],
+    };
+    for (i, ty) in slots {
+        // A vec of nothing but holes panics at its first element, before
+        // the vec is built: that hole is the whole value (the lifter's
+        // rendering of a lost enum value, `[tag, payload]`).
+        if let SorobanExpr::VecConstruct(items) = &mut args[i]
+            && !items.is_empty()
+            && items.iter().all(SorobanExpr::is_never_rooted)
+        {
+            args[i] = items.swap_remove(0);
+        }
+        if !args[i].is_never_rooted() || matches!(args[i], SorobanExpr::CastAs { .. }) {
+            continue;
+        }
+        if matches!(ty, ScSpecTypeDef::Val) {
+            continue;
+        }
+        if let Some(t) = crate::pipeline::spec_type_to_string(ty) {
+            cov_mark::hit!(hole_arg_typed_from_param_collection);
+            let hole = std::mem::replace(&mut args[i], SorobanExpr::UnknownVal);
+            args[i] = SorobanExpr::CastAs {
+                value: Box::new(hole),
+                target_type: t,
+            };
+        }
+    }
+    SorobanExpr::MethodCall {
+        object,
+        method,
+        args,
+    }
+}
+
 /// The host encodes an `Option<T>` result as `Void` for `None` and as the
 /// `T` itself for `Some`. A function returning `Option<T>` whose returned
 /// value is a `select` of `Void` and a value that is never `Void` (an
@@ -4550,6 +4690,24 @@ pub fn hole_hole_literal_comparisons(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt
     map_exprs_in_stmts(stmts, &rewrite)
 }
 
+/// A method only a `Vec` has.
+fn is_vec_only_method(method: &str) -> bool {
+    matches!(
+        method,
+        "push_back" | "push_front" | "first_index_of" | "last_index_of" | "binary_search"
+    )
+}
+
+/// A hole, or a vec of nothing but holes (it panics at its first element).
+fn is_hole_value(e: &SorobanExpr) -> bool {
+    match e {
+        SorobanExpr::VecConstruct(items) => {
+            !items.is_empty() && items.iter().all(SorobanExpr::is_never_rooted)
+        }
+        e => e.is_never_rooted(),
+    }
+}
+
 /// `let d = get(&k).unwrap();` whose every use writes it back to the same
 /// key (`set(&k, &d)`) is read as a `Val`: the stored value goes back
 /// unchanged, whatever its type. One whose every use is
@@ -4568,6 +4726,9 @@ pub fn annotate_round_trip_and_membership_gets(
         total: usize,
         writes_back: Vec<(StorageType, SorobanExpr)>,
         member_keys: Vec<Option<String>>,
+        /// `d.push_back(hole)`, `d.first_index_of(hole)`, ..: a method only
+        /// a `Vec` has, given only holes.
+        vec_hole_uses: usize,
     }
     fn key_type(e: &SorobanExpr, params: &[FnParam]) -> Option<String> {
         let p = match e {
@@ -4591,11 +4752,9 @@ pub fn annotate_round_trip_and_membership_gets(
                 storage_type,
                 key,
                 value,
-            } if matches!(value.as_ref(), SorobanExpr::NamedLocal(_)) => {
-                let SorobanExpr::NamedLocal(n) = value.as_ref() else {
-                    unreachable!()
-                };
-                let u = uses.entry(n.clone()).or_default();
+            } if local_name(value).is_some() => {
+                let n = local_name(value).expect("guarded");
+                let u = uses.entry(n).or_default();
                 u.total += 1;
                 u.writes_back.push((*storage_type, (**key).clone()));
                 count(key, params, uses);
@@ -4605,21 +4764,34 @@ pub fn annotate_round_trip_and_membership_gets(
                 object,
                 method,
                 args,
-            } if method == "contains_key"
-                && args.len() == 1
-                && matches!(object.as_ref(), SorobanExpr::NamedLocal(_)) =>
-            {
-                let SorobanExpr::NamedLocal(n) = object.as_ref() else {
-                    unreachable!()
-                };
+            } if method == "contains_key" && args.len() == 1 && local_name(object).is_some() => {
+                let n = local_name(object).expect("guarded");
                 let t = key_type(&args[0], params);
-                let u = uses.entry(n.clone()).or_default();
+                let u = uses.entry(n).or_default();
                 u.total += 1;
                 u.member_keys.push(t);
                 count(&args[0], params, uses);
                 return;
             }
-            SorobanExpr::NamedLocal(n) => uses.entry(n.clone()).or_default().total += 1,
+            SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            } if is_vec_only_method(method)
+                && !args.is_empty()
+                && args.iter().all(is_hole_value)
+                && local_name(object).is_some() =>
+            {
+                let n = local_name(object).expect("guarded");
+                let u = uses.entry(n).or_default();
+                u.total += 1;
+                u.vec_hole_uses += 1;
+                return;
+            }
+            SorobanExpr::NamedLocal(_) | SorobanExpr::Local(_) => {
+                let n = local_name(e).expect("a local");
+                uses.entry(n).or_default().total += 1
+            }
             _ => {}
         }
         for_each_subexpr(e, &mut |c| count(c, params, uses));
@@ -4656,6 +4828,18 @@ pub fn annotate_round_trip_and_membership_gets(
                 .all(|k| k.as_deref() == Some(t.as_str()))
         {
             ann.insert(name.clone(), format!("Map<{t}, Val>"));
+        } else if u.vec_hole_uses > 0
+            && u.vec_hole_uses + u.writes_back.len() == u.total
+            && u.writes_back
+                .iter()
+                .all(|(st, k)| st == storage_type && k == key.as_ref())
+        {
+            // Only a `Vec` has these methods, and they are given only holes:
+            // the elements are never typed. A `Vec<Val>` decodes the same
+            // vectors the original's `Vec<T>` does (the element type is
+            // checked on access, not on decode).
+            cov_mark::hit!(vec_given_only_holes_is_vec_of_val);
+            ann.insert(name.clone(), "Vec<Val>".into());
         }
     }
     if ann.is_empty() {
@@ -4721,7 +4905,57 @@ pub fn annotate_round_trip_and_membership_gets(
             })
             .collect()
     }
-    walk(stmts, &ann)
+    let vec_names: HashSet<String> = ann
+        .iter()
+        .filter(|(_, t)| t.as_str() == "Vec<Val>")
+        .map(|(n, _)| n.clone())
+        .collect();
+    let stmts = walk(stmts, &ann);
+    if vec_names.is_empty() {
+        return stmts;
+    }
+    // The element is a `Val` now: a vec of holes given as one is its first
+    // hole (it panics there, before the vec is built), typed `Val` for the
+    // methods that take `impl Borrow<T>`.
+    fn collapse(e: SorobanExpr, names: &HashSet<String>) -> SorobanExpr {
+        let e = map_subexprs(e, &|c| collapse(c, names));
+        match e {
+            SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            } if is_vec_only_method(&method)
+                && local_name(&object).is_some_and(|n| names.contains(&n)) =>
+            {
+                let args = args
+                    .into_iter()
+                    .map(|a| match a {
+                        SorobanExpr::VecConstruct(mut items)
+                            if !items.is_empty()
+                                && items.iter().all(SorobanExpr::is_never_rooted) =>
+                        {
+                            SorobanExpr::CastAs {
+                                value: Box::new(items.swap_remove(0)),
+                                target_type: "Val".into(),
+                            }
+                        }
+                        a if a.is_never_rooted() => SorobanExpr::CastAs {
+                            value: Box::new(a),
+                            target_type: "Val".into(),
+                        },
+                        a => a,
+                    })
+                    .collect();
+                SorobanExpr::MethodCall {
+                    object,
+                    method,
+                    args,
+                }
+            }
+            e => e,
+        }
+    }
+    map_exprs_in_stmts(stmts, &|e| collapse(e, &vec_names))
 }
 
 /// An untyped contract call whose result is the address of the very next
@@ -9063,6 +9297,130 @@ mod tests {
         );
         assert!(
             matches!(&out[1], SorobanStmt::Expr(SorobanExpr::Select { then_val, .. }) if matches!(**then_val, SorobanExpr::Void)),
+            "{out:?}"
+        );
+    }
+
+    fn param_of(name: &str, ty: ScSpecTypeDef) -> FnParam {
+        FnParam {
+            name: name.into(),
+            type_def: ty,
+        }
+    }
+
+    /// A hole given to a parameter's `Vec<T>` method is typed `T`; a vec of
+    /// holes given there is its first hole.
+    #[test]
+    fn a_hole_given_to_a_param_vec_is_its_element_type() {
+        let params = vec![param_of(
+            "assets",
+            ScSpecTypeDef::Vec(Box::new(stellar_xdr::ScSpecTypeVec {
+                element_type: Box::new(ScSpecTypeDef::Address),
+            })),
+        )];
+        let call = |arg: SorobanExpr| {
+            vec![SorobanStmt::Expr(SorobanExpr::MethodCall {
+                object: Box::new(SorobanExpr::Param("assets".into())),
+                method: "first_index_of".into(),
+                args: vec![arg],
+            })]
+        };
+        let out = {
+            cov_mark::check!(hole_arg_typed_from_param_collection);
+            type_holes_from_param_collections(
+                call(SorobanExpr::VecConstruct(vec![
+                    SorobanExpr::UnknownVal,
+                    SorobanExpr::UnknownVal,
+                ])),
+                &params,
+            )
+        };
+        let SorobanStmt::Expr(SorobanExpr::MethodCall { args, .. }) = &out[0] else {
+            panic!("{out:?}")
+        };
+        assert!(
+            matches!(&args[0], SorobanExpr::CastAs { value, target_type }
+                if matches!(value.as_ref(), SorobanExpr::UnknownVal) && target_type == "Address"),
+            "{out:?}"
+        );
+        // A real value is left alone.
+        let kept = type_holes_from_param_collections(call(SorobanExpr::Param("a".into())), &params);
+        assert_eq!(
+            format!("{kept:?}"),
+            format!("{:?}", call(SorobanExpr::Param("a".into())))
+        );
+    }
+
+    /// A read used only with `Vec` methods given holes, and written back, is
+    /// a `Vec<Val>`; the vec-of-holes arguments become `Val` holes.
+    #[test]
+    fn a_read_given_only_holes_by_vec_methods_is_a_vec_of_val() {
+        let key = || Box::new(SorobanExpr::StringLiteral("assets".into()));
+        let body = vec![
+            SorobanStmt::Let {
+                name: "d".into(),
+                mutable: false,
+                value: SorobanExpr::StorageGet {
+                    storage_type: StorageType::Instance,
+                    key: key(),
+                    unwrap: true,
+                    on_missing: None,
+                },
+            },
+            SorobanStmt::Expr(SorobanExpr::MethodCall {
+                object: Box::new(SorobanExpr::NamedLocal("d".into())),
+                method: "push_back".into(),
+                args: vec![SorobanExpr::VecConstruct(vec![SorobanExpr::UnknownVal])],
+            }),
+            SorobanStmt::Expr(SorobanExpr::StorageSet {
+                storage_type: StorageType::Instance,
+                key: key(),
+                value: Box::new(SorobanExpr::NamedLocal("d".into())),
+            }),
+        ];
+        let out = {
+            cov_mark::check!(vec_given_only_holes_is_vec_of_val);
+            annotate_round_trip_and_membership_gets(body, &[])
+        };
+        assert!(
+            matches!(&out[0], SorobanStmt::Let { value: SorobanExpr::CastAs { target_type, .. }, .. }
+                if target_type == "Vec<Val>"),
+            "{out:?}"
+        );
+        let SorobanStmt::Expr(SorobanExpr::MethodCall { args, .. }) = &out[1] else {
+            panic!("{out:?}")
+        };
+        assert!(
+            matches!(&args[0], SorobanExpr::CastAs { value, .. }
+                if matches!(value.as_ref(), SorobanExpr::UnknownVal)),
+            "{out:?}"
+        );
+    }
+
+    /// A read keyed by a hole and used as another read's key is a `Val`.
+    #[test]
+    fn a_hole_keyed_read_used_as_a_key_is_a_val() {
+        let inner = SorobanExpr::StorageGet {
+            storage_type: StorageType::Instance,
+            key: Box::new(SorobanExpr::UnknownVal),
+            unwrap: true,
+            on_missing: None,
+        };
+        let body = vec![SorobanStmt::Expr(SorobanExpr::StorageGet {
+            storage_type: StorageType::Instance,
+            key: Box::new(inner),
+            unwrap: true,
+            on_missing: None,
+        })];
+        let out = {
+            cov_mark::check!(hole_keyed_read_used_as_key_is_val);
+            type_hole_keyed_reads_used_as_keys(body)
+        };
+        let SorobanStmt::Expr(SorobanExpr::StorageGet { key, .. }) = &out[0] else {
+            panic!("{out:?}")
+        };
+        assert!(
+            matches!(key.as_ref(), SorobanExpr::CastAs { .. }),
             "{out:?}"
         );
     }

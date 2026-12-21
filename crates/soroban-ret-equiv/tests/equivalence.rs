@@ -128,6 +128,7 @@ const MUST_EXECUTE_CONTRACTS: &[&str] = &[
     "band-protocol-CCQXWMZV",
     "soroswap-CA4HEQTL",
     "blend-pool-factory-CDSYOAVX",
+    "lightecho-CDOR3QD2",
 ];
 
 /// Minimum functions differentially executed. Guards against silent coverage
@@ -229,7 +230,13 @@ const EXECUTED_FN_FLOOR: usize = 140;
 /// constructor is not directly callable). 49 of its cases reach a hole, in
 /// `__constructor` (while registering) and `deploy`. The other contracts'
 /// count is unchanged at 4333.
-const HOLE_CASE_CEILING: usize = 4382;
+///
+/// 4470 with lightecho, up from 4382: it compiles and is executed for the
+/// first time (23 functions, 2000 cases, 0 divergences). 88 of its cases
+/// reach a hole, in 6 functions: `add_prices`, `add_prices_light`,
+/// `bump_instance`, `get_internal_assets`, `remove_assets` and
+/// `remove_sources`. The other contracts' count is unchanged at 4382.
+const HOLE_CASE_CEILING: usize = 4470;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -275,7 +282,10 @@ const HOLE_CASE_CEILING: usize = 4382;
 ///
 /// 66 with the blend pool factory, up from 64: its two functions listed at
 /// [`HOLE_CASE_CEILING`].
-const HOLE_FN_CEILING: usize = 66;
+///
+/// 72 with lightecho, up from 66: its six functions listed at
+/// [`HOLE_CASE_CEILING`].
+const HOLE_FN_CEILING: usize = 72;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against
