@@ -10,7 +10,7 @@
       "fn_clean": 11,
       "fn_partial": 63,
       "fn_logic_lost": 1,
-      "artifacts_total": 585,
+      "artifacts_total": 586,
       "wasm_size": 44514,
       "error": null
     },
@@ -53,12 +53,12 @@
     {
       "file": "blend-backstop-CAQQR5SW.wasm",
       "entity": "Blend Backstop",
-      "restoration_pct": 88.1,
+      "restoration_pct": 88.0,
       "spec_functions": 17,
       "fn_clean": 3,
       "fn_partial": 13,
       "fn_logic_lost": 1,
-      "artifacts_total": 211,
+      "artifacts_total": 214,
       "wasm_size": 30772,
       "error": null
     },
