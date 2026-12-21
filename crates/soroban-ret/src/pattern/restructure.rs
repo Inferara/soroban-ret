@@ -606,10 +606,18 @@ fn single_exit_loop(item: &StructuredBlock) -> Option<StructuredBlock> {
     let StructuredBlock::Loop { block_type, body } = item else {
         return None;
     };
+    // The body cannot fall off its end: it ends in `br 0`, or in a trap or
+    // `return` (issue #239: the soroswap router's `[Val; N]` fill loops end
+    // in an `if` whose arms both branch, then the `unreachable` rustc
+    // leaves after it).
     if !matches!(block_type, BlockType::Empty)
         || !matches!(
             body.last(),
-            Some(StructuredBlock::Instruction(WasmInstr::Br(0)))
+            Some(
+                StructuredBlock::Instruction(
+                    WasmInstr::Br(0) | WasmInstr::Unreachable | WasmInstr::Return
+                ) | StructuredBlock::SafetyNetUnreachable
+            )
         )
     {
         return None;
