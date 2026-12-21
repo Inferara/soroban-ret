@@ -2976,6 +2976,139 @@ pub fn husk_type_mismatched_ok_literal(
     stmts
 }
 
+/// The host encodes an `Option<T>` result as `Void` for `None` and as the
+/// `T` itself for `Some`. A function returning `Option<T>` whose returned
+/// value is a `select` of `Void` and a value that is never `Void` (an
+/// object the function builds) is `if c { None } else { Some(x) }`, and a
+/// bare `Void` is `None` (issue #66: reflector's `prices`, whose tail
+/// rendered `if vec.len() <= 0 { () } else { vec }`, E0308 ×2). The lifter
+/// lowers the same encoding at an exact join
+/// (`sink_option_return_into_branches`); this is the plain tail.
+///
+/// "Never `Void`" is a local every `let` of which binds a new collection, or
+/// such a collection directly.
+pub fn option_results_from_void_selects(
+    mut stmts: Vec<SorobanStmt>,
+    return_type: Option<&ScSpecTypeDef>,
+) -> Vec<SorobanStmt> {
+    use std::collections::HashMap;
+    let returns_option = match return_type {
+        Some(ScSpecTypeDef::Option(_)) => true,
+        Some(ScSpecTypeDef::Result(r)) => matches!(&*r.ok_type, ScSpecTypeDef::Option(_)),
+        _ => false,
+    };
+    if !returns_option {
+        return stmts;
+    }
+    fn is_new_collection(e: &SorobanExpr) -> bool {
+        matches!(
+            e,
+            SorobanExpr::CollectionNew(_)
+                | SorobanExpr::VecConstruct(_)
+                | SorobanExpr::MapConstruct(_)
+        )
+    }
+    fn collect(stmts: &[SorobanStmt], out: &mut HashMap<String, bool>) {
+        for stmt in stmts {
+            match stmt {
+                SorobanStmt::Let { name, value, .. } => {
+                    let ok = is_new_collection(value);
+                    out.entry(name.clone())
+                        .and_modify(|v| *v &= ok)
+                        .or_insert(ok);
+                }
+                SorobanStmt::Assign { target, value } => {
+                    // A collection local is rebound by its own mutator
+                    // copies; anything else may be `Void`.
+                    if !is_new_collection(value) {
+                        out.insert(target.clone(), false);
+                    }
+                }
+                SorobanStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    collect(then_body, out);
+                    collect(else_body, out);
+                }
+                SorobanStmt::Match { arms, .. } => {
+                    for a in arms {
+                        collect(&a.body, out);
+                    }
+                }
+                SorobanStmt::Loop { body }
+                | SorobanStmt::Block(body)
+                | SorobanStmt::For { body, .. } => collect(body, out),
+                _ => {}
+            }
+        }
+    }
+    let mut objects = HashMap::new();
+    collect(&stmts, &mut objects);
+    let never_void = |e: &SorobanExpr| match e {
+        SorobanExpr::NamedLocal(n) => objects.get(n).copied().unwrap_or(false),
+        other => is_new_collection(other),
+    };
+    let lower = |e: &mut SorobanExpr| {
+        let new = match &*e {
+            SorobanExpr::Void => Some(SorobanExpr::None),
+            SorobanExpr::Select {
+                cond,
+                then_val,
+                else_val,
+            } => match (&**then_val, &**else_val) {
+                (SorobanExpr::Void, x) if never_void(x) => Some(SorobanExpr::Select {
+                    cond: cond.clone(),
+                    then_val: Box::new(SorobanExpr::None),
+                    else_val: Box::new(SorobanExpr::Some(Box::new(x.clone()))),
+                }),
+                (x, SorobanExpr::Void) if never_void(x) => Some(SorobanExpr::Select {
+                    cond: cond.clone(),
+                    then_val: Box::new(SorobanExpr::Some(Box::new(x.clone()))),
+                    else_val: Box::new(SorobanExpr::None),
+                }),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(new) = new {
+            cov_mark::hit!(option_result_from_void_select);
+            *e = new;
+        }
+    };
+    fn returns(stmts: &mut [SorobanStmt], f: &dyn Fn(&mut SorobanExpr)) {
+        for stmt in stmts.iter_mut() {
+            match stmt {
+                SorobanStmt::Return(Some(e)) => f(e),
+                SorobanStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    returns(then_body, f);
+                    returns(else_body, f);
+                }
+                SorobanStmt::Match { arms, .. } => {
+                    for a in arms.iter_mut() {
+                        returns(&mut a.body, f);
+                    }
+                }
+                SorobanStmt::Loop { body }
+                | SorobanStmt::Block(body)
+                | SorobanStmt::For { body, .. } => returns(body, f),
+                _ => {}
+            }
+        }
+    }
+    returns(&mut stmts, &lower);
+    // The function-level tail is an `Expr` (see `husk_type_mismatched_ok_literal`).
+    if let Some(SorobanStmt::Expr(e)) = stmts.last_mut() {
+        lower(e);
+    }
+    stmts
+}
+
 /// Every value a returned local can hold is a literal its type cannot → each of
 /// them is a hole (campaign stage 3d).
 ///
@@ -8849,6 +8982,57 @@ mod tests {
         let out = hole_clashing_stores(select(SorobanExpr::CurrentContractAddress));
         assert!(
             matches!(&out[0], SorobanStmt::Expr(SorobanExpr::Select { then_val, .. }) if matches!(**then_val, SorobanExpr::CurrentContractAddress)),
+            "{out:?}"
+        );
+    }
+
+    /// `if c { () } else { vec }` returned as an `Option<Vec<_>>`, with `vec`
+    /// a new collection, is `if c { None } else { Some(vec) }`; a value that
+    /// may be `Void` is left alone, and so is a function not returning an
+    /// `Option`.
+    #[test]
+    fn a_void_select_returned_as_an_option_is_none_or_some() {
+        let opt = ScSpecTypeDef::Option(Box::new(stellar_xdr::ScSpecTypeOption {
+            value_type: Box::new(ScSpecTypeDef::U32),
+        }));
+        let body = |x: SorobanExpr| {
+            vec![
+                SorobanStmt::Let {
+                    name: "vec".into(),
+                    mutable: false,
+                    value: SorobanExpr::CollectionNew("Vec".into()),
+                },
+                SorobanStmt::Expr(SorobanExpr::Select {
+                    cond: Box::new(SorobanExpr::Param("c".into())),
+                    then_val: Box::new(SorobanExpr::Void),
+                    else_val: Box::new(x),
+                }),
+            ]
+        };
+        let out = {
+            cov_mark::check!(option_result_from_void_select);
+            option_results_from_void_selects(
+                body(SorobanExpr::NamedLocal("vec".into())),
+                Some(&opt),
+            )
+        };
+        assert!(
+            matches!(&out[1], SorobanStmt::Expr(SorobanExpr::Select { then_val, else_val, .. })
+                if matches!(**then_val, SorobanExpr::None) && matches!(**else_val, SorobanExpr::Some(_))),
+            "{out:?}"
+        );
+        let out =
+            option_results_from_void_selects(body(SorobanExpr::Param("p".into())), Some(&opt));
+        assert!(
+            matches!(&out[1], SorobanStmt::Expr(SorobanExpr::Select { then_val, .. }) if matches!(**then_val, SorobanExpr::Void)),
+            "{out:?}"
+        );
+        let out = option_results_from_void_selects(
+            body(SorobanExpr::NamedLocal("vec".into())),
+            Some(&ScSpecTypeDef::U32),
+        );
+        assert!(
+            matches!(&out[1], SorobanStmt::Expr(SorobanExpr::Select { then_val, .. }) if matches!(**then_val, SorobanExpr::Void)),
             "{out:?}"
         );
     }

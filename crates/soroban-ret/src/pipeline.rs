@@ -1106,6 +1106,10 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         // Lever 2: a fabricated literal in the success tail whose type contradicts a
         // scalar `Result<T, E>` ok-type (e.g. `Ok(false)` in `-> Result<u128, E>`) →
         // honest `todo!()`. Guaranteed-mismatch only; never touches a coercing value.
+        let body = crate::ir::correctness::option_results_from_void_selects(
+            body,
+            func.return_type.as_ref(),
+        );
         let body = husk_type_mismatched_ok_literal(body, func.return_type.as_ref());
         let mut body = body;
         if let Some(ret) = &func.return_type {
