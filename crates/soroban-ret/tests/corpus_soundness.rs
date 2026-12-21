@@ -1038,7 +1038,11 @@ use std::process::Command;
 /// values of two different certain types (`admin.to_string()`, a `String`,
 /// and `env.current_contract_address()`, an `Address`) holds neither: both
 /// stores are holes.
-const ERROR_CEILING: u32 = 98;
+/// 98 → 94 (issue #66): a function returning an `Option` whose result is a
+/// `select` of `Void` and a collection it builds returns `None` / `Some(..)`,
+/// the host's encoding of an `Option` (both reflectors' `prices`, E0308 ×2
+/// each).
+const ERROR_CEILING: u32 = 94;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
