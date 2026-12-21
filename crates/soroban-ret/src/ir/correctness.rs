@@ -3781,6 +3781,144 @@ fn scalar_ok_class(ok: &ScSpecTypeDef) -> Option<&'static str> {
 
 /// Scalar class of a primitive literal expression — mirrors [`scalar_ok_class`].
 /// Returns `None` for any non-literal expression (so only literals are huskable).
+/// The Rust type of `e`, for the expressions whose type is certain whatever
+/// surrounds them: literals (by class), and the SDK calls that return one
+/// type (`current_contract_address()` an `Address`, `to_string()` on an
+/// address a `String`).
+fn certain_type_class(e: &SorobanExpr) -> Option<&'static str> {
+    match e {
+        SorobanExpr::CurrentContractAddress | SorobanExpr::StrkeyToAddress(_) => Some("address"),
+        SorobanExpr::AddressToStrkey(_) => Some("string"),
+        other => literal_scalar_class(other),
+    }
+}
+
+/// A variable stored values of two different certain types cannot type
+/// (E0308), and at most one of them is the value the original holds, with
+/// nothing to say which: every such store is a hole. Likewise the two arms of
+/// a conditional value. Conditions stay, so their evaluation is kept (issue
+/// #66: blend pool factory's `deploy` stores `admin.to_string()`, a `String`,
+/// and then, when its length is 56, `env.current_contract_address()`, an
+/// `Address`; the original copies the 56-byte strkey into a buffer and
+/// panics on any other length).
+///
+/// Variables are grouped by name, so a name bound by more than one `let`
+/// (shadowing: separate variables) is left alone. Only effect-free values
+/// are holed, so no call is dropped.
+pub fn hole_clashing_stores(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    use std::collections::{HashMap, HashSet};
+    fn holeable(e: &SorobanExpr) -> Option<&'static str> {
+        let free = match e {
+            SorobanExpr::AddressToStrkey(a) | SorobanExpr::StrkeyToAddress(a) => a.is_effect_free(),
+            other => other.is_effect_free(),
+        };
+        certain_type_class(e).filter(|_| free)
+    }
+    #[derive(Default)]
+    struct Stores {
+        lets: usize,
+        classes: HashSet<&'static str>,
+    }
+    fn collect(stmts: &[SorobanStmt], out: &mut HashMap<String, Stores>) {
+        for stmt in stmts {
+            match stmt {
+                SorobanStmt::Let { name, value, .. } => {
+                    let e = out.entry(name.clone()).or_default();
+                    e.lets += 1;
+                    e.classes.extend(holeable(value));
+                }
+                SorobanStmt::Assign { target, value } => {
+                    out.entry(target.clone())
+                        .or_default()
+                        .classes
+                        .extend(holeable(value));
+                }
+                SorobanStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    collect(then_body, out);
+                    collect(else_body, out);
+                }
+                SorobanStmt::Match { arms, .. } => {
+                    for a in arms {
+                        collect(&a.body, out);
+                    }
+                }
+                SorobanStmt::Loop { body }
+                | SorobanStmt::Block(body)
+                | SorobanStmt::For { body, .. } => collect(body, out),
+                _ => {}
+            }
+        }
+    }
+    fn rewrite(stmts: &mut [SorobanStmt], clash: &HashSet<String>) {
+        for stmt in stmts.iter_mut() {
+            match stmt {
+                SorobanStmt::Let { name, value, .. }
+                | SorobanStmt::Assign {
+                    target: name,
+                    value,
+                } if clash.contains(name.as_str()) && holeable(value).is_some() => {
+                    cov_mark::hit!(clashing_stores_holed);
+                    *value = SorobanExpr::UnknownVal;
+                }
+                SorobanStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    rewrite(then_body, clash);
+                    rewrite(else_body, clash);
+                }
+                SorobanStmt::Match { arms, .. } => {
+                    for a in arms.iter_mut() {
+                        rewrite(&mut a.body, clash);
+                    }
+                }
+                SorobanStmt::Loop { body }
+                | SorobanStmt::Block(body)
+                | SorobanStmt::For { body, .. } => rewrite(body, clash),
+                _ => {}
+            }
+        }
+    }
+    fn walk(e: SorobanExpr) -> SorobanExpr {
+        match map_subexprs(e, &walk) {
+            SorobanExpr::Select {
+                cond,
+                then_val,
+                else_val,
+            } if matches!(
+                (holeable(&then_val), holeable(&else_val)),
+                (Some(a), Some(b)) if a != b
+            ) =>
+            {
+                cov_mark::hit!(clashing_select_arms_holed);
+                SorobanExpr::Select {
+                    cond,
+                    then_val: Box::new(SorobanExpr::UnknownVal),
+                    else_val: Box::new(SorobanExpr::UnknownVal),
+                }
+            }
+            other => other,
+        }
+    }
+    let mut stores = HashMap::new();
+    collect(&stmts, &mut stores);
+    let clash: HashSet<String> = stores
+        .into_iter()
+        .filter(|(_, s)| s.lets <= 1 && s.classes.len() > 1)
+        .map(|(n, _)| n)
+        .collect();
+    let mut stmts = map_exprs_in_stmts(stmts, &walk);
+    if !clash.is_empty() {
+        rewrite(&mut stmts, &clash);
+    }
+    stmts
+}
+
 fn literal_scalar_class(e: &SorobanExpr) -> Option<&'static str> {
     match e {
         SorobanExpr::U32Literal(_)
@@ -8619,6 +8757,98 @@ mod tests {
                     ..
                 }
             ),
+            "{out:?}"
+        );
+    }
+
+    /// `strkey = admin.to_string()` and, on a branch, `strkey =
+    /// current_contract_address()`: the stores clash, so both are holes. A
+    /// name bound by two `let`s (two variables) is left alone, and so is a
+    /// conditional value whose arms agree.
+    #[test]
+    fn stores_of_two_certain_types_are_holes() {
+        let strkey = || SorobanExpr::AddressToStrkey(Box::new(SorobanExpr::Param("admin".into())));
+        let body = |second_let: bool| {
+            let mut v = vec![SorobanStmt::Let {
+                name: "k".into(),
+                mutable: true,
+                value: strkey(),
+            }];
+            let other = SorobanExpr::CurrentContractAddress;
+            v.push(SorobanStmt::If {
+                condition: SorobanExpr::Param("c".into()),
+                then_body: vec![if second_let {
+                    SorobanStmt::Let {
+                        name: "k".into(),
+                        mutable: false,
+                        value: other,
+                    }
+                } else {
+                    SorobanStmt::Assign {
+                        target: "k".into(),
+                        value: other,
+                    }
+                }],
+                else_body: vec![],
+            });
+            v
+        };
+        let out = {
+            cov_mark::check!(clashing_stores_holed);
+            hole_clashing_stores(body(false))
+        };
+        assert!(
+            matches!(
+                &out[0],
+                SorobanStmt::Let {
+                    value: SorobanExpr::UnknownVal,
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
+        let SorobanStmt::If { then_body, .. } = &out[1] else {
+            panic!("{out:?}")
+        };
+        assert!(
+            matches!(
+                then_body.as_slice(),
+                [SorobanStmt::Assign {
+                    value: SorobanExpr::UnknownVal,
+                    ..
+                }]
+            ),
+            "{out:?}"
+        );
+        let out = hole_clashing_stores(body(true));
+        assert!(
+            matches!(
+                &out[0],
+                SorobanStmt::Let {
+                    value: SorobanExpr::AddressToStrkey(_),
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
+        let select = |b: SorobanExpr| {
+            vec![SorobanStmt::Expr(SorobanExpr::Select {
+                cond: Box::new(SorobanExpr::Param("c".into())),
+                then_val: Box::new(SorobanExpr::CurrentContractAddress),
+                else_val: Box::new(b),
+            })]
+        };
+        let out = {
+            cov_mark::check!(clashing_select_arms_holed);
+            hole_clashing_stores(select(strkey()))
+        };
+        assert!(
+            matches!(&out[0], SorobanStmt::Expr(SorobanExpr::Select { then_val, .. }) if matches!(**then_val, SorobanExpr::UnknownVal)),
+            "{out:?}"
+        );
+        let out = hole_clashing_stores(select(SorobanExpr::CurrentContractAddress));
+        assert!(
+            matches!(&out[0], SorobanStmt::Expr(SorobanExpr::Select { then_val, .. }) if matches!(**then_val, SorobanExpr::CurrentContractAddress)),
             "{out:?}"
         );
     }

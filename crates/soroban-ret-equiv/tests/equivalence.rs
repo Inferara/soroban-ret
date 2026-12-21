@@ -127,6 +127,7 @@ const MUST_EXECUTE_CONTRACTS: &[&str] = &[
     "fxdao-vault-CCUN4RXU",
     "band-protocol-CCQXWMZV",
     "soroswap-CA4HEQTL",
+    "blend-pool-factory-CDSYOAVX",
 ];
 
 /// Minimum functions differentially executed. Guards against silent coverage
@@ -222,7 +223,13 @@ const EXECUTED_FN_FLOOR: usize = 140;
 /// `get_pair`, `initialize`, `pair_exists`, `set_fee_to`,
 /// `set_fee_to_setter` and `set_fees_enabled`. The other contracts' count is
 /// unchanged at 3857.
-const HOLE_CASE_CEILING: usize = 4333;
+///
+/// 4382 with the blend pool factory, up from 4333: it compiles and is
+/// executed for the first time (2 functions, 105 cases, 0 divergences; its
+/// constructor is not directly callable). 49 of its cases reach a hole, in
+/// `__constructor` (while registering) and `deploy`. The other contracts'
+/// count is unchanged at 4333.
+const HOLE_CASE_CEILING: usize = 4382;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -265,7 +272,10 @@ const HOLE_CASE_CEILING: usize = 4333;
 ///
 /// 64 with the soroswap factory, up from 56: its eight functions listed at
 /// [`HOLE_CASE_CEILING`].
-const HOLE_FN_CEILING: usize = 64;
+///
+/// 66 with the blend pool factory, up from 64: its two functions listed at
+/// [`HOLE_CASE_CEILING`].
+const HOLE_FN_CEILING: usize = 66;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against

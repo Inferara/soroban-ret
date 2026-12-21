@@ -1,6 +1,6 @@
 {
   "corpus": "benchmark-data/mainnet",
-  "overall_restoration": 85.7,
+  "overall_restoration": 85.6,
   "contracts": [
     {
       "file": "aqua-amm-CBQDHNBF.wasm",
@@ -89,12 +89,12 @@
     {
       "file": "blend-pool-factory-CDSYOAVX.wasm",
       "entity": "Blend Pool Factory",
-      "restoration_pct": 74.3,
+      "restoration_pct": 72.0,
       "spec_functions": 3,
       "fn_clean": 0,
       "fn_partial": 3,
       "fn_logic_lost": 0,
-      "artifacts_total": 6,
+      "artifacts_total": 8,
       "wasm_size": 3230,
       "error": null
     },

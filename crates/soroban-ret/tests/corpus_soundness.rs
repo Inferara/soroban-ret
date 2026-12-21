@@ -1034,7 +1034,11 @@ use std::process::Command;
 /// deploy hash is typed `BytesN<32>`, and a read whose stored value is
 /// overwritten unread is read as a `Val` — each fix exposed the next of
 /// the three errors.
-const ERROR_CEILING: u32 = 99;
+/// 99 → 98 (issue #66): the blend pool factory compiles. A variable stored
+/// values of two different certain types (`admin.to_string()`, a `String`,
+/// and `env.current_contract_address()`, an `Address`) holds neither: both
+/// stores are holes.
+const ERROR_CEILING: u32 = 98;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
