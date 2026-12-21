@@ -23,7 +23,7 @@
 #
 # Set SOROBAN_RET_ERRORS_DIR=<dir> to also save, per contract, the generated
 # source (<name>.rs) and its hard errors (<name>.errors.txt, one
-# `src/lib.rs:LINE:COL: error[E…]: …` line each) — the census of WHAT is wrong,
+# `src/lib.rs:LINE:COL: error[E…]: …` or `…: error: …` line each) — the census of WHAT is wrong,
 # which the counts alone do not give.
 set -u
 set -o pipefail
@@ -68,6 +68,7 @@ TOML
 
 cargo build -q -p soroban-ret-cli --manifest-path "$REPO_DIR/Cargo.toml" || exit 2
 
+HARD_ERROR='src/lib\.rs:[0-9]+:[0-9]+: error(\[E[0-9]+\])?:'
 TOTAL=0
 CLEAN=0
 COUNT=0
@@ -77,7 +78,7 @@ for wasm in "$REPO_DIR"/$GLOB; do
     # Capture output and exit status separately: cargo's status (0 iff the crate
     # compiled) is the source of truth for clean-vs-broken, NOT the error grep —
     # which can't tell "compiled, 0 errors" from "cargo never ran rustc on our
-    # file". The grep only quantifies the ratchet metric (E-coded errors).
+    # file". The grep only quantifies the ratchet metric (hard errors).
     out=$( cd "$VERIFY_DIR" && cargo check --target "$TARGET" --message-format=short --color never 2>&1 )
     status=$?
     # Use here-strings (not `printf | grep`): with `set -o pipefail`, `grep -q`
@@ -86,12 +87,16 @@ for wasm in "$REPO_DIR"/$GLOB; do
     # fires. A here-string has no upstream process to SIGPIPE. `LC_ALL=C grep -a`
     # also matches bytes, not characters, so non-UTF-8 bytes in the decompiled
     # source can't make GNU grep (CI's UTF-8 locale) miss present lines.
-    errs=$( LC_ALL=C grep -acE 'src/lib\.rs.*error\[E[0-9]+\]' <<<"$out" )
+    # A hard error is any diagnostic of level `error` against the generated
+    # file, with or without an `E` code: rustc's deny-by-default lints (the
+    # never-type fallback one, issue #66) fail the build too, and a contract
+    # that failed only on those used to count 0.
+    errs=$( LC_ALL=C grep -acE "$HARD_ERROR" <<<"$out" )
     if [ -n "${SOROBAN_RET_ERRORS_DIR:-}" ]; then
         mkdir -p "$SOROBAN_RET_ERRORS_DIR"
         cp "$VERIFY_DIR/src/lib.rs" "$SOROBAN_RET_ERRORS_DIR/$name.rs"
         # `|| true`: no match is the clean case, not a failure.
-        LC_ALL=C grep -aE 'src/lib\.rs.*error\[E[0-9]+\]' <<<"$out" \
+        LC_ALL=C grep -aE "$HARD_ERROR" <<<"$out" \
             > "$SOROBAN_RET_ERRORS_DIR/$name.errors.txt" || true
     fi
     COUNT=$((COUNT + 1))

@@ -5585,12 +5585,13 @@ fn blend_reads_the_backstops_pool_data_as_a_placeholder_struct() {
     // Issue #66: blend's pools call the backstop's `pool_data` and decode its
     // `PoolBackstopData`, a type of the backstop's spec, not theirs. The call
     // was untyped and each field's decode check a lost `if todo!() { panic!() }`.
-    // The struct is declared under a placeholder name, kept out of the spec,
-    // and the call is the typed call that decodes it.
+    // The struct is declared under a placeholder name (SDK 30 keeps it out
+    // of the spec: it is not reachable from the contract boundary), and the
+    // call is the typed call that decodes it.
     let wasm = include_bytes!("../../../benchmark-data/mainnet/blend-fixed-pool-CAJJZSGM.wasm");
     let source = decompile(wasm).expect("decompilation failed");
     assert!(source.contains(
-        "#[contracttype(export = false)]\n#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]\npub struct PoolDataResult {\n    pub blnd: i128,\n    pub q4w_pct: i128,\n    pub shares: i128,\n    pub token_spot_price: i128,\n    pub tokens: i128,\n    pub usdc: i128,\n}"
+        "#[contracttype]\n#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]\npub struct PoolDataResult {\n    pub blnd: i128,\n    pub q4w_pct: i128,\n    pub shares: i128,\n    pub token_spot_price: i128,\n    pub tokens: i128,\n    pub usdc: i128,\n}"
     ));
     assert_in_fn(
         &source,

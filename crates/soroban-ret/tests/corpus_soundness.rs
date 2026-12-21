@@ -1022,7 +1022,14 @@ use std::process::Command;
 /// 62 → 54 (issue #66): a field read off a storage read keyed by a hole is
 /// a hole (E0282: band 2, both blend pools 2, both reflectors 1), and band
 /// compiles once its holes-only vec is a `Vec<Val>`.
-const ERROR_CEILING: u32 = 54;
+/// 54 → 100 (issue #66): the count now includes every error against the
+/// generated file, not only `error[E…]` ones. rustc's deny-by-default
+/// lints fail the build too, and 46 never-type-fallback lint errors were
+/// uncounted (a contract failing only on them, soroswap-CAG5LRYQ, counted
+/// 0): 102. A decoded placeholder struct's `#[contracttype(export =
+/// false)]`, which SDK 30 rejects, is now a plain `#[contracttype]` (both
+/// blend pools, −2).
+const ERROR_CEILING: u32 = 100;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
