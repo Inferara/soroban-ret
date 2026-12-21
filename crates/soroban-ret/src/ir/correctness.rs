@@ -1653,6 +1653,36 @@ fn collect_value_pinning_names(stmts: &[SorobanStmt], out: &mut HashSet<String>)
 }
 
 fn visit_expr_pinning(expr: &SorobanExpr, out: &mut HashSet<String>) {
+    // `set<K, V>` stores any value: a variable written to storage does not
+    // pin its value type (issue #66: comet's `init` builds `map`, fills it
+    // with holes and stores it).
+    if let SorobanExpr::StorageSet { key, value, .. } = expr
+        && var_name_of(value).is_some()
+    {
+        cov_mark::hit!(stored_collection_pins_nothing);
+        visit_expr_pinning(key, out);
+        return;
+    }
+    // A hole stored as a value (`m.set(k, todo!())`, `v.push_back(todo!())`)
+    // coerces to any value type, so it pins none; the key still does.
+    if let SorobanExpr::MethodCall {
+        object,
+        method,
+        args,
+    } = expr
+        && var_name_of(object).is_some()
+        && match (method.as_str(), args.as_slice()) {
+            ("set", [_, v]) => v.is_never_rooted(),
+            ("push_back" | "push_front", [v]) => v.is_never_rooted(),
+            _ => false,
+        }
+    {
+        cov_mark::hit!(hole_value_pins_nothing);
+        if let [k, _] = args.as_slice() {
+            visit_expr_pinning(k, out);
+        }
+        return;
+    }
     // A value-agnostic method call on a bare variable does not pin that
     // variable's value type — skip the receiver, but its args are normal
     // pinning positions.
@@ -9033,6 +9063,57 @@ mod tests {
         );
         assert!(
             matches!(&out[1], SorobanStmt::Expr(SorobanExpr::Select { then_val, .. }) if matches!(**then_val, SorobanExpr::Void)),
+            "{out:?}"
+        );
+    }
+
+    /// A map filled only with holes and written to storage has no value type
+    /// fixed: it is a `Map<_, Val>`. A typed value set into it pins it.
+    #[test]
+    fn a_map_given_only_hole_values_and_stored_is_a_map_of_val() {
+        let body = |v: SorobanExpr| {
+            vec![
+                SorobanStmt::Let {
+                    name: "m".into(),
+                    mutable: false,
+                    value: SorobanExpr::CollectionNew("Map".into()),
+                },
+                SorobanStmt::Expr(SorobanExpr::MethodCall {
+                    object: Box::new(SorobanExpr::NamedLocal("m".into())),
+                    method: "set".into(),
+                    args: vec![SorobanExpr::Param("k".into()), v],
+                }),
+                SorobanStmt::Expr(SorobanExpr::StorageSet {
+                    storage_type: crate::ir::soroban_ir::StorageType::Persistent,
+                    key: Box::new(SorobanExpr::SymbolLiteral("K".into())),
+                    value: Box::new(SorobanExpr::NamedLocal("m".into())),
+                }),
+            ]
+        };
+        let out = {
+            cov_mark::check!(hole_value_pins_nothing);
+            cov_mark::check!(stored_collection_pins_nothing);
+            annotate_uninferable_collections(body(SorobanExpr::UnknownVal))
+        };
+        assert!(
+            matches!(
+                &out[0],
+                SorobanStmt::Let {
+                    value: SorobanExpr::CastAs { .. },
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
+        let out = annotate_uninferable_collections(body(SorobanExpr::Param("v".into())));
+        assert!(
+            matches!(
+                &out[0],
+                SorobanStmt::Let {
+                    value: SorobanExpr::CollectionNew(_),
+                    ..
+                }
+            ),
             "{out:?}"
         );
     }

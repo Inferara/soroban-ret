@@ -1042,7 +1042,15 @@ use std::process::Command;
 /// `select` of `Void` and a collection it builds returns `None` / `Some(..)`,
 /// the host's encoding of an `Option` (both reflectors' `prices`, E0308 ×2
 /// each).
-const ERROR_CEILING: u32 = 94;
+/// 94 → 72 (issue #66): a hole stored as a collection's value
+/// (`m.set(k, todo!())`, `v.push_back(todo!())`) or a collection written to
+/// storage (`set<K, V>` takes any value) no longer fixes its value type, so
+/// such collections read as `Map<_, Val>` / `Vec<Val>`; and a `vec!` of
+/// nothing but holes is a `Vec<Val>`. Never-type-fallback lint errors and
+/// E0282/E0283 in aqua-amm (−3), aqua-rewards (−8), blend-backstop (−1),
+/// both blend pools (−2 each), comet (−2), lightecho (−3) and
+/// soroban-domains (−1).
+const ERROR_CEILING: u32 = 72;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
