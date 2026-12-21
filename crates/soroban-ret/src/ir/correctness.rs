@@ -487,6 +487,7 @@ pub fn annotate_uninferable_gets(
     // Address-from-require_auth first, so the Val pass below skips a get already
     // wrapped as an auth target (it is no longer a bare `StorageGet`).
     let stmts = annotate_auth_target_gets(stmts);
+    let stmts = map_exprs_in_stmts(stmts, &annotate_presence_only_gets);
     let used = collect_value_used_names(&stmts, body_supplies_tail);
     // An assigned get is left alone when its variable's value is used, or
     // when the variable is declared from, or assigned, anything but a hole
@@ -494,6 +495,37 @@ pub fn annotate_uninferable_gets(
     let mut assign_kept = used.clone();
     collect_non_get_typed_names(&stmts, &mut assign_kept);
     annotate_gets(stmts, body_supplies_tail, &used, &assign_kept)
+}
+
+/// `get(&k).is_none()` / `.is_some()` tests presence only: the value is never
+/// read, so nothing fixes its type (E0282/E0284). Read it as a `Val`, like a
+/// discarded get (issue #66: lightecho's `admin` check).
+fn annotate_presence_only_gets(e: SorobanExpr) -> SorobanExpr {
+    match map_subexprs(e, &annotate_presence_only_gets) {
+        SorobanExpr::MethodCall {
+            object,
+            method,
+            args,
+        } if matches!(method.as_str(), "is_none" | "is_some")
+            && args.is_empty()
+            && matches!(
+                object.as_ref(),
+                SorobanExpr::StorageGet {
+                    unwrap: false,
+                    on_missing: None,
+                    ..
+                }
+            ) =>
+        {
+            cov_mark::hit!(presence_only_get_is_val);
+            SorobanExpr::MethodCall {
+                object: Box::new(annotate_with(*object, "Val")),
+                method,
+                args,
+            }
+        }
+        other => other,
+    }
 }
 
 /// Names a `let` declares from something other than a hole (`todo!()`) or a
@@ -1304,6 +1336,20 @@ fn collect_type_fixing_names(stmts: &[SorobanStmt], out: &mut HashSet<String>) {
             }) if matches!(method.as_str(), "values" | "keys")
                 && args.is_empty()
                 && var_name_of(object).is_some() => {}
+            // A pushed hole coerces to any element type, so it fixes none:
+            // band's `get_reference_data` fills a never-read vec with holes
+            // only, and rustc falls back to `()` (a never-type-fallback lint
+            // error) (issue #66).
+            SorobanStmt::Expr(SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            }) if matches!(method.as_str(), "push_back" | "push_front")
+                && matches!(args.as_slice(), [a] if a.is_never_rooted())
+                && var_name_of(object).is_some() =>
+            {
+                cov_mark::hit!(pushed_hole_fixes_no_type);
+            }
             SorobanStmt::Expr(e)
             | SorobanStmt::Let { value: e, .. }
             | SorobanStmt::Return(Some(e)) => visit_expr_type_fixing(e, out),
@@ -4013,6 +4059,31 @@ fn is_raw_val_invoke(e: &SorobanExpr) -> bool {
         if crate::pipeline::is_raw_val_type(return_type))
 }
 
+/// A field read off a storage read whose key is a hole is a hole: the key
+/// is evaluated before the read (`env.storage().temporary()` has no effect),
+/// so the read, and the field read on it, never happen. Nothing fixes the
+/// stored type either: no key says what is stored, so no struct can be
+/// named (stage 3b leaves such a read untyped), E0282 (issue #66: band's
+/// `instance_threshold`, blend pools' auction `bid`/`block`, reflector's
+/// `mask`). The hole loses the field's name, not any behaviour.
+pub fn hole_field_reads_of_hole_keyed_gets(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    fn rewrite(e: SorobanExpr) -> SorobanExpr {
+        match map_subexprs(e, &rewrite) {
+            SorobanExpr::FieldAccess { object, .. }
+                if matches!(
+                    object.as_ref(),
+                    SorobanExpr::StorageGet { key, .. } if key.is_never_rooted()
+                ) =>
+            {
+                cov_mark::hit!(hole_keyed_field_read_holed);
+                SorobanExpr::UnknownVal
+            }
+            other => other,
+        }
+    }
+    map_exprs_in_stmts(stmts, &rewrite)
+}
+
 /// A comparison of a hole with an integer literal is a hole: the hole is
 /// evaluated whichever side it is on (a literal has no effect), so the
 /// comparison never completes. That includes a chain rooted at a hole
@@ -6074,6 +6145,36 @@ mod tests {
     }
 
     #[test]
+    fn a_field_read_off_a_hole_keyed_get_is_a_hole() {
+        let read = |key: SorobanExpr| {
+            SorobanStmt::Expr(SorobanExpr::FieldAccess {
+                object: Box::new(SorobanExpr::StorageGet {
+                    storage_type: StorageType::Temporary,
+                    key: Box::new(key),
+                    unwrap: true,
+                    on_missing: None,
+                }),
+                field: "bid".into(),
+            })
+        };
+        let out = {
+            cov_mark::check!(hole_keyed_field_read_holed);
+            hole_field_reads_of_hole_keyed_gets(vec![
+                read(SorobanExpr::UnknownVal),
+                read(SorobanExpr::Param("k".into())),
+            ])
+        };
+        assert!(
+            matches!(out[0], SorobanStmt::Expr(SorobanExpr::UnknownVal)),
+            "{out:?}"
+        );
+        assert!(
+            matches!(out[1], SorobanStmt::Expr(SorobanExpr::FieldAccess { .. })),
+            "a known key is kept: {out:?}"
+        );
+    }
+
+    #[test]
     fn a_comparison_of_a_hole_with_a_literal_is_a_hole() {
         let b = |e| Box::new(e);
         let rooted = SorobanExpr::MethodCall {
@@ -7812,6 +7913,46 @@ mod tests {
     }
 
     #[test]
+    fn a_vec_given_only_pushed_holes_is_a_vec_of_val() {
+        let push = |n: &str, arg: SorobanExpr| {
+            SorobanStmt::Expr(SorobanExpr::MethodCall {
+                object: Box::new(SorobanExpr::NamedLocal(n.into())),
+                method: "push_back".into(),
+                args: vec![arg],
+            })
+        };
+        let new = |n: &str| SorobanStmt::Let {
+            name: n.into(),
+            mutable: false,
+            value: SorobanExpr::CollectionNew("Vec".into()),
+        };
+        let out = {
+            cov_mark::check!(pushed_hole_fixes_no_type);
+            annotate_uninferable_collections(vec![
+                new("holes"),
+                push("holes", SorobanExpr::UnknownVal),
+                // A pushed parameter fixes the element type: left alone.
+                new("params"),
+                push("params", SorobanExpr::Param("p".into())),
+            ])
+        };
+        assert!(
+            matches!(&out[0], SorobanStmt::Let { value, .. } if is_full_val_type(value, "Vec<Val>")),
+            "{out:?}"
+        );
+        assert!(
+            matches!(
+                &out[2],
+                SorobanStmt::Let {
+                    value: SorobanExpr::CollectionNew(_),
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn annotates_unused_let_map_fully() {
         // A never-referenced `let m = Map::new()` has both params unconstrained
         // (E0283): both are pinned, `Map::<Val, Val>` (issue #66).
@@ -8381,6 +8522,39 @@ mod tests {
             value(2),
             &SorobanExpr::I32Literal(3),
             "a `Val` holds any literal"
+        );
+    }
+
+    #[test]
+    fn a_presence_only_get_is_read_as_val() {
+        let get = |unwrap| SorobanExpr::StorageGet {
+            storage_type: StorageType::Instance,
+            key: Box::new(SorobanExpr::Param("k".into())),
+            unwrap,
+            on_missing: None,
+        };
+        let test = |object| {
+            SorobanStmt::Expr(SorobanExpr::MethodCall {
+                object: Box::new(object),
+                method: "is_none".into(),
+                args: vec![],
+            })
+        };
+        let out = {
+            cov_mark::check!(presence_only_get_is_val);
+            annotate_uninferable_gets(vec![test(get(false)), test(get(true))], false)
+        };
+        let object = |i: usize| match &out[i] {
+            SorobanStmt::Expr(SorobanExpr::MethodCall { object, .. }) => object.as_ref().clone(),
+            other => panic!("{other:?}"),
+        };
+        assert!(
+            matches!(&object(0), SorobanExpr::CastAs { target_type, .. } if target_type == "Val"),
+            "{out:?}"
+        );
+        assert!(
+            matches!(object(1), SorobanExpr::StorageGet { .. }),
+            "an unwrapped get is a value, not a presence test: {out:?}"
         );
     }
 

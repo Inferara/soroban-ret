@@ -4028,7 +4028,8 @@ fn lightecho_initialize_recovers_enum_argument_and_guard() {
     let src = decompile(wasm).expect("lightecho should decompile");
     let body = body_after(&src, "pub fn initialize(");
     for needle in [
-        ".get(&String::from_str(&env, \"admin\"))",
+        // A presence test: the value is never read, so it is read as `Val`.
+        ".get::<_, Val>(&String::from_str(&env, \"admin\"))",
         ".is_none()",
         ".set(&String::from_str(&env, \"admin\"), &admin)",
         ".set(&String::from_str(&env, \"base_asset\"), &base)",

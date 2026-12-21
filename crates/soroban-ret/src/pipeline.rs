@@ -1131,6 +1131,7 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         let body = husk_unbound_local_uses(body, &func.params);
         // After the husk: an unbound local it holed may be compared.
         let body = crate::ir::correctness::hole_hole_literal_comparisons(body);
+        let body = crate::ir::correctness::hole_field_reads_of_hole_keyed_gets(body);
         let body = clone_reused_move_params(body, &func.params);
         func.body = shadow_straight_line_redefinitions(body);
     }
