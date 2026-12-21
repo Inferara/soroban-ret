@@ -1061,7 +1061,12 @@ use std::process::Command;
 /// misread, and so is every other read of it off the same object; a
 /// timestamp beside a variable makes a `Vec<Val>`; a hole matched against
 /// literals gets a default arm.
-const ERROR_CEILING: u32 = 66;
+/// 66 → 60 (issue #66): both blend pools 5 → 3, blend-backstop 13 → 11.
+/// Event data of mixed-type parameters is a tuple also through a `Val`
+/// conversion; a select of a hole and a comparison is a `bool`, so
+/// `(..) != 0` folds; a `match` on integer literals gets a `_ => todo!()`
+/// arm (the other values' arm is lost).
+const ERROR_CEILING: u32 = 60;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
