@@ -58,6 +58,8 @@ pub enum KeyShape {
     Variant(String),
     /// A bare symbol key (`symbol_short!("name")`).
     Symbol(String),
+    /// A string key (`String::from_str(&env, "name")`).
+    Str(String),
 }
 
 /// One stored-type observation made by the lifter at a decode site.
@@ -146,6 +148,7 @@ fn key_shape_depth(
             _ => None,
         },
         SorobanExpr::SymbolLiteral(s) => Some(KeyShape::Symbol(s.clone())),
+        SorobanExpr::StringLiteral(s) => Some(KeyShape::Str(s.clone())),
         SorobanExpr::MethodCall {
             object,
             method,
@@ -448,6 +451,118 @@ fn read_value_type(e: &SorobanExpr) -> Option<String> {
         (true, None) => Some(target_type.clone()),
         (false, None) => Some(format!("Option<{target_type}>")),
         _ => None,
+    }
+}
+
+/// What kind of collection the contract's typed reads say each key holds:
+/// a read typed `Vec<..>` somewhere makes the key a vector, `Map<..>` a map.
+/// Collected after every function's reads are typed.
+#[derive(Default)]
+pub struct CollectionKinds {
+    kinds: BTreeMap<(u8, KeyShape), BTreeSet<&'static str>>,
+}
+
+impl CollectionKinds {
+    pub fn collect<'a>(bodies: impl IntoIterator<Item = &'a [SorobanStmt]>) -> Self {
+        let mut out = Self::default();
+        for body in bodies {
+            let lets = single_lets(body);
+            for_each_expr_in_stmts(body, &mut |e| {
+                let SorobanExpr::CastAs { value, target_type } = e else {
+                    return;
+                };
+                let SorobanExpr::StorageGet {
+                    storage_type, key, ..
+                } = value.as_ref()
+                else {
+                    return;
+                };
+                let Some(shape) = key_shape(key, &lets) else {
+                    return;
+                };
+                let kind = if target_type.starts_with("Vec<") {
+                    "Vec"
+                } else if target_type.starts_with("Map<") {
+                    "Map"
+                } else if target_type == "Val" {
+                    return;
+                } else {
+                    "other"
+                };
+                out.kinds
+                    .entry((kind_index(*storage_type), shape))
+                    .or_default()
+                    .insert(kind);
+            });
+        }
+        out
+    }
+
+    /// The collection type a read of `key` used only for its length is.
+    fn length_read_type(&self, st: StorageType, key: KeyShape) -> Option<&'static str> {
+        let kinds = self.kinds.get(&(kind_index(st), key))?;
+        if kinds.len() != 1 {
+            None
+        } else if kinds.contains("Vec") {
+            Some("Vec<Val>")
+        } else if kinds.contains("Map") {
+            Some("Map<Val, Val>")
+        } else {
+            None
+        }
+    }
+
+    /// `get(&k).unwrap().len()` (or `.is_empty()`) has nothing to infer the
+    /// read's type from (E0282; issue #66: lightecho's
+    /// `get_internal_assets`). When every typed read of `k` in the contract
+    /// is one kind of collection, the read is that collection of `Val`s:
+    /// the SDK decodes a `Vec<T>` or `Map<K, V>` by checking only the
+    /// object's kind (elements are decoded when read), so it accepts and
+    /// rejects what the original's read did, and the length is the same.
+    pub fn type_length_reads(&self, stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+        if self.kinds.is_empty() {
+            return stmts;
+        }
+        let lets = single_lets(&stmts);
+        map_exprs_in_stmts(stmts, &|e| self.type_length_read(e, &lets))
+    }
+
+    fn type_length_read(&self, e: SorobanExpr, lets: &HashMap<String, SorobanExpr>) -> SorobanExpr {
+        let e = map_subexprs(e, &|c| self.type_length_read(c, lets));
+        let SorobanExpr::MethodCall {
+            object,
+            method,
+            args,
+        } = e
+        else {
+            return e;
+        };
+        let ty = match object.as_ref() {
+            SorobanExpr::StorageGet {
+                storage_type,
+                key,
+                unwrap: true,
+                on_missing: None,
+            } if args.is_empty() && matches!(method.as_str(), "len" | "is_empty") => {
+                key_shape(key, lets).and_then(|k| self.length_read_type(*storage_type, k))
+            }
+            _ => None,
+        };
+        let object = match ty {
+            Some(ty) => {
+                cov_mark::hit!(length_read_typed_as_its_collection);
+                Box::new(SorobanExpr::CastAs {
+                    value: object,
+                    target_type: ty.to_string(),
+                })
+            }
+            None => object,
+        };
+        SorobanExpr::MethodCall {
+            object,
+            method,
+            args,
+        }
     }
 }
 
@@ -1431,6 +1546,45 @@ mod tests {
             &core_registry(),
         );
         assert_eq!(vp_value(&out), &s_clone(), "{out:?}");
+    }
+
+    /// A read used only for its length takes the collection kind the
+    /// contract's other typed reads of the key have.
+    #[test]
+    fn a_length_read_takes_the_kind_of_the_other_reads() {
+        let read = || SorobanExpr::StorageGet {
+            storage_type: StorageType::Instance,
+            key: Box::new(SorobanExpr::StringLiteral("assets".into())),
+            unwrap: true,
+            on_missing: None,
+        };
+        let typed = vec![SorobanStmt::Expr(SorobanExpr::CastAs {
+            value: Box::new(read()),
+            target_type: "Vec<Val>".into(),
+        })];
+        let kinds = CollectionKinds::collect([typed.as_slice()]);
+        let len = vec![SorobanStmt::Expr(SorobanExpr::MethodCall {
+            object: Box::new(read()),
+            method: "len".into(),
+            args: vec![],
+        })];
+        let out = {
+            cov_mark::check!(length_read_typed_as_its_collection);
+            kinds.type_length_reads(len.clone())
+        };
+        let SorobanStmt::Expr(SorobanExpr::MethodCall { object, .. }) = &out[0] else {
+            panic!("{out:?}")
+        };
+        assert!(
+            matches!(object.as_ref(), SorobanExpr::CastAs { target_type, .. } if target_type == "Vec<Val>"),
+            "{out:?}"
+        );
+        // With no typed read of the key, nothing is decided.
+        let none = CollectionKinds::collect([len.as_slice()]);
+        assert_eq!(
+            format!("{:?}", none.type_length_reads(len.clone())),
+            format!("{len:?}")
+        );
     }
 
     #[test]

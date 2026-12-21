@@ -1106,6 +1106,8 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         // Lever 2: a fabricated literal in the success tail whose type contradicts a
         // scalar `Result<T, E>` ok-type (e.g. `Ok(false)` in `-> Result<u128, E>`) →
         // honest `todo!()`. Guaranteed-mismatch only; never touches a coercing value.
+        let body = crate::ir::correctness::type_holes_from_param_collections(body, &func.params);
+        let body = crate::ir::correctness::type_hole_keyed_reads_used_as_keys(body);
         let body = crate::ir::correctness::option_results_from_void_selects(
             body,
             func.return_type.as_ref(),
@@ -1139,6 +1141,14 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         let body = crate::ir::correctness::hole_field_reads_of_hole_keyed_gets(body);
         let body = clone_reused_move_params(body, &func.params);
         func.body = shadow_straight_line_redefinitions(body);
+    }
+    // A read used only for its length takes the collection kind the
+    // contract's other reads of the key were typed as.
+    let kinds = crate::ir::stored_types::CollectionKinds::collect(
+        contract_module.functions.iter().map(|f| f.body.as_slice()),
+    );
+    for func in &mut contract_module.functions {
+        func.body = kinds.type_length_reads(std::mem::take(&mut func.body));
     }
 
     // Stage 5: Generate Rust source

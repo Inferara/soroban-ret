@@ -4158,7 +4158,7 @@ fn digicus_option_getter_returns_the_option() {
     let src = decompile(wasm).expect("digicus should decompile");
     let body = body_after(&src, "pub fn admin(");
     assert!(
-        body.contains(".get(&String::from_str(&env, \"admin\"))"),
+        body.contains(".get::<_, Address>(&String::from_str(&env, \"admin\"))"),
         "{body}"
     );
     assert!(!body.contains("unwrap"), "{body}");

@@ -1173,6 +1173,21 @@ fn generate_expr_base(expr: &SorobanExpr) -> TokenStream {
             }
         }
 
+        // A hole of a type `as` cannot cast to (a contract type, a
+        // collection): bind it to that type. It panics as before.
+        SorobanExpr::CastAs { value, target_type }
+            if is_never_rooted(value) && !is_as_castable(target_type) =>
+        {
+            match syn::parse_str::<syn::Type>(target_type) {
+                Ok(ty) => {
+                    cov_mark::hit!(hole_bound_to_its_type);
+                    let val = generate_expr(value);
+                    quote! { { let typed_hole: #ty = #val; typed_hole } }
+                }
+                Err(_) => generate_expr(value),
+            }
+        }
+
         SorobanExpr::CastAs { value, target_type } => {
             let val = generate_expr(value);
             // `as` binds tighter than every binary operator: a binary
@@ -2540,6 +2555,28 @@ fn is_ident_expr(expr: &SorobanExpr, name: &str) -> bool {
     }
 }
 
+/// Whether `x as T` can name `T`: a primitive number or `bool`.
+fn is_as_castable(ty: &str) -> bool {
+    matches!(
+        ty,
+        "u8" | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "usize"
+            | "isize"
+            | "f32"
+            | "f64"
+            | "bool"
+            | "char"
+    )
+}
+
 #[cfg(test)]
 mod safe_ident_tests {
     use super::safe_ident;
@@ -2755,6 +2792,25 @@ mod generate_expr_tests {
         );
         let kept = collapse(&s(generate_expr(&deploy(E::Param("hash".into())))));
         assert_eq!(kept, "deployer . deploy (hash)");
+    }
+
+    #[test]
+    fn a_hole_of_a_contract_type_is_bound_to_it() {
+        use SorobanExpr as E;
+        let out = {
+            cov_mark::check!(hole_bound_to_its_type);
+            collapse(&s(generate_expr(&E::CastAs {
+                value: Box::new(E::UnknownVal),
+                target_type: "Asset".into(),
+            })))
+        };
+        assert!(out.contains("let typed_hole : Asset = todo !"), "{out}");
+        // A primitive keeps its `as` cast.
+        let prim = collapse(&s(generate_expr(&E::CastAs {
+            value: Box::new(E::UnknownVal),
+            target_type: "u32".into(),
+        })));
+        assert!(prim.contains("as u32"), "{prim}");
     }
 
     #[test]

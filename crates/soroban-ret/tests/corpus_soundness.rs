@@ -1050,7 +1050,12 @@ use std::process::Command;
 /// E0282/E0283 in aqua-amm (−3), aqua-rewards (−8), blend-backstop (−1),
 /// both blend pools (−2 each), comet (−2), lightecho (−3) and
 /// soroban-domains (−1).
-const ERROR_CEILING: u32 = 72;
+/// 72 → 69 (issue #66): lightecho compiles (−3). A hole given to a
+/// parameter's `Vec<T>` method is typed `T`; a stored vector used only with
+/// holes is read as `Vec<Val>`; a read used only for its length takes the
+/// collection kind of the contract's other reads of the key (string keys
+/// now have a key shape); a hole-keyed read used as a key is a `Val`.
+const ERROR_CEILING: u32 = 69;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
