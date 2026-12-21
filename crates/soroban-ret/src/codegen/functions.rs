@@ -710,6 +710,16 @@ fn generate_expr_base(expr: &SorobanExpr) -> TokenStream {
             }
         }
         SorobanExpr::VecConstruct(elements) => {
+            // Elements that are all holes fix no element type, which falls
+            // back to `()` (a never-type-fallback lint error, issue #66:
+            // comet's `approve` publishes `vec![&env, todo!(), todo!()]`).
+            // The first hole panics before the vec is built, so its element
+            // type is free: `Val`, the type of every host vector element.
+            if !elements.is_empty() && elements.iter().all(is_never_rooted) {
+                cov_mark::hit!(all_hole_vec_is_vec_of_val);
+                let elem_exprs: Vec<_> = elements.iter().map(generate_expr).collect();
+                return quote! { Vec::<Val>::from_array(&env, [#(#elem_exprs),*]) };
+            }
             if is_heterogeneous_val_vec(elements) {
                 // Mixed element types can't form a homogeneous `Vec<T>` (E0308) —
                 // the lost-`DataKey` shape `vec![&env, 14, addr]`, a raw
@@ -2745,6 +2755,27 @@ mod generate_expr_tests {
         );
         let kept = collapse(&s(generate_expr(&deploy(E::Param("hash".into())))));
         assert_eq!(kept, "deployer . deploy (hash)");
+    }
+
+    #[test]
+    fn a_vec_of_only_holes_is_a_vec_of_val() {
+        use SorobanExpr as E;
+        let holes = {
+            cov_mark::check!(all_hole_vec_is_vec_of_val);
+            collapse(&s(generate_expr(&E::VecConstruct(vec![
+                E::UnknownVal,
+                E::UnknownVal,
+            ]))))
+        };
+        assert!(
+            holes.starts_with("Vec :: < Val > :: from_array (& env , ["),
+            "{holes}"
+        );
+        let mixed = collapse(&s(generate_expr(&E::VecConstruct(vec![
+            E::Param("a".into()),
+            E::UnknownVal,
+        ]))));
+        assert!(mixed.starts_with("vec ! [& env"), "{mixed}");
     }
 
     #[test]
