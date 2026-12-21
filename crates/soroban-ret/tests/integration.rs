@@ -3591,14 +3591,16 @@ fn each_value_of_a_reused_slot_gets_its_own_name() {
     assert_eq!(self_field_assigns(&vault), 0, "fxdao-vault: 2 on main");
 
     // soroswap's `create_pair` builds the `PairWasmHash` key in a slot, writes
-    // an error sentinel over it when the key is absent, and then reads the slot
-    // as its read's key. That merge needs ONE mutable variable, so the slot is
-    // not split.
+    // over it when the key is absent, and then reads the slot as its read's
+    // key. That merge needs ONE mutable variable, so the slot is not split.
+    // What it writes is the code of the lost `Err(FactoryError::
+    // NotInitialized)` exit, 201, which a `DataKey` cannot hold: a hole.
     let factory = compact(&source(include_bytes!(
         "../../../benchmark-data/mainnet/soroswap-CA4HEQTL.wasm"
     )));
     assert!(factory.contains("letmutvp=DataKey::PairWasmHash;"));
-    assert!(factory.contains("vp=201;"));
+    assert!(factory.contains("vp=todo!(\"unknownvalue\");"));
+    assert!(!factory.contains("vp=201;"));
 
     // A literal written into a local whose type a read pins is a hole, not a
     // fabricated value (`oracle = 10` where `oracle` is an `Address`).
@@ -5189,7 +5191,8 @@ fn a_loop_block_guard_leaves_body_writes_unknown() {
 /// write after the merge was skipped, so the deploy took the merged key as
 /// its salt and its hash, and each use of the address ran the deploy again
 /// (issue #80). The salt is the `sha256` written there, the hash the local
-/// held before (now a hole), and the deploy runs once.
+/// held before (now a hole, typed as the `BytesN<32>` `deploy` takes: issue
+/// #66), and the deploy runs once.
 #[test]
 fn a_merged_local_takes_the_call_written_into_it() {
     cov_mark::check!(merged_local_takes_fresh_call);
@@ -5202,7 +5205,7 @@ fn a_merged_local_takes_the_call_written_into_it() {
     assert_eq!(create.matches(".deploy(").count(), 1, "{create}");
     assert!(
         create.contains("vp = env.crypto().sha256(")
-            && create.contains(".with_address(env.current_contract_address(), vp) .deploy(todo!(\"unknown value\"))"),
+            && create.contains(".with_address(env.current_contract_address(), vp) .deploy({ let wasm_hash: soroban_sdk::BytesN<32> = todo!(\"unknown value\"); wasm_hash })"),
         "{create}"
     );
 }
@@ -6704,8 +6707,10 @@ fn a_reused_slot_is_a_new_binding_per_value() {
     ))
     .expect("soroswap should decompile");
     let body = body_after(&src, "pub fn create_pair(");
+    // The value read is overwritten unread (the lifter lost that it is
+    // the deploy's hash): nothing fixes its type but the read, as a `Val`.
     assert!(
-        body.contains("env.storage().persistent().get(&vp).unwrap()"),
+        body.contains("env.storage().persistent().get::<_, Val>(&vp).unwrap()"),
         "{body}"
     );
     assert!(body.contains("let mut vp = env.crypto().sha256("), "{body}");

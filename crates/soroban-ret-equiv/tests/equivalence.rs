@@ -126,6 +126,7 @@ const MUST_EXECUTE_CONTRACTS: &[&str] = &[
     "phoenix-amm-CCLZRD4E",
     "fxdao-vault-CCUN4RXU",
     "band-protocol-CCQXWMZV",
+    "soroswap-CA4HEQTL",
 ];
 
 /// Minimum functions differentially executed. Guards against silent coverage
@@ -214,7 +215,14 @@ const EXECUTED_FN_FLOOR: usize = 140;
 /// divergences). 260 of its cases reach a hole, in 6 functions:
 /// `get_ref_data`, `get_reference_data`, `init`, `is_relayer`, `relay` and
 /// `update_ttl_config`. The other contracts' count is unchanged at 3597.
-const HOLE_CASE_CEILING: usize = 3857;
+///
+/// 4333 with the soroswap factory, up from 3857: it compiles and is executed
+/// for the first time (12 functions, 632 cases, 0 divergences). 476 of its
+/// cases reach a hole, in 8 functions: `all_pairs`, `create_pair`,
+/// `get_pair`, `initialize`, `pair_exists`, `set_fee_to`,
+/// `set_fee_to_setter` and `set_fees_enabled`. The other contracts' count is
+/// unchanged at 3857.
+const HOLE_CASE_CEILING: usize = 4333;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -254,7 +262,10 @@ const HOLE_CASE_CEILING: usize = 3857;
 ///
 /// 56 with band, up from 50: its six functions listed at
 /// [`HOLE_CASE_CEILING`].
-const HOLE_FN_CEILING: usize = 56;
+///
+/// 64 with the soroswap factory, up from 56: its eight functions listed at
+/// [`HOLE_CASE_CEILING`].
+const HOLE_FN_CEILING: usize = 64;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against

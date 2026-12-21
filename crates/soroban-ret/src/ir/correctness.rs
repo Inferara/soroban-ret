@@ -494,7 +494,122 @@ pub fn annotate_uninferable_gets(
     // or a get: its type is fixed elsewhere, or may clash with `Val`.
     let mut assign_kept = used.clone();
     collect_non_get_typed_names(&stmts, &mut assign_kept);
+    let stmts = annotate_shadowed_dead_gets(stmts);
     annotate_gets(stmts, body_supplies_tail, &used, &assign_kept)
+}
+
+/// A get stored into a variable that the next store to it overwrites, with
+/// nothing reading the variable in between but a `Val` tag test, is read as
+/// a `Val`: its value is never used as anything else, so its type is fixed
+/// by nothing (issue #66: soroswap factory's
+/// `create_pair`, whose `vp = get(&vp).unwrap()` is overwritten by `vp =
+/// sha256(..)` — the lifter lost that the hash flows to `deploy`).
+///
+/// The overwrite must be the next store to the variable in the same
+/// statement list and not a literal, and no statement between them (nor the
+/// overwriting value) may mention the variable outside a tag test, or leave the sequence early by `break` or
+/// `continue` (a `return` or trap reads nothing of it).
+fn annotate_shadowed_dead_gets(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    fn stores_to<'a>(s: &'a SorobanStmt, name: &str) -> Option<&'a SorobanExpr> {
+        match s {
+            SorobanStmt::Assign { target, value } if target == name => Some(value),
+            SorobanStmt::Let { name: n, value, .. } if n == name => Some(value),
+            _ => None,
+        }
+    }
+    fn jumps(stmts: &[SorobanStmt]) -> bool {
+        stmts.iter().any(|s| match s {
+            SorobanStmt::Break | SorobanStmt::Continue => true,
+            SorobanStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => jumps(then_body) || jumps(else_body),
+            SorobanStmt::Match { arms, .. } => arms.iter().any(|a| jumps(&a.body)),
+            SorobanStmt::Block(body) => jumps(body),
+            // A loop's own `break`/`continue` stay inside it.
+            _ => false,
+        })
+    }
+    let dead: Vec<bool> = (0..stmts.len())
+        .map(|i| {
+            let SorobanStmt::Assign { target, value } = &stmts[i] else {
+                return false;
+            };
+            if !matches!(value, SorobanExpr::StorageGet { .. }) {
+                return false;
+            }
+            let Some(j) = stmts[i + 1..]
+                .iter()
+                .position(|s| stores_to(s, target).is_some())
+                .map(|k| i + 1 + k)
+            else {
+                return false;
+            };
+            // A tag test reads the value as a `Val`, which is what it is
+            // annotated as: it does not fix another type.
+            fn tag_free(e: SorobanExpr, target: &str) -> SorobanExpr {
+                match e {
+                    SorobanExpr::ValTag(v)
+                        if matches!(&*v, SorobanExpr::NamedLocal(n) if n == target) =>
+                    {
+                        SorobanExpr::UnknownVal
+                    }
+                    other => map_subexprs(other, &|x| tag_free(x, target)),
+                }
+            }
+            let between = map_exprs_in_stmts(stmts[i + 1..j].to_vec(), &|e| tag_free(e, target));
+            let between = between.as_slice();
+            let mut mentioned = collect_referenced_names(between);
+            if let Some(v) = stores_to(&stmts[j], target) {
+                // A literal overwrite may keep the variable one scalar
+                // variable, whose type a `Val` read would clash with.
+                if literal_scalar_class(v).is_some() {
+                    return false;
+                }
+                visit_expr_names(v, &mut mentioned);
+            }
+            !mentioned.contains(target) && !jumps(between)
+        })
+        .collect();
+    stmts
+        .into_iter()
+        .zip(dead)
+        .map(|(stmt, dead)| match stmt {
+            SorobanStmt::Assign { target, value } if dead => {
+                cov_mark::hit!(dead_stored_get_annotated);
+                let ty = uninferable_get_type(&value);
+                SorobanStmt::Assign {
+                    target,
+                    value: annotate_with(value, ty),
+                }
+            }
+            SorobanStmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => SorobanStmt::If {
+                condition,
+                then_body: annotate_shadowed_dead_gets(then_body),
+                else_body: annotate_shadowed_dead_gets(else_body),
+            },
+            SorobanStmt::Match { scrutinee, arms } => SorobanStmt::Match {
+                scrutinee,
+                arms: arms
+                    .into_iter()
+                    .map(|a| MatchArm {
+                        pattern: a.pattern,
+                        body: annotate_shadowed_dead_gets(a.body),
+                    })
+                    .collect(),
+            },
+            SorobanStmt::Loop { body } => SorobanStmt::Loop {
+                body: annotate_shadowed_dead_gets(body),
+            },
+            SorobanStmt::Block(body) => SorobanStmt::Block(annotate_shadowed_dead_gets(body)),
+            other => other,
+        })
+        .collect()
 }
 
 /// `get(&k).is_none()` / `.is_some()` tests presence only: the value is never
@@ -3545,6 +3660,16 @@ pub fn husk_type_mismatched_assignments(mut stmts: Vec<SorobanStmt>) -> Vec<Soro
                             if matches!(strip_unwrap(value), SorobanExpr::StorageGet { .. }) =>
                         {
                             type_name_class(target_type)
+                        }
+                        // A constructed contract type pins the local to that
+                        // type, which holds no literal (soroswap factory:
+                        // `let mut key = DataKey::PairWasmHash;` then
+                        // `key = 201` on the branch whose real exit — the
+                        // `Err(FactoryError::NotInitialized)` 201 encodes —
+                        // the lifter lost).
+                        SorobanExpr::EnumConstruct { .. } | SorobanExpr::StructConstruct { .. } => {
+                            cov_mark::hit!(constructed_local_holds_no_literal);
+                            Some("handle")
                         }
                         _ => None,
                     };
@@ -8445,6 +8570,96 @@ mod tests {
                 [SorobanStmt::Expr(SorobanExpr::BoolLiteral(false))]
             ),
             "matching bool literal must be left untouched: {out:?}"
+        );
+    }
+
+    /// `vp = get(&vp).unwrap()` overwritten before anything but a tag test
+    /// reads it: the read is typed `Val`. A read whose value is used is left
+    /// to inference.
+    #[test]
+    fn a_dead_stored_get_is_read_as_val() {
+        let get = || SorobanExpr::StorageGet {
+            storage_type: crate::ir::soroban_ir::StorageType::Persistent,
+            key: Box::new(SorobanExpr::NamedLocal("vp".into())),
+            unwrap: true,
+            on_missing: None,
+        };
+        let store = |v: SorobanExpr| SorobanStmt::Assign {
+            target: "vp".into(),
+            value: v,
+        };
+        let tag_test = SorobanStmt::If {
+            condition: SorobanExpr::ValTag(Box::new(SorobanExpr::NamedLocal("vp".into()))),
+            then_body: vec![store(SorobanExpr::UnknownVal)],
+            else_body: vec![],
+        };
+        let out = {
+            cov_mark::check!(dead_stored_get_annotated);
+            annotate_shadowed_dead_gets(vec![
+                store(get()),
+                tag_test.clone(),
+                store(SorobanExpr::Param("salt".into())),
+            ])
+        };
+        assert!(
+            matches!(&out[0], SorobanStmt::Assign { value: SorobanExpr::CastAs { target_type, .. }, .. } if target_type == "Val"),
+            "{out:?}"
+        );
+        // Read before the overwrite: its value is used.
+        let out = annotate_shadowed_dead_gets(vec![
+            store(get()),
+            SorobanStmt::Expr(SorobanExpr::NamedLocal("vp".into())),
+            store(SorobanExpr::Param("salt".into())),
+        ]);
+        assert!(
+            matches!(
+                &out[0],
+                SorobanStmt::Assign {
+                    value: SorobanExpr::StorageGet { .. },
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
+    }
+
+    /// `key = 201` where the local was bound to a `DataKey` variant: the
+    /// literal (a lost error code) cannot type, so it holes.
+    #[test]
+    fn a_literal_into_a_constructed_local_is_a_hole() {
+        cov_mark::check!(constructed_local_holds_no_literal);
+        let stmts = vec![
+            SorobanStmt::Let {
+                name: "key".into(),
+                mutable: true,
+                value: SorobanExpr::EnumConstruct {
+                    type_name: "DataKey".into(),
+                    variant: "PairWasmHash".into(),
+                    fields: vec![],
+                },
+            },
+            SorobanStmt::If {
+                condition: SorobanExpr::Param("c".into()),
+                then_body: vec![SorobanStmt::Assign {
+                    target: "key".into(),
+                    value: SorobanExpr::I32Literal(201),
+                }],
+                else_body: vec![],
+            },
+        ];
+        let out = husk_type_mismatched_assignments(stmts);
+        let SorobanStmt::If { then_body, .. } = &out[1] else {
+            panic!("{out:?}")
+        };
+        assert!(
+            matches!(
+                then_body.as_slice(),
+                [SorobanStmt::Assign {
+                    value: SorobanExpr::UnknownVal,
+                    ..
+                }]
+            ),
+            "{out:?}"
         );
     }
 
