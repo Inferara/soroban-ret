@@ -1,6 +1,6 @@
 {
   "corpus": "benchmark-data/mainnet",
-  "overall_restoration": 85.8,
+  "overall_restoration": 85.7,
   "contracts": [
     {
       "file": "aqua-amm-CBQDHNBF.wasm",
@@ -77,7 +77,7 @@
     {
       "file": "blend-fixed-pool-CAJJZSGM.wasm",
       "entity": "Blend Fixed Pool",
-      "restoration_pct": 79.9,
+      "restoration_pct": 79.0,
       "spec_functions": 27,
       "fn_clean": 4,
       "fn_partial": 20,
@@ -101,7 +101,7 @@
     {
       "file": "blend-yieldblox-pool-CCCCIQSD.wasm",
       "entity": "Blend Yieldblox Pool",
-      "restoration_pct": 79.9,
+      "restoration_pct": 79.0,
       "spec_functions": 27,
       "fn_clean": 4,
       "fn_partial": 20,
@@ -197,7 +197,7 @@
     {
       "file": "reflector-CAFJZQWS.wasm",
       "entity": "Reflector",
-      "restoration_pct": 81.2,
+      "restoration_pct": 81.1,
       "spec_functions": 23,
       "fn_clean": 9,
       "fn_partial": 13,
@@ -209,7 +209,7 @@
     {
       "file": "reflector-CALI2BYU.wasm",
       "entity": "Reflector",
-      "restoration_pct": 81.2,
+      "restoration_pct": 81.1,
       "spec_functions": 23,
       "fn_clean": 9,
       "fn_partial": 13,

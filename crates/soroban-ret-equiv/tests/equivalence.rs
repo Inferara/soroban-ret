@@ -125,6 +125,7 @@ const MUST_EXECUTE_CONTRACTS: &[&str] = &[
     "blend-emitter-CCOQM6S7",
     "phoenix-amm-CCLZRD4E",
     "fxdao-vault-CCUN4RXU",
+    "band-protocol-CCQXWMZV",
 ];
 
 /// Minimum functions differentially executed. Guards against silent coverage
@@ -207,7 +208,13 @@ const EXECUTED_FN_FLOOR: usize = 140;
 /// `accept_admin`, `propose_admin`, `revoke_admin_change`,
 /// `simulate_reverse_swap`, `simulate_swap` and `swap`. The other
 /// contracts' count is unchanged at 2584.
-const HOLE_CASE_CEILING: usize = 3597;
+///
+/// 3857 at issue #66's hole-keyed field reads, up from 3597: band compiles
+/// and is executed for the first time (15 functions, 442 cases, 0
+/// divergences). 260 of its cases reach a hole, in 6 functions:
+/// `get_ref_data`, `get_reference_data`, `init`, `is_relayer`, `relay` and
+/// `update_ttl_config`. The other contracts' count is unchanged at 3597.
+const HOLE_CASE_CEILING: usize = 3857;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -244,7 +251,10 @@ const HOLE_CASE_CEILING: usize = 3597;
 ///
 /// 50 at issue #66's three one-error contracts, up from 34 measured (38
 /// allowed): the sixteen functions listed at [`HOLE_CASE_CEILING`].
-const HOLE_FN_CEILING: usize = 50;
+///
+/// 56 with band, up from 50: its six functions listed at
+/// [`HOLE_CASE_CEILING`].
+const HOLE_FN_CEILING: usize = 56;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against

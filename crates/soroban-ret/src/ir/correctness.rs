@@ -1336,6 +1336,20 @@ fn collect_type_fixing_names(stmts: &[SorobanStmt], out: &mut HashSet<String>) {
             }) if matches!(method.as_str(), "values" | "keys")
                 && args.is_empty()
                 && var_name_of(object).is_some() => {}
+            // A pushed hole coerces to any element type, so it fixes none:
+            // band's `get_reference_data` fills a never-read vec with holes
+            // only, and rustc falls back to `()` (a never-type-fallback lint
+            // error) (issue #66).
+            SorobanStmt::Expr(SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            }) if matches!(method.as_str(), "push_back" | "push_front")
+                && matches!(args.as_slice(), [a] if a.is_never_rooted())
+                && var_name_of(object).is_some() =>
+            {
+                cov_mark::hit!(pushed_hole_fixes_no_type);
+            }
             SorobanStmt::Expr(e)
             | SorobanStmt::Let { value: e, .. }
             | SorobanStmt::Return(Some(e)) => visit_expr_type_fixing(e, out),
@@ -4045,6 +4059,31 @@ fn is_raw_val_invoke(e: &SorobanExpr) -> bool {
         if crate::pipeline::is_raw_val_type(return_type))
 }
 
+/// A field read off a storage read whose key is a hole is a hole: the key
+/// is evaluated before the read (`env.storage().temporary()` has no effect),
+/// so the read, and the field read on it, never happen. Nothing fixes the
+/// stored type either: no key says what is stored, so no struct can be
+/// named (stage 3b leaves such a read untyped), E0282 (issue #66: band's
+/// `instance_threshold`, blend pools' auction `bid`/`block`, reflector's
+/// `mask`). The hole loses the field's name, not any behaviour.
+pub fn hole_field_reads_of_hole_keyed_gets(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    fn rewrite(e: SorobanExpr) -> SorobanExpr {
+        match map_subexprs(e, &rewrite) {
+            SorobanExpr::FieldAccess { object, .. }
+                if matches!(
+                    object.as_ref(),
+                    SorobanExpr::StorageGet { key, .. } if key.is_never_rooted()
+                ) =>
+            {
+                cov_mark::hit!(hole_keyed_field_read_holed);
+                SorobanExpr::UnknownVal
+            }
+            other => other,
+        }
+    }
+    map_exprs_in_stmts(stmts, &rewrite)
+}
+
 /// A comparison of a hole with an integer literal is a hole: the hole is
 /// evaluated whichever side it is on (a literal has no effect), so the
 /// comparison never completes. That includes a chain rooted at a hole
@@ -6106,6 +6145,36 @@ mod tests {
     }
 
     #[test]
+    fn a_field_read_off_a_hole_keyed_get_is_a_hole() {
+        let read = |key: SorobanExpr| {
+            SorobanStmt::Expr(SorobanExpr::FieldAccess {
+                object: Box::new(SorobanExpr::StorageGet {
+                    storage_type: StorageType::Temporary,
+                    key: Box::new(key),
+                    unwrap: true,
+                    on_missing: None,
+                }),
+                field: "bid".into(),
+            })
+        };
+        let out = {
+            cov_mark::check!(hole_keyed_field_read_holed);
+            hole_field_reads_of_hole_keyed_gets(vec![
+                read(SorobanExpr::UnknownVal),
+                read(SorobanExpr::Param("k".into())),
+            ])
+        };
+        assert!(
+            matches!(out[0], SorobanStmt::Expr(SorobanExpr::UnknownVal)),
+            "{out:?}"
+        );
+        assert!(
+            matches!(out[1], SorobanStmt::Expr(SorobanExpr::FieldAccess { .. })),
+            "a known key is kept: {out:?}"
+        );
+    }
+
+    #[test]
     fn a_comparison_of_a_hole_with_a_literal_is_a_hole() {
         let b = |e| Box::new(e);
         let rooted = SorobanExpr::MethodCall {
@@ -7841,6 +7910,46 @@ mod tests {
 
     fn is_full_val_type(e: &SorobanExpr, ty: &str) -> bool {
         matches!(e, SorobanExpr::CastAs { target_type, .. } if target_type == ty)
+    }
+
+    #[test]
+    fn a_vec_given_only_pushed_holes_is_a_vec_of_val() {
+        let push = |n: &str, arg: SorobanExpr| {
+            SorobanStmt::Expr(SorobanExpr::MethodCall {
+                object: Box::new(SorobanExpr::NamedLocal(n.into())),
+                method: "push_back".into(),
+                args: vec![arg],
+            })
+        };
+        let new = |n: &str| SorobanStmt::Let {
+            name: n.into(),
+            mutable: false,
+            value: SorobanExpr::CollectionNew("Vec".into()),
+        };
+        let out = {
+            cov_mark::check!(pushed_hole_fixes_no_type);
+            annotate_uninferable_collections(vec![
+                new("holes"),
+                push("holes", SorobanExpr::UnknownVal),
+                // A pushed parameter fixes the element type: left alone.
+                new("params"),
+                push("params", SorobanExpr::Param("p".into())),
+            ])
+        };
+        assert!(
+            matches!(&out[0], SorobanStmt::Let { value, .. } if is_full_val_type(value, "Vec<Val>")),
+            "{out:?}"
+        );
+        assert!(
+            matches!(
+                &out[2],
+                SorobanStmt::Let {
+                    value: SorobanExpr::CollectionNew(_),
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
     }
 
     #[test]
