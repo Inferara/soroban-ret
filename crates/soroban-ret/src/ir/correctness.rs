@@ -1998,17 +1998,29 @@ fn tuple_mixed_param_event_expr(
     else {
         return expr;
     };
+    // A parameter, seen through the `Val` conversion that renders as it
+    // (blend pools' `update_pool` publishes `min_collateral` converted).
+    fn param_of(e: &SorobanExpr) -> Option<&str> {
+        match e {
+            SorobanExpr::Param(p) => Some(p),
+            SorobanExpr::ValConvert { value, .. } => match value.as_ref() {
+                SorobanExpr::Param(p) => Some(p),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
     let data = match *data {
         SorobanExpr::VecConstruct(elems)
             if elems.len() >= 2
-                && elems.iter().all(
-                    |e| matches!(e, SorobanExpr::Param(p) if types.contains_key(p.as_str())),
-                )
+                && elems
+                    .iter()
+                    .all(|e| param_of(e).is_some_and(|p| types.contains_key(p)))
                 && elems.iter().any(|e| {
-                    let (SorobanExpr::Param(a), SorobanExpr::Param(b)) = (e, &elems[0]) else {
+                    let (Some(a), Some(b)) = (param_of(e), param_of(&elems[0])) else {
                         return false;
                     };
-                    types[a.as_str()] != types[b.as_str()]
+                    types[a] != types[b]
                 }) =>
         {
             cov_mark::hit!(mixed_param_event_data_tupled);
@@ -2615,15 +2627,17 @@ fn complete_hole_match_stmt(stmt: SorobanStmt, registry: &TypeRegistry) -> Sorob
                         body: vec![SorobanStmt::Expr(SorobanExpr::UnknownVal)],
                     });
                 }
-            } else if scrutinee.is_never_rooted()
-                && !arms.is_empty()
-                && arms
-                    .iter()
-                    .all(|a| matches!(a.pattern, MatchPattern::Literal(_)))
+            } else if !arms.is_empty()
+                && arms.iter().all(|a| {
+                    matches!(&a.pattern, MatchPattern::Literal(l)
+                        if !matches!(l, SorobanExpr::BoolLiteral(_)))
+                })
             {
-                // A hole matched against integer literals (issue #66:
-                // soroban-domains' `match todo!() { 1 => .. }`) panics at the
-                // scrutinee, before any arm: the missing default is a hole too.
+                // Integer literals never cover an integer: the arm for the
+                // other values is lost, and is a hole (issue #66:
+                // soroban-domains' `match todo!() { 1 => .. }`, which panics
+                // at its scrutinee anyway; blend pools' `match pool_status`
+                // over `0..=4`).
                 cov_mark::hit!(hole_literal_match_completed);
                 arms.push(MatchArm {
                     pattern: MatchPattern::Wildcard,
@@ -8358,9 +8372,9 @@ mod tests {
             complete_hole_scrutinee_matches(m(SorobanExpr::UnknownVal), &field_registry())
         };
         assert!(matches!(&out[0], SorobanStmt::Match { arms, .. } if arms.len() == 2));
-        let kept =
+        let known =
             complete_hole_scrutinee_matches(m(SorobanExpr::Param("x".into())), &field_registry());
-        assert!(matches!(&kept[0], SorobanStmt::Match { arms, .. } if arms.len() == 1));
+        assert!(matches!(&known[0], SorobanStmt::Match { arms, .. } if arms.len() == 2));
     }
 
     fn field(object: SorobanExpr, name: &str) -> SorobanExpr {
@@ -10854,6 +10868,18 @@ mod tests {
         assert!(matches!(
             data(tuple_mixed_param_event_data(
                 event(vec![p("admin"), p("admins")]),
+                &params
+            )),
+            SorobanExpr::TupleConstruct(_)
+        ));
+        // Through the `Val` conversion that renders as the parameter.
+        let converted = SorobanExpr::ValConvert {
+            value: Box::new(p("admins")),
+            target_type: "Val".into(),
+        };
+        assert!(matches!(
+            data(tuple_mixed_param_event_data(
+                event(vec![p("admin"), converted]),
                 &params
             )),
             SorobanExpr::TupleConstruct(_)

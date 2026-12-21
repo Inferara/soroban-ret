@@ -5497,6 +5497,19 @@ pub(crate) fn is_bool_typed(e: &SorobanExpr) -> bool {
     ) {
         return true;
     }
+    // A select whose arms are `bool`s, or a hole and a `bool` (the hole
+    // takes the other arm's type; issue #66: blend pools' `q4w_pct` status
+    // test, `(if c { todo!() } else { q4w > 0 }) != 0`).
+    if let SorobanExpr::Select {
+        then_val, else_val, ..
+    } = e
+    {
+        let (t, f) = (then_val.as_ref(), else_val.as_ref());
+        let bool_or_hole = |x: &SorobanExpr| x.is_never_rooted() || is_bool_typed(x);
+        if bool_or_hole(t) && bool_or_hole(f) && (is_bool_typed(t) || is_bool_typed(f)) {
+            return true;
+        }
+    }
     // A storage read defaulting to `false`: `get(..).unwrap_or(false)` is a
     // `bool` (issue #66, comet's `Freeze` flag).
     if let SorobanExpr::StorageGet {
@@ -9339,6 +9352,24 @@ fn stmt_refs_local(stmt: &SorobanStmt, idx: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A select of a hole and a comparison is a `bool`; of a hole and an
+    /// integer it is not.
+    #[test]
+    fn a_select_of_a_hole_and_a_bool_is_bool_typed() {
+        let sel = |v: SorobanExpr| SorobanExpr::Select {
+            cond: Box::new(SorobanExpr::Param("c".into())),
+            then_val: Box::new(SorobanExpr::UnknownVal),
+            else_val: Box::new(v),
+        };
+        let gt = SorobanExpr::Gt(
+            Box::new(SorobanExpr::Param("q".into())),
+            Box::new(SorobanExpr::I64Literal(0)),
+        );
+        assert!(is_bool_typed(&sel(gt)));
+        assert!(!is_bool_typed(&sel(SorobanExpr::I64Literal(0))));
+        assert!(!is_bool_typed(&sel(SorobanExpr::UnknownVal)));
+    }
 
     /// The shape of fxdao-oracle's `set_quota`: a dead `let var_2` before a
     /// `let var_2` whose value reads it, as `wrap(var_2)`.
