@@ -1313,6 +1313,8 @@ fn is_never_typed(e: &SorobanExpr) -> bool {
 fn scalar_class(e: &SorobanExpr) -> Option<&'static str> {
     use SorobanExpr as E;
     match e {
+        // Renders as the value itself.
+        E::ValConvert { value, .. } => scalar_class(value),
         E::U32Literal(_) => Some("u32"),
         E::I32Literal(_) => Some("i32"),
         E::U64Literal(_) => Some("u64"),
@@ -1322,6 +1324,10 @@ fn scalar_class(e: &SorobanExpr) -> Option<&'static str> {
         E::BoolLiteral(_) => Some("bool"),
         E::SymbolLiteral(_) => Some("symbol"),
         E::StringLiteral(_) => Some("string"),
+        // Host values of a fixed type (issue #66: soroban-domains publishes
+        // `vec![&env, caller, .., env.ledger().timestamp()]`).
+        E::LedgerTimestamp => Some("u64"),
+        E::LedgerSequence => Some("u32"),
         _ => None,
     }
 }
@@ -1332,6 +1338,11 @@ fn scalar_class(e: &SorobanExpr) -> Option<&'static str> {
 /// inside a `vec!` whose element type isn't otherwise pinned (E0283). Integer
 /// literals carry a width suffix so the source type is unambiguous too.
 fn generate_val_elem(e: &SorobanExpr) -> TokenStream {
+    // A hole coerces to `Val` as it is; `into_val(&todo!())` names no
+    // source type (E0277).
+    if is_never_rooted(e) {
+        return generate_expr(e);
+    }
     let inner = generate_suffixed_scalar(e);
     quote! { IntoVal::<_, Val>::into_val(&(#inner), &env) }
 }
@@ -2811,6 +2822,25 @@ mod generate_expr_tests {
             target_type: "u32".into(),
         })));
         assert!(prim.contains("as u32"), "{prim}");
+    }
+
+    /// A timestamp beside a variable is a `Vec<Val>`; its holes stay bare.
+    #[test]
+    fn a_timestamp_beside_a_variable_is_a_vec_of_val() {
+        use SorobanExpr as E;
+        let out = collapse(&s(generate_expr(&E::VecConstruct(vec![
+            E::Param("caller".into()),
+            E::UnknownVal,
+            E::ValConvert {
+                value: Box::new(E::LedgerTimestamp),
+                target_type: "u64".into(),
+            },
+        ]))));
+        assert!(
+            out.contains("IntoVal :: < _ , Val > :: into_val (& (caller) , & env)"),
+            "{out}"
+        );
+        assert!(out.contains(", todo ! (\"unknown value\") ,"), "{out}");
     }
 
     #[test]
