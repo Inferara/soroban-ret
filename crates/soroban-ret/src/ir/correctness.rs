@@ -2097,6 +2097,132 @@ fn tuple_payload_from_vec(
     }
 }
 
+/// `x.f.require_auth()` where every spec struct with a field `f` declares it
+/// as something other than an `Address` (issue #66: soroban-domains'
+/// `burn_offer` authorizes `.amount`, a `u128` in both offer structs): the
+/// lifter named the wrong field. That read, and every other read of `f` off
+/// the same `x` in the function (the same misread decode: burn_offer also
+/// passes it as a transfer's recipient and as a `BytesN<32>` key payload),
+/// is a hole.
+pub fn hole_non_address_auth_fields(
+    stmts: Vec<SorobanStmt>,
+    registry: &crate::spec::registry::TypeRegistry,
+) -> Vec<SorobanStmt> {
+    // The field reads proven wrong: `(object, field)`.
+    let mut wrong: Vec<(SorobanExpr, String)> = Vec::new();
+    for_each_expr_in_stmts(&stmts, &mut |e| {
+        if let SorobanExpr::RequireAuth(inner) = e
+            && let SorobanExpr::FieldAccess { object, field } = inner.as_ref()
+        {
+            let mut declared = registry
+                .structs
+                .values()
+                .flat_map(|st| st.fields.iter())
+                .filter(|f| f.name.to_utf8_string_lossy() == *field)
+                .peekable();
+            if declared.peek().is_some()
+                && declared.all(|f| !matches!(f.type_, ScSpecTypeDef::Address))
+                && !wrong
+                    .iter()
+                    .any(|(o, f)| o == object.as_ref() && f == field)
+            {
+                wrong.push(((**object).clone(), field.clone()));
+            }
+        }
+    });
+    if wrong.is_empty() {
+        return stmts;
+    }
+    // Every read of that field off that object came from the same decode
+    // the lifter misread: each is a hole.
+    fn rewrite(e: SorobanExpr, wrong: &[(SorobanExpr, String)]) -> SorobanExpr {
+        if let SorobanExpr::FieldAccess { object, field } = &e
+            && wrong
+                .iter()
+                .any(|(o, f)| o == object.as_ref() && f == field)
+        {
+            cov_mark::hit!(non_address_auth_field_holed);
+            return SorobanExpr::UnknownVal;
+        }
+        map_subexprs(e, &|c| rewrite(c, wrong))
+    }
+    map_exprs_in_stmts(stmts, &|e| rewrite(e, &wrong))
+}
+
+/// A union variant given a parameter of another spec type as its payload
+/// (`OffersDataKeys::SaleOffer(caller)`, where the variant holds a
+/// `BytesN<32>` and `caller` is an `Address`; issue #66: soroban-domains)
+/// was given some other value: Rust would not have compiled the original
+/// otherwise, so the lifter traced the payload to the wrong slot. The
+/// payload is a hole.
+pub fn hole_mistyped_param_payloads(
+    stmts: Vec<SorobanStmt>,
+    params: &[FnParam],
+    registry: &crate::spec::registry::TypeRegistry,
+) -> Vec<SorobanStmt> {
+    if params.is_empty() {
+        return stmts;
+    }
+    map_exprs_in_stmts(stmts, &|e| hole_mistyped_param_payload(e, params, registry))
+}
+
+fn hole_mistyped_param_payload(
+    expr: SorobanExpr,
+    params: &[FnParam],
+    registry: &crate::spec::registry::TypeRegistry,
+) -> SorobanExpr {
+    let expr = map_subexprs(expr, &|e| hole_mistyped_param_payload(e, params, registry));
+    let SorobanExpr::EnumConstruct {
+        type_name,
+        variant,
+        mut fields,
+    } = expr
+    else {
+        return expr;
+    };
+    if let [field] = fields.as_mut_slice() {
+        let param = match &*field {
+            SorobanExpr::Param(p) => Some(p),
+            SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            } if method == "clone" && args.is_empty() => match object.as_ref() {
+                SorobanExpr::Param(p) => Some(p),
+                _ => None,
+            },
+            _ => None,
+        };
+        let param_ty = param
+            .and_then(|p| params.iter().find(|fp| fp.name == *p))
+            .map(|fp| &fp.type_def)
+            .filter(|t| !matches!(t, ScSpecTypeDef::Val));
+        let payload_ty = registry
+            .find_variant_data_type(&type_name, &variant)
+            .filter(|t| !matches!(t, ScSpecTypeDef::Val));
+        // An `Option<T>` given where `T` is taken is the `Some` value (the
+        // host encodes `Some(x)` as `x`): the right slot, missing only its
+        // unwrap (blend-backstop's `PoolBalance(to_remove)`).
+        let some_of = |pt: &ScSpecTypeDef, vt: &ScSpecTypeDef| matches!(pt, ScSpecTypeDef::Option(o) if *o.value_type == *vt);
+        if let (Some(pt), Some(vt)) = (param_ty, payload_ty)
+            && !some_of(pt, &vt)
+            && let (Some(pt), Some(vt)) = (
+                crate::pipeline::spec_type_to_string(pt),
+                crate::pipeline::spec_type_to_string(&vt),
+            )
+            && pt != vt
+        {
+            cov_mark::hit!(mistyped_param_payload_holed);
+            *field = SorobanExpr::UnknownVal;
+        }
+    }
+    SorobanExpr::EnumConstruct {
+        type_name,
+        variant,
+        fields,
+    }
+}
+
 /// Insert `.clone()` on a non-Copy param consumed by value in **multiple**
 /// `EnumConstruct` payloads — the `DataKey::Variant(addr)` idiom where the same
 /// `addr` keys several storage ops (`has`/`get`/`extend_ttl`), each move-ing it
@@ -2489,6 +2615,20 @@ fn complete_hole_match_stmt(stmt: SorobanStmt, registry: &TypeRegistry) -> Sorob
                         body: vec![SorobanStmt::Expr(SorobanExpr::UnknownVal)],
                     });
                 }
+            } else if scrutinee.is_never_rooted()
+                && !arms.is_empty()
+                && arms
+                    .iter()
+                    .all(|a| matches!(a.pattern, MatchPattern::Literal(_)))
+            {
+                // A hole matched against integer literals (issue #66:
+                // soroban-domains' `match todo!() { 1 => .. }`) panics at the
+                // scrutinee, before any arm: the missing default is a hole too.
+                cov_mark::hit!(hole_literal_match_completed);
+                arms.push(MatchArm {
+                    pattern: MatchPattern::Wildcard,
+                    body: vec![SorobanStmt::Expr(SorobanExpr::UnknownVal)],
+                });
             }
             SorobanStmt::Match { scrutinee, arms }
         }
@@ -8102,6 +8242,125 @@ mod tests {
             );
         }
         registry
+    }
+
+    /// `x.total.require_auth()`, `total` a `u32` everywhere: that read and
+    /// every other `.total` read off `x` are holes; another field is kept.
+    #[test]
+    fn a_non_address_field_authorized_is_a_hole_everywhere() {
+        let body = vec![
+            SorobanStmt::Expr(SorobanExpr::RequireAuth(Box::new(field(get("k"), "total")))),
+            SorobanStmt::Expr(field(get("k"), "total")),
+            SorobanStmt::Expr(field(get("k"), "asset")),
+        ];
+        let out = {
+            cov_mark::check!(non_address_auth_field_holed);
+            hole_non_address_auth_fields(body, &field_registry())
+        };
+        assert!(
+            matches!(&out[0], SorobanStmt::Expr(SorobanExpr::RequireAuth(a)) if a.is_never_rooted()),
+            "{out:?}"
+        );
+        assert!(
+            matches!(&out[1], SorobanStmt::Expr(SorobanExpr::UnknownVal)),
+            "{out:?}"
+        );
+        assert!(
+            matches!(&out[2], SorobanStmt::Expr(SorobanExpr::FieldAccess { .. })),
+            "{out:?}"
+        );
+    }
+
+    /// A parameter of another spec type given as a variant's payload is a
+    /// hole; one of the payload's type, or its `Option`, is kept.
+    #[test]
+    fn a_param_of_another_type_as_a_payload_is_a_hole() {
+        use stellar_xdr::{
+            ScSpecTypeOption, ScSpecUdtUnionCaseTupleV0, ScSpecUdtUnionCaseV0, ScSpecUdtUnionV0,
+            StringM, VecM,
+        };
+        let mut registry = field_registry();
+        registry.unions.insert(
+            "Key".into(),
+            ScSpecUdtUnionV0 {
+                doc: StringM::default(),
+                lib: StringM::default(),
+                name: "Key".try_into().unwrap(),
+                cases: VecM::try_from(vec![ScSpecUdtUnionCaseV0::TupleV0(
+                    ScSpecUdtUnionCaseTupleV0 {
+                        doc: StringM::default(),
+                        name: "Node".try_into().unwrap(),
+                        type_: VecM::try_from(vec![ScSpecTypeDef::BytesN(
+                            stellar_xdr::ScSpecTypeBytesN { n: 32 },
+                        )])
+                        .unwrap(),
+                    },
+                )])
+                .unwrap(),
+            },
+        );
+        let params = vec![
+            FnParam {
+                name: "caller".into(),
+                type_def: ScSpecTypeDef::Address,
+            },
+            FnParam {
+                name: "node".into(),
+                type_def: ScSpecTypeDef::BytesN(stellar_xdr::ScSpecTypeBytesN { n: 32 }),
+            },
+            FnParam {
+                name: "maybe".into(),
+                type_def: ScSpecTypeDef::Option(Box::new(ScSpecTypeOption {
+                    value_type: Box::new(ScSpecTypeDef::BytesN(stellar_xdr::ScSpecTypeBytesN {
+                        n: 32,
+                    })),
+                })),
+            },
+        ];
+        let key = |p: &str| {
+            SorobanStmt::Expr(SorobanExpr::EnumConstruct {
+                type_name: "Key".into(),
+                variant: "Node".into(),
+                fields: vec![SorobanExpr::Param(p.into())],
+            })
+        };
+        let out = {
+            cov_mark::check!(mistyped_param_payload_holed);
+            hole_mistyped_param_payloads(
+                vec![key("caller"), key("node"), key("maybe")],
+                &params,
+                &registry,
+            )
+        };
+        let payload = |i: usize| match &out[i] {
+            SorobanStmt::Expr(SorobanExpr::EnumConstruct { fields, .. }) => fields[0].clone(),
+            other => panic!("{other:?}"),
+        };
+        assert!(matches!(payload(0), SorobanExpr::UnknownVal));
+        assert!(matches!(payload(1), SorobanExpr::Param(_)));
+        assert!(matches!(payload(2), SorobanExpr::Param(_)));
+    }
+
+    /// A hole matched against integer literals gets a `_ => todo!()` arm.
+    #[test]
+    fn a_hole_literal_match_gets_a_default() {
+        let m = |scrutinee: SorobanExpr| {
+            vec![SorobanStmt::Match {
+                scrutinee,
+                arms: vec![MatchArm {
+                    pattern: MatchPattern::Literal(SorobanExpr::I32Literal(1)),
+                    body: vec![],
+                }],
+            }]
+        };
+        let out = {
+            cov_mark::check!(hole_literal_match_completed);
+            complete_hole_scrutinee_matches(m(SorobanExpr::UnknownVal), &field_registry())
+        };
+        assert!(matches!(&out[0], SorobanStmt::Match { arms, .. } if arms.len() == 2));
+        let kept =
+            complete_hole_scrutinee_matches(m(SorobanExpr::Param("x".into())), &field_registry());
+        assert!(matches!(&kept[0], SorobanStmt::Match { arms, .. } if arms.len() == 1));
     }
 
     fn field(object: SorobanExpr, name: &str) -> SorobanExpr {

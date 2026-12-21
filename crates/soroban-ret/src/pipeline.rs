@@ -1079,6 +1079,9 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
             crate::ir::correctness::annotate_gets_by_field_reads(body, &registry, &stored_types);
         let body = crate::ir::stored_types::rebind_struct_slots(body, &registry);
         let body = crate::ir::correctness::tuple_payloads_from_vecs(body, &registry);
+        let body = crate::ir::correctness::hole_non_address_auth_fields(body, &registry);
+        let body =
+            crate::ir::correctness::hole_mistyped_param_payloads(body, &func.params, &registry);
         let body =
             crate::ir::correctness::annotate_round_trip_and_membership_gets(body, &func.params);
         let body = annotate_uninferable_gets(body, body_supplies_tail);

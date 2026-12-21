@@ -1055,7 +1055,13 @@ use std::process::Command;
 /// holes is read as `Vec<Val>`; a read used only for its length takes the
 /// collection kind of the contract's other reads of the key (string keys
 /// now have a key shape); a hole-keyed read used as a key is a `Val`.
-const ERROR_CEILING: u32 = 69;
+/// 69 → 66 (issue #66): soroban-domains 4 → 1. A parameter of another spec
+/// type given as a union payload is a hole (the lifter traced the wrong
+/// slot); a field authorized but declared non-`Address` everywhere is a
+/// misread, and so is every other read of it off the same object; a
+/// timestamp beside a variable makes a `Vec<Val>`; a hole matched against
+/// literals gets a default arm.
+const ERROR_CEILING: u32 = 66;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
