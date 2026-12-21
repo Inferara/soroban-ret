@@ -53,12 +53,12 @@
     {
       "file": "blend-backstop-CAQQR5SW.wasm",
       "entity": "Blend Backstop",
-      "restoration_pct": 88.0,
+      "restoration_pct": 87.8,
       "spec_functions": 17,
       "fn_clean": 3,
       "fn_partial": 13,
       "fn_logic_lost": 1,
-      "artifacts_total": 214,
+      "artifacts_total": 218,
       "wasm_size": 30772,
       "error": null
     },
@@ -233,12 +233,12 @@
     {
       "file": "soroswap-CA4HEQTL.wasm",
       "entity": "Soroswap",
-      "restoration_pct": 88.9,
+      "restoration_pct": 88.8,
       "spec_functions": 12,
       "fn_clean": 4,
       "fn_partial": 8,
       "fn_logic_lost": 0,
-      "artifacts_total": 38,
+      "artifacts_total": 39,
       "wasm_size": 9894,
       "error": null
     },

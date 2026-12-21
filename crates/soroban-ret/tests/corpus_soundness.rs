@@ -1029,7 +1029,12 @@ use std::process::Command;
 /// 0): 102. A decoded placeholder struct's `#[contracttype(export =
 /// false)]`, which SDK 30 rejects, is now a plain `#[contracttype]` (both
 /// blend pools, −2).
-const ERROR_CEILING: u32 = 100;
+/// 100 → 99 (issue #66): the soroswap factory compiles. A literal stored
+/// into a variable bound to a contract type (`DataKey`) is a hole, a lost
+/// deploy hash is typed `BytesN<32>`, and a read whose stored value is
+/// overwritten unread is read as a `Val` — each fix exposed the next of
+/// the three errors.
+const ERROR_CEILING: u32 = 99;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

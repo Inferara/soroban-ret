@@ -810,6 +810,24 @@ fn generate_expr_base(expr: &SorobanExpr) -> TokenStream {
             // it. An empty one built in place has nothing else to type its
             // elements (E0283, issue #66: aqua-amm's `init_standard_pool`):
             // pin them to `Val`, the type the host reads.
+            // The wasm hash the SDK's `deploy` takes is `impl IntoVal<Env,
+            // BytesN<32>>`: a lost one (`todo!()`) leaves that type to the
+            // never-type fallback, `()`, which implements no such conversion
+            // (issue #66: soroswap factory's `create_pair`). The hole is
+            // given the hash's type.
+            if method == "deploy"
+                && let [hash] = args.as_slice()
+                && is_never_rooted(hash)
+            {
+                cov_mark::hit!(lost_deploy_hash_typed);
+                let hash = generate_expr(hash);
+                return quote! {
+                    #obj.deploy({
+                        let wasm_hash: soroban_sdk::BytesN<32> = #hash;
+                        wasm_hash
+                    })
+                };
+            }
             if method == "deploy_v2"
                 && let [hash, SorobanExpr::CollectionNew(c)] = args.as_slice()
                 && c == "Vec"
@@ -2705,6 +2723,28 @@ mod generate_expr_tests {
             },
         )))));
         assert!(known.contains("panic_with_error"), "{known}");
+    }
+
+    #[test]
+    fn a_lost_deploy_hash_is_typed() {
+        use SorobanExpr as E;
+        let deploy = |hash: E| E::MethodCall {
+            object: boxed(E::Param("deployer".into())),
+            method: "deploy".into(),
+            args: vec![hash],
+        };
+        let lost = {
+            cov_mark::check!(lost_deploy_hash_typed);
+            collapse(&s(generate_expr(&deploy(E::UnknownVal))))
+        };
+        assert!(
+            lost.contains(
+                "let wasm_hash : soroban_sdk :: BytesN < 32 > = todo ! (\"unknown value\")"
+            ),
+            "{lost}"
+        );
+        let kept = collapse(&s(generate_expr(&deploy(E::Param("hash".into())))));
+        assert_eq!(kept, "deployer . deploy (hash)");
     }
 
     #[test]
