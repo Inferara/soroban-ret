@@ -4717,8 +4717,10 @@ fn never_rooted_with(e: &SorobanExpr, never: &HashSet<String>) -> bool {
         return never.contains(&name);
     }
     match e {
+        // `e.is_never_rooted()` too: a push chain on a fresh `Vec` whose
+        // first effect is a hole has no `!` root of its own.
         SorobanExpr::MethodCall { object, .. } | SorobanExpr::FieldAccess { object, .. } => {
-            never_rooted_with(object, never)
+            never_rooted_with(object, never) || e.is_never_rooted()
         }
         SorobanExpr::ValConvert { value, .. } => never_rooted_with(value, never),
         SorobanExpr::Add(a, b)
@@ -5187,6 +5189,45 @@ pub fn annotate_round_trip_and_membership_gets(
         }
     }
     map_exprs_in_stmts(stmts, &|e| collapse(e, &vec_names))
+}
+
+/// A contract call whose address is an integer (a collection's `len()`, an
+/// integer literal) lost its address: no integer is a contract, so the lift
+/// read the wrong value (issue #239: phoenix-amm's `simulate_reverse_swap`
+/// read the pool from a stale local holding `operations.len()`). The address
+/// is a hole.
+pub fn hole_integer_call_addresses(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    fn integer(e: &SorobanExpr) -> bool {
+        match e {
+            SorobanExpr::MethodCall { method, args, .. } => method == "len" && args.is_empty(),
+            SorobanExpr::I32Literal(_)
+            | SorobanExpr::I64Literal(_)
+            | SorobanExpr::U32Literal(_)
+            | SorobanExpr::U64Literal(_) => true,
+            _ => false,
+        }
+    }
+    fn rewrite(e: SorobanExpr) -> SorobanExpr {
+        let e = map_subexprs(e, &rewrite);
+        match e {
+            SorobanExpr::InvokeContract {
+                address,
+                function,
+                args,
+                return_type,
+            } if integer(&address) => {
+                cov_mark::hit!(integer_call_address_holed);
+                SorobanExpr::InvokeContract {
+                    address: Box::new(SorobanExpr::UnknownVal),
+                    function,
+                    args,
+                    return_type,
+                }
+            }
+            e => e,
+        }
+    }
+    map_exprs_in_stmts(stmts, &rewrite)
 }
 
 /// An untyped contract call whose result is the address of the very next
@@ -10439,6 +10480,37 @@ mod tests {
             matches!(&out[3], SorobanStmt::Expr(SorobanExpr::StorageSet { value, .. })
                 if **value == SorobanExpr::NamedLocal("m".into())),
             "{out:?}"
+        );
+    }
+
+    /// A contract call on an integer lost its address: a hole.
+    #[test]
+    fn an_integer_call_address_is_a_hole() {
+        let call = |address| {
+            SorobanStmt::Expr(SorobanExpr::InvokeContract {
+                address: Box::new(address),
+                function: Box::new(SorobanExpr::SymbolLiteral("swap".into())),
+                args: vec![],
+                return_type: None,
+            })
+        };
+        let len = SorobanExpr::MethodCall {
+            object: Box::new(SorobanExpr::Param("ops".into())),
+            method: "len".into(),
+            args: vec![],
+        };
+        let out = {
+            cov_mark::check!(integer_call_address_holed);
+            hole_integer_call_addresses(vec![call(len)])
+        };
+        assert_eq!(
+            format!("{out:?}"),
+            format!("{:?}", vec![call(SorobanExpr::UnknownVal)])
+        );
+        let kept = vec![call(SorobanExpr::Param("pool".into()))];
+        assert_eq!(
+            format!("{:?}", hole_integer_call_addresses(kept.clone())),
+            format!("{kept:?}")
         );
     }
 

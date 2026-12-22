@@ -151,7 +151,8 @@ pub fn unroll_fill_loops(seq: &mut Vec<StructuredBlock>) -> usize {
                 block_type: BlockType::Empty,
                 body,
             } = &seq[i]
-            && let Some(flat) = unroll_fill(body, c0, c)
+            && let Some(flat) =
+                unroll_fill(body, c0, c).or_else(|| unroll_fill_if_else(body, c0, c))
         {
             cov_mark::hit!(fill_loop_unrolled);
             n += 1;
@@ -323,6 +324,158 @@ fn unroll_fill(body: &[StructuredBlock], c0: i64, c: u32) -> Option<Vec<Structur
     }
     flat.extend([I(W::I32Const(limit as i32)), I(W::LocalSet(c))]);
     flat.extend(rest);
+    Some(flat)
+}
+
+/// The fill store and counter step of a fill loop, `buf[c] = K; c += step`:
+/// `(b, off, K, o, step)` (see [`unroll_fill_loops`]).
+fn fill_step(fill: &[StructuredBlock], c: u32) -> Option<(u32, i32, i64, u32, i32)> {
+    use StructuredBlock::Instruction as I;
+    use WasmInstr as W;
+    let [
+        I(W::LocalGet(b)),
+        I(W::I32Const(off)),
+        I(W::I32Add),
+        I(W::LocalGet(g1)),
+        I(W::I32Add),
+        I(W::I64Const(k)),
+        I(W::I64Store(o)),
+        I(W::LocalGet(g2)),
+        I(W::I32Const(step)),
+        I(W::I32Add),
+        I(W::LocalSet(g3)),
+    ] = fill
+    else {
+        return None;
+    };
+    if [*g1, *g2, *g3].iter().any(|l| *l != c) || *b == c {
+        return None;
+    }
+    Some((*b, *off, *k, *o, *step))
+}
+
+/// The other rotation rustc emits for a `[CONST; N]` fill whose following
+/// code sits in the loop's exit arm (issue #239: the Soroswap router's
+/// `[Val; 2]` arguments of `create_pair`):
+///
+/// ```text
+/// i32.const C0; local.set c
+/// loop
+///   local.get c; i32.const L; i32.eq
+///   if
+///     REST                                        ;; runs once, with c == L
+///   else
+///     local.get b; i32.const off; i32.add; local.get c; i32.add
+///     i64.const K; i64.store o                    ;; buf[c] = K
+///     local.get c; i32.const step; i32.add; local.set c
+///     br 1                                        ;; next fill
+///   end
+/// end
+/// ```
+///
+/// REST falling off its end leaves the `if` and then the loop (nothing
+/// branches back), so it becomes a block: the stores, `c = L`, then
+/// `block { REST }`, with REST's branches to the `if` kept on that block and
+/// its branches past the loop moved in by one. Refused when REST branches to
+/// the loop head, or when the trip count is not exact. The loop models lift
+/// the body once with the counter's entry value, which folds the exit test
+/// to the fill arm and loses REST.
+fn unroll_fill_if_else(body: &[StructuredBlock], c0: i64, c: u32) -> Option<Vec<StructuredBlock>> {
+    use StructuredBlock::Instruction as I;
+    use WasmInstr as W;
+    let [
+        I(W::LocalGet(g)),
+        I(W::I32Const(limit)),
+        I(W::I32Eq),
+        StructuredBlock::IfElse {
+            block_type,
+            then_body: rest,
+            else_body,
+        },
+    ] = body
+    else {
+        return None;
+    };
+    if *g != c || !matches!(block_type, BlockType::Empty) {
+        return None;
+    }
+    let [fill @ .., I(W::Br(1))] = else_body.as_slice() else {
+        return None;
+    };
+    let (b, off, k, o, step) = fill_step(fill, c)?;
+    let (limit, step) = (*limit as i64, step as i64);
+    if step <= 0
+        || limit < c0
+        || (limit - c0) % step != 0
+        || (limit - c0) / step > MAX_FILL_ITERATIONS
+    {
+        return None;
+    }
+    // Branches out of REST: to the `if` stay on the new block, to the loop
+    // are refused, past it lose the loop's label.
+    fn retarget(seq: &[StructuredBlock], depth: u32) -> Option<Vec<StructuredBlock>> {
+        let k2 = |k: u32| -> Option<u32> {
+            if k <= depth {
+                Some(k)
+            } else if k == depth + 1 {
+                None
+            } else {
+                Some(k - 1)
+            }
+        };
+        seq.iter()
+            .map(|blk| {
+                Some(match blk {
+                    I(W::Br(k)) => I(W::Br(k2(*k)?)),
+                    I(W::BrIf(k)) => I(W::BrIf(k2(*k)?)),
+                    I(W::BrTable { targets, default }) => I(W::BrTable {
+                        targets: targets.iter().map(|k| k2(*k)).collect::<Option<_>>()?,
+                        default: k2(*default)?,
+                    }),
+                    StructuredBlock::Block { block_type, body } => StructuredBlock::Block {
+                        block_type: block_type.clone(),
+                        body: retarget(body, depth + 1)?,
+                    },
+                    StructuredBlock::Loop { block_type, body } => StructuredBlock::Loop {
+                        block_type: block_type.clone(),
+                        body: retarget(body, depth + 1)?,
+                    },
+                    StructuredBlock::IfElse {
+                        block_type,
+                        then_body,
+                        else_body,
+                    } => StructuredBlock::IfElse {
+                        block_type: block_type.clone(),
+                        then_body: retarget(then_body, depth + 1)?,
+                        else_body: retarget(else_body, depth + 1)?,
+                    },
+                    other => other.clone(),
+                })
+            })
+            .collect()
+    }
+    let rest = retarget(rest, 0)?;
+    cov_mark::hit!(fill_loop_if_else_unrolled);
+    let mut flat = Vec::new();
+    let mut j = c0;
+    while j < limit {
+        flat.extend([
+            I(W::LocalGet(b)),
+            I(W::I32Const(off.wrapping_add(j as i32))),
+            I(W::I32Add),
+            I(W::I64Const(k)),
+            I(W::I64Store(o)),
+        ]);
+        j += step;
+    }
+    flat.extend([
+        I(W::I32Const(limit as i32)),
+        I(W::LocalSet(c)),
+        StructuredBlock::Block {
+            block_type: BlockType::Empty,
+            body: rest,
+        },
+    ]);
     Some(flat)
 }
 
@@ -2359,6 +2512,66 @@ mod tests {
         assert_eq!(unroll_fill_loops(&mut body), 0);
         // The rest goes back to the loop head.
         let mut body = rotated_fill(&[Call(9), LocalSet(5), Br(1)], 0);
+        assert_eq!(unroll_fill_loops(&mut body), 0);
+    }
+
+    /// The Soroswap router's `create_pair` shape (issue #239): the fill's
+    /// exit test is an `if` whose then-arm runs the rest once and whose
+    /// else-arm stores the next word and goes round.
+    fn if_else_fill(rest: &[WasmInstr], c0: i32) -> Vec<StructuredBlock> {
+        let lp = WasmInstr::Loop {
+            block_type: BlockType::Empty,
+        };
+        let iff = WasmInstr::If {
+            block_type: BlockType::Empty,
+        };
+        let mut code = vec![blk(), I32Const(c0), LocalSet(5), lp];
+        code.extend([LocalGet(5), I32Const(16), I32Eq, iff]);
+        code.extend_from_slice(rest);
+        code.extend([Else]);
+        code.extend([LocalGet(3), I32Const(48), I32Add, LocalGet(5), I32Add]);
+        code.extend([I64Const(2), I64Store(0)]);
+        code.extend([LocalGet(5), I32Const(8), I32Add, LocalSet(5), Br(1)]);
+        code.extend([End, End, End]);
+        structurize(&code)
+    }
+
+    #[test]
+    fn if_else_fill_runs_its_rest_once_after_the_stores() {
+        cov_mark::check!(fill_loop_if_else_unrolled);
+        // The rest: a call, a branch to the `if` (its end), one past the loop.
+        let mut body = if_else_fill(&[Call(9), BrIf(0), Br(2)], 0);
+        assert_eq!(unroll_fill_loops(&mut body), 1);
+        let StructuredBlock::Block { body: outer, .. } = &body[0] else {
+            panic!("{body:#?}");
+        };
+        let store = |at: i32| [LocalGet(3), I32Const(at), I32Add, I64Const(2), I64Store(0)];
+        let mut want = vec![I32Const(0), LocalSet(5)];
+        want.extend(store(48));
+        want.extend(store(56));
+        want.extend([I32Const(16), LocalSet(5)]);
+        let (flat, rest) = outer.split_at(want.len());
+        assert_eq!(
+            format!("{flat:?}"),
+            format!(
+                "{:?}",
+                want.iter()
+                    .cloned()
+                    .map(StructuredBlock::Instruction)
+                    .collect::<Vec<_>>()
+            )
+        );
+        // The rest in a block: `br_if 0` stays on it, `br 2` loses the loop.
+        let [StructuredBlock::Block { body: rest, .. }] = rest else {
+            panic!("{outer:#?}");
+        };
+        let want = [Call(9), BrIf(0), Br(1)].map(StructuredBlock::Instruction);
+        assert_eq!(format!("{rest:?}"), format!("{want:?}"));
+        // The rest going back to the loop head is refused.
+        let mut body = if_else_fill(&[Call(9), Br(1)], 0);
+        assert_eq!(unroll_fill_loops(&mut body), 0);
+        // The counter never reaches the limit exactly.
+        let mut body = if_else_fill(&[Call(9), Br(2)], 4);
         assert_eq!(unroll_fill_loops(&mut body), 0);
     }
 
