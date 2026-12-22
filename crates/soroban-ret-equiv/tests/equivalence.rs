@@ -252,7 +252,10 @@ const EXECUTED_FN_FLOOR: usize = 140;
 /// cases reaching a hole. Its guards return their errors, but the amounts,
 /// reserves and pair addresses its swaps and liquidity paths compute are
 /// lost in the lift. The other contracts' count is unchanged at 5370.
-const HOLE_CASE_CEILING: usize = 8022;
+///
+/// 7830, down from 8022: the router's negative-amount guards test their
+/// real amounts (`a < 0 || b < 0 || ..`, issue #66) instead of a hole.
+const HOLE_CASE_CEILING: usize = 7830;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -307,7 +310,10 @@ const HOLE_CASE_CEILING: usize = 8022;
 ///
 /// 102 with the Soroswap router, up from 82: each of its 20 functions
 /// reaches a hole on some case.
-const HOLE_FN_CEILING: usize = 102;
+///
+/// 101: the router's `add_liquidity` no longer reaches a hole on any case,
+/// with its negative-amount guard recovered.
+const HOLE_FN_CEILING: usize = 101;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against

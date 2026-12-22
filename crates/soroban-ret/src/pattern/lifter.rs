@@ -41536,6 +41536,23 @@ fn register_returned_value_blocks(
 ///
 /// When `frame_slots` is provided, FrameSlot values are resolved by looking up
 /// the stored value in the frame slot map (populated by I64Store/I32Store handlers).
+/// The 128-bit values whose high words an `or` tree of two or more combines:
+/// `hi(a) | hi(b) | ..` (see the sign test in [`stack_val_to_expr_inner`]).
+fn i128_hi_or_leaves(v: &StackVal) -> Option<Vec<&StackVal>> {
+    fn walk<'v>(v: &'v StackVal, out: &mut Vec<&'v StackVal>) -> bool {
+        match v {
+            StackVal::BinOp(a, BinOper::Or, b) => walk(a, out) && walk(b, out),
+            StackVal::I128Limb { value, hi: true } => {
+                out.push(value);
+                true
+            }
+            _ => false,
+        }
+    }
+    let mut out = Vec::new();
+    (matches!(v, StackVal::BinOp(_, BinOper::Or, _)) && walk(v, &mut out)).then_some(out)
+}
+
 fn stack_val_to_expr(
     val: &StackVal,
     params: &[FnParam],
@@ -41700,6 +41717,42 @@ fn stack_val_to_expr_inner(
         StackVal::Eqz(a) if is_bool_param(a, params) => SorobanExpr::Not(Box::new(
             stack_val_to_expr_inner(a, params, registry, frame_slots, visiting),
         )),
+        // `(hi_a | hi_b | ..) < 0` over the high words of 128-bit values:
+        // the sign bit of an `or` is set when any operand's is, and a high
+        // word is negative exactly when its value is. rustc tests several
+        // `i128`s for a negative this way (issue #66: the Soroswap router's
+        // `check_nonnegative_amount` on four amounts).
+        StackVal::Compare(a, op @ (CmpOp::LtS | CmpOp::GeS), b)
+            if matches!(**b, StackVal::I64(0)) && i128_hi_or_leaves(a).is_some() =>
+        {
+            cov_mark::hit!(i128_hi_or_sign_test_split);
+            let leaves = i128_hi_or_leaves(a).unwrap_or_default();
+            let zero = || Box::new(SorobanExpr::I128Literal(0));
+            leaves
+                .into_iter()
+                .map(|v| {
+                    let e = Box::new(stack_val_to_expr_inner(
+                        v,
+                        params,
+                        registry,
+                        frame_slots,
+                        visiting,
+                    ));
+                    if *op == CmpOp::LtS {
+                        SorobanExpr::Lt(e, zero())
+                    } else {
+                        SorobanExpr::Ge(e, zero())
+                    }
+                })
+                .reduce(|x, y| {
+                    if *op == CmpOp::LtS {
+                        SorobanExpr::Or(Box::new(x), Box::new(y))
+                    } else {
+                        SorobanExpr::And(Box::new(x), Box::new(y))
+                    }
+                })
+                .unwrap_or(SorobanExpr::UnknownVal)
+        }
         StackVal::Compare(a, op, b)
             if let Some(range) =
                 fold_unsigned_range_check(a, *op, b, params, registry, frame_slots, visiting) =>
@@ -46258,6 +46311,40 @@ mod tests {
             BinOper::And,
             Box::new(StackVal::I64(0xFF)),
         )
+    }
+
+    /// `(hi(a) | hi(b) | hi(c)) < 0` is `a < 0 || b < 0 || c < 0` (issue #66:
+    /// the Soroswap router's `check_nonnegative_amount`).
+    #[test]
+    fn a_sign_test_of_or_ed_high_words_tests_each_value() {
+        cov_mark::check!(i128_hi_or_sign_test_split);
+        let hi = |p: &str| StackVal::I128Limb {
+            value: Box::new(StackVal::Param(p.into())),
+            hi: true,
+        };
+        let or = |a, b| StackVal::BinOp(Box::new(a), BinOper::Or, Box::new(b));
+        let cmp = StackVal::Compare(
+            Box::new(or(or(hi("a"), hi("b")), hi("c"))),
+            CmpOp::LtS,
+            Box::new(StackVal::I64(0)),
+        );
+        let neg = |p: &str| {
+            SorobanExpr::Lt(
+                Box::new(SorobanExpr::Param(p.into())),
+                Box::new(SorobanExpr::I128Literal(0)),
+            )
+        };
+        let or_e = |a, b| SorobanExpr::Or(Box::new(a), Box::new(b));
+        assert_eq!(
+            stack_val_to_expr(&cmp, &[], &empty_registry(), None),
+            or_e(or_e(neg("a"), neg("b")), neg("c"))
+        );
+        // A low word in the tree is not a sign test of its value.
+        let lo = StackVal::I128Limb {
+            value: Box::new(StackVal::Param("d".into())),
+            hi: false,
+        };
+        assert!(i128_hi_or_leaves(&or(hi("a"), lo)).is_none());
     }
 
     #[test]
