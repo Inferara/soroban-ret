@@ -778,6 +778,21 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         // `x.first_index_of(y).is_none()` (and `!=` to `.is_some()`).
         for func in &mut contract_module.functions {
             fold_option_void_compares(&mut func.body);
+            let option_params: HashSet<String> = func
+                .params
+                .iter()
+                .filter(|p| {
+                    matches!(&p.type_def, stellar_xdr::ScSpecTypeDef::Option(o)
+                        if !matches!(*o.value_type, stellar_xdr::ScSpecTypeDef::Val
+                            | stellar_xdr::ScSpecTypeDef::Void
+                            | stellar_xdr::ScSpecTypeDef::Option(_)))
+                })
+                .map(|p| p.name.clone())
+                .collect();
+            if !option_params.is_empty() {
+                func.body =
+                    fold_option_param_void_compares(std::mem::take(&mut func.body), &option_params);
+            }
         }
         log::trace!("Pipeline pass: stage_4m4 fold_option_void_compares");
 
@@ -3797,6 +3812,180 @@ fn hoist_stored_collection_updates_in(
             i += 1;
         }
     }
+}
+
+/// `p == 2` → `p.is_none()` (and `!=` → `.is_some()`) for a parameter `p`
+/// of spec type `Option<T>` (issue #66). At the Val level `None` is the
+/// Void word (raw bits 2) and `Some(x)` is `x`'s own Val, which is 2 only
+/// for a `T` that can itself be Void (`Val`, `()`, a nested `Option`: those
+/// are left alone). blend-backstop's `add_reward` tested `to_remove == 2`
+/// for `to_remove: Option<Address>` (E0308).
+fn fold_option_param_void_compares(
+    stmts: Vec<SorobanStmt>,
+    option_params: &HashSet<String>,
+) -> Vec<SorobanStmt> {
+    fn is_two(e: &SorobanExpr) -> bool {
+        matches!(
+            e,
+            SorobanExpr::I32Literal(2)
+                | SorobanExpr::U32Literal(2)
+                | SorobanExpr::I64Literal(2)
+                | SorobanExpr::U64Literal(2)
+        )
+    }
+    fn go(e: SorobanExpr, ps: &HashSet<String>) -> SorobanExpr {
+        let is_opt = |x: &SorobanExpr| matches!(x, SorobanExpr::Param(p) if ps.contains(p));
+        let test = |x: Box<SorobanExpr>, method: &str| {
+            cov_mark::hit!(option_param_void_compare_folded);
+            SorobanExpr::MethodCall {
+                object: x,
+                method: method.to_string(),
+                args: Vec::new(),
+            }
+        };
+        match crate::ir::correctness::map_subexprs(e, &|c| go(c, ps)) {
+            SorobanExpr::Eq(a, b) if is_opt(&a) && is_two(&b) => test(a, "is_none"),
+            SorobanExpr::Eq(a, b) if is_two(&a) && is_opt(&b) => test(b, "is_none"),
+            SorobanExpr::Ne(a, b) if is_opt(&a) && is_two(&b) => test(a, "is_some"),
+            SorobanExpr::Ne(a, b) if is_two(&a) && is_opt(&b) => test(b, "is_some"),
+            e => e,
+        }
+    }
+    let stmts = crate::ir::correctness::map_exprs_in_stmts(stmts, &|e| go(e, option_params));
+    unwrap_option_params_known_some(stmts, &HashSet::new())
+}
+
+/// After `if p.is_none() { <diverges> }`, and inside `if p.is_some() { .. }`,
+/// the parameter `p: Option<T>` is `Some`: a use of it is its payload,
+/// `p.clone().unwrap()` (issue #66: blend-backstop's `add_reward` keys
+/// `PoolBalance(to_remove)` after its `RewardZoneFull` guard, E0308). The
+/// Val is the same either way: `Some(x)` encodes as `x`.
+fn unwrap_option_params_known_some(
+    stmts: Vec<SorobanStmt>,
+    some: &HashSet<String>,
+) -> Vec<SorobanStmt> {
+    fn tested(e: &SorobanExpr, method: &str) -> Option<String> {
+        match e {
+            SorobanExpr::MethodCall {
+                object,
+                method: m,
+                args,
+            } if m == method && args.is_empty() => match object.as_ref() {
+                SorobanExpr::Param(p) => Some(p.clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    fn diverges(body: &[SorobanStmt]) -> bool {
+        matches!(
+            body.last(),
+            Some(
+                SorobanStmt::Return(_)
+                    | SorobanStmt::Expr(SorobanExpr::Panic | SorobanExpr::PanicWithError(_))
+            )
+        )
+    }
+    fn payload(e: SorobanExpr, some: &HashSet<String>) -> SorobanExpr {
+        match e {
+            // The test itself, and a use already unwrapped, stay.
+            SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            } if matches!(object.as_ref(), SorobanExpr::Param(_))
+                && matches!(method.as_str(), "is_none" | "is_some" | "unwrap" | "clone") =>
+            {
+                SorobanExpr::MethodCall {
+                    object,
+                    method,
+                    args,
+                }
+            }
+            SorobanExpr::Param(p) if some.contains(&p) => {
+                cov_mark::hit!(option_param_known_some_unwrapped);
+                SorobanExpr::MethodCall {
+                    object: Box::new(SorobanExpr::MethodCall {
+                        object: Box::new(SorobanExpr::Param(p)),
+                        method: "clone".to_string(),
+                        args: Vec::new(),
+                    }),
+                    method: "unwrap".to_string(),
+                    args: Vec::new(),
+                }
+            }
+            e => crate::ir::correctness::map_subexprs(e, &|c| payload(c, some)),
+        }
+    }
+    let mut some = some.clone();
+    let mut out = Vec::with_capacity(stmts.len());
+    for stmt in stmts {
+        let stmt = if some.is_empty() {
+            stmt
+        } else {
+            let s = some.clone();
+            crate::ir::correctness::map_exprs_in_stmts(vec![stmt], &move |e| payload(e, &s))
+                .pop()
+                .expect("one statement in, one out")
+        };
+        let stmt = match stmt {
+            SorobanStmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => {
+                let mut inner = some.clone();
+                if let Some(p) = tested(&condition, "is_some") {
+                    inner.insert(p);
+                }
+                let then_body = unwrap_option_params_known_some(then_body, &inner);
+                let else_body = unwrap_option_params_known_some(else_body, &some);
+                if let Some(p) = tested(&condition, "is_none")
+                    && diverges(&then_body)
+                    && else_body.is_empty()
+                {
+                    some.insert(p);
+                }
+                SorobanStmt::If {
+                    condition,
+                    then_body,
+                    else_body,
+                }
+            }
+            SorobanStmt::Match { scrutinee, arms } => SorobanStmt::Match {
+                scrutinee,
+                arms: arms
+                    .into_iter()
+                    .map(|mut a| {
+                        a.body = unwrap_option_params_known_some(a.body, &some);
+                        a
+                    })
+                    .collect(),
+            },
+            SorobanStmt::Loop { body } => SorobanStmt::Loop {
+                body: unwrap_option_params_known_some(body, &some),
+            },
+            SorobanStmt::Block(body) => {
+                SorobanStmt::Block(unwrap_option_params_known_some(body, &some))
+            }
+            SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body,
+            } => SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body: unwrap_option_params_known_some(body, &some),
+            },
+            other => other,
+        };
+        out.push(stmt);
+    }
+    out
 }
 
 fn fold_option_void_compares(stmts: &mut [SorobanStmt]) {
@@ -10135,6 +10324,44 @@ fn returned_tuple_arity(return_type: &Option<ScSpecTypeDef>) -> Option<usize> {
 mod tests {
     use super::*;
     use stellar_xdr::ScSpecTypeDef;
+
+    /// `p == 2` for an `Option<Address>` parameter is `p.is_none()`, and
+    /// after a diverging `is_none` guard a use of `p` is its payload.
+    #[test]
+    fn a_void_test_of_an_option_param_is_is_none_and_guards_its_payload() {
+        use crate::ir::soroban_ir::{SorobanExpr as E, SorobanStmt as S};
+        cov_mark::check!(option_param_void_compare_folded);
+        cov_mark::check!(option_param_known_some_unwrapped);
+        let p = || E::Param("to_remove".into());
+        let body = vec![
+            S::If {
+                condition: E::Eq(Box::new(p()), Box::new(E::I32Literal(2))),
+                then_body: vec![S::Expr(E::Panic)],
+                else_body: vec![],
+            },
+            S::Expr(E::MethodCall {
+                object: Box::new(E::Param("v".into())),
+                method: "push_back".into(),
+                args: vec![p()],
+            }),
+        ];
+        let ps: HashSet<String> = ["to_remove".to_string()].into();
+        let out = fold_option_param_void_compares(body, &ps);
+        let SorobanStmt::If { condition, .. } = &out[0] else {
+            panic!("{out:?}")
+        };
+        assert!(
+            matches!(condition, E::MethodCall { method, .. } if method == "is_none"),
+            "{out:?}"
+        );
+        let SorobanStmt::Expr(E::MethodCall { args, .. }) = &out[1] else {
+            panic!("{out:?}")
+        };
+        assert!(
+            matches!(&args[0], E::MethodCall { method, .. } if method == "unwrap"),
+            "{out:?}"
+        );
+    }
 
     /// A returned value whose own shape fixes a type the declared return
     /// type can never be is a hole (issue #66): `get(k).unwrap_or(Vec::new)`
