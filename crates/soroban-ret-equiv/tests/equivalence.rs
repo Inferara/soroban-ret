@@ -130,6 +130,7 @@ const MUST_EXECUTE_CONTRACTS: &[&str] = &[
     "blend-pool-factory-CDSYOAVX",
     "lightecho-CDOR3QD2",
     "comet-blnd-usdc-amm-CAS3FL6T",
+    "soroswap-CAG5LRYQ",
 ];
 
 /// Minimum functions differentially executed. Guards against silent coverage
@@ -245,7 +246,13 @@ const EXECUTED_FN_FLOOR: usize = 140;
 /// `transfer_from`. Most are the token helpers' new balance or allowance,
 /// which the lift loses where the read joins its `0` default (issue #66).
 /// The other contracts' count is unchanged at 4470.
-const HOLE_CASE_CEILING: usize = 5370;
+///
+/// 8022 with the Soroswap router (issue #239), up from 5370: it compiles
+/// now and runs all 20 functions (2980 cases, 0 divergences), 2652 of its
+/// cases reaching a hole. Its guards return their errors, but the amounts,
+/// reserves and pair addresses its swaps and liquidity paths compute are
+/// lost in the lift. The other contracts' count is unchanged at 5370.
+const HOLE_CASE_CEILING: usize = 8022;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -297,7 +304,10 @@ const HOLE_CASE_CEILING: usize = 5370;
 ///
 /// 82 with comet, up from 72: its ten functions listed at
 /// [`HOLE_CASE_CEILING`].
-const HOLE_FN_CEILING: usize = 82;
+///
+/// 102 with the Soroswap router, up from 82: each of its 20 functions
+/// reaches a hole on some case.
+const HOLE_FN_CEILING: usize = 102;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against

@@ -539,9 +539,16 @@ fn generate_expr_base(expr: &SorobanExpr) -> TokenStream {
             } else {
                 let never_data = is_never_rooted(data.as_ref());
                 let data = generate_expr(data);
-                // Flatten: if topics is a single TupleConstruct, use its inner fields
+                // Flatten: if topics is a single TupleConstruct, use its inner
+                // fields. A single one-symbol VecConstruct too: the host takes
+                // the topics as a vector, so that vector is the topic list (a
+                // helper built it, issue #239).
                 let topic_list: Vec<&SorobanExpr> = if topics.len() == 1 {
                     if let SorobanExpr::TupleConstruct(inner) = &topics[0] {
+                        inner.iter().collect()
+                    } else if let SorobanExpr::VecConstruct(inner) = &topics[0]
+                        && let [SorobanExpr::SymbolLiteral(_)] = inner.as_slice()
+                    {
                         inner.iter().collect()
                     } else {
                         topics.iter().collect()
@@ -778,6 +785,12 @@ fn generate_expr_base(expr: &SorobanExpr) -> TokenStream {
             // receiver panics before the arguments evaluate, so the whole
             // call IS `todo!()` — rendering it as such is exact, not lossy.
             if is_never_rooted(object) {
+                return quote! { todo!("unknown value") };
+            }
+            // A push chain on a fresh `Vec` whose first effect is a hole
+            // (see `SorobanExpr::is_never_rooted`).
+            if is_never_rooted(expr) {
+                cov_mark::hit!(fresh_vec_chain_from_a_hole_is_the_hole);
                 return quote! { todo!("unknown value") };
             }
             // A functional `.append(..)` chain on a fresh `Bytes` (the lifter's
@@ -2379,6 +2392,10 @@ fn is_collection_mutator(e: &SorobanExpr) -> bool {
 fn try_mutator_value(e: &SorobanExpr) -> Option<TokenStream> {
     if !is_collection_mutator(e) {
         return None;
+    }
+    if is_never_rooted(e) {
+        cov_mark::hit!(fresh_vec_chain_from_a_hole_is_the_hole);
+        return Some(quote! { todo!("unknown value") });
     }
     if let Some(toks) = try_fresh_collection_chain(e) {
         return Some(toks);
@@ -4106,6 +4123,42 @@ mod generate_expr_tests {
     /// accumulator (the SDK's `push_*` return `()`); on a local it is left
     /// as it was (issue #73). A `Map` chain is a `Map<_, Val>` accumulator
     /// (issue #66).
+    #[test]
+    fn a_fresh_vec_chain_whose_first_push_is_a_hole_is_the_hole() {
+        let push = |object, arg| SorobanExpr::MethodCall {
+            object: boxed(object),
+            method: "push_back".into(),
+            args: vec![arg],
+        };
+        let fresh = || SorobanExpr::CollectionNew("Vec".into());
+        let holed = {
+            cov_mark::check!(fresh_vec_chain_from_a_hole_is_the_hole);
+            collapse(&s(generate_expr(&push(fresh(), SorobanExpr::UnknownVal))))
+        };
+        assert_eq!(holed, "todo ! (\"unknown value\")");
+        // Pushing a parameter first is unobservable: still the hole.
+        let after_param = collapse(&s(generate_expr(&push(
+            push(fresh(), SorobanExpr::Param("a".into())),
+            SorobanExpr::UnknownVal,
+        ))));
+        assert_eq!(after_param, "todo ! (\"unknown value\")");
+        // A first push with an effect (a contract call) runs before the
+        // hole, so the chain is kept.
+        let call = SorobanExpr::MethodCall {
+            object: boxed(SorobanExpr::Param("token".into())),
+            method: "balance".into(),
+            args: vec![],
+        };
+        let kept = collapse(&s(generate_expr(&push(
+            push(fresh(), call),
+            SorobanExpr::UnknownVal,
+        ))));
+        assert!(
+            kept.contains("vec_acc . push_back (token . balance ())"),
+            "{kept}"
+        );
+    }
+
     #[test]
     fn fresh_vec_push_chain_renders_as_an_accumulator() {
         let push = |object, method: &str, x: &str| SorobanExpr::MethodCall {

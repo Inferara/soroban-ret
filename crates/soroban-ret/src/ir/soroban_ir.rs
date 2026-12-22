@@ -310,6 +310,20 @@ impl SorobanExpr {
             // An unlowered `*_linear_memory` host call has no SDK method and
             // renders as `todo!("host call: …")`.
             SorobanExpr::RawHostCall { function, .. } if function.contains("linear_memory") => true,
+            // A push chain on a fresh `Vec` (`Vec::new(&env).push_back(a)
+            // .push_back(todo!())`): pushes onto a fresh local are
+            // unobservable, so a hole pushed after only effect-free values
+            // is the chain's first effect, and the chain is that hole.
+            SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            } if matches!(method.as_str(), "push_back" | "push_front")
+                && matches!(args.as_slice(), [a] if a.is_never_rooted())
+                && object.is_effect_free_fresh_vec() =>
+            {
+                true
+            }
             SorobanExpr::MethodCall { object, .. } | SorobanExpr::FieldAccess { object, .. } => {
                 object.is_never_rooted()
             }
@@ -344,6 +358,23 @@ impl SorobanExpr {
                     || (then_val.is_never_rooted()
                         && else_val.is_never_rooted()
                         && cond.is_effect_free())
+            }
+            _ => false,
+        }
+    }
+
+    /// A fresh `Vec` (`Vec::new(&env)`), or a push chain on one whose every
+    /// pushed value is effect-free: building it is unobservable.
+    fn is_effect_free_fresh_vec(&self) -> bool {
+        match self {
+            SorobanExpr::CollectionNew(c) => c == "Vec",
+            SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            } if matches!(method.as_str(), "push_back" | "push_front") => {
+                matches!(args.as_slice(), [a] if a.is_effect_free())
+                    && object.is_effect_free_fresh_vec()
             }
             _ => false,
         }

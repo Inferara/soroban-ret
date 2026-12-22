@@ -1077,7 +1077,14 @@ use std::process::Command;
 /// The code that comes back was never checked by rustc: blend pools 3 → 11
 /// each, aqua-rewards 20 → 25, reflectors 2 → 3 each, blend-backstop
 /// 11 → 12. Equivalence is unchanged (no new holes reached, 0 divergences).
-const ERROR_CEILING: u32 = 83;
+/// 83 → 92 (issue #239): the Soroswap router compiles (2 → 0), and code the
+/// lift dropped comes back. rustc's if/else-rotated `[Val; N]` fill loop is
+/// unrolled, so its exit arm, which the one-pass loop model folded away on
+/// the counter's entry value, is lifted: reflectors' `REFLECTOR/update`
+/// event and price cache write (3 → 8 each: a mixed `vec![timestamp,
+/// update]` and reused in-place `push_front` results, never checked by
+/// rustc before), aqua-amm's fourth pool `deploy_v2` (15 → 16).
+const ERROR_CEILING: u32 = 92;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

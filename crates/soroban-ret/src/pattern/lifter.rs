@@ -11170,6 +11170,78 @@ impl<'a> LiftContext<'a> {
                 // here, or that path would return instead (PR #157 review).
                 // A failed decode's trap after a call the lift typed is the
                 // typed call's own.
+                StructuredBlock::Instruction(
+                    instr @ (crate::wasm::ir::WasmInstr::BrIf(_)
+                    | crate::wasm::ir::WasmInstr::Br(_)),
+                ) if self.inline_depth == 0
+                    && ERROR_EPILOGUE_BRANCHES.with(|m| {
+                        m.borrow()
+                            .contains_key(&(instr as *const crate::wasm::ir::WasmInstr as usize))
+                    }) =>
+                {
+                    let (n, exact) = ERROR_EPILOGUE_BRANCHES.with(|m| {
+                        m.borrow()[&(instr as *const crate::wasm::ir::WasmInstr as usize)]
+                    });
+                    let cond = match instr {
+                        crate::wasm::ir::WasmInstr::BrIf(_) => {
+                            Some(self.stack.pop().unwrap_or(StackVal::Unknown))
+                        }
+                        _ => None,
+                    };
+                    let code = match n {
+                        ErrCode::Local(n) => self
+                            .locals
+                            .get(n as usize)
+                            .and_then(|v| error_code_when_taken(v, cond.as_ref())),
+                        ErrCode::Const(c) => Some(c),
+                        ErrCode::Lost => None,
+                    };
+                    let err = match (code, self.return_type) {
+                        (Some(code), Some(ScSpecTypeDef::Result(r))) => {
+                            cov_mark::hit!(error_epilogue_branch_returns_err);
+                            checked_error_expr(self.registry, &r.error_type, code)
+                        }
+                        // The code the branch carries is lost: the exit is
+                        // kept, its error is a hole.
+                        _ => SorobanExpr::UnknownVal,
+                    };
+                    let ret = SorobanStmt::Return(Some(err));
+                    match cond {
+                        Some(c) => {
+                            let condition = if exact {
+                                crate::ir::optimizer::fold_expr_standalone(stack_val_to_expr(
+                                    &c,
+                                    self.params,
+                                    self.registry,
+                                    Some(&self.frame_slots.borrow()),
+                                ))
+                            } else {
+                                SorobanExpr::UnknownVal
+                            };
+                            self.stmts.push(SorobanStmt::If {
+                                condition,
+                                then_body: vec![ret],
+                                else_body: Vec::new(),
+                            });
+                        }
+                        // A branch the walk reads past may have skipped it.
+                        None if !exact => {
+                            cov_mark::hit!(error_epilogue_branch_maybe_skipped);
+                            self.stmts.push(SorobanStmt::If {
+                                condition: SorobanExpr::UnknownVal,
+                                then_body: vec![ret],
+                                else_body: Vec::new(),
+                            });
+                        }
+                        None => {
+                            self.stmts.push(ret);
+                            // Nothing after an unconditional branch runs.
+                            break;
+                        }
+                    }
+                    i += 1;
+                    continue;
+                }
                 StructuredBlock::Instruction(instr @ crate::wasm::ir::WasmInstr::BrIf(_))
                     if self.inline_depth == 0
                         && self.return_type.is_none()
@@ -17788,6 +17860,19 @@ fn lift_function_body_once(
             arm_trap_labels(&unrewritten, &mut vec![LabelEnd::Returns], &mut t, &mut g);
         })
     });
+    ERROR_EPILOGUE_BRANCHES.with(|m| {
+        let mut m = m.borrow_mut();
+        m.clear();
+        if matches!(return_type, Some(ScSpecTypeDef::Result(_))) {
+            let is_encoder = |f: u32| {
+                wasm_module
+                    .get_function(f)
+                    .is_some_and(|f| is_result_encoder(&f.body))
+            };
+            error_epilogue_branches(&structured, &mut Vec::new(), true, &is_encoder, &mut m);
+            error_epilogue_branches(&unrewritten, &mut Vec::new(), true, &is_encoder, &mut m);
+        }
+    });
     NICHE_PROOF_ARMS.with(|t| {
         let mut t = t.borrow_mut();
         t.clear();
@@ -18953,9 +19038,15 @@ fn lift_inline_call_in(
 
     // Unwrap single-element VecConstruct: SDK enum key encoding wraps the
     // variant symbol in a Vec for host function calls, but at the user API level
-    // you pass &DataKey::Variant directly. Strip the wrapper.
+    // you pass &DataKey::Variant directly. Strip the wrapper, only for a symbol
+    // that names a unit variant of a spec union: with none, the bare symbol is
+    // another key (issue #239: the Soroswap router's `DataKey::Factory`, not in
+    // its spec, read `has(&symbol_short!("Factory"))` where its `get` read the
+    // `vec![Factory]` it is).
     if let Some(SorobanExpr::VecConstruct(ref elems)) = return_expr
-        && elems.len() == 1
+        && let [elem] = elems.as_slice()
+        && !matches!(elem, SorobanExpr::SymbolLiteral(sym)
+            if !matches!(registry.find_union_variant(sym), Some((_, false))))
     {
         return_expr = Some(elems[0].clone());
     }
@@ -21574,6 +21665,336 @@ enum LabelEnd {
     Runs,
 }
 
+/// The error code a branch to the shared contract-error exit carries in its
+/// local `v`, when the branch is taken under `cond` (`None`: always): a
+/// constant, or one arm of a two-constant select the condition decides
+/// (`if has(Factory) { 500 } else { 501 }`, taken when `!has(Factory)`:
+/// 501, issue #239).
+fn error_code_when_taken(v: &StackVal, cond: Option<&StackVal>) -> Option<u32> {
+    let strip = |v: &StackVal| match v {
+        StackVal::HostCallResult(e) => Some((**e).clone()),
+        _ => None,
+    };
+    let lit = |e: &SorobanExpr| match e {
+        SorobanExpr::I32Literal(c) => u32::try_from(*c).ok(),
+        _ => None,
+    };
+    match v {
+        StackVal::I32(c) => u32::try_from(*c).ok(),
+        _ => {
+            let SorobanExpr::Select {
+                cond: sel,
+                then_val,
+                else_val,
+            } = strip(v)?
+            else {
+                return None;
+            };
+            match cond? {
+                StackVal::Eqz(inner) if strip(inner).as_ref() == Some(&*sel) => lit(&else_val),
+                c if strip(c).as_ref() == Some(&*sel) => lit(&then_val),
+                _ => None,
+            }
+        }
+    }
+}
+
+/// Where a branch to a contract-error exit finds its code (see
+/// [`error_epilogue_branches`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ErrCode {
+    /// The local that holds it.
+    Local(u32),
+    /// A constant the exit writes.
+    Const(u32),
+    /// An expression the lift does not follow.
+    Lost,
+}
+
+/// The `Result<_, E>` exits of a function (issue #239, the Soroswap
+/// router), both shapes rustc builds for `?`:
+///
+/// - a landing after a void block, in a value block whose value the
+///   function returns, that encodes a local as a contract error,
+///   `(local - base) << 32 + (base << 32 | 3)`, as that value: the value
+///   block's last code, or followed by a branch to it (`add_liquidity`:
+///   `check_initialized`, `check_nonnegative_amount` and `ensure_deadline`
+///   all branch there with the code in local 9; `remove_liquidity`). The
+///   value is `Error(Contract, local)`;
+/// - a landing after a block, which writes `Err(code)` into the frame slot
+///   of the function's `Result` (tag `1` and the code, or both as one
+///   `i64`) and branches to the block whose continuation returns
+///   `encode(&slot)`, where `encode` is the SDK's `Result` encoder
+///   ([`is_result_encoder`]; the swap functions).
+///
+/// A branch out of the void block, or to the landing's block, returns `Err`
+/// with that code. Records each such `br`/`br_if`, by address, with where
+/// its code is and whether the walk reaches it exactly: no branch before
+/// it, the lift does not keep, jumps past it. The walk reads a block as
+/// straight-line code and drops a branch to its end, so code after such a
+/// branch reads as always run; only branches to these exits (kept as
+/// `return`s), `return`s and branches to a label that only traps (the
+/// SDK's argument checks) are kept. Past any other, the exit's condition is
+/// a hole.
+fn error_epilogue_branches(
+    seq: &[super::structurize::StructuredBlock],
+    frames: &mut Vec<EpilogueFrame>,
+    top: bool,
+    is_encoder: &dyn Fn(u32) -> bool,
+    out: &mut HashMap<usize, (ErrCode, bool)>,
+) {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::{BlockType, WasmInstr as WI, WasmType};
+    // The stack pointer's restore, if `r` starts with it: what follows.
+    let after_restore = |r: &'_ [SB]| -> usize {
+        match r {
+            [
+                SB::Instruction(WI::LocalGet(_)),
+                SB::Instruction(WI::I32Const(_)),
+                SB::Instruction(WI::I32Add | WI::I32Sub),
+                SB::Instruction(WI::GlobalSet(0)),
+                ..,
+            ] => 4,
+            _ => 0,
+        }
+    };
+    // After the value block: only the restore, then the function's
+    // `return` (or its end).
+    let returns_after = |rest: &[SB], top: bool| {
+        let r = &rest[after_restore(rest)..];
+        match r {
+            [SB::Instruction(WI::Return), ..] => true,
+            [] => top,
+            _ => false,
+        }
+    };
+    // After a block at the function's top: `return encode(&slot)`.
+    let encodes_after = |rest: &[SB], top: bool| match rest {
+        [
+            SB::Instruction(WI::LocalGet(fp)),
+            SB::Instruction(WI::I32Const(slot)),
+            SB::Instruction(WI::I32Add),
+            SB::Instruction(WI::Call(f)),
+            tail @ ..,
+        ] if top && is_encoder(*f) && returns_after(tail, true) => {
+            u32::try_from(*slot).ok().map(|s| (*fp, s))
+        }
+        _ => None,
+    };
+    let traps_after = |rest: &[SB]| {
+        matches!(
+            rest.first(),
+            Some(SB::Instruction(WI::Unreachable) | SB::SafetyNetUnreachable)
+        )
+    };
+    // After a block: a landing that writes `Err(code)` to the slot an
+    // enclosing label's continuation encodes, then branches there.
+    let landing = |rest: &[SB], frames: &[EpilogueFrame]| -> Option<ErrCode> {
+        let to_slot = |k: &u32, fp: u32, s: u32| {
+            frames
+                .len()
+                .checked_sub(1 + *k as usize)
+                .and_then(|t| frames[t].encodes)
+                == Some((fp, s))
+        };
+        // The returned value: the end of a returning value block's body, or a
+        // branch to one.
+        let returns = |after: &[SB]| match after {
+            [] => frames.last().is_some_and(|f| f.returns_value),
+            [SB::Instruction(WI::Br(k)), ..] => frames
+                .len()
+                .checked_sub(1 + *k as usize)
+                .is_some_and(|t| frames[t].returns_value),
+            _ => false,
+        };
+        match rest {
+            [
+                SB::Instruction(WI::LocalGet(n)),
+                SB::Instruction(WI::I32Const(base)),
+                SB::Instruction(WI::I32Sub),
+                SB::Instruction(WI::I64ExtendI32U),
+                SB::Instruction(WI::I64Const(32)),
+                SB::Instruction(WI::I64Shl),
+                SB::Instruction(WI::I64Const(c)),
+                SB::Instruction(WI::I64Add),
+                after @ ..,
+            ] if *c == (((*base as u32) as i64) << 32 | 3) && returns(after) => {
+                Some(ErrCode::Local(*n))
+            }
+            [
+                SB::Instruction(WI::LocalGet(fp)),
+                SB::Instruction(WI::I64Const(v)),
+                SB::Instruction(WI::I64Store(s)),
+                SB::Instruction(WI::Br(k)),
+                ..,
+            ] if *v as u64 & 0xffff_ffff == 1 && to_slot(k, *fp, *s) => {
+                Some(ErrCode::Const((*v as u64 >> 32) as u32))
+            }
+            [
+                SB::Instruction(WI::LocalGet(fp)),
+                SB::Instruction(WI::I32Const(1)),
+                SB::Instruction(WI::I32Store(s)),
+                SB::Instruction(WI::LocalGet(fp2)),
+                more @ ..,
+            ] if fp2 == fp => {
+                let end = more
+                    .iter()
+                    .position(|b| !matches!(b, SB::Instruction(i) if is_pure_operand(i)))?;
+                let (code, more) = more.split_at(end);
+                let [
+                    SB::Instruction(WI::I32Store(s4)),
+                    SB::Instruction(WI::Br(k)),
+                    ..,
+                ] = more
+                else {
+                    return None;
+                };
+                if *s4 != s.checked_add(4)? || !to_slot(k, *fp, *s) {
+                    return None;
+                }
+                Some(match code {
+                    [SB::Instruction(WI::LocalGet(n))] => ErrCode::Local(*n),
+                    [SB::Instruction(WI::I32Const(c))] => ErrCode::Const(*c as u32),
+                    _ => ErrCode::Lost,
+                })
+            }
+            _ => None,
+        }
+    };
+    let frame = |epilogue, encodes, traps| EpilogueFrame {
+        epilogue,
+        encodes,
+        returns_value: false,
+        traps,
+        dirty: false,
+    };
+    for (j, b) in seq.iter().enumerate() {
+        let rest = &seq[j + 1..];
+        match b {
+            SB::Block {
+                block_type: BlockType::Value(WasmType::I64),
+                body,
+            } if returns_after(rest, top) => {
+                let mut f = frame(None, None, false);
+                f.returns_value = true;
+                frames.push(f);
+                error_epilogue_branches(body, frames, false, is_encoder, out);
+                frames.pop();
+            }
+            SB::Block { body, .. } => {
+                let f = frame(
+                    landing(rest, frames),
+                    encodes_after(rest, top),
+                    traps_after(rest),
+                );
+                frames.push(f);
+                error_epilogue_branches(body, frames, top && rest.is_empty(), is_encoder, out);
+                frames.pop();
+            }
+            SB::Loop { body, .. } => {
+                frames.push(frame(None, None, false));
+                error_epilogue_branches(body, frames, false, is_encoder, out);
+                frames.pop();
+            }
+            SB::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                for arm in [then_body, else_body] {
+                    frames.push(frame(None, None, traps_after(rest)));
+                    error_epilogue_branches(arm, frames, false, is_encoder, out);
+                    frames.pop();
+                }
+            }
+            SB::Instruction(i @ (WI::Br(d) | WI::BrIf(d))) => {
+                let Some(t) = frames.len().checked_sub(1 + *d as usize) else {
+                    continue;
+                };
+                if let Some(code) = frames[t].epilogue {
+                    // The exit's own body included: the branch is in it.
+                    let exact = !frames[t..].iter().any(|f| f.dirty);
+                    out.insert(i as *const WI as usize, (code, exact));
+                } else if !frames[t].traps {
+                    // Code after it in every body up to its target is skipped.
+                    for f in &mut frames[t..] {
+                        f.dirty = true;
+                    }
+                }
+            }
+            SB::Instruction(WI::BrTable { .. }) => {
+                for f in frames.iter_mut() {
+                    f.dirty = true;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// An instruction that only computes an `i32` operand from locals, constants
+/// and memory: a landing's code (see [`error_epilogue_branches`]).
+fn is_pure_operand(i: &crate::wasm::ir::WasmInstr) -> bool {
+    use crate::wasm::ir::WasmInstr as WI;
+    matches!(
+        i,
+        WI::LocalGet(_) | WI::I32Const(_) | WI::I32Add | WI::I32Sub | WI::I32Load(_)
+    )
+}
+
+/// Whether `body` is the SDK's `Result<T, E>` encoder for a frame slot:
+/// `if slot.tag != 0 { Error(Contract, slot.code) } else { slot.value }`,
+/// with the error encoded `(code - base) << 32 + (base << 32 | 3)` (see
+/// [`error_epilogue_branches`]).
+fn is_result_encoder(body: &[crate::wasm::ir::WasmInstr]) -> bool {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    let structured = super::structurize::structurize(body);
+    let then_ok = |then_body: &[SB]| match then_body {
+        [
+            SB::Instruction(WI::LocalGet(0)),
+            SB::Instruction(WI::I32Load(4)),
+            SB::Instruction(WI::I32Const(base)),
+            SB::Instruction(WI::I32Sub),
+            SB::Instruction(WI::I64ExtendI32U),
+            SB::Instruction(WI::I64Const(32)),
+            SB::Instruction(WI::I64Shl),
+            SB::Instruction(WI::I64Const(c)),
+            SB::Instruction(WI::I64Add),
+            SB::Instruction(WI::Return),
+        ] => *c == (((*base as u32) as i64) << 32 | 3),
+        _ => false,
+    };
+    let seq: Vec<&SB> = structured
+        .iter()
+        .filter(|b| !matches!(b, SB::Instruction(WI::End)))
+        .collect();
+    matches!(
+        seq.as_slice(),
+        [
+            SB::Instruction(WI::LocalGet(0)),
+            SB::Instruction(WI::I32Load(0)),
+            SB::IfElse { then_body, else_body, .. },
+            SB::Instruction(WI::LocalGet(0)),
+            SB::Instruction(WI::I64Load(8)),
+        ] if else_body.is_empty() && then_ok(then_body)
+    )
+}
+
+/// A body [`error_epilogue_branches`] is in: whether its label is a
+/// contract-error exit (with where the code is), whether its continuation
+/// returns the encoded `Result` slot (the frame pointer's local and the
+/// slot's offset), whether it is a value block whose value the function
+/// returns, whether a branch to its label only traps, and whether a
+/// branch the lift drops has already skipped the rest of it.
+struct EpilogueFrame {
+    epilogue: Option<ErrCode>,
+    encodes: Option<(u32, u32)>,
+    returns_value: bool,
+    traps: bool,
+    dirty: bool,
+}
+
 /// Record, for each non-empty `if` arm in `seq`, whether a branch to each
 /// label around it runs nothing that lasts, the `if`'s own label first. A
 /// `block` or `if` traps at its end when what follows it runs straight to
@@ -22801,6 +23222,11 @@ thread_local! {
     /// [`SlotExitArms`]).
     static SLOT_EXIT_ARMS: RefCell<SlotExitArms> = RefCell::new(SlotExitArms::default());
     static TRAP_BRANCH_GUARDS: RefCell<HashMap<usize, Option<usize>>> =
+        RefCell::new(HashMap::new());
+    /// The branches of the function being lifted to its shared contract-error
+    /// exit, by address, with the local holding the code (see
+    /// [`error_epilogue_branches`]).
+    static ERROR_EPILOGUE_BRANCHES: RefCell<HashMap<usize, (ErrCode, bool)>> =
         RefCell::new(HashMap::new());
     /// Branches out of a `block` the walk lifts as straight-line code, by
     /// instruction address, to that block's address; and the locals each
@@ -45016,6 +45442,127 @@ mod tests {
                 else_body: fill.into_iter().map(SB::Instruction).collect(),
             },
         ]
+    }
+
+    /// A branch to the `Result` exit returns the code its local holds:
+    /// a constant, or the arm of a two-constant select its condition takes.
+    #[test]
+    fn an_error_exit_branch_reads_its_code() {
+        let has = SorobanExpr::Eq(
+            Box::new(SorobanExpr::StorageHas {
+                storage_type: crate::ir::soroban_ir::StorageType::Instance,
+                key: Box::new(SorobanExpr::SymbolLiteral("Factory".into())),
+            }),
+            Box::new(SorobanExpr::I64Literal(1)),
+        );
+        let sel = StackVal::HostCallResult(Box::new(SorobanExpr::Select {
+            cond: Box::new(has.clone()),
+            then_val: Box::new(SorobanExpr::I32Literal(500)),
+            else_val: Box::new(SorobanExpr::I32Literal(501)),
+        }));
+        let taken_missing =
+            StackVal::Eqz(Box::new(StackVal::HostCallResult(Box::new(has.clone()))));
+        let taken_present = StackVal::HostCallResult(Box::new(has));
+        assert_eq!(error_code_when_taken(&sel, Some(&taken_missing)), Some(501));
+        assert_eq!(error_code_when_taken(&sel, Some(&taken_present)), Some(500));
+        assert_eq!(error_code_when_taken(&sel, None), None);
+        assert_eq!(error_code_when_taken(&StackVal::I32(502), None), Some(502));
+        assert_eq!(error_code_when_taken(&StackVal::Unknown, None), None);
+    }
+
+    /// The pre-scan finds both exit shapes and marks a branch past a branch
+    /// the lift drops as inexact.
+    #[test]
+    fn error_exits_are_found_in_both_shapes() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::{BlockType, WasmInstr as WI, WasmType};
+        let i = SB::Instruction;
+        let enc = |n| {
+            vec![
+                i(WI::LocalGet(n)),
+                i(WI::I32Const(501)),
+                i(WI::I32Sub),
+                i(WI::I64ExtendI32U),
+                i(WI::I64Const(32)),
+                i(WI::I64Shl),
+                i(WI::I64Const((501i64 << 32) | 3)),
+                i(WI::I64Add),
+            ]
+        };
+        // block (result i64) { block { br_if 0; block { br_if 1; br_if 2 }; br_if 0 } <enc 9> }
+        // return: the inner `br_if 2` leaves the value block, which the lift drops.
+        let inner = vec![
+            i(WI::LocalGet(1)),
+            i(WI::BrIf(0)),
+            SB::Block {
+                block_type: BlockType::Empty,
+                body: vec![
+                    i(WI::LocalGet(1)),
+                    i(WI::BrIf(1)),
+                    i(WI::LocalGet(2)),
+                    i(WI::BrIf(2)),
+                ],
+            },
+            i(WI::LocalGet(1)),
+            i(WI::BrIf(0)),
+        ];
+        let mut v = vec![SB::Block {
+            block_type: BlockType::Empty,
+            body: inner,
+        }];
+        v.extend(enc(9));
+        let seq = vec![
+            SB::Block {
+                block_type: BlockType::Value(WasmType::I64),
+                body: v,
+            },
+            i(WI::Return),
+        ];
+        let mut out = HashMap::new();
+        error_epilogue_branches(&seq, &mut Vec::new(), true, &|_| false, &mut out);
+        let mut found: Vec<(ErrCode, bool)> = out.into_values().collect();
+        found.sort_by_key(|(_, exact)| *exact);
+        // Three exits: the first two exact, the last past the inner
+        // block's dropped `br_if 2`.
+        assert_eq!(
+            found,
+            vec![
+                (ErrCode::Local(9), false),
+                (ErrCode::Local(9), true),
+                (ErrCode::Local(9), true),
+            ]
+        );
+    }
+
+    /// The SDK's `Result` encoder is recognised from its bytecode.
+    #[test]
+    fn the_result_encoder_is_recognised() {
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
+        let enc = vec![
+            WI::LocalGet(0),
+            WI::I32Load(0),
+            WI::If {
+                block_type: BlockType::Empty,
+            },
+            WI::LocalGet(0),
+            WI::I32Load(4),
+            WI::I32Const(501),
+            WI::I32Sub,
+            WI::I64ExtendI32U,
+            WI::I64Const(32),
+            WI::I64Shl,
+            WI::I64Const((501i64 << 32) | 3),
+            WI::I64Add,
+            WI::Return,
+            WI::End,
+            WI::LocalGet(0),
+            WI::I64Load(8),
+            WI::End,
+        ];
+        assert!(is_result_encoder(&enc));
+        let mut wrong = enc.clone();
+        wrong[10] = WI::I64Const(501i64 << 32);
+        assert!(!is_result_encoder(&wrong));
     }
 
     #[test]

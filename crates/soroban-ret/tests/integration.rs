@@ -6464,7 +6464,9 @@ fn a_constructor_deploy_is_deploy_v2() {
     ))
     .expect("aqua-amm should decompile");
     assert!(!src.contains("create_contract_with_constructor"), "{src}");
-    assert_eq!(src.matches(".deploy_v2(").count(), 3, "{src}");
+    // The fourth sat in a fill loop's exit arm, which the lift dropped
+    // (issue #239).
+    assert_eq!(src.matches(".deploy_v2(").count(), 4, "{src}");
     assert!(
         src.contains(".with_address(env.current_contract_address(), "),
         "{src}"
@@ -6763,4 +6765,41 @@ fn three_one_error_contracts_get_their_last_fix() {
     let body = body_after(&vault, "pub fn evict(");
     assert!(body.contains("OptionalVaultKey::Some(_) =>"), "{body}");
     assert!(body.contains("_ => {"), "{body}");
+}
+
+/// Issue #239: the Soroswap router's guards branch to the function's shared
+/// `Result` error exit, which encodes the code a local holds. The lift
+/// dropped those branches, so `add_liquidity` went straight on uninitialized
+/// or past its deadline. They are `return Err(..)` now, with the code the
+/// local holds at the branch; past a branch the lift drops, the exit's
+/// condition is a hole. The `DataKey::Factory` key (not in the spec) stays
+/// the one-symbol vector it is, and the fill loop's exit arm keeps its
+/// `create_pair` call.
+#[test]
+fn soroswap_router_guards_return_their_errors() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/soroswap-CAG5LRYQ.wasm"
+    ))
+    .expect("router should decompile");
+    let add = body_after(&src, "pub fn add_liquidity(");
+    let flat: String = add.split_whitespace().collect();
+    for guard in [
+        "if!env.storage().instance().has(&vec![&env,symbol_short!(\"Factory\")]){returnErr(CombinedRouterError::RouterNotInitialized);}",
+        "returnErr(CombinedRouterError::RouterNegativeNotAllowed);",
+        "ifdeadline<=env.ledger().timestamp(){returnErr(CombinedRouterError::RouterDeadlineExpired);}",
+        "&Symbol::new(&env,\"create_pair\"),",
+    ] {
+        assert!(flat.contains(guard), "missing {guard}\n{add}");
+    }
+    assert!(!src.contains("has(&symbol_short!(\"Factory\"))"), "{src}");
+    let remove = body_after(&src, "pub fn remove_liquidity(");
+    assert!(
+        remove.contains("return Err(CombinedRouterError::RouterDeadlineExpired);"),
+        "{remove}"
+    );
+    let swap = body_after(&src, "pub fn swap_exact_tokens_for_tokens(");
+    assert!(
+        swap.contains("return Err(CombinedRouterError::RouterNotInitialized);"),
+        "{swap}"
+    );
 }
