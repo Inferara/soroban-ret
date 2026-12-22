@@ -1084,6 +1084,11 @@ use std::process::Command;
 /// event and price cache write (3 → 8 each: a mixed `vec![timestamp,
 /// update]` and reused in-place `push_front` results, never checked by
 /// rustc before), aqua-amm's fourth pool `deploy_v2` (15 → 16).
+///
+/// Unchanged at 92 with 64-byte frames followed (issue #66): aqua-amm and
+/// aqua-rewards 1 fewer each; each blend pool 1 more, where
+/// `set_emissions_config`'s loop body, cut before, is lifted and its map
+/// key reads a field of the wrong value (E0610, never run).
 const ERROR_CEILING: u32 = 92;
 
 #[test]

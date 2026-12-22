@@ -255,7 +255,11 @@ const EXECUTED_FN_FLOOR: usize = 140;
 ///
 /// 7830, down from 8022: the router's negative-amount guards test their
 /// real amounts (`a < 0 || b < 0 || ..`, issue #66) instead of a hole.
-const HOLE_CASE_CEILING: usize = 7830;
+///
+/// 7239, down from 7830: a 64-byte frame (`global.get 0; i32.const -64;
+/// i32.add`) is followed like any other (issue #66), so the router's swaps
+/// read their decoded amounts and deadline, and their guards are exact.
+const HOLE_CASE_CEILING: usize = 7239;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.

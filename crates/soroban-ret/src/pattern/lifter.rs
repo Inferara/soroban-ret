@@ -4530,7 +4530,7 @@ impl<'a> LiftContext<'a> {
             return None;
         }
         let unwrapped = SorobanExpr::MethodCall {
-            object: Box::new(opt_expr),
+            object: Box::new(opt_expr.clone()),
             method: "unwrap".to_string(),
             args: Vec::new(),
         };
@@ -4540,7 +4540,25 @@ impl<'a> LiftContext<'a> {
             StackVal::HostCallResult(Box::new(unwrapped)),
             8,
         );
-        self.store_frame_slot(id, base + layout.tag_off, StackVal::I32(1), 4);
+        // The tag is `1` (`Some` of a small `u32`) when the element is
+        // found and `0` when it is not: a `u32` index is always small, so
+        // `2` never occurs. A constant `1` folded the caller's `None` arm
+        // away, which reflector's `add_assets` takes to add a new asset.
+        let is_some = StackVal::HostCallResult(Box::new(SorobanExpr::MethodCall {
+            object: Box::new(opt_expr),
+            method: "is_some".to_string(),
+            args: Vec::new(),
+        }));
+        self.store_frame_slot(
+            id,
+            base + layout.tag_off,
+            StackVal::Select {
+                cond: Box::new(is_some),
+                then_val: Box::new(StackVal::I32(1)),
+                else_val: Box::new(StackVal::I32(0)),
+            },
+            4,
+        );
         self.found_host_calls = true;
         cov_mark::hit!(option_decode_first_index_of);
         Some(true)
@@ -8507,16 +8525,20 @@ impl<'a> LiftContext<'a> {
                             self.wasm_module,
                             self.registry,
                             *target_idx,
-                        ) && (keyed_get_variant_known(
+                        ) && keyed_get_variant_idx(
                             self.wasm_module,
                             *target_idx,
                             &keyed_get_info,
                             &args,
-                        ) || detect_defaulting_int128_getter(
-                            self.wasm_module,
-                            *target_idx,
                         )
-                        .is_none())
+                        .is_some_and(|v| v < keyed_get_info.variants.len())
+                            && (keyed_get_variant_known(
+                                self.wasm_module,
+                                *target_idx,
+                                &keyed_get_info,
+                                &args,
+                            ) || detect_defaulting_int128_getter(self.wasm_module, *target_idx)
+                                .is_none())
                         {
                             // Detected a keyed storage GET wrapper.
                             // Same logic as keyed SET: resolve variant from key index
@@ -9161,6 +9183,14 @@ impl<'a> LiftContext<'a> {
                     }
                     (StackVal::I64(x), StackVal::I64(y)) => {
                         self.stack.push(StackVal::I64(x.wrapping_add(*y)));
+                    }
+                    // StackPtrRef + -K = FrameBase(K): the same frame
+                    // allocation as `StackPtrRef - K`. rustc writes it this
+                    // way when `-K` is the shorter constant (a 64-byte frame:
+                    // `-64` is one LEB128 byte, `64` two).
+                    (StackVal::StackPtrRef, StackVal::I32(k)) if *k < 0 && *k != i32::MIN => {
+                        cov_mark::hit!(frame_alloc_by_negative_add);
+                        self.stack.push(StackVal::FrameBase(-*k));
                     }
                     // FrameSlot + constant offset
                     (StackVal::FrameSlot(id, base), StackVal::I32(delta)) => {
@@ -15147,7 +15177,15 @@ impl<'a> LiftContext<'a> {
             ts.dedup();
             ts.len()
         };
-        let int_enum_info = if enum_info.is_none() {
+        // A choice between two constants (an `Option` decode's tag, `is_some`
+        // ? 1 : 0) is not an enum's discriminant.
+        let two_constant_choice = matches!(
+            &scrutinee_val,
+            StackVal::Select { then_val, else_val, .. }
+                if matches!(**then_val, StackVal::I32(_))
+                    && matches!(**else_val, StackVal::I32(_))
+        );
+        let int_enum_info = if enum_info.is_none() && !two_constant_choice {
             self.try_resolve_enum_for_scrutinee(&scrutinee, num_distinct_targets)
         } else {
             None
@@ -15736,6 +15774,53 @@ impl<'a> LiftContext<'a> {
                 eprintln!("[DBG_TRACE] MATCH DISCARDED: arms empty (scrutinee={scrutinee:?})");
             }
             return None;
+        }
+
+        // A match on a choice between two constants (an `Option` decode's
+        // tag, `is_some ? 1 : 0`) is an `if` on the choice's condition, when
+        // an arm covers each value. A value no arm covers has an unrecovered
+        // body: the match stays, its fallback arm a hole (an `else` holding
+        // only a hole would be dropped as an artifact).
+        if let StackVal::Select {
+            cond,
+            then_val,
+            else_val,
+        } = &scrutinee_val
+            && let (StackVal::I32(a), StackVal::I32(b)) = (&**then_val, &**else_val)
+            && a != b
+        {
+            let lit = |p: &MatchPattern| match p {
+                MatchPattern::Literal(SorobanExpr::I32Literal(v)) => Some(i64::from(*v)),
+                MatchPattern::Literal(SorobanExpr::U32Literal(v)) => Some(i64::from(*v)),
+                MatchPattern::Literal(SorobanExpr::I64Literal(v)) => Some(*v),
+                _ => None,
+            };
+            let only_these = arms.iter().all(|arm| {
+                matches!(arm.pattern, MatchPattern::Wildcard)
+                    || lit(&arm.pattern).is_some_and(|v| v == i64::from(*a) || v == i64::from(*b))
+            });
+            let arm_for = |v: i32| {
+                arms.iter()
+                    .find(|arm| lit(&arm.pattern) == Some(i64::from(v)))
+                    .or_else(|| {
+                        arms.iter()
+                            .find(|arm| matches!(arm.pattern, MatchPattern::Wildcard))
+                    })
+                    .map(|arm| arm.body.clone())
+            };
+            if only_these && let (Some(then_body), Some(else_body)) = (arm_for(*a), arm_for(*b)) {
+                cov_mark::hit!(two_constant_match_is_an_if);
+                return Some(SorobanStmt::If {
+                    condition: stack_val_to_expr(
+                        cond,
+                        self.params,
+                        self.registry,
+                        Some(&self.frame_slots.borrow()),
+                    ),
+                    then_body,
+                    else_body,
+                });
+            }
         }
 
         Some(SorobanStmt::Match { scrutinee, arms })
@@ -44576,6 +44661,40 @@ mod tests {
                 .any(|(k, v, _)| *k == (0, 8) && matches!(v, StackVal::Unknown)),
             "{finals:?}"
         );
+    }
+
+    /// `global.get 0; i32.const -64; i32.add` allocates a 64-byte frame as
+    /// `i32.sub 64` does: its slots are tracked, and a value stored in one
+    /// is read back (the Soroswap router's swaps lost their decoded amounts).
+    #[test]
+    fn a_frame_allocated_by_a_negative_add_is_a_frame() {
+        use crate::wasm::ir::WasmInstr;
+        cov_mark::check!(frame_alloc_by_negative_add);
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![], 0);
+        ctx.locals = vec![StackVal::Unknown; 2];
+        for i in [
+            WasmInstr::GlobalGet(0),
+            WasmInstr::I32Const(-64),
+            WasmInstr::I32Add,
+            WasmInstr::LocalTee(1),
+        ] {
+            ctx.lift_instruction(&i);
+        }
+        assert!(
+            matches!(ctx.stack.last(), Some(StackVal::FrameSlot(_, off)) if off.base == 0),
+            "{:?}",
+            ctx.stack.last()
+        );
+        ctx.lift_instruction(&WasmInstr::Drop);
+        ctx.lift_instruction(&WasmInstr::LocalGet(1));
+        ctx.stack.push(StackVal::Param("amount".to_string()));
+        ctx.lift_instruction(&WasmInstr::I64Store(56));
+        ctx.lift_instruction(&WasmInstr::LocalGet(1));
+        ctx.lift_instruction(&WasmInstr::I64Load(56));
+        assert_eq!(ctx.stack.pop(), Some(StackVal::Param("amount".to_string())));
     }
 
     #[test]
