@@ -7319,9 +7319,32 @@ impl<'a> LiftContext<'a> {
                     && let StackVal::HostCallResult(ref expr) = val
                     && !is_option_part_read(expr)
                 {
+                    // A value computed from this local's current binding,
+                    // held elsewhere, still reads it: a second `let var_N`
+                    // would shadow it under the reader (blend's
+                    // `set_emissions_config` reuses the local holding the
+                    // metadata element for its `share`, and the map key
+                    // `res_index * 2 + res_type` read `share.res_index`).
+                    // The new value is bound under a fresh name instead.
+                    // Only a field read of the old binding (`var_6 =
+                    // var_6.share`) is renamed: a branch merge names its
+                    // phi after the local (a fresh name for an unrelated
+                    // value bound in an arm would split it), and a
+                    // collection's functional update (`var_6 =
+                    // var_6.set(k, v)`) is an update in place downstream.
+                    let binding = if reads_local_only_through_fields(expr, *idx)
+                        && self.binding_read_elsewhere(*idx)
+                    {
+                        cov_mark::hit!(rebound_local_read_elsewhere_gets_fresh_name);
+                        let mut ctr = self.next_frame_id.borrow_mut();
+                        *ctr += 1;
+                        PROTO_BINDING_BASE + *ctr
+                    } else {
+                        *idx
+                    };
                     self.note_binding_type(*idx, expr);
                     let let_stmt = SorobanStmt::Let {
-                        name: format!("var_{}", idx),
+                        name: format!("var_{}", binding),
                         mutable: false,
                         value: (**expr).clone(),
                     };
@@ -7349,7 +7372,7 @@ impl<'a> LiftContext<'a> {
                         self.stmts.push(let_stmt);
                     }
                     if let Some(local) = self.locals.get_mut(*idx as usize) {
-                        *local = StackVal::LetBinding(*idx);
+                        *local = StackVal::LetBinding(binding);
                     }
                     return;
                 }
@@ -13395,6 +13418,19 @@ impl<'a> LiftContext<'a> {
             }
             _ => {}
         }
+    }
+
+    /// Does a value held in another local, on the stack or in a frame slot
+    /// read `var_idx`? (The local itself may already hold such a value, as
+    /// blend's does: `var_6.res_index`.)
+    fn binding_read_elsewhere(&self, idx: u32) -> bool {
+        let reads = |v: &StackVal| stackval_reads_binding(v, idx);
+        self.locals
+            .iter()
+            .enumerate()
+            .any(|(i, v)| i != idx as usize && reads(v))
+            || self.stack.iter().any(reads)
+            || self.frame_slots.borrow().values().any(reads)
     }
 
     /// Whether loop-written local `l` may hold the first pass's value here:
@@ -36647,6 +36683,50 @@ fn rewrite_local_payload_in_expr(
 /// (`tup.0 + sum`) that the structurizer leaves in a shared merge block, so the
 /// final sum still carries a spurious term until that block is attributed to the
 /// arm (the same shared-block work the fold reconstruction needs).
+/// Does `e` read `var_{idx}`, and only as the struct of a field read
+/// (`var_idx.share`)?
+fn reads_local_only_through_fields(e: &SorobanExpr, idx: u32) -> bool {
+    fn bare(e: &SorobanExpr, idx: u32) -> bool {
+        match e {
+            SorobanExpr::FieldAccess { object, .. } if matches!(object.as_ref(), SorobanExpr::Local(i) if *i == idx) => {
+                false
+            }
+            SorobanExpr::Local(i) => *i == idx,
+            SorobanExpr::NamedLocal(n) => *n == format!("var_{idx}"),
+            e => {
+                let mut found = false;
+                crate::ir::correctness::for_each_subexpr(e, &mut |c| found |= bare(c, idx));
+                found
+            }
+        }
+    }
+    expr_references_local_idx(e, idx) && !bare(e, idx)
+}
+
+/// Does `v` read the binding `var_{idx}` (`LetBinding(idx)`, or `Local(idx)`
+/// inside an expression)?
+fn stackval_reads_binding(v: &StackVal, idx: u32) -> bool {
+    match v {
+        StackVal::LetBinding(b) => *b == idx,
+        StackVal::HostCallResult(e) => expr_references_local_idx(e, idx),
+        StackVal::BinOp(a, _, b) | StackVal::Compare(a, _, b) => {
+            stackval_reads_binding(a, idx) || stackval_reads_binding(b, idx)
+        }
+        StackVal::Eqz(a) => stackval_reads_binding(a, idx),
+        StackVal::I128Limb { value, .. } => stackval_reads_binding(value, idx),
+        StackVal::Select {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            stackval_reads_binding(cond, idx)
+                || stackval_reads_binding(then_val, idx)
+                || stackval_reads_binding(else_val, idx)
+        }
+        _ => false,
+    }
+}
+
 fn stack_val_references_letbinding(v: &StackVal) -> bool {
     match v {
         StackVal::LetBinding(_) => true,

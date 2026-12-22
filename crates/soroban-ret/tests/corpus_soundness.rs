@@ -1089,7 +1089,11 @@ use std::process::Command;
 /// aqua-rewards 1 fewer each; each blend pool 1 more, where
 /// `set_emissions_config`'s loop body, cut before, is lifted and its map
 /// key reads a field of the wrong value (E0610, never run).
-const ERROR_CEILING: u32 = 92;
+///
+/// 88: a local rebound to a field of the struct it held keeps the struct
+/// for the values already read from it (issue #66), so that key reads the
+/// metadata element: each blend pool 2 fewer.
+const ERROR_CEILING: u32 = 88;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
