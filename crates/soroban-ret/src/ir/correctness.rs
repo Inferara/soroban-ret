@@ -2161,6 +2161,83 @@ pub fn hole_non_address_auth_fields(
     map_exprs_in_stmts(stmts, &|e| rewrite(e, &wrong))
 }
 
+/// A `panic!()` followed, in the same statement list, by a write the
+/// contract makes (storage, an event, a contract call) is a trap whose
+/// condition the lift lost: code after an unconditional trap never runs, so
+/// the lift saw the contract go on past it (issue #243: reflector's
+/// `set_fee_config` stores the new fee config after a lone `panic!()` that
+/// cut the arm short, a silent divergence). Its condition is a hole.
+pub fn hole_conditions_of_mid_block_traps(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    fn writes(stmts: &[SorobanStmt]) -> bool {
+        let mut found = false;
+        for_each_expr_in_stmts(stmts, &mut |e| {
+            found |= matches!(
+                e,
+                SorobanExpr::StorageSet { .. }
+                    | SorobanExpr::StorageRemove { .. }
+                    | SorobanExpr::PublishEvent { .. }
+                    | SorobanExpr::InvokeContract { .. }
+            );
+        });
+        found
+    }
+    let n = stmts.len();
+    let later_writes: Vec<bool> = (0..n).map(|i| writes(&stmts[i + 1..])).collect();
+    stmts
+        .into_iter()
+        .enumerate()
+        .map(|(i, stmt)| match stmt {
+            SorobanStmt::Expr(SorobanExpr::Panic) if later_writes[i] => {
+                cov_mark::hit!(mid_block_trap_condition_holed);
+                SorobanStmt::If {
+                    condition: SorobanExpr::UnknownVal,
+                    then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+                    else_body: vec![],
+                }
+            }
+            SorobanStmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => SorobanStmt::If {
+                condition,
+                then_body: hole_conditions_of_mid_block_traps(then_body),
+                else_body: hole_conditions_of_mid_block_traps(else_body),
+            },
+            SorobanStmt::Match { scrutinee, arms } => SorobanStmt::Match {
+                scrutinee,
+                arms: arms
+                    .into_iter()
+                    .map(|a| MatchArm {
+                        pattern: a.pattern,
+                        body: hole_conditions_of_mid_block_traps(a.body),
+                    })
+                    .collect(),
+            },
+            SorobanStmt::Loop { body } => SorobanStmt::Loop {
+                body: hole_conditions_of_mid_block_traps(body),
+            },
+            SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body,
+            } => SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body: hole_conditions_of_mid_block_traps(body),
+            },
+            SorobanStmt::Block(body) => {
+                SorobanStmt::Block(hole_conditions_of_mid_block_traps(body))
+            }
+            other => other,
+        })
+        .collect()
+}
+
 /// A union variant given a parameter of another spec type as its payload
 /// (`OffersDataKeys::SaleOffer(caller)`, where the variant holds a
 /// `BytesN<32>` and `caller` is an `Address`; issue #66: soroban-domains)
@@ -6644,7 +6721,7 @@ fn materialize_in(
                 // an enclosing loop (a `return` leaves all of those behind).
                 let (stored, returned) = match &stmt {
                     SorobanStmt::Expr(SorobanExpr::StorageSet { value, .. }) => {
-                        (**value == call, false)
+                        (chain_rooted_at(value, &call), false)
                     }
                     SorobanStmt::Return(Some(e)) => (false, *e == call),
                     _ => (false, false),
@@ -6690,6 +6767,28 @@ fn materialize_in(
         out.push(stmt);
     }
     out
+}
+
+/// Is `value` the call `call`, or a chain of in-place mutations on it
+/// (`m.set(a, x).set(b, y)` stored whole: comet's `swap_exact_amount_in`
+/// writes both records back that way, issue #66)? Each link mutates the
+/// value the previous one left, so running the innermost link first, then
+/// the next, stores the same map.
+fn chain_rooted_at(value: &SorobanExpr, call: &SorobanExpr) -> bool {
+    let mut cur = value;
+    loop {
+        if cur == call {
+            return true;
+        }
+        match cur {
+            SorobanExpr::MethodCall { object, method, .. }
+                if IN_PLACE_MUTATORS.contains(&method.as_str()) =>
+            {
+                cur = object;
+            }
+            _ => return false,
+        }
+    }
 }
 
 /// [`materialize_in`] for the bodies `s` holds: `after` is what is read after
@@ -10309,6 +10408,71 @@ mod tests {
                 if **value == SorobanExpr::NamedLocal("vp".into())),
             "{out:?}"
         );
+    }
+
+    /// comet `swap_exact_amount_in`: `set(&K, &m.set(a, x).set(b, y))`. Each
+    /// link runs in order, then the map itself is stored.
+    #[test]
+    fn a_stored_mutation_chain_runs_link_by_link() {
+        let inner = m_set(
+            "m",
+            SorobanExpr::Param("a".into()),
+            SorobanExpr::Param("x".into()),
+        );
+        let outer = SorobanExpr::MethodCall {
+            object: Box::new(inner.clone()),
+            method: "set".into(),
+            args: vec![SorobanExpr::Param("b".into()), SorobanExpr::UnknownVal],
+        };
+        let out = materialize_in_place_mutation_values(vec![let_map("m"), store(outer)]);
+        assert_eq!(out.len(), 4, "{out:?}");
+        assert!(
+            matches!(&out[1], SorobanStmt::Expr(e) if *e == inner),
+            "{out:?}"
+        );
+        assert!(
+            matches!(&out[2], SorobanStmt::Expr(e)
+                if *e == m_set("m", SorobanExpr::Param("b".into()), SorobanExpr::UnknownVal)),
+            "{out:?}"
+        );
+        assert!(
+            matches!(&out[3], SorobanStmt::Expr(SorobanExpr::StorageSet { value, .. })
+                if **value == SorobanExpr::NamedLocal("m".into())),
+            "{out:?}"
+        );
+    }
+
+    /// A `panic!()` followed by a write lost its condition: a hole, with the
+    /// write kept. A final `panic!()`, or one followed by no effect, stays.
+    #[test]
+    fn a_trap_followed_by_a_write_is_conditional() {
+        let write = store(SorobanExpr::Param("v".into()));
+        let out = {
+            cov_mark::check!(mid_block_trap_condition_holed);
+            hole_conditions_of_mid_block_traps(vec![
+                SorobanStmt::Expr(SorobanExpr::Panic),
+                write.clone(),
+            ])
+        };
+        assert!(
+            matches!(&out[0], SorobanStmt::If { condition: SorobanExpr::UnknownVal, then_body, else_body }
+                if matches!(then_body.as_slice(), [SorobanStmt::Expr(SorobanExpr::Panic)])
+                    && else_body.is_empty()),
+            "{out:?}"
+        );
+        assert_eq!(out.len(), 2, "{out:?}");
+        for kept in [
+            vec![write.clone(), SorobanStmt::Expr(SorobanExpr::Panic)],
+            vec![
+                SorobanStmt::Expr(SorobanExpr::Panic),
+                SorobanStmt::Expr(SorobanExpr::Param("x".into())),
+            ],
+        ] {
+            assert_eq!(
+                format!("{:?}", hole_conditions_of_mid_block_traps(kept.clone())),
+                format!("{kept:?}")
+            );
+        }
     }
 
     /// The same call already ran as a statement: the value is the receiver,

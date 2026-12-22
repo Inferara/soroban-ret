@@ -6489,9 +6489,11 @@ fn a_collection_nothing_types_is_a_val_collection() {
         "../../../benchmark-data/mainnet/blend-fixed-pool-CAJJZSGM.wasm"
     ))
     .expect("blend pool should decompile");
+    // One map nothing types; the code behind lost trap conditions (issue
+    // #243) gives the other two values to `set`, which types them.
     assert_eq!(
         src.matches(" = Map::<Val, Val>::new(&env);").count(),
-        3,
+        1,
         "{src}"
     );
 }
