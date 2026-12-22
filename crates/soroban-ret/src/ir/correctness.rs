@@ -10410,6 +10410,71 @@ mod tests {
         );
     }
 
+    /// comet `swap_exact_amount_in`: `set(&K, &m.set(a, x).set(b, y))`. Each
+    /// link runs in order, then the map itself is stored.
+    #[test]
+    fn a_stored_mutation_chain_runs_link_by_link() {
+        let inner = m_set(
+            "m",
+            SorobanExpr::Param("a".into()),
+            SorobanExpr::Param("x".into()),
+        );
+        let outer = SorobanExpr::MethodCall {
+            object: Box::new(inner.clone()),
+            method: "set".into(),
+            args: vec![SorobanExpr::Param("b".into()), SorobanExpr::UnknownVal],
+        };
+        let out = materialize_in_place_mutation_values(vec![let_map("m"), store(outer)]);
+        assert_eq!(out.len(), 4, "{out:?}");
+        assert!(
+            matches!(&out[1], SorobanStmt::Expr(e) if *e == inner),
+            "{out:?}"
+        );
+        assert!(
+            matches!(&out[2], SorobanStmt::Expr(e)
+                if *e == m_set("m", SorobanExpr::Param("b".into()), SorobanExpr::UnknownVal)),
+            "{out:?}"
+        );
+        assert!(
+            matches!(&out[3], SorobanStmt::Expr(SorobanExpr::StorageSet { value, .. })
+                if **value == SorobanExpr::NamedLocal("m".into())),
+            "{out:?}"
+        );
+    }
+
+    /// A `panic!()` followed by a write lost its condition: a hole, with the
+    /// write kept. A final `panic!()`, or one followed by no effect, stays.
+    #[test]
+    fn a_trap_followed_by_a_write_is_conditional() {
+        let write = store(SorobanExpr::Param("v".into()));
+        let out = {
+            cov_mark::check!(mid_block_trap_condition_holed);
+            hole_conditions_of_mid_block_traps(vec![
+                SorobanStmt::Expr(SorobanExpr::Panic),
+                write.clone(),
+            ])
+        };
+        assert!(
+            matches!(&out[0], SorobanStmt::If { condition: SorobanExpr::UnknownVal, then_body, else_body }
+                if matches!(then_body.as_slice(), [SorobanStmt::Expr(SorobanExpr::Panic)])
+                    && else_body.is_empty()),
+            "{out:?}"
+        );
+        assert_eq!(out.len(), 2, "{out:?}");
+        for kept in [
+            vec![write.clone(), SorobanStmt::Expr(SorobanExpr::Panic)],
+            vec![
+                SorobanStmt::Expr(SorobanExpr::Panic),
+                SorobanStmt::Expr(SorobanExpr::Param("x".into())),
+            ],
+        ] {
+            assert_eq!(
+                format!("{:?}", hole_conditions_of_mid_block_traps(kept.clone())),
+                format!("{kept:?}")
+            );
+        }
+    }
+
     /// The same call already ran as a statement: the value is the receiver,
     /// with nothing run twice.
     #[test]
