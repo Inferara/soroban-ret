@@ -8619,338 +8619,6 @@ impl<'a> LiftContext<'a> {
                             } else {
                                 false // no constant key index
                             }
-                        } else if let Some(allowance_info) = detect_spend_allowance_wrapper(
-                            self.wasm_module,
-                            self.registry,
-                            *target_idx,
-                        ) {
-                            // Detected a spend_allowance helper.
-                            //
-                            // Args: [from_val, spender_val, amount_lo, amount_hi]
-                            // Emit:
-                            //   let allowance = get(&DataKey::Allowance(AllowanceDataKey { from, spender })).unwrap();
-                            //   if allowance.amount < amount { panic!() }
-                            //   set(&DataKey::Allowance(...), &AllowanceValue { amount: allowance.amount - amount, ... });
-
-                            // Build key struct: AllowanceDataKey { from, spender }
-                            let key_fields: Vec<(String, SorobanExpr)> = allowance_info
-                                .key_field_names
-                                .iter()
-                                .enumerate()
-                                .map(|(i, name)| {
-                                    let val = stack_val_to_expr(
-                                        args.get(i).unwrap_or(&StackVal::Unknown),
-                                        self.params,
-                                        self.registry,
-                                        Some(&self.frame_slots.borrow()),
-                                    );
-                                    (name.clone(), val)
-                                })
-                                .collect();
-
-                            let key_struct = SorobanExpr::StructConstruct {
-                                type_name: allowance_info.key_type_name.clone(),
-                                fields: key_fields,
-                            };
-
-                            let key_expr = SorobanExpr::EnumConstruct {
-                                type_name: allowance_info.union_name,
-                                variant: allowance_info.variant_name,
-                                fields: vec![key_struct],
-                            };
-
-                            // Try to find the original i128 amount parameter by type.
-                            // The argument itself, when its limbs are a whole value or a
-                            // constant (issue #66: comet's `init` mints a constant initial
-                            // supply, which the parameter guess below read as `swap_fee`).
-                            let amount_expr = self.i128_arg(&args, 2).unwrap_or_else(|| {
-                                self.params
-                                    .iter()
-                                    .find(|p| {
-                                        matches!(
-                                            p.type_def,
-                                            ScSpecTypeDef::I128 | ScSpecTypeDef::U128
-                                        )
-                                    })
-                                    .map(|p| SorobanExpr::Param(p.name.clone()))
-                                    .unwrap_or_else(|| {
-                                        // Fallback: use the raw lo arg (3rd arg = index 2)
-                                        stack_val_to_expr(
-                                            args.get(2).unwrap_or(&StackVal::Unknown),
-                                            self.params,
-                                            self.registry,
-                                            Some(&self.frame_slots.borrow()),
-                                        )
-                                    })
-                            });
-
-                            // Emit: let allowance = get(&key).unwrap();
-                            let get_expr = SorobanExpr::StorageGet {
-                                storage_type: allowance_info.storage_type,
-                                key: Box::new(key_expr.clone()),
-                                unwrap: true,
-                                on_missing: None,
-                            };
-                            self.stmts.push(SorobanStmt::Let {
-                                name: "allowance".to_string(),
-                                mutable: false,
-                                value: get_expr,
-                            });
-
-                            // Emit: if allowance.amount < amount { panic!() }
-                            self.stmts.push(SorobanStmt::If {
-                                condition: SorobanExpr::Lt(
-                                    Box::new(SorobanExpr::FieldAccess {
-                                        object: Box::new(SorobanExpr::NamedLocal(
-                                            "allowance".to_string(),
-                                        )),
-                                        field: "amount".to_string(),
-                                    }),
-                                    Box::new(amount_expr.clone()),
-                                ),
-                                then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
-                                else_body: vec![],
-                            });
-
-                            // Build value struct: AllowanceValue { amount: allowance.amount - amount, field2: allowance.field2, ... }
-                            let value_fields: Vec<(String, SorobanExpr)> = allowance_info
-                                .value_field_names
-                                .iter()
-                                .map(|name| {
-                                    let field_val = if name == "amount" {
-                                        // amount: allowance.amount - amount
-                                        SorobanExpr::Sub(
-                                            Box::new(SorobanExpr::FieldAccess {
-                                                object: Box::new(SorobanExpr::NamedLocal(
-                                                    "allowance".to_string(),
-                                                )),
-                                                field: "amount".to_string(),
-                                            }),
-                                            Box::new(amount_expr.clone()),
-                                        )
-                                    } else {
-                                        // Other fields: allowance.<field>
-                                        SorobanExpr::FieldAccess {
-                                            object: Box::new(SorobanExpr::NamedLocal(
-                                                "allowance".to_string(),
-                                            )),
-                                            field: name.clone(),
-                                        }
-                                    };
-                                    (name.clone(), field_val)
-                                })
-                                .collect();
-
-                            let set_expr = SorobanExpr::StorageSet {
-                                storage_type: allowance_info.storage_type,
-                                key: Box::new(key_expr),
-                                value: Box::new(SorobanExpr::StructConstruct {
-                                    type_name: allowance_info.value_type_name,
-                                    fields: value_fields,
-                                }),
-                            };
-
-                            self.stmts.push(SorobanStmt::Expr(set_expr));
-                            self.found_host_calls = true;
-                            true
-                        } else if let Some(write_info) = detect_write_allowance_wrapper(
-                            self.wasm_module,
-                            self.registry,
-                            *target_idx,
-                        ) {
-                            // Detected a write_allowance helper.
-                            //
-                            // Args: [from_val, spender_val, amount_lo, amount_hi, expiration_ledger]
-                            // Emit:
-                            //   let key = DataKey::Allowance(AllowanceDataKey { from, spender });
-                            //   set(&key, &AllowanceValue { amount, expiration_ledger });
-                            //   extend_ttl(&key, expiration_ledger - sequence, expiration_ledger - sequence);
-
-                            // Build key struct
-                            let key_fields: Vec<(String, SorobanExpr)> = write_info
-                                .key_field_names
-                                .iter()
-                                .enumerate()
-                                .map(|(i, name)| {
-                                    let val = stack_val_to_expr(
-                                        args.get(i).unwrap_or(&StackVal::Unknown),
-                                        self.params,
-                                        self.registry,
-                                        Some(&self.frame_slots.borrow()),
-                                    );
-                                    (name.clone(), val)
-                                })
-                                .collect();
-
-                            let key_struct = SorobanExpr::StructConstruct {
-                                type_name: write_info.key_type_name,
-                                fields: key_fields,
-                            };
-
-                            let key_expr = SorobanExpr::EnumConstruct {
-                                type_name: write_info.union_name,
-                                variant: write_info.variant_name,
-                                fields: vec![key_struct],
-                            };
-
-                            // Resolve amount and expiration_ledger params
-                            // The argument itself, when its limbs are a whole value or a
-                            // constant (issue #66: comet's `init` mints a constant initial
-                            // supply, which the parameter guess below read as `swap_fee`).
-                            let amount_expr = self.i128_arg(&args, 2).unwrap_or_else(|| {
-                                self.params
-                                    .iter()
-                                    .find(|p| {
-                                        matches!(
-                                            p.type_def,
-                                            ScSpecTypeDef::I128 | ScSpecTypeDef::U128
-                                        )
-                                    })
-                                    .map(|p| SorobanExpr::Param(p.name.clone()))
-                                    .unwrap_or_else(|| {
-                                        stack_val_to_expr(
-                                            args.get(2).unwrap_or(&StackVal::Unknown),
-                                            self.params,
-                                            self.registry,
-                                            Some(&self.frame_slots.borrow()),
-                                        )
-                                    })
-                            });
-
-                            let exp_ledger_expr = self
-                                .params
-                                .iter()
-                                .find(|p| {
-                                    matches!(p.type_def, ScSpecTypeDef::U32) && p.name != "amount"
-                                })
-                                .map(|p| SorobanExpr::Param(p.name.clone()))
-                                .unwrap_or_else(|| {
-                                    stack_val_to_expr(
-                                        args.get(4).unwrap_or(&StackVal::Unknown),
-                                        self.params,
-                                        self.registry,
-                                        Some(&self.frame_slots.borrow()),
-                                    )
-                                });
-
-                            // Build value struct: AllowanceValue { amount, expiration_ledger }
-                            let value_fields: Vec<(String, SorobanExpr)> = write_info
-                                .value_field_names
-                                .iter()
-                                .map(|name| {
-                                    let field_val = if name == "amount" {
-                                        amount_expr.clone()
-                                    } else if name == "expiration_ledger" {
-                                        exp_ledger_expr.clone()
-                                    } else {
-                                        SorobanExpr::UnknownVal
-                                    };
-                                    (name.clone(), field_val)
-                                })
-                                .collect();
-
-                            // Emit: let key = DataKey::Allowance(...)
-                            self.stmts.push(SorobanStmt::Let {
-                                name: "allowance".to_string(),
-                                mutable: false,
-                                value: key_expr.clone(),
-                            });
-
-                            // Emit: set(&key, &AllowanceValue { amount, expiration_ledger })
-                            let set_expr = SorobanExpr::StorageSet {
-                                storage_type: write_info.storage_type,
-                                key: Box::new(SorobanExpr::NamedLocal("allowance".to_string())),
-                                value: Box::new(SorobanExpr::StructConstruct {
-                                    type_name: write_info.value_type_name,
-                                    fields: value_fields,
-                                }),
-                            };
-                            self.stmts.push(SorobanStmt::Expr(set_expr));
-
-                            // Emit: extend_ttl(&key, expiration_ledger - sequence, ...)
-                            let ttl_diff = SorobanExpr::Sub(
-                                Box::new(exp_ledger_expr),
-                                Box::new(SorobanExpr::LedgerSequence),
-                            );
-                            let extend_expr = SorobanExpr::StorageExtendTtl {
-                                storage_type: write_info.storage_type,
-                                key: Box::new(SorobanExpr::NamedLocal("allowance".to_string())),
-                                threshold: Box::new(ttl_diff.clone()),
-                                extend_to: Box::new(ttl_diff),
-                            };
-                            self.stmts.push(SorobanStmt::Expr(extend_expr));
-
-                            self.found_host_calls = true;
-                            true
-                        } else if let Some(balance_info) = detect_balance_helper_wrapper(
-                            self.wasm_module,
-                            self.registry,
-                            *target_idx,
-                        ) {
-                            // Detected a receive_balance or spend_balance helper.
-                            //
-                            // Args: [addr_val, amount_lo, amount_hi]
-                            // Emit: StorageSet { key: DataKey::Balance(addr), value: get ± amount }
-                            let addr_expr = stack_val_to_expr(
-                                args.first().unwrap_or(&StackVal::Unknown),
-                                self.params,
-                                self.registry,
-                                Some(&self.frame_slots.borrow()),
-                            );
-
-                            // Try to find the original i128 amount parameter by type.
-                            // The argument itself, when its limbs are a whole value or a
-                            // constant (issue #66: comet's `init` mints a constant initial
-                            // supply, which the parameter guess below read as `swap_fee`).
-                            let amount_expr = self.i128_arg(&args, 1).unwrap_or_else(|| {
-                                self.params
-                                    .iter()
-                                    .find(|p| {
-                                        matches!(
-                                            p.type_def,
-                                            ScSpecTypeDef::I128 | ScSpecTypeDef::U128
-                                        )
-                                    })
-                                    .map(|p| SorobanExpr::Param(p.name.clone()))
-                                    .unwrap_or_else(|| {
-                                        // Fallback: use the raw lo arg
-                                        stack_val_to_expr(
-                                            args.get(1).unwrap_or(&StackVal::Unknown),
-                                            self.params,
-                                            self.registry,
-                                            Some(&self.frame_slots.borrow()),
-                                        )
-                                    })
-                            });
-
-                            let key_expr = SorobanExpr::EnumConstruct {
-                                type_name: balance_info.union_name,
-                                variant: balance_info.variant_name,
-                                fields: vec![addr_expr.clone()],
-                            };
-
-                            let get_expr = SorobanExpr::StorageGet {
-                                storage_type: balance_info.storage_type,
-                                key: Box::new(key_expr.clone()),
-                                unwrap: true,
-                                on_missing: None,
-                            };
-
-                            let new_balance = if balance_info.is_receive {
-                                SorobanExpr::Add(Box::new(get_expr), Box::new(amount_expr))
-                            } else {
-                                SorobanExpr::Sub(Box::new(get_expr), Box::new(amount_expr))
-                            };
-
-                            let set_expr = SorobanExpr::StorageSet {
-                                storage_type: balance_info.storage_type,
-                                key: Box::new(key_expr),
-                                value: Box::new(new_balance),
-                            };
-
-                            self.stmts.push(SorobanStmt::Expr(set_expr));
-                            self.found_host_calls = true;
-                            true
                         } else if let Some(handled) =
                             self.try_fold_enum_reencode(*target_idx, &args, num_results)
                         {
@@ -10669,26 +10337,6 @@ impl<'a> LiftContext<'a> {
             SorobanExpr::UnknownVal
         };
         self.stmts.push(SorobanStmt::Return(Some(value)));
-    }
-
-    /// Lift a structured tree of WASM blocks into Soroban IR.
-    /// An exact `if` arm (issue #74) that ends in the function's `return`
-    /// leaves its result on the arm's stack, which the join discards — at
-    /// depth 0 a `return` emits no statement and the function's result is
-    /// read off the final stack. Make that arm's result an explicit
-    /// `return <value>`.
-    /// The `i128` whose `(lo, hi)` limbs are `args[lo]` and `args[lo + 1]`,
-    /// when they are exactly a constant or one whole value
-    /// ([`exact_i128_pair`]).
-    fn i128_arg(&self, args: &[StackVal], lo: usize) -> Option<SorobanExpr> {
-        let v = exact_i128_pair(args.get(lo)?, args.get(lo + 1)?)?;
-        let e = stack_val_to_expr(
-            &v,
-            self.params,
-            self.registry,
-            Some(&self.frame_slots.borrow()),
-        );
-        (!matches!(e, SorobanExpr::UnknownVal)).then_some(e)
     }
 
     fn make_arm_return_explicit(
@@ -19015,7 +18663,14 @@ fn lift_inline_call_in(
         }
     }
 
-    if !ctx.found_host_calls {
+    // A helper that returns nothing and can trap (issue #66: comet's
+    // `check_nonnegative_amount`, `if amount < 0 { panic!() }`) is its
+    // guard: dropped, the caller runs on where the original trapped.
+    let traps_for_nothing = func_type.results.is_empty() && only_trap_guards(&ctx.stmts);
+    if traps_for_nothing && !ctx.found_host_calls {
+        cov_mark::hit!(host_call_free_trap_guard_kept);
+    }
+    if !ctx.found_host_calls && !traps_for_nothing {
         // No host calls — not worth inlining as statements, but return
         // memory stores so parent contexts can use them for struct construction.
         // Also return the computed result: Val-encoding wrappers with constant args
@@ -19168,6 +18823,10 @@ fn lift_inline_call_in(
                 s,
                 SorobanStmt::Expr(_) | SorobanStmt::Let { .. } | SorobanStmt::Assign { .. }
             ) || stmt_is_panic_guard(s) && matches!(s, SorobanStmt::If { .. })
+                // An `if` that cannot leave the helper's path (comet's
+                // `mint_shares` reads its total in `if has(k) { get; extend }`
+                // before its checked add; issue #66).
+                || matches!(s, SorobanStmt::If { .. }) && !stmt_can_exit(s)
         })
     {
         cov_mark::hit!(inline_guarded_return_before_trap_inverted);
@@ -19205,6 +18864,23 @@ fn lift_inline_call_in(
     {
         cov_mark::hit!(inline_return_before_trap_extracted);
         ctx.stmts.truncate(ret + 1);
+    }
+    // A helper that returns nothing (its value written through an out
+    // pointer) ends at its last `return`, with only traps after it: that
+    // `return` ends the helper, not the caller. Left in place, it ended the
+    // caller there (issue #66: comet's `read_balance`, `if has(k) { .. }
+    // *out = v; return`, cut `mint_shares` short, and `join_pool` ended in
+    // `panic!()`).
+    if func_type.results.is_empty()
+        && inline_depth > 1
+        && let Some(ret) = ctx
+            .stmts
+            .iter()
+            .rposition(|s| !matches!(s, SorobanStmt::Expr(SorobanExpr::Panic)))
+        && matches!(ctx.stmts[ret], SorobanStmt::Return(None))
+    {
+        cov_mark::hit!(inline_bare_return_before_trap_dropped);
+        ctx.stmts.truncate(ret);
     }
 
     // Extract return value from final Return statement, or from stack top
@@ -28268,6 +27944,56 @@ pub(crate) fn is_unreachable_only_function(module: &WasmModule, func_idx: u32) -
 ///
 /// Trap calls deeper than depth 1 are inside the function body (e.g., `panic!()`
 /// inside an if-branch compiled via br_table) and should not trigger this flag.
+/// Can `s` leave the path it is on: a `return`, `break` or `continue`
+/// anywhere in it?
+fn stmt_can_exit(s: &SorobanStmt) -> bool {
+    match s {
+        SorobanStmt::Return(_) | SorobanStmt::Break | SorobanStmt::Continue => true,
+        SorobanStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => then_body.iter().chain(else_body).any(stmt_can_exit),
+        SorobanStmt::Match { arms, .. } => arms.iter().flat_map(|a| &a.body).any(stmt_can_exit),
+        SorobanStmt::Loop { body } | SorobanStmt::Block(body) | SorobanStmt::For { body, .. } => {
+            body.iter().any(stmt_can_exit)
+        }
+        _ => false,
+    }
+}
+
+/// Are `stmts` only trap guards on known conditions: `if c { panic!() }`,
+/// ending perhaps in `if c { return } panic!()`? Nothing else runs, so the
+/// guards are all the helper does.
+fn only_trap_guards(stmts: &[SorobanStmt]) -> bool {
+    let known = |c: &SorobanExpr| !expr_contains_unknown(c);
+    let is_guard = |s: &SorobanStmt| {
+        matches!(s, SorobanStmt::If { condition, then_body, else_body }
+            if known(condition)
+                && else_body.is_empty()
+                && matches!(then_body.as_slice(), [SorobanStmt::Expr(SorobanExpr::Panic)]))
+    };
+    let body = match stmts {
+        [
+            rest @ ..,
+            SorobanStmt::If {
+                condition,
+                then_body,
+                else_body,
+            },
+            SorobanStmt::Expr(SorobanExpr::Panic),
+        ] if known(condition)
+            && else_body.is_empty()
+            && matches!(then_body.as_slice(), [SorobanStmt::Return(None)]) =>
+        {
+            rest
+        }
+        _ if stmts.is_empty() => return false,
+        all => all,
+    };
+    body.iter().all(is_guard)
+}
+
 fn wrapper_has_panic_call(module: &WasmModule, func_idx: u32) -> bool {
     use crate::wasm::ir::WasmInstr;
     if let Some(func) = module.get_function(func_idx) {
@@ -30726,445 +30452,6 @@ fn find_type_by_field_names(
         return Some((*m).clone());
     }
     matches.first().map(|n| (*n).clone())
-}
-
-/// Info returned by `detect_balance_helper_wrapper`.
-struct BalanceHelperInfo {
-    /// `true` = receive_balance (add), `false` = spend_balance (subtract).
-    is_receive: bool,
-    /// Storage type (normally Persistent for balance storage).
-    storage_type: StorageType,
-    /// Union type name (e.g., "DataKey").
-    union_name: String,
-    /// Variant name (e.g., "Balance").
-    variant_name: String,
-}
-
-/// Detect a `receive_balance` or `spend_balance` helper function.
-///
-/// These are the Soroban token SDK's balance update helpers that:
-/// 1. Read the current balance from persistent storage (via sub-function)
-/// 2. Add (receive) or subtract (spend) the amount
-/// 3. Write the updated balance back (via sub-function)
-///
-/// Pattern: `(i64, i64, i64) -> void` where param 0 = address,
-/// params 1-2 = amount (i128 split into lo/hi i64).
-///
-/// Detection criteria:
-/// - 3 i64 params, void return
-/// - Body < 100 instructions
-/// - Call chain reaches both read (has/get_contract_data) and write (put_contract_data)
-/// - Body contains i64.add (receive) or i64.sub (spend) instructions
-/// - Registry contains a union with a "Balance" variant
-fn detect_balance_helper_wrapper(
-    module: &WasmModule,
-    registry: &TypeRegistry,
-    func_idx: u32,
-) -> Option<BalanceHelperInfo> {
-    use crate::wasm::ir::{WasmInstr, WasmType};
-
-    let func = module.get_function(func_idx)?;
-    let func_type = module.get_func_type(func_idx)?;
-
-    // Must be (i64, i64, i64) -> void
-    if func_type.params.len() != 3
-        || !func_type.params.iter().all(|p| *p == WasmType::I64)
-        || !func_type.results.is_empty()
-    {
-        return None;
-    }
-
-    // Body must be moderate size
-    if func.body.len() > 100 {
-        return None;
-    }
-
-    // Check for i64.add and/or i64.sub instructions in the body
-    let mut has_add = false;
-    let mut has_sub = false;
-    let mut internal_calls: Vec<u32> = Vec::new();
-
-    for instr in &func.body {
-        match instr {
-            WasmInstr::I64Add => has_add = true,
-            WasmInstr::I64Sub => has_sub = true,
-            WasmInstr::Call(target) if module.imports.get_by_index(*target).is_none() => {
-                internal_calls.push(*target);
-            }
-            _ => {}
-        }
-    }
-
-    // Must have arithmetic (at least one of add or sub)
-    if !has_add && !has_sub {
-        return None;
-    }
-
-    // The call chain must reach both read and write storage operations.
-    // Check up to 2 levels deep (balance_helper -> read_balance -> host calls).
-    let mut found_read = false;
-    let mut found_write = false;
-
-    for &callee in &internal_calls {
-        if function_calls_host_in_chain(module, callee, HostModule::Ledger, "has_contract_data", 2)
-            || function_calls_host_in_chain(
-                module,
-                callee,
-                HostModule::Ledger,
-                "get_contract_data",
-                2,
-            )
-        {
-            found_read = true;
-        }
-        if function_calls_host_in_chain(module, callee, HostModule::Ledger, "put_contract_data", 2)
-        {
-            found_write = true;
-        }
-    }
-
-    if !found_read || !found_write {
-        return None;
-    }
-
-    // Registry must have a union with a "Balance" variant
-    let (union_name, has_data) = registry.find_union_variant("Balance")?;
-    if !has_data {
-        // Balance variant must carry data (the address)
-        return None;
-    }
-
-    // Detect storage type from the call chain
-    let storage_type = internal_calls
-        .iter()
-        .find_map(|&callee| detect_storage_type_in_chain(module, callee, 2))
-        .unwrap_or(StorageType::Persistent);
-
-    // Distinguish receive (add only or add dominant) vs spend (sub only or sub dominant)
-    let is_receive = has_add && !has_sub;
-
-    cov_mark::hit!(detect_balance_helper_wrapper_hit);
-    Some(BalanceHelperInfo {
-        is_receive,
-        storage_type,
-        union_name,
-        variant_name: "Balance".to_string(),
-    })
-}
-
-/// Info returned by `detect_spend_allowance_wrapper`.
-struct SpendAllowanceInfo {
-    /// Storage type (normally Temporary for allowance storage).
-    storage_type: StorageType,
-    /// Union type name (e.g., "DataKey").
-    union_name: String,
-    /// Variant name (e.g., "Allowance").
-    variant_name: String,
-    /// Key struct type name (e.g., "AllowanceDataKey").
-    key_type_name: String,
-    /// Key struct field names (e.g., ["from", "spender"]).
-    key_field_names: Vec<String>,
-    /// Value struct type name (e.g., "AllowanceValue").
-    value_type_name: String,
-    /// Value struct field names (e.g., ["amount", "expiration_ledger"]).
-    value_field_names: Vec<String>,
-}
-
-/// Detect a `spend_allowance` helper function.
-///
-/// These are the Soroban token SDK's allowance spending helpers that:
-/// 1. Read the current allowance from temporary storage (via sub-function)
-/// 2. Check if allowance.amount >= amount (panic if insufficient)
-/// 3. Write back the allowance with decremented amount (via sub-function)
-///
-/// Pattern: `(i64, i64, i64, i64) -> void` where params 0-1 = from/spender addresses,
-/// params 2-3 = amount (i128 split into lo/hi i64).
-///
-/// Detection criteria:
-/// - 4 i64 params, void return
-/// - Body < 150 instructions
-/// - Call chain reaches both read (has/get_contract_data) and write (put_contract_data)
-/// - Body contains i64.sub AND comparison (I64LtS, I64GtS, etc.)
-/// - Registry contains a union with an "Allowance" variant
-/// - Value struct found by name heuristic (variant_name + "Value")
-fn detect_spend_allowance_wrapper(
-    module: &WasmModule,
-    registry: &TypeRegistry,
-    func_idx: u32,
-) -> Option<SpendAllowanceInfo> {
-    use crate::wasm::ir::{WasmInstr, WasmType};
-
-    let func = module.get_function(func_idx)?;
-    let func_type = module.get_func_type(func_idx)?;
-
-    // Must be (i64, i64, i64, i64) -> void
-    if func_type.params.len() != 4
-        || !func_type.params.iter().all(|p| *p == WasmType::I64)
-        || !func_type.results.is_empty()
-    {
-        return None;
-    }
-
-    // Body must be moderate size
-    if func.body.len() > 150 {
-        return None;
-    }
-
-    // Check for i64.sub AND comparison instructions in the body
-    let mut has_sub = false;
-    let mut has_compare = false;
-    let mut internal_calls: Vec<u32> = Vec::new();
-
-    for instr in &func.body {
-        match instr {
-            WasmInstr::I64Sub => has_sub = true,
-            WasmInstr::I64LtS | WasmInstr::I64LtU | WasmInstr::I64GtS => {
-                has_compare = true;
-            }
-            WasmInstr::Call(target) if module.imports.get_by_index(*target).is_none() => {
-                internal_calls.push(*target);
-            }
-            _ => {}
-        }
-    }
-
-    // Must have BOTH subtraction AND comparison (distinguishes from balance helper)
-    if !has_sub || !has_compare {
-        return None;
-    }
-
-    // The call chain must reach both read and write storage operations.
-    // Check up to 3 levels deep (spend_allowance -> read_allowance -> host calls).
-    let mut found_read = false;
-    let mut found_write = false;
-
-    for &callee in &internal_calls {
-        if function_calls_host_in_chain(module, callee, HostModule::Ledger, "has_contract_data", 3)
-            || function_calls_host_in_chain(
-                module,
-                callee,
-                HostModule::Ledger,
-                "get_contract_data",
-                3,
-            )
-        {
-            found_read = true;
-        }
-        if function_calls_host_in_chain(module, callee, HostModule::Ledger, "put_contract_data", 3)
-        {
-            found_write = true;
-        }
-    }
-
-    if !found_read || !found_write {
-        return None;
-    }
-
-    // Registry must have a union with an "Allowance" variant
-    let (union_name, has_data) = registry.find_union_variant("Allowance")?;
-    if !has_data {
-        // Allowance variant must carry data (the AllowanceDataKey)
-        return None;
-    }
-
-    // Get the key struct type from the variant's data type
-    let key_type_def = registry.find_variant_data_type(&union_name, "Allowance")?;
-    let key_type_name = registry.resolve_type_name(&key_type_def)?;
-    let key_struct = registry.get_struct(&key_type_name)?;
-    let key_field_names: Vec<String> = key_struct
-        .fields
-        .iter()
-        .filter_map(|f| f.name.to_utf8_string().ok())
-        .collect();
-    if key_field_names.len() < 2 {
-        return None; // Key struct must have at least 2 fields (from, spender)
-    }
-
-    // Find the value struct by name heuristic: variant_name + "Value"
-    let value_type_name = format!("{}Value", "Allowance");
-    let value_struct = registry.get_struct(&value_type_name)?;
-    let value_field_names: Vec<String> = value_struct
-        .fields
-        .iter()
-        .filter_map(|f| f.name.to_utf8_string().ok())
-        .collect();
-    if !value_field_names.contains(&"amount".to_string()) {
-        return None; // Value struct must have an "amount" field
-    }
-
-    // Detect storage type from the call chain
-    let storage_type = internal_calls
-        .iter()
-        .find_map(|&callee| detect_storage_type_in_chain(module, callee, 3))
-        .unwrap_or(StorageType::Temporary);
-
-    cov_mark::hit!(detect_spend_allowance_wrapper_hit);
-    Some(SpendAllowanceInfo {
-        storage_type,
-        union_name,
-        variant_name: "Allowance".to_string(),
-        key_type_name,
-        key_field_names,
-        value_type_name,
-        value_field_names,
-    })
-}
-
-/// Detect a `write_allowance` helper function.
-///
-/// These are the Soroban token SDK's allowance write helpers that:
-/// 1. Optionally validate expiration_ledger >= ledger.sequence() (if amount > 0)
-/// 2. Write AllowanceValue { amount, expiration_ledger } to temporary storage
-/// 3. Optionally extend TTL (if amount > 0)
-///
-/// Pattern: `(i64, i64, i64, i64, i32) -> void` where params 0-1 = from/spender,
-/// params 2-3 = amount (i128 lo/hi), param 4 = expiration_ledger (u32 as i32).
-///
-/// Key distinction from spend_allowance (4 params):
-/// - 5 params (extra expiration_ledger)
-/// - Does NOT read from storage (no get_contract_data) — write only
-/// - Has extend_ttl in call chain
-/// - No i64.sub instruction
-fn detect_write_allowance_wrapper(
-    module: &WasmModule,
-    registry: &TypeRegistry,
-    func_idx: u32,
-) -> Option<SpendAllowanceInfo> {
-    use crate::wasm::imports::HostModule;
-    use crate::wasm::ir::{WasmInstr, WasmType};
-
-    let func = module.get_function(func_idx)?;
-    let func_type = module.get_func_type(func_idx)?;
-
-    // Must be 5 params (4 i64 + 1 i32) with void return.
-    // The 5th param (expiration_ledger) is u32, compiled as i32.
-    if func_type.params.len() != 5 || !func_type.results.is_empty() {
-        return None;
-    }
-    // First 4 params must be i64 (from, spender, amount_lo, amount_hi)
-    if !func_type.params[..4].iter().all(|p| *p == WasmType::I64) {
-        return None;
-    }
-    // 5th param must be i32 (expiration_ledger as u32)
-    if func_type.params[4] != WasmType::I32 {
-        return None;
-    }
-
-    // Body must be moderate size
-    if func.body.len() > 200 {
-        return None;
-    }
-
-    // Check for key instructions.
-    // write_allowance must NOT have i64.sub (that's spend_allowance).
-    let mut has_sub = false;
-    let mut internal_calls: Vec<u32> = Vec::new();
-    // Also check for DIRECT host calls (write_allowance may call put_contract_data directly)
-    let mut found_write = false;
-    let mut found_extend_ttl = false;
-
-    for instr in &func.body {
-        match instr {
-            WasmInstr::I64Sub => has_sub = true,
-            WasmInstr::Call(target) => {
-                if let Some(host_fn) = module.imports.get_by_index(*target) {
-                    // Direct host call — check for storage operations
-                    if host_fn.module == HostModule::Ledger {
-                        if host_fn.name == "put_contract_data" {
-                            found_write = true;
-                        }
-                        if host_fn.name == "extend_contract_data_ttl" {
-                            found_extend_ttl = true;
-                        }
-                    }
-                } else {
-                    internal_calls.push(*target);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // Must NOT have subtraction (distinguishes from spend_allowance)
-    if has_sub {
-        return None;
-    }
-
-    // Call chain must reach write (put_contract_data) AND extend_ttl.
-    // Check both direct host calls (found above) and call chain through internal functions.
-    for &callee in &internal_calls {
-        if !found_write
-            && function_calls_host_in_chain(
-                module,
-                callee,
-                HostModule::Ledger,
-                "put_contract_data",
-                2,
-            )
-        {
-            found_write = true;
-        }
-        if !found_extend_ttl
-            && function_calls_host_in_chain(
-                module,
-                callee,
-                HostModule::Ledger,
-                "extend_contract_data_ttl",
-                2,
-            )
-        {
-            found_extend_ttl = true;
-        }
-    }
-
-    if !found_write || !found_extend_ttl {
-        return None;
-    }
-
-    // Registry must have a union with an "Allowance" variant
-    let (union_name, has_data) = registry.find_union_variant("Allowance")?;
-    if !has_data {
-        return None;
-    }
-
-    // Get key struct type from the variant
-    let key_type_def = registry.find_variant_data_type(&union_name, "Allowance")?;
-    let key_type_name = registry.resolve_type_name(&key_type_def)?;
-    let key_struct = registry.get_struct(&key_type_name)?;
-    let key_field_names: Vec<String> = key_struct
-        .fields
-        .iter()
-        .filter_map(|f| f.name.to_utf8_string().ok())
-        .collect();
-    if key_field_names.len() < 2 {
-        return None;
-    }
-
-    // Find the value struct (AllowanceValue)
-    let value_type_name = format!("{}Value", "Allowance");
-    let value_struct = registry.get_struct(&value_type_name)?;
-    let value_field_names: Vec<String> = value_struct
-        .fields
-        .iter()
-        .filter_map(|f| f.name.to_utf8_string().ok())
-        .collect();
-
-    // Detect storage type
-    let storage_type = internal_calls
-        .iter()
-        .find_map(|&callee| detect_storage_type_in_chain(module, callee, 2))
-        .unwrap_or(StorageType::Temporary);
-
-    cov_mark::hit!(detect_write_allowance_wrapper_hit);
-    Some(SpendAllowanceInfo {
-        storage_type,
-        union_name,
-        variant_name: "Allowance".to_string(),
-        key_type_name,
-        key_field_names,
-        value_type_name,
-        value_field_names,
-    })
 }
 
 /// Check if a function's call chain (up to `depth` levels) reaches a specific
@@ -44022,6 +43309,37 @@ mod tests {
         // not absurdly large (which would risk recursion blowup).
         const _: () = assert!(MAX_INLINE_CALL_DEPTH >= 1);
         const _: () = assert!(MAX_INLINE_CALL_DEPTH <= 32);
+    }
+
+    /// A helper whose statements are only trap guards on known conditions
+    /// is kept as its guards; one that does anything else, or guards on an
+    /// unknown condition, is not.
+    #[test]
+    fn only_trap_guards_recognises_guard_helpers() {
+        let neg = SorobanExpr::Lt(
+            Box::new(SorobanExpr::Param("amount".into())),
+            Box::new(SorobanExpr::I64Literal(0)),
+        );
+        let guard = |c: SorobanExpr, body: SorobanStmt| SorobanStmt::If {
+            condition: c,
+            then_body: vec![body],
+            else_body: vec![],
+        };
+        let panic = || SorobanStmt::Expr(SorobanExpr::Panic);
+        assert!(only_trap_guards(&[guard(neg.clone(), panic())]));
+        assert!(only_trap_guards(&[
+            guard(neg.clone(), SorobanStmt::Return(None)),
+            panic(),
+        ]));
+        assert!(!only_trap_guards(&[]));
+        assert!(!only_trap_guards(&[guard(
+            SorobanExpr::UnknownVal,
+            panic()
+        )]));
+        assert!(!only_trap_guards(&[
+            guard(neg, panic()),
+            SorobanStmt::Expr(SorobanExpr::Param("x".into())),
+        ]));
     }
 
     #[test]

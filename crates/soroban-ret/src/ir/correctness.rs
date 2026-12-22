@@ -905,7 +905,7 @@ fn visit_map_uses(e: &SorobanExpr, uses: &mut MapUses) {
     for_each_subexpr(e, &mut |x| visit_map_uses(x, uses));
 }
 
-fn annotate_bound_map_gets(
+pub(crate) fn annotate_bound_map_gets(
     stmts: Vec<SorobanStmt>,
     binds: &HashMap<String, usize>,
     map_for: &dyn Fn(&str, &SorobanExpr) -> Option<String>,
@@ -1013,7 +1013,7 @@ fn collect_field_reads(
 
 /// How many times each name is bound (`let`, a match pattern, a `for`
 /// variable) or assigned in `stmts`.
-fn count_bindings(stmts: &[SorobanStmt], out: &mut HashMap<String, usize>) {
+pub(crate) fn count_bindings(stmts: &[SorobanStmt], out: &mut HashMap<String, usize>) {
     for stmt in stmts {
         match stmt {
             SorobanStmt::Let { name, .. } => *out.entry(name.clone()).or_default() += 1,

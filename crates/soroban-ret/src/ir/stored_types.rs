@@ -454,12 +454,30 @@ fn read_value_type(e: &SorobanExpr) -> Option<String> {
     }
 }
 
+/// The value type `V` of `Map<K, V>`, at the top level of the type.
+fn map_value_type(ty: &str) -> Option<&str> {
+    let inner = ty.strip_prefix("Map<")?.strip_suffix('>')?;
+    let mut depth = 0;
+    for (i, c) in inner.char_indices() {
+        match c {
+            '<' | '(' => depth += 1,
+            '>' | ')' => depth -= 1,
+            ',' if depth == 0 => return Some(inner[i + 1..].trim()),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// What kind of collection the contract's typed reads say each key holds:
 /// a read typed `Vec<..>` somewhere makes the key a vector, `Map<..>` a map.
 /// Collected after every function's reads are typed.
 #[derive(Default)]
 pub struct CollectionKinds {
     kinds: BTreeMap<(u8, KeyShape), BTreeSet<&'static str>>,
+    /// The value types the contract's typed reads give a map's elements
+    /// (`Map<_, Record>`), `Val` aside.
+    elements: BTreeMap<(u8, KeyShape), BTreeSet<String>>,
 }
 
 impl CollectionKinds {
@@ -480,6 +498,15 @@ impl CollectionKinds {
                 let Some(shape) = key_shape(key, &lets) else {
                     return;
                 };
+                if let Some(elem) = map_value_type(target_type)
+                    && elem != "Val"
+                    && elem != "_"
+                {
+                    out.elements
+                        .entry((kind_index(*storage_type), shape.clone()))
+                        .or_default()
+                        .insert(elem.to_string());
+                }
                 let kind = if target_type.starts_with("Vec<") {
                     "Vec"
                 } else if target_type.starts_with("Map<") {
@@ -496,6 +523,104 @@ impl CollectionKinds {
             });
         }
         out
+    }
+
+    /// A function that returns an element of a stored map whose elements
+    /// the contract's reads prove are another type returns a value it never
+    /// had (issue #66): comet's `get_spot_price_sans_fee() -> i128` returned
+    /// `records.get(token_out).unwrap()`, a `Record`, where the bytecode
+    /// computes the price from two records' fields, which the lift lost.
+    /// The element read stays as a statement (it traps when the token is
+    /// missing) and the value becomes `todo!()`.
+    pub fn hole_map_elements_returned_as_another_type(
+        &self,
+        stmts: Vec<SorobanStmt>,
+        return_type: Option<&ScSpecTypeDef>,
+    ) -> Vec<SorobanStmt> {
+        let want = match return_type {
+            Some(ScSpecTypeDef::Result(r)) => crate::pipeline::spec_type_to_string(&r.ok_type),
+            Some(t) => crate::pipeline::spec_type_to_string(t),
+            None => None,
+        };
+        let Some(want) = want.filter(|w| is_concrete(w)) else {
+            return stmts;
+        };
+        if self.elements.is_empty() {
+            return stmts;
+        }
+        let lets = single_lets(&stmts);
+        // The maps whose element was holed, and their proven element type:
+        // the read binding them takes it, as the contract's other reads do
+        // (the returned element was the only use that could type it).
+        let holed = std::cell::RefCell::new(HashMap::<String, String>::new());
+        let wrong = |e: &SorobanExpr| {
+            let Some((map, have)) = self.map_element_type(e, &lets) else {
+                return false;
+            };
+            if have == want {
+                return false;
+            }
+            cov_mark::hit!(map_element_returned_as_another_type_holed);
+            holed.borrow_mut().insert(map, have.to_string());
+            true
+        };
+        let stmts = hole_in_stmts(stmts, &wrong, true);
+        let holed = holed.into_inner();
+        if holed.is_empty() {
+            return stmts;
+        }
+        let mut binds = HashMap::new();
+        crate::ir::correctness::count_bindings(&stmts, &mut binds);
+        crate::ir::correctness::annotate_bound_map_gets(stmts, &binds, &|name, _| {
+            holed.get(name).map(|elem| format!("Map<_, {elem}>"))
+        })
+    }
+
+    /// The proven type of `m.get(k).unwrap()` for a map `m` bound to a
+    /// storage read.
+    fn map_element_type(
+        &self,
+        e: &SorobanExpr,
+        lets: &HashMap<String, SorobanExpr>,
+    ) -> Option<(String, &str)> {
+        let SorobanExpr::MethodCall {
+            object,
+            method,
+            args,
+        } = e
+        else {
+            return None;
+        };
+        if method != "unwrap" || !args.is_empty() {
+            return None;
+        }
+        let SorobanExpr::MethodCall { object, method, .. } = object.as_ref() else {
+            return None;
+        };
+        if method != "get" {
+            return None;
+        }
+        let map = var_name(object)?;
+        let mut read = lets.get(&map)?;
+        if let SorobanExpr::CastAs { value, .. } = read {
+            read = value;
+        }
+        let SorobanExpr::StorageGet {
+            storage_type,
+            key,
+            unwrap: true,
+            on_missing: None,
+        } = read
+        else {
+            return None;
+        };
+        let elems = self
+            .elements
+            .get(&(kind_index(*storage_type), key_shape(key, lets)?))?;
+        if elems.len() != 1 {
+            return None;
+        }
+        elems.iter().next().map(|t| (map, t.as_str()))
     }
 
     /// The collection type a read of `key` used only for its length is.
@@ -584,7 +709,7 @@ pub fn hole_reads_returned_as_another_type(
     let Some(want) = want.filter(|w| is_concrete(w)) else {
         return stmts;
     };
-    hole_in_stmts(stmts, &want, true)
+    hole_in_stmts(stmts, &|e| mismatched(e, &want), true)
 }
 
 fn mismatched(e: &SorobanExpr, want: &str) -> bool {
@@ -612,18 +737,22 @@ fn is_bare_option_read(e: &SorobanExpr) -> bool {
     )
 }
 
-fn hole_in_stmts(stmts: Vec<SorobanStmt>, want: &str, is_tail: bool) -> Vec<SorobanStmt> {
+fn hole_in_stmts(
+    stmts: Vec<SorobanStmt>,
+    wrong: &dyn Fn(&SorobanExpr) -> bool,
+    is_tail: bool,
+) -> Vec<SorobanStmt> {
     let last = stmts.len().saturating_sub(1);
     let mut out = Vec::with_capacity(stmts.len());
     for (i, stmt) in stmts.into_iter().enumerate() {
         let tail = is_tail && i == last;
         match stmt {
-            SorobanStmt::Return(Some(e)) if mismatched(&e, want) => {
+            SorobanStmt::Return(Some(e)) if wrong(&e) => {
                 cov_mark::hit!(read_returned_as_another_type_holed);
                 out.push(SorobanStmt::Expr(e));
                 out.push(SorobanStmt::Return(Some(SorobanExpr::UnknownVal)));
             }
-            SorobanStmt::Expr(e) if tail && mismatched(&e, want) => {
+            SorobanStmt::Expr(e) if tail && wrong(&e) => {
                 cov_mark::hit!(read_returned_as_another_type_holed);
                 out.push(SorobanStmt::Expr(e));
                 out.push(SorobanStmt::Expr(SorobanExpr::UnknownVal));
@@ -634,8 +763,8 @@ fn hole_in_stmts(stmts: Vec<SorobanStmt>, want: &str, is_tail: bool) -> Vec<Soro
                 else_body,
             } => out.push(SorobanStmt::If {
                 condition,
-                then_body: hole_in_stmts(then_body, want, tail),
-                else_body: hole_in_stmts(else_body, want, tail),
+                then_body: hole_in_stmts(then_body, wrong, tail),
+                else_body: hole_in_stmts(else_body, wrong, tail),
             }),
             SorobanStmt::Match { scrutinee, arms } => out.push(SorobanStmt::Match {
                 scrutinee,
@@ -643,15 +772,15 @@ fn hole_in_stmts(stmts: Vec<SorobanStmt>, want: &str, is_tail: bool) -> Vec<Soro
                     .into_iter()
                     .map(|a| super::soroban_ir::MatchArm {
                         pattern: a.pattern,
-                        body: hole_in_stmts(a.body, want, tail),
+                        body: hole_in_stmts(a.body, wrong, tail),
                     })
                     .collect(),
             }),
             SorobanStmt::Block(body) => {
-                out.push(SorobanStmt::Block(hole_in_stmts(body, want, tail)))
+                out.push(SorobanStmt::Block(hole_in_stmts(body, wrong, tail)))
             }
             SorobanStmt::Loop { body } => out.push(SorobanStmt::Loop {
-                body: hole_in_stmts(body, want, false),
+                body: hole_in_stmts(body, wrong, false),
             }),
             SorobanStmt::For {
                 var,
@@ -664,7 +793,7 @@ fn hole_in_stmts(stmts: Vec<SorobanStmt>, want: &str, is_tail: bool) -> Vec<Soro
                 start,
                 end,
                 step,
-                body: hole_in_stmts(body, want, false),
+                body: hole_in_stmts(body, wrong, false),
             }),
             other => out.push(other),
         }
@@ -1585,6 +1714,63 @@ mod tests {
             format!("{:?}", none.type_length_reads(len.clone())),
             format!("{len:?}")
         );
+    }
+
+    /// A returned element of a map the contract's reads prove holds
+    /// another type is a hole, and the map's read takes that type.
+    #[test]
+    fn a_map_element_returned_as_another_type_is_a_hole() {
+        let read = || SorobanExpr::StorageGet {
+            storage_type: StorageType::Persistent,
+            key: Box::new(SorobanExpr::StringLiteral("records".into())),
+            unwrap: true,
+            on_missing: None,
+        };
+        let typed = vec![SorobanStmt::Expr(SorobanExpr::CastAs {
+            value: Box::new(read()),
+            target_type: "Map<_, Record>".into(),
+        })];
+        let kinds = CollectionKinds::collect([typed.as_slice()]);
+        let body = vec![
+            SorobanStmt::Let {
+                name: "records".into(),
+                mutable: false,
+                value: read(),
+            },
+            SorobanStmt::Expr(SorobanExpr::MethodCall {
+                object: Box::new(SorobanExpr::MethodCall {
+                    object: Box::new(SorobanExpr::NamedLocal("records".into())),
+                    method: "get".into(),
+                    args: vec![SorobanExpr::Param("token".into())],
+                }),
+                method: "unwrap".into(),
+                args: vec![],
+            }),
+        ];
+        let out = {
+            cov_mark::check!(map_element_returned_as_another_type_holed);
+            kinds.hole_map_elements_returned_as_another_type(
+                body.clone(),
+                Some(&ScSpecTypeDef::I128),
+            )
+        };
+        assert!(
+            matches!(out.last(), Some(SorobanStmt::Expr(SorobanExpr::UnknownVal))),
+            "{out:?}"
+        );
+        assert!(
+            matches!(&out[0], SorobanStmt::Let { value: SorobanExpr::CastAs { target_type, .. }, .. }
+                if target_type == "Map<_, Record>"),
+            "{out:?}"
+        );
+        // Returned as the element's own type, it stays.
+        let kept = kinds.hole_map_elements_returned_as_another_type(
+            body.clone(),
+            Some(&ScSpecTypeDef::Udt(stellar_xdr::ScSpecTypeUdt {
+                name: "Record".try_into().unwrap(),
+            })),
+        );
+        assert_eq!(format!("{kept:?}"), format!("{body:?}"));
     }
 
     #[test]

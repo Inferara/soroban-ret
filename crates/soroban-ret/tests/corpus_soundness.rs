@@ -1066,7 +1066,11 @@ use std::process::Command;
 /// conversion; a select of a hole and a comparison is a `bool`, so
 /// `(..) != 0` folds; a `match` on integer literals gets a `_ => todo!()`
 /// arm (the other values' arm is lost).
-const ERROR_CEILING: u32 = 60;
+/// 60 → 59 (issue #66): comet compiles. Its token helpers are lifted as
+/// written instead of rebuilt from templates that dropped their checks; a
+/// helper of only trap guards (`check_nonnegative_amount`) keeps them; a
+/// returned map element of another proven type is a hole.
+const ERROR_CEILING: u32 = 59;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

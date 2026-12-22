@@ -2699,7 +2699,6 @@ fn a_guarded_helper_return_before_its_trap_is_its_value() {
             "panic_with_error!(&env, Error::ErrMathApprox);",
             ".set(&DataKey::AllRecordData, &all_record_data);",
             "&DataKeyToken::Balance(user.clone()),",
-            "+ pool_amount_out),",
             "panic_with_error!(&env, Error::ErrFreezeOnlyWithdrawals);",
         ],
     );
@@ -6246,17 +6245,28 @@ fn a_void_helpers_guarded_return_is_its_trap() {
     );
 }
 
-/// The balance helpers' amount is their argument: comet's `init` mints a
-/// constant initial supply. The lift took the function's first `i128`
-/// parameter instead, `swap_fee` (issue #66).
+/// comet's `init` mints its initial supply through the token helpers, which
+/// are lifted as written (issue #66): the total and the balance are read
+/// with `has`, extended and written back. A template once rebuilt them as
+/// `get(..).unwrap() + amount`, dropping the missing-balance default, the
+/// overflow trap, the TTL extensions and the `TotalShares` update; it also
+/// took the function's first `i128` parameter, `swap_fee`, as the amount.
+/// The new values are holes: the lift loses the read's join with `0`.
 #[test]
-fn a_minted_constant_is_the_constant() {
+fn a_minted_supply_is_lifted_as_written() {
     let src = decompile(include_bytes!(
         "../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm"
     ))
     .expect("comet should decompile");
     let body = body_after(&src, "pub fn init(");
-    assert!(body.contains("+ 1000000000),"), "{body}");
+    for line in [
+        ".has(&DataKey::TotalShares)",
+        ".set::<_, soroban_sdk::Val>(&DataKey::TotalShares, todo!(\"unknown value\"));",
+        ".has(&DataKeyToken::Balance(controller.clone()))",
+        "&DataKeyToken::Balance(controller.clone()),\n                    todo!(\"unknown value\"),",
+    ] {
+        assert!(body.contains(line), "{line}: {body}");
+    }
     assert!(!body.contains("+ swap_fee"), "{body}");
 }
 
@@ -6520,7 +6530,7 @@ fn a_map_read_takes_its_elements_struct() {
     assert_eq!(
         src.matches(".get::<_, Map<_, Record>>(&DataKey::AllRecordData)")
             .count(),
-        9,
+        10,
         "{src}"
     );
 }
