@@ -5230,6 +5230,266 @@ pub fn hole_integer_call_addresses(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> 
     map_exprs_in_stmts(stmts, &rewrite)
 }
 
+/// A hole searched for in a local bound once to a read typed `Vec<T>` is
+/// typed `T`, as one searched for in the read itself is at codegen (issue
+/// #66: reflector's `add_assets` tests `assets.first_index_of(todo!())
+/// .is_none()`, where the SDK's `impl Borrow<Asset>` leaves the bare hole to
+/// fall back to `()`, E0277).
+pub fn type_holes_searched_in_typed_vec_locals(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    fn vec_element(e: &SorobanExpr) -> Option<String> {
+        let e = match e {
+            SorobanExpr::MethodCall { object, method, .. }
+                if matches!(method.as_str(), "unwrap" | "unwrap_or" | "unwrap_or_else") =>
+            {
+                object.as_ref()
+            }
+            e => e,
+        };
+        let SorobanExpr::CastAs { value, target_type } = e else {
+            return None;
+        };
+        if !matches!(value.as_ref(), SorobanExpr::StorageGet { .. }) {
+            return None;
+        }
+        let t = target_type.replace(' ', "");
+        let elem = t
+            .strip_prefix("Option<")
+            .and_then(|r| r.strip_suffix('>'))
+            .unwrap_or(&t);
+        let elem = elem.strip_prefix("Vec<")?.strip_suffix('>')?;
+        (!elem.is_empty() && elem != "_").then(|| elem.to_string())
+    }
+    fn collect(stmts: &[SorobanStmt], out: &mut HashMap<String, Option<String>>) {
+        for s in stmts {
+            match s {
+                SorobanStmt::Let { name, value, .. } => {
+                    // Bound twice: which binding a use reads is not known.
+                    let t = vec_element(value);
+                    out.entry(name.clone())
+                        .and_modify(|v| *v = None)
+                        .or_insert(t);
+                }
+                SorobanStmt::Assign { target, .. } => {
+                    out.insert(target.clone(), None);
+                }
+                SorobanStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    collect(then_body, out);
+                    collect(else_body, out);
+                }
+                SorobanStmt::Match { arms, .. } => {
+                    for a in arms {
+                        collect(&a.body, out);
+                    }
+                }
+                SorobanStmt::Loop { body }
+                | SorobanStmt::Block(body)
+                | SorobanStmt::For { body, .. } => collect(body, out),
+                _ => {}
+            }
+        }
+    }
+    let mut bound = HashMap::new();
+    collect(&stmts, &mut bound);
+    let typed: HashMap<String, String> = bound
+        .into_iter()
+        .filter_map(|(n, t)| Some((n, t?)))
+        .collect();
+    if typed.is_empty() {
+        return stmts;
+    }
+    let rewrite = |e: SorobanExpr| -> SorobanExpr {
+        fn go(e: SorobanExpr, typed: &HashMap<String, String>) -> SorobanExpr {
+            let e = map_subexprs(e, &|x| go(x, typed));
+            match e {
+                SorobanExpr::MethodCall {
+                    object,
+                    method,
+                    args,
+                } if matches!(
+                    method.as_str(),
+                    "first_index_of" | "last_index_of" | "contains" | "binary_search"
+                ) && matches!(args.as_slice(), [a] if a.is_never_rooted())
+                    && local_name(&object).is_some_and(|n| typed.contains_key(&n)) =>
+                {
+                    cov_mark::hit!(hole_searched_in_typed_vec_local_typed);
+                    let elem = local_name(&object)
+                        .and_then(|n| typed.get(&n).cloned())
+                        .unwrap_or_default();
+                    SorobanExpr::MethodCall {
+                        object,
+                        method,
+                        args: args
+                            .into_iter()
+                            .map(|a| SorobanExpr::CastAs {
+                                value: Box::new(a),
+                                target_type: elem.clone(),
+                            })
+                            .collect(),
+                    }
+                }
+                e => e,
+            }
+        }
+        go(e, &typed)
+    };
+    map_exprs_in_stmts(stmts, &rewrite)
+}
+
+/// A `bool` field of a spec struct given the integer `0` or `1`: the byte
+/// rustc stores for `false` / `true` (issue #66: fxdao's `clone_pool` builds
+/// its `Pool` with `active` stored as the byte `0`). Rendered as an integer
+/// it does not compile.
+pub fn type_bool_struct_fields(
+    stmts: Vec<SorobanStmt>,
+    registry: &TypeRegistry,
+) -> Vec<SorobanStmt> {
+    let rewrite = |e: SorobanExpr| -> SorobanExpr {
+        fn go(e: SorobanExpr, registry: &TypeRegistry) -> SorobanExpr {
+            let e = map_subexprs(e, &|x| go(x, registry));
+            let SorobanExpr::StructConstruct { type_name, fields } = e else {
+                return e;
+            };
+            let Some(spec) = registry.get_struct(&type_name) else {
+                return SorobanExpr::StructConstruct { type_name, fields };
+            };
+            let fields = fields
+                .into_iter()
+                .map(|(name, value)| {
+                    let is_bool = spec.fields.iter().any(|f| {
+                        f.name.to_utf8_string().ok().as_deref() == Some(name.as_str())
+                            && matches!(f.type_, ScSpecTypeDef::Bool)
+                    });
+                    let bit = match &value {
+                        SorobanExpr::I32Literal(v @ (0 | 1)) => Some(*v == 1),
+                        SorobanExpr::I64Literal(v @ (0 | 1)) => Some(*v == 1),
+                        SorobanExpr::U32Literal(v @ (0 | 1)) => Some(*v == 1),
+                        SorobanExpr::U64Literal(v @ (0 | 1)) => Some(*v == 1),
+                        _ => None,
+                    };
+                    match bit {
+                        Some(b) if is_bool => {
+                            cov_mark::hit!(bool_struct_field_typed);
+                            (name, SorobanExpr::BoolLiteral(b))
+                        }
+                        _ => (name, value),
+                    }
+                })
+                .collect();
+            SorobanExpr::StructConstruct { type_name, fields }
+        }
+        go(e, registry)
+    };
+    map_exprs_in_stmts(stmts, &rewrite)
+}
+
+#[cfg(test)]
+mod bool_struct_field_tests {
+    use super::*;
+
+    #[test]
+    fn a_hole_searched_in_a_typed_vec_local_is_typed() {
+        cov_mark::check!(hole_searched_in_typed_vec_local_typed);
+        let read = SorobanExpr::MethodCall {
+            object: Box::new(SorobanExpr::CastAs {
+                value: Box::new(SorobanExpr::StorageGet {
+                    storage_type: StorageType::Instance,
+                    key: Box::new(SorobanExpr::SymbolLiteral("assets".into())),
+                    unwrap: false,
+                    on_missing: None,
+                }),
+                target_type: "Vec<Asset>".into(),
+            }),
+            method: "unwrap_or".into(),
+            args: vec![SorobanExpr::CollectionNew("Vec".into())],
+        };
+        let search = |arg| SorobanExpr::MethodCall {
+            object: Box::new(SorobanExpr::Local(7)),
+            method: "first_index_of".into(),
+            args: vec![arg],
+        };
+        let body = vec![
+            SorobanStmt::Let {
+                name: "var_7".into(),
+                mutable: false,
+                value: read,
+            },
+            SorobanStmt::Expr(search(SorobanExpr::UnknownVal)),
+            SorobanStmt::Expr(search(SorobanExpr::Param("a".into()))),
+        ];
+        let out = type_holes_searched_in_typed_vec_locals(body);
+        let arg = |s: &SorobanStmt| match s {
+            SorobanStmt::Expr(SorobanExpr::MethodCall { args, .. }) => args[0].clone(),
+            other => panic!("{other:?}"),
+        };
+        assert!(
+            matches!(&arg(&out[1]), SorobanExpr::CastAs { target_type, .. } if target_type == "Asset"),
+            "{out:?}"
+        );
+        // Not a hole: left alone.
+        assert!(matches!(arg(&out[2]), SorobanExpr::Param(_)), "{out:?}");
+    }
+
+    #[test]
+    fn a_bool_field_given_a_byte_is_a_bool() {
+        cov_mark::check!(bool_struct_field_typed);
+        let pool = stellar_xdr::ScSpecUdtStructV0 {
+            doc: Default::default(),
+            lib: Default::default(),
+            name: "Pool".try_into().unwrap(),
+            fields: vec![
+                stellar_xdr::ScSpecUdtStructFieldV0 {
+                    doc: Default::default(),
+                    name: "active".try_into().unwrap(),
+                    type_: ScSpecTypeDef::Bool,
+                },
+                stellar_xdr::ScSpecUdtStructFieldV0 {
+                    doc: Default::default(),
+                    name: "factor".try_into().unwrap(),
+                    type_: ScSpecTypeDef::U32,
+                },
+            ]
+            .try_into()
+            .unwrap(),
+        };
+        let registry = TypeRegistry {
+            functions: Default::default(),
+            structs: [("Pool".to_string(), pool)].into_iter().collect(),
+            unions: Default::default(),
+            enums: Default::default(),
+            error_enums: Default::default(),
+            events: Default::default(),
+            meta: Vec::new(),
+            spec_entries: Vec::new(),
+            synthetic_structs: Default::default(),
+        };
+        let body = vec![SorobanStmt::Expr(SorobanExpr::StructConstruct {
+            type_name: "Pool".into(),
+            fields: vec![
+                ("active".into(), SorobanExpr::I32Literal(0)),
+                ("factor".into(), SorobanExpr::I32Literal(1)),
+            ],
+        })];
+        let out = type_bool_struct_fields(body, &registry);
+        let [SorobanStmt::Expr(SorobanExpr::StructConstruct { fields, .. })] = out.as_slice()
+        else {
+            panic!("{out:?}");
+        };
+        assert!(
+            matches!(fields[0].1, SorobanExpr::BoolLiteral(false)),
+            "{fields:?}"
+        );
+        // Not a bool field: left alone.
+        assert!(
+            matches!(fields[1].1, SorobanExpr::I32Literal(1)),
+            "{fields:?}"
+        );
+    }
+}
+
 /// An untyped contract call whose result is the address of the very next
 /// call: `let q = invoke::<Val>(..); <invoke>(&q, ..)`, or the same with
 /// `q` copied into `v` as the whole body of an `if` right before

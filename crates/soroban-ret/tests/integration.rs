@@ -1897,8 +1897,8 @@ fn aquarius_estimate_swap_recovers_first_index_of_unwrap() {
     }
     let body = &after[..end];
     assert!(
-        body.contains("first_index_of(token_in).unwrap()")
-            && body.contains("first_index_of(token_out).unwrap()"),
+        body.contains("first_index_of(token_in.clone()).unwrap()")
+            && body.contains("first_index_of(token_out.clone()).unwrap()"),
         "estimate_swap should recover both first_index_of Option decodes as .unwrap(), got:\n{body}"
     );
     assert!(
@@ -3910,8 +3910,8 @@ fn test_decompile_soroban_domains_slot_type_conflicts() {
         "update_tlds' key-adopted default must be a hole, not `CoreDataKeys::CoreData`:\n{body}"
     );
     assert!(
-        body.contains("vp = core_data.adm;"),
-        "the admin write must survive the hole:\n{body}"
+        body.contains("vp = core_data.clone();") && body.contains("vp.adm.require_auth();"),
+        "the admin read must survive the hole:\n{body}"
     );
 
     // `update_address` holds a slot whose BOTH live ranges are holes: it is
@@ -4299,10 +4299,16 @@ fn an_unjoined_branch_local_is_unknown_after_the_if() {
     let guard = clone
         .find("PoolDoesntExist")
         .unwrap_or_else(|| panic!("{clone}"));
+    // A read before the guard is under the guard's own `has` test.
+    let checked = clone[..guard]
+        .find(".has(&PoolDataKeys::Pool(existing_asset")
+        .unwrap_or(guard);
     assert!(
-        !clone[..guard].contains(".unwrap()"),
+        !clone[..checked].contains(".unwrap()"),
         "a missing pool traps before its guard:\n{clone}"
     );
+    // The cloned pool's `active` byte is a `bool` (issue #66).
+    assert!(clone.contains("active: false,"), "{clone}");
     assert!(!src.contains("todo!(\"unknown value\") {\n            panic_with_error!(&env, ContractErrors::PoolDoesntExist)"), "{src}");
     let withdraw = body_after(&src, "pub fn withdraw(");
     assert!(
@@ -6290,6 +6296,12 @@ fn a_loop_that_falls_off_into_a_trap_panics_in_place() {
         squashed.contains("break;}panic_with_error!(&env,Error::AssetAlreadyExists);}"),
         "the loop's fall-off trap is not where the body falls off:\n{body}"
     );
+    // An asset not found is added: the `first_index_of` decode's `None` arm
+    // is live, not folded into an `.unwrap()` (issue #66).
+    assert!(
+        squashed.contains(".is_none(){") && body.matches(".push_back(").count() == 2,
+        "{body}"
+    );
 }
 
 /// Issue #140: lightecho's `remove_assets` loop. Its exit path writes the
@@ -6491,11 +6503,12 @@ fn a_collection_nothing_types_is_a_val_collection() {
         "../../../benchmark-data/mainnet/blend-fixed-pool-CAJJZSGM.wasm"
     ))
     .expect("blend pool should decompile");
-    // One map nothing types; the code behind lost trap conditions (issue
-    // #243) gives the other two values to `set`, which types them.
+    // The code behind lost trap conditions (issue #243) gives two maps
+    // values to `set`, which types them, and the third's frame (a 64-byte
+    // one, issue #66) is followed now: no map is left untyped.
     assert_eq!(
         src.matches(" = Map::<Val, Val>::new(&env);").count(),
-        1,
+        0,
         "{src}"
     );
 }
@@ -6802,4 +6815,13 @@ fn soroswap_router_guards_return_their_errors() {
         swap.contains("return Err(CombinedRouterError::RouterNotInitialized);"),
         "{swap}"
     );
+    // The swaps' 64-byte frame holds their decoded amounts (issue #66).
+    let swap: String = swap.split_whitespace().collect();
+    for guard in [
+        "ifamount_in<0{returnErr(CombinedRouterError::RouterNegativeNotAllowed);}",
+        "ifamount_out_min<0{returnErr(CombinedRouterError::RouterNegativeNotAllowed);}",
+        "ifdeadline<=env.ledger().timestamp(){returnErr(CombinedRouterError::RouterDeadlineExpired);}",
+    ] {
+        assert!(swap.contains(guard), "{guard}: {swap}");
+    }
 }
