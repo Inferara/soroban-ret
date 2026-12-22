@@ -245,12 +245,12 @@
     {
       "file": "soroswap-CAG5LRYQ.wasm",
       "entity": "Soroswap",
-      "restoration_pct": 48.6,
+      "restoration_pct": 49.2,
       "spec_functions": 20,
       "fn_clean": 0,
       "fn_partial": 10,
       "fn_logic_lost": 10,
-      "artifacts_total": 253,
+      "artifacts_total": 251,
       "wasm_size": 34253,
       "error": null
     },

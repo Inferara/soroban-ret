@@ -6785,7 +6785,7 @@ fn soroswap_router_guards_return_their_errors() {
     let flat: String = add.split_whitespace().collect();
     for guard in [
         "if!env.storage().instance().has(&vec![&env,symbol_short!(\"Factory\")]){returnErr(CombinedRouterError::RouterNotInitialized);}",
-        "returnErr(CombinedRouterError::RouterNegativeNotAllowed);",
+        "ifamount_a_desired<0||amount_b_desired<0||amount_a_min<0||amount_b_min<0{returnErr(CombinedRouterError::RouterNegativeNotAllowed);}",
         "ifdeadline<=env.ledger().timestamp(){returnErr(CombinedRouterError::RouterDeadlineExpired);}",
         "&Symbol::new(&env,\"create_pair\"),",
     ] {
