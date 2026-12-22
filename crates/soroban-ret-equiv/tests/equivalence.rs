@@ -129,6 +129,7 @@ const MUST_EXECUTE_CONTRACTS: &[&str] = &[
     "soroswap-CA4HEQTL",
     "blend-pool-factory-CDSYOAVX",
     "lightecho-CDOR3QD2",
+    "comet-blnd-usdc-amm-CAS3FL6T",
 ];
 
 /// Minimum functions differentially executed. Guards against silent coverage
@@ -236,7 +237,15 @@ const EXECUTED_FN_FLOOR: usize = 140;
 /// reach a hole, in 6 functions: `add_prices`, `add_prices_light`,
 /// `bump_instance`, `get_internal_assets`, `remove_assets` and
 /// `remove_sources`. The other contracts' count is unchanged at 4382.
-const HOLE_CASE_CEILING: usize = 4470;
+///
+/// 5370 with comet, up from 4470: it compiles and is executed for the first
+/// time (30 functions, 5800 cases, 0 divergences). 900 of its cases reach a
+/// hole, in 10 functions: `allowance`, `approve`, `burn`, `burn_from`,
+/// `exit_pool`, `get_swap_fee`, `init`, `join_pool`, `transfer` and
+/// `transfer_from`. Most are the token helpers' new balance or allowance,
+/// which the lift loses where the read joins its `0` default (issue #66).
+/// The other contracts' count is unchanged at 4470.
+const HOLE_CASE_CEILING: usize = 5370;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -285,7 +294,10 @@ const HOLE_CASE_CEILING: usize = 4470;
 ///
 /// 72 with lightecho, up from 66: its six functions listed at
 /// [`HOLE_CASE_CEILING`].
-const HOLE_FN_CEILING: usize = 72;
+///
+/// 82 with comet, up from 72: its ten functions listed at
+/// [`HOLE_CASE_CEILING`].
+const HOLE_FN_CEILING: usize = 82;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against

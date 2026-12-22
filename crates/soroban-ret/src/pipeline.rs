@@ -1152,6 +1152,10 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
     );
     for func in &mut contract_module.functions {
         func.body = kinds.type_length_reads(std::mem::take(&mut func.body));
+        func.body = kinds.hole_map_elements_returned_as_another_type(
+            std::mem::take(&mut func.body),
+            func.return_type.as_ref(),
+        );
     }
 
     // Stage 5: Generate Rust source
