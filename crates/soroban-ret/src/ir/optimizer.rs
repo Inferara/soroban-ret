@@ -6627,7 +6627,11 @@ fn count_local_in_expr(expr: &SorobanExpr, idx: u32) -> u32 {
         | SorobanExpr::AddressToStrkey(a)
         | SorobanExpr::ErrorFromCode(a)
         | SorobanExpr::CryptoSha256(a)
-        | SorobanExpr::CryptoKeccak256(a) => count_local_in_expr(a, idx),
+        | SorobanExpr::CryptoKeccak256(a)
+        // Not `ValTag`: a tag test can become a hole, and a call inlined
+        // into one would go with it (aqua's `get_reward_config`).
+        | SorobanExpr::Some(a)
+        | SorobanExpr::Try(a) => count_local_in_expr(a, idx),
         SorobanExpr::ValConvert { value, .. } | SorobanExpr::CastAs { value, .. } => {
             count_local_in_expr(value, idx)
         }
@@ -6819,7 +6823,9 @@ fn substitute_local_in_expr(expr: &mut SorobanExpr, idx: u32, value: &SorobanExp
         | SorobanExpr::AddressToStrkey(a)
         | SorobanExpr::ErrorFromCode(a)
         | SorobanExpr::CryptoSha256(a)
-        | SorobanExpr::CryptoKeccak256(a) => substitute_local_in_expr(a, idx, value),
+        | SorobanExpr::CryptoKeccak256(a)
+        | SorobanExpr::Some(a)
+        | SorobanExpr::Try(a) => substitute_local_in_expr(a, idx, value),
         SorobanExpr::ValConvert { value: v, .. } | SorobanExpr::CastAs { value: v, .. } => {
             substitute_local_in_expr(v, idx, value)
         }
@@ -10078,6 +10084,28 @@ mod tests {
                 .any(|s| matches!(s, SorobanStmt::Let { name, .. } if name == "var_4")),
             "{out:?}"
         );
+    }
+
+    /// A read inside `Some(..)` is a use: a binding read there and once more
+    /// is not single-use, so it is not inlined into the first and dropped
+    /// from under the second (issue #66: reflector's
+    /// `if p != 0 { Some(p / 1000) }`).
+    #[test]
+    fn a_use_inside_some_is_counted() {
+        for wrap in [SorobanExpr::Some, SorobanExpr::Try] {
+            let e = SorobanExpr::Eq(
+                Box::new(SorobanExpr::Local(3)),
+                Box::new(wrap(Box::new(SorobanExpr::Local(3)))),
+            );
+            assert_eq!(count_local_in_expr(&e, 3), 2);
+            let mut only = wrap(Box::new(SorobanExpr::Local(3)));
+            assert!(substitute_local_in_expr(
+                &mut only,
+                3,
+                &SorobanExpr::U64Literal(7)
+            ));
+            assert_eq!(count_local_in_expr(&only, 3), 0);
+        }
     }
 
     #[test]
