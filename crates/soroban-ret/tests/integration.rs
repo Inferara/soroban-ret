@@ -4595,10 +4595,15 @@ fn a_bare_option_read_is_not_a_plain_return_value() {
     let body = body_after(&src, "pub fn last_timestamp(");
     assert!(body.contains("todo!("), "{body}");
     let body = body_after(&src, "pub fn history_retention_period(");
-    assert!(
-        !body.contains("todo!("),
-        "an `Option<u64>` getter returns the read: {body}"
-    );
+    let body = &body[..body.find("\n    }").unwrap_or(body.len())];
+    // The contract returns `Some(p / 1000)` for a nonzero stored `p` and
+    // `None` otherwise: returning the read is a wrong value (the equivalence
+    // gate, once reflector compiled: `None` against `Some(0)`).
+    assert!(body.contains("todo!("), "the read is not the value: {body}");
+    // Likewise `resolution`, the stored value divided by 1000.
+    let body = body_after(&src, "pub fn resolution(");
+    let body = &body[..body.find("\n    }").unwrap_or(body.len())];
+    assert!(body.contains("todo!("), "the read is not the value: {body}");
 }
 
 /// An `if` arm of a `()` function that ends in the function's `return`

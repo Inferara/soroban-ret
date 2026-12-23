@@ -1107,7 +1107,11 @@ use std::process::Command;
 /// 73 (issue #66): a struct literal beside a value of another type in a
 /// `vec!` is a mixed vector, rendered as `Vec<Val>` (reflector's cached
 /// `(timestamp, PriceUpdate { .. })`, each reflector 1 fewer).
-const ERROR_CEILING: u32 = 73;
+///
+/// 67 (issue #66): a defaulting collection read that is only pushed holes,
+/// measured and stored back is a collection of `Val` (reflector's
+/// `expiration` list). Both reflector builds compile.
+const ERROR_CEILING: u32 = 67;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

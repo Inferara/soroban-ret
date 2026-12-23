@@ -259,7 +259,20 @@ const EXECUTED_FN_FLOOR: usize = 140;
 /// 7239, down from 7830: a 64-byte frame (`global.get 0; i32.const -64;
 /// i32.add`) is followed like any other (issue #66), so the router's swaps
 /// read their decoded amounts and deadline, and their guards are exact.
-const HOLE_CASE_CEILING: usize = 7239;
+///
+/// 8429 with reflector's two builds, up from 7239: they compile and are
+/// executed for the first time (23 functions each, 2368 cases, 0
+/// divergences). 1190 of their cases reach a hole, in 16 functions each:
+/// `add_assets`, `base`, `config`, `estimate_retention_cost`, `expires`,
+/// `extend_asset_ttl`, `fee_config`, `history_retention_period`,
+/// `last_timestamp`, `lastprice`, `price`, `prices`, `resolution`,
+/// `set_fee_config`, `set_price` and `version`. The first run found
+/// `history_retention_period` returning the stored milliseconds where the
+/// contract returns `Some(p / 1000)` or `None`: a hole now, like
+/// `resolution`, whose `/ 1000` was lost too (every stored resolution here
+/// is 0, so no case told them apart). The other contracts' count is
+/// unchanged at 7239.
+const HOLE_CASE_CEILING: usize = 8429;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -317,7 +330,10 @@ const HOLE_CASE_CEILING: usize = 7239;
 ///
 /// 101: the router's `add_liquidity` no longer reaches a hole on any case,
 /// with its negative-amount guard recovered.
-const HOLE_FN_CEILING: usize = 101;
+///
+/// 133 with reflector's two builds, up from 101: the sixteen functions of
+/// each listed at [`HOLE_CASE_CEILING`].
+const HOLE_FN_CEILING: usize = 133;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against
