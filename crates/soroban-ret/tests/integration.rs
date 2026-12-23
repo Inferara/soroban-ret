@@ -6825,3 +6825,25 @@ fn soroswap_router_guards_return_their_errors() {
         assert!(swap.contains(guard), "{guard}: {swap}");
     }
 }
+
+/// A local reused for a field of the struct it held keeps the struct for
+/// the values already read from it (issue #66): blend's
+/// `set_emissions_config` reuses the local of the metadata element for its
+/// `share`, and the pool emission key `res_index * 2 + res_type` read
+/// `share.res_index`, a field of a `u64` (E0610).
+#[test]
+fn a_local_rebound_to_a_field_keeps_the_struct_for_earlier_reads() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/blend-fixed-pool-CAJJZSGM.wasm"
+    ))
+    .expect("blend pool should decompile");
+    let body = body_after(&src, "pub fn set_emissions_config(");
+    let squashed: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        squashed.contains(
+            "map.set((res_emission_metadata_elem.res_index<<1)+res_emission_metadata_elem.res_type,share,"
+        ),
+        "{body}"
+    );
+    assert!(!squashed.contains("share.res_index"), "{body}");
+}
