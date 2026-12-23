@@ -123,6 +123,37 @@ pub(crate) fn remember(preferred: &mut Preferred, td: &ScSpecTypeDef, value: &Sc
     }
 }
 
+/// How many numbers in `value` can tell a computation on them from none: not
+/// the boundary candidates `0`, `1`, `-1`, `2`, `MIN` and `MAX`. A stored
+/// `0` hides a lost `/ 1000` (issue #66: reflector's `resolution` returned
+/// the stored milliseconds, and every stored resolution was `0`).
+pub(crate) fn telling_numbers(value: &ScVal) -> usize {
+    let wide = |hi: i128, lo: u64| {
+        !(hi == 0 && lo <= 2 || hi == -1 && lo == u64::MAX)
+            && !(lo == 0 && hi == i64::MIN as i128)
+            && !(lo == u64::MAX && (hi == i64::MAX as i128 || hi == u64::MAX as i128))
+    };
+    let telling = match value {
+        ScVal::U32(v) => *v > 2 && *v != u32::MAX,
+        ScVal::I32(v) => !matches!(*v, -1..=2 | i32::MIN | i32::MAX),
+        ScVal::U64(v) | ScVal::Timepoint(TimePoint(v)) | ScVal::Duration(Duration(v)) => {
+            *v > 2 && *v != u64::MAX
+        }
+        ScVal::I64(v) => !matches!(*v, -1..=2 | i64::MIN | i64::MAX),
+        ScVal::U128(v) => wide(v.hi as i128, v.lo),
+        ScVal::I128(v) => wide(v.hi as i128, v.lo),
+        ScVal::Vec(Some(items)) => return items.iter().map(telling_numbers).sum(),
+        ScVal::Map(Some(entries)) => {
+            return entries
+                .iter()
+                .map(|e| telling_numbers(&e.key) + telling_numbers(&e.val))
+                .sum();
+        }
+        _ => false,
+    };
+    usize::from(telling)
+}
+
 /// Candidate values for spec types, seeded per function.
 pub(crate) struct Generator<'a> {
     reg: &'a TypeRegistry,
@@ -638,6 +669,30 @@ mod tests {
             1,
             "offered once"
         );
+    }
+
+    /// Boundary numbers tell nothing; the numbers nested in a value count.
+    #[test]
+    fn telling_numbers_skip_the_boundaries() {
+        for v in [
+            ScVal::U32(0),
+            ScVal::U32(u32::MAX),
+            ScVal::I32(-1),
+            ScVal::U64(2),
+            ScVal::I64(i64::MIN),
+            u128_scval(u128::MAX),
+            i128_scval(i128::MIN),
+            i128_scval(i128::MAX),
+            i128_scval(-1),
+            ScVal::Bool(true),
+        ] {
+            assert_eq!(telling_numbers(&v), 0, "{v:?}");
+        }
+        let nested = sc_map(vec![
+            (symbol("a"), ScVal::U64(5000)),
+            (symbol("b"), sc_vec(vec![i128_scval(-7), ScVal::U32(1)])),
+        ]);
+        assert_eq!(telling_numbers(&nested), 2);
     }
 
     #[test]
