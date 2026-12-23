@@ -973,12 +973,6 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         }
         log::trace!("Pipeline pass: stage_4t2 bind_orphan_struct_get");
 
-        // Stage 4w: Replace StorageGet(UnknownVal).field with local_var.field.
-        for func in &mut contract_module.functions {
-            resolve_unknown_key_field_access(&mut func.body);
-        }
-        log::trace!("Pipeline pass: stage_4w resolve_unknown_key_field_access [1]");
-
         // Stage 4u: Remove SymbolLiteral Let bindings that shadow function parameters.
         for func in &mut contract_module.functions {
             let param_names: Vec<String> = func.params.iter().map(|p| p.name.clone()).collect();
@@ -998,12 +992,6 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
             func.body = remove_redundant_lets_public(std::mem::take(&mut func.body));
         }
         log::trace!("Pipeline pass: final_cleanup remove_redundant_lets");
-
-        // Re-run Stage 4w after final cleanup.
-        for func in &mut contract_module.functions {
-            resolve_unknown_key_field_access(&mut func.body);
-        }
-        log::trace!("Pipeline pass: stage_4w resolve_unknown_key_field_access [2]");
 
         // Stage 4x: Fix RequireAuth referencing an EnumConstruct variable.
         for func in &mut contract_module.functions {
@@ -1128,7 +1116,7 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         let body = crate::ir::correctness::hole_bool_arithmetic(body);
         let body = crate::ir::correctness::unwrap_present_field_read_gets(body);
         let body = crate::ir::correctness::type_called_addresses(body);
-        let body = crate::ir::correctness::hole_integer_call_addresses(body);
+        let body = crate::ir::correctness::hole_integer_call_addresses(body, &registry);
         let body = crate::ir::correctness::type_bool_struct_fields(body, &registry);
         let body = crate::ir::correctness::type_holes_searched_in_typed_vec_locals(body);
         let body = crate::ir::correctness::drop_unread_contract_type_lengths(body, &func.params);
@@ -9710,172 +9698,6 @@ fn camel_to_snake(s: &str) -> String {
         }
     }
     result
-}
-
-/// Replace `FieldAccess { object: StorageGet { key: UnknownVal }, field }` with
-/// `FieldAccess { object: NamedLocal(var_name), field }` when a preceding Let
-/// binding already loaded from the same storage type with a known key.
-fn resolve_unknown_key_field_access(stmts: &mut [SorobanStmt]) {
-    // Collect Let bindings with StorageGet values that have known keys.
-    let mut bindings: Vec<(String, StorageType)> = Vec::new();
-    for stmt in stmts.iter() {
-        if let SorobanStmt::Let {
-            name,
-            value:
-                SorobanExpr::StorageGet {
-                    storage_type,
-                    key,
-                    unwrap: true,
-                    ..
-                },
-            ..
-        } = stmt
-            && !matches!(key.as_ref(), SorobanExpr::UnknownVal)
-        {
-            bindings.push((name.clone(), *storage_type));
-        }
-    }
-
-    if bindings.is_empty() {
-        return;
-    }
-
-    // Walk statements and replace UnknownVal-keyed StorageGet in FieldAccess.
-    for stmt in stmts.iter_mut() {
-        replace_unknown_get_in_stmt(stmt, &bindings);
-    }
-}
-
-fn replace_unknown_get_in_stmt(stmt: &mut SorobanStmt, bindings: &[(String, StorageType)]) {
-    match stmt {
-        SorobanStmt::Let { value, .. } | SorobanStmt::Assign { value, .. } => {
-            replace_unknown_get_in_expr(value, bindings);
-        }
-        SorobanStmt::Expr(expr) | SorobanStmt::Return(Some(expr)) => {
-            replace_unknown_get_in_expr(expr, bindings);
-        }
-        SorobanStmt::If {
-            condition,
-            then_body,
-            else_body,
-        } => {
-            replace_unknown_get_in_expr(condition, bindings);
-            for s in then_body.iter_mut() {
-                replace_unknown_get_in_stmt(s, bindings);
-            }
-            for s in else_body.iter_mut() {
-                replace_unknown_get_in_stmt(s, bindings);
-            }
-        }
-        SorobanStmt::Match { scrutinee, arms } => {
-            replace_unknown_get_in_expr(scrutinee, bindings);
-            for arm in arms.iter_mut() {
-                for s in arm.body.iter_mut() {
-                    replace_unknown_get_in_stmt(s, bindings);
-                }
-            }
-        }
-        SorobanStmt::Loop { body } | SorobanStmt::Block(body) => {
-            for s in body.iter_mut() {
-                replace_unknown_get_in_stmt(s, bindings);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn replace_unknown_get_in_expr(expr: &mut SorobanExpr, bindings: &[(String, StorageType)]) {
-    // Target: FieldAccess { object: StorageGet { key: UnknownVal, unwrap: true }, field }
-    if let SorobanExpr::FieldAccess { object, .. } = expr {
-        if let SorobanExpr::StorageGet {
-            storage_type,
-            key,
-            unwrap: true,
-            ..
-        } = object.as_ref()
-            && matches!(key.as_ref(), SorobanExpr::UnknownVal)
-            && let Some((name, _)) = bindings.iter().find(|(_, st)| st == storage_type)
-        {
-            **object = SorobanExpr::NamedLocal(name.clone());
-            return;
-        }
-        // Recurse into FieldAccess object
-        replace_unknown_get_in_expr(object, bindings);
-        return;
-    }
-
-    // Recurse into other expression types
-    match expr {
-        SorobanExpr::Select {
-            cond,
-            then_val,
-            else_val,
-        } => {
-            replace_unknown_get_in_expr(cond, bindings);
-            replace_unknown_get_in_expr(then_val, bindings);
-            replace_unknown_get_in_expr(else_val, bindings);
-        }
-        SorobanExpr::MethodCall { object, args, .. } => {
-            replace_unknown_get_in_expr(object, bindings);
-            for arg in args.iter_mut() {
-                replace_unknown_get_in_expr(arg, bindings);
-            }
-        }
-        SorobanExpr::Not(inner)
-        | SorobanExpr::ValConvert { value: inner, .. }
-        | SorobanExpr::CastAs { value: inner, .. } => {
-            replace_unknown_get_in_expr(inner, bindings);
-        }
-        SorobanExpr::Add(a, b)
-        | SorobanExpr::Sub(a, b)
-        | SorobanExpr::Mul(a, b)
-        | SorobanExpr::Shl(a, b)
-        | SorobanExpr::Div(a, b)
-        | SorobanExpr::Eq(a, b)
-        | SorobanExpr::Ne(a, b)
-        | SorobanExpr::Lt(a, b)
-        | SorobanExpr::Gt(a, b) => {
-            replace_unknown_get_in_expr(a, bindings);
-            replace_unknown_get_in_expr(b, bindings);
-        }
-        SorobanExpr::VecConstruct(elems) | SorobanExpr::TupleConstruct(elems) => {
-            for e in elems.iter_mut() {
-                replace_unknown_get_in_expr(e, bindings);
-            }
-        }
-        SorobanExpr::RequireAuth(inner)
-        | SorobanExpr::RequireAuthForArgs { address: inner, .. } => {
-            replace_unknown_get_in_expr(inner, bindings);
-        }
-        SorobanExpr::StorageSet { key, value, .. } => {
-            replace_unknown_get_in_expr(key, bindings);
-            replace_unknown_get_in_expr(value, bindings);
-        }
-        SorobanExpr::StructConstruct { fields, .. } => {
-            for (_, v) in fields.iter_mut() {
-                replace_unknown_get_in_expr(v, bindings);
-            }
-        }
-        SorobanExpr::InvokeContract {
-            address,
-            function,
-            args,
-            ..
-        }
-        | SorobanExpr::TryInvokeContract {
-            address,
-            function,
-            args,
-            ..
-        } => {
-            replace_unknown_get_in_expr(address, bindings);
-            replace_unknown_get_in_expr(function, bindings);
-            for arg in args.iter_mut() {
-                replace_unknown_get_in_expr(arg, bindings);
-            }
-        }
-        _ => {}
-    }
 }
 
 /// Fix `RequireAuth(NamedLocal("admin"))` when `admin` is bound to an EnumConstruct

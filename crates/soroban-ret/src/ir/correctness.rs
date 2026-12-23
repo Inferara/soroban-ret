@@ -5342,20 +5342,138 @@ pub fn annotate_round_trip_and_membership_gets(
 /// integer literal) lost its address: no integer is a contract, so the lift
 /// read the wrong value (issue #239: phoenix-amm's `simulate_reverse_swap`
 /// read the pool from a stale local holding `operations.len()`). The address
-/// is a hole.
-pub fn hole_integer_call_addresses(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
-    fn integer(e: &SorobanExpr) -> bool {
+/// is a hole. So is an integer or `bool` field of a stored struct, read
+/// there or through a name every binding of which is one (issue #66:
+/// soroban-domains' `set_offer` called `transfer` on `CoreData`'s
+/// `min_duration`).
+pub fn hole_integer_call_addresses(
+    stmts: Vec<SorobanStmt>,
+    registry: &crate::spec::registry::TypeRegistry,
+) -> Vec<SorobanStmt> {
+    /// Every value each name of `stmts` is bound to, or `None` for a name
+    /// ever assigned or a loop variable.
+    fn bindings<'a>(
+        stmts: &'a [SorobanStmt],
+        out: &mut HashMap<&'a str, Option<Vec<&'a SorobanExpr>>>,
+    ) {
+        for st in stmts {
+            match st {
+                SorobanStmt::Let { name, value, .. } => {
+                    if let Some(values) = out.entry(name).or_insert_with(|| Some(Vec::new())) {
+                        values.push(value);
+                    }
+                }
+                SorobanStmt::Assign { target, .. } => {
+                    out.insert(target, None);
+                }
+                SorobanStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    bindings(then_body, out);
+                    bindings(else_body, out);
+                }
+                SorobanStmt::Match { arms, .. } => {
+                    for a in arms {
+                        bindings(&a.body, out);
+                    }
+                }
+                SorobanStmt::Loop { body } | SorobanStmt::Block(body) => bindings(body, out),
+                SorobanStmt::For { var, body, .. } => {
+                    out.insert(var, None);
+                    bindings(body, out);
+                }
+                _ => {}
+            }
+        }
+    }
+    let before = stmts.clone();
+    let mut bound = HashMap::new();
+    bindings(&before, &mut bound);
+    let struct_read = |e: &SorobanExpr| -> Option<String> {
+        match e {
+            SorobanExpr::CastAs { value, target_type }
+                if matches!(value.as_ref(), SorobanExpr::StorageGet { .. }) =>
+            {
+                Some(target_type.clone())
+            }
+            _ => None,
+        }
+    };
+    // The struct a name holds: the one every binding of it reads.
+    let struct_of = |e: &SorobanExpr| -> Option<String> {
+        if let Some(ty) = struct_read(e) {
+            return Some(ty);
+        }
+        let name = var_name_of(e).filter(|_| !matches!(e, SorobanExpr::Param(_)))?;
+        let values = bound.get(name.as_str())?.as_ref()?;
+        let ty = struct_read(values.first()?)?;
+        values
+            .iter()
+            .all(|v| struct_read(v).as_ref() == Some(&ty))
+            .then_some(ty)
+    };
+    let number_field = |e: &SorobanExpr| -> bool {
+        // A value the contract decodes as a number is one.
+        let e = match e {
+            SorobanExpr::ValConvert { target_type, .. }
+                if matches!(
+                    target_type.as_str(),
+                    "bool" | "u32" | "i32" | "u64" | "i64" | "u128" | "i128"
+                ) =>
+            {
+                return true;
+            }
+            SorobanExpr::ValConvert { value, .. } => value.as_ref(),
+            e => e,
+        };
+        let SorobanExpr::FieldAccess { object, field } = e else {
+            return false;
+        };
+        struct_of(object)
+            .and_then(|ty| registry.structs.get(&ty))
+            .is_some_and(|s| {
+                s.fields.iter().any(|f| {
+                    f.name.to_utf8_string().ok().as_deref() == Some(field.as_str())
+                        && matches!(
+                            f.type_,
+                            ScSpecTypeDef::Bool
+                                | ScSpecTypeDef::U32
+                                | ScSpecTypeDef::I32
+                                | ScSpecTypeDef::U64
+                                | ScSpecTypeDef::I64
+                                | ScSpecTypeDef::U128
+                                | ScSpecTypeDef::I128
+                        )
+                })
+            })
+    };
+    let numbers: HashSet<String> = bound
+        .iter()
+        .filter(|(_, values)| {
+            values
+                .as_ref()
+                .is_some_and(|v| !v.is_empty() && v.iter().all(|e| number_field(e)))
+        })
+        .map(|(name, _)| name.to_string())
+        .collect();
+    let integer = |e: &SorobanExpr| -> bool {
         match e {
             SorobanExpr::MethodCall { method, args, .. } => method == "len" && args.is_empty(),
             SorobanExpr::I32Literal(_)
             | SorobanExpr::I64Literal(_)
             | SorobanExpr::U32Literal(_)
             | SorobanExpr::U64Literal(_) => true,
-            _ => false,
+            e => {
+                number_field(e)
+                    || !matches!(e, SorobanExpr::Param(_))
+                        && var_name_of(e).is_some_and(|n| numbers.contains(&n))
+            }
         }
-    }
-    fn rewrite(e: SorobanExpr) -> SorobanExpr {
-        let e = map_subexprs(e, &rewrite);
+    };
+    fn rewrite(e: SorobanExpr, integer: &dyn Fn(&SorobanExpr) -> bool) -> SorobanExpr {
+        let e = map_subexprs(e, &|x| rewrite(x, integer));
         match e {
             SorobanExpr::InvokeContract {
                 address,
@@ -5374,7 +5492,7 @@ pub fn hole_integer_call_addresses(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> 
             e => e,
         }
     }
-    map_exprs_in_stmts(stmts, &rewrite)
+    map_exprs_in_stmts(stmts, &|e| rewrite(e, &integer))
 }
 
 /// A hole searched for in a local bound once to a read typed `Vec<T>` is
@@ -10993,7 +11111,7 @@ mod tests {
         };
         let out = {
             cov_mark::check!(integer_call_address_holed);
-            hole_integer_call_addresses(vec![call(len)])
+            hole_integer_call_addresses(vec![call(len)], &field_registry())
         };
         assert_eq!(
             format!("{out:?}"),
@@ -11001,9 +11119,33 @@ mod tests {
         );
         let kept = vec![call(SorobanExpr::Param("pool".into()))];
         assert_eq!(
-            format!("{:?}", hole_integer_call_addresses(kept.clone())),
+            format!(
+                "{:?}",
+                hole_integer_call_addresses(kept.clone(), &field_registry())
+            ),
             format!("{kept:?}")
         );
+        // `Pool`'s `u32` `total`, read into the name in two branches; one
+        // binding of another value and it is kept.
+        let bind = |value| SorobanStmt::Let {
+            name: "x".into(),
+            mutable: false,
+            value,
+        };
+        let total = || field(annotate_with(get("k"), "Pool"), "total");
+        let body = |second| {
+            let arm = |value| vec![bind(value), call(SorobanExpr::NamedLocal("x".into()))];
+            vec![SorobanStmt::If {
+                condition: SorobanExpr::BoolLiteral(true),
+                then_body: arm(total()),
+                else_body: arm(second),
+            }]
+        };
+        let run = |b| format!("{:?}", hole_integer_call_addresses(b, &field_registry()));
+        let out = run(body(total()));
+        assert!(!out.contains("address: NamedLocal"), "{out}");
+        let mixed = body(SorobanExpr::Param("pool".into()));
+        assert_eq!(run(mixed.clone()), format!("{mixed:?}"));
     }
 
     /// A `panic!()` followed by a write lost its condition: a hole, with the

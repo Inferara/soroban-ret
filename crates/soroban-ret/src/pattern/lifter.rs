@@ -5218,6 +5218,7 @@ impl<'a> LiftContext<'a> {
         {
             return false;
         }
+        let two_variants = is_two_variant_key_ctor(self.wasm_module, target_idx);
         // The selector must be a compile-time constant; payloads may be
         // anything (they pass through the evaluator abstractly).
         if !matches!(args[0], StackVal::I64(_)) {
@@ -5227,34 +5228,15 @@ impl<'a> LiftContext<'a> {
                     args[0]
                 );
             }
-            return false;
+            return two_variants && self.try_hole_two_variant_key(target_idx, args);
         }
-        if !is_datakey_dispatcher(self.wasm_module, target_idx) {
+        if !two_variants && !is_datakey_dispatcher(self.wasm_module, target_idx) {
             if dbg {
                 eprintln!("[DBG_DK] func {target_idx}: not a dispatcher (shape gate)");
             }
             return false;
         }
-        let dk_args: Vec<DkVal> = args
-            .iter()
-            .enumerate()
-            .map(|(i, a)| match a {
-                StackVal::I64(v) => DkVal::I64(*v),
-                _ => DkVal::Arg(i),
-            })
-            .collect();
-        let mut ev = DkEval {
-            module: self.wasm_module,
-            mem: HashMap::new(),
-            sp: DkVal::StackPtr(0),
-            steps: 0,
-            gap_zero: None,
-            limits: DkLimits::STANDARD,
-            proto: None,
-            static_reads: Vec::new(),
-            unlisted_static: false,
-        };
-        let Some(Some(result)) = ev.eval_call(target_idx, dk_args, 0) else {
+        let Some(result) = self.eval_datakey_dispatcher(target_idx, args, None) else {
             if dbg {
                 eprintln!(
                     "[DBG_DK] func {target_idx}: eval bailed (selector {:?})",
@@ -5276,6 +5258,85 @@ impl<'a> LiftContext<'a> {
             );
         }
         self.stack.push(StackVal::HostCallResult(Box::new(key)));
+        self.found_host_calls = true;
+        true
+    }
+
+    /// The variant number an out-of-line enum decoder
+    /// ([`is_enum_decoder_to_out`]) leaves in its output is the decoded
+    /// value's own. The walk ran the case arms one after the other and left
+    /// the last one's constant, which a key built from it would take as the
+    /// variant (issue #66: soroban-domains' `record(key: RecordKeys)`).
+    fn forget_decoded_variant(&mut self, id: u32, base: i32, target_idx: u32) {
+        let constant = matches!(
+            self.frame_slots.borrow().get(&(id, base)),
+            Some(StackVal::I64(_) | StackVal::I32(_))
+        );
+        if constant && is_enum_decoder_to_out(self.wasm_module, target_idx) {
+            cov_mark::hit!(decoded_variant_number_unknown);
+            self.frame_slots
+                .borrow_mut()
+                .insert((id, base), StackVal::Unknown);
+            self.note_slot_written((id, base));
+        }
+    }
+
+    /// Run the key dispatcher `target_idx` on `args`, a value that is no
+    /// `i64` constant held abstract, its selector `selector` when given.
+    fn eval_datakey_dispatcher(
+        &self,
+        target_idx: u32,
+        args: &[StackVal],
+        selector: Option<i64>,
+    ) -> Option<DkVal> {
+        let dk_args: Vec<DkVal> = args
+            .iter()
+            .enumerate()
+            .map(|(i, a)| match (a, selector) {
+                (_, Some(v)) if i == 0 => DkVal::I64(v),
+                (StackVal::I64(v), _) => DkVal::I64(*v),
+                _ => DkVal::Arg(i),
+            })
+            .collect();
+        let mut ev = DkEval {
+            module: self.wasm_module,
+            mem: HashMap::new(),
+            sp: DkVal::StackPtr(0),
+            steps: 0,
+            gap_zero: None,
+            limits: DkLimits::STANDARD,
+            proto: None,
+            static_reads: Vec::new(),
+            unlisted_static: false,
+        };
+        ev.eval_call(target_idx, dk_args, 0)?
+    }
+
+    /// The key a two-variant constructor ([`is_two_variant_key_ctor`])
+    /// builds for a selector the lift does not know is one of two keys: a
+    /// hole. Walked, `block (result) { if sel == 0 { A; br 1 }; B }` gave the
+    /// arm it reached last: soroban-domains read every offer as a
+    /// `SaleOffer`, where the bytecode reads a `BuyOffer` for the domain's
+    /// owner (issue #66). A selector that is an enum argument's own
+    /// discriminant is left to the re-encode folds, which name the argument.
+    fn try_hole_two_variant_key(&mut self, target_idx: u32, args: &[StackVal]) -> bool {
+        if matches!(&args[0], StackVal::HostCallResult(e)
+            if matches!(&**e, SorobanExpr::MethodCall { method, .. } if method == ENUM_DISC_MARK))
+        {
+            return false;
+        }
+        let key = |sel: i64| {
+            let result = self.eval_datakey_dispatcher(target_idx, args, Some(sel))?;
+            self.dk_result_to_key_expr(&result, args)
+        };
+        let (Some(a), Some(b)) = (key(0), key(1)) else {
+            return false;
+        };
+        if a == b {
+            return false;
+        }
+        cov_mark::hit!(two_variant_key_unknown_selector_holed);
+        self.stack.push(StackVal::Unknown);
         self.found_host_calls = true;
         true
     }
@@ -6190,8 +6251,7 @@ impl<'a> LiftContext<'a> {
         // APPEND the faithful defaulting get as a fresh binding, leaving the
         // husk statements untouched. Removing/rewriting them regresses output:
         // several downstream passes key off the husk's exact shape (return-tail
-        // extraction of a trailing get, `resolve_unknown_key_field_access`'s
-        // binding scan, husk folds). The appended read duplicates the husk's
+        // extraction of a trailing get, husk folds). The appended read duplicates the husk's
         // own adjacent read of the SAME key with no store in between (the
         // protocol walk proved the husk contains no writes), so it observes
         // the same value; if no consumer resolves to the binding, dead-store
@@ -8976,6 +9036,7 @@ impl<'a> LiftContext<'a> {
                             if num_results == 0
                                 && let Some((id, base)) = output_frame_slot
                             {
+                                self.forget_decoded_variant(id, base, *target_idx);
                                 // Precise marker first (br_table on Ok/Err)…
                                 self.model_sret_discriminant(id, base);
                                 self.note_try_call_ok_status(id, base, *target_idx);
@@ -11874,7 +11935,7 @@ impl<'a> LiftContext<'a> {
                             self.stack = body_ctx.stack;
                             self.locals = body_ctx.locals;
                             if never_falls_through(post) {
-                                self.restore_dead_arm_constants(&pre_branch_locals);
+                                self.restore_dead_arm_constants(&pre_branch_locals, post);
                             }
                             self.memory_stores = body_ctx.memory_stores;
                             // Filter Return(None)+Panic pairs when the outer
@@ -12103,6 +12164,11 @@ impl<'a> LiftContext<'a> {
                                     }
                                 }
                             }
+                            self.forget_constants_left_by_another_exit(
+                                &pre_branch_locals,
+                                &body_ctx.locals,
+                                post,
+                            );
                             // An inlined helper's result code: preset to one
                             // constant, set to another by the guarded body, then
                             // returned (xycloans's repayment check, issue #73:
@@ -14427,13 +14493,56 @@ impl<'a> LiftContext<'a> {
     /// as before: in the SDK's small/object `Val` split it is the value
     /// either arm decodes, and the walk follows it to the result (taking
     /// `pre` there lost `test_auth`'s typed `invoke` return).
+    ///
+    /// Unless the body leaves the block by another branch after writing it
+    /// ([`written_before_another_exit`]): then it is unknown.
     #[cold]
     #[inline(never)]
-    fn restore_dead_arm_constants(&mut self, pre: &[StackVal]) {
-        for (cur, was) in self.locals.iter_mut().zip(pre) {
+    fn restore_dead_arm_constants(
+        &mut self,
+        pre: &[StackVal],
+        body: &[super::structurize::StructuredBlock],
+    ) {
+        let left = written_before_another_exit(body);
+        for (l, (cur, was)) in self.locals.iter_mut().zip(pre).enumerate() {
             if matches!(cur, StackVal::I32(_) | StackVal::I64(_)) && cur != was {
-                cov_mark::hit!(dead_arm_constant_restored);
-                *cur = was.clone();
+                if left.contains(&(l as u32)) {
+                    cov_mark::hit!(dead_arm_constant_left_by_another_exit);
+                    *cur = StackVal::Unknown;
+                    self.guard_holed_locals.borrow_mut().insert(l as u32);
+                } else {
+                    cov_mark::hit!(dead_arm_constant_restored);
+                    *cur = was.clone();
+                }
+            }
+        }
+    }
+
+    /// After `block { c; br_if 0; body }`, a constant a local held before it
+    /// and `body` replaced with another before leaving by a further branch
+    /// is one of the two: unknown (issue #66: soroban-domains' `set_offer` picks the offer it
+    /// reads by a flag set to `1` before such a block and to `0` in it, and
+    /// read the `1` on both paths).
+    #[inline(never)]
+    fn forget_constants_left_by_another_exit(
+        &mut self,
+        pre: &[StackVal],
+        after: &[StackVal],
+        body: &[super::structurize::StructuredBlock],
+    ) {
+        let constant = |v: &StackVal| matches!(v, StackVal::I32(_) | StackVal::I64(_));
+        for l in written_before_another_exit(body) {
+            let i = l as usize;
+            if let (Some(was), Some(now), Some(cur)) =
+                (pre.get(i), after.get(i), self.locals.get_mut(i))
+                && constant(was)
+                && constant(now)
+                && was != now
+                && cur == was
+            {
+                cov_mark::hit!(guarded_constant_left_by_another_exit);
+                *cur = StackVal::Unknown;
+                self.guard_holed_locals.borrow_mut().insert(l);
             }
         }
     }
@@ -25296,6 +25405,42 @@ fn symbol_index_forwarder(module: &WasmModule, func_idx: u32) -> Option<(CaseTab
     Some((table, (*count >> 32) as u32))
 }
 
+/// The SDK's `TryFromVal` of a `contracttype` enum as a function of its own,
+/// `(out, val) -> ()`: it looks the variant's symbol up in the case table,
+/// dispatches on the index, and stores the variant number it decoded at
+/// `out[0]`.
+fn is_enum_decoder_to_out(module: &WasmModule, func_idx: u32) -> bool {
+    use crate::wasm::ir::{WasmInstr as W, WasmType as WT};
+    if module.imports.get_by_index(func_idx).is_some()
+        || !module
+            .get_func_type(func_idx)
+            .is_some_and(|t| t.params == [WT::I32, WT::I64] && t.results.is_empty())
+    {
+        return false;
+    }
+    let Some(func) = module.get_function(func_idx) else {
+        return false;
+    };
+    func.body.windows(5).any(|w| {
+        matches!(w, [
+            W::Call(index),
+            W::I64Const(32),
+            W::I64ShrU,
+            W::I32WrapI64,
+            W::BrTable { .. },
+        ] if symbol_index_forwarder(module, *index).is_some())
+    }) && func.body.windows(3).any(|w| {
+        matches!(
+            w,
+            [
+                W::LocalGet(0),
+                W::LocalGet(_) | W::I64Const(_),
+                W::I64Store(0)
+            ]
+        )
+    })
+}
+
 /// A helper PROVEN to be an `Option` storage getter writing through an
 /// output pointer: `(out: *mut [i64; 2])`, `out = (0, _)` when the key is
 /// absent and `(1, value)` when it is present with the asserted object tag —
@@ -26411,6 +26556,50 @@ fn is_datakey_dispatcher(module: &WasmModule, func_idx: u32) -> bool {
         }
     }
     has_br_table && func_reaches_symbol_encoder(module, func_idx, 0)
+}
+
+/// A two-variant enum's key constructor: `(selector, payload) -> key` that
+/// passes its arguments and the variants' name pointers straight to a
+/// shared builder, which tests the selector against `0` (`local.get 0;
+/// i64.eqz; if`) where a wider enum has a `br_table`
+/// ([`is_datakey_dispatcher`]). A gate only: the key comes from running it.
+fn is_two_variant_key_ctor(module: &WasmModule, func_idx: u32) -> bool {
+    use crate::wasm::ir::{WasmInstr as W, WasmType as WT};
+    if module.imports.get_by_index(func_idx).is_some()
+        || !module
+            .get_func_type(func_idx)
+            .is_some_and(|t| t.params == [WT::I64, WT::I64] && t.results == [WT::I64])
+    {
+        return false;
+    }
+    let Some(
+        [
+            W::LocalGet(0),
+            W::LocalGet(1),
+            names @ ..,
+            W::Call(builder),
+            W::End,
+        ],
+    ) = module.get_function(func_idx).map(|f| f.body.as_slice())
+    else {
+        return false;
+    };
+    if names.is_empty()
+        || !names.iter().all(|i| matches!(i, W::I32Const(_)))
+        || module.imports.get_by_index(*builder).is_some()
+    {
+        return false;
+    }
+    module.get_function(*builder).is_some_and(|b| {
+        b.body.len() <= DK_MAX_BODY
+            && !b
+                .body
+                .iter()
+                .any(|i| matches!(i, W::Loop { .. } | W::CallIndirect(_) | W::BrTable { .. }))
+            && b.body
+                .windows(3)
+                .any(|w| matches!(w, [W::LocalGet(0), W::I64Eqz, W::If { .. }]))
+    }) && func_reaches_symbol_encoder(module, *builder, 0)
 }
 
 /// For each `Block`/`If` in a flat body: instr index → (matching `End`, `Else`).
@@ -38953,6 +39142,30 @@ fn branch_targets_depth(blocks: &[super::structurize::StructuredBlock], depth: u
         ) => true,
         _ => false,
     })
+}
+
+/// The locals `body`, the rest of a block, writes before a branch that
+/// leaves the block (`br_if 0`, or one nested in it): the code after the
+/// block may see what it wrote.
+fn written_before_another_exit(body: &[super::structurize::StructuredBlock]) -> Vec<u32> {
+    use crate::wasm::ir::WasmInstr;
+    let Some(last) = body
+        .iter()
+        .rposition(|b| branch_targets_depth(std::slice::from_ref(b), 0))
+    else {
+        return Vec::new();
+    };
+    let mut instrs: Vec<&WasmInstr> = Vec::new();
+    collect_instrs(&body[..last], &mut instrs);
+    let mut out: Vec<u32> = Vec::new();
+    for i in instrs {
+        if let WasmInstr::LocalSet(l) | WasmInstr::LocalTee(l) = i
+            && !out.contains(l)
+        {
+            out.push(*l);
+        }
+    }
+    out
 }
 
 /// Can control fall off the end of `blocks`? False only when the last node
@@ -51834,6 +52047,54 @@ mod tests {
         )
         .expect("wat parses");
         crate::wasm::WasmModule::parse(&wasm).expect("module parses")
+    }
+
+    /// soroban-domains builds its two-variant keys through a shared builder
+    /// that tests the selector against `0`: a constant selector gives the
+    /// variant the bytecode builds, an unknown one no variant at all.
+    #[test]
+    fn two_variant_keys_come_from_execution() {
+        let m = WasmModule::parse(include_bytes!(
+            "../../../../benchmark-data/mainnet/soroban-domains-CATRNPHY.wasm"
+        ))
+        .expect("module parses");
+        // `RecordKeys` and `OffersDataKeys`; the shared builder itself takes
+        // the names too, and the `Record` decoder builds no key.
+        assert!(is_two_variant_key_ctor(&m, 52));
+        assert!(is_two_variant_key_ctor(&m, 47));
+        assert!(!is_two_variant_key_ctor(&m, 110));
+        assert!(!is_two_variant_key_ctor(&m, 65));
+        // The out-of-line decoder of a `RecordKeys` argument.
+        assert!(is_enum_decoder_to_out(&m, 38));
+        assert!(!is_enum_decoder_to_out(&m, 43));
+
+        let reg = empty_registry();
+        let rt = None;
+        let first_symbol = |ctx: &LiftContext| match ctx.stack.last() {
+            Some(StackVal::HostCallResult(e)) => match &**e {
+                SorobanExpr::VecConstruct(v) => match v.first() {
+                    Some(SorobanExpr::SymbolLiteral(s)) => s.clone(),
+                    other => panic!("{other:?}"),
+                },
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        };
+        let node = || StackVal::Param("node".into());
+        for (ctor, sel, name) in [
+            (52, 0, "Record"),
+            (52, 1, "SubRecord"),
+            (47, 0, "BuyOffer"),
+            (47, 1, "SaleOffer"),
+        ] {
+            let mut ctx = LiftContext::new(&m, &reg, &[], &rt, Vec::new(), 0);
+            assert!(ctx.try_fold_datakey_dispatcher(ctor, &[StackVal::I64(sel), node()]));
+            assert_eq!(first_symbol(&ctx), name);
+        }
+        cov_mark::check!(two_variant_key_unknown_selector_holed);
+        let mut ctx = LiftContext::new(&m, &reg, &[], &rt, Vec::new(), 0);
+        assert!(ctx.try_fold_datakey_dispatcher(52, &[StackVal::Unknown, node()]));
+        assert!(matches!(ctx.stack.last(), Some(StackVal::Unknown)));
     }
 
     #[test]

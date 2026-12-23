@@ -99,14 +99,20 @@ const DIVERGENCE_CEILING: usize = 0;
 /// is a ratchet like the global one: lower it as the divergences are fixed,
 /// and remove the entry at 0. A divergence in any other contract still fails.
 ///
-/// None at present. `xycloans-CBV4OSTR` was listed at 491 (issue #73: the
+/// `soroban-domains-CATRNPHY` at 180 (issue #66), all in code that read the
+/// same before it compiled: `set_record` (60) and `set_sub` (88) run their
+/// name check's failure after the loop that accepts the name, and lose it
+/// for a name over 15 bytes; `burn_offer` (32) unwraps an offer the contract
+/// first looks for, and traps where it returns `OfferDoesntExist`.
+///
+/// `xycloans-CBV4OSTR` was listed at 491 (issue #73: the
 /// change that made it compile exposed 378 cases that lost an `amount <= 0`
 /// or `balance < amount` guard, 88 that trapped where its `i128` getters
 /// read `0`, 16 `initialize` cases that returned where the original fails
 /// with `AlreadyInitialized`, and 5 `withdraw_matured` cases that trapped);
 /// it was removed at 0 once its decoded `i128` arguments, its defaulting
 /// getters and its table-returned errors were recovered.
-const KNOWN_DIVERGENT_CONTRACTS: &[(&str, usize)] = &[];
+const KNOWN_DIVERGENT_CONTRACTS: &[(&str, usize)] = &[("soroban-domains-CATRNPHY", 180)];
 
 /// Corpus contracts whose output recompiles today and must be executed when
 /// selected. A corpus contract that stops recompiling goes to the
@@ -286,7 +292,13 @@ const EXECUTED_FN_FLOOR: usize = 397;
 /// the first, which stores zeros (issue #66). The output is unchanged; seven
 /// contracts are compared in other states, with 492 more cases in them and 47
 /// more matched on a value.
-const HOLE_CASE_CEILING: usize = 8731;
+///
+/// 10583 with soroban-domains, up from 8731: it compiles and is executed for
+/// the first time (15 functions, 2352 cases; its divergences are counted at
+/// [`KNOWN_DIVERGENT_CONTRACTS`]). 1852 of its cases reach a hole, in 13
+/// functions: all but `burn_offer` and `parse_domain`. The other contracts'
+/// count is unchanged at 8731.
+const HOLE_CASE_CEILING: usize = 10583;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -352,7 +364,10 @@ const HOLE_CASE_CEILING: usize = 8731;
 ///
 /// 130: with those states, fxdao-llp's `deposit`, `migrate_deposits` and
 /// `toggle_pool` reach a hole on some case.
-const HOLE_FN_CEILING: usize = 130;
+///
+/// 143 with soroban-domains, up from 130: its thirteen functions listed at
+/// [`HOLE_CASE_CEILING`].
+const HOLE_FN_CEILING: usize = 143;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against
