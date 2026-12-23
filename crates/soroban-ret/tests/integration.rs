@@ -6847,3 +6847,22 @@ fn a_local_rebound_to_a_field_keeps_the_struct_for_earlier_reads() {
     );
     assert!(!squashed.contains("share.res_index"), "{body}");
 }
+
+/// A Void test of an `Option<T>` parameter is `is_none()`, and past its
+/// diverging guard a use reads the payload (issue #66): blend-backstop's
+/// `add_reward` rendered `to_remove == 2` and keyed
+/// `PoolBalance(to_remove)` with the `Option<Address>` (E0308).
+#[test]
+fn an_option_param_void_test_is_is_none_and_guards_its_payload() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/blend-backstop-CAQQR5SW.wasm"
+    ))
+    .expect("blend backstop should decompile");
+    let body = body_after(&src, "pub fn add_reward(");
+    assert!(body.contains("if to_remove.is_none() {"), "{body}");
+    assert!(!body.contains("to_remove == 2"), "{body}");
+    assert!(
+        body.contains("PoolBalance(to_remove.clone().unwrap())"),
+        "{body}"
+    );
+}

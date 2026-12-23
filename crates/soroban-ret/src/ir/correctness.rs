@@ -2802,7 +2802,15 @@ pub fn integer_flag_conditions(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
         }
     }
     fn rewrite(stmts: Vec<SorobanStmt>, flags: &HashMap<String, bool>) -> Vec<SorobanStmt> {
-        let is_flag = |e: &SorobanExpr| name_of(e).is_some_and(|n| flags.get(&n) == Some(&true));
+        // A collection's `len()` is a `u32`: as a branch condition the
+        // WASM tests it nonzero (issue #66: blend's `new_auction` rendered
+        // `if positions.len() { panic_with_error!(InvalidBid) }`, E0308).
+        let is_len = |e: &SorobanExpr| {
+            matches!(e, SorobanExpr::MethodCall { method, args, .. }
+                if method == "len" && args.is_empty())
+        };
+        let is_flag =
+            |e: &SorobanExpr| is_len(e) || name_of(e).is_some_and(|n| flags.get(&n) == Some(&true));
         stmts
             .into_iter()
             .map(|s| match s {
@@ -2904,9 +2912,6 @@ pub fn integer_flag_conditions(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
         if !changed {
             break;
         }
-    }
-    if !flags.values().any(|v| *v) {
-        return stmts;
     }
     rewrite(stmts, &flags)
 }
@@ -5389,6 +5394,42 @@ pub fn type_bool_struct_fields(
 #[cfg(test)]
 mod bool_struct_field_tests {
     use super::*;
+
+    #[test]
+    fn a_length_tested_as_a_condition_is_tested_nonzero() {
+        let len = SorobanExpr::MethodCall {
+            object: Box::new(SorobanExpr::Local(3)),
+            method: "len".into(),
+            args: vec![],
+        };
+        let iff = |c| SorobanStmt::If {
+            condition: c,
+            then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+            else_body: vec![],
+        };
+        let out =
+            integer_flag_conditions(vec![iff(len.clone()), iff(SorobanExpr::Not(Box::new(len)))]);
+        assert!(
+            matches!(
+                &out[0],
+                SorobanStmt::If {
+                    condition: SorobanExpr::Ne(..),
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
+        assert!(
+            matches!(
+                &out[1],
+                SorobanStmt::If {
+                    condition: SorobanExpr::Eq(..),
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
+    }
 
     #[test]
     fn a_hole_searched_in_a_typed_vec_local_is_typed() {

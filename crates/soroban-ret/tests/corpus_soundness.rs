@@ -1093,7 +1093,13 @@ use std::process::Command;
 /// 88: a local rebound to a field of the struct it held keeps the struct
 /// for the values already read from it (issue #66), so that key reads the
 /// metadata element: each blend pool 2 fewer.
-const ERROR_CEILING: u32 = 88;
+///
+/// 83 (issue #66): a Void test of an `Option<T>` parameter is
+/// `is_none()` and past its diverging guard a use is the payload
+/// (blend-backstop `add_reward`, 4 fewer; 1 more unmasked in the same
+/// function, a `let mut x = todo!()` compared before its type is fixed);
+/// a `len()` branch condition is tested nonzero (each blend pool 1 fewer).
+const ERROR_CEILING: u32 = 83;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
