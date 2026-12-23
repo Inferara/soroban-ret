@@ -11801,6 +11801,38 @@ impl<'a> LiftContext<'a> {
                     let rewrite = early_exit_value_block(body, block_type, &|_| false)
                         .map(|b| (b, None))
                         .or_else(|| {
+                            // A block with no result: `if c { A } else {
+                            // rest }` is the same program whatever the arms
+                            // call (issue #66).
+                            if !matches!(block_type, crate::wasm::ir::BlockType::Empty) {
+                                return None;
+                            }
+                            let b = early_exit_value_block(body, block_type, &|_| true)?;
+                            // Two paths that join: a rest that returns or
+                            // traps leaves nothing to join, and the walk
+                            // reads such a pair off its original shape.
+                            let mut instrs = Vec::new();
+                            collect_instrs(body, &mut instrs);
+                            if never_falls_through(body)
+                                || matches!(
+                                    body.last(),
+                                    Some(
+                                        StructuredBlock::SafetyNetUnreachable
+                                            | StructuredBlock::Instruction(
+                                                crate::wasm::ir::WasmInstr::Unreachable
+                                            )
+                                    )
+                                )
+                                || instrs
+                                    .iter()
+                                    .any(|i| matches!(i, crate::wasm::ir::WasmInstr::Return))
+                            {
+                                return None;
+                            }
+                            cov_mark::hit!(early_exit_block_made_if_else);
+                            Some((b, None))
+                        })
+                        .or_else(|| {
                             let b = early_exit_value_block(body, block_type, &|t| {
                                 is_symbol_builder(module, t)
                             })?;
@@ -26631,10 +26663,11 @@ fn is_datakey_dispatcher(module: &WasmModule, func_idx: u32) -> bool {
 }
 
 /// A two-variant enum's key constructor: `(selector, payload) -> key` that
-/// passes its arguments and the variants' name pointers straight to a
-/// shared builder, which tests the selector against `0` (`local.get 0;
-/// i64.eqz; if`) where a wider enum has a `br_table`
-/// ([`is_datakey_dispatcher`]). A gate only: the key comes from running it.
+/// tests the selector against `0` (`local.get 0; i64.eqz; if`) where a
+/// wider enum has a `br_table` ([`is_datakey_dispatcher`]). It builds the
+/// key itself (ybx's `DistributorKey`), or passes its arguments and the
+/// variants' name pointers straight to a builder it shares with another
+/// enum (soroban-domains). A gate only: the key comes from running it.
 fn is_two_variant_key_ctor(module: &WasmModule, func_idx: u32) -> bool {
     use crate::wasm::ir::{WasmInstr as W, WasmType as WT};
     if module.imports.get_by_index(func_idx).is_some()
@@ -26644,34 +26677,38 @@ fn is_two_variant_key_ctor(module: &WasmModule, func_idx: u32) -> bool {
     {
         return false;
     }
-    let Some(
-        [
-            W::LocalGet(0),
-            W::LocalGet(1),
-            names @ ..,
-            W::Call(builder),
-            W::End,
-        ],
-    ) = module.get_function(func_idx).map(|f| f.body.as_slice())
-    else {
-        return false;
+    let builds = |f: u32| {
+        module.imports.get_by_index(f).is_none()
+            && module.get_function(f).is_some_and(|b| {
+                b.body.len() <= DK_MAX_BODY
+                    && !b.body.iter().any(|i| {
+                        matches!(i, W::Loop { .. } | W::CallIndirect(_) | W::BrTable { .. })
+                    })
+                    && b.body.windows(4).any(|w| {
+                        matches!(
+                            w,
+                            [W::LocalGet(0), W::I64Eqz, W::If { .. }, _]
+                                | [W::LocalGet(0), W::I64Eqz, W::I32Eqz, W::If { .. }]
+                        )
+                    })
+            })
+            && func_reaches_symbol_encoder(module, f, 0)
     };
-    if names.is_empty()
-        || !names.iter().all(|i| matches!(i, W::I32Const(_)))
-        || module.imports.get_by_index(*builder).is_some()
-    {
-        return false;
+    match module.get_function(func_idx).map(|f| f.body.as_slice()) {
+        Some(
+            [
+                W::LocalGet(0),
+                W::LocalGet(1),
+                names @ ..,
+                W::Call(builder),
+                W::End,
+            ],
+        ) if !names.is_empty() && names.iter().all(|i| matches!(i, W::I32Const(_))) => {
+            builds(*builder)
+        }
+        Some(_) => builds(func_idx),
+        None => false,
     }
-    module.get_function(*builder).is_some_and(|b| {
-        b.body.len() <= DK_MAX_BODY
-            && !b
-                .body
-                .iter()
-                .any(|i| matches!(i, W::Loop { .. } | W::CallIndirect(_) | W::BrTable { .. }))
-            && b.body
-                .windows(3)
-                .any(|w| matches!(w, [W::LocalGet(0), W::I64Eqz, W::If { .. }]))
-    }) && func_reaches_symbol_encoder(module, *builder, 0)
 }
 
 /// For each `Block`/`If` in a flat body: instr index → (matching `End`, `Else`).
@@ -52167,6 +52204,17 @@ mod tests {
         let mut ctx = LiftContext::new(&m, &reg, &[], &rt, Vec::new(), 0);
         assert!(ctx.try_fold_datakey_dispatcher(52, &[StackVal::Unknown, node()]));
         assert!(matches!(ctx.stack.last(), Some(StackVal::Unknown)));
+        // ybx's constructor tests the selector itself.
+        let ybx = WasmModule::parse(include_bytes!(
+            "../../../../benchmark-data/mainnet/ybx-claim-contract-CBBM3WOK.wasm"
+        ))
+        .expect("module parses");
+        assert!(is_two_variant_key_ctor(&ybx, 24));
+        for (sel, name) in [(0, "Claim"), (1, "Dist")] {
+            let mut ctx = LiftContext::new(&ybx, &reg, &[], &rt, Vec::new(), 0);
+            assert!(ctx.try_fold_datakey_dispatcher(24, &[StackVal::I64(sel), node()]));
+            assert_eq!(first_symbol(&ctx), name);
+        }
     }
 
     #[test]
