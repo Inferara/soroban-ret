@@ -17994,6 +17994,7 @@ fn lift_function_body_parts(
     let mut lifted =
         lift_function_body_once(wasm_module, registry, func_index, params, return_type);
     lifted.stmts = variant_tests_as_matches(std::mem::take(&mut lifted.stmts), registry);
+    lifted.stmts = hole_joined_enum_parts(std::mem::take(&mut lifted.stmts));
     // A decoded enum argument's discriminant or payload read by the body
     // itself (a `match` on the argument): the lifter does not model the parts
     // apart from the argument, and the code around such a read is lifted
@@ -18024,6 +18025,63 @@ fn lift_function_body_parts(
     let plain = lift_function_body_once(wasm_module, registry, func_index, params, return_type);
     ENUM_ARG_DECODE.with(|c| c.set(true));
     plain
+}
+
+/// A join of two paths carries every local that differs between them, among
+/// them one that held a decoded enum argument's discriminant or payload on
+/// one path and was reused on the other (soroban-domains' offer getter,
+/// issue #66). Stored there, the part is a hole, which is what a read of the
+/// variable then gives; the function need not be lifted without its decoded
+/// argument for it. A part read any other way still makes it so.
+fn hole_joined_enum_parts(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    let part = |e: &SorobanExpr| {
+        matches!(e, SorobanExpr::MethodCall { method, .. }
+            if method == ENUM_DISC_MARK || method == ENUM_PAYLOAD_MARK)
+    };
+    let go = hole_joined_enum_parts;
+    stmts
+        .into_iter()
+        .map(|s| match s {
+            SorobanStmt::Let {
+                name,
+                mutable: true,
+                value,
+            } if part(&value) => {
+                cov_mark::hit!(joined_enum_part_holed);
+                SorobanStmt::Let {
+                    name,
+                    mutable: true,
+                    value: SorobanExpr::UnknownVal,
+                }
+            }
+            SorobanStmt::Assign { target, value } if part(&value) => SorobanStmt::Assign {
+                target,
+                value: SorobanExpr::UnknownVal,
+            },
+            SorobanStmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => SorobanStmt::If {
+                condition,
+                then_body: go(then_body),
+                else_body: go(else_body),
+            },
+            SorobanStmt::Match { scrutinee, arms } => SorobanStmt::Match {
+                scrutinee,
+                arms: arms
+                    .into_iter()
+                    .map(|a| MatchArm {
+                        pattern: a.pattern,
+                        body: go(a.body),
+                    })
+                    .collect(),
+            },
+            SorobanStmt::Loop { body } => SorobanStmt::Loop { body: go(body) },
+            SorobanStmt::Block(body) => SorobanStmt::Block(go(body)),
+            other => other,
+        })
+        .collect()
 }
 
 /// `if <p's discriminant> == k { a } else { b }`, `p` a decoded enum
@@ -19098,7 +19156,9 @@ fn lift_inline_call_in(
             &mut structured,
             &|f| {
                 (exact && detect_i128_intrinsic(wasm_module, f).is_some())
-                    || (getter && checks_contract_storage(wasm_module, f))
+                    || (getter
+                        && (checks_contract_storage(wasm_module, f)
+                            || is_contract_data_read(wasm_module, f)))
             },
             &[],
             &[],
@@ -24547,6 +24607,18 @@ fn checks_contract_storage(module: &WasmModule, f: u32) -> bool {
             MAX_INLINE_CALL_DEPTH,
         ),
     }
+}
+
+/// Whether `f` is the host's `get_contract_data`: in a getter, a region that
+/// reads is one the check before it guards, also where the check itself was
+/// made once ahead of the region (issue #66: soroban-domains' offer getter
+/// reads either of two records after one `has`, and read them on the path
+/// where neither is stored).
+fn is_contract_data_read(module: &WasmModule, f: u32) -> bool {
+    module
+        .imports
+        .get_by_index(f)
+        .is_some_and(|h| h.module == HostModule::Ledger && h.name == "get_contract_data")
 }
 
 fn reads_contract_storage(module: &WasmModule, f: u32) -> bool {

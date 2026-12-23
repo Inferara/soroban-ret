@@ -6945,3 +6945,49 @@ fn a_two_variant_key_names_the_variant_its_selector_picks() {
     assert!(!body.contains("record.amount"), "{body}");
     assert!(!body.contains("&min_duration"), "{body}");
 }
+
+/// soroban-domains checks a name by walking it: at most 15 bytes, each a
+/// letter, accepted when the walk runs out (issue #66). The loop's exit was
+/// lost, so every accepted name ran into the failure after the loop, and the
+/// failure for a longer name was gone. `burn_offer` looks for the offer once
+/// and reads it only if it is there.
+#[test]
+fn a_check_that_loops_and_a_read_after_one_lookup_keep_their_paths() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/soroban-domains-CATRNPHY.wasm"
+    ))
+    .expect("soroban-domains should decompile");
+    let of = |f: &str| {
+        let body = body_after(&src, f);
+        body[..body.find("\n    }\n").unwrap_or(body.len())].to_string()
+    };
+    let fail = "panic_with_error!(&env, ContractErrors::InvalidDomain);";
+    for f in ["pub fn set_record(", "pub fn set_sub("] {
+        let body = of(f);
+        let check = &body[body.find(".len() <= 15 {").expect("length test")..];
+        let walk = &check[..check.find("        } else {").expect("else")];
+        // The failure is inside the loop, not after it.
+        assert!(
+            walk.trim_end()
+                .ends_with(&format!("{fail}\n            }}")),
+            "{body}"
+        );
+        let long = &check[walk.len()..];
+        assert!(
+            long.starts_with(&format!(
+                "        }} else {{\n            {fail}\n        }}\n"
+            )),
+            "{body}"
+        );
+    }
+    let body = of("pub fn burn_offer(");
+    assert!(
+        body.contains("let exists = env.storage().persistent().has(&key);"),
+        "{body}"
+    );
+    assert_eq!(
+        body.matches("if !exists {").count(),
+        body.matches(".get::<_, Val>(&key)").count(),
+        "{body}"
+    );
+}

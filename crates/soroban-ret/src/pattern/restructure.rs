@@ -1967,6 +1967,12 @@ fn apply(
 /// one label nearer, so the binding stays in scope for the code after
 /// (`untee`); comet's `gulp` updates its record map in place.
 ///
+/// When `Y` is only a trap, `X` may also be a check that walks its input:
+/// `..; loop { ..; br_if out; .. } trap`, passed when the loop leaves for
+/// the end (soroban-domains' name check, `if len <= 15 { loop { if len == 0
+/// { return }; .. } fail } fail`, issue #66). Read as falling out of the
+/// loop, the accepted name ran into the failure ([`accepting_loop_arm`]).
+///
 /// `Y`'s branches past it are retargeted for the new label. Applied in
 /// every nested sequence; returns how many it rewrote.
 pub fn else_the_rest(seq: &mut Vec<StructuredBlock>) -> usize {
@@ -2014,6 +2020,24 @@ fn else_the_rest_in(seq: &mut Vec<StructuredBlock>, loop_body: bool, same: u32) 
             i += 1;
             continue;
         };
+        if else_body.is_empty()
+            && only_traps(&seq[i + 1..])
+            && let Some(arm) = accepting_loop_arm(then_body, same)
+        {
+            cov_mark::hit!(accepting_loop_gets_its_trap_as_else);
+            let trap = seq.split_off(i + 1);
+            if let StructuredBlock::IfElse {
+                then_body,
+                else_body,
+                ..
+            } = &mut seq[i]
+            {
+                *then_body = arm;
+                *else_body = trap;
+            }
+            n += 1;
+            break;
+        }
         if !else_body.is_empty() || !leaves_to_the_end(then_body, same, only_traps(&seq[i + 1..])) {
             i += 1;
             continue;
@@ -2063,6 +2087,91 @@ fn else_the_rest_in(seq: &mut Vec<StructuredBlock>, loop_body: bool, same: u32) 
         break;
     }
     n
+}
+
+/// `arm`, an `if` arm `pre; loop { .. } trap` that only its loop leaves, and
+/// only for the end of the sequence holding the `if` (or one of the `same`
+/// labels past it that end there): with those branches sent to the arm's
+/// own end, the same place once nothing follows the `if`. `None` for any
+/// other arm, or a loop nothing leaves.
+fn accepting_loop_arm(arm: &[StructuredBlock], same: u32) -> Option<Vec<StructuredBlock>> {
+    use StructuredBlock as SB;
+    // Whether a branch in `seq`, `depth` labels below the arm, leaves it.
+    fn stays(seq: &[SB], depth: u32) -> bool {
+        seq.iter().all(|b| match b {
+            SB::Instruction(WasmInstr::Br(k) | WasmInstr::BrIf(k)) => *k < depth,
+            SB::Instruction(WasmInstr::BrTable { targets, default }) => targets
+                .iter()
+                .chain(std::iter::once(default))
+                .all(|k| *k < depth),
+            SB::Instruction(WasmInstr::Return) => false,
+            SB::Block { body, .. } | SB::Loop { body, .. } => stays(body, depth + 1),
+            SB::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => stays(then_body, depth + 1) && stays(else_body, depth + 1),
+            _ => true,
+        })
+    }
+    fn to_arm_end(
+        seq: &[SB],
+        depth: u32,
+        same: u32,
+        left: &std::cell::Cell<bool>,
+    ) -> Option<Vec<SB>> {
+        let to = |k: u32| -> Option<u32> {
+            if k < depth {
+                return Some(k);
+            }
+            // `depth` is the arm's own end, where the trap follows the loop.
+            (depth + 1..=depth + 1 + same).contains(&k).then(|| {
+                left.set(true);
+                depth
+            })
+        };
+        let mut out = Vec::with_capacity(seq.len());
+        for b in seq {
+            out.push(match b {
+                SB::Instruction(WasmInstr::Br(k)) => SB::Instruction(WasmInstr::Br(to(*k)?)),
+                SB::Instruction(WasmInstr::BrIf(k)) => SB::Instruction(WasmInstr::BrIf(to(*k)?)),
+                SB::Instruction(WasmInstr::Return) => return None,
+                SB::Instruction(WasmInstr::BrTable { .. })
+                    if !stays(std::slice::from_ref(b), depth) =>
+                {
+                    return None;
+                }
+                SB::Block { block_type, body } => SB::Block {
+                    block_type: block_type.clone(),
+                    body: to_arm_end(body, depth + 1, same, left)?,
+                },
+                SB::Loop { block_type, body } => SB::Loop {
+                    block_type: block_type.clone(),
+                    body: to_arm_end(body, depth + 1, same, left)?,
+                },
+                SB::IfElse {
+                    block_type,
+                    then_body,
+                    else_body,
+                } => SB::IfElse {
+                    block_type: block_type.clone(),
+                    then_body: to_arm_end(then_body, depth + 1, same, left)?,
+                    else_body: to_arm_end(else_body, depth + 1, same, left)?,
+                },
+                other => other.clone(),
+            });
+        }
+        Some(out)
+    }
+    let at = arm.iter().position(|b| matches!(b, SB::Loop { .. }))?;
+    let (pre, rest) = arm.split_at(at);
+    let (lp, trap) = rest.split_first()?;
+    if !stays(pre, 0) || !only_traps(trap) {
+        return None;
+    }
+    let left = std::cell::Cell::new(false);
+    let lp = to_arm_end(std::slice::from_ref(lp), 0, same, &left)?;
+    left.get().then(|| [pre, &lp, trap].concat())
 }
 
 /// Every path through `arm` (an `if` arm) ends in a trap or in a branch to
@@ -3441,6 +3550,51 @@ mod tests {
             format!("{:?}", [trap(), vec![ins(BrIf(1))]].concat())
         );
         assert_eq!(format!("{:?}", body[1]), format!("{:?}", ins(Call(77))));
+    }
+
+    /// soroban-domains' name check, `block { if c { loop { ..; br_if 2; ..;
+    /// br_if 0 } trap } trap }`: the loop's exit accepts the name. Its trap
+    /// for `!c` is the `else`, and the exit goes to the `if`'s end.
+    #[test]
+    fn a_check_that_loops_gets_its_trap_as_else() {
+        let looping = |exit| StructuredBlock::Loop {
+            block_type: BlockType::Empty,
+            body: vec![
+                ins(LocalGet(0)),
+                ins(BrIf(exit)),
+                ins(Call(12)),
+                ins(LocalGet(1)),
+                ins(BrIf(0)),
+            ],
+        };
+        let check = |exit| {
+            vec![block(
+                [
+                    vec![
+                        ins(LocalGet(0)),
+                        if_([vec![looping(exit)], trap()].concat(), vec![]),
+                    ],
+                    trap(),
+                ]
+                .concat(),
+            )]
+        };
+        let mut body = check(2);
+        assert_eq!(else_the_rest(&mut body), 1);
+        let want = vec![block(vec![
+            ins(LocalGet(0)),
+            if_([vec![looping(1)], trap()].concat(), trap()),
+        ])];
+        assert_eq!(format!("{body:?}"), format!("{want:?}"));
+        // An exit to the trap after the loop is no acceptance, and one past
+        // the block may skip code after it: both are left as they are.
+        for exit in [1, 3] {
+            let mut other = check(exit);
+            other.push(ins(Call(5)));
+            let before = format!("{other:?}");
+            assert_eq!(else_the_rest(&mut other), 0, "{exit}");
+            assert_eq!(format!("{other:?}"), before);
+        }
     }
 
     /// A branch to a further label is the same exit when nothing runs
