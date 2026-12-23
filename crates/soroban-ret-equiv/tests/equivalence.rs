@@ -272,7 +272,11 @@ const EXECUTED_FN_FLOOR: usize = 140;
 /// `resolution`, whose `/ 1000` was lost too (every stored resolution here
 /// is 0, so no case told them apart). The other contracts' count is
 /// unchanged at 7239.
-const HOLE_CASE_CEILING: usize = 8429;
+///
+/// 8385, down from 8429: reflector's `history_retention_period`,
+/// `last_timestamp` and `resolution` return their stored value divided by
+/// 1000 (issue #66).
+const HOLE_CASE_CEILING: usize = 8385;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -333,7 +337,9 @@ const HOLE_CASE_CEILING: usize = 8429;
 ///
 /// 133 with reflector's two builds, up from 101: the sixteen functions of
 /// each listed at [`HOLE_CASE_CEILING`].
-const HOLE_FN_CEILING: usize = 133;
+///
+/// 127: those three getters, in each of reflector's two builds.
+const HOLE_FN_CEILING: usize = 127;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against

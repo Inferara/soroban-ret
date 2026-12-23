@@ -4592,18 +4592,11 @@ fn a_bare_option_read_is_not_a_plain_return_value() {
         "../../../benchmark-data/mainnet/reflector-CAFJZQWS.wasm"
     ))
     .expect("reflector should decompile");
-    let body = body_after(&src, "pub fn last_timestamp(");
-    assert!(body.contains("todo!("), "{body}");
     let body = body_after(&src, "pub fn history_retention_period(");
-    let body = &body[..body.find("\n    }").unwrap_or(body.len())];
     // The contract returns `Some(p / 1000)` for a nonzero stored `p` and
-    // `None` otherwise: returning the read is a wrong value (the equivalence
-    // gate, once reflector compiled: `None` against `Some(0)`).
-    assert!(body.contains("todo!("), "the read is not the value: {body}");
-    // Likewise `resolution`, the stored value divided by 1000.
-    let body = body_after(&src, "pub fn resolution(");
-    let body = &body[..body.find("\n    }").unwrap_or(body.len())];
-    assert!(body.contains("todo!("), "the read is not the value: {body}");
+    // `None` otherwise, not the read (checked by the equivalence gate).
+    assert!(body.contains(".unwrap_or(0) != 0 {"), "{body}");
+    assert!(body.contains(".unwrap_or(0) / 1000)"), "{body}");
 }
 
 /// An `if` arm of a `()` function that ends in the function's `return`
@@ -6891,6 +6884,33 @@ fn a_collection_a_loop_updates_in_place_is_a_let_mut() {
     assert!(rest.contains("var_0.pop_back();"), "{body}");
     assert!(
         rest.contains(".set(&String::from_str(&env, \"cache\"), &var_0);"),
+        "{body}"
+    );
+}
+
+/// Reflector stores milliseconds and returns seconds: a `u64` or `u32` read,
+/// defaulted or unwrapped, divided by a constant (issue #66). The division
+/// was unknown to the lift, and `resolution` returned the stored value. A
+/// quotient whose low word the contract takes is cast.
+#[test]
+fn a_typed_read_divided_by_a_constant_is_the_quotient() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/reflector-CALI2BYU.wasm"
+    ))
+    .expect("reflector should decompile");
+    let of = |f: &str| {
+        let body = body_after(&src, f);
+        body[..body.find("\n    }").unwrap_or(body.len())].to_string()
+    };
+    for f in ["pub fn last_timestamp(", "pub fn resolution("] {
+        let body = of(f);
+        assert!(body.trim_end().ends_with("/ 1000"), "{body}");
+        assert!(!body.contains("todo!("), "{body}");
+    }
+    assert!(of("pub fn last_timestamp(").contains(".unwrap_or(0)"));
+    let body = of("pub fn set_price(");
+    assert!(
+        body.contains(".unwrap_or(0) / 5000) as u32) << 1) + 2 > 16 {"),
         "{body}"
     );
 }

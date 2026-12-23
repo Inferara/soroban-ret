@@ -4171,6 +4171,74 @@ impl<'a> LiftContext<'a> {
         Some(true)
     }
 
+    /// The SDK's `u64` encoders, known by exact shape: `TryIntoVal` to an
+    /// out pointer ([`SdkHelper::U64EncodeOut`]) writes `Ok` and the value,
+    /// and `Option<u64>`'s `IntoVal` ([`SdkHelper::OptionU64Encode`]) is
+    /// `Some(v)` or `None` by its flag. Lowered only for a value proven to
+    /// be a `u64` ([`is_u64_expr`]) and a flag that is a test (a comparison,
+    /// or a read's `is_some()`), whose low bit is its truth; otherwise the
+    /// walk goes on as before.
+    #[inline(never)]
+    fn try_lower_sdk_u64_encode(
+        &mut self,
+        target_idx: u32,
+        args: &[StackVal],
+        num_results: usize,
+    ) -> Option<bool> {
+        let is_u64 = |v: &StackVal| {
+            matches!(v, StackVal::HostCallResult(e)
+                if FUNCTION_PARAMS.with(|p| is_u64_expr(e, &p.borrow())))
+        };
+        match (args, num_results) {
+            ([StackVal::FrameSlot(id, base), v], 0)
+                if base.is_static()
+                    && is_u64(v)
+                    && sdk_helper_kind(self.wasm_module, target_idx)
+                        == Some(SdkHelper::U64EncodeOut) =>
+            {
+                cov_mark::hit!(sdk_u64_encode_out_folded);
+                let (id, base) = (*id, base.base);
+                {
+                    let mut slots = self.frame_slots.borrow_mut();
+                    slots.insert((id, base), StackVal::I64(0));
+                    slots.insert((id, base + 8), v.clone());
+                }
+                self.note_slot_written((id, base));
+                self.note_slot_written((id, base + 8));
+                Some(true)
+            }
+            ([some, v], 1)
+                if is_u64(v)
+                    && (matches!(some, StackVal::Compare(..) | StackVal::Eqz(_))
+                        || is_option_getter_disc(some))
+                    && sdk_helper_kind(self.wasm_module, target_idx)
+                        == Some(SdkHelper::OptionU64Encode) =>
+            {
+                let expr = |v: &StackVal| {
+                    stack_val_to_expr(
+                        v,
+                        self.params,
+                        self.registry,
+                        Some(&self.frame_slots.borrow()),
+                    )
+                };
+                let cond = expr(some);
+                if expr_has_hole(&cond) {
+                    return None;
+                }
+                cov_mark::hit!(sdk_option_u64_encode_folded);
+                let value = SorobanExpr::Select {
+                    cond: Box::new(cond),
+                    then_val: Box::new(SorobanExpr::Some(Box::new(expr(v)))),
+                    else_val: Box::new(SorobanExpr::None),
+                };
+                self.stack.push(StackVal::HostCallResult(Box::new(value)));
+                Some(true)
+            }
+            _ => None,
+        }
+    }
+
     /// The SDK's `i128`/`u128` `IntoVal` ([`SdkHelper::I128Encode`],
     /// [`SdkHelper::U128Encode`], known by exact shape) encodes exactly the
     /// value its `(lo, hi)` limbs make up. Walked, its small-value arm
@@ -4827,6 +4895,9 @@ impl<'a> LiftContext<'a> {
             mutable: false,
             value,
         });
+        if getter.value == ProtoGetterValue::U32 {
+            U32_VALUE_BINDINGS.with(|b| b.borrow_mut().insert(var_idx));
+        }
         if getter.auth_only {
             self.stmts
                 .push(SorobanStmt::Expr(SorobanExpr::RequireAuth(Box::new(
@@ -8743,6 +8814,12 @@ impl<'a> LiftContext<'a> {
                             // and the value (issue #66).
                             handled
                         } else if let Some(handled) =
+                            self.try_lower_sdk_u64_encode(*target_idx, &args, num_results)
+                        {
+                            // `u64`'s `TryIntoVal`, `Option<u64>`'s
+                            // `IntoVal`: the value itself (issue #66).
+                            handled
+                        } else if let Some(handled) =
                             self.try_lower_sdk_int_encode(*target_idx, &args, num_results)
                         {
                             // The SDK's 128-bit `IntoVal`: the value its
@@ -9820,6 +9897,18 @@ impl<'a> LiftContext<'a> {
                 let v = self.stack.pop().unwrap_or(StackVal::Unknown);
                 match v {
                     StackVal::I64(x) => self.stack.push(StackVal::I32(x as i32)),
+                    // The low word of a computed `u64`: `v as u32`.
+                    StackVal::HostCallResult(e)
+                        if is_computed_u64(&e)
+                            && FUNCTION_PARAMS.with(|p| is_u64_expr(&e, &p.borrow())) =>
+                    {
+                        cov_mark::hit!(computed_u64_wrapped);
+                        self.stack
+                            .push(StackVal::HostCallResult(Box::new(SorobanExpr::CastAs {
+                                value: e,
+                                target_type: "u32".to_string(),
+                            })));
+                    }
                     other => self.stack.push(other), // Preserve identity for non-constants
                 }
             }
@@ -10166,6 +10255,10 @@ impl<'a> LiftContext<'a> {
                         cov_mark::hit!(option_getter_reencode_folded);
                         self.stack.push(opt);
                     }
+                    // The read's value, or a constant when it is absent.
+                    _ if let Some(v) = option_unwrap_or(&cond, &val1, &val2) => {
+                        self.stack.push(v);
+                    }
                     // The condition is not known here, so neither operand
                     // alone is the result. Keep all three (issue #80): the
                     // old "default to val1" rendered a guess as a value.
@@ -10266,6 +10359,9 @@ impl<'a> LiftContext<'a> {
                     (StackVal::I32(x), StackVal::I32(y)) if *y != 0 => {
                         self.stack.push(StackVal::I32(x / y));
                     }
+                    _ if matches!(instr, WasmInstr::I32DivU) => self
+                        .stack
+                        .push(unsigned_div(&a, &b).unwrap_or(StackVal::Unknown)),
                     _ => self.stack.push(StackVal::Unknown),
                 }
             }
@@ -10286,6 +10382,9 @@ impl<'a> LiftContext<'a> {
                     (StackVal::I64(x), StackVal::I64(y)) if *y != 0 => {
                         self.stack.push(StackVal::I64(x / y));
                     }
+                    _ if matches!(instr, WasmInstr::I64DivU) => self
+                        .stack
+                        .push(unsigned_div(&a, &b).unwrap_or(StackVal::Unknown)),
                     _ => self.stack.push(StackVal::Unknown),
                 }
             }
@@ -17977,6 +18076,7 @@ fn lift_function_body_once(
     U64_OPTION_BINDINGS.with(|b| b.borrow_mut().clear());
     INT128_BINDINGS.with(|b| b.borrow_mut().clear());
     U64_LOOP_VARS.with(|b| b.borrow_mut().clear());
+    U32_VALUE_BINDINGS.with(|b| b.borrow_mut().clear());
     LOWERED_ENUM_ITER.with(|c| *c.borrow_mut() = None);
     LOWERED_ENUM_PARAMS.with(|c| c.borrow_mut().clear());
     ABSORBED_ENUM_ARGS.with(|m| m.borrow_mut().clear());
@@ -23037,6 +23137,14 @@ enum SdkHelper {
     /// `(out, lo: i64, hi: i64)`: `i128`'s `TryIntoVal`, the `Val` as
     /// [`SdkHelper::I128Encode`] makes it; `out = [0, val]`, always `Ok`.
     I128EncodeOut,
+    /// `(out, v: i64)`: `u64`'s `TryIntoVal` — the small encoding
+    /// `(v << 8) | 6` when `v < 2^56`, else `obj_from_u64(v)`;
+    /// `out = [0, val]`, always `Ok`.
+    U64EncodeOut,
+    /// `(some: i64, v: i64) -> Val`: `Option<u64>`'s `IntoVal` — `Void`
+    /// when `some & 1 == 0`, else `v` as [`SdkHelper::U64EncodeOut`] makes
+    /// it (whose `Err` it traps on is never written).
+    OptionU64Encode,
 }
 
 /// The SDK's `Result<T, E>` `IntoVal` for a `T` held as one `Val` (a
@@ -23189,6 +23297,10 @@ const SDK_LEDGER_TIMESTAMP_SHAPE: &str =
     include_str!("known_shapes/soroban_sdk_ledger_timestamp.txt");
 const SDK_I128_TRY_INTO_VAL_OUT_SHAPE: &str =
     include_str!("known_shapes/soroban_sdk_i128_try_into_val_out.txt");
+const SDK_U64_TRY_INTO_VAL_OUT_SHAPE: &str =
+    include_str!("known_shapes/soroban_sdk_u64_try_into_val_out.txt");
+const SDK_OPTION_U64_INTO_VAL_SHAPE: &str =
+    include_str!("known_shapes/soroban_sdk_option_u64_into_val.txt");
 /// `soroban-fixed-point-math`'s `i128` `fixed_mul_floor` as comet's build
 /// compiles it (the denominator's high word a constant `0`): `Some(x * y
 /// / d)` rounded toward negative infinity, `None` on overflow.
@@ -23253,6 +23365,10 @@ fn sdk_helper_kind(module: &WasmModule, func_idx: u32) -> Option<SdkHelper> {
         Some(SdkHelper::LedgerTimestamp)
     } else if is(SDK_I128_TRY_INTO_VAL_OUT_SHAPE) {
         Some(SdkHelper::I128EncodeOut)
+    } else if is(SDK_U64_TRY_INTO_VAL_OUT_SHAPE) {
+        Some(SdkHelper::U64EncodeOut)
+    } else if is(SDK_OPTION_U64_INTO_VAL_SHAPE) {
+        Some(SdkHelper::OptionU64Encode)
     } else {
         None
     }
@@ -23415,6 +23531,9 @@ thread_local! {
     static EXACT_LOOP_DECLINED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Loop-carried variables ([`LiftContext::try_lift_exact_loop`]) declared
     /// from a `u64` value, so of Rust type `u64`; reset per function.
+    /// Bindings that hold a `u32` a proven getter read: `get::<_, u32>(&k)`
+    /// unwrapped, defaulted or failing when the key is absent.
+    static U32_VALUE_BINDINGS: RefCell<std::collections::HashSet<u32>> = RefCell::new(std::collections::HashSet::new());
     static U64_LOOP_VARS: RefCell<std::collections::HashSet<u32>> = RefCell::new(std::collections::HashSet::new());
     /// The enum argument's iterator whose element 0
     /// [`LiftContext::try_lower_iter_next_call`] lowered last in the function
@@ -24114,8 +24233,37 @@ fn is_u32_option_value(e: &SorobanExpr) -> bool {
                 if U32_OPTION_BINDINGS.with(|b| b.borrow().contains(&n))))
 }
 
+/// True when `e` is of Rust type `u32` by construction: the value of a
+/// `u32` read, bare or defaulted, a `u32` parameter, such a value divided by
+/// a constant ([`unsigned_div`]), or a computed `u64` cast to one.
+fn is_u32_expr(e: &SorobanExpr, params: &[FnParam]) -> bool {
+    match e {
+        SorobanExpr::MethodCall {
+            object,
+            method,
+            args,
+        } if method == "unwrap_or" => {
+            matches!(args.as_slice(), [SorobanExpr::U32Literal(_)])
+                && matches!(**object, SorobanExpr::Local(n)
+                    if U32_OPTION_BINDINGS.with(|b| b.borrow().contains(&n)))
+        }
+        SorobanExpr::Param(p) => params
+            .iter()
+            .any(|q| q.name == *p && q.type_def == ScSpecTypeDef::U32),
+        SorobanExpr::Local(n) => U32_VALUE_BINDINGS.with(|b| b.borrow().contains(n)),
+        SorobanExpr::Div(a, b) => {
+            matches!(**b, SorobanExpr::U32Literal(_)) && is_u32_expr(a, params)
+        }
+        SorobanExpr::CastAs { value, target_type } => {
+            target_type == "u32" && is_computed_u64(value) && is_u64_expr(value, params)
+        }
+        _ => is_u32_option_value(e),
+    }
+}
+
 /// True when `e` is of Rust type `u64` by construction: the value of a
-/// decoded `u64` read, a `u64` parameter, or a `u64` loop variable.
+/// decoded `u64` read, bare or defaulted, a `u64` parameter, a `u64` loop
+/// variable, or such a value divided by a constant ([`unsigned_div`]).
 fn is_u64_expr(e: &SorobanExpr, params: &[FnParam]) -> bool {
     match e {
         SorobanExpr::MethodCall {
@@ -24123,8 +24271,8 @@ fn is_u64_expr(e: &SorobanExpr, params: &[FnParam]) -> bool {
             method,
             args,
         } => {
-            method == "unwrap"
-                && args.is_empty()
+            (method == "unwrap" && args.is_empty()
+                || method == "unwrap_or" && matches!(args.as_slice(), [SorobanExpr::U64Literal(_)]))
                 && matches!(**object, SorobanExpr::Local(n)
                     if U64_OPTION_BINDINGS.with(|b| b.borrow().contains(&n)))
         }
@@ -24132,8 +24280,82 @@ fn is_u64_expr(e: &SorobanExpr, params: &[FnParam]) -> bool {
             .iter()
             .any(|q| q.name == *p && q.type_def == ScSpecTypeDef::U64),
         SorobanExpr::Local(n) => U64_LOOP_VARS.with(|b| b.borrow().contains(n)),
+        SorobanExpr::Div(a, b) => {
+            matches!(**b, SorobanExpr::U64Literal(_)) && is_u64_expr(a, params)
+        }
         _ => false,
     }
+}
+
+/// A `u64` the lift computed (a defaulted read, a quotient): plain integers,
+/// never a raw `Val` whose `i32.wrap_i64` reads its tag.
+fn is_computed_u64(e: &SorobanExpr) -> bool {
+    match e {
+        SorobanExpr::Div(..) => true,
+        SorobanExpr::MethodCall { method, .. } => method == "unwrap_or",
+        _ => false,
+    }
+}
+
+/// `select(x.unwrap(), c, x.is_some())` of a proven `Option<u32>` or
+/// `Option<u64>` read `x` with a constant `c`: `x.unwrap_or(c)`. The read's
+/// type gives the constant's.
+fn option_unwrap_or(cond: &StackVal, val1: &StackVal, val2: &StackVal) -> Option<StackVal> {
+    let part = |v: &StackVal, m: &str| match v {
+        StackVal::HostCallResult(e) if is_option_part_read(e) => match &**e {
+            SorobanExpr::MethodCall { object, method, .. } if method == m => match **object {
+                SorobanExpr::Local(n) => Some(n),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    };
+    let n = part(cond, "is_some")?;
+    if part(val1, "unwrap")? != n {
+        return None;
+    }
+    let default = match val2 {
+        StackVal::I64(c) if U64_OPTION_BINDINGS.with(|b| b.borrow().contains(&n)) => {
+            SorobanExpr::U64Literal(*c as u64)
+        }
+        StackVal::I32(c) if U32_OPTION_BINDINGS.with(|b| b.borrow().contains(&n)) => {
+            SorobanExpr::U32Literal(*c as u32)
+        }
+        _ => return None,
+    };
+    cov_mark::hit!(option_getter_default_folded);
+    Some(StackVal::HostCallResult(Box::new(
+        SorobanExpr::MethodCall {
+            object: Box::new(SorobanExpr::Local(n)),
+            method: "unwrap_or".to_string(),
+            args: vec![default],
+        },
+    )))
+}
+
+/// `a / c` as the wasm's unsigned division of a value proven to be of the
+/// instruction's width ([`is_u32_expr`], [`is_u64_expr`]) by a nonzero
+/// constant: Rust's own `/`, which cannot trap. `None` for any other
+/// operand: an `i64.div_u` is as often one word of a wider division.
+fn unsigned_div(a: &StackVal, c: &StackVal) -> Option<StackVal> {
+    let e = match a {
+        StackVal::HostCallResult(e) => e.clone(),
+        StackVal::LetBinding(n) => Box::new(SorobanExpr::Local(*n)),
+        _ => return None,
+    };
+    let typed =
+        |f: fn(&SorobanExpr, &[FnParam]) -> bool| FUNCTION_PARAMS.with(|p| f(&e, &p.borrow()));
+    let divisor = match c {
+        StackVal::I64(c) if *c != 0 && typed(is_u64_expr) => SorobanExpr::U64Literal(*c as u64),
+        StackVal::I32(c) if *c != 0 && typed(is_u32_expr) => SorobanExpr::U32Literal(*c as u32),
+        _ => return None,
+    };
+    cov_mark::hit!(unsigned_div_by_constant);
+    Some(StackVal::HostCallResult(Box::new(SorobanExpr::Div(
+        e,
+        Box::new(divisor),
+    ))))
 }
 
 /// True when `f` (a local function) reads contract storage, itself or
@@ -26583,7 +26805,9 @@ impl DkEval<'_> {
             SdkHelper::I128Encode
             | SdkHelper::ResultI128Encode
             | SdkHelper::LedgerTimestamp
-            | SdkHelper::I128EncodeOut => None,
+            | SdkHelper::I128EncodeOut
+            | SdkHelper::U64EncodeOut
+            | SdkHelper::OptionU64Encode => None,
             SdkHelper::U128Encode => {
                 let (DkVal::Sym(lo), DkVal::Sym(hi)) = (&stack[n - 2], &stack[n - 1]) else {
                     return None;
@@ -54476,6 +54700,8 @@ mod tests {
             "../../../../benchmark-data/mainnet/reflector-CAFJZQWS.wasm"
         ));
         assert_eq!(sdk_helper_kind(&refl, 61), Some(SdkHelper::U64Decode));
+        assert_eq!(sdk_helper_kind(&refl, 44), Some(SdkHelper::U64EncodeOut));
+        assert_eq!(sdk_helper_kind(&refl, 43), Some(SdkHelper::OptionU64Encode));
         assert_eq!(sdk_helper_kind(&refl, 77), Some(SdkHelper::I128Encode));
         assert_eq!(sdk_helper_kind(&refl, 120), Some(SdkHelper::U128Encode));
         let phoenix = parse(include_bytes!(
