@@ -1118,6 +1118,7 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         let body = crate::ir::correctness::type_called_addresses(body);
         let body = crate::ir::correctness::hole_integer_call_addresses(body, &registry);
         let body = crate::ir::correctness::compare_bool_names_as_bools(body);
+        let body = crate::ir::correctness::topic_symbols_in_place(body);
         let body = crate::ir::correctness::type_bool_struct_fields(body, &registry);
         let body = crate::ir::correctness::type_holes_searched_in_typed_vec_locals(body);
         let body = crate::ir::correctness::drop_unread_contract_type_lengths(body, &func.params);
@@ -1161,7 +1162,9 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         let body = crate::ir::correctness::hole_hole_literal_comparisons(body);
         let body = crate::ir::correctness::hole_field_reads_of_hole_keyed_gets(body);
         let body = clone_reused_move_params(body, &func.params);
-        func.body = shadow_straight_line_redefinitions(body);
+        let body = crate::ir::correctness::unfold_mutation_statements(body);
+        let body = shadow_straight_line_redefinitions(body);
+        func.body = crate::ir::correctness::type_scoped_collections(body);
     }
     // A read used only for its length takes the collection kind the
     // contract's other reads of the key were typed as.
@@ -1170,6 +1173,7 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
     );
     for func in &mut contract_module.functions {
         func.body = kinds.type_length_reads(std::mem::take(&mut func.body));
+        func.body = kinds.type_bound_map_reads(std::mem::take(&mut func.body));
         func.body = kinds.hole_map_elements_returned_as_another_type(
             std::mem::take(&mut func.body),
             func.return_type.as_ref(),

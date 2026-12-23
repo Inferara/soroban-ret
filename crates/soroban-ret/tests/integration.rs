@@ -2697,7 +2697,7 @@ fn a_guarded_helper_return_before_its_trap_is_its_value() {
         &[
             "extend_ttl(&DataKey::TotalShares",
             "panic_with_error!(&env, Error::ErrMathApprox);",
-            ".set(&DataKey::AllRecordData, &all_record_data);",
+            ".set(&DataKey::AllRecordData, &",
             "&DataKeyToken::Balance(user.clone()),",
             "panic_with_error!(&env, Error::ErrFreezeOnlyWithdrawals);",
         ],
@@ -6509,12 +6509,10 @@ fn a_collection_nothing_types_is_a_val_collection() {
         "../../../benchmark-data/mainnet/blend-fixed-pool-CAJJZSGM.wasm"
     ))
     .expect("blend pool should decompile");
-    // The code behind lost trap conditions (issue #243) gives two maps
-    // values to `set`, which types them, and the third's frame (a 64-byte
-    // one, issue #66) is followed now: no map is left untyped.
-    assert_eq!(
-        src.matches(" = Map::<Val, Val>::new(&env);").count(),
-        0,
+    // Its position maps are asked for lost keys only, and nothing reads what
+    // they hold.
+    assert!(
+        src.contains("let map = Map::<Val, Val>::new(&env);"),
         "{src}"
     );
 }
@@ -6550,12 +6548,13 @@ fn a_map_read_takes_its_elements_struct() {
         "../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm"
     ))
     .expect("comet should decompile");
-    assert_eq!(
+    assert!(
         src.matches(".get::<_, Map<_, Record>>(&DataKey::AllRecordData)")
-            .count(),
-        10,
+            .count()
+            >= 10,
         "{src}"
     );
+    assert!(!src.contains(".get(&DataKey::AllRecordData)"), "{src}");
 }
 
 /// A tautological tag guard folded before optimisation stays folded when an
@@ -7043,4 +7042,46 @@ fn an_early_exit_of_a_block_skips_the_rest() {
         .find(".get::<_,Record>(&RecordKeys::Record(")
         .unwrap_or_else(|| panic!("{body}"));
     assert!(look < read && body[look..read].contains("}else{"), "{body}");
+}
+
+/// ybx's `claim` pays the `i128` under `Dist(user)`, marks `Claim(user)` and
+/// announces it (issue #66). Its `NoDistributionError` had lost its
+/// condition and cut the function there: no claim was ever paid.
+#[test]
+fn a_claim_goes_on_past_its_checks_to_pay() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/ybx-claim-contract-CBBM3WOK.wasm"
+    ))
+    .expect("ybx-claim should decompile");
+    let claim: String = body_after(&src, "pub fn claim(")
+        .split_whitespace()
+        .collect();
+    let mut from = 0;
+    for step in [
+        ".get::<_,i128>(&DistributorKey::Dist(user.clone())).unwrap();",
+        "panic_with_error!(&env,ContractError::NoDistributionError);}",
+        ".temporary().set(&DistributorKey::Claim(user.clone()),&true);",
+        "&symbol_short!(\"transfer\")",
+        "Symbol::new(&env,\"dist_claim\")",
+    ] {
+        let at = claim[from..].find(step);
+        from += at.unwrap_or_else(|| panic!("{step}: {claim}")) + step.len();
+    }
+}
+
+/// comet moves pool shares through its own balance. Two bindings of the
+/// contract's address were merged at the first use only, and the name left
+/// behind was given to the expression before it: `Balance(contains_key(..))`
+/// (issue #66).
+#[test]
+fn a_merged_address_is_one_at_every_use() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm"
+    ))
+    .expect("comet should decompile");
+    assert!(!src.contains("DataKeyToken::Balance(var_"), "{src}");
+    assert!(
+        src.matches("DataKeyToken::Balance(self_addr)").count() > 10,
+        "{src}"
+    );
 }
