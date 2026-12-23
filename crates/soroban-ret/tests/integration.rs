@@ -6866,3 +6866,26 @@ fn an_option_param_void_test_is_is_none_and_guards_its_payload() {
         "{body}"
     );
 }
+
+/// Reflector's `set_price` trims its price cache: `cache.push_front(..);
+/// while cache.len() > cache_size { cache.pop_back(); }` before storing it
+/// (issue #66). The cache is a `let mut` the loop updates; lifted without
+/// it, every use re-read the entry value and the trim was lost.
+#[test]
+fn a_collection_a_loop_updates_in_place_is_a_let_mut() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/reflector-CALI2BYU.wasm"
+    ))
+    .expect("reflector should decompile");
+    let body = body_after(&src, "pub fn set_price(");
+    let cache = body
+        .find("let mut var_0 = ")
+        .unwrap_or_else(|| panic!("{body}"));
+    let rest = &body[cache..];
+    assert!(rest.contains("var_0.push_front("), "{body}");
+    assert!(rest.contains("var_0.pop_back();"), "{body}");
+    assert!(
+        rest.contains(".set(&String::from_str(&env, \"cache\"), &var_0);"),
+        "{body}"
+    );
+}

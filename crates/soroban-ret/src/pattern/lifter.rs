@@ -2085,10 +2085,7 @@ impl<'a> LiftContext<'a> {
         let self_mutating_method = matches!(
             &value,
             SorobanExpr::MethodCall { object, method, .. }
-                if matches!(
-                    method.as_str(),
-                    "push_back" | "push_front" | "append" | "insert" | "set"
-                ) && expr_references_local_idx(object, idx)
+                if is_collection_self_update(method) && expr_references_local_idx(object, idx)
         );
         let stmt = if self_mutating_method {
             SorobanStmt::Expr(value.clone())
@@ -6774,10 +6771,8 @@ impl<'a> LiftContext<'a> {
                             if matches!(
                                 e.as_ref(),
                                 SorobanExpr::MethodCall { object, method, .. }
-                                    if matches!(
-                                        method.as_str(),
-                                        "push_back" | "push_front" | "append" | "insert" | "set"
-                                    ) && expr_references_local_idx(object, l)
+                                    if is_collection_self_update(method)
+                                        && expr_references_local_idx(object, l)
                             )
                     );
                 (modified && param_ok && stackval_references_loop_phi(v, l)).then(|| (l, v.clone()))
@@ -12375,6 +12370,14 @@ impl<'a> LiftContext<'a> {
                         }
                         cov_mark::hit!(loop_carried_recovered);
                     }
+                    // A collection the loop updates in place, in a loop the
+                    // counted recovery above does not cover (one with calls,
+                    // or with no counter).
+                    let mut promoted_collections = Vec::new();
+                    if carried.is_empty() {
+                        promoted_collections = self.promote_carried_collections(body);
+                        carried = promoted_collections.clone();
+                    }
 
                     // Write-log position before the body: everything the log
                     // gains during the body lift is a loop-body store whose
@@ -12425,6 +12428,7 @@ impl<'a> LiftContext<'a> {
                     }
                     self.memory_stores = loop_ctx.memory_stores;
                     self.found_host_calls |= loop_ctx.found_host_calls;
+                    self.forget_unupdated_collections(&promoted_collections, &loop_stmts);
 
                     // Selectively propagate locals from loop context: upgrade locals
                     // to Param/HostCallResult values discovered in the loop body.
@@ -13431,6 +13435,113 @@ impl<'a> LiftContext<'a> {
             .any(|(i, v)| i != idx as usize && reads(v))
             || self.stack.iter().any(reads)
             || self.frame_slots.borrow().values().any(reads)
+    }
+
+    /// A promoted collection (`promote_carried_collections`) whose update the
+    /// lifted loop body `loop_stmts` never reaches (the lift left it after a
+    /// failure, or lost it) holds an unknown value after the loop: reading
+    /// the `let mut` there would read its entry value, an empty `Map` the
+    /// loop in fact fills (aqua's `config_global_rewards`).
+    fn forget_unupdated_collections(&mut self, promoted: &[u32], loop_stmts: &[SorobanStmt]) {
+        for &l in promoted {
+            if !reaches_collection_update(loop_stmts, l) {
+                cov_mark::hit!(promoted_collection_update_unreached);
+                if let Some(slot) = self.locals.get_mut(l as usize) {
+                    *slot = StackVal::Unknown;
+                }
+            }
+        }
+    }
+
+    /// A vector a loop trims in place each pass (`while cache.len() > n {
+    /// cache = vec_pop_back(cache) }`, reflector's `set_price`) is a `let
+    /// mut` the loop body updates, as a counted loop's carried locals are
+    /// (issue #66). Lifted once without it, the body read the vector's entry
+    /// value at every use and dropped each trim: the stored cache was never
+    /// trimmed.
+    ///
+    /// Only a local `collection_updated_locals` finds, entering the loop as
+    /// a known value free of writes and calls, or as a collection update of
+    /// one: `let mut var_l = <receiver>; var_l.push_front(x);` is the value
+    /// `receiver.push_front(x)` returns at the host level. Returns the
+    /// promoted locals.
+    fn promote_carried_collections(
+        &mut self,
+        body: &[super::structurize::StructuredBlock],
+    ) -> Vec<u32> {
+        if self.in_analysis_sim {
+            return Vec::new();
+        }
+        let candidates = collection_updated_locals(body, self.wasm_module);
+        let mut promoted = Vec::new();
+        for l in candidates {
+            let Some(pre) = self.locals.get(l as usize).cloned() else {
+                continue;
+            };
+            // Already its own binding: the body's updates render on it.
+            if matches!(pre, StackVal::LetBinding(b) if b == l) {
+                continue;
+            }
+            let init = {
+                let slots = self.frame_slots.borrow();
+                stack_val_to_expr(&pre, self.params, self.registry, Some(&slots))
+            };
+            let (seed, update) = match init {
+                SorobanExpr::MethodCall {
+                    object,
+                    method,
+                    args,
+                } if is_collection_self_update(&method) => (*object, Some((method, args))),
+                e => (e, None),
+            };
+            // Bound once, where the original computes it: reads (and the
+            // traps of an `unwrap`) happen there either way. An effect the
+            // contract could observe twice is refused.
+            // An unknown collection stays as the lift leaves it: a `let mut
+            // x = todo!()` would type every later update `!`, and the
+            // optimizer then drops those updates as dead.
+            // A bare empty collection is the default arm of a phi the lift
+            // did not model (issue #36), not the value the loop trims.
+            if matches!(seed, SorobanExpr::CollectionNew(_))
+                || expr_has_hole(&seed)
+                || writes_or_calls(&seed)
+                || update
+                    .as_ref()
+                    .is_some_and(|(_, args)| args.iter().any(writes_or_calls))
+            {
+                continue;
+            }
+            cov_mark::hit!(nested_loop_carried_collection_promoted);
+            // The update's own discarded statement, if the lift left one,
+            // is this binding's second statement now.
+            if let Some((method, args)) = &update {
+                let call = SorobanExpr::MethodCall {
+                    object: Box::new(seed.clone()),
+                    method: method.clone(),
+                    args: args.clone(),
+                };
+                if matches!(self.stmts.last(), Some(SorobanStmt::Expr(e)) if *e == call) {
+                    self.stmts.pop();
+                }
+            }
+            self.stmts.push(SorobanStmt::Let {
+                name: format!("var_{l}"),
+                mutable: true,
+                value: seed,
+            });
+            if let Some((method, args)) = update {
+                self.stmts.push(SorobanStmt::Expr(SorobanExpr::MethodCall {
+                    object: Box::new(SorobanExpr::Local(l)),
+                    method,
+                    args,
+                }));
+            }
+            if let Some(slot) = self.locals.get_mut(l as usize) {
+                *slot = StackVal::LetBinding(l);
+            }
+            promoted.push(l);
+        }
+        promoted
     }
 
     /// Whether loop-written local `l` may hold the first pass's value here:
@@ -16605,9 +16716,15 @@ impl<'a> LiftContext<'a> {
                     // the top-level loop site (no copy-loop model runs here,
                     // so body-written slots always stamp).
                     self.report_loop_gates(body, true);
+                    let carried = self.promote_carried_collections(body);
                     let loop_pre_wpos = self.slot_write_log.borrow().len();
                     let inner_ctx = self.lift_loop_body_relifting_stale(body, &|this: &Self| {
                         let mut c = Box::new(this.child_context());
+                        for l in &carried {
+                            if !c.loop_carried_locals.contains(l) {
+                                c.loop_carried_locals.push(*l);
+                            }
+                        }
                         c.loop_depth += 1;
                         c.loop_label_depth = 0;
                         c.loop_outer_ends = Rc::new(loop_outer_ends(body));
@@ -16622,6 +16739,7 @@ impl<'a> LiftContext<'a> {
                     }
                     self.found_host_calls |= inner_ctx.found_host_calls;
                     self.taint_loop_variant_slots(loop_pre_wpos);
+                    self.forget_unupdated_collections(&carried, &inner_stmts);
                     if !inner_stmts.is_empty() {
                         self.push_loop(body, inner_stmts);
                     }
@@ -35629,6 +35747,64 @@ fn detect_counted_loop(
 /// handle). A loop whose only host effect is building a collection is an
 /// accumulator loop (issue #38 t21), not recognizer territory, so a DIRECT
 /// call to one of these does not trip the loop-recovery effect gates.
+/// The locals the loop `body` writes only by trimming them in place
+/// (`local.get l; call vec_pop_back; local.set l`, or `vec_pop_front`): the
+/// candidates of `promote_carried_collections`, when that trim ends the
+/// pass. An argument-less update of
+/// the local itself, because the body is lifted once: an update with
+/// arguments (`v = vec_push_back(v, x)`) would render `x` as the first pass
+/// computes it (a stale element, or a call already made re-inlined), and a
+/// receiver other than the local is no in-place update. Syntactic, so that
+/// the test lifts nothing: a speculative lift of a large loop is slow and
+/// leaves state behind.
+fn collection_updated_locals(
+    body: &[super::structurize::StructuredBlock],
+    wasm_module: &WasmModule,
+) -> Vec<u32> {
+    use crate::wasm::ir::WasmInstr;
+    let mut instrs = Vec::new();
+    collect_instrs(body, &mut instrs);
+    let is_trim = |i: &WasmInstr| {
+        matches!(i, WasmInstr::Call(f) if wasm_module.imports.get_by_index(*f).is_some_and(|hf| {
+            matches!(
+                (&hf.module, hf.name.as_str()),
+                (HostModule::Vec, "vec_pop_back" | "vec_pop_front")
+            )
+        }))
+    };
+    let mut out: Vec<u32> = Vec::new();
+    let mut bad: Vec<u32> = Vec::new();
+    for (k, i) in instrs.iter().enumerate() {
+        if let WasmInstr::LocalSet(l) | WasmInstr::LocalTee(l) = i {
+            if k >= 2
+                && is_trim(instrs[k - 1])
+                && matches!(instrs[k - 2], WasmInstr::LocalGet(g) if g == l)
+            {
+                if !out.contains(l) {
+                    out.push(*l);
+                }
+            } else if !bad.contains(l) {
+                bad.push(*l);
+            }
+        }
+    }
+    // The trim ends the pass: the body's last instructions are
+    // `local.get l; call ..; local.set l; br 0`. Nothing of the pass runs
+    // after it, so no value the pass read from the vector before the trim
+    // is rendered after it (re-inlined, it would read the trimmed vector).
+    let tail_trims = |l: u32| -> bool {
+        use super::structurize::StructuredBlock as SB;
+        let n = body.len();
+        n >= 4
+            && matches!(&body[n - 4], SB::Instruction(WasmInstr::LocalGet(g)) if *g == l)
+            && matches!(&body[n - 3], SB::Instruction(c) if is_trim(c))
+            && matches!(&body[n - 2], SB::Instruction(WasmInstr::LocalSet(g)) if *g == l)
+            && matches!(&body[n - 1], SB::Instruction(WasmInstr::Br(0)))
+    };
+    out.retain(|l| !bad.contains(l) && tail_trims(*l));
+    out
+}
+
 fn is_functional_collection_builder(hf: &crate::wasm::imports::HostFunction) -> bool {
     matches!(
         (&hf.module, hf.name.as_str()),
@@ -36701,6 +36877,90 @@ fn reads_local_only_through_fields(e: &SorobanExpr, idx: u32) -> bool {
         }
     }
     expr_references_local_idx(e, idx) && !bare(e, idx)
+}
+
+/// Does a path through `stmts` reach an update of the local `l`
+/// (`var_l.set(..)`, `var_l = ..`) before it fails or leaves?
+fn reaches_collection_update(stmts: &[SorobanStmt], l: u32) -> bool {
+    for s in stmts {
+        match s {
+            SorobanStmt::Expr(SorobanExpr::MethodCall { object, method, .. })
+                if is_collection_self_update(method)
+                    && matches!(object.as_ref(), SorobanExpr::Local(o) if *o == l) =>
+            {
+                return true;
+            }
+            SorobanStmt::Assign { target, .. } if *target == format!("var_{l}") => return true,
+            SorobanStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if reaches_collection_update(then_body, l)
+                    || reaches_collection_update(else_body, l)
+                {
+                    return true;
+                }
+            }
+            SorobanStmt::Loop { body } => {
+                if reaches_collection_update(body, l) {
+                    return true;
+                }
+            }
+            SorobanStmt::Expr(SorobanExpr::Panic | SorobanExpr::PanicWithError(_))
+            | SorobanStmt::Return(_)
+            | SorobanStmt::Break
+            | SorobanStmt::Continue => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Is any part of `e` a value the lift lost (`todo!()`)?
+fn expr_has_hole(e: &SorobanExpr) -> bool {
+    let mut below = false;
+    crate::ir::correctness::for_each_subexpr(e, &mut |c| below |= expr_has_hole(c));
+    e.is_never_rooted() || below
+}
+
+/// Does `e` write storage, publish, call a contract, require auth or draw
+/// randomness anywhere in it? (Reads and pure methods do not count.)
+fn writes_or_calls(e: &SorobanExpr) -> bool {
+    let here = matches!(
+        e,
+        SorobanExpr::StorageSet { .. }
+            | SorobanExpr::StorageRemove { .. }
+            | SorobanExpr::StorageExtendTtl { .. }
+            | SorobanExpr::ExtendInstanceAndCodeTtl { .. }
+            | SorobanExpr::RequireAuth(_)
+            | SorobanExpr::RequireAuthForArgs { .. }
+            | SorobanExpr::AuthorizeAsCurrContract(_)
+            | SorobanExpr::PublishEvent { .. }
+            | SorobanExpr::InvokeContract { .. }
+            | SorobanExpr::TryInvokeContract { .. }
+            | SorobanExpr::RawHostCall { .. }
+            | SorobanExpr::PrngReseed(_)
+            | SorobanExpr::PrngBytesNew(_)
+            | SorobanExpr::PrngU64InRange { .. }
+            | SorobanExpr::PrngVecShuffle(_)
+            | SorobanExpr::Log(_)
+    );
+    let mut below = false;
+    crate::ir::correctness::for_each_subexpr(e, &mut |c| below |= writes_or_calls(c));
+    here || below
+}
+
+/// A host collection update that returns the updated collection, rendered
+/// as the SDK's in-place mutator (`v = vec_push_back(v, x)` is
+/// `v.push_back(x);`). `pop_back`/`pop_front` return the shortened vector at
+/// the host level; the SDK's in-place forms return the popped element, which
+/// the statement form discards.
+fn is_collection_self_update(method: &str) -> bool {
+    matches!(
+        method,
+        "push_back" | "push_front" | "append" | "insert" | "set" | "pop_back" | "pop_front"
+    )
 }
 
 /// Does `v` read the binding `var_{idx}` (`LetBinding(idx)`, or `Local(idx)`
@@ -45597,6 +45857,40 @@ mod tests {
         ];
         cov_mark::check!(loop_entry_store_holed);
         ctx.lift_structured(&blocks);
+    }
+
+    #[test]
+    fn only_a_local_trimmed_in_place_alone_is_a_candidate() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::WasmInstr as WI;
+        let mut wasm = empty_lift_module();
+        wasm.imports.add("v", "7", 0); // vec_pop_back
+        wasm.imports.add("v", "6", 0); // vec_push_back
+        // `local.get 0; call vec_pop_back; local.set 0` (a trim pass); local
+        // 1 pushed onto (an update with an argument); local 2 trimmed AND
+        // set to a constant; local 3 set to a trim of local 0.
+        let blocks = [
+            SB::Instruction(WI::LocalGet(0)),
+            SB::Instruction(WI::Call(0)),
+            SB::Instruction(WI::LocalSet(0)),
+            SB::Instruction(WI::LocalGet(1)),
+            SB::Instruction(WI::LocalGet(0)),
+            SB::Instruction(WI::Call(1)),
+            SB::Instruction(WI::LocalSet(1)),
+            SB::Instruction(WI::LocalGet(2)),
+            SB::Instruction(WI::Call(0)),
+            SB::Instruction(WI::LocalSet(2)),
+            SB::Instruction(WI::I64Const(2)),
+            SB::Instruction(WI::LocalSet(2)),
+            SB::Instruction(WI::LocalGet(0)),
+            SB::Instruction(WI::Call(0)),
+            SB::Instruction(WI::LocalSet(3)),
+            SB::Instruction(WI::LocalGet(0)),
+            SB::Instruction(WI::Call(0)),
+            SB::Instruction(WI::LocalSet(0)),
+            SB::Instruction(WI::Br(0)),
+        ];
+        assert_eq!(collection_updated_locals(&blocks, &wasm), vec![0]);
     }
 
     #[test]

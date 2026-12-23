@@ -1099,7 +1099,11 @@ use std::process::Command;
 /// (blend-backstop `add_reward`, 4 fewer; 1 more unmasked in the same
 /// function, a `let mut x = todo!()` compared before its type is fixed);
 /// a `len()` branch condition is tested nonzero (each blend pool 1 fewer).
-const ERROR_CEILING: u32 = 83;
+///
+/// 75 (issue #66): a vector a loop trims in place (`pop_back`) is a `let
+/// mut` the loop updates, so reflector's `set_price` no longer re-inlines
+/// the pushed cache at every use (each reflector 4 fewer).
+const ERROR_CEILING: u32 = 75;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
