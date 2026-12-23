@@ -1341,6 +1341,12 @@ fn scalar_class(e: &SorobanExpr) -> Option<&'static str> {
         // `vec![&env, caller, .., env.ledger().timestamp()]`).
         E::LedgerTimestamp => Some("u64"),
         E::LedgerSequence => Some("u32"),
+        // A `#[contracttype]` struct literal (issue #66: reflector's
+        // `set_price` pushes the tuple `(timestamp, PriceUpdate { .. })`,
+        // which the host encodes as the vector `[timestamp, update]`). One
+        // class for every struct type: two struct literals never count as
+        // mixed, whatever their types.
+        E::StructConstruct { .. } => Some("struct"),
         _ => None,
     }
 }
@@ -2922,6 +2928,18 @@ mod generate_expr_tests {
             E::SymbolLiteral("b".into())
         ]));
         assert!(!is_heterogeneous_val_vec(&[E::I64Literal(14)]));
+        // A struct literal beside a value of another type (reflector's
+        // cached `(timestamp, PriceUpdate { .. })`), and two struct
+        // literals, which never count as mixed.
+        let update = || E::StructConstruct {
+            type_name: "PriceUpdate".into(),
+            fields: vec![],
+        };
+        assert!(is_heterogeneous_val_vec(&[
+            E::Param("timestamp".into()),
+            update()
+        ]));
+        assert!(!is_heterogeneous_val_vec(&[update(), update()]));
         // `!`-typed (todo!()/panic!()) elements coerce — they do not force a wrap
         assert!(!is_heterogeneous_val_vec(&[
             E::I64Literal(14),

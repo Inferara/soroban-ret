@@ -1103,7 +1103,11 @@ use std::process::Command;
 /// 75 (issue #66): a vector a loop trims in place (`pop_back`) is a `let
 /// mut` the loop updates, so reflector's `set_price` no longer re-inlines
 /// the pushed cache at every use (each reflector 4 fewer).
-const ERROR_CEILING: u32 = 75;
+///
+/// 73 (issue #66): a struct literal beside a value of another type in a
+/// `vec!` is a mixed vector, rendered as `Vec<Val>` (reflector's cached
+/// `(timestamp, PriceUpdate { .. })`, each reflector 1 fewer).
+const ERROR_CEILING: u32 = 73;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
