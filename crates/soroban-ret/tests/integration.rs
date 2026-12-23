@@ -4246,7 +4246,7 @@ fn an_if_arm_returns_the_call_it_made() {
     );
     let claim = body_after(&src, "pub fn claim(");
     assert!(
-        claim.contains(".get::<_, Val>(&DistributorKey::Claim(user.clone()))"),
+        claim.contains(".get::<_, Val>(&DistributorKey::Dist(user.clone()))"),
         "an unread get takes `Val`, not the `!` fallback:\n{claim}"
     );
 
@@ -6127,7 +6127,6 @@ fn an_integer_flag_written_a_hole_is_tested_against_zero() {
             .and_then(|r| r.strip_suffix(" = 1;"))
             .filter(|n| n.starts_with("var_"))
         {
-            flags += 1;
             assert!(
                 !src.contains(&format!("if {name} {{")),
                 "bare integer flag {name}"
@@ -6137,10 +6136,24 @@ fn an_integer_flag_written_a_hole_is_tested_against_zero() {
                 src.contains(&format!("if {name} != 0 {{\n")),
                 "flag {name} lost its test"
             );
+            flags += 1;
         }
     }
+    // Or `let var_N = if .. { todo!() } else { 1 };`, tested the same way.
+    for (at, _) in src.match_indices("} else {\n") {
+        let rest = src[at + "} else {\n".len()..].trim_start();
+        if !rest.starts_with("1\n") {
+            continue;
+        }
+        let test = rest.lines().nth(2).unwrap_or_default().trim();
+        assert!(
+            test.starts_with("if var_") && test.ends_with(" != 0 {"),
+            "{test}"
+        );
+        flags += 1;
+    }
     assert!(flags >= 3, "{src}");
-    assert_in_fn(&src, "pub fn set_record", &[" = 1;", " != 0 {"]);
+    assert_in_fn(&src, "pub fn set_record", &[" != 0 {"]);
 }
 
 /// A match on a lost value is a hole condition, not a compare of the hole
@@ -6990,4 +7003,44 @@ fn a_check_that_loops_and_a_read_after_one_lookup_keep_their_paths() {
         body.matches(".get::<_, Val>(&key)").count(),
         "{body}"
     );
+}
+
+/// ybx keeps what it owes a user under `Dist(user)` and that they claimed it
+/// under `Claim(user)` (issue #66). Its key constructor tests the variant
+/// itself, and both keys read `Claim`.
+#[test]
+fn a_two_variant_constructor_that_tests_its_selector_names_the_key() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/ybx-claim-contract-CBBM3WOK.wasm"
+    ))
+    .expect("ybx-claim should decompile");
+    let claim: String = body_after(&src, "pub fn claim(")
+        .split_whitespace()
+        .collect();
+    let at = |s: &str| claim.find(s).unwrap_or_else(|| panic!("{s}: {claim}"));
+    let claimed = at("if!env.storage().temporary().has(&DistributorKey::Claim(user.clone()))");
+    let owed = at(".temporary().get::<_,Val>(&DistributorKey::Dist(user.clone()))");
+    assert!(claimed < owed, "{claim}");
+}
+
+/// soroban-domains looks for a record before it reads it: `set_record` and
+/// the two offer writers take one path of `block { if c { A; br 1 } B }`,
+/// not both (issue #66). A new domain was read as if it were registered,
+/// and a `SaleOffer` was written after every `BuyOffer`.
+#[test]
+fn an_early_exit_of_a_block_skips_the_rest() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/soroban-domains-CATRNPHY.wasm"
+    ))
+    .expect("soroban-domains should decompile");
+    let body: String = body_after(&src, "pub fn set_record(")
+        .split_whitespace()
+        .collect();
+    let look = body
+        .find("if!env.storage().persistent().has(&RecordKeys::Record(")
+        .unwrap_or_else(|| panic!("{body}"));
+    let read = body
+        .find(".get::<_,Record>(&RecordKeys::Record(")
+        .unwrap_or_else(|| panic!("{body}"));
+    assert!(look < read && body[look..read].contains("}else{"), "{body}");
 }

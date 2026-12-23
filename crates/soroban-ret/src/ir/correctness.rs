@@ -2309,6 +2309,10 @@ pub fn hole_non_address_auth_fields(
 /// the lift saw the contract go on past it (issue #243: reflector's
 /// `set_fee_config` stores the new fee config after a lone `panic!()` that
 /// cut the arm short, a silent divergence). Its condition is a hole.
+///
+/// So is that of a `panic!()` followed by a contract error the list goes on
+/// to raise (issue #66: blend's reserve loader traps on overflow, and may
+/// then fail with `InternalError`).
 pub fn hole_conditions_of_mid_block_traps(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
     fn writes(stmts: &[SorobanStmt]) -> bool {
         let mut found = false;
@@ -2323,13 +2327,19 @@ pub fn hole_conditions_of_mid_block_traps(stmts: Vec<SorobanStmt>) -> Vec<Soroba
         });
         found
     }
+    let fails = |stmts: &[SorobanStmt]| {
+        stmts
+            .iter()
+            .any(|s| matches!(s, SorobanStmt::Expr(SorobanExpr::PanicWithError(_))))
+    };
     let n = stmts.len();
     let later_writes: Vec<bool> = (0..n).map(|i| writes(&stmts[i + 1..])).collect();
+    let later_fails: Vec<bool> = (0..n).map(|i| fails(&stmts[i + 1..])).collect();
     stmts
         .into_iter()
         .enumerate()
         .map(|(i, stmt)| match stmt {
-            SorobanStmt::Expr(SorobanExpr::Panic) if later_writes[i] => {
+            SorobanStmt::Expr(SorobanExpr::Panic) if later_writes[i] || later_fails[i] => {
                 cov_mark::hit!(mid_block_trap_condition_holed);
                 SorobanStmt::If {
                     condition: SorobanExpr::UnknownVal,
@@ -11234,6 +11244,34 @@ mod tests {
         ] {
             let kept = vec![bind(has()), other, test()];
             assert_eq!(run(kept.clone()), format!("{kept:?}"));
+        }
+    }
+
+    /// A `panic!()` the list goes on past to a contract error lost its
+    /// condition too. The last failure of a list keeps none.
+    #[test]
+    fn a_trap_followed_by_a_contract_error_is_conditional() {
+        let error = || {
+            SorobanStmt::Expr(SorobanExpr::PanicWithError(Box::new(
+                SorobanExpr::U32Literal(4),
+            )))
+        };
+        let panic = || SorobanStmt::Expr(SorobanExpr::Panic);
+        let perhaps = |s| SorobanStmt::If {
+            condition: SorobanExpr::UnknownVal,
+            then_body: vec![s],
+            else_body: vec![],
+        };
+        let write = || store(SorobanExpr::Param("v".into()));
+        for (body, want) in [
+            (vec![panic(), error()], vec![perhaps(panic()), error()]),
+            (vec![error(), panic()], vec![error(), panic()]),
+            (vec![write(), error()], vec![write(), error()]),
+        ] {
+            assert_eq!(
+                format!("{:?}", hole_conditions_of_mid_block_traps(body)),
+                format!("{want:?}")
+            );
         }
     }
 
