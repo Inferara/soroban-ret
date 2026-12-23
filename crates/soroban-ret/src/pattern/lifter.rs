@@ -23157,8 +23157,13 @@ const SDK_I128_INTO_VAL_SHAPES: [&str; 6] = [
     include_str!("known_shapes/soroban_sdk_i128_into_val_unwrapped_b.txt"),
     include_str!("known_shapes/soroban_sdk_i128_into_val_unwrapped_c.txt"),
 ];
-const SDK_U64_TRY_FROM_VAL_SHAPE: &str =
-    include_str!("known_shapes/soroban_sdk_u64_try_from_val.txt");
+/// `u64`'s `TryFromVal` as the corpus's builds compile it: lightecho's, and
+/// reflector's (the tags tested in the other order, the value left on the
+/// stack).
+const SDK_U64_TRY_FROM_VAL_SHAPES: [&str; 2] = [
+    include_str!("known_shapes/soroban_sdk_u64_try_from_val.txt"),
+    include_str!("known_shapes/soroban_sdk_u64_try_from_val_b.txt"),
+];
 const SDK_I128_TRY_FROM_VAL_SHAPE: &str =
     include_str!("known_shapes/soroban_sdk_i128_try_from_val.txt");
 /// comet's build of `i128`'s `TryFromVal`: the same `[status, lo, hi]`, its
@@ -23238,7 +23243,7 @@ fn sdk_helper_kind(module: &WasmModule, func_idx: u32) -> Option<SdkHelper> {
         Some(SdkHelper::U128Encode)
     } else if SDK_I128_INTO_VAL_SHAPES.iter().any(|k| is(k)) {
         Some(SdkHelper::I128Encode)
-    } else if is(SDK_U64_TRY_FROM_VAL_SHAPE) {
+    } else if SDK_U64_TRY_FROM_VAL_SHAPES.iter().any(|k| is(k)) {
         Some(SdkHelper::U64Decode)
     } else if is(SDK_I128_TRY_FROM_VAL_SHAPE) {
         Some(SdkHelper::I128Decode)
@@ -54470,6 +54475,7 @@ mod tests {
         let refl = parse(include_bytes!(
             "../../../../benchmark-data/mainnet/reflector-CAFJZQWS.wasm"
         ));
+        assert_eq!(sdk_helper_kind(&refl, 61), Some(SdkHelper::U64Decode));
         assert_eq!(sdk_helper_kind(&refl, 77), Some(SdkHelper::I128Encode));
         assert_eq!(sdk_helper_kind(&refl, 120), Some(SdkHelper::U128Encode));
         let phoenix = parse(include_bytes!(

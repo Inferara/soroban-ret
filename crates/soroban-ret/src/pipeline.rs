@@ -195,6 +195,17 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
     // is a hole (see below).
     let mut folded_rebuilds: std::collections::HashSet<String> = Default::default();
     for func in &mut contract_module.functions {
+        // The lift lost the value of a function whose body ends by binding a
+        // proven typed read nobody uses (issue #66: reflector's
+        // `history_retention_period` returns `Some(p / 1000)` for a nonzero
+        // `p`). Left so, the unused binding becomes the bare read, which
+        // under `Option<u64>` type-checks as the tail: the function returned
+        // the raw stored value. The value is a hole.
+        if func.return_type.is_some() && ends_in_unread_typed_get(&func.body) {
+            cov_mark::hit!(lost_return_after_typed_get_holed);
+            func.body
+                .push(SorobanStmt::Return(Some(SorobanExpr::UnknownVal)));
+        }
         let pre_opt_body = if func.had_host_calls {
             Some(func.body.clone())
         } else {
@@ -9436,6 +9447,20 @@ fn expr_has_unresolved_var(expr: &SorobanExpr) -> bool {
         }
         _ => false,
     }
+}
+
+/// Does `body` end in `let x = get::<_, T>(k);`? The lifter types a read only
+/// where it proved the `Option` getter that makes it, and then returns the
+/// binding itself when the contract returns the read; ending on the `let`,
+/// the function returned something else, which was lost.
+fn ends_in_unread_typed_get(body: &[SorobanStmt]) -> bool {
+    matches!(
+        body.last(),
+        Some(SorobanStmt::Let {
+            value: SorobanExpr::CastAs { value, .. },
+            ..
+        }) if matches!(**value, SorobanExpr::StorageGet { on_missing: None, .. })
+    )
 }
 
 /// Remove `Let { value: SymbolLiteral(_), ... }` bindings that shadow function parameters.

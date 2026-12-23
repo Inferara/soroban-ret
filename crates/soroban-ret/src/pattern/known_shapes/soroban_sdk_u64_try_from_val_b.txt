@@ -1,0 +1,35 @@
+fn #0 [I32, I64] -> [] locals [I32, I64]
+  Block { block_type: Value(I64) }
+  LocalGet(1)
+  I32WrapI64
+  I32Const(255)
+  I32And
+  LocalTee(2)
+  I32Const(64)
+  I32Ne
+  If { block_type: Empty }
+  LocalGet(2)
+  I32Const(6)
+  I32Ne
+  If { block_type: Empty }
+  I64Const(1)
+  LocalSet(3)
+  I64Const(34359740419)
+  Br(2)
+  End
+  LocalGet(1)
+  I64Const(8)
+  I64ShrU
+  Br(1)
+  End
+  LocalGet(1)
+  Host(Int.obj_to_u64)
+  End
+  LocalSet(1)
+  LocalGet(0)
+  LocalGet(3)
+  I64Store(0)
+  LocalGet(0)
+  LocalGet(1)
+  I64Store(8)
+  End

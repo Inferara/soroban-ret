@@ -495,7 +495,149 @@ pub fn annotate_uninferable_gets(
     let mut assign_kept = used.clone();
     collect_non_get_typed_names(&stmts, &mut assign_kept);
     let stmts = annotate_shadowed_dead_gets(stmts);
+    let stmts = annotate_hole_filled_collection_gets(stmts);
     annotate_gets(stmts, body_supplies_tail, &used, &assign_kept)
+}
+
+/// A defaulting collection read (`get(&k).unwrap_or(Vec::new(&env))`) bound
+/// once, never reassigned, and used only in ways that fix no element type
+/// (pushing holes, `len()`/`is_empty()`, storing it back with `set`) has
+/// nothing to fix its element type: rustc falls back to `()`, the
+/// never-type-fallback error (issue #66: reflector's `expiration` list,
+/// pushed one lost timestamp per added asset). Read it as a collection of
+/// `Val`: the same host value, stored back as the same ScVal.
+fn annotate_hole_filled_collection_gets(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    fn walk(stmts: &[SorobanStmt], lets: &mut HashMap<String, (usize, bool)>) {
+        for st in stmts {
+            match st {
+                SorobanStmt::Let { name, value, .. } => {
+                    let e = lets.entry(name.clone()).or_insert((0, false));
+                    e.0 += 1;
+                    e.1 = matches!(value, SorobanExpr::StorageGet {
+                        on_missing: Some(m), ..
+                    } if matches!(m.as_ref(), SorobanExpr::CollectionNew(_)));
+                }
+                SorobanStmt::Assign { target, .. } => {
+                    lets.entry(target.clone()).or_insert((0, false)).0 += 2;
+                }
+                SorobanStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    walk(then_body, lets);
+                    walk(else_body, lets);
+                }
+                SorobanStmt::Match { arms, .. } => {
+                    for a in arms {
+                        walk(&a.body, lets);
+                    }
+                }
+                SorobanStmt::Loop { body }
+                | SorobanStmt::Block(body)
+                | SorobanStmt::For { body, .. } => walk(body, lets),
+                _ => {}
+            }
+        }
+    }
+    fn neutral(e: SorobanExpr, name: &str) -> SorobanExpr {
+        let is_it = |o: &SorobanExpr| var_name_of(o).as_deref() == Some(name);
+        match map_subexprs(e, &|c| neutral(c, name)) {
+            SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            } if is_it(&object)
+                && (matches!(method.as_str(), "len" | "is_empty") && args.is_empty()
+                    || matches!(method.as_str(), "push_back" | "push_front" | "set")
+                        && args.iter().all(SorobanExpr::is_never_rooted)) =>
+            {
+                SorobanExpr::UnknownVal
+            }
+            SorobanExpr::StorageSet {
+                storage_type,
+                key,
+                value,
+            } if is_it(&value) => SorobanExpr::StorageSet {
+                storage_type,
+                key,
+                value: Box::new(SorobanExpr::UnknownVal),
+            },
+            other => other,
+        }
+    }
+    let mut lets = HashMap::new();
+    walk(&stmts, &mut lets);
+    let names: HashSet<String> = lets
+        .into_iter()
+        .filter(|(_, (n, get))| *n == 1 && *get)
+        .map(|(name, _)| name)
+        .filter(|name| {
+            let rest = map_exprs_in_stmts(stmts.clone(), &|e| neutral(e, name));
+            !collect_referenced_names(&rest).contains(name)
+        })
+        .collect();
+    if names.is_empty() {
+        return stmts;
+    }
+    fn annotate(stmts: Vec<SorobanStmt>, names: &HashSet<String>) -> Vec<SorobanStmt> {
+        stmts
+            .into_iter()
+            .map(|st| match st {
+                SorobanStmt::Let {
+                    name,
+                    mutable,
+                    value,
+                } if names.contains(&name) => {
+                    cov_mark::hit!(hole_filled_collection_get_annotated);
+                    let ty = uninferable_get_type(&value);
+                    SorobanStmt::Let {
+                        name,
+                        mutable,
+                        value: annotate_with(value, ty),
+                    }
+                }
+                SorobanStmt::If {
+                    condition,
+                    then_body,
+                    else_body,
+                } => SorobanStmt::If {
+                    condition,
+                    then_body: annotate(then_body, names),
+                    else_body: annotate(else_body, names),
+                },
+                SorobanStmt::Match { scrutinee, arms } => SorobanStmt::Match {
+                    scrutinee,
+                    arms: arms
+                        .into_iter()
+                        .map(|a| MatchArm {
+                            pattern: a.pattern,
+                            body: annotate(a.body, names),
+                        })
+                        .collect(),
+                },
+                SorobanStmt::Loop { body } => SorobanStmt::Loop {
+                    body: annotate(body, names),
+                },
+                SorobanStmt::Block(body) => SorobanStmt::Block(annotate(body, names)),
+                SorobanStmt::For {
+                    var,
+                    start,
+                    end,
+                    step,
+                    body,
+                } => SorobanStmt::For {
+                    var,
+                    start,
+                    end,
+                    step,
+                    body: annotate(body, names),
+                },
+                other => other,
+            })
+            .collect()
+    }
+    annotate(stmts, &names)
 }
 
 /// A get stored into a variable that the next store to it overwrites, with
@@ -8616,6 +8758,55 @@ mod tests {
         assert!(
             matches!(&out[0], SorobanStmt::Let { value, .. } if matches!(value, SorobanExpr::StorageGet { .. })),
             "used let-bound get must stay un-annotated: {out:?}"
+        );
+    }
+
+    /// `let x = get(&k).unwrap_or(Vec::new(&env)); x.push_back(todo!());
+    /// set(&k, &x);` fixes no element type: read as `Vec<Val>`. Not when
+    /// `x` is pushed a known value.
+    #[test]
+    fn annotates_defaulting_vec_get_only_pushed_holes() {
+        let body = |pushed: SorobanExpr| {
+            vec![
+                SorobanStmt::Let {
+                    name: "x".into(),
+                    mutable: false,
+                    value: SorobanExpr::StorageGet {
+                        storage_type: StorageType::Instance,
+                        key: Box::new(SorobanExpr::Param("k".into())),
+                        unwrap: false,
+                        on_missing: Some(Box::new(SorobanExpr::CollectionNew("Vec".into()))),
+                    },
+                },
+                SorobanStmt::Expr(SorobanExpr::MethodCall {
+                    object: Box::new(SorobanExpr::NamedLocal("x".into())),
+                    method: "push_back".into(),
+                    args: vec![pushed],
+                }),
+                SorobanStmt::Expr(SorobanExpr::StorageSet {
+                    storage_type: StorageType::Instance,
+                    key: Box::new(SorobanExpr::Param("k".into())),
+                    value: Box::new(SorobanExpr::NamedLocal("x".into())),
+                }),
+            ]
+        };
+        cov_mark::check!(hole_filled_collection_get_annotated);
+        let out = annotate_uninferable_gets(body(SorobanExpr::UnknownVal), false);
+        assert!(
+            matches!(&out[0], SorobanStmt::Let { value: SorobanExpr::CastAs { target_type, .. }, .. }
+                if target_type == "Vec<soroban_sdk::Val>"),
+            "{out:?}"
+        );
+        let out = annotate_uninferable_gets(body(SorobanExpr::U64Literal(7)), false);
+        assert!(
+            matches!(
+                &out[0],
+                SorobanStmt::Let {
+                    value: SorobanExpr::StorageGet { .. },
+                    ..
+                }
+            ),
+            "{out:?}"
         );
     }
 
