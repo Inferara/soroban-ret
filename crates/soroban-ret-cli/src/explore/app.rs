@@ -742,7 +742,7 @@ impl App {
     }
 
     fn show_help(&mut self) {
-        self.show_popup("Keys", super::ui::HELP.into());
+        self.show_popup("Help", super::ui::HELP.into());
     }
 
     /// Names of the host functions called on the focused line.
@@ -928,7 +928,8 @@ impl App {
                 }) => {
                     let mut text = r.status.label().to_string();
                     if r.unknown_nodes > 0 {
-                        text += &format!(", {} unresolved", r.unknown_nodes);
+                        let plural = if r.unknown_nodes == 1 { "" } else { "s" };
+                        text += &format!(", {} missing part{plural}", r.unknown_nodes);
                     }
                     for reason in &r.incomplete {
                         text += &format!("; {reason}");
@@ -942,19 +943,29 @@ impl App {
                     let first = t.lines.first().map_or(String::new(), |l| place(*l));
                     match t.lines.len() {
                         1 => format!("● Matched to a host call in {first}"),
-                        n => format!("● Matched to {n} host calls, first in {first} (m: next)"),
+                        n => format!(
+                            "● Matched to {n} host calls, the first in {first} (press m for the next)"
+                        ),
                     }
                 }
-                Some(t) => format!("○ Could be any of {} (m: next)", places(t.lines.len())),
+                Some(t) => format!(
+                    "○ Could be any of {} (press m for the next)",
+                    places(t.lines.len())
+                ),
                 None if self.is_loading() => "Links appear when decompiling is done".into(),
                 None => "No reliable match for this line".into(),
             },
             Focus::Wat => match self.target() {
                 Some(t) if t.certain => match t.lines.len() {
                     1 => "● Matched to one Rust statement".into(),
-                    n => format!("● Matched to {n} Rust statements that share this code (m: next)"),
+                    n => format!(
+                        "● Matched to {n} Rust statements that share this code (press m for the next)"
+                    ),
                 },
-                Some(t) => format!("○ Could be any of {} (m: next)", places(t.lines.len())),
+                Some(t) => format!(
+                    "○ Could be any of {} (press m for the next)",
+                    places(t.lines.len())
+                ),
                 None => match self.wat_doc.function_at(self.wat.cursor) {
                     Some(f) if f.used_by.is_empty() => {
                         format!("Function {}: not reached by a direct call", f.index)
@@ -1236,7 +1247,7 @@ mod tests {
         for width in [60, 80, 200] {
             let line = hints(&mut app, width);
             assert!(line.contains(" Enter  go to bytecode"), "{line}");
-            assert!(line.contains(" ?  all keys   q  quit"), "{line}");
+            assert!(line.contains(" ?  help   q  quit"), "{line}");
         }
     }
 

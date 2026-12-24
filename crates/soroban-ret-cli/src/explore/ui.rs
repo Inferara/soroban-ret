@@ -12,35 +12,48 @@ use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use soroban_ret::FnStatus;
 use std::ops::Range;
 
-pub const HELP: &str = " Tab, Shift+Tab    next or previous pane
- 1  2  3           hide or show functions, Rust, bytecode
- ↑ ↓  or  j k      move, the other side follows
- w                 wrap long lines, or cut them off
- ← →  or  h l      scroll sideways when lines are cut off
- PgUp PgDn         move a page (Ctrl+U Ctrl+D: half)
- g  G              first or last line
- Enter             open the function, or go to the matching line
-                   on the other side
- m                 next possible match
- ]  [              next or previous hole: a todo!() left where code
-                   could not be recovered
- K                 explain the host function on this line
- a                 ask Claude Code or Codex about this function
- p                 search findings on the Security Portal
- /  n  N           search this pane, next, previous
- Esc               cancel or clear the search
- :                 command line, Tab completes:
-    :fn NAME       go to a function      :42       go to a line
-    :w [FILE]      save the Rust         :hole     next hole
-    :doc NAME      explain a host function
-    :claude ASK, :codex ASK                ask with your own words
-    :hide :show :only PANE               :set wrap, :set nowrap
- q  or  :q         quit, :wq saves first, ! replaces a file
+pub const HELP: &str = " The decompiled Rust and the contract's bytecode are shown side by side.
+ Move in one, and the other scrolls to the matching code.
 
- ●  the line's match on the other side
- ○  one of several places it could be
- Matches come from the order of host calls such as storage,
- auth and events. They are a reading aid, not proof.";
+ MOVING AROUND
+   Up, Down        move one line (or k, j)
+   PgUp, PgDn      move one page
+   g, G            go to the first or last line
+   Tab             go to the next pane
+   Enter           on a function: open it
+                   on a line of code: go to its match in the other pane
+   m               when a line matches several places: show the next one
+   ]               go to the next todo!(), which marks code that could not be
+                   recovered ( [ goes to the previous one)
+
+ SEARCHING
+   /               search this pane: type a word, then press Enter
+   n, N            go to the next or previous result
+   Esc             end the search
+
+ UNDERSTANDING THE CODE
+   K               explain the Soroban host function called on this line
+   a               ask Claude Code or Codex about this function
+   p               search published audit findings on the Security Portal
+
+ CHANGING THE VIEW
+   1, 2, 3         hide or show the functions, the Rust, the bytecode
+   w               wrap long lines, or cut them off at the edge
+   Left, Right     scroll sideways when lines are cut off (or h, l)
+
+ COMMANDS: press : and type one, Tab completes it
+   :fn NAME        go to a function
+   :42             go to line 42
+   :w FILE         save the Rust to a file
+   :doc NAME       explain a host function by its name
+   :claude ...     ask Claude Code your own question (or :codex ...)
+   :q              quit ( :wq saves the Rust first)
+
+ WHAT THE MARKS MEAN
+   \u{25cf}               this line matches one place in the other pane
+   \u{25cb}               this line could match several places
+ Matches are worked out from the order of host calls such as storage, auth
+ and events. Use them as a guide, not as proof.";
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let [title, body, status, keys] = Layout::vertical([
@@ -133,18 +146,18 @@ fn key_hints(app: &App, width: u16) -> Line<'static> {
         });
         hints.extend([("Tab", "next pane"), ("/", "search")]);
         if app.focus != Focus::Functions {
-            hints.push(("K", "explain call"));
+            hints.push(("K", "explain host call"));
         }
-        hints.push(("a", "ask AI"));
+        hints.push(("a", "ask Claude or Codex"));
         if !app.is_loading() && !app.rust_doc.holes.is_empty() {
-            hints.push(("]", "next todo!()"));
+            hints.push(("]", "next missing part"));
         }
         hints.extend([
-            ("p", "audit findings"),
+            ("p", "search audit findings"),
             ("w", "wrap lines"),
-            ("1 2 3", "hide panes"),
+            ("1 2 3", "hide or show panes"),
         ]);
-        last.extend([("?", "all keys"), ("q", "quit")]);
+        last.extend([("?", "help"), ("q", "quit")]);
     }
 
     let length = |(key, label): &(&str, &str)| key.len() + label.len() + 5;
