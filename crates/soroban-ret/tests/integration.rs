@@ -4423,14 +4423,16 @@ fn the_ledger_timestamp_helper_is_one_value() {
     );
     // The deadline check the leaked return hid: an action applied before its
     // deadline fails with `ActionNotReadyYet`.
-    let body = body_after(&src, "pub fn apply_transfer_ownership(");
+    let body: String = body_after(&src, "pub fn apply_transfer_ownership(")
+        .split_whitespace()
+        .collect();
     let guard = body
-        .find("if env.ledger().timestamp() < ")
+        .find("ifenv.ledger().timestamp()<")
         .unwrap_or_else(|| panic!("no deadline check\n{body}"));
     let arm = &body[guard..];
     let arm = &arm[..arm.find('}').unwrap_or(arm.len())];
     assert!(
-        arm.contains("panic_with_error!(&env, AccessControlError::ActionNotReadyYet)"),
+        arm.contains("panic_with_error!(&env,AccessControlError::ActionNotReadyYet)"),
         "{arm}"
     );
 }
@@ -7083,5 +7085,59 @@ fn a_merged_address_is_one_at_every_use() {
     assert!(
         src.matches("DataKeyToken::Balance(self_addr)").count() > 10,
         "{src}"
+    );
+}
+
+/// aqua's `get_rewards_state` is `get(&k).unwrap_or(true)`: a missing key
+/// returned the type's zero, `false` (issue #66). blend's `is_pool` defaults
+/// to `false`. Both come from running the bytecode's missing-key path.
+#[test]
+fn a_missing_key_gives_the_contracts_own_default() {
+    for (wasm, name, want) in [
+        (
+            &include_bytes!("../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm")[..],
+            "pub fn get_rewards_state(",
+            "value}else{true}}",
+        ),
+        (
+            &include_bytes!("../../../benchmark-data/mainnet/blend-pool-factory-CDSYOAVX.wasm")[..],
+            "pub fn is_pool(",
+            "value}else{false}}",
+        ),
+    ] {
+        let src = decompile(wasm).expect("should decompile");
+        let body: String = body_after(&src, name).split_whitespace().collect();
+        assert!(body.contains(want), "{name}: {body}");
+    }
+}
+
+/// aqua keeps one deadline key per role. Not knowing the role, the lift took
+/// the constructor's last key and had an ownership transfer read and clear
+/// `EmergencyMode` (issue #66). The key is a hole, and the read is the
+/// getter's `u64` with its default.
+#[test]
+fn a_key_of_an_unknown_role_is_a_hole() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/aqua-amm-CBQDHNBF.wasm"
+    ))
+    .expect("aqua-amm should decompile");
+    let body = |name: &str| -> String { body_after(&src, name).split_whitespace().collect() };
+    let apply = body("pub fn apply_transfer_ownership(");
+    assert!(!apply.contains("EmergencyMode"), "{apply}");
+    assert!(
+        apply.contains(
+            "ifenv.ledger().timestamp()<env.storage().instance()\
+             .get::<soroban_sdk::Val,u64>(todo!(\"unknownvalue\")).unwrap_or(0)\
+             {panic_with_error!(&env,AccessControlError::ActionNotReadyYet);}"
+        ),
+        "{apply}"
+    );
+    let commit = body("pub fn commit_upgrade(");
+    assert!(
+        commit.contains(
+            ".get::<_,u64>(&vec![&env,Symbol::new(&env,\"UpgradeDeadline\")]).unwrap_or(0)!=0\
+             {panic_with_error!(&env,AccessControlError::AnotherActionActive);}"
+        ),
+        "{commit}"
     );
 }

@@ -4736,14 +4736,14 @@ impl<'a> LiftContext<'a> {
             return None;
         }
         // Constant arguments only: selectors and static descriptor pointers.
-        let dk_args: Vec<DkVal> = args
+        let dk_args: Option<Vec<DkVal>> = args
             .iter()
             .map(|a| match a {
                 StackVal::I32(v) => Some(DkVal::I32(*v)),
                 StackVal::I64(v) => Some(DkVal::I64(*v)),
                 _ => None,
             })
-            .collect::<Option<_>>()?;
+            .collect();
         let reads = |name: &str| {
             function_calls_host_in_chain(
                 self.wasm_module,
@@ -4756,6 +4756,9 @@ impl<'a> LiftContext<'a> {
         if !reads("get_contract_data") || !reads("has_contract_data") {
             return None;
         }
+        let Some(dk_args) = dk_args else {
+            return self.try_lower_unknown_index_getter(target_idx, args, num_results);
+        };
         // A constant pointer into a gap row proven to stay zero (the
         // linker-elided all-zero `DataKey` row, issue #80) is read as zeros.
         let gap_zero = match dk_args.as_slice() {
@@ -4800,15 +4803,107 @@ impl<'a> LiftContext<'a> {
             }
         }
         let getter = getter?;
-        // A value getter returns its value; an auth guard returns nothing.
-        if getter.auth_only != (num_results == 0) {
-            return None;
-        }
         // A fully-constant key (payload-keyed getters are out of scope here).
         let key = match &getter.key {
             DkVal::StrObj(s) => SorobanExpr::StringLiteral(s.clone()),
             other => dk_result_to_const_key(other)?,
         };
+        self.lower_fallible_getter(target_idx, &getter, key, num_results)
+    }
+
+    /// A getter that picks its key by an index the lift does not know
+    /// (aqua's `get_transfer_ownership_deadline(role)`, issue #66): run for
+    /// EVERY index a `u8` holds. When each run either fails before it reads
+    /// anything or is a proven getter, and the getters differ in nothing but
+    /// their key, the call is that read with a hole for the key. The error an
+    /// index without a key raises keeps its place, its condition a hole.
+    ///
+    /// Inlined, the walk took the last key for every index, and the default
+    /// was lost with the local it starts in.
+    fn try_lower_unknown_index_getter(
+        &mut self,
+        target_idx: u32,
+        args: &[StackVal],
+        num_results: usize,
+    ) -> Option<bool> {
+        let ft = self.wasm_module.get_func_type(target_idx)?;
+        if ft.params.as_slice() != [crate::wasm::ir::WasmType::I32] || args.len() != 1 {
+            return None;
+        }
+        if !function_calls_host_in_chain(
+            self.wasm_module,
+            target_idx,
+            HostModule::Ledger,
+            "get_contract_data",
+            MAX_INLINE_CALL_DEPTH,
+        ) {
+            return None;
+        }
+        let mut getter: Option<ProtoFallibleGetter> = None;
+        let mut keys: Vec<DkVal> = Vec::new();
+        let mut error: Option<i64> = None;
+        for index in 0..=255 {
+            let paths =
+                proto_enumerate_seeded(self.wasm_module, target_idx, &[DkVal::I32(index)], &[])?;
+            if let [p] = paths.as_slice()
+                && let Err(ProtoEnd::Fail(e)) = p.end
+                && p.effects.is_empty()
+            {
+                if error.is_some_and(|e0| e0 != e) {
+                    return None;
+                }
+                error = Some(e);
+                continue;
+            }
+            let mut g = classify_fallible_getter(&paths)?;
+            let key = std::mem::replace(&mut g.key, DkVal::I32(0));
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+            match &getter {
+                None => getter = Some(g),
+                Some(first) if *first == g => {}
+                Some(_) => return None,
+            }
+        }
+        let getter = getter.filter(|_| keys.len() > 1)?;
+        let error = match error {
+            Some(e) => match try_decode_val(e, self.registry) {
+                err @ SorobanExpr::ContractError { .. } => Some(err),
+                _ => return None,
+            },
+            None => None,
+        };
+        let at = self.stmts.len();
+        let lowered =
+            self.lower_fallible_getter(target_idx, &getter, SorobanExpr::UnknownVal, num_results)?;
+        if let Some(e) = error {
+            self.stmts.insert(
+                at,
+                SorobanStmt::If {
+                    condition: SorobanExpr::UnknownVal,
+                    then_body: vec![SorobanStmt::Expr(SorobanExpr::PanicWithError(Box::new(e)))],
+                    else_body: vec![],
+                },
+            );
+        }
+        cov_mark::hit!(unknown_index_getter_recovered);
+        Some(lowered)
+    }
+
+    /// The statements of a proven getter ([`classify_fallible_getter`]) that
+    /// reads `key`: its TTL bumps, then ONE bound read.
+    fn lower_fallible_getter(
+        &mut self,
+        target_idx: u32,
+        getter: &ProtoFallibleGetter,
+        key: SorobanExpr,
+        num_results: usize,
+    ) -> Option<bool> {
+        // A value getter returns its value; an auth guard returns nothing.
+        if getter.auth_only != (num_results == 0) {
+            return None;
+        }
         let error = match getter.error_val {
             Some(e) => match try_decode_val(e, self.registry) {
                 err @ SorobanExpr::ContractError { .. } => Some(err),
@@ -4828,6 +4923,7 @@ impl<'a> LiftContext<'a> {
             ProtoGetterValue::Object(76) => "Map<Val, Val>",
             ProtoGetterValue::Object(75) => "Vec<Val>",
             ProtoGetterValue::U32 => "u32",
+            ProtoGetterValue::U64 => "u64",
             ProtoGetterValue::Object(_) => {
                 cov_mark::hit!(proto_fallible_getter_untypable_tag_declined);
                 return None;
@@ -4847,9 +4943,13 @@ impl<'a> LiftContext<'a> {
             // helper bare-traps — the `.unwrap()` that traps the same way.
             unwrap: error.is_none()
                 && getter.default_u32.is_none()
+                && getter.default_u64.is_none()
                 && getter.default_empty.is_none(),
             // …or the proven default (`unwrap_or(d)` / `unwrap_or(C::new)`).
             on_missing: match (getter.default_u32, getter.default_empty) {
+                _ if getter.default_u64.is_some() => getter
+                    .default_u64
+                    .map(|d| Box::new(SorobanExpr::U64Literal(d))),
                 (Some(d), _) => Some(Box::new(SorobanExpr::U32Literal(d))),
                 (_, Some(76)) => Some(Box::new(SorobanExpr::CollectionNew("Map".to_string()))),
                 (_, Some(75)) => Some(Box::new(SorobanExpr::CollectionNew("Vec".to_string()))),
@@ -5336,6 +5436,42 @@ impl<'a> LiftContext<'a> {
             return false;
         }
         cov_mark::hit!(two_variant_key_unknown_selector_holed);
+        self.stack.push(StackVal::Unknown);
+        self.found_host_calls = true;
+        true
+    }
+
+    /// The key an `(i32) -> i64` constructor builds for a variant index the
+    /// lift does not know is one of several: a hole. Walked, its `br_table`
+    /// arms gave the key of the one reached last: aqua's
+    /// `apply_transfer_ownership` read and cleared `EmergencyMode`, where
+    /// the bytecode uses the deadline key of the role it is given (issue
+    /// #66). An index that is an enum argument's own discriminant is left to
+    /// the re-encode folds, which name the argument.
+    fn try_hole_immediate_key(&mut self, target_idx: u32, args: &[StackVal]) -> bool {
+        let [selector] = args else {
+            return false;
+        };
+        if matches!(selector, StackVal::I32(_))
+            || matches!(selector, StackVal::HostCallResult(e)
+                if matches!(&**e, SorobanExpr::MethodCall { method, .. } if method == ENUM_DISC_MARK))
+            || !is_datakey_dispatcher(self.wasm_module, target_idx)
+        {
+            return false;
+        }
+        // An index, not a pointer to a descriptor: the run bails on reading
+        // through one.
+        let key = |v| self.eval_immediate_key_ctor(target_idx, v, args);
+        let (Some(a), Some(b)) = (key(0), key(1)) else {
+            return false;
+        };
+        if a == b {
+            return false;
+        }
+        cov_mark::hit!(immediate_key_unknown_selector_holed);
+        if std::env::var("DBG_DK").is_ok() {
+            eprintln!("[DBG_DK] func {target_idx}: key of unknown index: {selector:?}");
+        }
         self.stack.push(StackVal::Unknown);
         self.found_host_calls = true;
         true
@@ -7855,6 +7991,8 @@ impl<'a> LiftContext<'a> {
                     // the key by micro-evaluating the dispatcher's own bytecode.
                     let did_key_construct =
                         did_key_construct || self.try_fold_datakey_dispatcher(*target_idx, &args);
+                    let did_key_construct =
+                        did_key_construct || self.try_hole_immediate_key(*target_idx, &args);
 
                     // Sign-check-and-panic: functions like check_nonnegative_amount
                     // that compare a parameter against 0 and panic if negative.
@@ -24019,6 +24157,67 @@ fn proto_enumerate_in(
     Some(out)
 }
 
+/// What the exported function `func_idx` returns when the storage key it asks
+/// for is missing: the literal of the constant its bytecode returns on the
+/// path that fails its one `has` test, by running that path on a value of
+/// each parameter's type. `None` when the path makes any other decision, does
+/// anything the model does not know, or returns no scalar constant.
+pub(crate) fn missing_key_default(
+    module: &WasmModule,
+    func_idx: u32,
+    params: &[ScSpecTypeDef],
+    returns: &ScSpecTypeDef,
+) -> Option<SorobanExpr> {
+    // A `Val` of the type; its body only ends up in the key.
+    let body = 0x1001_i64;
+    let args = params
+        .iter()
+        .map(|t| {
+            let tag = match t {
+                ScSpecTypeDef::Address => 77,
+                ScSpecTypeDef::Symbol => return encode_symbol_small("a").map(DkVal::I64),
+                ScSpecTypeDef::U32 => return Some(DkVal::I64(7 << 32 | TAG_U32 as i64)),
+                ScSpecTypeDef::U64 => 6,
+                ScSpecTypeDef::U128 => 10,
+                ScSpecTypeDef::I128 => 11,
+                _ => return None,
+            };
+            Some(DkVal::I64(body << 8 | tag))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let mut ev = DkEval {
+        module,
+        mem: HashMap::new(),
+        sp: DkVal::StackPtr(0),
+        steps: 0,
+        gap_zero: None,
+        limits: DkLimits::STANDARD,
+        proto: Some(ProtoRun::default()),
+        static_reads: Vec::new(),
+        unlisted_static: false,
+    };
+    let Some(Some(DkVal::I64(val))) = ev.eval_call(func_idx, args, 0) else {
+        return None;
+    };
+    let run = ev.proto.take()?;
+    // The unscripted run takes `false` at every test: here, the key's only.
+    let [(node, false)] = run.decisions.as_slice() else {
+        return None;
+    };
+    let (ProtoPred::Has(_), true) = proto_pred(&run.nodes, *node)? else {
+        return None;
+    };
+    let (tag, body) = (val & 0xff, val >> 8);
+    match (returns, tag) {
+        (ScSpecTypeDef::Bool, 0 | 1) if body == 0 => Some(SorobanExpr::BoolLiteral(tag == 1)),
+        (ScSpecTypeDef::U32, 4) => Some(SorobanExpr::U32Literal((val as u64 >> 32) as u32)),
+        (ScSpecTypeDef::U64, 6) => Some(SorobanExpr::U64Literal(val as u64 >> 8)),
+        (ScSpecTypeDef::U128, 10) => Some(SorobanExpr::U128Literal((val as u64 >> 8).into())),
+        (ScSpecTypeDef::I128, 11) => Some(SorobanExpr::I128Literal(body.into())),
+        _ => None,
+    }
+}
+
 /// True when `stmts` do nothing: empty, or only the pure collection reads
 /// the call arm emits as statements of their own (`m.get(k);`,
 /// `m.contains_key(k);`) — residue whose value lives on the abstract stack.
@@ -26360,12 +26559,18 @@ enum ProtoGetterValue {
     Object(u8),
     /// The `u32` payload of a `U32Val` (tag 4): `(val >> 32) as u32`.
     U32,
+    /// The `u64` the SDK decodes the `Val` to ([`SdkHelper::U64Decode`]).
+    U64,
 }
+
+/// Stands for the SDK's `u64` decode where [`classify_fallible_getter`]
+/// compares the check each path makes; no `Val` tag.
+const U64_DECODE_CHECK: i64 = -1;
 
 /// A helper call PROVEN to be
 /// `env.storage().<st>().get::<_, T>(&KEY).unwrap_or_else(|| panic_with_error!(env, E))`
 /// preceded by constant instance TTL bumps. See [`classify_fallible_getter`].
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 struct ProtoFallibleGetter {
     key: DkVal,
     storage_type: StorageType,
@@ -26377,6 +26582,9 @@ struct ProtoFallibleGetter {
     /// failing — `get::<_, u32>(&KEY).unwrap_or(d)`. Only for the `u32`
     /// payload getter, where the constant is the Rust-level default itself.
     default_u32: Option<u32>,
+    /// The same for the `u64` getter: `get::<_, u64>(&KEY).unwrap_or(d)`
+    /// (issue #66: aqua's ownership-transfer and upgrade deadlines).
+    default_u64: Option<u64>,
     /// `Some(tag)`: the absent-key path returns a freshly constructed EMPTY
     /// collection of the same kind the present path asserts —
     /// `get(&KEY).unwrap_or(Map::new(&env))`. The default is the helper's
@@ -26398,6 +26606,9 @@ struct ProtoFallibleGetter {
 /// 3. key present, tag = `C` → returns the loaded value itself (`C` an
 ///    object tag) or its `u32` payload (`C` = `U32Val`).
 ///
+/// A `u64` getter makes the SDK's `u64` decode where the others compare the
+/// tag, and returns the decoded value.
+///
 /// with nothing else observable: every path performs the same constant
 /// instance TTL bumps first, then `has(K)`, then (when present) one
 /// `get(K)` of the SAME key and storage type, and no decision anywhere is
@@ -26415,6 +26626,7 @@ fn classify_fallible_getter(paths: &[ProtoPath]) -> Option<ProtoFallibleGetter> 
         Fail(i64),
         Trap,
         U32(u32),
+        U64(u64),
         Empty(u8),
     }
     let mut missing: Option<(Absent, Vec<(u32, u32)>, DkVal, i64)> = None;
@@ -26461,6 +26673,10 @@ fn classify_fallible_getter(paths: &[ProtoPath]) -> Option<ProtoFallibleGetter> 
             .iter()
             .map(|(n, taken)| proto_pred(&p.nodes, *n).map(|(pr, pol)| (pr, pol == *taken)))
             .collect::<Option<_>>()?;
+        let u64_decode_of = |d: u32, g: u32| {
+            matches!(p.nodes.get(d as usize),
+                Some(ProtoNode::DecodeOk { helper: SdkHelper::U64Decode, v }) if *v == g)
+        };
         match (preds.as_slice(), &p.end, get) {
             ([(ProtoPred::Has(ph), false)], Err(end), None) if ph == h => {
                 // Absent key: a constant contract error, or a bare trap
@@ -26479,6 +26695,43 @@ fn classify_fallible_getter(paths: &[ProtoPath]) -> Option<ProtoFallibleGetter> 
             ([(ProtoPred::Has(ph), false)], Ok(Some(DkVal::I32(d))), None) if ph == h => {
                 if missing
                     .replace((Absent::U32(*d as u32), bumps, key.clone(), *st))
+                    .is_some()
+                {
+                    return None;
+                }
+            }
+            ([(ProtoPred::Has(ph), false)], Ok(Some(DkVal::I64(d))), None) if ph == h => {
+                if missing
+                    .replace((Absent::U64(*d as u64), bumps, key.clone(), *st))
+                    .is_some()
+                {
+                    return None;
+                }
+            }
+            (
+                [(ProtoPred::Has(ph), true), (ProtoPred::DecodeOk(d), false)],
+                Err(ProtoEnd::Trap),
+                Some(g),
+            ) if ph == h && u64_decode_of(*d, g) => {
+                if trap
+                    .replace((bumps, key.clone(), *st, U64_DECODE_CHECK))
+                    .is_some()
+                {
+                    return None;
+                }
+            }
+            (
+                [(ProtoPred::Has(ph), true), (ProtoPred::DecodeOk(d), true)],
+                Ok(Some(DkVal::Sym(r))),
+                Some(g),
+            ) if ph == h
+                && u64_decode_of(*d, g)
+                && !authed
+                && p.nodes.get(*r as usize) == Some(&ProtoNode::U64Of(g)) =>
+            {
+                let value = ProtoGetterValue::U64;
+                if success
+                    .replace((bumps, key.clone(), *st, U64_DECODE_CHECK, value, false))
                     .is_some()
                 {
                     return None;
@@ -26553,18 +26806,24 @@ fn classify_fallible_getter(paths: &[ProtoPath]) -> Option<ProtoFallibleGetter> 
     let (absent, m_bumps, m_key, m_st) = missing?;
     let (t_bumps, t_key, t_st, t_tag) = trap?;
     let (bumps, key, st, tag, value, auth_only) = success?;
+    let mut default_u64 = None;
     let (error_val, default_u32, default_empty) = match absent {
         Absent::Fail(e) => (Some(e), None, None),
         Absent::Trap => (None, None, None),
-        // A constant default is only meaningful for the scalar `u32` getter…
+        // A constant default is only meaningful for the scalar getter of its
+        // own width…
         Absent::U32(d) if value == ProtoGetterValue::U32 => (None, Some(d), None),
+        Absent::U64(d) if value == ProtoGetterValue::U64 => {
+            default_u64 = Some(d);
+            (None, None, None)
+        }
         // …and an empty-collection default only for the SAME collection
         // kind the present path asserts.
         Absent::Empty(t) if value == ProtoGetterValue::Object(t) => (None, None, Some(t)),
         _ => return None,
     };
     // An auth guard must fail or trap when the signer is absent.
-    if auth_only && (default_u32.is_some() || default_empty.is_some()) {
+    if auth_only && (default_u32.is_some() || default_u64.is_some() || default_empty.is_some()) {
         return None;
     }
     // One key, one durability, one bump prefix, one tag across all paths.
@@ -26591,6 +26850,7 @@ fn classify_fallible_getter(paths: &[ProtoPath]) -> Option<ProtoFallibleGetter> 
         storage_type,
         error_val,
         default_u32,
+        default_u64,
         default_empty,
         auth_only,
         value,
@@ -27159,6 +27419,19 @@ impl DkEval<'_> {
         use crate::wasm::ir::WasmInstr as WI;
         self.proto.as_ref()?;
         let n = stack.len();
+        // A boolean this path already branched on has the value it took
+        // (aqua's `value | !has`, issue #66).
+        if n >= 2 && matches!(ins, WI::I32Or | WI::I32Xor) {
+            let decisions = &self.proto.as_ref()?.decisions;
+            for v in &mut stack[n - 2..] {
+                if let DkVal::Sym(a) = v
+                    && let Some((_, taken)) = decisions.iter().find(|(node, _)| node == a)
+                {
+                    *v = DkVal::I32(*taken as i32);
+                }
+            }
+            return None;
+        }
         let unary = matches!(
             ins,
             WI::I32Eqz | WI::I64Eqz | WI::I32WrapI64 | WI::I64ExtendI32U
