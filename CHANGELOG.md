@@ -7,12 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Changed — large contracts decompile much faster
-
-The Blend pools decompile in 6 seconds instead of 138, in less than half the
-memory, and other contracts with nested loops and helpers in up to 70% less
-time. Trial lifts now share the values they copy. The output is unchanged.
-
 ### Added — a terminal explorer, and contracts by address
 
 `soroban-ret tui` shows the decompiled Rust and the bytecode side by side, each

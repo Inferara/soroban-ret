@@ -132,7 +132,7 @@ The explorer remembers which panes are shown, whether lines wrap, and where you
 were in each contract, and opens the same way next time, even if you closed the
 terminal's window without quitting.
 
-Bodies are decompiled in the background. The largest can take several seconds, and
+Bodies are decompiled in the background. A large contract can take a while, and
 its bytecode and signatures can be read meanwhile.
 
 #### Research and AI

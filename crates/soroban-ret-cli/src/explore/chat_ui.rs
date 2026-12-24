@@ -24,7 +24,10 @@ pub fn draw(frame: &mut Frame, chat: &mut Chat, area: Rect, subject: &str) {
     let [transcript, input] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(rows + 1)]).areas(area);
 
-    let mut lines = transcribe(&chat.said.entries, width);
+    chat.transcript.update(&chat.said.entries, width);
+    let said = || chat.transcript.entries.iter().flat_map(|(_, rows)| rows);
+    let mut rows = said().count();
+    let mut last = Vec::new();
     if let Some((_, since)) = &chat.running {
         let agent = chat.said.agent.map_or("Agent", Agent::name);
         let working = if chat.stopping {
@@ -32,17 +35,20 @@ pub fn draw(frame: &mut Frame, chat: &mut Chat, area: Rect, subject: &str) {
         } else {
             format!("{agent} is working, {}s", since.elapsed().as_secs())
         };
-        lines.push(Line::from(working).dim());
-    } else if lines.is_empty() {
+        last.push(Line::from(working).dim());
+    } else if rows == 0 {
         let help = "Ask Claude Code or Codex about the code you are reading. It sees the \
                     contract and where you are in it, and can look at the rest by itself.";
-        lines = prose(help, width, Style::new().dim());
+        last = prose(help, width, Style::new().dim());
     }
     let height = usize::from(transcript.height);
-    chat.hidden = lines.len().saturating_sub(height);
+    rows += last.len();
+    chat.hidden = rows.saturating_sub(height);
     chat.scroll = chat.scroll.min(chat.hidden);
     let top = chat.hidden - chat.scroll;
-    let shown: Vec<Line> = lines.into_iter().skip(top).take(height).collect();
+    let shown: Vec<Line> = (said().chain(&last).skip(top).take(height))
+        .cloned()
+        .collect();
     frame.render_widget(Paragraph::new(shown), transcript);
 
     let mut rule = Block::new().borders(Borders::TOP).dim();
@@ -101,25 +107,46 @@ fn lay_out(input: &Input, width: usize) -> (Vec<String>, (usize, usize)) {
     (rows, cursor)
 }
 
-fn transcribe(entries: &[Entry], width: usize) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    for entry in entries {
-        let new = match entry {
-            Entry::Agent(agent) => vec![Line::from(agent.name()).bold().magenta()],
-            Entry::Question(text) => prose(&format!("> {text}"), width, Style::new().bold().cyan()),
-            Entry::Answer(text) => markdown(text.trim(), width),
-            Entry::Tools(tools) => {
-                let used = format!("Looked at the contract with {}", counted(tools));
-                prose(&used, width, Style::new().dim())
+/// The rows of each entry. They are kept, so that while an answer comes in,
+/// only that answer is laid out again.
+#[derive(Default)]
+pub struct Transcript {
+    width: usize,
+    entries: Vec<(Entry, Vec<Line<'static>>)>,
+}
+
+impl Transcript {
+    fn update(&mut self, entries: &[Entry], width: usize) {
+        if self.width != width {
+            self.width = width;
+            self.entries.clear();
+        }
+        self.entries.truncate(entries.len());
+        for (i, entry) in entries.iter().enumerate() {
+            match self.entries.get_mut(i) {
+                Some((kept, _)) if kept == entry => {}
+                Some(kept) => *kept = (entry.clone(), lay_out_entry(entry, width)),
+                None => (self.entries).push((entry.clone(), lay_out_entry(entry, width))),
             }
-            Entry::Note(text) => prose(text, width, Style::new().yellow()),
-        };
-        if !new.is_empty() {
-            lines.extend(new);
-            lines.push(Line::default());
         }
     }
-    lines
+}
+
+fn lay_out_entry(entry: &Entry, width: usize) -> Vec<Line<'static>> {
+    let mut rows = match entry {
+        Entry::Agent(agent) => vec![Line::from(agent.name()).bold().magenta()],
+        Entry::Question(text) => prose(&format!("> {text}"), width, Style::new().bold().cyan()),
+        Entry::Answer(text) => markdown(text.trim(), width),
+        Entry::Tools(tools) => {
+            let used = format!("Looked at the contract with {}", counted(tools));
+            prose(&used, width, Style::new().dim())
+        }
+        Entry::Note(text) => prose(text, width, Style::new().yellow()),
+    };
+    if !rows.is_empty() {
+        rows.push(Line::default());
+    }
+    rows
 }
 
 /// Each tool once, with how often it was used.
@@ -298,6 +325,30 @@ mod tests {
         ];
         assert_eq!(text(&lines), expected);
         assert!(lines.iter().all(|l| l.width() <= 14));
+    }
+
+    #[test]
+    fn kept_rows_follow_what_was_said_and_the_width() {
+        let answer = |text: &str| Entry::Answer(text.into());
+        let question = Entry::Question("why is this here?".into());
+        let mut kept = Transcript::default();
+        for (entries, width) in [
+            (vec![question.clone(), answer("Because")], 40),
+            (vec![question.clone(), answer("Because it `must`")], 40),
+            (
+                vec![Entry::Note("Stopped".into()), question, answer("No")],
+                40,
+            ),
+            (vec![answer("Because it must be there")], 40),
+            (vec![answer("Because it must be there")], 9),
+            (vec![], 9),
+        ] {
+            kept.update(&entries, width);
+            let mut fresh = Transcript::default();
+            fresh.update(&entries, width);
+            assert_eq!(kept.entries, fresh.entries);
+            assert_eq!(kept.entries.len(), entries.len());
+        }
     }
 
     #[test]

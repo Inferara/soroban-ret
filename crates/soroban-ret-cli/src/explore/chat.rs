@@ -2,6 +2,7 @@
 //! question being typed.
 
 use super::agent::{Agent, Event, Running};
+use super::chat_ui::Transcript;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use serde::{Deserialize, Serialize};
@@ -39,6 +40,8 @@ pub struct Chat {
     /// Rows that there are to scroll, as last drawn.
     pub hidden: usize,
     pub area: Rect,
+    /// What was said, as last drawn.
+    pub transcript: Transcript,
     /// The question being answered, and since when.
     pub running: Option<(Running, Instant)>,
     /// The user has asked for that answer to stop.
