@@ -306,7 +306,11 @@ const EXECUTED_FN_FLOOR: usize = 473;
 ///
 /// 14051: aqua-rewards compiles and runs for the first time (3416 cases in 46
 /// functions reach a hole, 0 divergences).
-const HOLE_CASE_CEILING: usize = 14051;
+///
+/// 13863: comet's `get_swap_fee` has no hole left, and its share transfers
+/// fail with `ErrInsufficientBalance` before the hole that follows (the
+/// overflow check of the subtraction).
+const HOLE_CASE_CEILING: usize = 13863;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -379,7 +383,9 @@ const HOLE_CASE_CEILING: usize = 14051;
 /// 144: soroban-domains' `burn_offer` (see [`HOLE_CASE_CEILING`]).
 ///
 /// 190: aqua-rewards' 46 (see [`HOLE_CASE_CEILING`]).
-const HOLE_FN_CEILING: usize = 190;
+///
+/// 189 (see [`HOLE_CASE_CEILING`]).
+const HOLE_FN_CEILING: usize = 189;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against
