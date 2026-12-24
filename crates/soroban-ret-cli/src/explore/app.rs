@@ -1044,10 +1044,7 @@ impl App {
                         ),
                     }
                 }
-                Some(t) => format!(
-                    "○ Could be any of {} (press m for the next)",
-                    places(t.lines.len())
-                ),
+                Some(t) => uncertain(t.lines.len()),
                 None if self.is_loading() => "Links appear when decompiling is done".into(),
                 None => "No reliable match for this line".into(),
             },
@@ -1058,10 +1055,7 @@ impl App {
                         "● Matched to {n} Rust statements that share this code (press m for the next)"
                     ),
                 },
-                Some(t) => format!(
-                    "○ Could be any of {} (press m for the next)",
-                    places(t.lines.len())
-                ),
+                Some(t) => uncertain(t.lines.len()),
                 None => match self.wat_doc.function_at(self.wat.cursor) {
                     Some(f) if f.used_by.is_empty() => {
                         format!("Function {}: not reached by a direct call", f.index)
@@ -1074,8 +1068,11 @@ impl App {
     }
 }
 
-fn places(n: usize) -> String {
-    format!("{n} place{}", if n == 1 { "" } else { "s" })
+fn uncertain(places: usize) -> String {
+    match places {
+        1 => "○ May match the marked line, but this is not certain".into(),
+        n => format!("○ Could be any of {n} places (press m for the next)"),
+    }
 }
 
 #[cfg(test)]
