@@ -1295,7 +1295,38 @@ pub fn annotate_gets_by_field_reads(
         let ty = format!("Map<_, {}>", struct_with(uses.element_fields.get(name)?)?);
         key_admits(get, &ty).then_some(ty)
     };
-    annotate_bound_map_gets(stmts, &binds, &map_for)
+    let stmts = annotate_bound_map_gets(stmts, &binds, &map_for);
+    // A getter proven to read a map gives no more than that (`Map<Val, Val>`):
+    // its uses say the rest (aqua's `RewardTokensList`).
+    let refined = |name: &str, get: &SorobanExpr| {
+        map_for(name, get).or_else(|| {
+            uses.typed_key
+                .contains(name)
+                .then(|| "Map<_, Val>".to_string())
+        })
+    };
+    map_bodies(stmts, &|body| {
+        body.into_iter()
+            .map(|st| match st {
+                SorobanStmt::Let {
+                    name,
+                    mutable,
+                    value: SorobanExpr::CastAs { value, target_type },
+                } if target_type == "Map<Val, Val>"
+                    && matches!(value.as_ref(), SorobanExpr::StorageGet { .. })
+                    && binds.get(&name) == Some(&1) =>
+                {
+                    let target_type = refined(&name, &value).unwrap_or(target_type);
+                    SorobanStmt::Let {
+                        name,
+                        mutable,
+                        value: SorobanExpr::CastAs { value, target_type },
+                    }
+                }
+                st => st,
+            })
+            .collect()
+    })
 }
 
 /// How each name is used as a map (see [`annotate_gets_by_field_reads`]).
@@ -1306,6 +1337,8 @@ struct MapUses {
     element_fields: HashMap<String, HashSet<String>>,
     /// Names with a `contains_key` call: an SDK `Map` (a `Vec` has none).
     proven_map: HashSet<String>,
+    /// Names asked for a key that is no hole: it has a type.
+    typed_key: HashSet<String>,
     /// Names used any other way than as the receiver of a map method or the
     /// value of a storage write: such a use may fix the type differently.
     other: HashSet<String>,
@@ -1362,6 +1395,9 @@ fn visit_map_uses(e: &SorobanExpr, uses: &mut MapUses) {
     if let SorobanExpr::FieldAccess { object, field } = e
         && let Some((name, key)) = element_read_of(object)
     {
+        if !key.is_never_rooted() {
+            uses.typed_key.insert(name.clone());
+        }
         uses.element_fields
             .entry(name)
             .or_default()
@@ -1377,6 +1413,13 @@ fn visit_map_uses(e: &SorobanExpr, uses: &mut MapUses) {
         && MAP_METHODS.contains(&method.as_str())
         && let Some(name) = var_name_of(object)
     {
+        if matches!(
+            method.as_str(),
+            "contains_key" | "get" | "get_unchecked" | "set" | "remove"
+        ) && args.first().is_some_and(|k| !k.is_never_rooted())
+        {
+            uses.typed_key.insert(name.clone());
+        }
         if method == "contains_key" {
             uses.proven_map.insert(name);
         }
@@ -2002,6 +2045,86 @@ pub fn unfold_mutation_statements(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
                 }
             })
             .collect()
+    })
+}
+
+/// An element read from a new vector nothing in its scope fills
+/// (`let v = Vec::new(&env); … v.get_unchecked(0)`) always traps, which the
+/// contract does not: the lift lost what fills it, or whose slot it is
+/// (issue #66: blend-backstop's reward zone). The element is a hole.
+///
+/// On the finished body: only its `let`s are the scopes Rust sees.
+pub fn hole_reads_of_unfilled_vectors(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    fn is(e: &SorobanExpr, name: &str) -> bool {
+        var_name_of(e).as_deref() == Some(name)
+    }
+    fn element<'a>(e: &'a SorobanExpr, name: &str) -> Option<&'a [SorobanExpr]> {
+        match e {
+            SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            } if matches!(method.as_str(), "get" | "get_unchecked")
+                && args.len() == 1
+                && is(object, name) =>
+            {
+                Some(args)
+            }
+            _ => None,
+        }
+    }
+    // Is `name` used in `e` but to read an element or its length?
+    fn filled(e: &SorobanExpr, name: &str) -> bool {
+        if is(e, name) {
+            return true;
+        }
+        if let Some(args) = element(e, name) {
+            return args.iter().any(|a| filled(a, name));
+        }
+        if let SorobanExpr::MethodCall { object, method, .. } = e
+            && matches!(method.as_str(), "len" | "is_empty")
+            && is(object, name)
+        {
+            return false;
+        }
+        let mut any = false;
+        for_each_subexpr(e, &mut |c| any = any || filled(c, name));
+        any
+    }
+    fn hole(e: SorobanExpr, name: &str) -> SorobanExpr {
+        if element(&e, name).is_some() {
+            cov_mark::hit!(unfilled_vector_element_holed);
+            return SorobanExpr::UnknownVal;
+        }
+        map_subexprs(e, &|c| hole(c, name))
+    }
+    map_bodies(stmts, &|mut body| {
+        for i in 0..body.len() {
+            let SorobanStmt::Let { name, value, .. } = &body[i] else {
+                continue;
+            };
+            if !matches!(value, SorobanExpr::CollectionNew(c) if c == "Vec") {
+                continue;
+            }
+            let name = name.clone();
+            let end = body[i + 1..]
+                .iter()
+                .position(|s| matches!(s, SorobanStmt::Let { name: n, .. } if *n == name))
+                .map_or(body.len(), |k| i + 1 + k);
+            let scope = &body[i + 1..end];
+            let mut any = false;
+            for_each_stmt(scope, &mut |s| {
+                any = any
+                    || matches!(s, SorobanStmt::Assign { target, .. } | SorobanStmt::Let { name: target, .. }
+                        if *target == name);
+            });
+            for_each_expr_in_stmts(scope, &mut |e| any = any || filled(e, &name));
+            if !any {
+                let held = map_exprs_in_stmts(body[i + 1..end].to_vec(), &|e| hole(e, &name));
+                body.splice(i + 1..end, held);
+            }
+        }
+        body
     })
 }
 
@@ -6593,7 +6716,9 @@ pub fn type_holes_searched_in_typed_vec_locals(stmts: Vec<SorobanStmt>) -> Vec<S
 /// A `bool` field of a spec struct given the integer `0` or `1`: the byte
 /// rustc stores for `false` / `true` (issue #66: fxdao's `clone_pool` builds
 /// its `Pool` with `active` stored as the byte `0`). Rendered as an integer
-/// it does not compile.
+/// it does not compile. An integer given to a field that holds no number is
+/// something else's (aqua's `total_liquidity: 12`, a `U256`, is a `Val` tag):
+/// the field is a hole.
 pub fn type_bool_struct_fields(
     stmts: Vec<SorobanStmt>,
     registry: &TypeRegistry,
@@ -6614,6 +6739,34 @@ pub fn type_bool_struct_fields(
                         f.name.to_utf8_string().ok().as_deref() == Some(name.as_str())
                             && matches!(f.type_, ScSpecTypeDef::Bool)
                     });
+                    let object = spec.fields.iter().any(|f| {
+                        f.name.to_utf8_string().ok().as_deref() == Some(name.as_str())
+                            && matches!(
+                                f.type_,
+                                ScSpecTypeDef::Address
+                                    | ScSpecTypeDef::String
+                                    | ScSpecTypeDef::Symbol
+                                    | ScSpecTypeDef::Bytes
+                                    | ScSpecTypeDef::BytesN(_)
+                                    | ScSpecTypeDef::Vec(_)
+                                    | ScSpecTypeDef::Map(_)
+                                    | ScSpecTypeDef::U256
+                                    | ScSpecTypeDef::I256
+                            )
+                    });
+                    let integer = matches!(
+                        value,
+                        SorobanExpr::I32Literal(_)
+                            | SorobanExpr::I64Literal(_)
+                            | SorobanExpr::U32Literal(_)
+                            | SorobanExpr::U64Literal(_)
+                            | SorobanExpr::I128Literal(_)
+                            | SorobanExpr::U128Literal(_)
+                    );
+                    if object && integer {
+                        cov_mark::hit!(integer_in_an_object_field_holed);
+                        return (name, SorobanExpr::UnknownVal);
+                    }
                     let bit = match &value {
                         SorobanExpr::I32Literal(v @ (0 | 1)) => Some(*v == 1),
                         SorobanExpr::I64Literal(v @ (0 | 1)) => Some(*v == 1),
@@ -10149,6 +10302,29 @@ mod tests {
             let out = type_scoped_collections(body);
             assert_eq!(type_of(&out[0]), want, "{out:?}");
         }
+    }
+
+    /// An element of a new vector nothing fills is a hole; of one a push
+    /// fills, it stands.
+    #[test]
+    fn an_element_of_an_unfilled_vector_is_a_hole() {
+        let read = || {
+            SorobanStmt::Return(Some(call(
+                "get_unchecked",
+                vec![SorobanExpr::U32Literal(0)],
+            )))
+        };
+        let out = hole_reads_of_unfilled_vectors(vec![new_of("Vec"), read()]);
+        assert!(
+            matches!(&out[1], SorobanStmt::Return(Some(SorobanExpr::UnknownVal))),
+            "{out:?}"
+        );
+        let push = SorobanStmt::Expr(call("push_back", vec![SorobanExpr::Param("p".into())]));
+        let kept = vec![new_of("Vec"), push, read()];
+        assert_eq!(
+            format!("{:?}", hole_reads_of_unfilled_vectors(kept.clone())),
+            format!("{kept:?}")
+        );
     }
 
     /// aqua's reward pages: a vector filled with holes and stored as it is

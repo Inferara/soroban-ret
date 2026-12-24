@@ -2852,6 +2852,9 @@ impl<'a> LiftContext<'a> {
                 target_type: "i128".to_string(),
             },
         });
+        // Its type is proven: the encoder it is returned through asks for it
+        // (comet's `balance`, issue #66).
+        INT128_BINDINGS.with(|b| b.borrow_mut().insert(var_idx, Some("i128")));
         if let Some((threshold, extend_to)) = getter.ttl {
             self.stmts.push(SorobanStmt::If {
                 condition: SorobanExpr::StorageHas {
@@ -2879,6 +2882,118 @@ impl<'a> LiftContext<'a> {
         self.note_slot_written((*id, base.base + 8));
         self.found_host_calls = true;
         cov_mark::hit!(proto_defaulting_i128_getter_recovered);
+        Some(true)
+    }
+
+    /// Lower a call to a proven defaulting struct getter
+    /// ([`classify_defaulting_struct_getter`]): `let var_N = ….get::<_, S>(
+    /// &KEY).unwrap_or(S { .. });`, each output cell its field of `var_N`,
+    /// and the TTL bump behind the key's presence. Inlined, the missing key
+    /// was lost: `gulp_emissions` read `get(..).unwrap()`, which traps where
+    /// the contract goes on with zeros (issue #66).
+    fn try_lower_defaulting_struct_getter(
+        &mut self,
+        target: u32,
+        args: &[StackVal],
+        num_results: usize,
+    ) -> Option<bool> {
+        let Some((StackVal::FrameSlot(id, base), extra)) = args.split_first() else {
+            return None;
+        };
+        if num_results != 0 || !base.is_static() || target < self.wasm_module.num_imported_functions
+        {
+            return None;
+        }
+        let reaches = |module, name: &str| {
+            function_calls_host_in_chain(
+                self.wasm_module,
+                target,
+                module,
+                name,
+                MAX_INLINE_CALL_DEPTH,
+            )
+        };
+        if !reaches(HostModule::Ledger, "get_contract_data")
+            || !reaches(HostModule::Ledger, "has_contract_data")
+            || !reaches(HostModule::Map, "map_unpack_to_linear_memory")
+        {
+            return None;
+        }
+        let mut dk = vec![DkVal::Sym(0)];
+        dk.extend(extra.iter().enumerate().map(|(i, a)| match a {
+            StackVal::I32(v) => DkVal::I32(*v),
+            StackVal::I64(v) => DkVal::I64(*v),
+            _ => DkVal::Arg(i),
+        }));
+        let paths = proto_enumerate_with(
+            self.wasm_module,
+            target,
+            &dk,
+            &[ProtoNode::Param(0)],
+            DkLimits::PROTO_LOOPS,
+        )?;
+        let getter = classify_defaulting_struct_getter(&paths, self.registry)?;
+        let key = self.dk_result_to_key_expr(&getter.key, extra)?;
+        if expr_contains_unknown(&key) {
+            return None;
+        }
+        let var_idx = {
+            let mut ctr = self.next_frame_id.borrow_mut();
+            *ctr += 1;
+            PROTO_BINDING_BASE + *ctr
+        };
+        self.stmts.push(SorobanStmt::Let {
+            name: format!("var_{var_idx}"),
+            mutable: false,
+            value: SorobanExpr::CastAs {
+                value: Box::new(SorobanExpr::StorageGet {
+                    storage_type: getter.storage_type,
+                    key: Box::new(key.clone()),
+                    unwrap: false,
+                    on_missing: Some(Box::new(SorobanExpr::StructConstruct {
+                        type_name: getter.struct_name.clone(),
+                        fields: getter.default.clone(),
+                    })),
+                }),
+                target_type: getter.struct_name.clone(),
+            },
+        });
+        if let Some((threshold, extend_to)) = getter.ttl {
+            self.stmts.push(SorobanStmt::If {
+                condition: SorobanExpr::StorageHas {
+                    storage_type: getter.storage_type,
+                    key: Box::new(key.clone()),
+                },
+                then_body: vec![SorobanStmt::Expr(SorobanExpr::StorageExtendTtl {
+                    storage_type: getter.storage_type,
+                    key: Box::new(key),
+                    threshold: Box::new(SorobanExpr::U32Literal(threshold)),
+                    extend_to: Box::new(SorobanExpr::U32Literal(extend_to)),
+                })],
+                else_body: Vec::new(),
+            });
+        }
+        let mut slots = self.frame_slots.borrow_mut();
+        for (off, field, part) in &getter.cells {
+            let value = StackVal::HostCallResult(Box::new(SorobanExpr::FieldAccess {
+                object: Box::new(SorobanExpr::Local(var_idx)),
+                field: field.clone(),
+            }));
+            let cell = match part {
+                CellPart::Whole => value,
+                CellPart::I128Lo | CellPart::I128Hi => StackVal::I128Limb {
+                    value: Box::new(value),
+                    hi: *part == CellPart::I128Hi,
+                },
+            };
+            slots.insert((*id, base.base + *off as i32), cell);
+        }
+        drop(slots);
+        for (off, _, _) in &getter.cells {
+            self.note_slot_written((*id, base.base + *off as i32));
+        }
+        self.found_host_calls = true;
+        cov_mark::hit!(defaulting_struct_getter_lowered);
         Some(true)
     }
 
@@ -4936,6 +5051,7 @@ impl<'a> LiftContext<'a> {
                     extend_to: Box::new(SorobanExpr::U32Literal(*extend_to)),
                 }));
         }
+        let bump_key = key.clone();
         let get_expr = SorobanExpr::StorageGet {
             storage_type: getter.storage_type,
             key: Box::new(key),
@@ -4990,11 +5106,28 @@ impl<'a> LiftContext<'a> {
             *ctr += 1;
             PROTO_BINDING_BASE + *ctr
         };
+        let bump = getter.data_ttl.map(|(threshold, extend_to)| {
+            let key = Box::new(bump_key);
+            SorobanStmt::If {
+                condition: SorobanExpr::StorageHas {
+                    storage_type: getter.storage_type,
+                    key: key.clone(),
+                },
+                then_body: vec![SorobanStmt::Expr(SorobanExpr::StorageExtendTtl {
+                    storage_type: getter.storage_type,
+                    key,
+                    threshold: Box::new(SorobanExpr::U32Literal(threshold)),
+                    extend_to: Box::new(SorobanExpr::U32Literal(extend_to)),
+                })],
+                else_body: Vec::new(),
+            }
+        });
         self.stmts.push(SorobanStmt::Let {
             name: format!("var_{var_idx}"),
             mutable: false,
             value,
         });
+        self.stmts.extend(bump);
         if getter.value == ProtoGetterValue::U32 {
             U32_VALUE_BINDINGS.with(|b| b.borrow_mut().insert(var_idx));
         }
@@ -8411,6 +8544,10 @@ impl<'a> LiftContext<'a> {
                         {
                             // `get::<_, i128>(&KEY).unwrap_or(0)` through an
                             // output pointer, proven (issue #73).
+                            h
+                        } else if let Some(h) =
+                            self.try_lower_defaulting_struct_getter(*target_idx, &args, num_results)
+                        {
                             h
                         } else if let Some(h) =
                             self.try_lower_proto_fallible_getter(*target_idx, &args, num_results)
@@ -23607,12 +23744,17 @@ const SDK_I128_INTO_VAL_SHAPES: [&str; 6] = [
 /// `u64`'s `TryFromVal` as the corpus's builds compile it: lightecho's, and
 /// reflector's (the tags tested in the other order, the value left on the
 /// stack).
-const SDK_U64_TRY_FROM_VAL_SHAPES: [&str; 2] = [
+const SDK_U64_TRY_FROM_VAL_SHAPES: [&str; 3] = [
     include_str!("known_shapes/soroban_sdk_u64_try_from_val.txt"),
     include_str!("known_shapes/soroban_sdk_u64_try_from_val_b.txt"),
+    include_str!("known_shapes/soroban_sdk_u64_try_from_val_c.txt"),
 ];
 const SDK_I128_TRY_FROM_VAL_SHAPE: &str =
     include_str!("known_shapes/soroban_sdk_i128_try_from_val.txt");
+/// The blend pools' and backstop's build of `i128`'s `TryFromVal`: the same
+/// `[status, lo, hi]`, the object tag's arm last.
+const SDK_I128_TRY_FROM_VAL_C_SHAPE: &str =
+    include_str!("known_shapes/soroban_sdk_i128_try_from_val_c.txt");
 /// comet's build of `i128`'s `TryFromVal`: the same `[status, lo, hi]`, its
 /// object tag tested first and its blocks laid out differently. Known only
 /// to the field-offset trace ([`is_sdk_i128_decode`]); the lifter's other
@@ -23696,7 +23838,10 @@ fn sdk_helper_kind(module: &WasmModule, func_idx: u32) -> Option<SdkHelper> {
         Some(SdkHelper::I128Encode)
     } else if SDK_U64_TRY_FROM_VAL_SHAPES.iter().any(|k| is(k)) {
         Some(SdkHelper::U64Decode)
-    } else if is(SDK_I128_TRY_FROM_VAL_SHAPE) {
+    } else if is(SDK_I128_TRY_FROM_VAL_SHAPE)
+        || is(SDK_I128_TRY_FROM_VAL_B_SHAPE)
+        || is(SDK_I128_TRY_FROM_VAL_C_SHAPE)
+    {
         Some(SdkHelper::I128Decode)
     } else if is(SDK_RESULT_I128_INTO_VAL_SHAPE) {
         Some(SdkHelper::ResultI128Encode)
@@ -26159,6 +26304,205 @@ fn classify_defaulting_i128_getter(paths: &[ProtoPath]) -> Option<ProtoDefaultin
     })
 }
 
+/// A helper PROVEN to be `env.storage().<st>().get::<_, S>(&KEY)
+/// .unwrap_or(S { .. })` writing the struct's fields through its output
+/// pointer (issue #66: blend-backstop's `RzEmis`), with the TTL bump of
+/// [`ProtoDefaultingI128Getter`].
+#[derive(Debug, Clone, PartialEq)]
+struct ProtoDefaultingStructGetter {
+    key: DkVal,
+    storage_type: StorageType,
+    struct_name: String,
+    /// The output cells: offset, field, part.
+    cells: Vec<(u32, String, CellPart)>,
+    /// The constant each field has when the key is missing, in the struct's
+    /// field order.
+    default: Vec<(String, SorobanExpr)>,
+    ttl: Option<(u32, u32)>,
+}
+
+/// Accept a path set as a [`ProtoDefaultingStructGetter`] only when it is
+/// EXACTLY:
+///
+/// - one path that finds the key: its value is a `Map`, each field of ONE
+///   spec struct decodes, each is written in full to the output and nothing
+///   else is, then at most a TTL bump of the same key;
+/// - one path that does not: a constant in every one of those output cells,
+///   and nothing else done;
+/// - for every other decision of the first path, one path that takes the
+///   other branch there and traps.
+fn classify_defaulting_struct_getter(
+    paths: &[ProtoPath],
+    registry: &TypeRegistry,
+) -> Option<ProtoDefaultingStructGetter> {
+    let mut returning = paths.iter().filter(|p| p.end == Ok(None));
+    let (a, b) = (returning.next()?, returning.next()?);
+    if returning.next().is_some() {
+        return None;
+    }
+    let (p, absent) = if a.decisions.len() > b.decisions.len() {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    if paths.len() != p.decisions.len() + 1 {
+        return None;
+    }
+    let nodes = &p.nodes;
+    let (h, g, ttl) = match p.effects.as_slice() {
+        [ProtoEffect::Has(h), ProtoEffect::Get(g)] => (h, g, None),
+        [
+            ProtoEffect::Has(h),
+            ProtoEffect::Get(g),
+            ProtoEffect::DataTtl {
+                key,
+                st,
+                threshold,
+                extend_to,
+            },
+        ] => (h, g, Some((key, st, *threshold, *extend_to))),
+        _ => return None,
+    };
+    let (ProtoNode::Has { key, st }, ProtoNode::Get { key: gk, st: gst }) =
+        (nodes.get(*h as usize)?, nodes.get(*g as usize)?)
+    else {
+        return None;
+    };
+    if key != gk || st != gst || ttl.is_some_and(|(k, s, ..)| k != key || s != st) {
+        return None;
+    }
+    let preds: Vec<ProtoPred> = p
+        .decisions
+        .iter()
+        .map(|(n, taken)| proto_pred(nodes, *n).and_then(|(pr, pol)| (pol == *taken).then_some(pr)))
+        .collect::<Option<_>>()?;
+    let [ProtoPred::Has(ph), ProtoPred::TagIs(pg, 76), decodes @ ..] = preds.as_slice() else {
+        return None;
+    };
+    if (ph, pg) != (h, g) || decodes.is_empty() {
+        return None;
+    }
+    let mut decoded: Vec<(u32, String, SdkHelper)> = Vec::new();
+    for d in decodes {
+        let ProtoPred::DecodeOk(d) = d else {
+            return None;
+        };
+        let ProtoNode::DecodeOk { helper, v } = nodes.get(*d as usize)? else {
+            return None;
+        };
+        let ProtoNode::MapField { map, name } = nodes.get(*v as usize)? else {
+            return None;
+        };
+        if map != g || decoded.iter().any(|(_, n, _)| n == name) {
+            return None;
+        }
+        decoded.push((*v, name.clone(), *helper));
+    }
+    let same_type = |h: SdkHelper, t: &ScSpecTypeDef| {
+        matches!(
+            (h, t),
+            (SdkHelper::U64Decode, ScSpecTypeDef::U64)
+                | (SdkHelper::I128Decode, ScSpecTypeDef::I128)
+        )
+    };
+    let field_names = |st: &stellar_xdr::ScSpecUdtStructV0| -> Option<Vec<String>> {
+        st.fields
+            .iter()
+            .map(|f| f.name.to_utf8_string().ok())
+            .collect()
+    };
+    let mut fitting = registry.structs.iter().filter(|(_, st)| {
+        st.fields.len() == decoded.len()
+            && st.fields.iter().all(|f| {
+                f.name.to_utf8_string().is_ok_and(|name| {
+                    decoded
+                        .iter()
+                        .any(|(_, n, h)| *n == name && same_type(*h, &f.type_))
+                })
+            })
+    });
+    let (struct_name, spec) = fitting.next()?;
+    // Two structs with these fields: which is read is not known.
+    if fitting.next().is_some()
+        || nodes.iter().any(|x| {
+            matches!(x, ProtoNode::MapField { map, name }
+                if map == g && !decoded.iter().any(|(_, n, _)| n == name))
+        })
+    {
+        return None;
+    }
+    let mut cells: Vec<(u32, String, CellPart)> = Vec::new();
+    for (&(param, off), (v, w)) in &p.param_mem {
+        let DkVal::Sym(c) = v else {
+            return None;
+        };
+        if param != 0 || *w != 8 {
+            return None;
+        }
+        let (src, part) = match nodes.get(*c as usize)? {
+            ProtoNode::U64Of(x) => (*x, CellPart::Whole),
+            ProtoNode::I128Lo(x) => (*x, CellPart::I128Lo),
+            ProtoNode::I128Hi(x) => (*x, CellPart::I128Hi),
+            _ => return None,
+        };
+        let (_, name, _) = decoded.iter().find(|(f, _, _)| *f == src)?;
+        if cells.iter().any(|(_, n, q)| n == name && *q == part) {
+            return None;
+        }
+        cells.push((off, name.clone(), part));
+    }
+    cells.sort_by_key(|(off, _, _)| *off);
+    // The missing key: a constant in every one of those cells.
+    if absent.decisions.as_slice() != [(p.decisions[0].0, !p.decisions[0].1)]
+        || !matches!(absent.effects.as_slice(), [ProtoEffect::Has(x)] if x == h)
+        || absent.param_mem.len() != cells.len()
+    {
+        return None;
+    }
+    let constant = |name: &str, part: CellPart| -> Option<i64> {
+        let (off, _, _) = cells.iter().find(|(_, n, q)| n == name && *q == part)?;
+        match absent.param_mem.get(&(0, *off))? {
+            (DkVal::I64(c), 8) => Some(*c),
+            _ => None,
+        }
+    };
+    let default = field_names(spec)?
+        .into_iter()
+        .map(|name| {
+            let (_, _, helper) = decoded.iter().find(|(_, n, _)| *n == name)?;
+            let value = if *helper == SdkHelper::I128Decode {
+                let lo = constant(&name, CellPart::I128Lo)? as u64;
+                let hi = constant(&name, CellPart::I128Hi)?;
+                SorobanExpr::I128Literal(((hi as i128) << 64) | lo as i128)
+            } else {
+                SorobanExpr::U64Literal(constant(&name, CellPart::Whole)? as u64)
+            };
+            Some((name, value))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    for k in 1..p.decisions.len() {
+        let q = paths.iter().find(|q| {
+            q.decisions.len() == k + 1
+                && q.decisions[..k] == p.decisions[..k]
+                && q.decisions[k] == (p.decisions[k].0, !p.decisions[k].1)
+        })?;
+        if q.end != Err(ProtoEnd::Trap)
+            || !q.param_mem.is_empty()
+            || !p.effects.starts_with(&q.effects)
+        {
+            return None;
+        }
+    }
+    Some(ProtoDefaultingStructGetter {
+        key: key.clone(),
+        storage_type: proto_storage_type(*st)?,
+        struct_name: struct_name.clone(),
+        cells,
+        default,
+        ttl: ttl.map(|(_, _, t, e)| (t, e)),
+    })
+}
+
 /// `func_idx` is ONE `Option` storage getter keyed by the payload of an
 /// enum value passed as its two parts: `(out, disc: i64, payload: i64)`, and
 /// for EVERY variant of union `spec` it reads `get::<_, T>(&payload)` the
@@ -26595,6 +26939,9 @@ struct ProtoFallibleGetter {
     auth_only: bool,
     value: ProtoGetterValue,
     instance_ttl_bumps: Vec<(u32, u32)>,
+    /// `(threshold, extend_to)` of the bump of the key itself, made only when
+    /// it is present (issue #66: blend-backstop's reward zone).
+    data_ttl: Option<(u32, u32)>,
 }
 
 /// Accept a complete path set as the fallible-getter protocol only when it
@@ -26611,8 +26958,9 @@ struct ProtoFallibleGetter {
 ///
 /// with nothing else observable: every path performs the same constant
 /// instance TTL bumps first, then `has(K)`, then (when present) one
-/// `get(K)` of the SAME key and storage type, and no decision anywhere is
-/// anything but that has-test and that tag compare. The returned value is
+/// `get(K)` of the SAME key and storage type, then, on the third path only,
+/// at most one TTL bump of that key; and no decision anywhere is anything but
+/// that has-test and that tag compare. The returned value is
 /// tied to the get by NODE IDENTITY — it is the get's result, not a value
 /// that merely appears near one.
 #[allow(clippy::type_complexity)]
@@ -26632,6 +26980,7 @@ fn classify_fallible_getter(paths: &[ProtoPath]) -> Option<ProtoFallibleGetter> 
     let mut missing: Option<(Absent, Vec<(u32, u32)>, DkVal, i64)> = None;
     let mut trap: Option<(Vec<(u32, u32)>, DkVal, i64, i64)> = None;
     let mut success: Option<(Vec<(u32, u32)>, DkVal, i64, i64, ProtoGetterValue, bool)> = None;
+    let mut data_ttl = None;
     for p in paths {
         // Effects: bumps, then Has, then at most one Get — nothing else.
         let mut bumps = Vec::new();
@@ -26659,10 +27008,24 @@ fn classify_fallible_getter(paths: &[ProtoPath]) -> Option<ProtoFallibleGetter> 
             }
             Some(_) => return None,
         };
-        // …optionally followed by `require_auth` on THAT get's result.
+        // …optionally followed by `require_auth` on THAT get's result, or by
+        // a TTL bump of THAT key.
+        let mut ttl = None;
         let authed = match (it.next(), get) {
             (None, _) => false,
             (Some(ProtoEffect::RequireAuth(a)), Some(g)) if *a == g => true,
+            (
+                Some(ProtoEffect::DataTtl {
+                    key: tk,
+                    st: tst,
+                    threshold,
+                    extend_to,
+                }),
+                Some(_),
+            ) if tk == key && tst == st => {
+                ttl = Some((*threshold, *extend_to));
+                false
+            }
             _ => return None,
         };
         if it.next().is_some() {
@@ -26673,6 +27036,13 @@ fn classify_fallible_getter(paths: &[ProtoPath]) -> Option<ProtoFallibleGetter> 
             .iter()
             .map(|(n, taken)| proto_pred(&p.nodes, *n).map(|(pr, pol)| (pr, pol == *taken)))
             .collect::<Option<_>>()?;
+        if ttl.is_some() {
+            // The present path returns its value; no other bumps.
+            if get.is_none() || !matches!(p.end, Ok(Some(_))) || data_ttl.is_some() {
+                return None;
+            }
+            data_ttl = ttl;
+        }
         let u64_decode_of = |d: u32, g: u32| {
             matches!(p.nodes.get(d as usize),
                 Some(ProtoNode::DecodeOk { helper: SdkHelper::U64Decode, v }) if *v == g)
@@ -26855,6 +27225,7 @@ fn classify_fallible_getter(paths: &[ProtoPath]) -> Option<ProtoFallibleGetter> 
         auth_only,
         value,
         instance_ttl_bumps: bumps,
+        data_ttl,
     })
 }
 
@@ -55329,6 +55700,13 @@ mod tests {
         let (m, _) = lightecho();
         assert_eq!(sdk_helper_kind(&m, 40), Some(SdkHelper::U128Encode));
         assert_eq!(sdk_helper_kind(&m, 26), Some(SdkHelper::U64Decode));
+        // blend's builds of the two decoders, laid out differently.
+        let blend = WasmModule::parse(include_bytes!(
+            "../../../../benchmark-data/mainnet/blend-backstop-CAQQR5SW.wasm"
+        ))
+        .expect("blend-backstop parses");
+        assert_eq!(sdk_helper_kind(&blend, 90), Some(SdkHelper::U64Decode));
+        assert_eq!(sdk_helper_kind(&blend, 91), Some(SdkHelper::I128Decode));
         assert_eq!(sdk_helper_kind(&m, 52), Some(SdkHelper::I128Decode));
         // xycloans's build carries `i128`'s encoder and decoder.
         let x = WasmModule::parse(include_bytes!(

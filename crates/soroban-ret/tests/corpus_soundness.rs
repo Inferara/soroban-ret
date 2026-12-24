@@ -1127,7 +1127,13 @@ use std::process::Command;
 /// 33 (issue #66): aqua-rewards compiles (21 -> 0) and aqua-amm is 18 -> 14.
 /// Their deadlines are the `u64` getters they are, a storage key the lift
 /// lost is a `Val`, and a read is typed by the place it is written in.
-const ERROR_CEILING: u32 = 33;
+///
+/// 29 (issue #66): blend's and comet's builds of the SDK's `u64` and `i128`
+/// decoders are known, so their getters are read with their defaults, and a
+/// getter that also extends its key's lifetime no longer returns for its
+/// caller. blend-backstop 9 -> 7, each blend pool 5 -> 3; aqua-amm 14 -> 16,
+/// where two functions that stopped at a map they read go on.
+const ERROR_CEILING: u32 = 29;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

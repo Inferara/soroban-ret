@@ -1094,6 +1094,7 @@ fn generate_expr_base(expr: &SorobanExpr) -> TokenStream {
         // underlying call so the value is at least surfaced.
         SorobanExpr::SretResult(inner) => generate_expr(inner),
 
+        SorobanExpr::ValTag(inner) if is_never_rooted(inner) => generate_expr(inner),
         SorobanExpr::ValTag(inner) => {
             let val = generate_expr(inner);
             quote! { #val.get_tag() }
@@ -1347,6 +1348,16 @@ fn scalar_class(e: &SorobanExpr) -> Option<&'static str> {
         // class for every struct type: two struct literals never count as
         // mixed, whatever their types.
         E::StructConstruct { .. } => Some("struct"),
+        // A stored number read with its type (issue #66: blend-backstop's
+        // drop list entry `(address, BackfillEmis)`).
+        E::CastAs { value, target_type }
+            if matches!(value.as_ref(), E::StorageGet { unwrap, on_missing, .. }
+                if *unwrap || on_missing.is_some()) =>
+        {
+            ["u32", "i32", "u64", "i64", "u128", "i128"]
+                .into_iter()
+                .find(|t| t == target_type)
+        }
         _ => None,
     }
 }
@@ -2968,6 +2979,17 @@ mod generate_expr_tests {
             update()
         ]));
         assert!(!is_heterogeneous_val_vec(&[update(), update()]));
+        // A typed read of a stored number beside an address.
+        let amount = E::CastAs {
+            value: Box::new(E::StorageGet {
+                storage_type: crate::ir::StorageType::Persistent,
+                key: Box::new(E::SymbolLiteral("k".into())),
+                unwrap: false,
+                on_missing: Some(Box::new(E::I128Literal(0))),
+            }),
+            target_type: "i128".into(),
+        };
+        assert!(is_heterogeneous_val_vec(&[addr(), amount]));
         // `!`-typed (todo!()/panic!()) elements coerce — they do not force a wrap
         assert!(!is_heterogeneous_val_vec(&[
             E::I64Literal(14),

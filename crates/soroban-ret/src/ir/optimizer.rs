@@ -145,7 +145,9 @@ fn optimize_stmts_to_fixpoint_in(
     stmts: Vec<SorobanStmt>,
     preserve_orphans: bool,
 ) -> Vec<SorobanStmt> {
-    const MAX_ITERATIONS: usize = 4;
+    // Each iteration only removes or merges; reflector's price readers take
+    // five, a read kept alive by one the fourth removes.
+    const MAX_ITERATIONS: usize = 6;
     let mut current = optimize_stmts_inner(stmts, preserve_orphans);
     let mut converged = false;
     for iteration in 1..MAX_ITERATIONS {
@@ -4352,6 +4354,26 @@ fn fold_stmt(stmt: SorobanStmt) -> SorobanStmt {
         },
         SorobanStmt::Return(Some(expr)) => SorobanStmt::Return(Some(fold_expr(expr))),
         SorobanStmt::Expr(expr) => SorobanStmt::Expr(fold_expr(expr)),
+        // `if has(k) { get(k).unwrap(); } else { panic!() }` is the read,
+        // which panics itself when the key is missing.
+        SorobanStmt::If {
+            condition: SorobanExpr::StorageHas { storage_type, key },
+            then_body,
+            else_body,
+        } if matches!(
+            else_body.as_slice(),
+            [SorobanStmt::Expr(SorobanExpr::Panic)]
+        ) && matches!(then_body.as_slice(),
+                [SorobanStmt::Expr(SorobanExpr::StorageGet {
+                    storage_type: st,
+                    key: k,
+                    unwrap: true,
+                    on_missing: None,
+                })] if *st == storage_type && *k == key) =>
+        {
+            cov_mark::hit!(has_guarded_read_is_the_read);
+            then_body.into_iter().next().expect("one statement")
+        }
         SorobanStmt::If {
             condition,
             then_body,
@@ -4397,6 +4419,36 @@ fn is_carry_borrow_flag(e: &SorobanExpr) -> bool {
             | SorobanExpr::Eq(..)
             | SorobanExpr::Ne(..)
     )
+}
+
+/// The high half of `C - x` on an `i128` `x` and a constant `C` below 2^64:
+/// `0 - (hi + (lo > C))`, both halves of `x` rendered as `x`. That is `C - x`;
+/// with the borrow dropped it read `-x` (issue #66: blend-backstop caps its
+/// backfilled emissions at `100000000000000 - emitted`).
+fn constant_minus_high_half(a: &SorobanExpr, b: &SorobanExpr) -> Option<SorobanExpr> {
+    let SorobanExpr::Add(x, y) = b else {
+        return None;
+    };
+    if !is_zero_literal(a) {
+        return None;
+    }
+    let (hi, flag) = if is_carry_borrow_flag(y) {
+        (x, y)
+    } else {
+        (y, x)
+    };
+    let SorobanExpr::Gt(lo, c) = flag.as_ref() else {
+        return None;
+    };
+    let positive = match c.as_ref() {
+        SorobanExpr::I64Literal(c) => *c > 0,
+        SorobanExpr::U64Literal(c) => *c > 0,
+        _ => false,
+    };
+    (positive && lo == hi && !hi.is_never_rooted()).then(|| {
+        cov_mark::hit!(constant_minus_high_half);
+        SorobanExpr::Sub(c.clone(), hi.clone())
+    })
 }
 
 /// Decode a raw-`Val` length ORDER comparison. Every `*_len` host function
@@ -4689,6 +4741,10 @@ fn fold_expr(expr: SorobanExpr) -> SorobanExpr {
             }
         }
         SorobanExpr::Sub(a, b) => {
+            // Before the flag is dropped from the sum below.
+            if let Some(e) = constant_minus_high_half(&a, &b) {
+                return fold_expr(e);
+            }
             let a = fold_expr(*a);
             let b = fold_expr(*b);
             match (&a, &b) {
@@ -9919,6 +9975,55 @@ mod tests {
             )),
         );
         assert_eq!(fold_expr(carry), SorobanExpr::Param("x".into()));
+    }
+
+    /// A read behind its own presence check, which traps without it, is the
+    /// read. One of another key keeps the check.
+    #[test]
+    fn a_read_behind_its_presence_check_is_the_read() {
+        let get = |k: &str| {
+            SorobanStmt::Expr(SorobanExpr::StorageGet {
+                storage_type: StorageType::Persistent,
+                key: Box::new(SorobanExpr::Param(k.into())),
+                unwrap: true,
+                on_missing: None,
+            })
+        };
+        let guarded = |k: &str| SorobanStmt::If {
+            condition: SorobanExpr::StorageHas {
+                storage_type: StorageType::Persistent,
+                key: Box::new(SorobanExpr::Param("k".into())),
+            },
+            then_body: vec![get(k)],
+            else_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+        };
+        assert_eq!(
+            format!("{:?}", fold_stmt(guarded("k"))),
+            format!("{:?}", get("k"))
+        );
+        assert!(matches!(fold_stmt(guarded("j")), SorobanStmt::If { .. }));
+    }
+
+    /// `0 - (x + (x > C))`, both halves of an `i128` read as it, is `C - x`.
+    /// `0 - (x + (x != 0))` is `-x`, its flag dropped as before.
+    #[test]
+    fn a_constant_minus_an_i128_keeps_its_constant() {
+        let x = || Box::new(SorobanExpr::Param("x".into()));
+        let n = |c| Box::new(SorobanExpr::I64Literal(c));
+        let minus = |flag| {
+            fold_expr(SorobanExpr::Sub(
+                n(0),
+                Box::new(SorobanExpr::Add(x(), Box::new(flag))),
+            ))
+        };
+        assert_eq!(
+            minus(SorobanExpr::Gt(x(), n(100))),
+            SorobanExpr::Sub(n(100), x())
+        );
+        assert_eq!(
+            minus(SorobanExpr::Ne(x(), n(0))),
+            SorobanExpr::Sub(n(0), x())
+        );
     }
 
     /// `a == a` / `a != a` fold only when `a` has no hole: two `todo!()`s
