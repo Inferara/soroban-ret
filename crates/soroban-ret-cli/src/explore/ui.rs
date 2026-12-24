@@ -162,7 +162,7 @@ fn key_hints(app: &App, width: u16) -> Line<'static> {
             ("w", "wrap lines"),
             ("1 2 3", "hide or show panes"),
         ]);
-        last.extend([("?", "help"), ("q", "quit")]);
+        last.extend([("?", "help"), (":q", "quit")]);
     }
 
     let length = |(key, label): &(&str, &str)| key.len() + label.len() + 5;

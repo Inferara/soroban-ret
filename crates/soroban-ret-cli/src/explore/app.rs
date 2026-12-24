@@ -494,7 +494,10 @@ impl App {
             return self.popup_key(key.code, popup);
         }
         match key.code {
-            KeyCode::Char('q') => self.quit = true,
+            // Too easy to hit by accident to quit on.
+            KeyCode::Char('q') => {
+                self.message = Some("To quit, type :q and press Enter".into());
+            }
             KeyCode::Char('?') => self.show_help(),
             KeyCode::Char('K') => self.explain(None),
             // Not sent at once: a stray key must not start a conversation.
@@ -1221,6 +1224,8 @@ mod tests {
         let screen = press(&mut app, &mut terminal, ":nope\n");
         assert!(screen.contains("Not a command: nope"), "{screen}");
         // Keys typed into the prompt are text, and Esc leaves it.
+        let screen = press(&mut app, &mut terminal, "q");
+        assert!(!app.quit && screen.contains("type :q"), "{screen}");
         press(&mut app, &mut terminal, ":q\x1b");
         assert!(!app.quit && app.prompt.line.is_none());
         press(&mut app, &mut terminal, ":");
@@ -1340,7 +1345,7 @@ mod tests {
         for width in [60, 80, 200] {
             let line = hints(&mut app, width);
             assert!(line.contains(" Enter  go to bytecode"), "{line}");
-            assert!(line.contains(" ?  help   q  quit"), "{line}");
+            assert!(line.contains(" ?  help   :q  quit"), "{line}");
         }
     }
 
