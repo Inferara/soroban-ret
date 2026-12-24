@@ -49,6 +49,17 @@ pub struct RustDoc {
 
 impl RustDoc {
     pub fn new(text: String) -> Self {
+        let mut doc = RustDoc::snippet(text);
+        let code = Code::new(&doc);
+        let functions = code.functions();
+        let holes = code.holes();
+        doc.functions = functions;
+        doc.holes = holes;
+        doc
+    }
+
+    /// Any piece of Rust, only to be shown: its functions are not looked for.
+    pub fn snippet(text: String) -> Self {
         let mut lines = Vec::new();
         let mut start = 0;
         for line in text.split_inclusive('\n') {
@@ -56,19 +67,13 @@ impl RustDoc {
             start += line.len();
         }
         let tokens = tokenize(&text);
-        let mut doc = RustDoc {
+        RustDoc {
             text,
             lines,
             tokens,
             functions: Vec::new(),
             holes: Vec::new(),
-        };
-        let code = Code::new(&doc);
-        let functions = code.functions();
-        let holes = code.holes();
-        doc.functions = functions;
-        doc.holes = holes;
-        doc
+        }
     }
 
     pub fn line(&self, line: usize) -> &str {

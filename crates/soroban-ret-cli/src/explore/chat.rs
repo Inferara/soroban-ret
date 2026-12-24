@@ -1,11 +1,13 @@
 //! The conversation with an agent beside the code: what was said, and the
 //! question being typed.
 
-use super::agent::{Agent, Event, Running};
+use super::agent::{self, Agent, Event, Running};
 use super::chat_ui::Transcript;
+use super::mention::Mention;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::time::Instant;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,9 +17,56 @@ pub enum Entry {
     Question(String),
     /// Markdown.
     Answer(String),
-    /// Tools used in a row.
-    Tools(Vec<String>),
+    /// What it did in a row.
+    #[serde(alias = "Tools")]
+    Steps(Vec<Step>),
     Note(String),
+    /// Seconds that the answer before took.
+    Took(u64),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "SavedStep")]
+pub struct Step {
+    /// Markdown.
+    pub text: String,
+    pub state: StepState,
+    /// The agent's name for it.
+    #[serde(skip)]
+    pub id: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StepState {
+    /// Or it never ended, because the answer was stopped.
+    Running,
+    Done,
+    Failed,
+}
+
+/// Conversations used to hold only the names of the tools.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SavedStep {
+    Tool(String),
+    Step { text: String, state: StepState },
+}
+
+impl From<SavedStep> for Step {
+    fn from(saved: SavedStep) -> Self {
+        let (text, state) = match saved {
+            SavedStep::Tool(tool) => (
+                agent::step(&tool, &Value::Null).unwrap_or(tool),
+                StepState::Done,
+            ),
+            SavedStep::Step { text, state } => (text, state),
+        };
+        Step {
+            text,
+            state,
+            id: String::new(),
+        }
+    }
 }
 
 /// The part that is kept for the next time the contract is opened.
@@ -33,6 +82,8 @@ pub struct Chat {
     pub shown: bool,
     /// Keys go to the question being typed.
     pub focused: bool,
+    /// The code makes room for the chat.
+    pub large: bool,
     pub said: Conversation,
     pub input: Input,
     /// Rows scrolled up from the end.
@@ -42,10 +93,22 @@ pub struct Chat {
     pub area: Rect,
     /// What was said, as last drawn.
     pub transcript: Transcript,
+    /// Which of the places named in it was opened last.
+    pub picked: Option<usize>,
+    /// Show every step an agent took, not only how many.
+    pub all_steps: bool,
     /// The question being answered, and since when.
     pub running: Option<(Running, Instant)>,
     /// The user has asked for that answer to stop.
     pub stopping: bool,
+    /// What the agent is doing, in a word.
+    pub doing: &'static str,
+    failed: bool,
+    /// Sent once the answer is there.
+    pub queued: Option<String>,
+    /// What was typed before going through earlier questions or suggestions,
+    /// and how far from it: back is negative.
+    pub recalled: Option<(String, isize)>,
     /// Counts questions, so that what an agent still says after it was given
     /// up on is dropped.
     pub turn: usize,
@@ -64,6 +127,12 @@ pub enum Action {
     Previous,
     /// Open the `:` command line.
     Command,
+    /// Open a place that was named.
+    Open(Mention),
+    /// Put a suggested question in the input, or an earlier one if negative.
+    Recall(isize),
+    /// The last answer goes to the clipboard.
+    Copy,
     Nothing,
 }
 
@@ -74,6 +143,10 @@ impl Chat {
         self.said.entries.push(Entry::Question(question));
         self.scroll = 0;
         self.stopping = false;
+        self.failed = false;
+        self.doing = "Starting";
+        self.picked = None;
+        self.recalled = None;
         self.turn += 1;
         self.running = Some((running.clone(), Instant::now()));
         (self.turn, running)
@@ -89,6 +162,8 @@ impl Chat {
         };
         self.given = None;
         self.scroll = 0;
+        self.picked = None;
+        self.queued = None;
     }
 
     /// Leave no program behind.
@@ -111,22 +186,52 @@ impl Chat {
                 }
                 self.said.agent = Some(agent);
             }
-            Event::Session(session) => self.said.session = Some(session),
-            Event::NewText => entries.push(Entry::Answer(String::new())),
+            Event::Session(session) => {
+                self.said.session = Some(session);
+                self.doing = "Thinking";
+            }
+            Event::Thinking => self.doing = "Thinking",
+            Event::NewText => {
+                self.doing = "Writing";
+                entries.push(Entry::Answer(String::new()));
+            }
             Event::Text(text) => match entries.last_mut() {
                 Some(Entry::Answer(answer)) => *answer += &text,
                 _ => entries.push(Entry::Answer(text)),
             },
-            Event::Tool(tool) => match entries.last_mut() {
-                Some(Entry::Tools(tools)) => tools.push(tool),
-                _ => entries.push(Entry::Tools(vec![tool])),
-            },
+            Event::Step { id, text } => {
+                self.doing = "Looking things up";
+                if let Some(step) = find_step(entries, &id) {
+                    step.text = text;
+                    return;
+                }
+                let step = Step {
+                    text,
+                    state: StepState::Running,
+                    id,
+                };
+                match entries.last_mut() {
+                    Some(Entry::Steps(steps)) => steps.push(step),
+                    _ => entries.push(Entry::Steps(vec![step])),
+                }
+            }
+            Event::StepDone { id, ok } => {
+                self.doing = "Thinking";
+                if let Some(step) = find_step(entries, &id) {
+                    step.state = if ok {
+                        StepState::Done
+                    } else {
+                        StepState::Failed
+                    };
+                }
+            }
             Event::Refused(tool) => entries.push(Entry::Note(format!(
                 "Not allowed to use {tool} from here (:full opens the whole agent)"
             ))),
             // What an agent makes of being stopped is of no interest.
             Event::Failed(_) if self.stopping => {}
             Event::Failed(error) => {
+                self.failed = true;
                 // Agents forget old conversations after some time.
                 let gone = ["No conversation found", "no rollout found"];
                 if gone.iter().any(|g| error.contains(g)) {
@@ -145,12 +250,92 @@ impl Chat {
                 }
             }
             Event::Done => {
-                self.running = None;
+                let since = self.running.take().map(|(_, since)| since);
+                let took = since.map_or(0, |since| since.elapsed().as_secs());
                 if self.stopping {
                     entries.push(Entry::Note("Stopped".into()));
+                } else if took > 0 && matches!(entries.last(), Some(Entry::Answer(_))) {
+                    entries.push(Entry::Took(took));
+                }
+                // The next question may have rested on this answer.
+                if (self.stopping || self.failed)
+                    && let Some(queued) = self.queued.take()
+                {
+                    self.input.put_back(&queued);
                 }
             }
         }
+    }
+
+    /// The text of the last answer.
+    pub fn answer(&self) -> Option<String> {
+        let last = (self.said.entries.iter())
+            .rposition(|e| matches!(e, Entry::Answer(text) if !text.trim().is_empty()))?;
+        let turn = self.said.entries[..last]
+            .iter()
+            .rposition(|e| matches!(e, Entry::Question(_)));
+        let entries = self.said.entries[turn.unwrap_or(0)..=last].iter();
+        let texts = entries.filter_map(|e| match e {
+            Entry::Answer(text) => Some(text.trim()),
+            _ => None,
+        });
+        Some(texts.collect::<Vec<_>>().join("\n\n"))
+    }
+
+    /// Questions asked so far, without repeating one in a row.
+    pub fn questions(&self) -> Vec<&str> {
+        let mut questions: Vec<&str> = (self.said.entries.iter())
+            .filter_map(|e| match e {
+                Entry::Question(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        questions.dedup();
+        questions
+    }
+
+    /// Go to the next place in the code that was named, or the one before,
+    /// starting from the last answer, or from what the user has scrolled to.
+    fn pick(&mut self, forward: bool) -> Action {
+        let places = self.transcript.places();
+        let named: Vec<(usize, &Mention)> = places.map(|(row, _, to)| (row, to)).collect();
+        let top = self.hidden - self.scroll.min(self.hidden);
+        let height = usize::from(self.transcript.area.height);
+        let next = match (self.picked, forward) {
+            (Some(at), true) => Some(at + 1),
+            (Some(at), false) => at.checked_sub(1),
+            (None, true) => {
+                let from = match self.scroll {
+                    0 => self.transcript.last_answer(),
+                    _ => top,
+                };
+                named.iter().position(|(row, _)| *row >= from)
+            }
+            (None, false) => named.iter().rposition(|(row, _)| *row < top + height),
+        };
+        let Some((row, mention)) = next.and_then(|n| named.get(n)) else {
+            return Action::Nothing;
+        };
+        let (row, mention) = (*row, (*mention).clone());
+        self.picked = next;
+        if !(top..top + height).contains(&row) {
+            self.scroll = self.hidden - row.saturating_sub(height / 2).min(self.hidden);
+        }
+        Action::Open(mention)
+    }
+
+    /// What is under the mouse.
+    pub fn click(&mut self, column: u16, row: u16) -> Option<Mention> {
+        let area = self.transcript.area;
+        if !area.contains((column, row).into()) {
+            return None;
+        }
+        let row = usize::from(row - area.y) + self.hidden - self.scroll.min(self.hidden);
+        let (mention, number) = self.transcript.at(row, usize::from(column - area.x))?;
+        if number.is_some() {
+            self.picked = number;
+        }
+        Some(mention)
     }
 
     pub fn scroll_by(&mut self, rows: isize) {
@@ -176,9 +361,23 @@ impl Chat {
             KeyCode::Char('w') if control => self.input.delete_word(),
             KeyCode::Char('a') if control => self.input.cursor = 0,
             KeyCode::Char('e') if control => self.input.cursor = usize::MAX,
+            KeyCode::Char('n') if control => return self.pick(true),
+            KeyCode::Char('p') if control => return self.pick(false),
+            KeyCode::Char('o') if control => self.all_steps = !self.all_steps,
+            KeyCode::Char('f') if control => self.large = !self.large,
+            KeyCode::Char('y') if control => return Action::Copy,
             KeyCode::Char(_) if control => {}
             KeyCode::Enter if newline => self.input.insert("\n"),
-            KeyCode::Enter if self.running.is_some() => {}
+            KeyCode::Enter if self.running.is_some() => {
+                let text = std::mem::take(&mut self.input).text;
+                self.recalled = None;
+                if !text.trim().is_empty() {
+                    self.queued = Some(match self.queued.take() {
+                        Some(queued) => format!("{queued}\n{text}"),
+                        None => text,
+                    });
+                }
+            }
             KeyCode::Enter => return Action::Send(std::mem::take(&mut self.input).text),
             KeyCode::Tab => return Action::Next,
             KeyCode::BackTab => return Action::Previous,
@@ -189,8 +388,10 @@ impl Chat {
             KeyCode::Right => self.input.step(true),
             KeyCode::Home => self.input.cursor = 0,
             KeyCode::End => self.input.cursor = usize::MAX,
-            KeyCode::Up => self.scroll_by(1),
-            KeyCode::Down => self.scroll_by(-1),
+            KeyCode::Up if newline => self.scroll_by(1),
+            KeyCode::Down if newline => self.scroll_by(-1),
+            KeyCode::Up if !self.input.step_line(false) => return Action::Recall(-1),
+            KeyCode::Down if !self.input.step_line(true) => return Action::Recall(1),
             KeyCode::PageUp => self.scroll_by(page),
             KeyCode::PageDown => self.scroll_by(-page),
             _ => {}
@@ -208,9 +409,20 @@ impl Chat {
             return Action::Leave;
         } else {
             self.input = Input::default();
+            self.recalled = None;
         }
         Action::Nothing
     }
+}
+
+/// Find a step of the current answer: agents use the same names in the next.
+fn find_step<'a>(entries: &'a mut [Entry], id: &str) -> Option<&'a mut Step> {
+    let answer = (entries.iter_mut().rev()).take_while(|e| !matches!(e, Entry::Question(_)));
+    let steps = answer.filter_map(|entry| match entry {
+        Entry::Steps(steps) => Some(steps),
+        _ => None,
+    });
+    steps.flatten().find(|step| step.id == id)
 }
 
 fn is_agent(entry: &Entry) -> bool {
@@ -228,6 +440,43 @@ impl Input {
     pub fn insert(&mut self, text: &str) {
         self.text.insert_str(self.cursor, text);
         self.cursor += text.len();
+    }
+
+    /// Text to edit, with the cursor after it.
+    pub fn set(&mut self, text: String) {
+        self.cursor = text.len();
+        self.text = text;
+    }
+
+    /// Put text that was sent already before what is typed.
+    fn put_back(&mut self, text: &str) {
+        let typed = std::mem::take(&mut self.text);
+        let joint = if typed.is_empty() { "" } else { "\n" };
+        self.set(format!("{text}{joint}{typed}"));
+    }
+
+    /// Move to the line below or above, if there is one.
+    fn step_line(&mut self, down: bool) -> bool {
+        let start = self.before().rfind('\n').map_or(0, |at| at + 1);
+        let column = self.text[start..self.cursor].chars().count();
+        let line = if down {
+            let Some(end) = self.text[self.cursor..].find('\n') else {
+                return false;
+            };
+            self.cursor + end + 1
+        } else {
+            let Some(end) = start.checked_sub(1) else {
+                return false;
+            };
+            self.text[..end].rfind('\n').map_or(0, |at| at + 1)
+        };
+        let text = self.text[line..].split('\n').next().unwrap_or_default();
+        let to = text
+            .char_indices()
+            .nth(column)
+            .map_or(text.len(), |(at, _)| at);
+        self.cursor = line + to;
+        true
     }
 
     fn before(&self) -> &str {
@@ -265,6 +514,44 @@ impl Input {
 mod tests {
     use super::*;
 
+    fn begun(id: &str, text: &str) -> Event {
+        Event::Step {
+            id: id.into(),
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn older_conversations_still_open() {
+        let saved = r#"[{"Tools":["read_rust"]},{"Steps":[{"text":"Ran","state":"Failed"}]}]"#;
+        let entries: Vec<Entry> = serde_json::from_str(saved).unwrap();
+        let step = |text: &str, state| Step {
+            text: text.into(),
+            state,
+            id: String::new(),
+        };
+        assert_eq!(
+            entries,
+            [
+                Entry::Steps(vec![step("Read the Rust", StepState::Done)]),
+                Entry::Steps(vec![step("Ran", StepState::Failed)]),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_cursor_moves_between_lines() {
+        let mut input = Input::default();
+        input.set("aé3\n\nlonger".into());
+        assert!(!input.step_line(true));
+        assert!(input.step_line(false) && input.cursor == 5);
+        assert!(input.step_line(false) && input.cursor == 0);
+        assert!(!input.step_line(false));
+        input.cursor = 4;
+        assert!(input.step_line(true) && input.cursor == 5);
+        assert!(input.step_line(true) && input.cursor == 6);
+    }
+
     #[test]
     fn an_answer_is_put_together_from_its_events() {
         let mut chat = Chat::default();
@@ -272,8 +559,13 @@ mod tests {
         for event in [
             Event::Started(Agent::Codex),
             Event::Session("s".into()),
-            Event::Tool("read_rust".into()),
-            Event::Tool("list_holes".into()),
+            begun("1", "Read"),
+            begun("2", "List"),
+            begun("1", "Read `f`"),
+            Event::StepDone {
+                id: "1".into(),
+                ok: true,
+            },
             Event::NewText,
             Event::Text("Because".into()),
             Event::Text(" so".into()),
@@ -284,19 +576,41 @@ mod tests {
         let expected = [
             Entry::Agent(Agent::Codex),
             Entry::Question("Why?".into()),
-            Entry::Tools(vec!["read_rust".into(), "list_holes".into()]),
+            Entry::Steps(vec![
+                Step {
+                    text: "Read `f`".into(),
+                    state: StepState::Done,
+                    id: "1".into(),
+                },
+                Step {
+                    text: "List".into(),
+                    state: StepState::Running,
+                    id: "2".into(),
+                },
+            ]),
             Entry::Answer("Because so".into()),
         ];
         assert_eq!(chat.said.entries, expected);
         assert!(chat.running.is_none());
+        assert_eq!(chat.answer().as_deref(), Some("Because so"));
 
         let (turn, _) = chat.begin("Really?".into());
+        chat.update(turn, begun("1", "Again"));
+        assert!(matches!(chat.said.entries.last(), Some(Entry::Steps(s)) if s.len() == 1));
+        // The question typed meanwhile rests on an answer that never came.
+        chat.input.insert("And then?");
+        chat.key(KeyCode::Enter.into());
+        assert_eq!(chat.queued.as_deref(), Some("And then?"));
         chat.key(KeyCode::Esc.into());
         chat.update(turn, Event::Failed("interrupted".into()));
         chat.update(turn, Event::Done);
         assert_eq!(
             chat.said.entries.last(),
             Some(&Entry::Note("Stopped".into()))
+        );
+        assert_eq!(
+            (chat.input.text.as_str(), chat.queued.take()),
+            ("And then?", None)
         );
 
         // What comes after the conversation was cleared belongs to no one.

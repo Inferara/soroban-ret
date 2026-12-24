@@ -157,6 +157,21 @@ in it, and reads the rest with the tools of `soroban-ret mcp`. Press `Esc` to
 stop an answer, or to go back to the code. The conversation is kept with the
 contract, on your computer.
 
+While the agent works, the chat lists what it reads. Lines and functions that an
+answer names are underlined: click one to see it in the code, or step through
+them from the keyboard.
+
+| Key in the chat | Does |
+|---|---|
+| `Ctrl+N`, `Ctrl+P` | Shows the next or previous place that an answer names |
+| `Up`, `Down` | Goes through your earlier questions, and suggested ones |
+| `Enter` | Asks. While an answer comes in, the question waits until it is there |
+| `Alt+Enter` | Starts a new line |
+| `PgUp`, `PgDn` | Scrolls the conversation |
+| `Ctrl+O` | Shows or hides every step that led to an answer |
+| `Ctrl+Y`, `:copy` | Copies the last answer, if the terminal allows programs to |
+| `Ctrl+F`, `:only chat` | Gives the chat the whole window |
+
 Nobody can approve an action from the chat, so an agent is refused what it would
 have to ask for. Claude Code may use the contract, portal and Raven tools and
 what your own settings allow; Codex runs in its read-only sandbox. Agents work in a folder of the explorer's own, so

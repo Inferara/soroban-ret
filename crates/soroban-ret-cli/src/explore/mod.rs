@@ -7,6 +7,8 @@ mod chat;
 mod chat_ui;
 mod command;
 pub mod link;
+mod markdown;
+mod mention;
 pub mod rust_doc;
 mod ui;
 mod view;
@@ -20,6 +22,7 @@ use agent::Agent;
 use app::{App, ChatRequest, PortalAnswer, PortalQuestion, PortalRequest};
 pub use app::{Decompiled, Known, Update};
 use link::Links;
+use ratatui::crossterm::clipboard::CopyToClipboard;
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
     Event, KeyEventKind,
@@ -274,6 +277,9 @@ fn event_loop(
         }
         if let Some(request) = app.chat_request.take() {
             converse(app, request, lookups.clone());
+        }
+        if let Some(text) = app.copy_request.take() {
+            let _ = execute!(stdout(), CopyToClipboard::to_clipboard_from(text));
         }
         terminal
             .draw(|frame| ui::draw(frame, app))

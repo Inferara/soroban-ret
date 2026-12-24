@@ -3,7 +3,7 @@
 //! color alone.
 
 use super::app::{App, Focus, Pane, Popup, State};
-use super::chat_ui;
+use super::chat_ui::{self, About};
 use super::rust_doc::{RustDoc, TokenKind};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -12,6 +12,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use soroban_ret::FnStatus;
 use std::ops::Range;
+use std::time::Duration;
 
 pub const HELP: &str = " The decompiled Rust and the contract's bytecode are shown side by side.
  Move in one, and the other scrolls to the matching code.
@@ -37,6 +38,18 @@ pub const HELP: &str = " The decompiled Rust and the contract's bytecode are sho
    a               ask Claude Code or Codex, in a chat beside the code
    p               search published audit findings on the Security Portal
 
+ IN THE CHAT
+   Ctrl+N, Ctrl+P  show the next or previous place that an answer names, such
+                   as \"Rust line 12\"; a click on it does the same
+   Up, Down        go through your earlier questions, and suggested ones
+   PgUp, PgDn      scroll the conversation
+   Enter           ask; while an answer comes in, ask once it is there
+   Alt+Enter       start a new line
+   Esc             stop the answer, clear the question, or leave the chat
+   Ctrl+O          show or hide every step that led to an answer
+   Ctrl+Y          copy the last answer
+   Ctrl+F          give the chat the whole window, or go back
+
  CHANGING THE VIEW
    1, 2, 3, 4      hide or show the functions, Rust, bytecode, chat
    w               wrap long lines, or cut them off at the edge
@@ -50,6 +63,7 @@ pub const HELP: &str = " The decompiled Rust and the contract's bytecode are sho
    :claude ...     ask Claude Code (or :codex ...)
    :new            start a new conversation
    :full           go on with it in the agent's full interface
+   :copy           copy the last answer
    :q              quit ( :wq saves the Rust first)
 
  WHAT THE MARKS MEAN
@@ -71,6 +85,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     let (body, chat) = if !app.chat.shown {
         (body, Rect::default())
+    } else if app.chat.large {
+        (Rect::default(), body)
     } else if body.width >= 100 {
         let width = (body.width * 2 / 5).min(90);
         let [body, chat] =
@@ -125,8 +141,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_code(frame, app, Focus::Wat);
 
     let area = frame_pane(frame, chat, "4 Chat", app.chat.focused);
-    let subject = app.subject();
-    chat_ui::draw(frame, &mut app.chat, area, &subject);
+    let about = About {
+        subject: app.subject(),
+        place: app.whereabouts(),
+        suggestions: app.suggestions(),
+    };
+    chat_ui::draw(frame, &mut app.chat, area, &about);
 
     let text = if app.search.typing {
         format!("/{}█", app.search.query)
@@ -159,6 +179,9 @@ fn key_hints(app: &App, width: u16) -> Line<'static> {
     } else if app.chat.focused {
         if app.chat.running.is_some() {
             hints.extend([("Esc", "stop the answer")]);
+            if !app.chat.input.text.is_empty() {
+                hints.push(("Enter", "ask next"));
+            }
         } else if app.chat.input.text.is_empty() {
             hints.extend([
                 ("Enter", "ask"),
@@ -172,11 +195,26 @@ fn key_hints(app: &App, width: u16) -> Line<'static> {
                 ("Alt+Enter", "new line"),
             ]);
         }
-        hints.extend([
-            ("Tab", "next pane"),
-            ("Up", "scroll"),
-            ("PgUp", "scroll a page"),
-        ]);
+        if app.chat.transcript.places().next().is_some() {
+            hints.push(("Ctrl+N", "show next place named"));
+        }
+        if app.chat.hidden > 0 {
+            hints.push(("PgUp", "scroll"));
+        }
+        if app.chat.input.text.is_empty() {
+            hints.push(if app.chat.questions().is_empty() {
+                ("Down", "suggested questions")
+            } else {
+                ("Up", "earlier questions")
+            });
+        }
+        hints.push(("Tab", "next pane"));
+        if app.chat.answer().is_some() {
+            hints.push(("Ctrl+Y", "copy answer"));
+        }
+        let size = if app.chat.large { "smaller" } else { "larger" };
+        hints.push(("Ctrl+F", size));
+        last.push(("F1", "help"));
     } else if !app.search.query.is_empty() {
         hints.extend([
             ("n", "next result"),
@@ -221,12 +259,16 @@ fn key_hints(app: &App, width: u16) -> Line<'static> {
     Line::from(spans)
 }
 
+pub fn spinner(elapsed: Duration) -> char {
+    const FRAMES: [char; 4] = ['|', '/', '-', '\\'];
+    FRAMES[(elapsed.as_millis() / 200) as usize % FRAMES.len()]
+}
+
 fn draw_title(frame: &mut Frame, app: &App, area: Rect) {
     let state = match &app.state {
         State::Loading { since } => {
-            const SPINNER: [char; 4] = ['|', '/', '-', '\\'];
             let elapsed = since.elapsed();
-            let spinner = SPINNER[(elapsed.as_millis() / 200) as usize % SPINNER.len()];
+            let spinner = spinner(elapsed);
             format!("{spinner} decompiling bodies, {}s", elapsed.as_secs())
         }
         State::Ready => app.summary.clone().unwrap_or_default(),
@@ -506,7 +548,7 @@ fn slice<'a>(spans: &[Span<'a>], range: Range<usize>, out: &mut Vec<Span<'a>>) {
     }
 }
 
-fn rust_spans(doc: &RustDoc, line: usize) -> Vec<Span<'_>> {
+pub fn rust_spans(doc: &RustDoc, line: usize) -> Vec<Span<'_>> {
     let mut spans = Vec::new();
     let range = doc.lines[line].clone();
     let mut at = range.start;
@@ -568,7 +610,7 @@ fn is_keyword(word: &str) -> bool {
     )
 }
 
-fn wat_spans(line: &str) -> Vec<Span<'_>> {
+pub fn wat_spans(line: &str) -> Vec<Span<'_>> {
     let (code, comment) = match line.find("  ;; ") {
         Some(at) => line.split_at(at),
         None => (line, ""),

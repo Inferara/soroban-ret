@@ -29,7 +29,8 @@ was matched to, and the holes.
 `K` explains the host function on the current line, `a` opens a chat with Claude
 Code or Codex beside the code, with the MCP server attached, and `p` searches
 audit findings on the Stellar Security Portal, with an API key saved by
-`soroban-ret portal-key`. The MCP server gains `explain_host_function`.
+`soroban-ret portal-key`. The chat lists what the agent reads, and the lines and
+functions that an answer names open in the code. The MCP server gains `explain_host_function`.
 
 ### Added — opening the explorer from Rex
 

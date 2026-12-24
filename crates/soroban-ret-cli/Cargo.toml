@@ -26,6 +26,8 @@ wasmprinter = { workspace = true }
 stellar-xdr = { workspace = true }
 # The `tui` explorer. `ratatui` re-exports the crossterm it draws with.
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
+# Only turns on the clipboard in the crossterm that `ratatui` uses.
+crossterm = { version = "0.29", features = ["osc52"] }
 # Downloading a contract by address over Stellar RPC. The system trust store is
 # used so that a company proxy's certificate works.
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier", "json"] }

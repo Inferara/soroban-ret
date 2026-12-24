@@ -4,6 +4,7 @@ use super::agent::{self, Agent, Running, Turn};
 use super::chat::{Action, Chat};
 use super::command::{self, Command};
 use super::link::{Links, Target};
+use super::mention::Mention;
 use super::rust_doc::RustDoc;
 use super::view::{Place, Spot};
 use super::wat_doc::WatDoc;
@@ -227,6 +228,8 @@ pub struct App {
     pub chat: Chat,
     pub agent_setup: agent::Setup,
     pub chat_request: Option<ChatRequest>,
+    /// Text for the clipboard.
+    pub copy_request: Option<String>,
     /// A conversation to go on with in the agent's own interface, once drawing
     /// is out of its way.
     pub full_request: Option<(Agent, String)>,
@@ -291,6 +294,7 @@ impl App {
             chat: Chat::default(),
             agent_setup: agent::Setup::default(),
             chat_request: None,
+            copy_request: None,
             full_request: None,
             portal_request: None,
             waiting: None,
@@ -300,6 +304,7 @@ impl App {
             findings: None,
             resuming: None,
         };
+        app.name_functions();
         app.show_function();
         app
     }
@@ -376,7 +381,14 @@ impl App {
                 }
                 return;
             }
-            Update::Chat { turn, event } => return self.chat.update(turn, event),
+            Update::Chat { turn, event } => {
+                let was_running = self.chat.running.is_some();
+                self.chat.update(turn, event);
+                if was_running && self.chat.running.is_none() {
+                    self.answered();
+                }
+                return;
+            }
             Update::Upgraded(answer) => {
                 self.checking = false;
                 self.notice = match answer {
@@ -426,6 +438,7 @@ impl App {
                         }
                     }
                 }
+                self.name_functions();
                 self.state = State::Ready;
             }
             Update::Failed(error) => self.state = State::Failed(error),
@@ -446,6 +459,12 @@ impl App {
         if let Some((place, _)) = resuming {
             self.resume(place);
         }
+    }
+
+    /// Tell the chat which names are links.
+    fn name_functions(&mut self) {
+        let names = self.items.iter().map(|item| item.name.clone()).collect();
+        self.chat.transcript.set_functions(names);
     }
 
     fn rust_lines(&self, function: &str) -> Option<Range<usize>> {
@@ -533,6 +552,9 @@ impl App {
 
     pub fn key(&mut self, key: KeyEvent) {
         self.message = None;
+        if key.code == KeyCode::F(1) && self.popup.is_none() {
+            return self.show_help();
+        }
         if key.code == KeyCode::Esc && self.waiting.take().is_some() {
             return;
         }
@@ -629,27 +651,152 @@ impl App {
     /// Hide the conversation. An answer goes on in the background.
     fn close_chat(&mut self) {
         self.chat.shown = false;
+        self.leave_chat();
+    }
+
+    /// Back to the code, which must then be on the screen.
+    fn leave_chat(&mut self) {
         self.chat.focused = false;
+        self.chat.large = false;
     }
 
     fn chat_key(&mut self, key: KeyEvent) {
         match self.chat.key(key) {
             Action::Send(question) => self.ask(None, &question),
-            Action::Leave => self.chat.focused = false,
+            Action::Leave => self.leave_chat(),
             // On from the last pane to the first, or back from the first to
             // the last: the chat stands between them.
             Action::Next => {
-                self.chat.focused = false;
+                self.leave_chat();
                 self.focus = Focus::Wat;
                 self.cycle_focus(1);
             }
             Action::Previous => {
-                self.chat.focused = false;
+                self.leave_chat();
                 self.focus = Focus::Functions;
                 self.cycle_focus(2);
             }
             Action::Command => self.open_prompt(""),
+            Action::Open(mention) => self.open_mention(mention),
+            Action::Recall(by) => self.recall(by),
+            Action::Copy => self.copy_answer(),
             Action::Nothing => {}
+        }
+    }
+
+    /// Show what the chat names. The keys stay with the chat.
+    fn open_mention(&mut self, mention: Mention) {
+        let rust = |line: usize| (Focus::Rust, line);
+        let found = match &mention {
+            Mention::Steps => {
+                self.chat.all_steps = !self.chat.all_steps;
+                return;
+            }
+            Mention::Question(question) => {
+                self.chat.input.set(question.clone());
+                return;
+            }
+            Mention::Rust(_) if self.is_loading() => {
+                self.message = Some("Still decompiling".into());
+                return;
+            }
+            Mention::Rust(line) => (*line < self.rust_doc.lines.len()).then_some(rust(*line)),
+            Mention::Wat(line) => (*line < self.wat_doc.lines.len()).then_some((Focus::Wat, *line)),
+            Mention::Function(name) => {
+                let lines = self.rust_lines(name).map(|lines| rust(lines.start));
+                lines.or_else(|| {
+                    let export = self.wat_doc.exports.iter().find(|e| e.name == *name);
+                    export.map(|e| (Focus::Wat, e.line))
+                })
+            }
+            Mention::WatFunction(index) => {
+                let function = self.wat_doc.functions.iter().find(|f| f.index == *index);
+                function.map(|f| (Focus::Wat, f.lines.start))
+            }
+        };
+        let Some((pane, line)) = found else {
+            self.message = Some(match mention {
+                Mention::WatFunction(index) => {
+                    format!("Function {index} has no code here: it may be a host function")
+                }
+                _ => "There is no such line in this contract".into(),
+            });
+            return;
+        };
+        self.shown[pane as usize] = true;
+        self.focus = pane;
+        self.chat.large = false;
+        self.pane().0.show(line);
+        self.follow();
+    }
+
+    /// Questions that suit where the user is.
+    pub fn suggestions(&self) -> Vec<String> {
+        let subject = self.subject();
+        let mut questions = Vec::new();
+        if subject != "this contract" {
+            questions.extend([
+                format!("Explain {subject} step by step"),
+                format!("Who can call {subject}, and what does it check?"),
+                format!("What could go wrong in {subject}?"),
+            ]);
+        }
+        let function = match self.focus {
+            Focus::Wat => None,
+            _ if self.is_loading() => None,
+            _ => self.rust_doc.function_at(self.rust.cursor),
+        };
+        let holes = |lines: &Range<usize>| {
+            let mut holes = self.rust_doc.holes.iter();
+            holes.any(|hole| lines.contains(hole))
+        };
+        if function.is_some_and(|f| holes(&f.lines)) {
+            questions.push(format!(
+                "Work out the missing parts of {subject} from its bytecode"
+            ));
+        }
+        questions.extend([
+            "What does this contract do?".into(),
+            "Which functions change balances or permissions, and who may call them?".into(),
+        ]);
+        questions
+    }
+
+    /// Put an earlier question in the input, or on the other side of what was
+    /// typed, a suggested one.
+    fn recall(&mut self, by: isize) {
+        let questions = self.chat.questions();
+        let suggestions = self.suggestions();
+        let (typed, at) = match &self.chat.recalled {
+            Some((typed, at)) => (typed.clone(), *at),
+            None => (self.chat.input.text.clone(), 0),
+        };
+        let to = (at + by).clamp(-(questions.len() as isize), suggestions.len() as isize);
+        let text = match to {
+            0 => typed.clone(),
+            1.. => suggestions[to as usize - 1].clone(),
+            _ => questions[questions.len() - to.unsigned_abs()].to_string(),
+        };
+        self.chat.input.set(text);
+        self.chat.recalled = (to != 0).then_some((typed, to));
+    }
+
+    fn copy_answer(&mut self) {
+        self.copy_request = self.chat.answer();
+        self.message = Some(match self.copy_request {
+            Some(_) => "Copied the last answer".into(),
+            None => "There is no answer to copy yet".into(),
+        });
+    }
+
+    /// The agent is done: ask what was typed meanwhile, or tell a user who is
+    /// not looking at the chat.
+    fn answered(&mut self) {
+        if let Some(question) = self.chat.queued.take() {
+            self.ask(None, &question);
+        } else if !self.chat.shown {
+            let agent = self.chat.said.agent.map_or("The agent", Agent::name);
+            self.message = Some(format!("{agent} is done: press a to read the answer"));
         }
     }
 
@@ -680,7 +827,7 @@ impl App {
     fn go_to(&mut self, pane: Focus) {
         self.shown[pane as usize] = true;
         self.focus = pane;
-        self.chat.focused = false;
+        self.leave_chat();
     }
 
     fn toggle(&mut self, pane: Focus) {
@@ -837,6 +984,13 @@ impl App {
             Command::New => {
                 self.chat.clear();
                 self.open_chat();
+            }
+            Command::Copy => self.copy_answer(),
+            Command::Chat(true) => self.open_chat(),
+            Command::Chat(false) => self.close_chat(),
+            Command::OnlyChat => {
+                self.open_chat();
+                self.chat.large = true;
             }
             Command::Full => match (self.chat.said.agent, &self.chat.said.session) {
                 _ if self.chat.running.is_some() => {
@@ -1043,7 +1197,7 @@ impl App {
     }
 
     /// Where the user is, in words for an agent.
-    fn whereabouts(&self) -> String {
+    pub fn whereabouts(&self) -> String {
         let subject = self.subject();
         match self.focus {
             Focus::Functions => format!("at {subject} in the list of functions"),
@@ -1076,11 +1230,12 @@ impl App {
         let mut prompt = String::new();
         if session.is_none() {
             prompt += &agent::introduction(&self.reference);
+            prompt += &self.overview();
         }
         prompt += &format!("I am {}.\n", self.whereabouts());
         if let Some((name, code)) = self.function_code() {
             if self.chat.given.as_ref() != Some(&name) {
-                prompt += &format!("Its decompiled Rust, with line numbers:\n```\n{code}```\n");
+                prompt += &format!("Its code, with line numbers:\n```\n{code}```\n");
             }
             self.chat.given = Some(name);
         }
@@ -1099,17 +1254,49 @@ impl App {
         });
     }
 
+    /// What an agent would otherwise have to look up first.
+    fn overview(&self) -> String {
+        /// Of a contract with more, the agent can ask for the list.
+        const MAX_FUNCTIONS: usize = 100;
+        if !matches!(self.state, State::Ready) || self.items.len() > MAX_FUNCTIONS {
+            return String::new();
+        }
+        let mut text = String::from("The contract's functions, with their Rust lines:\n");
+        for item in &self.items {
+            text += &format!("- {}", item.name);
+            if let Some(lines) = self.rust_lines(&item.name) {
+                text += &format!(", {}-{}", lines.start + 1, lines.end);
+            }
+            if let Some(recovery) = &item.recovery {
+                text += &format!(", {}", recovery.status.label());
+            }
+            text.push('\n');
+        }
+        text + "\n"
+    }
+
     /// The function being read, unless it is too long to pass on whole.
     fn function_code(&self) -> Option<(String, String)> {
-        const MAX_LINES: usize = 200;
-        if self.is_loading() || self.focus == Focus::Wat {
-            return None;
-        }
-        let f = self.rust_doc.function_at(self.rust.cursor)?;
-        let lines = f.lines.clone();
+        const MAX_LINES: usize = 300;
+        let wat = &self.wat_doc;
+        let (name, lines) = match self.focus {
+            Focus::Wat => {
+                let f = wat.function_at(self.wat.cursor)?;
+                (format!("bytecode function {}", f.index), &f.lines)
+            }
+            _ if self.is_loading() => return None,
+            _ => {
+                let f = self.rust_doc.function_at(self.rust.cursor)?;
+                (f.name.clone(), &f.lines)
+            }
+        };
+        let line = |n: usize| match self.focus {
+            Focus::Wat => wat.lines[n].as_str(),
+            _ => self.rust_doc.line(n),
+        };
         (lines.len() <= MAX_LINES).then(|| {
-            let numbered = lines.map(|n| format!("{} {}\n", n + 1, self.rust_doc.line(n)));
-            (f.name.clone(), numbered.collect())
+            let numbered = lines.clone().map(|n| format!("{} {}\n", n + 1, line(n)));
+            (name, numbered.collect())
         })
     }
 
@@ -1188,7 +1375,13 @@ impl App {
         let at = (mouse.column, mouse.row).into();
         if self.chat.area.contains(at) {
             match mouse.kind {
-                MouseEventKind::Down(MouseButton::Left) => self.open_chat(),
+                MouseEventKind::Down(MouseButton::Left) => {
+                    self.open_chat();
+                    if let Some(mention) = self.chat.click(mouse.column, mouse.row) {
+                        self.message = None;
+                        self.open_mention(mention);
+                    }
+                }
                 MouseEventKind::ScrollDown => self.chat.scroll_by(-3),
                 MouseEventKind::ScrollUp => self.chat.scroll_by(3),
                 _ => {}
@@ -1213,7 +1406,7 @@ impl App {
         self.message = None;
         self.popup = None;
         self.focus = focus;
-        self.chat.focused = false;
+        self.leave_chat();
         if step == 0 {
             self.move_cursor(|p| {
                 let row = usize::from(mouse.row - p.area.y);
@@ -1520,11 +1713,11 @@ mod tests {
                 event,
             });
         }
-        // Not sent while there is no answer, and not lost.
+        // Sent once the answer is there.
         let screen = press(&mut app, &mut terminal, "q?\n");
         assert!(screen.contains("It checks auth."), "{screen}");
         assert!(
-            app.chat_request.is_none() && screen.contains("> q?"),
+            app.chat_request.is_none() && screen.contains("Asked next: q?"),
             "{screen}"
         );
         app.update(Update::Chat {
@@ -1533,7 +1726,6 @@ mod tests {
         });
 
         // The code is given once, and the conversation is kept.
-        press(&mut app, &mut terminal, "\n");
         let turn = app.chat_request.take().unwrap().turn;
         assert_eq!(
             (turn.agent, turn.session.as_deref()),
@@ -1555,6 +1747,104 @@ mod tests {
         assert!(app.chat.focused);
         press(&mut app, &mut terminal, "\x1b4");
         assert!(!app.chat.shown && app.focus == Focus::Wat);
+    }
+
+    #[test]
+    fn places_in_an_answer_open_in_the_code() {
+        use agent::Event;
+        let (mut app, mut terminal) = explore("test_auth");
+        press(&mut app, &mut terminal, "a\n");
+        let request = app.chat_request.take().unwrap();
+        assert!(request.turn.prompt.contains("\n- fn2, "));
+        let index = app.wat_doc.functions[0].index;
+        let answer = format!(
+            "Rust line 3 calls `fn2`, function {index}, but not function 0 or bytecode line 9999."
+        );
+        for event in [Event::Text(answer), Event::Done] {
+            let turn = request.number;
+            app.update(Update::Chat { turn, event });
+        }
+        let control = |app: &mut App, c| {
+            app.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+        };
+        let mut next = |app: &mut App| {
+            press(app, &mut terminal, "");
+            control(app, 'n');
+            assert!(app.chat.focused);
+            (app.focus, app.message.take())
+        };
+        assert_eq!(next(&mut app), (Focus::Rust, None));
+        assert_eq!(app.rust.cursor, 2);
+        assert_eq!(next(&mut app), (Focus::Rust, None));
+        assert_eq!(app.subject(), "`fn2`");
+        assert_eq!(next(&mut app), (Focus::Wat, None));
+        assert_eq!(app.wat.cursor, app.wat_doc.functions[0].lines.start);
+        assert!(next(&mut app).1.unwrap().contains("host function"));
+        assert!(next(&mut app).1.unwrap().contains("no such line"));
+        assert_eq!(next(&mut app).1, None);
+
+        // The same with the mouse, in the large chat.
+        control(&mut app, 'f');
+        press(&mut app, &mut terminal, "");
+        assert!(app.rust.area.is_empty());
+        let area = app.chat.transcript.area;
+        let (row, columns, _) = app.chat.transcript.places().next().unwrap();
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: area.x + columns.start as u16,
+            row: area.y + row as u16,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!((app.focus, app.rust.cursor, app.chat.large) == (Focus::Rust, 2, false));
+        control(&mut app, 'y');
+        assert!(app.copy_request.take().unwrap().starts_with("Rust line 3"));
+    }
+
+    #[test]
+    fn questions_are_recalled_and_suggested() {
+        let (mut app, mut terminal) = explore("test_auth");
+        let screen = press(&mut app, &mut terminal, "a");
+        assert!(screen.contains("› What does this contract do?"), "{screen}");
+        for question in ["one\n", "two\n"] {
+            press(&mut app, &mut terminal, question);
+            app.chat.running = None;
+        }
+        press(&mut app, &mut terminal, "dra");
+        let mut go = |code: KeyCode| {
+            app.key(code.into());
+            app.chat.input.text.clone()
+        };
+        assert_eq!(go(KeyCode::Up), "two");
+        assert_eq!(go(KeyCode::Up), "one");
+        assert_eq!(go(KeyCode::Up), "one");
+        assert_eq!(go(KeyCode::Down), "two");
+        assert_eq!(go(KeyCode::Down), "dra");
+        assert!(go(KeyCode::Down).starts_with("Explain"));
+        assert_eq!(go(KeyCode::Up), "dra");
+    }
+
+    #[test]
+    fn what_is_being_read_stays_put_while_an_answer_grows() {
+        use agent::Event;
+        let (mut app, mut terminal) = explore("test_auth");
+        press(&mut app, &mut terminal, "a\n");
+        let turn = app.chat_request.take().unwrap().number;
+        let mut say = |app: &mut App, lines: Range<usize>| {
+            let text = lines.map(|n| format!("row {n}.\n\n")).collect();
+            let event = Event::Text(text);
+            app.update(Update::Chat { turn, event });
+            press(app, &mut terminal, "")
+        };
+        assert!(say(&mut app, 0..40).contains("row 39."));
+        app.chat.scroll_by(30);
+        let before = say(&mut app, 40..40);
+        let after = say(&mut app, 40..60);
+        let first = |screen: &str| {
+            let at = screen.find("row ").unwrap();
+            screen[at..at + 7].to_string()
+        };
+        assert_eq!(first(&before), first(&after));
+        assert!(!after.contains("row 59."));
     }
 
     #[test]

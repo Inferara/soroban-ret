@@ -28,6 +28,12 @@ pub enum Command {
     },
     /// Forget the conversation with the agent.
     New,
+    /// Show or hide the chat.
+    Chat(bool),
+    /// Give the chat all the room.
+    OnlyChat,
+    /// Copy the last answer.
+    Copy,
     /// Go on with it in the agent's own interface.
     Full,
     Write {
@@ -39,10 +45,11 @@ pub enum Command {
 }
 
 /// Names as completed, and shorter ones that vim users will try.
-const NAMES: [(&str, &[&str]); 20] = [
+const NAMES: [(&str, &[&str]); 21] = [
     ("ask", &[]),
     ("claude", &[]),
     ("codex", &[]),
+    ("copy", &[]),
     ("doc", &["K"]),
     ("fn", &["f"]),
     ("full", &[]),
@@ -62,6 +69,7 @@ const NAMES: [(&str, &[&str]); 20] = [
     ("write", &["w"]),
 ];
 
+const CHAT: &str = "chat";
 const PANES: [(&str, Focus); 3] = [
     ("bytecode", Focus::Wat),
     ("functions", Focus::Functions),
@@ -74,7 +82,7 @@ fn pane(name: &str) -> Result<Focus, String> {
         .find(|(n, _)| !name.is_empty() && n.starts_with(name));
     found
         .map(|(_, pane)| *pane)
-        .ok_or_else(|| "Name a pane: functions, rust or bytecode".into())
+        .ok_or_else(|| "Name a pane: functions, rust, bytecode or chat".into())
 }
 
 /// `Ok(None)` for an empty line.
@@ -102,12 +110,16 @@ pub fn parse(line: &str) -> Result<Option<Command>, String> {
         ("quit", _) => Command::Quit,
         ("new", _) => Command::New,
         ("full", _) => Command::Full,
+        ("copy", _) => Command::Copy,
         ("help", _) => Command::Help,
         ("hole", _) => Command::Hole,
         ("nohlsearch", _) => Command::ClearSearch,
         ("wrap", _) | ("set", "wrap") => Command::Wrap(true),
         ("nowrap", _) | ("set", "nowrap") => Command::Wrap(false),
         ("set", _) => return Err("Only wrap and nowrap can be set".into()),
+        ("show", CHAT) => Command::Chat(true),
+        ("hide", CHAT) => Command::Chat(false),
+        ("only", CHAT) => Command::OnlyChat,
         ("show", _) => Command::Show(pane(argument)?),
         ("hide", _) => Command::Hide(pane(argument)?),
         ("only", _) => Command::Only(pane(argument)?),
@@ -141,7 +153,10 @@ pub fn candidates<'a>(line: &str, functions: impl Iterator<Item = &'a str>) -> V
     let options: Vec<&str> = match word {
         "fn" | "f" => functions.collect(),
         "doc" => docs::all().iter().map(|d| d.name.as_str()).collect(),
-        "show" | "hide" | "only" | "on" => PANES.iter().map(|(n, _)| *n).collect(),
+        "show" | "hide" | "only" | "on" => {
+            let panes = PANES.iter().map(|(name, _)| *name);
+            panes.chain([CHAT]).collect()
+        }
         "set" | "se" => vec!["nowrap", "wrap"],
         _ => Vec::new(),
     };

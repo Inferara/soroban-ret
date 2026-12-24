@@ -1,21 +1,37 @@
 //! Draws the conversation with an agent.
 
-use super::agent::Agent;
-use super::chat::{Chat, Entry, Input};
+use super::chat::{Chat, Entry, Input, Step, StepState};
+use super::markdown::{self, Row};
+use super::mention::Mention;
+use super::ui::spinner;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
-use ratatui::style::{Style, Stylize};
+use ratatui::style::{Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Most rows that the question being typed takes up.
 const MAX_INPUT: usize = 6;
+/// Steps shown while an agent works; of more, only the latest.
+const LIVE_STEPS: usize = 6;
+/// As few steps as this are not worth folding.
+const FEW_STEPS: usize = 2;
 
-/// Draw inside the pane's border. `subject` is what an empty question is about.
-pub fn draw(frame: &mut Frame, chat: &mut Chat, area: Rect, subject: &str) {
+/// What the explorer says about the code, for the chat to show.
+pub struct About {
+    /// What an empty question is about.
+    pub subject: String,
+    /// Where the user is, which an agent is told.
+    pub place: String,
+    pub suggestions: Vec<String>,
+}
+
+/// Draw inside the pane's border.
+pub fn draw(frame: &mut Frame, chat: &mut Chat, area: Rect, about: &About) {
     chat.area = area;
     if area.is_empty() {
+        chat.transcript.area = area;
         return;
     }
     let width = usize::from(area.width);
@@ -24,42 +40,60 @@ pub fn draw(frame: &mut Frame, chat: &mut Chat, area: Rect, subject: &str) {
     let [transcript, input] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(rows + 1)]).areas(area);
 
-    chat.transcript.update(&chat.said.entries, width);
-    let said = || chat.transcript.entries.iter().flat_map(|(_, rows)| rows);
-    let mut rows = said().count();
-    let mut last = Vec::new();
-    if let Some((_, since)) = &chat.running {
-        let agent = chat.said.agent.map_or("Agent", Agent::name);
-        let working = if chat.stopping {
-            format!("Stopping {agent}")
-        } else {
-            format!("{agent} is working, {}s", since.elapsed().as_secs())
-        };
-        last.push(Line::from(working).dim());
-    } else if rows == 0 {
-        let help = "Ask Claude Code or Codex about the code you are reading. It sees the \
-                    contract and where you are in it, and can look at the rest by itself.";
-        last = prose(help, width, Style::new().dim());
-    }
-    let height = usize::from(transcript.height);
-    rows += last.len();
-    chat.hidden = rows.saturating_sub(height);
-    chat.scroll = chat.scroll.min(chat.hidden);
-    let top = chat.hidden - chat.scroll;
-    let shown: Vec<Line> = (said().chain(&last).skip(top).take(height))
-        .cloned()
-        .collect();
-    frame.render_widget(Paragraph::new(shown), transcript);
+    chat.transcript.area = transcript;
+    let running = chat.running.is_some();
+    (chat.transcript).update(&chat.said.entries, width, running, chat.all_steps);
+    chat.transcript.last = last_rows(chat, about, width);
 
-    let mut rule = Block::new().borders(Borders::TOP).dim();
+    let height = usize::from(transcript.height);
+    let hidden = chat.transcript.rows().count().saturating_sub(height);
     if chat.scroll > 0 {
-        rule = rule.title(format!(" {} more rows below ", chat.scroll));
+        // What the user reads stays in place while an answer grows below.
+        chat.scroll = (chat.scroll + hidden).saturating_sub(chat.hidden).max(1);
     }
+    chat.hidden = hidden;
+    chat.scroll = chat.scroll.min(hidden);
+    let top = hidden - chat.scroll;
+    let mut shown: Vec<Line> = (chat.transcript.rows().skip(top).take(height))
+        .map(|row| row.line.clone())
+        .collect();
+    let picked = chat.picked.and_then(|n| chat.transcript.places().nth(n));
+    frame.render_widget(Paragraph::new(std::mem::take(&mut shown)), transcript);
+    if let Some((row, columns, _)) = picked
+        && (top..top + height).contains(&row)
+    {
+        let area = Rect {
+            x: transcript.x + columns.start as u16,
+            y: transcript.y + (row - top) as u16,
+            width: columns.len() as u16,
+            height: 1,
+        };
+        let style = Style::new().add_modifier(Modifier::REVERSED);
+        frame.buffer_mut().set_style(area, style);
+    }
+
+    let title = match chat.scroll {
+        0 => format!(" You are {} ", about.place),
+        rows => format!(" {rows} more rows below "),
+    };
+    let rule = Block::new().borders(Borders::TOP).dim().title(title);
     let box_area = rule.inner(input);
     frame.render_widget(rule, input);
     let first = (cursor.0 + 1).saturating_sub(MAX_INPUT);
     let typed: Vec<Line> = if chat.input.text.is_empty() {
-        let hint = format!("Type a question, or press Enter: explain {subject}");
+        let hint = if running {
+            "Type the next question".to_string()
+        } else {
+            let subject = &about.subject;
+            let hints = [
+                format!("Type a question, or press Enter: explain {subject}"),
+                format!("Ask, or Enter: explain {subject}"),
+            ];
+            let mut hints = hints.into_iter();
+            hints
+                .find(|hint| hint.width() + 2 <= width)
+                .unwrap_or_else(|| "Type a question".into())
+        };
         vec![Line::from(vec![Span::from("> "), Span::from(hint).dim()])]
     } else {
         let rows = typed.iter().enumerate().skip(first).take(MAX_INPUT);
@@ -72,6 +106,68 @@ pub fn draw(frame: &mut Frame, chat: &mut Chat, area: Rect, subject: &str) {
             x: box_area.x + 2 + cursor.1 as u16,
             y: box_area.y + (cursor.0 - first) as u16,
         });
+    }
+}
+
+/// What stands below the conversation: what the agent is doing, or where to
+/// start.
+fn last_rows(chat: &Chat, about: &About, width: usize) -> Vec<Row> {
+    let layout = markdown::Layout {
+        width,
+        functions: &[],
+    };
+    let mut rows = Vec::new();
+    if let Some((_, since)) = &chat.running {
+        let doing = if chat.stopping {
+            "Stopping"
+        } else {
+            chat.doing
+        };
+        let working = vec![
+            Span::from(format!("{} ", spinner(since.elapsed()))).cyan(),
+            Span::from(doing),
+            Span::from(format!(", {}", duration(since.elapsed().as_secs()))).dim(),
+        ];
+        rows.push(Line::from(working).into());
+        if let Some(queued) = &chat.queued {
+            let next = format!("Asked next: {queued}");
+            rows.push(Row::default());
+            rows.extend(layout.plain(&next, Style::new().dim()));
+        }
+    } else if chat.said.entries.is_empty() {
+        let help = "Ask Claude Code or Codex about the code you are reading. It sees the \
+                    contract and where you are in it, and can look at the rest by itself.";
+        rows = layout.prose(help, Style::new().dim());
+        rows.push(Row::default());
+        rows.push(Line::from("Click one, or press Down:").dim().into());
+        for question in &about.suggestions {
+            for row in layout.narrower(2).plain(question, Style::new()) {
+                let mark = if rows.last().is_some_and(|r| opens(r, question)) {
+                    "  "
+                } else {
+                    "› "
+                };
+                let columns = 0..row.line.width() + 2;
+                let mut line = Line::from(Span::from(mark).cyan());
+                line.spans.extend(row.line.spans);
+                rows.push(Row {
+                    line,
+                    links: vec![(columns, Mention::Question(question.clone()))],
+                });
+            }
+        }
+    }
+    rows
+}
+
+fn opens(row: &Row, question: &str) -> bool {
+    matches!(row.links.first(), Some((_, Mention::Question(q))) if q == question)
+}
+
+fn duration(seconds: u64) -> String {
+    match seconds / 60 {
+        0 => format!("{seconds}s"),
+        minutes => format!("{minutes}m {}s", seconds % 60),
     }
 }
 
@@ -107,224 +203,190 @@ fn lay_out(input: &Input, width: usize) -> (Vec<String>, (usize, usize)) {
     (rows, cursor)
 }
 
+/// How an entry is shown, besides its text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Look {
+    /// The agent is still at it.
+    live: bool,
+    all_steps: bool,
+}
+
 /// The rows of each entry. They are kept, so that while an answer comes in,
 /// only that answer is laid out again.
 #[derive(Default)]
 pub struct Transcript {
+    pub area: Rect,
     width: usize,
-    entries: Vec<(Entry, Vec<Line<'static>>)>,
+    /// The contract's functions.
+    pub functions: Vec<String>,
+    entries: Vec<(Entry, Look, Vec<Row>)>,
+    last: Vec<Row>,
 }
 
 impl Transcript {
-    fn update(&mut self, entries: &[Entry], width: usize) {
+    /// Forget the rows, for when what they depend on has changed.
+    pub fn set_functions(&mut self, functions: Vec<String>) {
+        if self.functions != functions {
+            self.functions = functions;
+            self.entries.clear();
+        }
+    }
+
+    fn update(&mut self, entries: &[Entry], width: usize, running: bool, all_steps: bool) {
         if self.width != width {
             self.width = width;
             self.entries.clear();
         }
         self.entries.truncate(entries.len());
+        let layout = markdown::Layout {
+            width,
+            functions: &self.functions,
+        };
         for (i, entry) in entries.iter().enumerate() {
+            let steps = matches!(entry, Entry::Steps(_));
+            let look = Look {
+                live: steps && running && i + 1 == entries.len(),
+                all_steps: steps && all_steps,
+            };
             match self.entries.get_mut(i) {
-                Some((kept, _)) if kept == entry => {}
-                Some(kept) => *kept = (entry.clone(), lay_out_entry(entry, width)),
-                None => (self.entries).push((entry.clone(), lay_out_entry(entry, width))),
+                Some((kept, as_shown, _)) if kept == entry && *as_shown == look => {}
+                Some(kept) => *kept = (entry.clone(), look, lay_out_entry(entry, look, layout)),
+                None => {
+                    let rows = lay_out_entry(entry, look, layout);
+                    self.entries.push((entry.clone(), look, rows));
+                }
             }
         }
     }
+
+    fn rows(&self) -> impl Iterator<Item = &Row> {
+        let said = self.entries.iter().flat_map(|(_, _, rows)| rows);
+        said.chain(&self.last)
+    }
+
+    /// The row after the last question.
+    pub fn last_answer(&self) -> usize {
+        let question = |(entry, ..): &(Entry, Look, Vec<Row>)| matches!(entry, Entry::Question(_));
+        let from = self.entries.iter().rposition(question);
+        let before = self.entries.iter().take(from.map_or(0, |at| at + 1));
+        before.map(|(_, _, rows)| rows.len()).sum()
+    }
+
+    /// Every place in the code that is named, with its row and columns.
+    pub fn places(&self) -> impl Iterator<Item = (usize, std::ops::Range<usize>, &Mention)> {
+        self.rows().enumerate().flat_map(|(n, row)| {
+            let places = row.links.iter().filter(|(_, mention)| mention.is_code());
+            places.map(move |(columns, mention)| (n, columns.clone(), mention))
+        })
+    }
+
+    /// What stands at a row and column, and its number if it is a place.
+    pub fn at(&self, row: usize, column: usize) -> Option<(Mention, Option<usize>)> {
+        let links = &self.rows().nth(row)?.links;
+        let (columns, mention) = links
+            .iter()
+            .find(|(columns, _)| columns.contains(&column))?;
+        let number = self
+            .places()
+            .position(|(n, c, _)| n == row && c == *columns);
+        Some((mention.clone(), number))
+    }
 }
 
-fn lay_out_entry(entry: &Entry, width: usize) -> Vec<Line<'static>> {
+fn lay_out_entry(entry: &Entry, look: Look, layout: markdown::Layout) -> Vec<Row> {
     let mut rows = match entry {
-        Entry::Agent(agent) => vec![Line::from(agent.name()).bold().magenta()],
-        Entry::Question(text) => prose(&format!("> {text}"), width, Style::new().bold().cyan()),
-        Entry::Answer(text) => markdown(text.trim(), width),
-        Entry::Tools(tools) => {
-            let used = format!("Looked at the contract with {}", counted(tools));
-            prose(&used, width, Style::new().dim())
+        Entry::Agent(agent) => vec![Line::from(agent.name()).bold().magenta().into()],
+        Entry::Question(text) => layout.plain(&format!("> {text}"), Style::new().bold().cyan()),
+        Entry::Answer(text) => layout.markdown(text.trim()),
+        Entry::Steps(steps) => lay_out_steps(steps, look, layout),
+        Entry::Note(text) => layout.plain(text, Style::new().yellow()),
+        Entry::Took(seconds) => {
+            let took = format!("Answered in {}", duration(*seconds));
+            vec![Line::from(took).dim().into()]
         }
-        Entry::Note(text) => prose(text, width, Style::new().yellow()),
     };
     if !rows.is_empty() {
-        rows.push(Line::default());
+        rows.push(Row::default());
     }
     rows
 }
 
-/// Each tool once, with how often it was used.
-fn counted(tools: &[String]) -> String {
-    let mut counts: Vec<(&str, usize)> = Vec::new();
-    for tool in tools {
-        match counts.iter_mut().find(|(name, _)| name == tool) {
-            Some((_, count)) => *count += 1,
-            None => counts.push((tool, 1)),
-        }
-    }
-    let named = counts.iter().map(|(name, count)| match count {
-        1 => name.to_string(),
-        _ => format!("{name} ({count} times)"),
-    });
-    named.collect::<Vec<_>>().join(", ")
-}
-
-fn prose(text: &str, width: usize, style: Style) -> Vec<Line<'static>> {
-    (text.lines())
-        .flat_map(|line| wrap(vec![Span::styled(clean(line), style)], width, 0))
-        .collect()
-}
-
-fn clean(text: &str) -> String {
-    text.replace('\t', "    ")
-}
-
-/// The parts of Markdown that agents use in short answers. Anything else is
-/// shown as it was written.
-fn markdown(text: &str, width: usize) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    let mut in_code = false;
-    for line in text.lines() {
-        let line = clean(line);
-        let body = line.trim_start();
-        let leading = line.len() - body.len();
-        if body.starts_with("```") {
-            in_code = !in_code;
-        } else if in_code {
-            let code = Span::from(format!("  {line}")).green();
-            lines.extend(wrap(vec![code], width, leading + 4));
-        } else if let Some(title) = heading(body) {
-            lines.extend(wrap(inline(title, Style::new().bold()), width, 0));
-        } else {
-            let (mark, rest) = match body.strip_prefix("- ").or(body.strip_prefix("* ")) {
-                Some(rest) => ("• ".to_string(), rest),
-                None => numbered(body),
-            };
-            let indent = leading + mark.chars().count();
-            let mut spans = vec![Span::from(format!("{}{mark}", " ".repeat(leading)))];
-            spans.extend(inline(rest, Style::new()));
-            lines.extend(wrap(spans, width, indent));
-        }
-    }
-    lines
-}
-
-fn heading(line: &str) -> Option<&str> {
-    let title = line.trim_start_matches('#');
-    let level = line.len() - title.len();
-    (1..=6).contains(&level).then_some(())?;
-    title.strip_prefix(' ')
-}
-
-/// Split the number off an item such as `2. Then`.
-fn numbered(line: &str) -> (String, &str) {
-    let digits = line.chars().take_while(char::is_ascii_digit).count();
-    match line[digits..].strip_prefix(". ") {
-        Some(rest) if digits > 0 => (format!("{}. ", &line[..digits]), rest),
-        _ => (String::new(), line),
-    }
-}
-
-/// Style `code` and **bold** parts. A mark that is never closed stays.
-fn inline(text: &str, style: Style) -> Vec<Span<'static>> {
-    let mut spans = Vec::new();
-    let mut rest = text;
-    let mut plain = String::new();
-    while let Some(at) = rest.find(['`', '*']) {
-        let mark = if rest[at..].starts_with('`') {
-            "`"
-        } else {
-            "**"
+fn lay_out_steps(steps: &[Step], look: Look, layout: markdown::Layout) -> Vec<Row> {
+    let few = steps.len() <= if look.live { LIVE_STEPS } else { FEW_STEPS };
+    let folded = match (few || look.all_steps, look.live) {
+        (true, _) => 0,
+        (false, true) => steps.len() + 1 - LIVE_STEPS,
+        (false, false) => steps.len(),
+    };
+    let mut rows = Vec::new();
+    if !few {
+        let failed = steps.iter().filter(|s| s.state == StepState::Failed);
+        let failed = match failed.count() {
+            0 => String::new(),
+            n => format!(", {n} failed"),
         };
-        let found = rest[at..].strip_prefix(mark).and_then(|r| {
-            let end = r.find(mark).filter(|end| *end > 0)?;
-            Some((&r[..end], &r[end + mark.len()..]))
-        });
-        plain += &rest[..at];
-        let Some((inner, after)) = found else {
-            plain += &rest[at..=at];
-            rest = &rest[at + 1..];
-            continue;
+        let title = match (look.all_steps, look.live) {
+            (true, _) => format!("▾ {} steps{failed}", steps.len()),
+            (false, true) => format!("▸ {folded} earlier steps"),
+            (false, false) => format!("▸ {} steps{failed}", steps.len()),
         };
-        spans.push(Span::styled(std::mem::take(&mut plain), style));
-        if mark == "`" {
-            spans.push(Span::styled(inner.to_string(), style.green()));
-        } else {
-            spans.extend(inline(inner, style.bold()));
-        }
-        rest = after;
+        let title: Line = Line::from(title).dim();
+        let links = vec![(0..title.width(), Mention::Steps)];
+        rows.push(Row { line: title, links });
     }
-    spans.push(Span::styled(plain + rest, style));
-    spans
-}
-
-/// Break styled text into rows, at spaces where possible. Rows after the first
-/// are indented.
-fn wrap(spans: Vec<Span<'static>>, width: usize, indent: usize) -> Vec<Line<'static>> {
-    let indent = indent.min(width / 2);
-    let chars: Vec<(char, Style)> = (spans.iter())
-        .flat_map(|s| s.content.chars().map(|c| (c, s.style)))
-        .collect();
-    let mut lines = Vec::new();
-    let mut start = 0;
-    loop {
-        let margin = if lines.is_empty() { 0 } else { indent };
-        let mut column = margin;
-        let mut end = start;
-        while end < chars.len() {
-            let wide = chars[end].0.width().unwrap_or(0);
-            if column + wide > width && end > start {
-                break;
-            }
-            column += wide;
-            end += 1;
-        }
-        let mut next = end;
-        if end < chars.len() {
-            // Back to the last space, unless the row is one long word.
-            let space = (start + 1..=end).rev().find(|i| chars[*i].0 == ' ');
-            // What comes before the indent, such as a bullet, is no word.
-            let first = start + if lines.is_empty() { indent } else { 0 };
-            let word = |i: usize| i > first && chars[first..i].iter().any(|(c, _)| *c != ' ');
-            if let Some(space) = space.filter(|s| word(*s)) {
-                (end, next) = (space, space + 1);
-            }
-        }
-        let mut row = vec![Span::from(" ".repeat(margin))];
-        for part in chars[start..end].chunk_by(|a, b| a.1 == b.1) {
-            let text: String = part.iter().map(|(c, _)| *c).collect();
-            row.push(Span::styled(text, part[0].1));
-        }
-        lines.push(Line::from(row));
-        start = next;
-        if start >= chars.len() {
-            return lines;
+    for step in &steps[folded..] {
+        let mark = match step.state {
+            StepState::Running => Span::from("· "),
+            StepState::Done => Span::from("✓ ").green(),
+            StepState::Failed => Span::from("✗ ").red(),
+        };
+        let text = layout.narrower(2).prose(&step.text, Style::new().dim());
+        for (i, row) in text.into_iter().enumerate() {
+            let mark = if i == 0 { mark.clone() } else { "  ".into() };
+            rows.push(row.after(mark));
         }
     }
+    rows
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn text(lines: &[Line]) -> Vec<String> {
-        lines.iter().map(|l| l.to_string()).collect()
-    }
+    const DONE: Look = Look {
+        live: false,
+        all_steps: false,
+    };
 
     #[test]
-    fn markdown_fits_the_pane() {
-        let answer = "## What it *does*\n\n- moves `amount` of **the token**\n12. 日本語日本語\n\
-                      ```rust\nlet a = b;\n```\n2 ** 3 and `open";
-        let lines = markdown(answer, 14);
-        let expected = [
-            "What it *does*",
-            "",
-            "• moves amount",
-            "  of the token",
-            "12. 日本語日本",
-            "    語",
-            "  let a = b;",
-            "2 ** 3 and",
-            "`open",
-        ];
-        assert_eq!(text(&lines), expected);
-        assert!(lines.iter().all(|l| l.width() <= 14));
+    fn steps_are_folded_once_there_are_many() {
+        let steps = |count: usize| -> Vec<Step> {
+            let step = |n| Step {
+                text: format!("Read line {n}"),
+                state: if n == 2 {
+                    StepState::Failed
+                } else {
+                    StepState::Done
+                },
+                id: String::new(),
+            };
+            (1..=count).map(step).collect()
+        };
+        let shown = |count, live, all_steps| -> Vec<String> {
+            let layout = markdown::Layout {
+                width: 30,
+                functions: &[],
+            };
+            let rows = lay_out_steps(&steps(count), Look { live, all_steps }, layout);
+            rows.iter().map(|r| r.line.to_string()).collect()
+        };
+        assert_eq!(shown(2, false, false), ["✓ Read line 1", "✗ Read line 2"]);
+        assert_eq!(shown(9, false, false), ["▸ 9 steps, 1 failed"]);
+        assert_eq!(shown(6, true, false).len(), 6);
+        let live = shown(9, true, false);
+        assert_eq!((live.len(), live[0].as_str()), (6, "▸ 4 earlier steps"));
+        assert_eq!(live[5], "✓ Read line 9");
+        assert_eq!(shown(9, true, true).len(), 10);
     }
 
     #[test]
@@ -343,11 +405,12 @@ mod tests {
             (vec![answer("Because it must be there")], 9),
             (vec![], 9),
         ] {
-            kept.update(&entries, width);
+            kept.update(&entries, width, false, false);
             let mut fresh = Transcript::default();
-            fresh.update(&entries, width);
+            fresh.update(&entries, width, false, false);
             assert_eq!(kept.entries, fresh.entries);
             assert_eq!(kept.entries.len(), entries.len());
+            assert!(kept.entries.iter().all(|(_, look, _)| *look == DONE));
         }
     }
 
