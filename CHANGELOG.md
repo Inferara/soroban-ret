@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — a terminal explorer, and contracts by address
+
+`soroban-ret tui` shows the decompiled Rust and the bytecode side by side, each
+following the other, with per-function recovery status, search and a jump to
+the next hole. The two are matched by the order of their host calls, and a call
+that could be in several places is marked as such. Every command also takes a
+contract address with `--network mainnet` or `--network testnet`; the download
+is checked against the hash the contract points to.
+
 ### Fixed — code the passes cut at a stray trap leaves a hole (issue #80)
 
 Stage 4r strips a function's trailing bare `panic!()`, the lift's artifact of

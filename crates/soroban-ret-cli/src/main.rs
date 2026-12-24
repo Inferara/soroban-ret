@@ -1,4 +1,8 @@
-use clap::Parser;
+mod explore;
+mod input;
+
+use clap::{Parser, Subcommand};
+use input::InputArgs;
 use std::fs;
 use std::path::PathBuf;
 
@@ -6,9 +10,13 @@ use std::path::PathBuf;
 #[command(name = "soroban-ret")]
 #[command(about = "Stellar Soroban Smart Contracts Reverse Engineering Tool")]
 #[command(version)]
+#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
 struct Cli {
-    /// Path to the input WASM file
-    input: PathBuf,
+    #[command(subcommand)]
+    command: Option<Command>,
+
+    #[command(flatten)]
+    input: InputArgs,
 
     /// Path to write the output Rust file (defaults to stdout)
     #[arg(short, long)]
@@ -48,6 +56,16 @@ struct Cli {
     /// Enable verbose logging
     #[arg(short, long)]
     verbose: bool,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Explore a contract in the terminal: decompiled Rust and bytecode side by
+    /// side, each following the other
+    Tui {
+        #[command(flatten)]
+        input: InputArgs,
+    },
 }
 
 /// Render the per-contract recovery signals as a JSON document.
@@ -134,16 +152,25 @@ fn render_report(wasm: &[u8], result: &soroban_ret::DecompileResult) -> Option<S
 fn main() {
     let cli = Cli::parse();
 
+    if let Some(Command::Tui { input }) = &cli.command {
+        // No logger: its lines would be written over the screen.
+        if let Err(e) = input.load().and_then(explore::run) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if cli.verbose {
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("debug")).init();
     } else {
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     }
 
-    let wasm = match fs::read(&cli.input) {
-        Ok(bytes) => bytes,
+    let wasm = match cli.input.load() {
+        Ok(contract) => contract.wasm,
         Err(e) => {
-            eprintln!("Error reading {}: {}", cli.input.display(), e);
+            eprintln!("{e}");
             std::process::exit(1);
         }
     };

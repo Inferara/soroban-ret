@@ -89,6 +89,13 @@ soroban-ret path/to/contract.wasm --info
 
 # Force generic WASM mode (no Soroban assumptions)
 soroban-ret path/to/contract.wasm --generic
+
+# Decompile a deployed contract by its address
+soroban-ret CCQXWMZV... --network mainnet
+
+# Explore a file or a deployed contract in the terminal
+soroban-ret tui path/to/contract.wasm
+soroban-ret tui CCQXWMZV... --network testnet
 ```
 
 Flags:
@@ -101,10 +108,27 @@ Flags:
 | `--info` | Print contract metadata (SDK version, functions, types, events) and exit |
 | `--report` | Emit per-contract recovery signals as JSON and exit (see [below](#per-contract-recovery-signals)); incompatible with `--spec-only` |
 | `--generic` | Force generic WASM mode (no Soroban assumptions) |
+| `-n, --network <NETWORK>` | Network to download a contract address from: `mainnet` or `testnet` |
+| `--rpc-url <URL>` | Stellar RPC server to use instead of the network's default one |
 | `-v, --verbose` | Enable debug logging |
 
 `--info` short-circuits before decompilation, so it cannot be combined with
 `--spec-only`, `--generic` or `--report`.
+
+### Terminal explorer
+
+`soroban-ret tui` shows the decompiled Rust and the bytecode side by side, with
+a list of functions and how much of each was recovered. Moving in one side
+scrolls the other to the matching code. Press `?` for the keys.
+
+The decompiler does not record which instructions a Rust line came from, so the
+explorer matches the two by the order of their host calls (storage, auth,
+events, errors). `●` marks a call with only one possible place, `○` one of
+several. A line with no host call has no match, and the explorer says so. Treat
+the marks as a reading aid, not as proof.
+
+Bodies are decompiled in the background. A large contract can take minutes, and
+its bytecode and signatures can be read meanwhile.
 
 ## Library usage
 

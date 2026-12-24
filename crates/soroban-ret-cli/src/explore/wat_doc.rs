@@ -1,0 +1,267 @@
+//! The contract's bytecode as text (WAT), with the host calls each exported
+//! function can reach.
+
+use super::link::{Anchor, Durability};
+use soroban_ret::WasmModule;
+use std::collections::{BTreeSet, HashMap};
+use std::ops::Range;
+use wasmparser::{Operator, Parser, Payload};
+
+/// Stop following helpers past this many host calls in one export: helpers
+/// that call helpers can otherwise multiply without end.
+const MAX_ANCHORS: usize = 4000;
+
+/// A host call in the bytecode.
+#[derive(Clone, Debug)]
+pub struct WatAnchor {
+    pub anchor: Anchor,
+    pub line: usize,
+}
+
+#[derive(Debug)]
+pub struct WatFn {
+    pub index: u32,
+    pub lines: Range<usize>,
+    /// Exports that run this function, directly or through helpers.
+    pub used_by: Vec<String>,
+}
+
+#[derive(Debug)]
+pub struct WatExport {
+    pub name: String,
+    pub line: usize,
+    /// Host calls in text order, helpers expanded where they are called.
+    /// `None` when there are too many to match.
+    pub anchors: Option<Vec<WatAnchor>>,
+}
+
+pub struct WatDoc {
+    pub lines: Vec<String>,
+    pub functions: Vec<WatFn>,
+    pub exports: Vec<WatExport>,
+}
+
+enum Step {
+    Host(WatAnchor),
+    Call(u32),
+}
+
+impl WatDoc {
+    pub fn new(wasm: &[u8]) -> Result<Self, String> {
+        let module = WasmModule::parse(wasm)?;
+        let mut text = String::new();
+        let mut lines = Vec::new();
+        let mut line_at = HashMap::new();
+        for (offset, line) in wasmprinter::Config::new()
+            .offsets_and_lines(wasm, &mut text)
+            .map_err(|e| e.to_string())?
+        {
+            if let Some(offset) = offset {
+                line_at.entry(offset).or_insert(lines.len());
+            }
+            lines.push(line.trim_end().to_string());
+        }
+
+        let mut functions: Vec<WatFn> = Vec::new();
+        for (n, line) in lines.iter().enumerate() {
+            if let Some(index) = function_index(line) {
+                let mut end = n + 1;
+                // The printer indents a function's body deeper than its header
+                // and closes it at the header's own indent.
+                while end < lines.len() && lines[end].starts_with("    ") {
+                    end += 1;
+                }
+                if lines.get(end).is_some_and(|l| l == "  )") {
+                    end += 1;
+                }
+                functions.push(WatFn {
+                    index,
+                    lines: n..end,
+                    used_by: Vec::new(),
+                });
+            }
+        }
+
+        let bodies = read_bodies(wasm, &module, &line_at, &mut lines)?;
+        // Helpers that never reach the host add nothing to match, and skipping
+        // them keeps the expansion below as small as its output.
+        let calls_host: BTreeSet<u32> = bodies
+            .keys()
+            .copied()
+            .filter(|index| {
+                let mut reached = BTreeSet::new();
+                reach(*index, &bodies, &mut reached);
+                reached.iter().any(|i| {
+                    let steps = bodies.get(i).into_iter().flatten();
+                    steps.into_iter().any(|s| matches!(s, Step::Host(_)))
+                })
+            })
+            .collect();
+        let mut exports = Vec::new();
+        for export in module.exports.contract_functions() {
+            let mut reached = BTreeSet::new();
+            reach(export.func_index, &bodies, &mut reached);
+            for f in &mut functions {
+                if reached.contains(&f.index) {
+                    f.used_by.push(export.name.clone());
+                }
+            }
+            let Some(line) = functions
+                .iter()
+                .find(|f| f.index == export.func_index)
+                .map(|f| f.lines.start)
+            else {
+                continue;
+            };
+            let mut anchors = Vec::new();
+            let complete = expand(
+                export.func_index,
+                &bodies,
+                &calls_host,
+                &mut Vec::new(),
+                &mut anchors,
+            );
+            exports.push(WatExport {
+                name: export.name.clone(),
+                line,
+                anchors: complete.then_some(anchors),
+            });
+        }
+        Ok(WatDoc {
+            lines,
+            functions,
+            exports,
+        })
+    }
+
+    pub fn function_at(&self, line: usize) -> Option<&WatFn> {
+        let i = self.functions.partition_point(|f| f.lines.end <= line);
+        self.functions.get(i).filter(|f| f.lines.contains(&line))
+    }
+}
+
+/// N of a `  (func (;N;) ...` or `  (func $name (;N;) ...` line.
+fn function_index(line: &str) -> Option<u32> {
+    let rest = line.strip_prefix("  (func ")?;
+    let (_, rest) = rest.split_once("(;")?;
+    rest.split_once(";)")?.0.parse().ok()
+}
+
+/// Each function's calls in text order. Lines that call the host get a comment
+/// with the host function's name, since the import only has a letter code.
+fn read_bodies(
+    wasm: &[u8],
+    module: &WasmModule,
+    line_at: &HashMap<usize, usize>,
+    lines: &mut [String],
+) -> Result<HashMap<u32, Vec<Step>>, String> {
+    let mut bodies = HashMap::new();
+    let mut index = module.num_imported_functions;
+    for payload in Parser::new(0).parse_all(wasm) {
+        let Payload::CodeSectionEntry(body) = payload.map_err(|e| e.to_string())? else {
+            continue;
+        };
+        let mut steps = Vec::new();
+        let mut last_const = None;
+        let reader = body.get_operators_reader().map_err(|e| e.to_string())?;
+        for op in reader.into_iter_with_offsets() {
+            let (op, offset) = op.map_err(|e| e.to_string())?;
+            let constant = last_const.take();
+            match op {
+                Operator::I64Const { value } => last_const = Some(value),
+                Operator::Call { function_index } => {
+                    match module.imports.get_by_index(function_index) {
+                        Some(host) => {
+                            let Some(&line) = line_at.get(&offset) else {
+                                continue;
+                            };
+                            lines[line] += &format!("  ;; {}", host.name);
+                            steps.push(Step::Host(WatAnchor {
+                                anchor: host_anchor(&host.name, constant),
+                                line,
+                            }));
+                        }
+                        None => steps.push(Step::Call(function_index)),
+                    }
+                }
+                _ => {}
+            }
+        }
+        bodies.insert(index, steps);
+        index += 1;
+    }
+    Ok(bodies)
+}
+
+/// `constant` is the call's last argument, when it is written right there.
+fn host_anchor(name: &str, constant: Option<i64>) -> Anchor {
+    let durability = match (name, constant) {
+        (
+            "get_contract_data" | "has_contract_data" | "put_contract_data" | "del_contract_data",
+            Some(n),
+        ) => match n {
+            0 => Some(Durability::Temporary),
+            1 => Some(Durability::Persistent),
+            2 => Some(Durability::Instance),
+            _ => None,
+        },
+        _ => None,
+    };
+    // An error value holds its code in the high half, its type in the middle
+    // (0 for contract errors) and the tag 3 in the low byte.
+    let error_code = constant
+        .filter(|n| name == "fail_with_error" && *n as u32 == 3)
+        .map(|n| (n as u64 >> 32) as u32);
+    Anchor {
+        call: name.to_string(),
+        durability,
+        error_code,
+    }
+}
+
+fn reach(index: u32, bodies: &HashMap<u32, Vec<Step>>, seen: &mut BTreeSet<u32>) {
+    let mut todo = vec![index];
+    while let Some(index) = todo.pop() {
+        if seen.insert(index) {
+            todo.extend(
+                bodies
+                    .get(&index)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|step| match step {
+                        Step::Call(callee) => Some(*callee),
+                        Step::Host(_) => None,
+                    }),
+            );
+        }
+    }
+}
+
+/// Returns false when the function has too many host calls to list.
+fn expand(
+    index: u32,
+    bodies: &HashMap<u32, Vec<Step>>,
+    calls_host: &BTreeSet<u32>,
+    stack: &mut Vec<u32>,
+    out: &mut Vec<WatAnchor>,
+) -> bool {
+    if stack.contains(&index) || !calls_host.contains(&index) {
+        return true;
+    }
+    stack.push(index);
+    let mut complete = true;
+    for step in bodies.get(&index).into_iter().flatten() {
+        complete = match step {
+            Step::Host(anchor) => {
+                out.push(anchor.clone());
+                out.len() <= MAX_ANCHORS
+            }
+            Step::Call(callee) => expand(*callee, bodies, calls_host, stack, out),
+        };
+        if !complete {
+            break;
+        }
+    }
+    stack.pop();
+    complete
+}

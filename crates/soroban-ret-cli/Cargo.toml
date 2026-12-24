@@ -21,6 +21,15 @@ soroban-ret = { workspace = true, features = ["serde"] }
 clap = { workspace = true }
 env_logger = { workspace = true }
 serde_json = { workspace = true }
+wasmparser = { workspace = true }
+wasmprinter = { workspace = true }
+stellar-xdr = { workspace = true }
+# The `tui` explorer. `ratatui` re-exports the crossterm it draws with.
+ratatui = "0.30"
+# Downloading a contract by address over Stellar RPC. The system trust store is
+# used so that a company proxy's certificate works.
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier", "json"] }
+sha2 = "0.10"
 
 [dev-dependencies]
 assert_cmd = "2"

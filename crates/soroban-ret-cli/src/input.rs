@@ -1,0 +1,207 @@
+//! Where the contract comes from: a local `.wasm` file, or a contract address
+//! downloaded over Stellar RPC.
+
+use clap::{Args, ValueEnum};
+use sha2::{Digest, Sha256};
+use std::path::PathBuf;
+use std::time::Duration;
+use stellar_xdr::{
+    ContractDataDurability, ContractExecutable, Hash, LedgerEntryData, LedgerKey,
+    LedgerKeyContractCode, LedgerKeyContractData, Limits, ReadXdr, ScAddress, ScVal, WriteXdr,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Network {
+    Mainnet,
+    Testnet,
+}
+
+impl Network {
+    fn rpc_url(self) -> &'static str {
+        match self {
+            Network::Mainnet => "https://mainnet.sorobanrpc.com",
+            Network::Testnet => "https://soroban-testnet.stellar.org",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Network::Mainnet => "mainnet",
+            Network::Testnet => "testnet",
+        }
+    }
+}
+
+#[derive(Args, Debug)]
+pub struct InputArgs {
+    /// WASM file, or the address (C...) of a deployed contract
+    #[arg(required = true)]
+    input: Option<PathBuf>,
+
+    /// Network to download a contract address from
+    #[arg(short, long, value_enum)]
+    network: Option<Network>,
+
+    /// Stellar RPC server to use instead of the network's default one
+    #[arg(long, value_name = "URL")]
+    rpc_url: Option<String>,
+}
+
+/// A contract's bytes and what to call it on screen.
+pub struct Contract {
+    pub name: String,
+    pub wasm: Vec<u8>,
+}
+
+impl InputArgs {
+    /// Read the file or download the contract. An existing file always wins, so
+    /// a file that happens to be named like an address still opens.
+    pub fn load(&self) -> Result<Contract, String> {
+        let input = self.input.as_deref().ok_or("no input given")?;
+        let address = input
+            .to_str()
+            .and_then(|s| s.parse::<ScAddress>().ok())
+            .filter(|a| matches!(a, ScAddress::Contract(_)));
+        if let Some(address) = address.filter(|_| !input.exists()) {
+            let (url, network) = match (&self.rpc_url, self.network) {
+                (Some(url), network) => (url.as_str(), network.map_or("custom RPC", Network::name)),
+                (None, Some(network)) => (network.rpc_url(), network.name()),
+                (None, None) => {
+                    return Err(format!(
+                        "{} is a contract address: add --network mainnet or --network testnet",
+                        input.display()
+                    ));
+                }
+            };
+            eprintln!("Downloading {} from {network}...", input.display());
+            let wasm = download(address, url)?;
+            return Ok(Contract {
+                name: format!("{} ({network})", input.display()),
+                wasm,
+            });
+        }
+        let wasm =
+            std::fs::read(input).map_err(|e| format!("Error reading {}: {e}", input.display()))?;
+        Ok(Contract {
+            name: input.display().to_string(),
+            wasm,
+        })
+    }
+}
+
+fn download(contract: ScAddress, url: &str) -> Result<Vec<u8>, String> {
+    let instance = ledger_entry(
+        url,
+        &data_key(contract, ScVal::LedgerKeyContractInstance),
+        "no contract with this address exists on this network, or its entry is archived",
+    )?;
+    let hash = match instance {
+        LedgerEntryData::ContractData(data) => match data.val {
+            ScVal::ContractInstance(instance) => match instance.executable {
+                ContractExecutable::Wasm(hash) => hash,
+                ContractExecutable::StellarAsset => {
+                    return Err("this is a Stellar Asset Contract: it is built into the \
+                                network and has no WASM to read"
+                        .into());
+                }
+                ContractExecutable::ExternalRef(_) => {
+                    return Err("this contract runs code referenced from another contract, \
+                                which is not supported yet"
+                        .into());
+                }
+            },
+            _ => return Err("the RPC server returned an unexpected instance value".into()),
+        },
+        _ => return Err("the RPC server returned an unexpected ledger entry".into()),
+    };
+
+    let key = LedgerKey::ContractCode(LedgerKeyContractCode { hash: hash.clone() });
+    let entry = ledger_entry(url, &key, "the contract's code is archived")?;
+    let LedgerEntryData::ContractCode(code) = entry else {
+        return Err("the RPC server returned an unexpected ledger entry".into());
+    };
+    let wasm = code.code.to_vec();
+    verify(&wasm, &hash)?;
+    Ok(wasm)
+}
+
+/// The ledger names code by its SHA-256, so the bytes can be checked without
+/// trusting the RPC server's copy of them.
+fn verify(wasm: &[u8], hash: &Hash) -> Result<(), String> {
+    if Sha256::digest(wasm).as_slice() == hash.0 {
+        Ok(())
+    } else {
+        Err("the downloaded WASM does not match the hash the contract points to".into())
+    }
+}
+
+fn data_key(contract: ScAddress, key: ScVal) -> LedgerKey {
+    LedgerKey::ContractData(LedgerKeyContractData {
+        contract,
+        key,
+        durability: ContractDataDurability::Persistent,
+    })
+}
+
+fn ledger_entry(url: &str, key: &LedgerKey, missing: &str) -> Result<LedgerEntryData, String> {
+    let key = key
+        .to_xdr_base64(Limits::none())
+        .map_err(|e| format!("encoding the ledger key: {e}"))?;
+    let request = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getLedgerEntries",
+        "params": { "keys": [key] },
+    });
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(30)))
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .build()
+        .into();
+    let response: serde_json::Value = agent
+        .post(url)
+        .send_json(&request)
+        .and_then(|mut r| r.body_mut().read_json())
+        .map_err(|e| format!("request to {url} failed: {e}"))?;
+    parse_entry(&response, missing)
+}
+
+fn parse_entry(response: &serde_json::Value, missing: &str) -> Result<LedgerEntryData, String> {
+    if let Some(error) = response.get("error") {
+        return Err(format!("the RPC server refused the request: {error}"));
+    }
+    let xdr = response["result"]["entries"]
+        .get(0)
+        .and_then(|e| e["xdr"].as_str())
+        .ok_or(missing)?;
+    LedgerEntryData::from_xdr_base64(xdr, Limits::len(16 * 1024 * 1024))
+        .map_err(|e| format!("decoding the ledger entry: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_is_checked_against_its_hash() {
+        let hash = Hash(Sha256::digest(b"abc").into());
+        assert!(verify(b"abc", &hash).is_ok());
+        assert!(verify(b"abd", &hash).is_err());
+    }
+
+    #[test]
+    fn a_missing_entry_and_an_rpc_error_are_told_apart() {
+        let empty = serde_json::json!({ "result": { "entries": [] } });
+        assert_eq!(parse_entry(&empty, "gone").unwrap_err(), "gone");
+        let error = serde_json::json!({ "error": { "message": "slow down" } });
+        assert!(
+            parse_entry(&error, "gone")
+                .unwrap_err()
+                .contains("slow down")
+        );
+    }
+}

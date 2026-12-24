@@ -247,3 +247,22 @@ fn report_conflicts_with_spec_only() {
         .assert()
         .failure();
 }
+
+#[test]
+fn a_contract_address_needs_a_network() {
+    bin()
+        .arg("CCQXWMZVM3KRTXTUPTN53YHL272QGKF32L7XEDNZ2S6OSUFK3NFBGG5M")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--network"));
+}
+
+#[test]
+fn tui_refuses_to_run_without_a_terminal() {
+    bin()
+        .arg("tui")
+        .arg(fixture("test_add_u64.wasm"))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("interactive terminal"));
+}
