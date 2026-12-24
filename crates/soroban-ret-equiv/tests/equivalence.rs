@@ -330,8 +330,8 @@ const EXECUTED_FN_FLOOR: usize = 616;
 /// its functions reach no hole any more (4054 cases). The other 600 cases are
 /// aqua-rewards' and blend-emitter's.
 ///
-/// 20208: aqua-rewards' role checks are read whole (1377 cases), and
-/// aqua-amm's upgrade deadline and token set counter (24).
+/// 20208: aqua-rewards' role checks are read whole, and aqua-amm's upgrade
+/// deadline and token set counter.
 const HOLE_CASE_CEILING: usize = 20208;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
