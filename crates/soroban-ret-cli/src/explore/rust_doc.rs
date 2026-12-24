@@ -397,10 +397,29 @@ impl<'a> Code<'a> {
                     Some(open) if open >= floor => at = open,
                     _ => break,
                 },
+                // The commas in `get::<_, Address>(..)` separate types.
+                ">" if self.at(at) == "(" => at = self.turbofish_start(before).unwrap_or(before),
                 _ => at = before,
             }
         }
         at
+    }
+
+    /// The `<` of the `::<..>` that ends at `end`.
+    fn turbofish_start(&self, end: usize) -> Option<usize> {
+        let mut depth = 0;
+        for i in (0..=end).rev() {
+            match self.at(i) {
+                ">" => depth += 1,
+                "<" => depth -= 1,
+                ";" | "{" | "}" => return None,
+                _ => {}
+            }
+            if depth == 0 {
+                return (i >= 2 && self.is(i - 2, &[":", ":"])).then_some(i);
+            }
+        }
+        None
     }
 
     /// The number of the contract error named in `range`, read from the
@@ -467,6 +486,17 @@ impl Contract {
         );
         assert_eq!(f.anchors[3].anchor.error_code, Some(7));
         assert_eq!(doc.holes, [13]);
+    }
+
+    #[test]
+    fn a_statement_starts_before_its_type_arguments() {
+        let source = "fn f() {\n  env.storage()\n    .instance()\n    .get::<_, Map<K, V>>(&A)\n    \
+                      .require_auth();\n  g(x, a > (b),\n    c.require_auth());\n}";
+        let doc = RustDoc::new(source.to_string());
+        let lines: Vec<_> = (doc.functions[0].anchors.iter())
+            .map(|a| a.lines.clone())
+            .collect();
+        assert_eq!(lines, [1..4, 1..5, 6..7]);
     }
 
     #[test]

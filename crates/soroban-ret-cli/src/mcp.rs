@@ -271,7 +271,8 @@ impl Server {
         .await
     }
 
-    /// Bytecode (WAT) of one function with line numbers, host calls named, followed by the Rust
+    /// Bytecode (WAT) of one function with line numbers, with host calls, text constants and
+    /// contract errors named, followed by the Rust
     /// lines they were matched to. Give an exported function's name, or a function index for a
     /// helper.
     #[tool(annotations(read_only_hint = true, open_world_hint = true))]
@@ -444,7 +445,8 @@ fn read_bytecode(
     out.push('\n');
     numbered(&mut out, shown.clone(), |n| wat.lines[n].as_str());
     more(&mut out, &shown, &f.lines);
-    match &*entry.state() {
+    // Most contracts are done in a moment, so a first call can have matches too.
+    match &*entry.wait(Duration::from_secs(5)) {
         State::Ready(done) => {
             matches(
                 &mut out,

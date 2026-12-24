@@ -147,8 +147,9 @@ fn function_index(line: &str) -> Option<u32> {
     rest.split_once(";)")?.0.parse().ok()
 }
 
-/// Each function's calls in text order. Lines that call the host get a comment
-/// with the host function's name, since the import only has a letter code.
+/// Each function's calls in text order. Lines get a comment where the number in
+/// them stands for something: the name of the host function called (the import
+/// only has a letter code), the text at an address, or a contract error's code.
 fn read_bodies(
     wasm: &[u8],
     module: &WasmModule,
@@ -163,13 +164,30 @@ fn read_bodies(
         };
         let mut steps = Vec::new();
         let mut last_const = None;
+        let mut last_address = None;
         let reader = body.get_operators_reader().map_err(|e| e.to_string())?;
         for op in reader.into_iter_with_offsets() {
             let (op, offset) = op.map_err(|e| e.to_string())?;
             let constant = last_const.take();
+            let address = last_address.take();
             match op {
-                Operator::I64Const { value } => last_const = Some(value),
+                Operator::I64Const { value } => last_const = Some((value, offset)),
+                Operator::I32Const { value } => {
+                    if let Some((address, at)) = address
+                        && let Some(text) = text_at(module, address, value as u32)
+                        && let Some(&line) = line_at.get(&at)
+                    {
+                        lines[line] += &format!("  ;; \"{text}\"");
+                    }
+                    last_address = Some((value as u32, offset));
+                }
                 Operator::Call { function_index } => {
+                    if let Some((value, at)) = constant
+                        && let Some(code) = contract_error(value).filter(|code| *code > 0)
+                        && let Some(&line) = line_at.get(&at)
+                    {
+                        lines[line] += &format!("  ;; contract error {code}");
+                    }
                     match module.imports.get_by_index(function_index) {
                         Some(host) => {
                             let Some(&line) = line_at.get(&offset) else {
@@ -177,7 +195,7 @@ fn read_bodies(
                             };
                             lines[line] += &format!("  ;; {}", host.name);
                             steps.push(Step::Host(WatAnchor {
-                                anchor: host_anchor(&host.name, constant),
+                                anchor: host_anchor(&host.name, constant.map(|(value, _)| value)),
                                 line,
                             }));
                         }
@@ -191,6 +209,22 @@ fn read_bodies(
         index += 1;
     }
     Ok(bodies)
+}
+
+/// The text that a string's address and length, pushed one after the other,
+/// point to in the contract's data.
+fn text_at(module: &WasmModule, address: u32, len: u32) -> Option<&str> {
+    let bytes = (1..=64)
+        .contains(&len)
+        .then(|| module.data_sections.read_bytes(address, len))??;
+    let printable = bytes.iter().all(|b| matches!(b, b' '..=b'~'));
+    std::str::from_utf8(bytes).ok().filter(|_| printable)
+}
+
+/// The code of a contract error value: it is in the high half, above the
+/// error's type (0 for contract errors) and the tag 3 in the low byte.
+fn contract_error(value: i64) -> Option<u32> {
+    (value as u32 == 3).then_some((value as u64 >> 32) as u32)
 }
 
 /// `constant` is the call's last argument, when it is written right there.
@@ -207,11 +241,9 @@ fn host_anchor(name: &str, constant: Option<i64>) -> Anchor {
         },
         _ => None,
     };
-    // An error value holds its code in the high half, its type in the middle
-    // (0 for contract errors) and the tag 3 in the low byte.
     let error_code = constant
-        .filter(|n| name == "fail_with_error" && *n as u32 == 3)
-        .map(|n| (n as u64 >> 32) as u32);
+        .filter(|_| name == "fail_with_error")
+        .and_then(contract_error);
     Anchor {
         call: name.to_string(),
         durability,
@@ -264,4 +296,21 @@ fn expand(
     }
     stack.pop();
     complete
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_that_stand_for_something_are_explained() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let file = "benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm";
+        let wasm = std::fs::read(format!("{root}/../../{file}")).unwrap();
+        let wat = WatDoc::new(&wasm).unwrap();
+        let shown = |line: &str| wat.lines.iter().any(|l| l.trim() == line);
+        assert!(shown("i32.const 1049292  ;; \"balance\""));
+        assert!(shown("i64.const 38654705667  ;; contract error 9"));
+        assert!(shown("call 7  ;; require_auth"));
+    }
 }
