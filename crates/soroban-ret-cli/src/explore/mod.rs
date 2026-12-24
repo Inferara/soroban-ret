@@ -31,9 +31,12 @@ use sha2::{Digest, Sha256};
 use std::io::{IsTerminal, stdout};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use view::View;
 use wat_doc::WatDoc;
+
+/// How soon a change is written down.
+const KEEP_AFTER: Duration = Duration::from_secs(1);
 
 pub fn run(contract: Contract) -> Result<(), String> {
     if !stdout().is_terminal() || !std::io::stdin().is_terminal() {
@@ -70,6 +73,18 @@ pub fn run(contract: Contract) -> Result<(), String> {
         None => keep_copy(&contract.wasm, &hash)?,
     };
 
+    let keep = |app: &App| {
+        // Read again: another explorer may have saved since.
+        let mut view = View::load(&view_file);
+        (view.wrap, view.shown, view.chat) = (app.wrap, app.shown, app.chat.shown);
+        view.set_place(hash.clone(), app.place());
+        let saved = view::save(&view_file, &view);
+        if chat_file.exists() || !app.chat.said.entries.is_empty() {
+            return saved.and(view::save(&chat_file, &app.chat.said));
+        }
+        saved
+    };
+
     let mut terminal = ratatui::try_init().map_err(|e| e.to_string())?;
     // The decompiler turns its own panics into errors, so only a panic in this
     // thread may tear the screen down or print over it.
@@ -88,7 +103,7 @@ pub fn run(contract: Contract) -> Result<(), String> {
     let result = decompile(contract.wasm, wat, move |update| {
         let _ = send.send(update);
     })
-    .and_then(|()| event_loop(&mut terminal, &mut app, &updates, &lookups));
+    .and_then(|()| event_loop(&mut terminal, &mut app, &updates, &lookups, &keep));
 
     let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
     ratatui::restore();
@@ -96,15 +111,8 @@ pub fn run(contract: Contract) -> Result<(), String> {
     if let Some(path) = &app.saved {
         println!("Saved the Rust to {path}");
     }
+    let saved = keep(&app);
     result?;
-    // Read again: another explorer may have closed since.
-    let mut view = View::load(&view_file);
-    (view.wrap, view.shown, view.chat) = (app.wrap, app.shown, app.chat.shown);
-    view.set_place(hash, app.place());
-    let mut saved = view::save(&view_file, &view);
-    if chat_file.exists() || !app.chat.said.entries.is_empty() {
-        saved = saved.and(view::save(&chat_file, &app.chat.said));
-    }
     if let Err(error) = saved {
         eprintln!("Could not save the view in {}: {error}", folder.display());
     }
@@ -236,10 +244,20 @@ fn event_loop(
     app: &mut App,
     updates: &Receiver<Update>,
     lookups: &Sender<Update>,
+    keep: &impl Fn(&App) -> std::io::Result<()>,
 ) -> Result<(), String> {
+    // Since when there is something to keep. It is not left until the end,
+    // because closing the terminal's window ends the explorer at once.
+    let mut changed: Option<Instant> = None;
     while !app.quit {
         while let Ok(update) = updates.try_recv() {
             app.update(update);
+            changed.get_or_insert_with(Instant::now);
+        }
+        if changed.is_some_and(|since| since.elapsed() >= KEEP_AFTER) {
+            changed = None;
+            // A failure is reported at the end, where the user can read it.
+            let _ = keep(app);
         }
         if let Some(request) = app.full_request.take() {
             run_agent(terminal, app, request)?;
@@ -253,11 +271,16 @@ fn event_loop(
         terminal
             .draw(|frame| ui::draw(frame, app))
             .map_err(|e| e.to_string())?;
-        // Wake up without input only while there is a result to wait for.
-        let wait = Duration::from_millis(if app.is_waiting() { 100 } else { 60_000 });
+        // Wake up without input only for a result or to keep a change.
+        let wait = match changed {
+            _ if app.is_waiting() => Duration::from_millis(100),
+            Some(since) => KEEP_AFTER.saturating_sub(since.elapsed()),
+            None => Duration::from_secs(60),
+        };
         if !event::poll(wait).map_err(|e| e.to_string())? {
             continue;
         }
+        changed.get_or_insert_with(Instant::now);
         // Take everything that is waiting, so that a held key or a fast scroll
         // does not lag behind the drawing.
         loop {
