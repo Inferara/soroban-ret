@@ -85,6 +85,13 @@ impl Pane {
         usize::from(self.area.height).max(1)
     }
 
+    /// Columns for code in a pane of `len` lines: a mark, the line number and
+    /// a space come before it.
+    pub fn text_width(&self, len: usize) -> usize {
+        let digits = len.max(1).to_string().len();
+        usize::from(self.area.width).saturating_sub(digits + 2)
+    }
+
     /// How many lines the last drawing had room for.
     fn page(&self) -> usize {
         match (self.rows.first(), self.rows.last()) {
@@ -273,7 +280,13 @@ impl App {
                 self.rust_doc = done.rust;
                 self.links = done.links;
                 if let Some(recovery) = done.recovery {
-                    self.summary = Some(recovery.summary());
+                    let holes = recovery.holes();
+                    self.summary = Some(format!(
+                        "{} of {} functions fully recovered, {holes} missing part{}",
+                        recovery.fully_recovered(),
+                        recovery.spec_functions(),
+                        if holes == 1 { "" } else { "s" }
+                    ));
                     for f in recovery.functions {
                         match self.items.iter_mut().find(|i| i.name == f.name) {
                             Some(item) => item.recovery = Some(f),
@@ -485,13 +498,29 @@ impl App {
         }
     }
 
+    /// Scroll the code sideways, as far as the longest line on the screen goes.
     fn scroll_sideways(&mut self, by: isize) {
-        if self.wrap && self.focus != Focus::Functions {
+        if self.focus == Focus::Functions {
+            return;
+        }
+        if self.wrap {
             self.message = Some("Lines are wrapped: press w to scroll sideways instead".into());
             return;
         }
-        let (pane, _) = self.pane();
-        pane.left = pane.left.saturating_add_signed(by);
+        let longest = match self.focus {
+            Focus::Wat => (self.wat.rows.iter())
+                .map(|n| self.wat_doc.lines[*n].chars().count())
+                .max(),
+            _ => (self.rust.rows.iter())
+                .map(|n| self.rust_doc.line(*n).chars().count())
+                .max(),
+        };
+        let (pane, len) = self.pane();
+        let limit = longest.unwrap_or(0).saturating_sub(pane.text_width(len));
+        pane.left = pane
+            .left
+            .saturating_add_signed(by)
+            .min(limit.max(pane.left));
     }
 
     /// From the list, start reading the function. From code, move to the
@@ -926,7 +955,8 @@ impl App {
                 Some(FnItem {
                     recovery: Some(r), ..
                 }) => {
-                    let mut text = r.status.label().to_string();
+                    let name = &self.items[self.functions.cursor].name;
+                    let mut text = format!("{name}: {}", r.status.label());
                     if r.unknown_nodes > 0 {
                         let plural = if r.unknown_nodes == 1 { "" } else { "s" };
                         text += &format!(", {} missing part{plural}", r.unknown_nodes);
@@ -1249,6 +1279,26 @@ mod tests {
             assert!(line.contains(" Enter  go to bytecode"), "{line}");
             assert!(line.contains(" ?  help   q  quit"), "{line}");
         }
+    }
+
+    #[test]
+    fn scrolling_sideways_never_hides_everything() {
+        let (mut app, mut terminal) = explore("test_auth");
+        // Function names stay whole.
+        let screen = press(&mut app, &mut terminal, "llllll");
+        assert!(screen.contains("✓ fn1"), "{screen}");
+
+        press(&mut app, &mut terminal, ":nowrap\n\n");
+        let screen = press(&mut app, &mut terminal, &"l".repeat(50));
+        let scrolled = app.rust.left;
+        let longest = |app: &App| {
+            let lengths = app.rust.rows.iter().map(|n| app.rust_doc.line(*n).len());
+            lengths.max().unwrap()
+        };
+        assert!(scrolled < longest(&app));
+        assert_eq!(scrolled > 0, screen.contains("h scrolls back"), "{screen}");
+        let screen = press(&mut app, &mut terminal, &"h".repeat(50));
+        assert!(app.rust.left == 0 && !screen.contains("h scrolls back"));
     }
 
     #[test]

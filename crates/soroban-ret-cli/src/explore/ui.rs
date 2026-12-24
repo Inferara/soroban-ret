@@ -94,8 +94,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     };
 
     app.functions.area = frame_pane(frame, list, "1 Functions", app.focus == Focus::Functions);
-    app.rust.area = frame_pane(frame, rust, "2 Rust", app.focus == Focus::Rust);
-    app.wat.area = frame_pane(frame, wat, "3 Bytecode", app.focus == Focus::Wat);
+    let title = |name: &str, pane: &Pane| match pane.left {
+        0 => name.to_string(),
+        _ => format!("{name} (h scrolls back)"),
+    };
+    let (rust_title, wat_title) = (title("2 Rust", &app.rust), title("3 Bytecode", &app.wat));
+    app.rust.area = frame_pane(frame, rust, &rust_title, app.focus == Focus::Rust);
+    app.wat.area = frame_pane(frame, wat, &wat_title, app.focus == Focus::Wat);
     app.functions.keep_cursor_visible();
 
     draw_functions(frame, app);
@@ -227,6 +232,7 @@ fn status_mark(status: FnStatus) -> (&'static str, Color) {
 fn draw_functions(frame: &mut Frame, app: &mut App) {
     app.functions.rows = visible(&app.functions, app.items.len()).collect();
     let pane = &app.functions;
+    let room = usize::from(pane.area.width).saturating_sub(3);
     let lines: Vec<Line> = visible(pane, app.items.len())
         .map(|i| {
             let item = &app.items[i];
@@ -236,7 +242,7 @@ fn draw_functions(frame: &mut Frame, app: &mut App) {
             };
             let line = Line::from(vec![
                 Span::from(format!(" {mark} ")).fg(color),
-                Span::from(item.name.chars().skip(pane.left).collect::<String>()),
+                Span::from(shorten(&item.name, room)),
             ]);
             if i == pane.cursor {
                 line.style(cursor_style(app.focus == Focus::Functions))
@@ -246,6 +252,15 @@ fn draw_functions(frame: &mut Frame, app: &mut App) {
         })
         .collect();
     frame.render_widget(Paragraph::new(lines), pane.area);
+}
+
+/// A name that fits in `room` columns, with a sign if its end is missing.
+fn shorten(name: &str, room: usize) -> String {
+    if name.chars().count() <= room {
+        return name.to_string();
+    }
+    let kept: String = name.chars().take(room.saturating_sub(1)).collect();
+    kept + "…"
 }
 
 fn visible(pane: &Pane, len: usize) -> std::ops::Range<usize> {
@@ -270,8 +285,7 @@ fn draw_code(frame: &mut Frame, app: &mut App, side: Focus) {
     let focused = app.focus == side;
     let target = app.target().filter(|_| !focused);
     let digits = len.max(1).to_string().len();
-    // The mark, the line number and a space come before the code.
-    let width = usize::from(area.width).saturating_sub(digits + 2);
+    let width = pane.text_width(len);
     let layout = |n: usize| {
         let text = match side {
             Focus::Wat => app.wat_doc.lines[n].as_str(),
