@@ -30,6 +30,10 @@ ratatui = "0.30"
 # used so that a company proxy's certificate works.
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier", "json"] }
 sha2 = "0.10"
+# The `mcp` server.
+rmcp = { version = "3", default-features = false, features = ["macros", "schemars", "server", "transport-io"] }
+serde = { workspace = true }
+tokio = { version = "1", features = ["rt-multi-thread"] }
 
 [dev-dependencies]
 assert_cmd = "2"

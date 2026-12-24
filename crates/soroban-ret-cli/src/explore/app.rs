@@ -14,14 +14,19 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
+/// A contract's Rust, and everything that is known once it is there.
+pub struct Decompiled {
+    pub rust: RustDoc,
+    pub links: Links,
+    pub recovery: Option<RecoveryReport>,
+    pub sdk_version: Option<String>,
+    pub interfaces: Vec<String>,
+}
+
 pub enum Update {
     /// Types and signatures, ready long before the bodies of a large contract.
     Signatures(RustDoc),
-    Done {
-        rust: RustDoc,
-        links: Links,
-        recovery: Option<RecoveryReport>,
-    },
+    Done(Box<Decompiled>),
     Failed(String),
 }
 
@@ -189,14 +194,10 @@ impl App {
             .map(|f| (f.name.clone(), self.rust.cursor - f.lines.start));
         match update {
             Update::Signatures(rust) => self.rust_doc = rust,
-            Update::Done {
-                rust,
-                links,
-                recovery,
-            } => {
-                self.rust_doc = rust;
-                self.links = links;
-                if let Some(recovery) = recovery {
+            Update::Done(done) => {
+                self.rust_doc = done.rust;
+                self.links = done.links;
+                if let Some(recovery) = done.recovery {
                     self.summary = Some(recovery.summary());
                     for f in recovery.functions {
                         match self.items.iter_mut().find(|i| i.name == f.name) {
@@ -746,11 +747,13 @@ mod tests {
         let result = soroban_ret::decompile_with_options(&wasm, &options).unwrap();
         let rust = RustDoc::new(result.source);
         let mut app = App::new(fixture.into(), "out.rs".into(), wat.clone());
-        app.update(Update::Done {
+        app.update(Update::Done(Box::new(Decompiled {
             links: Links::new(&rust, &wat),
             rust,
             recovery: result.recovery,
-        });
+            sdk_version: result.sdk_version,
+            interfaces: result.standard_interfaces,
+        })));
         let terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
         (app, terminal)
     }

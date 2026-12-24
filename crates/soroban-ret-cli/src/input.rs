@@ -3,7 +3,7 @@
 
 use clap::{Args, ValueEnum};
 use sha2::{Digest, Sha256};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use stellar_xdr::{
     ContractDataDurability, ContractExecutable, Hash, LedgerEntryData, LedgerKey,
@@ -56,44 +56,52 @@ pub struct Contract {
 }
 
 impl InputArgs {
-    /// Read the file or download the contract. An existing file always wins, so
-    /// a file that happens to be named like an address still opens.
     pub fn load(&self) -> Result<Contract, String> {
         let input = self.input.as_deref().ok_or("no input given")?;
-        let address = input
-            .to_str()
-            .and_then(|s| s.parse::<ScAddress>().ok())
-            .filter(|a| matches!(a, ScAddress::Contract(_)));
-        if let Some(address) = address.filter(|_| !input.exists()) {
-            let (url, network) = match (&self.rpc_url, self.network) {
-                (Some(url), network) => (url.as_str(), network.map_or("custom RPC", Network::name)),
-                (None, Some(network)) => (network.rpc_url(), network.name()),
-                (None, None) => {
-                    return Err(format!(
-                        "{} is a contract address: add --network mainnet or --network testnet",
-                        input.display()
-                    ));
-                }
-            };
-            eprintln!("Downloading {} from {network}...", input.display());
-            let wasm = download(address, url)?;
-            return Ok(Contract {
-                name: format!("{} ({network})", input.display()),
-                rust_file: format!("{}.rs", input.display()),
-                wasm,
-            });
-        }
-        let wasm =
-            std::fs::read(input).map_err(|e| format!("Error reading {}: {e}", input.display()))?;
-        Ok(Contract {
-            name: input.display().to_string(),
-            rust_file: format!(
-                "{}.rs",
-                input.file_stem().unwrap_or_default().to_string_lossy()
-            ),
-            wasm,
-        })
+        load(input, self.network, self.rpc_url.as_deref())
     }
+}
+
+/// Read the file or download the contract. An existing file always wins, so a
+/// file that happens to be named like an address still opens.
+pub fn load(
+    input: &Path,
+    network: Option<Network>,
+    rpc_url: Option<&str>,
+) -> Result<Contract, String> {
+    let address = input
+        .to_str()
+        .and_then(|s| s.parse::<ScAddress>().ok())
+        .filter(|a| matches!(a, ScAddress::Contract(_)));
+    if let Some(address) = address.filter(|_| !input.exists()) {
+        let (url, network) = match (rpc_url, network) {
+            (Some(url), network) => (url, network.map_or("custom RPC", Network::name)),
+            (None, Some(network)) => (network.rpc_url(), network.name()),
+            (None, None) => {
+                return Err(format!(
+                    "{} is a contract address: name its network, mainnet or testnet (--network)",
+                    input.display()
+                ));
+            }
+        };
+        eprintln!("Downloading {} from {network}...", input.display());
+        let wasm = download(address, url)?;
+        return Ok(Contract {
+            name: format!("{} ({network})", input.display()),
+            rust_file: format!("{}.rs", input.display()),
+            wasm,
+        });
+    }
+    let wasm =
+        std::fs::read(input).map_err(|e| format!("Error reading {}: {e}", input.display()))?;
+    Ok(Contract {
+        name: input.display().to_string(),
+        rust_file: format!(
+            "{}.rs",
+            input.file_stem().unwrap_or_default().to_string_lossy()
+        ),
+        wasm,
+    })
 }
 
 fn download(contract: ScAddress, url: &str) -> Result<Vec<u8>, String> {

@@ -3,13 +3,14 @@
 
 mod app;
 mod command;
-mod link;
-mod rust_doc;
+pub mod link;
+pub mod rust_doc;
 mod ui;
-mod wat_doc;
+pub mod wat_doc;
 
 use crate::input::Contract;
-use app::{App, Update};
+use app::App;
+pub use app::{Decompiled, Update};
 use link::Links;
 use ratatui::crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind,
@@ -42,8 +43,11 @@ pub fn run(contract: Contract) -> Result<(), String> {
     }));
     let _ = execute!(stdout(), EnableMouseCapture);
 
-    let result = decompile(contract.wasm, wat)
-        .and_then(|updates| event_loop(&mut terminal, &mut app, &updates));
+    let (send, updates) = channel();
+    let result = decompile(contract.wasm, wat, move |update| {
+        let _ = send.send(update);
+    })
+    .and_then(|()| event_loop(&mut terminal, &mut app, &updates));
 
     let _ = execute!(stdout(), DisableMouseCapture);
     ratatui::restore();
@@ -55,8 +59,11 @@ pub fn run(contract: Contract) -> Result<(), String> {
 
 /// Decompile in the background: a large contract can take minutes, and its
 /// bytecode and signatures can be read meanwhile.
-fn decompile(wasm: Vec<u8>, wat: Arc<WatDoc>) -> Result<Receiver<Update>, String> {
-    let (send, receive) = channel();
+pub fn decompile(
+    wasm: Vec<u8>,
+    wat: Arc<WatDoc>,
+    report: impl Fn(Update) + Send + 'static,
+) -> Result<(), String> {
     std::thread::Builder::new()
         .name("decompile".into())
         // The lifter recurses as deep as a contract's blocks nest.
@@ -65,24 +72,26 @@ fn decompile(wasm: Vec<u8>, wat: Arc<WatDoc>) -> Result<Receiver<Update>, String
             let mut options = soroban_ret::DecompileOptions::default();
             options.spec_only = true;
             if let Ok(result) = soroban_ret::decompile_with_options(&wasm, &options) {
-                let _ = send.send(Update::Signatures(RustDoc::new(result.source)));
+                report(Update::Signatures(RustDoc::new(result.source)));
             }
             options.spec_only = false;
-            let _ = send.send(match soroban_ret::decompile_with_options(&wasm, &options) {
+            report(match soroban_ret::decompile_with_options(&wasm, &options) {
                 Ok(result) => {
                     let rust = RustDoc::new(result.source);
                     let links = Links::new(&rust, &wat);
-                    Update::Done {
+                    Update::Done(Box::new(Decompiled {
                         rust,
                         links,
                         recovery: result.recovery,
-                    }
+                        sdk_version: result.sdk_version,
+                        interfaces: result.standard_interfaces,
+                    }))
                 }
                 Err(e) => Update::Failed(e.to_string()),
             });
         })
-        .map_err(|e| e.to_string())?;
-    Ok(receive)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 fn event_loop(

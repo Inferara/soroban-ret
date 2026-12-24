@@ -16,6 +16,12 @@ that could be in several places is marked as such. Every command also takes a
 contract address with `--network mainnet` or `--network testnet`; the download
 is checked against the hash the contract points to.
 
+### Added — an MCP server for coding agents
+
+`soroban-ret mcp` serves the explorer's view of a contract to Claude Code,
+Codex and other MCP clients: an overview, Rust and bytecode with the lines each
+was matched to, and the holes.
+
 ### Fixed — code the passes cut at a stray trap leaves a hole (issue #80)
 
 Stage 4r strips a function's trailing bare `panic!()`, the lift's artifact of

@@ -131,6 +131,28 @@ the marks as a reading aid, not as proof.
 Bodies are decompiled in the background. A large contract can take minutes, and
 its bytecode and signatures can be read meanwhile.
 
+### For coding agents (MCP)
+
+`soroban-ret mcp` gives Claude Code, Codex and other MCP clients the same view
+of a contract as the explorer. Add it once:
+
+```bash
+claude mcp add soroban-ret -- soroban-ret mcp
+codex mcp add soroban-ret -- soroban-ret mcp
+```
+
+| Tool | Returns |
+|---|---|
+| `contract_overview` | SDK version, standard interfaces, and each function's recovery status |
+| `read_rust` | Decompiled Rust with line numbers and the bytecode lines it was matched to |
+| `read_bytecode` | One function's bytecode, helpers included, and the Rust lines it was matched to |
+| `list_holes` | What could not be recovered, by function |
+
+Each takes the path of a `.wasm` file, or a contract address with its network.
+The server only reads. A call waits up to 20 seconds for a large contract, then
+says that it is still decompiling. The server runs the binary it was started
+with, so reconnect it after rebuilding `soroban-ret`.
+
 ## Library usage
 
 ```rust

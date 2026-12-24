@@ -1,5 +1,6 @@
 mod explore;
 mod input;
+mod mcp;
 
 use clap::{Parser, Subcommand};
 use input::InputArgs;
@@ -66,6 +67,8 @@ enum Command {
         #[command(flatten)]
         input: InputArgs,
     },
+    /// Serve contracts to a coding agent over the Model Context Protocol (stdio)
+    Mcp,
 }
 
 /// Render the per-contract recovery signals as a JSON document.
@@ -152,9 +155,15 @@ fn render_report(wasm: &[u8], result: &soroban_ret::DecompileResult) -> Option<S
 fn main() {
     let cli = Cli::parse();
 
-    if let Some(Command::Tui { input }) = &cli.command {
-        // No logger: its lines would be written over the screen.
-        if let Err(e) = input.load().and_then(explore::run) {
+    // No logger for these: its lines would be written over the screen, or fill
+    // the client's log.
+    let done = match &cli.command {
+        Some(Command::Tui { input }) => Some(input.load().and_then(explore::run)),
+        Some(Command::Mcp) => Some(mcp::run()),
+        None => None,
+    };
+    if let Some(result) = done {
+        if let Err(e) = result {
             eprintln!("{e}");
             std::process::exit(1);
         }
