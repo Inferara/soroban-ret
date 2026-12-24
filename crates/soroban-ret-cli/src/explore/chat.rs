@@ -1,7 +1,7 @@
 //! The conversation with an agent beside the code: what was said, and the
 //! question being typed.
 
-use super::agent::{self, Agent, Event, Running};
+use super::agent::{self, Agent, Event, Model, Running};
 use super::chat_ui::Transcript;
 use super::mention::Mention;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -21,8 +21,33 @@ pub enum Entry {
     #[serde(alias = "Tools")]
     Steps(Vec<Step>),
     Note(String),
-    /// Seconds that the answer before took.
-    Took(u64),
+    /// How the answer before came about.
+    Took(Took),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "SavedTook")]
+pub struct Took {
+    pub seconds: u64,
+    pub model: Option<Model>,
+}
+
+/// Conversations used to hold only the time.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SavedTook {
+    Seconds(u64),
+    Took { seconds: u64, model: Option<Model> },
+}
+
+impl From<SavedTook> for Took {
+    fn from(saved: SavedTook) -> Self {
+        let (seconds, model) = match saved {
+            SavedTook::Seconds(seconds) => (seconds, None),
+            SavedTook::Took { seconds, model } => (seconds, model),
+        };
+        Took { seconds, model }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +99,9 @@ impl From<SavedStep> for Step {
 pub struct Conversation {
     pub agent: Option<Agent>,
     pub session: Option<String>,
+    /// What gave the last answer, or gives the current one.
+    #[serde(default)]
+    pub model: Option<Model>,
     pub entries: Vec<Entry>,
 }
 
@@ -184,7 +212,21 @@ impl Chat {
                     let question = entries.len().saturating_sub(1);
                     entries.insert(question, Entry::Agent(agent));
                 }
+                if self.said.agent != Some(agent) {
+                    self.said.model = None;
+                }
                 self.said.agent = Some(agent);
+            }
+            Event::Model(mut model) => {
+                // Until the effort is known, it is most likely the same.
+                if let Some(last) = &self.said.model
+                    && model.effort.is_none()
+                    && self.running.is_some()
+                    && last.name == model.name
+                {
+                    model.effort = last.effort.clone();
+                }
+                self.said.model = Some(model);
             }
             Event::Session(session) => {
                 self.said.session = Some(session);
@@ -255,7 +297,10 @@ impl Chat {
                 if self.stopping {
                     entries.push(Entry::Note("Stopped".into()));
                 } else if took > 0 && matches!(entries.last(), Some(Entry::Answer(_))) {
-                    entries.push(Entry::Took(took));
+                    entries.push(Entry::Took(Took {
+                        seconds: took,
+                        model: self.said.model.clone(),
+                    }));
                 }
                 // The next question may have rested on this answer.
                 if (self.stopping || self.failed)
@@ -523,7 +568,8 @@ mod tests {
 
     #[test]
     fn older_conversations_still_open() {
-        let saved = r#"[{"Tools":["read_rust"]},{"Steps":[{"text":"Ran","state":"Failed"}]}]"#;
+        let saved =
+            r#"[{"Tools":["read_rust"]},{"Steps":[{"text":"Ran","state":"Failed"}]},{"Took":7}]"#;
         let entries: Vec<Entry> = serde_json::from_str(saved).unwrap();
         let step = |text: &str, state| Step {
             text: text.into(),
@@ -535,6 +581,10 @@ mod tests {
             [
                 Entry::Steps(vec![step("Read the Rust", StepState::Done)]),
                 Entry::Steps(vec![step("Ran", StepState::Failed)]),
+                Entry::Took(Took {
+                    seconds: 7,
+                    model: None,
+                }),
             ]
         );
     }

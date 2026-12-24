@@ -157,6 +157,10 @@ in it, and reads the rest with the tools of `soroban-ret mcp`. Press `Esc` to
 stop an answer, or to go back to the code. The conversation is kept with the
 contract, on your computer.
 
+The model and effort are the ones set in Claude Code or Codex. The chat's border
+shows them while an answer comes in, and each answer keeps them below it. Codex
+does not always say which effort it uses, and then only the model is shown.
+
 While the agent works, the chat lists what it reads. Lines and functions that an
 answer names are underlined: click one to see it in the code, or step through
 them from the keyboard.

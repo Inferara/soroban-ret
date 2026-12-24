@@ -6,11 +6,11 @@
 use crate::config::{PORTAL_KEY_VARIABLE, portal_key};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The name that the portal tells its users to add it under, so that a user who
 /// has does not get it twice.
@@ -23,12 +23,22 @@ pub enum Agent {
     Codex,
 }
 
+/// The model that answers, and how hard it is told to think. Both come from
+/// the user's own settings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Model {
+    pub name: String,
+    pub effort: Option<String>,
+}
+
 /// What the agent does while it works on a question.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     Started(Agent),
     /// The conversation's name, to go on with it later.
     Session(String),
+    /// What answers. It can come again once the effort is known.
+    Model(Model),
     /// A new piece of the answer begins.
     NewText,
     /// More of that piece.
@@ -249,6 +259,24 @@ impl Agent {
         Ok(None)
     }
 
+    /// The model that a line of the program's own record names.
+    fn model(self, line: &str) -> Option<Model> {
+        let line: Value = serde_json::from_str(line).ok()?;
+        let (from, name, effort) = match self {
+            Agent::Claude => ("assistant", &line["message"]["model"], &line["effort"]),
+            Agent::Codex => {
+                let turn = &line["payload"];
+                ("turn_context", &turn["model"], &turn["effort"])
+            }
+        };
+        // Claude Code gives its own messages, such as errors, a name in <>.
+        let name = name.as_str().filter(|name| !name.starts_with('<'))?;
+        (line["type"] == from && line["isSidechain"] != true).then(|| Model {
+            name: name.into(),
+            effort: effort.as_str().map(String::from),
+        })
+    }
+
     /// What a line of the program's output says. `texts` counts the pieces of
     /// the answer so far.
     fn read(self, line: &str, texts: &mut usize) -> Vec<Event> {
@@ -261,7 +289,16 @@ impl Agent {
             // What a helper agent says to the main one is not for the user.
             (Agent::Claude, _) if line["parent_tool_use_id"].is_string() => Vec::new(),
             (Agent::Claude, "system") => match line["subtype"].as_str() {
-                Some("init") => vec![Event::Session(text(&line["session_id"]))],
+                Some("init") => {
+                    let mut events = vec![Event::Session(text(&line["session_id"]))];
+                    if let Some(name) = line["model"].as_str() {
+                        events.push(Event::Model(Model {
+                            name: name.into(),
+                            effort: None,
+                        }));
+                    }
+                    events
+                }
                 Some("permission_denied") => vec![Event::Refused(tool(&text(&line["tool_name"])))],
                 _ => Vec::new(),
             },
@@ -350,6 +387,63 @@ impl Agent {
 /// A tool's name without its server's.
 fn tool(name: &str) -> String {
     name.rsplit("__").next().unwrap_or(name).to_string()
+}
+
+/// How often to look in it while an answer comes in.
+const LOOK_AGAIN: Duration = Duration::from_millis(300);
+
+/// The agent's own record of a conversation. What it prints leaves out the
+/// effort, and for Codex also the model.
+struct Record {
+    agent: Agent,
+    file: PathBuf,
+    /// Where the current answer starts in it.
+    start: u64,
+}
+
+impl Record {
+    fn find(agent: Agent, session: &str) -> Option<Self> {
+        let (variable, home, folder, depth) = match agent {
+            // By project.
+            Agent::Claude => ("CLAUDE_CONFIG_DIR", ".claude", "projects", 1),
+            // By year, month and day.
+            Agent::Codex => ("CODEX_HOME", ".codex", "sessions", 3),
+        };
+        let home = match std::env::var_os(variable) {
+            Some(home) => PathBuf::from(home),
+            None => dirs::home_dir()?.join(home),
+        };
+        let file = find_file(&home.join(folder), &format!("{session}.jsonl"), depth)?;
+        Some(Record {
+            agent,
+            file,
+            start: 0,
+        })
+    }
+
+    /// What the current answer comes from, as far as it is written down yet.
+    fn model(&self) -> Option<Model> {
+        let mut file = std::fs::File::open(&self.file).ok()?;
+        file.seek(SeekFrom::Start(self.start)).ok()?;
+        let mut text = Vec::new();
+        file.read_to_end(&mut text).ok()?;
+        let text = String::from_utf8_lossy(&text);
+        text.lines().rev().find_map(|line| self.agent.model(line))
+    }
+}
+
+/// Find a file by the end of its name, at most `depth` folders down.
+fn find_file(folder: &Path, end: &str, depth: usize) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(folder).ok()?.flatten();
+    let mut paths: Vec<PathBuf> = entries.map(|entry| entry.path()).collect();
+    // The latest day first.
+    paths.sort_by(|a, b| b.cmp(a));
+    let named = |path: &&PathBuf| path.to_string_lossy().ends_with(end);
+    if let Some(file) = paths.iter().find(named) {
+        return Some(file.clone());
+    }
+    let depth = depth.checked_sub(1)?;
+    paths.iter().find_map(|path| find_file(path, end, depth))
 }
 
 fn claude_step(block: &Value) -> Vec<Event> {
@@ -447,6 +541,11 @@ pub fn converse(turn: &Turn, running: &Running, report: impl Fn(Event)) {
 
 fn run_turn(turn: &Turn, running: &Running, report: &impl Fn(Event)) -> Result<(), String> {
     for agent in wanted(turn.agent) {
+        let session = turn.session.as_deref();
+        let mut record = session.and_then(|session| Record::find(agent, session));
+        if let Some(record) = &mut record {
+            record.start = std::fs::metadata(&record.file).map_or(0, |file| file.len());
+        }
         let arguments = agent.answer(turn.session.as_deref());
         let child = agent.start(&arguments, &turn.setup, |command| {
             command
@@ -470,11 +569,28 @@ fn run_turn(turn: &Turn, running: &Running, report: &impl Fn(Event)) -> Result<(
         // A program that ended early says why in its output.
         let _ = stdin.map(|mut s| s.write_all(turn.prompt.as_bytes()));
         let (mut texts, mut said) = (0, false);
+        let mut session = turn.session.clone();
+        let (mut model, mut settled) = (None, false);
+        let mut looked = Instant::now();
         let lines = stdout.map(|s| BufReader::new(s).lines());
         for line in lines.into_iter().flatten().map_while(Result::ok) {
             for event in agent.read(&line, &mut texts) {
                 said |= matches!(event, Event::Failed(_) | Event::Text(_));
+                if let Event::Session(name) = &event {
+                    session = Some(name.clone());
+                }
                 report(event);
+                // It is written down at some point after the agent has begun.
+                if !settled && looked.elapsed() >= LOOK_AGAIN {
+                    looked = Instant::now();
+                    record = record.or_else(|| Record::find(agent, session.as_deref()?));
+                    let found = record.as_ref().and_then(Record::model);
+                    settled = found.as_ref().is_some_and(|m| m.effort.is_some());
+                    if found != model {
+                        model = found;
+                        model.iter().cloned().map(Event::Model).for_each(report);
+                    }
+                }
             }
         }
         let child = (running.0.lock())
@@ -484,6 +600,12 @@ fn run_turn(turn: &Turn, running: &Running, report: &impl Fn(Event)) -> Result<(
             .map(|mut c| c.wait())
             .transpose()
             .map_err(|e| e.to_string())?;
+        // By now it is all written down, also for an answer without steps.
+        record = record.or_else(|| Record::find(agent, session.as_deref()?));
+        let last = record.as_ref().and_then(Record::model);
+        if last != model {
+            last.into_iter().map(Event::Model).for_each(report);
+        }
         if !said {
             let complaints = complaints.join().unwrap_or_default();
             return Err(match complaints.lines().next_back() {
@@ -563,6 +685,42 @@ mod tests {
     }
 
     #[test]
+    fn the_model_and_effort_are_read_from_the_agents_record() {
+        let folder = tempfile::tempdir().unwrap();
+        let day = folder.path().join("2026/12/24");
+        std::fs::create_dir_all(&day).unwrap();
+        let file = day.join("rollout-12-s1.jsonl");
+        let before = r#"{"type":"turn_context","payload":{"model":"old","effort":"low"}}"#;
+        std::fs::write(&file, format!("{before}\n")).unwrap();
+        assert_eq!(find_file(folder.path(), "s1.jsonl", 2), None);
+        let found = find_file(folder.path(), "s1.jsonl", 3).unwrap();
+        let record = Record {
+            agent: Agent::Codex,
+            file: found,
+            start: before.len() as u64 + 1,
+        };
+        // The answer before this one may have come from another model.
+        assert_eq!(record.model(), None);
+        let now = before.replace("old", "new").replace("low", "high");
+        std::fs::write(&file, format!("{before}\n{now}\n{{\"type\":")).unwrap();
+        let model = |name: &str, effort: Option<&str>| Model {
+            name: name.into(),
+            effort: effort.map(String::from),
+        };
+        assert_eq!(record.model(), Some(model("new", Some("high"))));
+
+        let line =
+            r#"{"type":"assistant","effort":"max","isSidechain":false,"message":{"model":"m"}}"#;
+        assert_eq!(Agent::Claude.model(line), Some(model("m", Some("max"))));
+        let plain = line.replace(r#""effort":"max","#, "");
+        assert_eq!(Agent::Claude.model(&plain), Some(model("m", None)));
+        let helper = line.replace("false", "true");
+        assert_eq!(Agent::Claude.model(&helper), None);
+        let own = line.replace(r#""m""#, r#""<synthetic>""#);
+        assert_eq!(Agent::Claude.model(&own), None);
+    }
+
+    #[test]
     fn unknown_tools_are_named_in_words() {
         let input = serde_json::json!({"limit": 3, "query": "auth"});
         assert_eq!(
@@ -579,7 +737,7 @@ mod tests {
             Agent::Claude,
             &[
                 "not JSON",
-                r#"{"type":"system","subtype":"init","session_id":"s1"}"#,
+                r#"{"type":"system","subtype":"init","session_id":"s1","model":"m-1"}"#,
                 r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"thinking"}}}"#,
                 r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","id":"t0","name":"ToolSearch","input":{}}}}"#,
                 r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","id":"t1","name":"mcp__soroban-ret__read_rust","input":{}}},"parent_tool_use_id":null}"#,
@@ -594,6 +752,10 @@ mod tests {
         );
         let expected = [
             Event::Session("s1".into()),
+            Event::Model(Model {
+                name: "m-1".into(),
+                effort: None,
+            }),
             Event::Thinking,
             begun("t1", "Read the Rust"),
             begun("t1", "Read the Rust of `pay`"),

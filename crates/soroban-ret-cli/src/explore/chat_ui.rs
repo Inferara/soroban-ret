@@ -1,6 +1,7 @@
 //! Draws the conversation with an agent.
 
-use super::chat::{Chat, Entry, Input, Step, StepState};
+use super::agent::Model;
+use super::chat::{Chat, Entry, Input, Step, StepState, Took};
 use super::markdown::{self, Row};
 use super::mention::Mention;
 use super::ui::spinner;
@@ -160,6 +161,29 @@ fn last_rows(chat: &Chat, about: &About, width: usize) -> Vec<Row> {
     rows
 }
 
+/// The model and its effort, for the pane's border: whole if it fits in
+/// `width`, or else the effort alone.
+pub fn model_line(model: &Model, width: usize) -> Option<Line<'static>> {
+    let mut effort = Vec::new();
+    if let Some(name) = &model.effort {
+        const LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+        if let Some(level) = LEVELS.iter().position(|level| level == name) {
+            let (on, off) = (level + 1, LEVELS.len() - level - 1);
+            effort.push(Span::from("▰".repeat(on)).cyan());
+            effort.push(Span::from("▱".repeat(off)).dim());
+            effort.push(Span::from(" "));
+        }
+        effort.push(Span::from(format!("{name} ")));
+    }
+    let name = Span::from(format!(" {} ", model.name));
+    let whole = Line::from_iter([name].into_iter().chain(effort.clone()));
+    effort.insert(0, Span::from(" "));
+    let short = Line::from(effort);
+    [whole, short]
+        .into_iter()
+        .find(|line| line.width() <= width && line.width() > 1)
+}
+
 fn opens(row: &Row, question: &str) -> bool {
     matches!(row.links.first(), Some((_, Mention::Question(q))) if q == question)
 }
@@ -300,9 +324,15 @@ fn lay_out_entry(entry: &Entry, look: Look, layout: markdown::Layout) -> Vec<Row
         Entry::Answer(text) => layout.markdown(text.trim()),
         Entry::Steps(steps) => lay_out_steps(steps, look, layout),
         Entry::Note(text) => layout.plain(text, Style::new().yellow()),
-        Entry::Took(seconds) => {
-            let took = format!("Answered in {}", duration(*seconds));
-            vec![Line::from(took).dim().into()]
+        Entry::Took(Took { seconds, model }) => {
+            let mut took = format!("Answered in {}", duration(*seconds));
+            if let Some(model) = model {
+                took += &format!(" by {}", model.name);
+                if let Some(effort) = &model.effort {
+                    took += &format!(", {effort} effort");
+                }
+            }
+            layout.plain(&took, Style::new().dim())
         }
     };
     if !rows.is_empty() {
@@ -357,6 +387,23 @@ mod tests {
         live: false,
         all_steps: false,
     };
+
+    #[test]
+    fn the_effort_is_a_bar_that_fits() {
+        let line = |effort: Option<&str>, width| {
+            let model = Model {
+                name: "opus".into(),
+                effort: effort.map(String::from),
+            };
+            model_line(&model, width).map(|line| line.to_string())
+        };
+        assert_eq!(line(Some("high"), 30).unwrap(), " opus ▰▰▰▱▱ high ");
+        assert_eq!(line(Some("high"), 14).unwrap(), " ▰▰▰▱▱ high ");
+        assert_eq!(line(Some("high"), 5), None);
+        assert_eq!(line(Some("odd"), 30).unwrap(), " opus odd ");
+        assert_eq!(line(None, 30).unwrap(), " opus ");
+        assert_eq!(line(None, 5), None);
+    }
 
     #[test]
     fn steps_are_folded_once_there_are_many() {
