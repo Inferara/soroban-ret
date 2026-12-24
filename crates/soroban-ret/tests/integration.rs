@@ -6140,12 +6140,7 @@ fn an_integer_flag_written_a_hole_is_tested_against_zero() {
         }
     }
     assert!(flags >= 3, "{src}");
-    // `set_record`'s flag is a select: `let var_N = if .. { todo!() } else { 1 };`.
-    assert_in_fn(
-        &src,
-        "pub fn set_record",
-        &["} else {\n                1\n            };", " != 0 {"],
-    );
+    assert_in_fn(&src, "pub fn set_record", &[" = 1;", " != 0 {"]);
 }
 
 /// A match on a lost value is a hole condition, not a compare of the hole
@@ -6913,4 +6908,40 @@ fn a_typed_read_divided_by_a_constant_is_the_quotient() {
         body.contains(".unwrap_or(0) / 5000) as u32) << 1) + 2 > 16 {"),
         "{body}"
     );
+}
+
+/// soroban-domains registers a domain under `RecordKeys::Record(hash)` and a
+/// subdomain under `SubRecord(hash)`, and reads the record an argument's key
+/// names under that key (issue #66). Every key read as `SubRecord`, the
+/// variant the walk reached last.
+#[test]
+fn a_two_variant_key_names_the_variant_its_selector_picks() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/soroban-domains-CATRNPHY.wasm"
+    ))
+    .expect("soroban-domains should decompile");
+    let of = |f: &str| {
+        let body = body_after(&src, f);
+        body[..body.find("\n    }\n").unwrap_or(body.len())].to_string()
+    };
+    let body = of("pub fn set_record(");
+    assert!(body.contains("RecordKeys::Record("), "{body}");
+    assert!(!body.contains("RecordKeys::SubRecord("), "{body}");
+    let body = of("pub fn set_sub(");
+    assert!(body.contains("RecordKeys::SubRecord("), "{body}");
+    // The variant is the argument's: no constant one.
+    let body = of("pub fn record(");
+    let first = body.find(".persistent()").map(|i| &body[i..i + 120]);
+    assert!(first.is_some_and(|r| !r.contains("RecordKeys::")), "{body}");
+    // `set_offer` reads the offer a flag picks, `1` or `0` by the path: no
+    // constant variant, no other read's binding for its fields, and no
+    // `transfer` on `CoreData`'s `min_duration`.
+    let body = of("pub fn set_offer(");
+    let read = body.find("InvalidOfferAmount").map(|i| &body[i..]);
+    assert!(
+        read.is_some_and(|r| !r.contains(".get::<_, Val>(&OffersDataKeys::")),
+        "{body}"
+    );
+    assert!(!body.contains("record.amount"), "{body}");
+    assert!(!body.contains("&min_duration"), "{body}");
 }

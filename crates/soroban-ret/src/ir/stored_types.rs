@@ -818,7 +818,8 @@ fn hole_in_stmts(
 /// `key: RecordKeys` union parameter, reflector `config.base_asset.get(0)`
 /// of an `Asset` field. The SDK decoded the parameter's vec encoding; the
 /// source matched on it. A parameter has no read to keep, so only the hole
-/// remains.
+/// remains. Nor has an element read of a read whose key is itself a hole
+/// (soroban-domains' record read under a key the argument names).
 pub fn hole_decode_fragments(
     stmts: Vec<SorobanStmt>,
     registry: &TypeRegistry,
@@ -874,6 +875,15 @@ pub fn hole_decode_fragments(
         }
         if method != "get" {
             return None;
+        }
+        // Off a read whose key is a hole nothing says what is stored, and
+        // the key is evaluated first: neither the read nor the element read
+        // on it happens.
+        if matches!(object.as_ref(),
+            SorobanExpr::StorageGet { key, .. } if key.is_never_rooted())
+        {
+            cov_mark::hit!(hole_keyed_decode_fragment_holed);
+            return Some(None);
         }
         let SorobanExpr::CastAs { value, target_type } = object.as_ref() else {
             return None;

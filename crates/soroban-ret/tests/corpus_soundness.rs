@@ -1111,7 +1111,11 @@ use std::process::Command;
 /// 67 (issue #66): a defaulting collection read that is only pushed holes,
 /// measured and stored back is a collection of `Val` (reflector's
 /// `expiration` list). Both reflector builds compile.
-const ERROR_CEILING: u32 = 67;
+///
+/// 66 (issue #66): soroban-domains compiles. Its last error, an offer read
+/// nothing could type, stood on a key of the wrong variant; with the keys
+/// right, the wrong values it covered are holes.
+const ERROR_CEILING: u32 = 66;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

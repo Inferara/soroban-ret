@@ -65,7 +65,7 @@ use stellar_xdr::ScSpecTypeDef;
 mod args;
 mod state;
 
-use args::{CALLEE_CONTRACT_ID, Generator, Preferred, remember, select_cases};
+use args::{CALLEE_CONTRACT_ID, Generator, Preferred, remember, select_cases, telling_numbers};
 use state::{Callee, EffectDifference, World};
 
 /// Maximum input vectors generated per function (caps cartesian blow-up).
@@ -587,8 +587,10 @@ fn register_original(
 /// is called on the ORIGINAL contract with its generated cases under mocked
 /// auth; a call that returns a value and changes the ledger builds the next
 /// state. Functions not used yet are preferred, then the call that changes
-/// the most entries, then spec order. The arguments of each chosen call are
-/// remembered so later calls can refer to what was stored.
+/// the most entries, then the one whose arguments hold the most numbers a
+/// computation shows on ([`telling_numbers`]), then spec order. The
+/// arguments of each chosen call are remembered so later calls can refer to
+/// what was stored.
 fn discover_states(
     base: World,
     reg: &soroban_ret::TypeRegistry,
@@ -601,9 +603,9 @@ fn discover_states(
     let mut used: Vec<String> = Vec::new();
     for _ in 0..MAX_STATES {
         let current = states.last().expect("at least the registered state");
-        // (function already used, entries changed) — smaller is better for
-        // the first, larger for the second.
-        let mut best: Option<(bool, usize, String, Vec<ScVal>, World)> = None;
+        // (function already used, entries changed, telling numbers) —
+        // smaller is better for the first, larger for the others.
+        let mut best: Option<(bool, usize, usize, String, Vec<ScVal>, World)> = None;
         for (name, spec_fn) in &reg.functions {
             if name.starts_with("__") {
                 continue;
@@ -623,18 +625,19 @@ fn discover_states(
                 if changed == 0 {
                     continue;
                 }
+                let telling = case.iter().map(telling_numbers).sum();
                 let better = match &best {
                     None => true,
-                    Some((b_reused, b_changed, ..)) => {
-                        (!reused && *b_reused) || (reused == *b_reused && changed > *b_changed)
+                    Some((b_reused, b_changed, b_telling, ..)) => {
+                        (!reused, changed, telling) > (!*b_reused, *b_changed, *b_telling)
                     }
                 };
                 if better {
-                    best = Some((reused, changed, name.clone(), case, after));
+                    best = Some((reused, changed, telling, name.clone(), case, after));
                 }
             }
         }
-        let Some((_, _, name, case, world)) = best else {
+        let Some((_, _, _, name, case, world)) = best else {
             break;
         };
         if let Some((_, spec_fn)) = reg.functions.iter().find(|(n, _)| **n == name) {

@@ -99,14 +99,20 @@ const DIVERGENCE_CEILING: usize = 0;
 /// is a ratchet like the global one: lower it as the divergences are fixed,
 /// and remove the entry at 0. A divergence in any other contract still fails.
 ///
-/// None at present. `xycloans-CBV4OSTR` was listed at 491 (issue #73: the
+/// `soroban-domains-CATRNPHY` at 180 (issue #66), all in code that read the
+/// same before it compiled: `set_record` (60) and `set_sub` (88) run their
+/// name check's failure after the loop that accepts the name, and lose it
+/// for a name over 15 bytes; `burn_offer` (32) unwraps an offer the contract
+/// first looks for, and traps where it returns `OfferDoesntExist`.
+///
+/// `xycloans-CBV4OSTR` was listed at 491 (issue #73: the
 /// change that made it compile exposed 378 cases that lost an `amount <= 0`
 /// or `balance < amount` guard, 88 that trapped where its `i128` getters
 /// read `0`, 16 `initialize` cases that returned where the original fails
 /// with `AlreadyInitialized`, and 5 `withdraw_matured` cases that trapped);
 /// it was removed at 0 once its decoded `i128` arguments, its defaulting
 /// getters and its table-returned errors were recovered.
-const KNOWN_DIVERGENT_CONTRACTS: &[(&str, usize)] = &[];
+const KNOWN_DIVERGENT_CONTRACTS: &[(&str, usize)] = &[("soroban-domains-CATRNPHY", 180)];
 
 /// Corpus contracts whose output recompiles today and must be executed when
 /// selected. A corpus contract that stops recompiling goes to the
@@ -131,13 +137,17 @@ const MUST_EXECUTE_CONTRACTS: &[&str] = &[
     "lightecho-CDOR3QD2",
     "comet-blnd-usdc-amm-CAS3FL6T",
     "soroswap-CAG5LRYQ",
+    "reflector-CAFJZQWS",
+    "reflector-CALI2BYU",
 ];
 
 /// Minimum functions differentially executed. Guards against silent coverage
 /// collapse (a change that stops recompilation or signature recovery).
 /// Measured 147 of the 149 functions in the contracts that recompile (the
 /// two others are `__constructor` and `__check_auth`); floored with headroom.
-const EXECUTED_FN_FLOOR: usize = 140;
+///
+/// 397, as measured, once the corpus contracts that compile were counted.
+const EXECUTED_FN_FLOOR: usize = 397;
 
 /// Maximum cases that may reach a `todo!()` hole. A case that reaches a hole
 /// is not compared, so without this limit a change that turns working bodies
@@ -276,7 +286,19 @@ const EXECUTED_FN_FLOOR: usize = 140;
 /// 8385, down from 8429: reflector's `history_retention_period`,
 /// `last_timestamp` and `resolution` return their stored value divided by
 /// 1000 (issue #66).
-const HOLE_CASE_CEILING: usize = 8385;
+///
+/// 8731, up from 8385: between two calls that change as many entries, state
+/// discovery takes the one that stores numbers a computation shows on, not
+/// the first, which stores zeros (issue #66). The output is unchanged; seven
+/// contracts are compared in other states, with 492 more cases in them and 47
+/// more matched on a value.
+///
+/// 10583 with soroban-domains, up from 8731: it compiles and is executed for
+/// the first time (15 functions, 2352 cases; its divergences are counted at
+/// [`KNOWN_DIVERGENT_CONTRACTS`]). 1852 of its cases reach a hole, in 13
+/// functions: all but `burn_offer` and `parse_domain`. The other contracts'
+/// count is unchanged at 8731.
+const HOLE_CASE_CEILING: usize = 10583;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -339,7 +361,13 @@ const HOLE_CASE_CEILING: usize = 8385;
 /// each listed at [`HOLE_CASE_CEILING`].
 ///
 /// 127: those three getters, in each of reflector's two builds.
-const HOLE_FN_CEILING: usize = 127;
+///
+/// 130: with those states, fxdao-llp's `deposit`, `migrate_deposits` and
+/// `toggle_pool` reach a hole on some case.
+///
+/// 143 with soroban-domains, up from 130: its thirteen functions listed at
+/// [`HOLE_CASE_CEILING`].
+const HOLE_FN_CEILING: usize = 143;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against
@@ -347,14 +375,18 @@ const HOLE_FN_CEILING: usize = 127;
 /// "matches". 129 of 147 at campaign stage 1c (118 of 146 at stage 1b, before
 /// functions ran against built state and reachable callees). 127 at stage
 /// 1d: the two `transfer` functions above now stop at a hole.
-const VALUE_FN_FLOOR: usize = 127;
+///
+/// 201, as measured with the corpus contracts that compile.
+const VALUE_FN_FLOOR: usize = 201;
 
 /// Minimum functions that match on a returned value in a BUILT state (not
 /// the freshly registered one). Guards the state machinery itself: if state
 /// discovery or the code swap stops working, every such case silently falls
 /// back to comparing "not initialised". Measured 15 (digicus 10,
 /// `test_contract_data` 3, unknown-oracle 1, `test_errors` 1).
-const STATEFUL_VALUE_FN_FLOOR: usize = 15;
+///
+/// 70, as measured with the corpus contracts that compile.
+const STATEFUL_VALUE_FN_FLOOR: usize = 70;
 
 /// Minimum functions with a matched case whose compared effects contained
 /// the named effect (campaign stage 1d). "Effects are compared" is only a
@@ -364,16 +396,13 @@ const STATEFUL_VALUE_FN_FLOOR: usize = 15;
 /// Measured: writes 9 (digicus 6, `test_contract_data` 2, `test_errors` 1),
 /// authorizations 8 (digicus 6, `test_auth` 2).
 ///
-/// Events and lifetime-only changes are at 0, and that is a real gap, not a
-/// formality: the only functions in recompilable contracts that publish an
-/// event and return are the two `transfer`s, which now stop at a hole (the
-/// comparison did run on them: it is what found the wrong muxed id), and
-/// every function that extends a lifetime is either a hole or also writes.
-/// Raise these as soon as a publishing function compares again.
-const EVENT_FN_FLOOR: usize = 0;
-const WRITE_FN_FLOOR: usize = 9;
-const LIFETIME_FN_FLOOR: usize = 0;
-const AUTH_FN_FLOOR: usize = 8;
+/// As measured with the corpus contracts that compile: events 4, writes 29,
+/// lifetime-only changes 2, authorizations 17. Events and lifetimes had no
+/// floor while no recompilable contract compared one.
+const EVENT_FN_FLOOR: usize = 4;
+const WRITE_FN_FLOOR: usize = 29;
+const LIFETIME_FN_FLOOR: usize = 2;
+const AUTH_FN_FLOOR: usize = 17;
 
 /// Contracts whose cross-contract calls expect a specific callee. The harness
 /// registers it behind the first `Address` candidate; every other contract
