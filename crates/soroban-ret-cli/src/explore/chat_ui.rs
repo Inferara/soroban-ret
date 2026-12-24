@@ -183,19 +183,25 @@ pub fn status_line(chat: &Chat, width: usize) -> Option<Line<'static>> {
                 .unwrap_or_default(),
         );
     }
-    let all: &[&[&Vec<Span>]] = &[
-        &[&account, &name, &effort],
-        &[&account, &effort],
-        &[&account],
-        &[&effort],
+    // The effort belongs to the model before it.
+    let model: Vec<Span> = match (name.is_empty(), effort.is_empty()) {
+        (false, false) => name
+            .into_iter()
+            .chain([" ".into()])
+            .chain(effort.clone())
+            .collect(),
+        _ => name.into_iter().chain(effort.clone()).collect(),
+    };
+    let choices = [
+        [&account[..], &model[..]],
+        [&account[..], &effort[..]],
+        [&account[..], &[]],
+        [&[], &effort[..]],
     ];
-    all.iter().find_map(|parts| {
-        let parts = parts.iter().filter(|part| !part.is_empty());
+    choices.into_iter().find_map(|parts| {
         let mut line = Line::default();
-        for (i, part) in parts.enumerate() {
-            // The effort belongs to the model before it.
-            let apart = i > 0 && !std::ptr::eq(**part, &effort);
-            line.push_span(if apart { " · " } else { " " });
+        for part in parts.into_iter().filter(|part| !part.is_empty()) {
+            line.push_span(if line.spans.is_empty() { " " } else { " · " });
             line.spans.extend(part.iter().cloned());
         }
         line.push_span(" ");
@@ -450,7 +456,7 @@ mod tests {
         let all = line(key, Some("high"), 40).unwrap();
         assert_eq!(all, " API key · opus ▰▰▰▱▱ high ");
         let some = line(key, Some("high"), 23).unwrap();
-        assert_eq!(some, " API key ▰▰▰▱▱ high ");
+        assert_eq!(some, " API key · ▰▰▰▱▱ high ");
         assert_eq!(line(key, Some("high"), 9).unwrap(), " API key ");
         assert_eq!(line(key, Some("high"), 5), None);
         assert_eq!(line(None, Some("odd"), 30).unwrap(), " opus odd ");
