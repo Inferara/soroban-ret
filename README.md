@@ -128,6 +128,9 @@ events, errors). `●` marks a call with only one possible place, `○` one of
 several. A line with no host call has no match, and the explorer says so. Treat
 the marks as a reading aid, not as proof.
 
+When you quit, the explorer remembers which panes are shown, whether lines wrap,
+and where you were in each contract, and opens the same way next time.
+
 Bodies are decompiled in the background. A large contract can take minutes, and
 its bytecode and signatures can be read meanwhile.
 

@@ -4,6 +4,7 @@ use super::agent::{self, Agent};
 use super::command::{self, Command};
 use super::link::{Links, Target};
 use super::rust_doc::RustDoc;
+use super::view::{Place, Spot};
 use super::wat_doc::WatDoc;
 use crate::{docs, portal};
 use ratatui::crossterm::event::{
@@ -53,7 +54,7 @@ pub struct PortalRequest {
     pub question: PortalQuestion,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Focus {
     Functions,
     Rust,
@@ -197,7 +198,13 @@ pub struct App {
     lookups: usize,
     /// The findings to go back to from one of them.
     findings: Option<Popup>,
+    /// Where the user was last time, and the position it gave. It is applied
+    /// again when the Rust arrives, unless the user has moved on by then.
+    resuming: Option<(Place, Position)>,
 }
+
+/// The focused pane and every pane's cursor.
+type Position = (Focus, [usize; 3]);
 
 impl App {
     pub fn new(name: String, rust_file: String, wat_doc: Arc<WatDoc>) -> Self {
@@ -242,6 +249,7 @@ impl App {
             waiting: None,
             lookups: 0,
             findings: None,
+            resuming: None,
         };
         app.show_function();
         app
@@ -256,6 +264,59 @@ impl App {
         self.is_loading() || self.waiting.is_some()
     }
 
+    fn position(&self) -> Position {
+        let cursors = [&self.functions, &self.rust, &self.wat].map(|pane| pane.cursor);
+        (self.focus, cursors)
+    }
+
+    /// Where the user is, to return to next time.
+    pub fn place(&self) -> Place {
+        if let Some((place, position)) = &self.resuming
+            && *position == self.position()
+        {
+            return place.clone();
+        }
+        let spot = |pane: &Pane, start: usize| Spot {
+            line: pane.cursor - start,
+            above: pane.cursor.saturating_sub(pane.top),
+            left: pane.left,
+        };
+        let function = self.rust_doc.function_at(self.rust.cursor);
+        let selected = self.items.get(self.functions.cursor);
+        Place {
+            focus: self.focus,
+            function: selected.map_or(String::new(), |i| i.name.clone()),
+            rust_function: function.map(|f| f.name.clone()),
+            rust: spot(&self.rust, function.map_or(0, |f| f.lines.start)),
+            wat: spot(&self.wat, 0),
+        }
+    }
+
+    pub fn resume(&mut self, place: Place) {
+        self.focus = place.focus;
+        if !self.is_shown(self.focus) {
+            self.cycle_focus(1);
+        }
+        self.select(&place.function);
+        // Scrolled to the cursor once the height of the list is known.
+        self.functions.top = 0;
+        let put = |pane: &mut Pane, spot: &Spot, lines: Range<usize>| {
+            let last = lines.end.saturating_sub(1);
+            pane.cursor = lines.start.saturating_add(spot.line).min(last);
+            pane.top = pane.cursor.saturating_sub(spot.above);
+            pane.left = spot.left;
+        };
+        let rust = match &place.rust_function {
+            Some(name) => self.rust_lines(name),
+            None => Some(0..self.rust_doc.lines.len()),
+        };
+        if let Some(lines) = rust {
+            put(&mut self.rust, &place.rust, lines);
+        }
+        put(&mut self.wat, &place.wat, 0..self.wat_doc.lines.len());
+        self.resuming = self.is_loading().then(|| (place, self.position()));
+    }
+
     pub fn update(&mut self, update: Update) {
         let update = match update {
             Update::Portal { number, answer } => {
@@ -268,6 +329,8 @@ impl App {
             }
             update => update,
         };
+        let resuming = self.resuming.take();
+        let resuming = resuming.filter(|(_, position)| *position == self.position());
         // Bodies move every line, so go back to the function being read rather
         // than to the line number.
         let reading = self
@@ -314,6 +377,9 @@ impl App {
         let last = self.rust_doc.lines.len().saturating_sub(1);
         self.rust.cursor = self.rust.cursor.min(last);
         self.rust.keep_cursor_visible();
+        if let Some((place, _)) = resuming {
+            self.resume(place);
+        }
     }
 
     fn rust_lines(&self, function: &str) -> Option<Range<usize>> {
@@ -1317,6 +1383,42 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(140, 6)).unwrap();
         press(&mut app, &mut terminal, "j");
         assert!(app.functions.rows.contains(&1));
+    }
+
+    #[test]
+    fn the_place_is_kept_for_the_next_time() {
+        let done = |app: &App| {
+            let rust = RustDoc::new(app.rust_doc.text.clone());
+            Update::Done(Box::new(Decompiled {
+                links: Links::new(&rust, &app.wat_doc),
+                rust,
+                recovery: None,
+                sdk_version: None,
+                interfaces: Vec::new(),
+            }))
+        };
+        let (mut before, mut terminal) = explore("test_auth");
+        press(&mut before, &mut terminal, "j\njj");
+        let place = before.place();
+        assert_eq!(place.rust_function.as_deref(), Some("fn2"));
+
+        let open = || App::new("x".into(), "x.rs".into(), before.wat_doc.clone());
+        let mut app = open();
+        app.resume(place.clone());
+        press(&mut app, &mut terminal, "");
+        // Closed again before the Rust arrived, the place is still the same.
+        assert_eq!(app.place(), place);
+        app.update(done(&before));
+        assert_eq!(app.position(), before.position());
+        assert_eq!(app.place(), place);
+
+        // Whoever has moved on while it was decompiling is left alone.
+        let mut app = open();
+        app.resume(place);
+        press(&mut app, &mut terminal, "\tG");
+        let position = app.position();
+        app.update(done(&before));
+        assert_eq!((app.focus, app.wat.cursor), (position.0, position.1[2]));
     }
 
     #[test]

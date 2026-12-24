@@ -12,9 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `soroban-ret tui` shows the decompiled Rust and the bytecode side by side, each
 following the other, with per-function recovery status, search and a jump to
 the next hole. The two are matched by the order of their host calls, and a call
-that could be in several places is marked as such. Every command also takes a
-contract address with `--network mainnet` or `--network testnet`; the download
-is checked against the hash the contract points to.
+that could be in several places is marked as such. Quitting keeps the view:
+the explorer opens again with the same panes, at the same place in the
+contract. Every command also takes a contract address with `--network mainnet`
+or `--network testnet`; the download is checked against the hash the contract
+points to.
 
 ### Added — an MCP server for coding agents
 

@@ -7,6 +7,7 @@ mod command;
 pub mod link;
 pub mod rust_doc;
 mod ui;
+mod view;
 pub mod wat_doc;
 
 use crate::config::portal_key;
@@ -26,6 +27,7 @@ use std::io::{IsTerminal, stdout};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
+use view::View;
 use wat_doc::WatDoc;
 
 pub fn run(contract: Contract) -> Result<(), String> {
@@ -34,9 +36,20 @@ pub fn run(contract: Contract) -> Result<(), String> {
     }
     let wat = Arc::new(WatDoc::new(&contract.wasm)?);
     let mut app = App::new(contract.name, contract.rust_file, wat.clone());
+    let hash: String = (Sha256::digest(&contract.wasm).iter())
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let view_file = view::file();
+    if let Some(file) = &view_file {
+        let view = View::load(file);
+        (app.wrap, app.shown) = (view.wrap, view.shown);
+        if let Some(place) = view.place(&hash) {
+            app.resume(place.clone());
+        }
+    }
     app.reference = match contract.reference {
         Some(reference) => reference,
-        None => keep_copy(&contract.wasm)?,
+        None => keep_copy(&contract.wasm, &hash)?,
     };
 
     let mut terminal = ratatui::try_init().map_err(|e| e.to_string())?;
@@ -64,15 +77,22 @@ pub fn run(contract: Contract) -> Result<(), String> {
     if let Some(path) = &app.saved {
         println!("Saved the Rust to {path}");
     }
-    result
+    result?;
+    if let Some(file) = view_file {
+        // Read again: another explorer may have closed since.
+        let mut view = View::load(&file);
+        (view.wrap, view.shown) = (app.wrap, app.shown);
+        view.set_place(hash, app.place());
+        if let Err(error) = view.save(&file) {
+            eprintln!("Could not save the view to {}: {error}", file.display());
+        }
+    }
+    Ok(())
 }
 
 /// Save a contract that an agent's tools could not download by themselves.
-fn keep_copy(wasm: &[u8]) -> Result<String, String> {
-    let hash: String = (Sha256::digest(wasm).iter().take(8))
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    let path = std::env::temp_dir().join(format!("soroban-ret-{hash}.wasm"));
+fn keep_copy(wasm: &[u8], hash: &str) -> Result<String, String> {
+    let path = std::env::temp_dir().join(format!("soroban-ret-{}.wasm", &hash[..16]));
     std::fs::write(&path, wasm).map_err(|e| format!("saving {}: {e}", path.display()))?;
     Ok(file_reference(&path))
 }
