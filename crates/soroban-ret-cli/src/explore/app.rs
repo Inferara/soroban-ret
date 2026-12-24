@@ -541,7 +541,7 @@ impl App {
                 self.rust.show(line);
                 self.follow();
             }
-            None => self.message = Some("This contract has no unresolved holes".into()),
+            None => self.message = Some("Nothing is missing: this contract has no todo!()".into()),
         }
     }
 
@@ -1080,17 +1080,17 @@ mod tests {
     fn escape_leaves_a_search_being_typed_and_clears_a_finished_one() {
         let (mut app, mut terminal) = explore("test_auth");
         let screen = press(&mut app, &mut terminal, "\n/auth");
-        assert!(screen.contains("Esc cancel"), "{screen}");
+        assert!(screen.contains("Esc  cancel"), "{screen}");
         let at = app.rust.cursor;
         press(&mut app, &mut terminal, "\x1b");
         assert!(!app.search.typing && app.search.query.is_empty());
         assert_eq!(app.rust.cursor, at);
 
         let screen = press(&mut app, &mut terminal, "/auth\n");
-        assert!(screen.contains("Esc clear"), "{screen}");
+        assert!(screen.contains("Esc  end search"), "{screen}");
         let at = app.rust.cursor;
         let screen = press(&mut app, &mut terminal, "\x1bn");
-        assert!(!screen.contains("Esc clear"), "{screen}");
+        assert!(!screen.contains("Esc  end search"), "{screen}");
         assert_eq!(app.rust.cursor, at);
 
         // Ctrl+C leaves the search, not the explorer.
@@ -1221,6 +1221,23 @@ mod tests {
         assert!(screen.contains("Findings for \"auth\""), "{screen}");
         press(&mut app, &mut terminal, "\x1b");
         assert!(app.popup.is_none());
+    }
+
+    #[test]
+    fn key_hints_follow_the_pane_and_fit_the_width() {
+        let (mut app, _) = explore("test_auth");
+        let hints = |app: &mut App, width| {
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            let screen = press(app, &mut terminal, "");
+            screen.lines().last().unwrap().to_string()
+        };
+        assert!(hints(&mut app, 80).contains(" Enter  open function"));
+        app.go_to(Focus::Rust);
+        for width in [60, 80, 200] {
+            let line = hints(&mut app, width);
+            assert!(line.contains(" Enter  go to bytecode"), "{line}");
+            assert!(line.contains(" ?  all keys   q  quit"), "{line}");
+        }
     }
 
     #[test]

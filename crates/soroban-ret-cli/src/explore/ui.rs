@@ -19,9 +19,11 @@ pub const HELP: &str = " Tab, Shift+Tab    next or previous pane
  ← →  or  h l      scroll sideways when lines are cut off
  PgUp PgDn         move a page (Ctrl+U Ctrl+D: half)
  g  G              first or last line
- Enter             open function, or cross to the matching line
+ Enter             open the function, or go to the matching line
+                   on the other side
  m                 next possible match
- ]  [              next or previous unresolved hole
+ ]  [              next or previous hole: a todo!() left where code
+                   could not be recovered
  K                 explain the host function on this line
  a                 ask Claude Code or Codex about this function
  p                 search findings on the Security Portal
@@ -95,33 +97,70 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         app.message.clone().unwrap_or_else(|| app.describe())
     };
     frame.render_widget(Line::from(format!(" {text}")), status);
-    frame.render_widget(
-        Line::from(if app.search.typing {
-            " Enter find  Esc cancel".to_string()
-        } else if let Some(line) = &app.prompt.line {
-            let hint = if line.starts_with("ask ") {
-                "Leave the question empty for a general explanation".into()
-            } else if line.starts_with("portal ") {
-                "Words to look for in audit findings".into()
-            } else {
-                app.candidates(line).join("  ")
-            };
-            format!(" Tab complete  Enter run  Esc cancel   {hint}")
-        } else if !app.search.query.is_empty() {
-            format!(
-                " Search \"{}\"  n next  N previous  Esc clear",
-                app.search.query
-            )
-        } else {
-            " Tab pane  1 2 3 hide  w wrap  Enter jump  ] hole  / search  K explain  a ask AI  p portal  ? help  q quit"
-                .to_string()
-        })
-        .dim(),
-        keys,
-    );
+    frame.render_widget(key_hints(app, keys.width), keys);
     if let Some(popup) = &mut app.popup {
         draw_popup(frame, popup);
     }
+}
+
+/// The keys that matter now, as many as fit.
+fn key_hints(app: &App, width: u16) -> Line<'static> {
+    let mut hints: Vec<(&str, &str)> = Vec::new();
+    let mut last: Vec<(&str, &str)> = Vec::new();
+    let mut note = String::new();
+    if app.search.typing {
+        hints.extend([("Enter", "find"), ("Esc", "cancel")]);
+    } else if let Some(line) = &app.prompt.line {
+        hints.extend([("Tab", "complete"), ("Enter", "run"), ("Esc", "cancel")]);
+        note = if line.starts_with("ask ") {
+            "Leave the question empty for a general explanation".into()
+        } else if line.starts_with("portal ") {
+            "Words to look for in audit findings".into()
+        } else {
+            app.candidates(line).join("  ")
+        };
+    } else if !app.search.query.is_empty() {
+        hints.extend([
+            ("n", "next result"),
+            ("N", "previous result"),
+            ("Esc", "end search"),
+        ]);
+    } else {
+        hints.push(match app.focus {
+            Focus::Functions => ("Enter", "open function"),
+            Focus::Rust => ("Enter", "go to bytecode"),
+            Focus::Wat => ("Enter", "go to Rust"),
+        });
+        hints.extend([("Tab", "next pane"), ("/", "search")]);
+        if app.focus != Focus::Functions {
+            hints.push(("K", "explain call"));
+        }
+        hints.push(("a", "ask AI"));
+        if !app.is_loading() && !app.rust_doc.holes.is_empty() {
+            hints.push(("]", "next todo!()"));
+        }
+        hints.extend([
+            ("p", "audit findings"),
+            ("w", "wrap lines"),
+            ("1 2 3", "hide panes"),
+        ]);
+        last.extend([("?", "all keys"), ("q", "quit")]);
+    }
+
+    let length = |(key, label): &(&str, &str)| key.len() + label.len() + 5;
+    let mut room = usize::from(width).saturating_sub(last.iter().map(length).sum());
+    let fitting = hints.into_iter().take_while(|hint| {
+        let fits = length(hint) <= room;
+        room = room.saturating_sub(length(hint));
+        fits
+    });
+    let mut spans = Vec::new();
+    for (key, label) in fitting.chain(last) {
+        spans.push(Span::from(format!(" {key} ")).reversed());
+        spans.push(Span::from(format!(" {label}  ")).dim());
+    }
+    spans.push(Span::from(note).dim());
+    Line::from(spans)
 }
 
 fn draw_title(frame: &mut Frame, app: &App, area: Rect) {
