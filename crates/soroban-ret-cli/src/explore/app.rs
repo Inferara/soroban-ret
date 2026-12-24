@@ -1302,6 +1302,24 @@ mod tests {
     }
 
     #[test]
+    fn long_function_names_wrap() {
+        let (mut app, _) = explore("test_auth");
+        app.items[0].name = "withdraw_liquidity_and_claim_every_pending_reward".into();
+        let mut terminal = Terminal::new(TestBackend::new(140, 8)).unwrap();
+        let screen = press(&mut app, &mut terminal, "");
+        assert!(
+            screen.contains("✓ withdraw_liquidity_and_claim_every_"),
+            "{screen}"
+        );
+        assert!(screen.contains("    pending_reward "), "{screen}");
+        assert_eq!(app.functions.rows, [0, 0, 1]);
+        // The cursor's line is shown even where the rows run out.
+        let mut terminal = Terminal::new(TestBackend::new(140, 6)).unwrap();
+        press(&mut app, &mut terminal, "j");
+        assert!(app.functions.rows.contains(&1));
+    }
+
+    #[test]
     fn panes_hide_and_come_back() {
         let (mut app, mut terminal) = explore("test_auth");
         let screen = press(&mut app, &mut terminal, "13");

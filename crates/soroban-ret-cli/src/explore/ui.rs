@@ -230,41 +230,68 @@ fn status_mark(status: FnStatus) -> (&'static str, Color) {
 }
 
 fn draw_functions(frame: &mut Frame, app: &mut App) {
-    app.functions.rows = visible(&app.functions, app.items.len()).collect();
     let pane = &app.functions;
-    let room = usize::from(pane.area.width).saturating_sub(3);
-    let lines: Vec<Line> = visible(pane, app.items.len())
-        .map(|i| {
-            let item = &app.items[i];
-            let (mark, color) = match &item.recovery {
-                Some(r) => status_mark(r.status),
-                None => ("·", Color::Reset),
-            };
-            let line = Line::from(vec![
-                Span::from(format!(" {mark} ")).fg(color),
-                Span::from(shorten(&item.name, room)),
-            ]);
-            if i == pane.cursor {
-                line.style(cursor_style(app.focus == Focus::Functions))
+    let height = usize::from(pane.area.height);
+    // The mark and the spaces around it come before the name.
+    let width = usize::from(pane.area.width).saturating_sub(3);
+    let layout = |n: usize| wrap(&app.items[n].name, width, height.max(1), &['_']);
+    let top = first_line(pane, height, |n| layout(n).rows.len());
+
+    let mut lines: Vec<Line> = Vec::with_capacity(height);
+    let mut drawn = Vec::with_capacity(height);
+    for n in top..app.items.len() {
+        if lines.len() >= height {
+            break;
+        }
+        let item = &app.items[n];
+        let (mark, color) = match &item.recovery {
+            Some(r) => status_mark(r.status),
+            None => ("·", Color::Reset),
+        };
+        let name = [Span::from(item.name.as_str())];
+        let wrapped = layout(n);
+        let last = wrapped.rows.len() - 1;
+        for (i, row) in wrapped.rows.into_iter().enumerate() {
+            let mut spans = vec![if i == 0 {
+                Span::from(format!(" {mark} ")).fg(color)
             } else {
-                line
+                Span::from(" ".repeat(3 + wrapped.indent))
+            }];
+            slice(&name, row, &mut spans);
+            if wrapped.cut && i == last {
+                spans.push(Span::from("…"));
             }
-        })
-        .collect();
-    frame.render_widget(Paragraph::new(lines), pane.area);
-}
-
-/// A name that fits in `room` columns, with a sign if its end is missing.
-fn shorten(name: &str, room: usize) -> String {
-    if name.chars().count() <= room {
-        return name.to_string();
+            lines.push(Line::from(spans).style(if n == pane.cursor {
+                cursor_style(app.focus == Focus::Functions)
+            } else {
+                Style::new()
+            }));
+            drawn.push(n);
+        }
     }
-    let kept: String = name.chars().take(room.saturating_sub(1)).collect();
-    kept + "…"
+    lines.truncate(height);
+    drawn.truncate(height);
+    frame.render_widget(Paragraph::new(lines), pane.area);
+    app.functions.top = top;
+    app.functions.rows = drawn;
 }
 
-fn visible(pane: &Pane, len: usize) -> std::ops::Range<usize> {
-    pane.top.min(len)..(pane.top + usize::from(pane.area.height)).min(len)
+/// The line to start drawing at so that the cursor's line fits. Lines take
+/// different numbers of rows, so this goes up from the cursor.
+fn first_line(pane: &Pane, height: usize, rows_of: impl Fn(usize) -> usize) -> usize {
+    let mut first = pane.cursor;
+    if first <= pane.top {
+        return first;
+    }
+    let mut rows = rows_of(first);
+    while first > pane.top {
+        rows += rows_of(first - 1);
+        if rows > height {
+            break;
+        }
+        first -= 1;
+    }
+    first
 }
 
 fn cursor_style(focused: bool) -> Style {
@@ -292,7 +319,7 @@ fn draw_code(frame: &mut Frame, app: &mut App, side: Focus) {
             _ => app.rust_doc.line(n),
         };
         if app.wrap {
-            wrap(text, width, (height / 2).max(1))
+            wrap(text, width, (height / 2).max(1), CODE_BREAKS)
         } else {
             Wrapped {
                 indent: 0,
@@ -302,21 +329,7 @@ fn draw_code(frame: &mut Frame, app: &mut App, side: Focus) {
         }
     };
 
-    // Lines take different numbers of rows, so what fits above the cursor is
-    // found by going up from it.
-    let mut top = pane.top.min(pane.cursor);
-    if len > 0 {
-        let mut rows = layout(pane.cursor).rows.len();
-        let mut first = pane.cursor;
-        while first > top {
-            rows += layout(first - 1).rows.len();
-            if rows > height {
-                break;
-            }
-            first -= 1;
-        }
-        top = first;
-    }
+    let top = first_line(pane, height, |n| layout(n).rows.len());
 
     let mut lines: Vec<Line> = Vec::with_capacity(height);
     let mut drawn = Vec::with_capacity(height);
@@ -390,10 +403,13 @@ struct Wrapped {
     cut: bool,
 }
 
-/// Break `text` into rows of `width` columns, after a space or an opening or
-/// separating mark where there is one. Embedded data can be thousands of
+/// Where a line of code is best broken: after one of these.
+const CODE_BREAKS: &[char] = &[' ', ',', '(', '[', '{', ';'];
+
+/// Break `text` into rows of `width` columns, after one of `breaks` where
+/// there is one. Embedded data can be thousands of
 /// characters long, so a line stops after `max_rows`.
-fn wrap(text: &str, width: usize, max_rows: usize) -> Wrapped {
+fn wrap(text: &str, width: usize, max_rows: usize, breaks: &[char]) -> Wrapped {
     let chars: Vec<char> = text.chars().collect();
     let leading = chars.iter().take_while(|c| **c == ' ').count();
     let indent = (leading + 2).min(width / 2);
@@ -415,7 +431,7 @@ fn wrap(text: &str, width: usize, max_rows: usize) -> Wrapped {
         let at = (start + room / 2 + 1..=end)
             .rev()
             .find(|at| {
-                let separates = matches!(chars[at - 1], ' ' | ',' | '(' | '[' | '{' | ';');
+                let separates = breaks.contains(&chars[at - 1]);
                 let empty_call = chars[at - 1] == '(' && chars[*at] == ')';
                 *at > leading && separates && !empty_call
             })
@@ -597,7 +613,7 @@ mod tests {
     use super::*;
 
     fn rows(text: &str, width: usize, max_rows: usize) -> Vec<String> {
-        let wrapped = wrap(text, width, max_rows);
+        let wrapped = wrap(text, width, max_rows, CODE_BREAKS);
         let take = |r: Range<usize>| text.chars().skip(r.start).take(r.len()).collect();
         wrapped.rows.into_iter().map(take).collect()
     }
@@ -617,7 +633,7 @@ mod tests {
     #[test]
     fn a_very_long_line_is_cut() {
         let long = "x".repeat(1000);
-        assert_eq!(wrap(&long, 10, 3).rows.len(), 3);
-        assert!(wrap(&long, 10, 3).cut);
+        assert_eq!(wrap(&long, 10, 3, CODE_BREAKS).rows.len(), 3);
+        assert!(wrap(&long, 10, 3, CODE_BREAKS).cut);
     }
 }
