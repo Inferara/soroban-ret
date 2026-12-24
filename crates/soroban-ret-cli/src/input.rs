@@ -1,6 +1,7 @@
 //! Where the contract comes from: a local `.wasm` file, or a contract address
 //! downloaded over Stellar RPC.
 
+use crate::cache::Cache;
 use crate::rex::Source;
 use clap::{Args, ValueEnum};
 use sha2::{Digest, Sha256};
@@ -25,7 +26,7 @@ impl Network {
         }
     }
 
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Network::Mainnet => "mainnet",
             Network::Testnet => "testnet",
@@ -59,6 +60,9 @@ pub struct Contract {
     /// How to open it again, when the network alone says where it is.
     pub source: Option<Source>,
     pub wasm: Vec<u8>,
+    /// Set when this is a saved copy that nobody has compared with the network
+    /// yet.
+    pub unchecked: Option<Deployed>,
 }
 
 impl InputArgs {
@@ -66,23 +70,48 @@ impl InputArgs {
         let input = self.input.as_deref().ok_or("no input given")?;
         load(input, self.network, self.rpc_url.as_deref())
     }
+
+    /// Like `load`, but a contract that was downloaded before opens at once.
+    /// `Contract::unchecked` then says what is left to check.
+    pub fn open(&self) -> Result<Contract, String> {
+        let input = self.input.as_deref().ok_or("no input given")?;
+        if let (Some(address), Some(network), None) = (address(input), self.network, &self.rpc_url)
+            && let Some(cache) = Cache::new()
+            && let deployed = Deployed::new(address, network.rpc_url(), Some(network))
+            && let Some((hash, wasm)) = cache.last(network, &deployed.address)
+        {
+            let mut contract = deployed.contract(input, wasm);
+            contract.unchecked = Some(Deployed {
+                shown: Some(hash),
+                ..deployed
+            });
+            return Ok(contract);
+        }
+        self.load()
+    }
 }
 
-/// Read the file or download the contract. An existing file always wins, so a
-/// file that happens to be named like an address still opens.
+/// The contract address that an argument is, unless a file is named like it.
+fn address(input: &Path) -> Option<ScAddress> {
+    let address = input.to_str()?.parse::<ScAddress>().ok()?;
+    (matches!(address, ScAddress::Contract(_)) && !input.exists()).then_some(address)
+}
+
+/// Read the file, or get the contract's code as it is on the network now. An
+/// existing file always wins, so a file that happens to be named like an
+/// address still opens.
 pub fn load(
     input: &Path,
     network: Option<Network>,
     rpc_url: Option<&str>,
 ) -> Result<Contract, String> {
-    let address = input
-        .to_str()
-        .and_then(|s| s.parse::<ScAddress>().ok())
-        .filter(|a| matches!(a, ScAddress::Contract(_)));
-    if let Some(address) = address.filter(|_| !input.exists()) {
-        let (url, network_name) = match (rpc_url, network) {
-            (Some(url), network) => (url, network.map_or("custom RPC", Network::name)),
-            (None, Some(network)) => (network.rpc_url(), network.name()),
+    if let Some(address) = address(input) {
+        let deployed = match (rpc_url, network) {
+            (Some(url), network) => Deployed {
+                network: None,
+                ..Deployed::new(address, url, network)
+            },
+            (None, Some(network)) => Deployed::new(address, network.rpc_url(), Some(network)),
             (None, None) => {
                 return Err(format!(
                     "{} is a contract address: name its network, mainnet or testnet (--network)",
@@ -90,23 +119,30 @@ pub fn load(
                 ));
             }
         };
-        eprintln!("Downloading {} from {network_name}...", input.display());
-        let wasm = download(address, url)?;
-        return Ok(Contract {
-            name: format!("{} ({network_name})", input.display()),
-            rust_file: format!("{}.rs", input.display()),
-            reference: rpc_url.is_none().then(|| {
-                format!(
-                    "contract \"{}\", network \"{network_name}\"",
-                    input.display()
-                )
-            }),
-            source: rpc_url.is_none().then(|| Source {
-                input: input.display().to_string(),
-                network: Some(network_name.into()),
-            }),
-            wasm,
-        });
+        let cache = Cache::new();
+        let ask = |key: &LedgerKey, missing: &str| ledger_entry(&deployed.url, key, missing);
+        let known = (cache.as_ref().zip(deployed.network))
+            .and_then(|(cache, network)| cache.last(network, &deployed.address));
+        eprintln!(
+            "{} {} {} {}...",
+            if known.is_some() {
+                "Checking"
+            } else {
+                "Downloading"
+            },
+            input.display(),
+            if known.is_some() { "on" } else { "from" },
+            deployed.network_name
+        );
+        let wasm = match (deployed.download(cache.as_ref(), &ask), known) {
+            (Ok((_, wasm)), _) => wasm,
+            (Err(Failure::Unreachable(e)), Some((_, wasm))) => {
+                eprintln!("Using the copy saved before, which may be out of date: {e}");
+                wasm
+            }
+            (Err(Failure::Unreachable(e) | Failure::Answer(e)), _) => return Err(e),
+        };
+        return Ok(deployed.contract(input, wasm));
     }
     let wasm =
         std::fs::read(input).map_err(|e| format!("Error reading {}: {e}", input.display()))?;
@@ -125,6 +161,7 @@ pub fn load(
             input.file_stem().unwrap_or_default().to_string_lossy()
         ),
         wasm,
+        unchecked: None,
     })
 }
 
@@ -134,45 +171,126 @@ pub fn file_reference(path: &Path) -> String {
     format!("contract {:?}", path.to_string_lossy())
 }
 
-fn download(contract: ScAddress, url: &str) -> Result<Vec<u8>, String> {
-    let instance = ledger_entry(
-        url,
-        &data_key(contract, ScVal::LedgerKeyContractInstance),
-        "no contract with this address exists on this network, or its entry is archived",
-    )?;
-    let hash = match instance {
-        LedgerEntryData::ContractData(data) => match data.val {
-            ScVal::ContractInstance(instance) => match instance.executable {
-                ContractExecutable::Wasm(hash) => hash,
-                ContractExecutable::StellarAsset => {
-                    return Err("this is a Stellar Asset Contract: it is built into the \
-                                network and has no WASM to read"
-                        .into());
-                }
-                ContractExecutable::ExternalRef(_) => {
-                    return Err("this contract runs code referenced from another contract, \
-                                which is not supported yet"
-                        .into());
-                }
-            },
-            _ => return Err("the RPC server returned an unexpected instance value".into()),
-        },
-        _ => return Err("the RPC server returned an unexpected ledger entry".into()),
-    };
+/// A contract on a network.
+pub struct Deployed {
+    address: ScAddress,
+    url: String,
+    /// `None` when another RPC server was named, which could be on any network.
+    network: Option<Network>,
+    network_name: &'static str,
+    /// The code that the user was given.
+    shown: Option<Hash>,
+}
 
-    let key = LedgerKey::ContractCode(LedgerKeyContractCode { hash: hash.clone() });
-    let entry = ledger_entry(url, &key, "the contract's code is archived")?;
-    let LedgerEntryData::ContractCode(code) = entry else {
+/// Why there is no answer about a contract.
+#[derive(Debug)]
+enum Failure {
+    /// The server could not be asked.
+    Unreachable(String),
+    Answer(String),
+}
+
+impl From<String> for Failure {
+    fn from(error: String) -> Self {
+        Failure::Answer(error)
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(error: &str) -> Self {
+        Failure::Answer(error.into())
+    }
+}
+
+type Ask<'a> = &'a dyn Fn(&LedgerKey, &str) -> Result<LedgerEntryData, Failure>;
+
+impl Deployed {
+    fn new(address: ScAddress, url: &str, network: Option<Network>) -> Self {
+        Deployed {
+            address,
+            url: url.into(),
+            network,
+            network_name: network.map_or("custom RPC", Network::name),
+            shown: None,
+        }
+    }
+
+    fn contract(&self, input: &Path, wasm: Vec<u8>) -> Contract {
+        let input = input.display();
+        let network = self.network.map(Network::name);
+        Contract {
+            name: format!("{input} ({})", self.network_name),
+            rust_file: format!("{input}.rs"),
+            reference: network.map(|name| format!("contract \"{input}\", network \"{name}\"")),
+            source: network.map(|name| Source {
+                input: input.to_string(),
+                network: Some(name.into()),
+            }),
+            wasm,
+            unchecked: None,
+        }
+    }
+
+    /// Whether the contract has other code by now than the user was given. The
+    /// new code is saved, for the next time it is opened.
+    pub fn is_upgraded(&self) -> Result<bool, String> {
+        let ask = |key: &LedgerKey, missing: &str| ledger_entry(&self.url, key, missing);
+        match self.download(Cache::new().as_ref(), &ask) {
+            Ok((hash, _)) => Ok(self.shown.as_ref() != Some(&hash)),
+            Err(Failure::Unreachable(e) | Failure::Answer(e)) => Err(e),
+        }
+    }
+
+    /// Ask which code the contract has now, and get that from the cache or
+    /// from the network. Code is named by its hash, so it never goes stale.
+    fn download(&self, cache: Option<&Cache>, ask: Ask) -> Result<(Hash, Vec<u8>), Failure> {
+        let instance = ask(
+            &data_key(self.address.clone(), ScVal::LedgerKeyContractInstance),
+            "no contract with this address exists on this network, or its entry is archived",
+        )?;
+        let hash = code_hash(instance)?;
+        let wasm = match cache.and_then(|cache| cache.code(&hash)) {
+            Some(wasm) => wasm,
+            None => {
+                let key = LedgerKey::ContractCode(LedgerKeyContractCode { hash: hash.clone() });
+                let entry = ask(&key, "the contract's code is archived")?;
+                let LedgerEntryData::ContractCode(code) = entry else {
+                    return Err("the RPC server returned an unexpected ledger entry".into());
+                };
+                let wasm = code.code.to_vec();
+                verify(&wasm, &hash)?;
+                wasm
+            }
+        };
+        if let Some(cache) = cache {
+            // Without a saved copy, it is only downloaded again.
+            let _ = cache.keep(self.network, &self.address, &hash, &wasm);
+        }
+        Ok((hash, wasm))
+    }
+}
+
+fn code_hash(instance: LedgerEntryData) -> Result<Hash, Failure> {
+    let LedgerEntryData::ContractData(data) = instance else {
         return Err("the RPC server returned an unexpected ledger entry".into());
     };
-    let wasm = code.code.to_vec();
-    verify(&wasm, &hash)?;
-    Ok(wasm)
+    let ScVal::ContractInstance(instance) = data.val else {
+        return Err("the RPC server returned an unexpected instance value".into());
+    };
+    match instance.executable {
+        ContractExecutable::Wasm(hash) => Ok(hash),
+        ContractExecutable::StellarAsset => Err("this is a Stellar Asset Contract: it is built \
+                                                 into the network and has no WASM to read"
+            .into()),
+        ContractExecutable::ExternalRef(_) => Err("this contract runs code referenced from \
+                                                   another contract, which is not supported yet"
+            .into()),
+    }
 }
 
 /// The ledger names code by its SHA-256, so the bytes can be checked without
 /// trusting the RPC server's copy of them.
-fn verify(wasm: &[u8], hash: &Hash) -> Result<(), String> {
+pub fn verify(wasm: &[u8], hash: &Hash) -> Result<(), String> {
     if Sha256::digest(wasm).as_slice() == hash.0 {
         Ok(())
     } else {
@@ -200,7 +318,7 @@ pub fn http_agent() -> ureq::Agent {
         .into()
 }
 
-fn ledger_entry(url: &str, key: &LedgerKey, missing: &str) -> Result<LedgerEntryData, String> {
+fn ledger_entry(url: &str, key: &LedgerKey, missing: &str) -> Result<LedgerEntryData, Failure> {
     let key = key
         .to_xdr_base64(Limits::none())
         .map_err(|e| format!("encoding the ledger key: {e}"))?;
@@ -214,8 +332,8 @@ fn ledger_entry(url: &str, key: &LedgerKey, missing: &str) -> Result<LedgerEntry
         .post(url)
         .send_json(&request)
         .and_then(|mut r| r.body_mut().read_json())
-        .map_err(|e| format!("request to {url} failed: {e}"))?;
-    parse_entry(&response, missing)
+        .map_err(|e| Failure::Unreachable(format!("request to {url} failed: {e}")))?;
+    Ok(parse_entry(&response, missing)?)
 }
 
 fn parse_entry(response: &serde_json::Value, missing: &str) -> Result<LedgerEntryData, String> {
@@ -251,5 +369,83 @@ mod tests {
                 .unwrap_err()
                 .contains("slow down")
         );
+    }
+
+    /// A ledger with one contract, which counts what it is asked.
+    struct Ledger {
+        code: &'static [u8],
+        online: bool,
+        asked: std::cell::Cell<usize>,
+    }
+
+    impl Ledger {
+        fn answer(&self, key: &LedgerKey) -> Result<LedgerEntryData, Failure> {
+            use stellar_xdr::{
+                ContractCodeEntry, ContractCodeEntryExt, ContractDataEntry, ExtensionPoint,
+                ScContractInstance,
+            };
+            self.asked.set(self.asked.get() + 1);
+            if !self.online {
+                return Err(Failure::Unreachable("offline".into()));
+            }
+            let hash = Hash(Sha256::digest(self.code).into());
+            Ok(match key {
+                LedgerKey::ContractData(data) => LedgerEntryData::ContractData(ContractDataEntry {
+                    ext: ExtensionPoint::V0,
+                    contract: data.contract.clone(),
+                    key: data.key.clone(),
+                    durability: data.durability,
+                    val: ScVal::ContractInstance(ScContractInstance {
+                        executable: ContractExecutable::Wasm(hash),
+                        storage: None,
+                    }),
+                }),
+                _ => LedgerEntryData::ContractCode(ContractCodeEntry {
+                    ext: ContractCodeEntryExt::V0,
+                    hash,
+                    code: self.code.try_into().unwrap(),
+                }),
+            })
+        }
+    }
+
+    #[test]
+    fn code_is_downloaded_once_and_again_after_an_upgrade() {
+        let folder = tempfile::tempdir().unwrap();
+        let cache = Cache {
+            folder: folder.path().into(),
+        };
+        let address: ScAddress = "CAFJZQWSED6YAWZU3GWRTOCNPPCGBN32L7QV43XX5LZLFTK6JLN34DLN"
+            .parse()
+            .unwrap();
+        let deployed = Deployed::new(address.clone(), "", Some(Network::Mainnet));
+        let mut ledger = Ledger {
+            code: b"old",
+            online: true,
+            asked: 0.into(),
+        };
+        let get = |ledger: &Ledger| {
+            ledger.asked.set(0);
+            let got = deployed.download(Some(&cache), &|key, _| ledger.answer(key));
+            (got.map(|(_, wasm)| wasm), ledger.asked.get())
+        };
+        assert!(cache.last(Network::Mainnet, &address).is_none());
+        assert!(matches!(get(&ledger), (Ok(wasm), 2) if wasm == b"old"));
+        assert!(matches!(get(&ledger), (Ok(wasm), 1) if wasm == b"old"));
+        ledger.code = b"new";
+        assert!(matches!(get(&ledger), (Ok(wasm), 2) if wasm == b"new"));
+
+        ledger.online = false;
+        assert!(matches!(get(&ledger), (Err(Failure::Unreachable(_)), 1)));
+        let (hash, wasm) = cache.last(Network::Mainnet, &address).unwrap();
+        assert_eq!(wasm, b"new");
+        assert!(cache.last(Network::Testnet, &address).is_none());
+
+        // A damaged copy is not used.
+        let file = folder.path().join("wasm").join(format!("{hash}.wasm"));
+        std::fs::write(file, "bad").unwrap();
+        assert!(cache.last(Network::Mainnet, &address).is_none());
+        ledger.online = true;
+        assert!(matches!(get(&ledger), (Ok(wasm), 2) if wasm == b"new"));
     }
 }

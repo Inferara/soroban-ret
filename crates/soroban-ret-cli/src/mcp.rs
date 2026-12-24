@@ -262,7 +262,7 @@ fn start(wasm: Vec<u8>, known: Option<Known>) -> Result<Arc<Entry>, String> {
             Update::Done(done) => State::Ready(Arc::from(done)),
             Update::Failed(error) => State::Failed(error),
             // Only the explorer has these.
-            Update::Portal { .. } | Update::Chat { .. } => return,
+            Update::Upgraded(_) | Update::Portal { .. } | Update::Chat { .. } => return,
         };
         *target.state() = state;
         target.changed.notify_all();

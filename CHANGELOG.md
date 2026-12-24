@@ -16,7 +16,7 @@ that could be in several places is marked as such. The view is kept as
 you go: the explorer opens again with the same panes, at the same place in the
 contract. Every command also takes a contract address with `--network mainnet`
 or `--network testnet`; the download is checked against the hash the contract
-points to.
+points to, and kept in `~/.soroban-ret` until the contract is upgraded.
 
 ### Added — an MCP server for coding agents
 

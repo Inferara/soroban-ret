@@ -115,6 +115,12 @@ Flags:
 `--info` short-circuits before decompilation, so it cannot be combined with
 `--spec-only`, `--generic` or `--report`.
 
+A downloaded contract is kept in `~/.soroban-ret`, by the hash of its code. The
+next time, only a small request asks whether the contract was upgraded, and new
+code is downloaded only then. The explorer does not even wait for that: it opens
+the saved copy at once, and the title says so if the contract has newer code or
+if that could not be checked. The folder can be deleted at any time.
+
 ### Terminal explorer
 
 `soroban-ret tui` shows the decompiled Rust and the bytecode side by side, with

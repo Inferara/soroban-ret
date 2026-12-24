@@ -1,3 +1,4 @@
+mod cache;
 mod config;
 mod docs;
 mod explore;
@@ -178,7 +179,7 @@ fn main() {
     // No logger for these: its lines would be written over the screen, or fill
     // the client's log.
     let done = match &cli.command {
-        Some(Command::Tui { input, .. }) => Some(input.load().and_then(explore::run)),
+        Some(Command::Tui { input, .. }) => Some(input.open().and_then(explore::run)),
         Some(Command::PortalKey) => Some(config::save_portal_key()),
         Some(Command::RexSetup) => Some(rex::set_up()),
         Some(Command::Contracts { folder }) => Some(rex::list(folder.as_deref())),

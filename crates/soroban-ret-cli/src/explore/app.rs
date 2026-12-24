@@ -56,6 +56,8 @@ pub enum Update {
     Signatures(RustDoc),
     Done(Box<Decompiled>),
     Failed(String),
+    /// Whether the network has newer code than the saved copy shown.
+    Upgraded(Result<bool, String>),
     Portal {
         /// Which `PortalRequest` this answers.
         number: usize,
@@ -232,6 +234,10 @@ pub struct App {
     /// Number of the lookup being waited for. A late answer to another one, or
     /// to one the user gave up on, is dropped.
     waiting: Option<usize>,
+    /// The network is being asked whether this code is still current.
+    pub checking: bool,
+    /// Shown beside the contract's name.
+    pub notice: Option<&'static str>,
     lookups: usize,
     /// The findings to go back to from one of them.
     findings: Option<Popup>,
@@ -288,6 +294,8 @@ impl App {
             full_request: None,
             portal_request: None,
             waiting: None,
+            checking: false,
+            notice: None,
             lookups: 0,
             findings: None,
             resuming: None,
@@ -302,7 +310,7 @@ impl App {
 
     /// Whether something in the background will change the screen.
     pub fn is_waiting(&self) -> bool {
-        self.is_loading() || self.waiting.is_some() || self.chat.running.is_some()
+        self.is_loading() || self.checking || self.waiting.is_some() || self.chat.running.is_some()
     }
 
     fn position(&self) -> Position {
@@ -369,6 +377,15 @@ impl App {
                 return;
             }
             Update::Chat { turn, event } => return self.chat.update(turn, event),
+            Update::Upgraded(answer) => {
+                self.checking = false;
+                self.notice = match answer {
+                    Ok(false) => None,
+                    Ok(true) => Some("OLD CODE: upgraded since, reopen to see the new code"),
+                    Err(_) => Some("saved copy, could not check for newer code"),
+                };
+                return;
+            }
             update => update,
         };
         let resuming = self.resuming.take();
@@ -412,7 +429,7 @@ impl App {
                 self.state = State::Ready;
             }
             Update::Failed(error) => self.state = State::Failed(error),
-            Update::Portal { .. } | Update::Chat { .. } => {}
+            Update::Upgraded(_) | Update::Portal { .. } | Update::Chat { .. } => {}
         }
         match reading.filter(|_| self.focus == Focus::Rust) {
             Some((name, offset)) => {
@@ -1682,6 +1699,20 @@ mod tests {
         let screen = press(&mut app, &mut terminal, "/for_args\n\n");
         assert!(screen.contains("Bytecode"));
         assert_eq!(app.focus, Focus::Wat);
+    }
+
+    #[test]
+    fn a_saved_copy_says_when_it_is_out_of_date() {
+        let (mut app, mut terminal) = explore("test_auth");
+        app.checking = true;
+        assert!(app.is_waiting());
+        app.update(Update::Upgraded(Ok(true)));
+        assert!(!app.is_waiting());
+        assert!(press(&mut app, &mut terminal, "").contains("OLD CODE"));
+        app.update(Update::Upgraded(Ok(false)));
+        assert!(!press(&mut app, &mut terminal, "").contains("OLD CODE"));
+        app.update(Update::Upgraded(Err("offline".into())));
+        assert!(press(&mut app, &mut terminal, "").contains("could not check"));
     }
 
     #[test]

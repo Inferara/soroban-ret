@@ -239,6 +239,9 @@ fn draw_title(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(
         Line::from(vec![
             Span::from(format!(" {}  ", app.name)).bold(),
+            Span::from((app.notice).map_or(String::new(), |notice| format!("{notice}  ")))
+                .yellow()
+                .bold(),
             Span::styled(state, style),
         ]),
         area,

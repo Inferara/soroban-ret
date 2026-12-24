@@ -100,6 +100,13 @@ pub fn run(contract: Contract) -> Result<(), String> {
 
     let (send, updates) = channel();
     let lookups = send.clone();
+    if let Some(deployed) = contract.unchecked {
+        app.checking = true;
+        let updates = send.clone();
+        std::thread::spawn(move || {
+            let _ = updates.send(Update::Upgraded(deployed.is_upgraded()));
+        });
+    }
     let result = decompile(contract.wasm, wat, move |update| {
         let _ = send.send(update);
     })
