@@ -525,7 +525,25 @@ fn annotate_gets_in_place(e: SorobanExpr) -> SorobanExpr {
             ("update_current_contract_wasm", 1) | ("deploy_v2", 2)
         ) =>
         {
-            args[0] = typed(args[0].clone(), "BytesN<32>");
+            args[0] = if args[0].is_never_rooted() {
+                // A lost hash gives `deploy_v2` nothing to infer from (E0277).
+                annotate_with(SorobanExpr::UnknownVal, "BytesN<32>")
+            } else {
+                typed(args[0].clone(), "BytesN<32>")
+            };
+            SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            }
+        }
+        // The deployer, and its salt.
+        SorobanExpr::MethodCall {
+            object,
+            method,
+            mut args,
+        } if method == "with_address" && args.len() == 2 && args[1].is_never_rooted() => {
+            args[1] = annotate_with(SorobanExpr::UnknownVal, "BytesN<32>");
             SorobanExpr::MethodCall {
                 object,
                 method,
@@ -2337,6 +2355,417 @@ pub fn read_loop_elements_after_the_exit_test(stmts: Vec<SorobanStmt>) -> Vec<So
     })
 }
 
+/// The value a function returns off a contract call it has already made as a
+/// statement: the lift emits the call where it happens and repeats it where
+/// its value is used, so aqua's `get_reserves` asked the pool twice where the
+/// bytecode asks once (issue #66). The call is bound where it is made and the
+/// value is read off the binding. A vector returned, or one of whose elements
+/// is, has the type the signature gives it.
+pub fn bind_returned_calls(mut stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    fn call_in(e: &SorobanExpr) -> Option<&SorobanExpr> {
+        match e {
+            SorobanExpr::InvokeContract { .. } => Some(e),
+            SorobanExpr::MethodCall { object, .. } => call_in(object),
+            SorobanExpr::ValConvert { value, .. } => call_in(value),
+            _ => None,
+        }
+    }
+    fn replace(e: SorobanExpr, call: &SorobanExpr, with: &SorobanExpr) -> SorobanExpr {
+        if e == *call {
+            with.clone()
+        } else {
+            map_subexprs(e, &|c| replace(c, call, with))
+        }
+    }
+    let Some(SorobanStmt::Expr(tail) | SorobanStmt::Return(Some(tail))) = stmts.last() else {
+        return stmts;
+    };
+    let Some(call) = call_in(tail).cloned() else {
+        return stmts;
+    };
+    // The value itself, or an element read off it.
+    let element = |e: &SorobanExpr| {
+        matches!(e, SorobanExpr::MethodCall { object, method, .. }
+            if method == "get_unchecked" && **object == call
+                || method == "unwrap" && matches!(object.as_ref(),
+                    SorobanExpr::MethodCall { object, method, .. }
+                        if method == "get" && **object == call))
+    };
+    let mut typed = call.clone();
+    if (*tail == call || element(tail))
+        && let SorobanExpr::InvokeContract { return_type, .. } = &mut typed
+        && return_type.as_deref() == Some("Vec<Val>")
+    {
+        *return_type = Some("Vec<_>".into());
+    }
+    let last = stmts.len() - 1;
+    let made = stmts[..last]
+        .iter()
+        .rposition(|s| matches!(s, SorobanStmt::Expr(e) if *e == call));
+    let used = |s: &SorobanStmt| collect_referenced_names(std::slice::from_ref(s));
+    let value = match made {
+        Some(i) if !stmts.iter().any(|s| used(s).contains("result")) => {
+            cov_mark::hit!(returned_call_bound);
+            stmts[i] = SorobanStmt::Let {
+                name: "result".into(),
+                mutable: false,
+                value: typed,
+            };
+            SorobanExpr::NamedLocal("result".into())
+        }
+        _ => typed,
+    };
+    if let Some(SorobanStmt::Expr(tail) | SorobanStmt::Return(Some(tail))) = stmts.last_mut() {
+        *tail = replace(tail.clone(), &call, &value);
+    }
+    stmts
+}
+
+/// An element of a returned tuple read from a local of another type than the
+/// signature's is another value's (issue #66: aqua's `init_standard_pool`
+/// returned the payment amount, a `u128`, for the pool's hash). It is a hole.
+pub fn hole_mistyped_tuple_elements(
+    mut stmts: Vec<SorobanStmt>,
+    ret: &ScSpecTypeDef,
+) -> Vec<SorobanStmt> {
+    let ScSpecTypeDef::Tuple(types) = ret else {
+        return stmts;
+    };
+    let lets = crate::ir::stored_types::single_lets(&stmts);
+    if let Some(
+        SorobanStmt::Expr(SorobanExpr::TupleConstruct(items))
+        | SorobanStmt::Return(Some(SorobanExpr::TupleConstruct(items))),
+    ) = stmts.last_mut()
+        && items.len() == types.value_types.len()
+    {
+        for (item, want) in items.iter_mut().zip(types.value_types.iter()) {
+            let have = var_name_of(item).and_then(|n| match lets.get(&n) {
+                Some(SorobanExpr::CastAs { target_type, .. }) => Some(target_type.as_str()),
+                _ => None,
+            });
+            let known = |t: &str| {
+                matches!(
+                    t,
+                    "u32" | "i32" | "u64" | "i64" | "u128" | "i128" | "bool" | "Address"
+                ) || t.starts_with("BytesN<")
+            };
+            if let Some(have) = have
+                && let Some(want) = crate::pipeline::spec_type_to_string(want)
+                && known(have)
+                && known(&want)
+                && have != want
+            {
+                cov_mark::hit!(mistyped_tuple_element_holed);
+                *item = SorobanExpr::UnknownVal;
+            }
+        }
+    }
+    stmts
+}
+
+/// A new vector an element of which is compared to a number parameter holds
+/// numbers of its type, which nothing else may say (E0282, issue #66: aqua's
+/// `swap_chained_strict_receive`, `max_in >= amounts[0]`). An element of it
+/// used as a collection is then another vector's: that use is a hole.
+pub fn type_vectors_compared_to_params(
+    stmts: Vec<SorobanStmt>,
+    params: &[FnParam],
+) -> Vec<SorobanStmt> {
+    // `v[i]` as the IR writes it: `v.get_unchecked(i)`, `v.get(i).unwrap()`,
+    // or the bare `v.get(i)` codegen renders as the first.
+    fn element_of(e: &SorobanExpr) -> Option<String> {
+        match e {
+            SorobanExpr::ValConvert { value, .. } => element_of(value),
+            SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            } if matches!(method.as_str(), "get_unchecked" | "get") && args.len() == 1 => {
+                var_name_of(object)
+            }
+            SorobanExpr::MethodCall { object, method, .. } if method == "unwrap" => {
+                element_of(object)
+            }
+            _ => None,
+        }
+    }
+    let number = |e: &SorobanExpr| -> Option<&'static str> {
+        let e = match e {
+            SorobanExpr::ValConvert { value, .. } => value.as_ref(),
+            e => e,
+        };
+        let name = var_name_of(e)?;
+        match params.iter().find(|p| p.name == name)?.type_def {
+            ScSpecTypeDef::U32 => Some("u32"),
+            ScSpecTypeDef::U64 => Some("u64"),
+            ScSpecTypeDef::U128 => Some("u128"),
+            ScSpecTypeDef::I128 => Some("i128"),
+            _ => None,
+        }
+    };
+    let mut types: HashMap<String, HashSet<&'static str>> = HashMap::new();
+    for_each_expr_in_stmts(&stmts, &mut |e| {
+        if let SorobanExpr::Lt(a, b)
+        | SorobanExpr::Le(a, b)
+        | SorobanExpr::Gt(a, b)
+        | SorobanExpr::Ge(a, b) = e
+        {
+            for (x, y) in [(a, b), (b, a)] {
+                if let (Some(v), Some(t)) = (element_of(x), number(y)) {
+                    types.entry(v).or_default().insert(t);
+                }
+            }
+        }
+    });
+    let lets = crate::ir::stored_types::single_lets(&stmts);
+    types.retain(|name, t| {
+        t.len() == 1 && matches!(lets.get(name), Some(SorobanExpr::CollectionNew(c)) if c == "Vec")
+    });
+    if types.is_empty() {
+        return stmts;
+    }
+    let stmts = map_exprs_in_stmts(stmts, &|e| {
+        fn go(e: SorobanExpr, types: &HashMap<String, HashSet<&'static str>>) -> SorobanExpr {
+            if let SorobanExpr::MethodCall { object, method, .. } = &e
+                && method != "unwrap"
+                && element_of(object).is_some_and(|v| types.contains_key(&v))
+            {
+                cov_mark::hit!(number_used_as_a_collection_holed);
+                return SorobanExpr::UnknownVal;
+            }
+            map_subexprs(e, &|c| go(c, types))
+        }
+        go(e, &types)
+    });
+    map_bodies(stmts, &|body| {
+        body.into_iter()
+            .map(|s| match s {
+                SorobanStmt::Let {
+                    name,
+                    mutable,
+                    value: value @ SorobanExpr::CollectionNew(_),
+                } if types.contains_key(&name) => {
+                    let ty = format!("Vec<{}>", types[&name].iter().next().expect("one"));
+                    SorobanStmt::Let {
+                        name,
+                        mutable,
+                        value: annotate_with(value, &ty),
+                    }
+                }
+                s => s,
+            })
+            .collect()
+    })
+}
+
+/// An element read off a vector of `Val`s tested as a condition: its `bool`
+/// decode was lost (issue #66: aqua's `config_pool_rewards` tests the second
+/// element of a stored pair). The condition is a hole.
+pub fn hole_val_conditions(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    fn vals(e: &SorobanExpr) -> bool {
+        match e {
+            SorobanExpr::CastAs { target_type, .. } => target_type.ends_with("Vec<Val>>"),
+            SorobanExpr::MethodCall { object, method, .. } => {
+                matches!(method.as_str(), "get" | "get_unchecked") && vals(object)
+            }
+            _ => false,
+        }
+    }
+    map_bodies(stmts, &|body| {
+        body.into_iter()
+            .map(|s| match s {
+                SorobanStmt::If {
+                    condition,
+                    then_body,
+                    else_body,
+                } if vals(&condition) => {
+                    cov_mark::hit!(val_condition_holed);
+                    SorobanStmt::If {
+                        condition: SorobanExpr::UnknownVal,
+                        then_body,
+                        else_body,
+                    }
+                }
+                s => s,
+            })
+            .collect()
+    })
+}
+
+/// A stored map read where it is used (`get(&k).unwrap().contains_key(x)`)
+/// has no type of its own (E0282). `contains_key` says it is a map, and an
+/// element read off what it holds that it holds vectors (issue #66: aqua's
+/// `RewardTokensPoolsLiquidity`).
+pub fn type_maps_read_in_place(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    fn deep(e: &SorobanExpr, f: &mut dyn FnMut(&SorobanExpr)) {
+        f(e);
+        for_each_subexpr(e, &mut |c| deep(c, f));
+    }
+    // Each map, and whether its values are read as vectors.
+    let mut maps: Vec<(SorobanExpr, bool)> = Vec::new();
+    for_each_expr_in_stmts(&stmts, &mut |e| {
+        deep(e, &mut |e| {
+            if let SorobanExpr::MethodCall { object, method, .. } = e
+                && method == "contains_key"
+                && is_bare_unwrapped_get(object)
+                && !maps.iter().any(|(m, _)| m == object.as_ref())
+            {
+                maps.push((object.as_ref().clone(), false));
+            }
+        })
+    });
+    if maps.is_empty() {
+        return stmts;
+    }
+    for_each_expr_in_stmts(&stmts, &mut |e| {
+        deep(e, &mut |e| {
+            if let SorobanExpr::MethodCall { object, method, .. } = e
+                && matches!(method.as_str(), "get" | "get_unchecked" | "len")
+                && let SorobanExpr::MethodCall { object, method, .. } = object.as_ref()
+                && method == "get_unchecked"
+                && let Some((_, vectors)) = maps.iter_mut().find(|(m, _)| m == object.as_ref())
+            {
+                *vectors = true;
+            }
+        })
+    });
+    fn go(e: SorobanExpr, maps: &[(SorobanExpr, bool)]) -> SorobanExpr {
+        // Already typed (a read thrown away is a `Val`).
+        if matches!(&e, SorobanExpr::CastAs { value, .. } if is_bare_unwrapped_get(value)) {
+            return e;
+        }
+        if let Some((_, vectors)) = maps.iter().find(|(m, _)| *m == e) {
+            cov_mark::hit!(map_read_in_place_typed);
+            let ty = if *vectors {
+                "Map<_, Vec<Val>>"
+            } else {
+                "Map<_, Val>"
+            };
+            return annotate_with(e, ty);
+        }
+        map_subexprs(e, &|c| go(c, maps))
+    }
+    map_exprs_in_stmts(stmts, &|e| go(e, &maps))
+}
+
+/// A collection put in a map with an element lost is a lost value: it is
+/// never made, and a tuple is stored as a vector too, so what is left of it
+/// may not even be one type (issue #66: aqua's `get_tokens_for_reward`
+/// returns a map of tuples, `config_pool_rewards` stores `[todo!(), true]`).
+pub fn hole_lost_collection_values(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    fn go(e: SorobanExpr) -> SorobanExpr {
+        let e = map_subexprs(e, &go);
+        match e {
+            SorobanExpr::MethodCall {
+                object,
+                method,
+                mut args,
+            } if method == "set"
+                && matches!(args.as_slice(), [_, SorobanExpr::VecConstruct(items)]
+                    if items.iter().any(|i| i.is_never_rooted())
+                        && items.iter().all(|i| i.is_effect_free() || i.is_never_rooted())) =>
+            {
+                cov_mark::hit!(lost_collection_value_holed);
+                args[1] = SorobanExpr::UnknownVal;
+                SorobanExpr::MethodCall {
+                    object,
+                    method,
+                    args,
+                }
+            }
+            e => e,
+        }
+    }
+    map_exprs_in_stmts(stmts, &go)
+}
+
+/// A contract call's address or function name read from a local that holds a
+/// number, a length or a numeric field: the lift gave it another value's slot
+/// (issue #66: aqua's `swap_chained` pays out through `&len`,
+/// `config_pool_rewards` calls the function `&voting_share`). The target is a
+/// hole.
+pub fn hole_numeric_call_targets(
+    stmts: Vec<SorobanStmt>,
+    registry: &crate::spec::registry::TypeRegistry,
+) -> Vec<SorobanStmt> {
+    let numeric_type = |t: &ScSpecTypeDef| {
+        matches!(
+            t,
+            ScSpecTypeDef::U32
+                | ScSpecTypeDef::I32
+                | ScSpecTypeDef::U64
+                | ScSpecTypeDef::I64
+                | ScSpecTypeDef::U128
+                | ScSpecTypeDef::I128
+        )
+    };
+    // Every struct with a field of the name gives it a number.
+    let numeric_field = |field: &str| {
+        let mut types = registry
+            .structs
+            .values()
+            .flat_map(|s| s.fields.iter())
+            .filter(|f| f.name.to_utf8_string().ok().as_deref() == Some(field))
+            .map(|f| &f.type_)
+            .peekable();
+        types.peek().is_some() && types.all(numeric_type)
+    };
+    // Each name bound to a number at least once, and to nothing but numbers
+    // and holes.
+    let mut numbers: HashMap<String, (bool, bool)> = HashMap::new();
+    for_each_stmt(&stmts, &mut |s| {
+        if let SorobanStmt::Let { name, value, .. }
+        | SorobanStmt::Assign {
+            target: name,
+            value,
+        } = s
+        {
+            let number = match value {
+                SorobanExpr::MethodCall { method, args, .. } => method == "len" && args.is_empty(),
+                SorobanExpr::FieldAccess { field, .. } => numeric_field(field),
+                SorobanExpr::I32Literal(_)
+                | SorobanExpr::I64Literal(_)
+                | SorobanExpr::U32Literal(_)
+                | SorobanExpr::U64Literal(_) => true,
+                _ => false,
+            };
+            let k = numbers.entry(name.clone()).or_default();
+            k.0 |= number;
+            k.1 |= !number && !value.is_never_rooted();
+        }
+    });
+    numbers.retain(|_, (number, other)| *number && !*other);
+    if numbers.is_empty() {
+        return stmts;
+    }
+    fn go(e: SorobanExpr, numbers: &HashMap<String, (bool, bool)>) -> SorobanExpr {
+        let e = map_subexprs(e, &|c| go(c, numbers));
+        let target = |t: Box<SorobanExpr>| {
+            if var_name_of(&t).is_some_and(|n| numbers.contains_key(&n)) {
+                cov_mark::hit!(numeric_call_target_holed);
+                Box::new(SorobanExpr::UnknownVal)
+            } else {
+                t
+            }
+        };
+        match e {
+            SorobanExpr::InvokeContract {
+                address,
+                function,
+                args,
+                return_type,
+            } => SorobanExpr::InvokeContract {
+                address: target(address),
+                function: target(function),
+                args,
+                return_type,
+            },
+            e => e,
+        }
+    }
+    map_exprs_in_stmts(stmts, &|e| go(e, &numbers))
+}
+
 /// A local that only ever holds a collection (or a hole, or an untyped read)
 /// compared to a length or an integer: the lift gave it another value's slot
 /// (issue #66: the blend pools' `gulp_emissions`, `map != vec.len()`). The
@@ -2496,6 +2925,16 @@ pub fn type_scoped_collections(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
             let is_map = match new {
                 SorobanExpr::CollectionNew(c) if c == "Map" => true,
                 SorobanExpr::CollectionNew(c) if c == "Vec" && !annotated => false,
+                // A stored list, empty when missing (aqua's emergency pause
+                // admins, handed to the new pool as they are).
+                SorobanExpr::StorageGet {
+                    on_missing: Some(d),
+                    ..
+                } if !annotated
+                    && matches!(d.as_ref(), SorobanExpr::CollectionNew(c) if c == "Vec") =>
+                {
+                    false
+                }
                 _ => continue,
             };
             // Up to the next `let` of the name, whose value still reads this
@@ -2790,6 +3229,28 @@ fn only_hole_elements(scope: &[SorobanStmt], name: &str) -> bool {
                 ok(object, name) && ok(&args[0], name)
             }
             SorobanExpr::StorageSet { key, value, .. } if whole(value) => ok(key, name),
+            // An argument is encoded, whatever its elements.
+            SorobanExpr::InvokeContract {
+                address,
+                function,
+                args,
+                ..
+            } => {
+                ok(address, name)
+                    && ok(function, name)
+                    && args.iter().all(|a| {
+                        let mut a = a;
+                        while let SorobanExpr::ValConvert { value, .. } = a {
+                            a = value;
+                        }
+                        match a {
+                            SorobanExpr::VecConstruct(items) => {
+                                items.iter().all(|i| whole(i) || ok(i, name))
+                            }
+                            a => whole(a) || ok(a, name),
+                        }
+                    })
+            }
             e => {
                 let mut all = true;
                 for_each_subexpr(e, &mut |c| all = all && ok(c, name));
@@ -3724,8 +4185,10 @@ pub fn hole_non_address_auth_fields(
 ///
 /// So is that of a `panic!()` followed by a contract error the list goes on
 /// to raise (issue #66: blend's reserve loader traps on overflow, and may
-/// then fail with `InternalError`), and that of a contract error followed by
-/// a write (ybx's `claim` stopped at `NoDistributionError` and never paid).
+/// then fail with `InternalError`), at any depth (aqua's
+/// `init_concentrated_pool` goes on to `if tokens.len() != 2 { fail }`), and
+/// that of a contract error followed by a write (ybx's `claim` stopped at
+/// `NoDistributionError` and never paid).
 pub fn hole_conditions_of_mid_block_traps(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
     fn writes(stmts: &[SorobanStmt]) -> bool {
         let mut found = false;
@@ -3741,9 +4204,11 @@ pub fn hole_conditions_of_mid_block_traps(stmts: Vec<SorobanStmt>) -> Vec<Soroba
         found
     }
     let fails = |stmts: &[SorobanStmt]| {
-        stmts
-            .iter()
-            .any(|s| matches!(s, SorobanStmt::Expr(SorobanExpr::PanicWithError(_))))
+        let mut found = false;
+        for_each_expr_in_stmts(stmts, &mut |e| {
+            found = found || expr_any(e, &|x| matches!(x, SorobanExpr::PanicWithError(_)));
+        });
+        found
     };
     let n = stmts.len();
     let later_writes: Vec<bool> = (0..n).map(|i| writes(&stmts[i + 1..])).collect();
@@ -8513,7 +8978,7 @@ fn receiver_name(e: &SorobanExpr) -> Option<String> {
     }
 }
 
-fn expr_any(e: &SorobanExpr, pred: &dyn Fn(&SorobanExpr) -> bool) -> bool {
+pub(crate) fn expr_any(e: &SorobanExpr, pred: &dyn Fn(&SorobanExpr) -> bool) -> bool {
     if pred(e) {
         return true;
     }
@@ -10655,6 +11120,157 @@ mod tests {
         let kept = vec![bind(), reload(), SorobanStmt::Return(Some(m()))];
         assert_eq!(
             format!("{:?}", type_scoped_collections(kept.clone())),
+            format!("{kept:?}")
+        );
+    }
+
+    fn invoke(ty: &str) -> SorobanExpr {
+        SorobanExpr::InvokeContract {
+            address: Box::new(SorobanExpr::Param("pool".into())),
+            function: Box::new(SorobanExpr::SymbolLiteral("get_reserves".into())),
+            args: vec![],
+            return_type: Some(ty.into()),
+        }
+    }
+
+    /// aqua's `swap_chained_strict_receive`: amounts compared to `max_in`, and
+    /// once used as a token list, which another vector holds.
+    #[test]
+    fn a_vector_compared_to_a_number_holds_numbers() {
+        let first = || call("get_unchecked", vec![SorobanExpr::U32Literal(0)]);
+        let max = FnParam {
+            name: "max".into(),
+            type_def: ScSpecTypeDef::U128,
+        };
+        let out = type_vectors_compared_to_params(
+            vec![
+                new_of("Vec"),
+                SorobanStmt::Expr(SorobanExpr::Ge(
+                    Box::new(SorobanExpr::Param("max".into())),
+                    Box::new(first()),
+                )),
+                SorobanStmt::Expr(SorobanExpr::MethodCall {
+                    object: Box::new(first()),
+                    method: "first_index_of".into(),
+                    args: vec![SorobanExpr::Param("token".into())],
+                }),
+            ],
+            &[max],
+        );
+        assert_eq!(type_of(&out[0]), Some("Vec<u128>"), "{out:?}");
+        assert!(matches!(out[1], SorobanStmt::Expr(SorobanExpr::Ge(..))));
+        assert!(
+            matches!(out[2], SorobanStmt::Expr(SorobanExpr::UnknownVal)),
+            "{out:?}"
+        );
+    }
+
+    /// aqua's `RewardTokensPoolsLiquidity`: a stored map of lists, read where
+    /// it is used. A read already typed keeps its type.
+    #[test]
+    fn a_map_read_in_place_is_typed_by_its_uses() {
+        let has = SorobanStmt::Expr(SorobanExpr::MethodCall {
+            object: Box::new(get("k")),
+            method: "contains_key".into(),
+            args: vec![SorobanExpr::Param("t".into())],
+        });
+        let value = SorobanExpr::MethodCall {
+            object: Box::new(get("k")),
+            method: "get_unchecked".into(),
+            args: vec![SorobanExpr::Param("t".into())],
+        };
+        let element = SorobanStmt::Expr(SorobanExpr::MethodCall {
+            object: Box::new(value),
+            method: "get_unchecked".into(),
+            args: vec![SorobanExpr::U32Literal(0)],
+        });
+        let thrown = SorobanStmt::Expr(annotate_with(get("k"), "Val"));
+        let one = format!("{:?}", type_maps_read_in_place(vec![has.clone()]));
+        assert!(one.contains("Map<_, Val>"), "{one}");
+        let out = type_maps_read_in_place(vec![has, element, thrown.clone()]);
+        let both = format!("{:?}", &out[..2]);
+        assert_eq!(both.matches("Map<_, Vec<Val>>").count(), 2, "{both}");
+        assert_eq!(format!("{:?}", out[2]), format!("{thrown:?}"));
+    }
+
+    /// aqua's `init_standard_pool`: a `u128` local for the pool's hash.
+    #[test]
+    fn a_returned_tuple_holds_what_the_signature_says() {
+        let ret = ScSpecTypeDef::Tuple(Box::new(stellar_xdr::ScSpecTypeTuple {
+            value_types: vec![ScSpecTypeDef::Address, ScSpecTypeDef::U128]
+                .try_into()
+                .unwrap(),
+        }));
+        let amount = SorobanStmt::Let {
+            name: "m".into(),
+            mutable: false,
+            value: annotate_with(get("k"), "u128"),
+        };
+        let m = || SorobanExpr::NamedLocal("m".into());
+        let out = hole_mistyped_tuple_elements(
+            vec![
+                amount,
+                SorobanStmt::Expr(SorobanExpr::TupleConstruct(vec![m(), m()])),
+            ],
+            &ret,
+        );
+        let want = SorobanStmt::Expr(SorobanExpr::TupleConstruct(vec![
+            SorobanExpr::UnknownVal,
+            m(),
+        ]));
+        assert_eq!(format!("{:?}", out[1]), format!("{want:?}"));
+    }
+
+    /// aqua's `get_reserves`: one call, bound where it is made. With no call
+    /// made before, the value is the call.
+    #[test]
+    fn a_returned_call_is_made_once() {
+        let out = bind_returned_calls(vec![
+            SorobanStmt::Expr(invoke("Vec<Val>")),
+            SorobanStmt::Expr(invoke("Vec<Val>")),
+        ]);
+        let want = vec![
+            SorobanStmt::Let {
+                name: "result".into(),
+                mutable: false,
+                value: invoke("Vec<_>"),
+            },
+            SorobanStmt::Expr(SorobanExpr::NamedLocal("result".into())),
+        ];
+        assert_eq!(format!("{out:?}"), format!("{want:?}"));
+        let alone = vec![SorobanStmt::Expr(invoke("i128"))];
+        assert_eq!(
+            format!("{:?}", bind_returned_calls(alone.clone())),
+            format!("{alone:?}")
+        );
+    }
+
+    /// aqua's `swap_chained` pays out through a length.
+    #[test]
+    fn a_length_is_no_call_target() {
+        let bind = |value| SorobanStmt::Let {
+            name: "m".into(),
+            mutable: false,
+            value,
+        };
+        let pay = || {
+            SorobanStmt::Expr(SorobanExpr::InvokeContract {
+                address: Box::new(SorobanExpr::NamedLocal("m".into())),
+                function: Box::new(SorobanExpr::SymbolLiteral("transfer".into())),
+                args: vec![],
+                return_type: None,
+            })
+        };
+        let registry = field_registry();
+        let out = hole_numeric_call_targets(vec![bind(call("len", vec![])), pay()], &registry);
+        assert!(
+            matches!(&out[1], SorobanStmt::Expr(SorobanExpr::InvokeContract { address, .. })
+                if matches!(address.as_ref(), SorobanExpr::UnknownVal)),
+            "{out:?}"
+        );
+        let kept = vec![bind(SorobanExpr::Param("token".into())), pay()];
+        assert_eq!(
+            format!("{:?}", hole_numeric_call_targets(kept.clone(), &registry)),
             format!("{kept:?}")
         );
     }
@@ -13241,11 +13857,20 @@ mod tests {
             else_body: vec![],
         };
         let write = || store(SorobanExpr::Param("v".into()));
+        let checked = |s| SorobanStmt::If {
+            condition: SorobanExpr::Param("c".into()),
+            then_body: vec![s],
+            else_body: vec![],
+        };
         for (body, want) in [
             (vec![panic(), error()], vec![perhaps(panic()), error()]),
             (vec![error(), panic()], vec![error(), panic()]),
             (vec![write(), error()], vec![write(), error()]),
             (vec![error(), write()], vec![perhaps(error()), write()]),
+            (
+                vec![panic(), checked(error())],
+                vec![perhaps(panic()), checked(error())],
+            ),
         ] {
             assert_eq!(
                 format!("{:?}", hole_conditions_of_mid_block_traps(body)),

@@ -1,0 +1,25 @@
+fn #0 [I32, I64] -> [] locals [I64]
+  I64Const(1)
+  LocalSet(2)
+  LocalGet(1)
+  I64Const(255)
+  I64And
+  I64Const(72)
+  I64Eq
+  If { block_type: Empty }
+  LocalGet(1)
+  Host(Buf.bytes_len)
+  I64Const(-4294967296)
+  I64And
+  I64Const(137438953472)
+  I64Ne
+  I64ExtendI32U
+  LocalSet(2)
+  End
+  LocalGet(0)
+  LocalGet(1)
+  I64Store(8)
+  LocalGet(0)
+  LocalGet(2)
+  I64Store(0)
+  End

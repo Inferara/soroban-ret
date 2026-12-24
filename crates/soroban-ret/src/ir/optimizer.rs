@@ -1561,11 +1561,47 @@ fn collapse_trivial_loops(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
 /// Tightly gated: fires only on a statement whose subtree contains BOTH panic
 /// variants AND a `vec.get(..)` over a parameter — a signature unique to this
 /// validation. Anything else is left untouched (no fabricated control flow).
-pub fn recover_tokens_sorted_validation(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+/// The parameter is a `Vec<Address>` (one of `lists`): a list of swap steps
+/// is not what the check compares (aqua's `swap_chained`, whose steps each
+/// hold a token list). Nor may the statement do anything else: there, the
+/// check sits in the loop that makes the swaps, which it would replace
+/// (issue #66). Another check or a storage access is something else too:
+/// `init_concentrated_pool` goes on to `UnsupportedTokensNum` and `BadFee`
+/// in the arm the validation ends in.
+pub fn recover_tokens_sorted_validation(
+    stmts: Vec<SorobanStmt>,
+    lists: &[String],
+) -> Vec<SorobanStmt> {
+    let acts = |stmt: &SorobanStmt| {
+        let mut found = false;
+        crate::ir::correctness::for_each_expr_in_stmts(std::slice::from_ref(stmt), &mut |e| {
+            found = found
+                || crate::ir::correctness::expr_any(e, &|e| {
+                    matches!(
+                        e,
+                        SorobanExpr::InvokeContract { .. }
+                            | SorobanExpr::StorageSet { .. }
+                            | SorobanExpr::StorageRemove { .. }
+                            | SorobanExpr::PublishEvent { .. }
+                            | SorobanExpr::StorageGet { .. }
+                            | SorobanExpr::StorageHas { .. }
+                            | SorobanExpr::StorageExtendTtl { .. }
+                            | SorobanExpr::ExtendInstanceAndCodeTtl { .. }
+                    ) || matches!(e, SorobanExpr::ContractError { variant_name, .. }
+                    if !matches!(
+                        variant_name.as_deref(),
+                        Some("TokensNotSorted" | "DuplicatesNotAllowed")
+                    ))
+                });
+        });
+        found
+    };
     let mut out = Vec::with_capacity(stmts.len());
     for stmt in stmts {
         if is_token_sort_validation(&stmt)
             && let Some(vec_param) = find_validated_vec_param(&stmt)
+            && lists.contains(&vec_param)
+            && !acts(&stmt)
             && let Some(sorted_err) = find_panic_error_expr(&stmt, "TokensNotSorted")
             && let Some(dup_err) = find_panic_error_expr(&stmt, "DuplicatesNotAllowed")
         {
@@ -1608,13 +1644,13 @@ pub fn recover_tokens_sorted_validation(stmts: Vec<SorobanStmt>) -> Vec<SorobanS
             });
             continue;
         }
-        out.push(recover_tokens_sorted_in_stmt(stmt));
+        out.push(recover_tokens_sorted_in_stmt(stmt, lists));
     }
     out
 }
 
 /// Recurse `recover_tokens_sorted_validation` into a statement's nested bodies.
-fn recover_tokens_sorted_in_stmt(stmt: SorobanStmt) -> SorobanStmt {
+fn recover_tokens_sorted_in_stmt(stmt: SorobanStmt, lists: &[String]) -> SorobanStmt {
     match stmt {
         SorobanStmt::If {
             condition,
@@ -1622,11 +1658,11 @@ fn recover_tokens_sorted_in_stmt(stmt: SorobanStmt) -> SorobanStmt {
             else_body,
         } => SorobanStmt::If {
             condition,
-            then_body: recover_tokens_sorted_validation(then_body),
-            else_body: recover_tokens_sorted_validation(else_body),
+            then_body: recover_tokens_sorted_validation(then_body, lists),
+            else_body: recover_tokens_sorted_validation(else_body, lists),
         },
         SorobanStmt::Loop { body } => SorobanStmt::Loop {
-            body: recover_tokens_sorted_validation(body),
+            body: recover_tokens_sorted_validation(body, lists),
         },
         SorobanStmt::For {
             var,
@@ -1639,16 +1675,18 @@ fn recover_tokens_sorted_in_stmt(stmt: SorobanStmt) -> SorobanStmt {
             start,
             end,
             step,
-            body: recover_tokens_sorted_validation(body),
+            body: recover_tokens_sorted_validation(body, lists),
         },
-        SorobanStmt::Block(body) => SorobanStmt::Block(recover_tokens_sorted_validation(body)),
+        SorobanStmt::Block(body) => {
+            SorobanStmt::Block(recover_tokens_sorted_validation(body, lists))
+        }
         SorobanStmt::Match { scrutinee, arms } => SorobanStmt::Match {
             scrutinee,
             arms: arms
                 .into_iter()
                 .map(|arm| MatchArm {
                     pattern: arm.pattern,
-                    body: recover_tokens_sorted_validation(arm.body),
+                    body: recover_tokens_sorted_validation(arm.body, lists),
                 })
                 .collect(),
         },
@@ -3959,6 +3997,12 @@ fn unknown_val_type_tag_assert_tag(expr: &SorobanExpr) -> Option<i64> {
 /// `remove_val_tag_guards`. Only fires when the husk is the immediately following
 /// statement, matching the SDK's emit order, and never overwrites an already
 /// recovered return type.
+///
+/// A vector or map tag names the collection, not its elements: `Vec<Val>`,
+/// `Map<Val, Val>`, which the SDK checks the same way (issue #66: aqua's
+/// `get_liquidity` result, read by index). The lift repeats the call where its
+/// value is used, so each repetition that follows gets the type too, or they
+/// would no longer be one call.
 fn recover_invoke_return_types(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
     let mut stmts: Vec<SorobanStmt> = stmts
         .into_iter()
@@ -3968,6 +4012,21 @@ fn recover_invoke_return_types(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
         let Some(tag) = stmt_as_type_tag_husk(&stmts[i + 1]) else {
             continue;
         };
+        let collection = match tag {
+            75 => Some("Vec<Val>"),
+            76 => Some("Map<Val, Val>"),
+            _ => None,
+        };
+        if let Some(ty) = collection
+            && let Some(call) = stmt_invoke(&stmts[i]).cloned()
+        {
+            cov_mark::hit!(invoke_result_collection_typed);
+            let rest = stmts.split_off(i);
+            stmts.extend(crate::ir::correctness::map_exprs_in_stmts(rest, &|e| {
+                type_untyped_call(e, &call, ty)
+            }));
+            continue;
+        }
         let Some(ty) = val_tag_rust_type(tag) else {
             continue;
         };
@@ -3978,6 +4037,44 @@ fn recover_invoke_return_types(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
         }
     }
     stmts
+}
+
+/// The untyped `invoke_contract` a statement directly holds.
+fn stmt_invoke(stmt: &SorobanStmt) -> Option<&SorobanExpr> {
+    match stmt {
+        SorobanStmt::Expr(e)
+        | SorobanStmt::Let { value: e, .. }
+        | SorobanStmt::Assign { value: e, .. } => matches!(
+            e,
+            SorobanExpr::InvokeContract {
+                return_type: None,
+                ..
+            }
+        )
+        .then_some(e),
+        _ => None,
+    }
+}
+
+/// `e` with every occurrence of the untyped `call` typed `ty`.
+fn type_untyped_call(e: SorobanExpr, call: &SorobanExpr, ty: &str) -> SorobanExpr {
+    if e != *call {
+        return crate::ir::correctness::map_subexprs(e, &|c| type_untyped_call(c, call, ty));
+    }
+    match e {
+        SorobanExpr::InvokeContract {
+            address,
+            function,
+            args,
+            ..
+        } => SorobanExpr::InvokeContract {
+            address,
+            function,
+            args,
+            return_type: Some(ty.to_string()),
+        },
+        e => e,
+    }
 }
 
 /// The type tag of a bare-`panic!()` `UnknownVal <cmp> <type-tag>` husk statement.
@@ -6044,6 +6141,7 @@ fn remove_redundant_lets(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
                 && !in_loop
                 && !side_effect
                 && !reads_var_assigned_before_use(value, idx, &stmts[i + 1..])
+                && !storage_changes_before_use(value, idx, &stmts[i + 1..])
             {
                 cov_mark::hit!(redundant_let_inlined);
                 let SorobanStmt::Let { value, .. } = stmts.remove(i) else {
@@ -6088,6 +6186,8 @@ fn remove_redundant_lets(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
         // `let t = a; a = y; let u = a;` merges `u` into `t` — the OLD `a`
         // (PR #87 review).
         if !seen_values.is_empty() {
+            // So is one that reads a key this statement may write.
+            seen_values.retain(|(v, _, _)| !may_write_any(&stmts[i..=i], &storage_reads(v)));
             let mut changed = Vec::new();
             assigned_var_names(&stmts[i..=i], &mut changed);
             if let SorobanStmt::Let { name, .. } = &stmts[i] {
@@ -6124,6 +6224,90 @@ fn remove_redundant_lets(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
     }
 
     stmts
+}
+
+/// The storage keys `value` reads, at any depth.
+fn storage_reads(value: &SorobanExpr) -> Vec<(StorageType, &SorobanExpr)> {
+    let mut reads = Vec::new();
+    let mut stack = vec![value];
+    while let Some(e) = stack.pop() {
+        if let SorobanExpr::StorageGet {
+            storage_type, key, ..
+        }
+        | SorobanExpr::StorageHas { storage_type, key } = e
+        {
+            reads.push((*storage_type, key.as_ref()));
+        }
+        stack.extend(expr_children(e));
+    }
+    reads
+}
+
+/// Whether two storage keys may be one: always, unless each starts with a
+/// name (a variant, a symbol, a string) and the names differ. `Balance(a)`
+/// and `Balance(b)` are one key when `a == b`.
+fn keys_may_be_one(a: &SorobanExpr, b: &SorobanExpr) -> bool {
+    fn head(k: &SorobanExpr) -> Option<&str> {
+        match k {
+            SorobanExpr::SymbolLiteral(s) | SorobanExpr::StringLiteral(s) => Some(s),
+            SorobanExpr::EnumConstruct { variant, .. } => Some(variant),
+            SorobanExpr::VecConstruct(items) => head(items.first()?),
+            _ => None,
+        }
+    }
+    match (head(a), head(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => true,
+    }
+}
+
+/// Whether a statement of `stmts`, at any depth, may write a key `reads`
+/// reads: a read of it before is not a read of it after (issue #66: the
+/// Soroswap factory's `NewPairEvent` gave the pair count from before the new
+/// pair). A contract call cannot: the host refuses reentry.
+fn may_write_any(stmts: &[SorobanStmt], reads: &[(StorageType, &SorobanExpr)]) -> bool {
+    if reads.is_empty() {
+        return false;
+    }
+    let mut found = false;
+    crate::ir::correctness::for_each_expr_in_stmts(stmts, &mut |e| {
+        found = found
+            || crate::ir::correctness::expr_any(e, &|e| match e {
+                SorobanExpr::StorageSet {
+                    storage_type, key, ..
+                }
+                | SorobanExpr::StorageRemove { storage_type, key } => reads
+                    .iter()
+                    .any(|(st, k)| st == storage_type && keys_may_be_one(k, key)),
+                SorobanExpr::RawHostCall { .. } => true,
+                _ => false,
+            });
+    });
+    found
+}
+
+/// Whether reading `value` at the first use of `var_idx` in `rest`, the
+/// statements after its binding, may read storage they wrote in between. The
+/// statement that uses it reads its operands first, unless it holds a body.
+fn storage_changes_before_use(value: &SorobanExpr, idx: u32, rest: &[SorobanStmt]) -> bool {
+    let reads = storage_reads(value);
+    if reads.is_empty() {
+        return false;
+    }
+    let at = (0..rest.len())
+        .find(|i| count_local_uses(&rest[*i..=*i], idx).0 > 0)
+        .unwrap_or(rest.len());
+    let body = rest.get(at).is_some_and(|s| {
+        !matches!(
+            s,
+            SorobanStmt::Expr(_)
+                | SorobanStmt::Let { .. }
+                | SorobanStmt::Assign { .. }
+                | SorobanStmt::Return(_)
+        )
+    });
+    let end = if body { at + 1 } else { at };
+    may_write_any(&rest[..end], &reads)
 }
 
 /// Drop `stmts[at]`, `let var_idx = v`, and read `var_earlier`, bound to the
@@ -9977,6 +10161,65 @@ mod tests {
         assert_eq!(fold_expr(carry), SorobanExpr::Param("x".into()));
     }
 
+    /// The Soroswap factory's pair count, read before and after it is
+    /// written: two values. With no write of the key between, one.
+    #[test]
+    fn a_read_does_not_move_past_a_write_of_its_key() {
+        let key = |k: &str, who: &str| {
+            Box::new(SorobanExpr::VecConstruct(vec![
+                SorobanExpr::SymbolLiteral(k.into()),
+                SorobanExpr::Param(who.into()),
+            ]))
+        };
+        let read = |n: u32, who: &str| SorobanStmt::Let {
+            name: format!("var_{n}"),
+            mutable: false,
+            value: SorobanExpr::CastAs {
+                value: Box::new(SorobanExpr::StorageGet {
+                    storage_type: StorageType::Instance,
+                    key: key("Count", who),
+                    unwrap: false,
+                    on_missing: Some(Box::new(SorobanExpr::U32Literal(0))),
+                }),
+                target_type: "u32".into(),
+            },
+        };
+        let write = |k: &str| {
+            SorobanStmt::Expr(SorobanExpr::StorageSet {
+                storage_type: StorageType::Instance,
+                key: key(k, "b"),
+                value: Box::new(SorobanExpr::U32Literal(1)),
+            })
+        };
+        let give = |n| {
+            SorobanStmt::Expr(SorobanExpr::Log(vec![
+                SorobanExpr::Local(n),
+                SorobanExpr::Local(n),
+            ]))
+        };
+        let reads = |k: &str| {
+            let out =
+                remove_redundant_lets(vec![read(1, "a"), give(1), write(k), read(2, "a"), give(2)]);
+            out.iter()
+                .filter(|s| matches!(s, SorobanStmt::Let { .. }))
+                .count()
+        };
+        // `Count(b)` may be `Count(a)`; `Total(b)` is not.
+        assert_eq!(reads("Count"), 2);
+        assert_eq!(reads("Total"), 1);
+        // Nor is a read used once inlined where it would come after the write.
+        let once = |k: &str| {
+            let out = remove_redundant_lets(vec![
+                read(1, "a"),
+                write(k),
+                SorobanStmt::Return(Some(SorobanExpr::Local(1))),
+            ]);
+            matches!(out[0], SorobanStmt::Let { .. })
+        };
+        assert!(once("Count"));
+        assert!(!once("Total"));
+    }
+
     /// A read behind its own presence check, which traps without it, is the
     /// read. One of another key keeps the check.
     #[test]
@@ -11934,7 +12177,7 @@ mod tests {
             ],
             else_body: vec![],
         };
-        let out = recover_tokens_sorted_validation(vec![mangled]);
+        let out = recover_tokens_sorted_validation(vec![mangled.clone()], &["tokens".into()]);
         assert!(
             matches!(out.first(), Some(SorobanStmt::For { var, .. }) if var == "i"),
             "expected a recovered for-loop, got {out:?}"
@@ -11943,6 +12186,35 @@ mod tests {
             assert!(matches!(start, SorobanExpr::U32Literal(1)));
             assert!(matches!(end, SorobanExpr::MethodCall { method, .. } if method == "len"));
         }
+        // Not a list of addresses, or not all the statement does.
+        let kept = |stmt: SorobanStmt, lists: &[String]| {
+            let was = format!("{stmt:?}");
+            let out = recover_tokens_sorted_validation(vec![stmt], lists);
+            assert_eq!(format!("{:?}", out[0]), was);
+        };
+        kept(mangled.clone(), &[]);
+        let SorobanStmt::If {
+            condition,
+            mut then_body,
+            else_body,
+        } = mangled
+        else {
+            unreachable!()
+        };
+        then_body.push(SorobanStmt::Expr(SorobanExpr::InvokeContract {
+            address: Box::new(SorobanExpr::Param("pool".into())),
+            function: Box::new(SorobanExpr::SymbolLiteral("swap".into())),
+            args: vec![],
+            return_type: None,
+        }));
+        kept(
+            SorobanStmt::If {
+                condition,
+                then_body,
+                else_body,
+            },
+            &["tokens".into()],
+        );
     }
 
     /// Gating: a loop with only ONE of the two error codes is NOT a token-sort
@@ -11955,7 +12227,7 @@ mod tests {
                 SorobanStmt::Expr(contract_err("TokensNotSorted", 2002)),
             ],
         };
-        let out = recover_tokens_sorted_validation(vec![only_sorted.clone()]);
+        let out = recover_tokens_sorted_validation(vec![only_sorted.clone()], &["tokens".into()]);
         assert!(
             matches!(out.first(), Some(SorobanStmt::Loop { .. })),
             "must not rewrite a loop missing DuplicatesNotAllowed, got {out:?}"
@@ -12301,9 +12573,9 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_tag_drops_husk_but_leaves_invoke_untyped() {
-        // VecObject (75) has no recoverable element type: drop the husk but keep
-        // the invoke `Val`-typed rather than guess.
+    fn aggregate_tag_drops_husk_and_names_the_collection() {
+        // VecObject (75) names the collection, not its elements: drop the husk
+        // and type the call `Vec<Val>`, which checks the same tag.
         let stmts = vec![
             SorobanStmt::Expr(bare_invoke()),
             unknown_tag_husk(false, 75, false),
@@ -12311,7 +12583,7 @@ mod tests {
         let typed = recover_invoke_return_types(stmts);
         match &typed[0] {
             SorobanStmt::Expr(SorobanExpr::InvokeContract { return_type, .. }) => {
-                assert!(return_type.is_none(), "aggregate tag must not set a type");
+                assert_eq!(return_type.as_deref(), Some("Vec<Val>"));
             }
             other => panic!("expected invoke, got {other:?}"),
         }

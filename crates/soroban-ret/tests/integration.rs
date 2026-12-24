@@ -2325,7 +2325,7 @@ fn xycloans_reads_and_exits_are_recovered() {
         &src,
         "pub fn withdraw(",
         &[
-            "< amount\n            {\n                return Err(Error::InvalidShareBalance);",
+            "if balance < amount {\n                return Err(Error::InvalidShareBalance);",
             ".set(&DataKey::TotSupply, &(tot_supply - amount));",
             "symbol_short!(\"withdrawn\")",
             "return Err(Error::InvalidAmount);",
@@ -7261,4 +7261,68 @@ fn a_reserve_loop_tests_before_it_reads() {
         .collect();
     assert!(!body.contains("res_list.get_unchecked(0)"), "{body}");
     assert!(body.contains("while!todo!(\"unknownvalue\"){let"), "{body}");
+}
+
+/// aqua-amm (issue #66). A swap takes the user's tokens, which the sorted
+/// check had replaced along with the rest of the loop; a new pool is deployed
+/// from the stored hash, whose getter's return was taken for the function's;
+/// a pool is asked for its reserves once; and an event keeps its topics,
+/// where a stale parameter stood.
+#[test]
+fn aqua_amm_does_what_its_entry_points_do() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/aqua-amm-CBQDHNBF.wasm"
+    ))
+    .expect("aqua-amm should decompile");
+    let body = |name: &str| -> String { body_after(&src, name).split_whitespace().collect() };
+    let swap = body("pub fn swap_chained(");
+    assert!(
+        swap.contains("&token_in,&symbol_short!(\"transfer\"),vec![&env,user.into_val(&env)"),
+        "{swap}"
+    );
+    assert!(!swap.contains("swaps_chain.get_unchecked((i-1))"), "{swap}");
+    assert!(!swap.contains("&len,"), "{swap}");
+    let init = body("pub fn init_concentrated_pool(");
+    assert!(
+        init.contains(".deploy_v2(concentrated_pool_hash,"),
+        "{init}"
+    );
+    for error in ["UnsupportedTokensNum", "BadFee"] {
+        assert!(init.contains(error), "{error}: {init}");
+    }
+    let reserves = body("pub fn get_reserves(");
+    assert_eq!(
+        reserves
+            .matches("Symbol::new(&env,\"get_reserves\")")
+            .count(),
+        1,
+        "{reserves}"
+    );
+    let withdraw = body("pub fn withdraw(");
+    assert!(
+        withdraw.contains("into_val(&(symbol_short!(\"withdraw\")),&env)"),
+        "{withdraw}"
+    );
+}
+
+/// The Soroswap factory announces a new pair with the pair count it has just
+/// stored (issue #66). Merged with the read made before the store, the event
+/// gave the old count. The arguments around it are holes, so the equivalence
+/// gate never gets here.
+#[test]
+fn a_new_pair_is_announced_with_the_new_count() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/soroswap-CA4HEQTL.wasm"
+    ))
+    .expect("the factory should decompile");
+    let body: String = body_after(&src, "pub fn create_pair(")
+        .split_whitespace()
+        .collect();
+    let stored = body
+        .find(".set(&DataKey::TotalPairs,&(total_pairs+1))")
+        .unwrap_or_else(|| panic!("{body}"));
+    let after = &body[stored..];
+    let read = ".get::<_,u32>(&DataKey::TotalPairs).unwrap_or(0)";
+    assert!(after.contains(read), "{after}");
+    assert!(!after.contains("new_pairs_length:total_pairs,"), "{after}");
 }

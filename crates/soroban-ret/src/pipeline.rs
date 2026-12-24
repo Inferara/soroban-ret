@@ -241,7 +241,16 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         // `TokensNotSorted` + `DuplicatesNotAllowed` error-code pair, and lift it
         // to the faithful `for i in 1..tokens.len() { … }`. Run pre-optimization
         // while the mangled loop and the recovered error codes are both intact.
-        func.body = recover_tokens_sorted_validation(std::mem::take(&mut func.body));
+        let lists: Vec<String> = func
+            .params
+            .iter()
+            .filter(|p| {
+                matches!(&p.type_def, ScSpecTypeDef::Vec(v)
+                    if matches!(*v.element_type, ScSpecTypeDef::Address))
+            })
+            .map(|p| p.name.clone())
+            .collect();
+        func.body = recover_tokens_sorted_validation(std::mem::take(&mut func.body), &lists);
 
         // Tautological SDK type-tag guards: `<param>.get_tag() == Tag::<T>` where
         // the param's type uniquely fixes the tag (Address→AddressObject, …) is
@@ -1168,6 +1177,20 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         let body = crate::ir::correctness::read_loop_elements_after_the_exit_test(body);
         let body = crate::ir::correctness::hole_reads_of_unfilled_vectors(body);
         let body = crate::ir::correctness::hole_collections_compared_to_numbers(body);
+        let body = crate::ir::correctness::hole_numeric_call_targets(body, &registry);
+        let body = crate::ir::correctness::hole_lost_collection_values(body);
+        let body = match &func.return_type {
+            Some(ret) => crate::ir::correctness::hole_mistyped_tuple_elements(body, ret),
+            None => body,
+        };
+        let body = crate::ir::correctness::type_vectors_compared_to_params(body, &func.params);
+        let body = crate::ir::correctness::type_maps_read_in_place(body);
+        let body = crate::ir::correctness::hole_val_conditions(body);
+        let body = if returns_value {
+            crate::ir::correctness::bind_returned_calls(body)
+        } else {
+            body
+        };
         // An arm of a `Result<(), E>` that ends in `()` is its `Ok(())`.
         let ok_unit = matches!(&func.return_type, Some(ScSpecTypeDef::Result(r))
             if matches!(&*r.ok_type, ScSpecTypeDef::Void)

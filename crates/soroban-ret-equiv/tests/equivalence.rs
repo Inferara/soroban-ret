@@ -143,6 +143,7 @@ const MUST_EXECUTE_CONTRACTS: &[&str] = &[
     "blend-backstop-CAQQR5SW",
     "blend-fixed-pool-CAJJZSGM",
     "blend-yieldblox-pool-CCCCIQSD",
+    "aqua-amm-CBQDHNBF",
 ];
 
 /// Minimum functions differentially executed. Guards against silent coverage
@@ -155,7 +156,9 @@ const MUST_EXECUTE_CONTRACTS: &[&str] = &[
 /// 473: aqua-rewards' 76 functions on top.
 ///
 /// 541: blend-backstop's 16 and the blend pools' 26 each.
-const EXECUTED_FN_FLOOR: usize = 541;
+///
+/// 616: aqua-amm's 75.
+const EXECUTED_FN_FLOOR: usize = 616;
 
 /// Maximum cases that may reach a `todo!()` hole. A case that reaches a hole
 /// is not compared, so without this limit a change that turns working bodies
@@ -319,7 +322,10 @@ const EXECUTED_FN_FLOOR: usize = 541;
 /// 19863: blend-backstop (1340 cases, 10 functions) and the two blend pools
 /// (2330 cases, 19 functions each) compile and run for the first time, with 0
 /// divergences.
-const HOLE_CASE_CEILING: usize = 19863;
+///
+/// 26263: aqua-amm compiles and runs for the first time (6400 cases in 63
+/// functions reach a hole, 0 divergences). Every corpus contract runs.
+const HOLE_CASE_CEILING: usize = 26263;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -396,7 +402,9 @@ const HOLE_CASE_CEILING: usize = 19863;
 /// 189 (see [`HOLE_CASE_CEILING`]).
 ///
 /// 237: blend-backstop's 10 and the blend pools' 19 each.
-const HOLE_FN_CEILING: usize = 237;
+///
+/// 300: aqua-amm's 63.
+const HOLE_FN_CEILING: usize = 300;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against

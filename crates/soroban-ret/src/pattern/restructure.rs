@@ -132,7 +132,46 @@ const MAX_FILL_ITERATIONS: i64 = 64;
 /// through or branch to the fill or to the loop head, or when the trip
 /// count is not exact. Runs before [`restructure_regions`]. Returns how
 /// many it unrolled.
-pub fn unroll_fill_loops(seq: &mut Vec<StructuredBlock>) -> usize {
+///
+/// The counter may also be a local nothing has written yet, which wasm starts
+/// at `0` (issue #66: aqua's `withdraw`): one past the function's `params`,
+/// not written anywhere before the loop, and not inside another loop, whose
+/// earlier pass may have written it.
+pub fn unroll_fill_loops(seq: &mut Vec<StructuredBlock>, params: u32) -> usize {
+    unroll_fill_loops_in(seq, params, &mut std::collections::HashSet::new(), false)
+}
+
+/// Adds the locals `seq` writes, at any depth, to `written`.
+fn written_locals(seq: &[StructuredBlock], written: &mut std::collections::HashSet<u32>) {
+    for b in seq {
+        match b {
+            StructuredBlock::Instruction(WasmInstr::LocalSet(l) | WasmInstr::LocalTee(l)) => {
+                written.insert(*l);
+            }
+            StructuredBlock::Block { body, .. } | StructuredBlock::Loop { body, .. } => {
+                written_locals(body, written)
+            }
+            StructuredBlock::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                written_locals(then_body, written);
+                written_locals(else_body, written);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// [`unroll_fill_loops`] for `seq`, before which the locals `written` may have
+/// been written.
+fn unroll_fill_loops_in(
+    seq: &mut Vec<StructuredBlock>,
+    params: u32,
+    written: &mut std::collections::HashSet<u32>,
+    in_loop: bool,
+) -> usize {
     let mut n = 0;
     let mut i = 0;
     while i < seq.len() {
@@ -144,7 +183,17 @@ pub fn unroll_fill_loops(seq: &mut Vec<StructuredBlock>) -> usize {
                 Some(StructuredBlock::Instruction(WasmInstr::I32Const(c0))),
                 Some(StructuredBlock::Instruction(WasmInstr::LocalSet(c))),
             ) => Some((*c0 as i64, *c)),
-            _ => None,
+            _ => match &seq[i] {
+                StructuredBlock::Loop { body, .. } if !in_loop => match body.first() {
+                    Some(StructuredBlock::Instruction(WasmInstr::LocalGet(c)))
+                        if *c >= params && !written.contains(c) =>
+                    {
+                        Some((0, *c))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
         };
         if let Some((c0, c)) = counter
             && let StructuredBlock::Loop {
@@ -162,19 +211,23 @@ pub fn unroll_fill_loops(seq: &mut Vec<StructuredBlock>) -> usize {
             continue;
         }
         match &mut seq[i] {
-            StructuredBlock::Block { body, .. } | StructuredBlock::Loop { body, .. } => {
-                n += unroll_fill_loops(body)
+            StructuredBlock::Block { body, .. } => {
+                n += unroll_fill_loops_in(body, params, written, in_loop)
+            }
+            StructuredBlock::Loop { body, .. } => {
+                n += unroll_fill_loops_in(body, params, written, true)
             }
             StructuredBlock::IfElse {
                 then_body,
                 else_body,
                 ..
             } => {
-                n += unroll_fill_loops(then_body);
-                n += unroll_fill_loops(else_body);
+                n += unroll_fill_loops_in(then_body, params, written, in_loop);
+                n += unroll_fill_loops_in(else_body, params, written, in_loop);
             }
             _ => {}
         }
+        written_locals(&seq[i..=i], written);
         i += 1;
     }
     n
@@ -332,6 +385,22 @@ fn unroll_fill(body: &[StructuredBlock], c0: i64, c: u32) -> Option<Vec<Structur
 fn fill_step(fill: &[StructuredBlock], c: u32) -> Option<(u32, i32, i64, u32, i32)> {
     use StructuredBlock::Instruction as I;
     use WasmInstr as W;
+    // `buf` may be the frame's base itself.
+    if let [
+        I(W::LocalGet(b)),
+        I(W::LocalGet(g1)),
+        I(W::I32Add),
+        I(W::I64Const(k)),
+        I(W::I64Store(o)),
+        I(W::LocalGet(g2)),
+        I(W::I32Const(step)),
+        I(W::I32Add),
+        I(W::LocalSet(g3)),
+    ] = fill
+    {
+        return ([*g1, *g2, *g3].iter().all(|l| *l == c) && *b != c)
+            .then_some((*b, 0, *k, *o, *step));
+    }
     let [
         I(W::LocalGet(b)),
         I(W::I32Const(off)),
@@ -2641,7 +2710,7 @@ mod tests {
     #[test]
     fn rotated_fill_carrying_a_result_is_unrolled() {
         let mut body = rotated_fill(&[Call(9), LocalSet(5), Br(2)], 0);
-        assert_eq!(unroll_fill_loops(&mut body), 1);
+        assert_eq!(unroll_fill_loops(&mut body, 100), 1);
         let StructuredBlock::Block { body: outer, .. } = &body[0] else {
             panic!("{body:#?}");
         };
@@ -2666,16 +2735,16 @@ mod tests {
     fn fill_loops_the_loop_models_read_are_kept() {
         // The rest returns: nothing after the loop reads the counter.
         let mut body = rotated_fill(&[Call(9), LocalSet(5), Return], 0);
-        assert_eq!(unroll_fill_loops(&mut body), 0);
+        assert_eq!(unroll_fill_loops(&mut body, 100), 0);
         // The rest does not reuse the counter.
         let mut body = rotated_fill(&[Call(9), LocalSet(6), Br(2)], 0);
-        assert_eq!(unroll_fill_loops(&mut body), 0);
+        assert_eq!(unroll_fill_loops(&mut body, 100), 0);
         // The counter never reaches the limit exactly.
         let mut body = rotated_fill(&[Call(9), LocalSet(5), Br(2)], 4);
-        assert_eq!(unroll_fill_loops(&mut body), 0);
+        assert_eq!(unroll_fill_loops(&mut body, 100), 0);
         // The rest goes back to the loop head.
         let mut body = rotated_fill(&[Call(9), LocalSet(5), Br(1)], 0);
-        assert_eq!(unroll_fill_loops(&mut body), 0);
+        assert_eq!(unroll_fill_loops(&mut body, 100), 0);
     }
 
     /// The Soroswap router's `create_pair` shape (issue #239): the fill's
@@ -2699,12 +2768,47 @@ mod tests {
         structurize(&code)
     }
 
+    /// aqua's `withdraw`: the counter is a local nothing has written, and the
+    /// buffer the frame's base. A counter written before, a parameter, or one
+    /// in another loop may not start at `0`.
+    #[test]
+    fn a_fill_may_start_from_an_unwritten_counter() {
+        let fill = |before: Vec<WasmInstr>| {
+            let lp = WasmInstr::Loop {
+                block_type: BlockType::Empty,
+            };
+            let iff = WasmInstr::If {
+                block_type: BlockType::Empty,
+            };
+            let mut code = before;
+            code.extend([lp, LocalGet(5), I32Const(16), I32Eq, iff, Call(9), Else]);
+            code.extend([LocalGet(3), LocalGet(5), I32Add, I64Const(2), I64Store(0)]);
+            code.extend([LocalGet(5), I32Const(8), I32Add, LocalSet(5), Br(1)]);
+            code.extend([End, End]);
+            structurize(&code)
+        };
+        let mut body = fill(vec![]);
+        assert_eq!(unroll_fill_loops(&mut body, 3), 1);
+        assert!(
+            format!("{body:?}").contains("I32Const(8)"),
+            "the second store: {body:?}"
+        );
+        assert_eq!(unroll_fill_loops(&mut fill(vec![]), 6), 0);
+        let written = vec![Call(1), LocalSet(5), Call(2)];
+        assert_eq!(unroll_fill_loops(&mut fill(written), 3), 0);
+        let mut looped = vec![StructuredBlock::Loop {
+            block_type: BlockType::Empty,
+            body: fill(vec![]),
+        }];
+        assert_eq!(unroll_fill_loops(&mut looped, 3), 0);
+    }
+
     #[test]
     fn if_else_fill_runs_its_rest_once_after_the_stores() {
         cov_mark::check!(fill_loop_if_else_unrolled);
         // The rest: a call, a branch to the `if` (its end), one past the loop.
         let mut body = if_else_fill(&[Call(9), BrIf(0), Br(2)], 0);
-        assert_eq!(unroll_fill_loops(&mut body), 1);
+        assert_eq!(unroll_fill_loops(&mut body, 100), 1);
         let StructuredBlock::Block { body: outer, .. } = &body[0] else {
             panic!("{body:#?}");
         };
@@ -2732,10 +2836,10 @@ mod tests {
         assert_eq!(format!("{rest:?}"), format!("{want:?}"));
         // The rest going back to the loop head is refused.
         let mut body = if_else_fill(&[Call(9), Br(1)], 0);
-        assert_eq!(unroll_fill_loops(&mut body), 0);
+        assert_eq!(unroll_fill_loops(&mut body, 100), 0);
         // The counter never reaches the limit exactly.
         let mut body = if_else_fill(&[Call(9), Br(2)], 4);
-        assert_eq!(unroll_fill_loops(&mut body), 0);
+        assert_eq!(unroll_fill_loops(&mut body, 100), 0);
     }
 
     /// rustc's counted copy, `block { loop { .. br_if 1 .. br 0 } }`, leaves
