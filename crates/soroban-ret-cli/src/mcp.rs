@@ -153,8 +153,8 @@ impl Entry {
 
     fn still_decompiling(&self) -> String {
         format!(
-            "Still decompiling after {}s. A large contract can take minutes: call again later. \
-             read_bytecode works meanwhile.",
+            "Still decompiling after {}s. Call again later. read_bytecode works \
+             meanwhile.",
             self.started.elapsed().as_secs()
         )
     }

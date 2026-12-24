@@ -2763,7 +2763,7 @@ impl<'a> LiftContext<'a> {
             },
         });
         let on = |method: &str| {
-            StackVal::HostCallResult(Box::new(SorobanExpr::MethodCall {
+            StackVal::HostCallResult(Shared::new(SorobanExpr::MethodCall {
                 object: Box::new(SorobanExpr::Local(var_idx)),
                 method: method.to_string(),
                 args: Vec::new(),
@@ -2868,7 +2868,7 @@ impl<'a> LiftContext<'a> {
             });
         }
         let limb = |hi: bool| StackVal::I128Limb {
-            value: Box::new(StackVal::LetBinding(var_idx)),
+            value: Shared::new(StackVal::LetBinding(var_idx)),
             hi,
         };
         let mut slots = self.frame_slots.borrow_mut();
@@ -2925,7 +2925,7 @@ impl<'a> LiftContext<'a> {
             },
         });
         let on = |method: &str, args: Vec<SorobanExpr>| {
-            StackVal::HostCallResult(Box::new(SorobanExpr::MethodCall {
+            StackVal::HostCallResult(Shared::new(SorobanExpr::MethodCall {
                 object: Box::new(SorobanExpr::Local(var_idx)),
                 method: method.to_string(),
                 args,
@@ -2942,7 +2942,7 @@ impl<'a> LiftContext<'a> {
             slots.insert(
                 (id, base + off),
                 StackVal::I128Limb {
-                    value: Box::new(value.clone()),
+                    value: Shared::new(value.clone()),
                     hi,
                 },
             );
@@ -3054,7 +3054,7 @@ impl<'a> LiftContext<'a> {
             },
         });
         let on = |method: &str| {
-            StackVal::HostCallResult(Box::new(SorobanExpr::MethodCall {
+            StackVal::HostCallResult(Shared::new(SorobanExpr::MethodCall {
                 object: Box::new(SorobanExpr::Local(var_idx)),
                 method: method.to_string(),
                 args: Vec::new(),
@@ -3198,21 +3198,21 @@ impl<'a> LiftContext<'a> {
         let mut slots = self.frame_slots.borrow_mut();
         slots.insert(
             (*id, base.base),
-            StackVal::HostCallResult(Box::new(SorobanExpr::MethodCall {
+            StackVal::HostCallResult(Shared::new(SorobanExpr::MethodCall {
                 object: Box::new(SorobanExpr::Local(var_s)),
                 method: "is_some".to_string(),
                 args: Vec::new(),
             })),
         );
         for (off, field, part) in &read.cells {
-            let value = StackVal::HostCallResult(Box::new(SorobanExpr::FieldAccess {
+            let value = StackVal::HostCallResult(Shared::new(SorobanExpr::FieldAccess {
                 object: Box::new(unwrapped.clone()),
                 field: field.clone(),
             }));
             let cell = match part {
                 CellPart::Whole => value,
                 CellPart::I128Lo | CellPart::I128Hi => StackVal::I128Limb {
-                    value: Box::new(value),
+                    value: Shared::new(value),
                     hi: *part == CellPart::I128Hi,
                 },
             };
@@ -3355,14 +3355,14 @@ impl<'a> LiftContext<'a> {
         let cells: Vec<(i32, StackVal)> = match sdk_helper_kind(self.wasm_module, target)? {
             SdkHelper::U64Decode => vec![(
                 8,
-                StackVal::HostCallResult(Box::new(SorobanExpr::Param(p.clone()))),
+                StackVal::HostCallResult(Shared::new(SorobanExpr::Param(p.clone()))),
             )],
             SdkHelper::I128Decode => (0..2)
                 .map(|k| {
                     (
                         8 + 8 * k,
                         StackVal::I128Limb {
-                            value: Box::new(StackVal::Param(p.clone())),
+                            value: Shared::new(StackVal::Param(p.clone())),
                             hi: k == 1,
                         },
                     )
@@ -3544,7 +3544,7 @@ impl<'a> LiftContext<'a> {
             }
         }
         self.stack
-            .push(StackVal::HostCallResult(Box::new(SorobanExpr::Local(v))));
+            .push(StackVal::HostCallResult(Shared::new(SorobanExpr::Local(v))));
         cov_mark::hit!(struct_option_reencode_folded);
         Some(true)
     }
@@ -3807,7 +3807,7 @@ impl<'a> LiftContext<'a> {
                 Some(&slots),
             ))
         };
-        let result = StackVal::HostCallResult(Box::new(SorobanExpr::MethodCall {
+        let result = StackVal::HostCallResult(Shared::new(SorobanExpr::MethodCall {
             object: Box::new(x),
             method: "isqrt".to_string(),
             args: Vec::new(),
@@ -3817,7 +3817,7 @@ impl<'a> LiftContext<'a> {
             slots.insert(
                 (*id, base.base + off),
                 StackVal::I128Limb {
-                    value: Box::new(result.clone()),
+                    value: Shared::new(result.clone()),
                     hi,
                 },
             );
@@ -3923,7 +3923,7 @@ impl<'a> LiftContext<'a> {
             } else {
                 (a_expr, b_expr)
             };
-            StackVal::HostCallResult(Box::new(SorobanExpr::MethodCall {
+            StackVal::HostCallResult(Shared::new(SorobanExpr::MethodCall {
                 object: Box::new(SorobanExpr::MethodCall {
                     object: Box::new(a_expr),
                     method: "checked_mul".to_string(),
@@ -3933,7 +3933,7 @@ impl<'a> LiftContext<'a> {
                 args: Vec::new(),
             }))
         });
-        let result = StackVal::HostCallResult(Box::new(result_expr));
+        let result = StackVal::HostCallResult(Shared::new(result_expr));
         if let (Some(i), Some(flag)) = (intr.overflow_flag_arg, overflow)
             && let Some(StackVal::FrameSlot(id, base)) = args.get(i)
             && base.is_static()
@@ -3975,14 +3975,14 @@ impl<'a> LiftContext<'a> {
                 slots.insert(
                     (*id, base.base + intr.res_lo_off),
                     StackVal::I128Limb {
-                        value: Box::new(result.clone()),
+                        value: Shared::new(result.clone()),
                         hi: false,
                     },
                 );
                 slots.insert(
                     (*id, base.base + intr.res_hi_off),
                     StackVal::I128Limb {
-                        value: Box::new(result.clone()),
+                        value: Shared::new(result.clone()),
                         hi: true,
                     },
                 );
@@ -4090,7 +4090,8 @@ impl<'a> LiftContext<'a> {
         // The Result's i128 value lives at ptr+8 / ptr+16 (after the discriminant
         // at +0). Only fire when both limbs reconstruct to a fully-recovered i128.
         let value = self.recover_clean_i128(id, base, 8, 16)?;
-        self.stack.push(StackVal::HostCallResult(Box::new(value)));
+        self.stack
+            .push(StackVal::HostCallResult(Shared::new(value)));
         self.found_host_calls = true;
         Some(true)
     }
@@ -4232,7 +4233,8 @@ impl<'a> LiftContext<'a> {
                     then_val: Box::new(SorobanExpr::Some(Box::new(expr(v)))),
                     else_val: Box::new(SorobanExpr::None),
                 };
-                self.stack.push(StackVal::HostCallResult(Box::new(value)));
+                self.stack
+                    .push(StackVal::HostCallResult(Shared::new(value)));
                 Some(true)
             }
             _ => None,
@@ -4292,11 +4294,12 @@ impl<'a> LiftContext<'a> {
                     }
                     Some(_) => {
                         cov_mark::hit!(sdk_int_encode_reinterpreted);
-                        self.stack
-                            .push(StackVal::HostCallResult(Box::new(SorobanExpr::CastAs {
+                        self.stack.push(StackVal::HostCallResult(Shared::new(
+                            SorobanExpr::CastAs {
                                 value: Box::new(expr),
                                 target_type: want.to_string(),
-                            })));
+                            },
+                        )));
                     }
                     None if settled => {
                         cov_mark::hit!(sdk_int_encode_folded);
@@ -4353,7 +4356,7 @@ impl<'a> LiftContext<'a> {
         {
             Some(v) => {
                 cov_mark::hit!(result_encode_ok);
-                self.stack.push(StackVal::HostCallResult(Box::new(v)));
+                self.stack.push(StackVal::HostCallResult(Shared::new(v)));
             }
             None => {
                 cov_mark::hit!(result_encode_unknown);
@@ -4417,7 +4420,7 @@ impl<'a> LiftContext<'a> {
         // keeps its lifted body (the arithmetic-only shortcut would replace
         // it, time checks included, by its return value).
         self.found_host_calls = true;
-        self.stack.push(StackVal::HostCallResult(Box::new(
+        self.stack.push(StackVal::HostCallResult(Shared::new(
             SorobanExpr::ValConvert {
                 value: Box::new(SorobanExpr::LedgerTimestamp),
                 target_type: "u64".to_string(),
@@ -4506,7 +4509,7 @@ impl<'a> LiftContext<'a> {
             return None;
         }
         cov_mark::hit!(symbol_new_call_executed);
-        self.stack.push(StackVal::HostCallResult(Box::new(
+        self.stack.push(StackVal::HostCallResult(Shared::new(
             SorobanExpr::SymbolLiteral(name),
         )));
         self.found_host_calls = true;
@@ -4546,7 +4549,7 @@ impl<'a> LiftContext<'a> {
         if !base.is_static() {
             return None;
         }
-        let symbol = StackVal::HostCallResult(Box::new(SorobanExpr::SymbolLiteral(name)));
+        let symbol = StackVal::HostCallResult(Shared::new(SorobanExpr::SymbolLiteral(name)));
         self.store_frame_slot(*id, base.base + 8, symbol, 8);
         self.store_frame_slot(*id, base.base, StackVal::I32(0), 4);
         self.found_host_calls = true;
@@ -4602,14 +4605,14 @@ impl<'a> LiftContext<'a> {
         self.store_frame_slot(
             id,
             base + layout.val_off,
-            StackVal::HostCallResult(Box::new(unwrapped)),
+            StackVal::HostCallResult(Shared::new(unwrapped)),
             8,
         );
         // The tag is `1` (`Some` of a small `u32`) when the element is
         // found and `0` when it is not: a `u32` index is always small, so
         // `2` never occurs. A constant `1` folded the caller's `None` arm
         // away, which reflector's `add_assets` takes to add a new asset.
-        let is_some = StackVal::HostCallResult(Box::new(SorobanExpr::MethodCall {
+        let is_some = StackVal::HostCallResult(Shared::new(SorobanExpr::MethodCall {
             object: Box::new(opt_expr),
             method: "is_some".to_string(),
             args: Vec::new(),
@@ -4618,9 +4621,9 @@ impl<'a> LiftContext<'a> {
             id,
             base + layout.tag_off,
             StackVal::Select {
-                cond: Box::new(is_some),
-                then_val: Box::new(StackVal::I32(1)),
-                else_val: Box::new(StackVal::I32(0)),
+                cond: Shared::new(is_some),
+                then_val: Shared::new(StackVal::I32(1)),
+                else_val: Shared::new(StackVal::I32(0)),
             },
             4,
         );
@@ -4693,13 +4696,13 @@ impl<'a> LiftContext<'a> {
         self.store_frame_slot(
             id,
             base + layout.value_off,
-            StackVal::HostCallResult(Box::new(value)),
+            StackVal::HostCallResult(Shared::new(value)),
             8,
         );
         self.store_frame_slot(
             id,
             base + layout.flag_off,
-            StackVal::HostCallResult(Box::new(flag)),
+            StackVal::HostCallResult(Shared::new(flag)),
             8,
         );
         self.found_host_calls = true;
@@ -5099,7 +5102,7 @@ impl<'a> LiftContext<'a> {
         let Some(key) = descriptor_key_from_ptr(self.wasm_module, target_idx, ptr) else {
             return false;
         };
-        self.stack.push(StackVal::HostCallResult(Box::new(key)));
+        self.stack.push(StackVal::HostCallResult(Shared::new(key)));
         true
     }
 
@@ -5280,7 +5283,7 @@ impl<'a> LiftContext<'a> {
             eprintln!("[FDK] ctor={target_idx} FOLDED -> {key:?}");
         }
         cov_mark::hit!(frame_descriptor_key_folded);
-        self.stack.push(StackVal::HostCallResult(Box::new(key)));
+        self.stack.push(StackVal::HostCallResult(Shared::new(key)));
         // Deliberately NOT `found_host_calls = true` (unlike the dispatcher
         // fold): the ctor is a pure key derivation, and claiming a host call
         // here flips an enclosing pure helper's inline onto the effectful
@@ -5357,7 +5360,7 @@ impl<'a> LiftContext<'a> {
                 args[0]
             );
         }
-        self.stack.push(StackVal::HostCallResult(Box::new(key)));
+        self.stack.push(StackVal::HostCallResult(Shared::new(key)));
         self.found_host_calls = true;
         true
     }
@@ -5900,7 +5903,7 @@ impl<'a> LiftContext<'a> {
                     };
                     self.frame_slots.borrow_mut().insert(
                         (frame_id, base + (i as i32) * 8),
-                        StackVal::HostCallResult(Box::new(field_expr)),
+                        StackVal::HostCallResult(Shared::new(field_expr)),
                     );
                 }
                 self.note_stored_type(&map_expr, &field_names);
@@ -5963,7 +5966,9 @@ impl<'a> LiftContext<'a> {
         if expr_contains_invoke_contract(&payload) {
             slots.insert(
                 (id, base),
-                StackVal::HostCallResult(Box::new(SorobanExpr::SretResult(payload))),
+                StackVal::HostCallResult(Shared::new(SorobanExpr::SretResult(Box::new(
+                    payload.take(),
+                )))),
             );
             cov_mark::hit!(sret_discriminant_modeled);
         }
@@ -6241,7 +6246,7 @@ impl<'a> LiftContext<'a> {
         let seed = match site {
             None => return,
             Some(GetSite::Bound(name)) => {
-                StackVal::HostCallResult(Box::new(SorobanExpr::NamedLocal(name)))
+                StackVal::HostCallResult(Shared::new(SorobanExpr::NamedLocal(name)))
             }
             Some(GetSite::Orphan(i)) => {
                 let var_idx = self.locals.len() as u32;
@@ -6330,14 +6335,14 @@ impl<'a> LiftContext<'a> {
             slots.insert(
                 (out_id, out_base),
                 StackVal::I128Limb {
-                    value: Box::new(value.clone()),
+                    value: Shared::new(value.clone()),
                     hi: false,
                 },
             );
             slots.insert(
                 (out_id, out_base + 8),
                 StackVal::I128Limb {
-                    value: Box::new(value),
+                    value: Shared::new(value),
                     hi: true,
                 },
             );
@@ -6438,14 +6443,14 @@ impl<'a> LiftContext<'a> {
         slots.insert(
             (id, base),
             StackVal::I128Limb {
-                value: Box::new(limb_source.clone()),
+                value: Shared::new(limb_source.clone()),
                 hi: false,
             },
         );
         slots.insert(
             (id, base + 8),
             StackVal::I128Limb {
-                value: Box::new(limb_source),
+                value: Shared::new(limb_source),
                 hi: true,
             },
         );
@@ -6618,7 +6623,7 @@ impl<'a> LiftContext<'a> {
         else {
             return;
         };
-        let SorobanExpr::SretResult(call) = *marker else {
+        let SorobanExpr::SretResult(call) = marker.take() else {
             return;
         };
         if !matches!(
@@ -6673,7 +6678,7 @@ impl<'a> LiftContext<'a> {
         // A status already read once tests the bound result.
         if let SorobanExpr::Local(var_idx) = **call {
             cov_mark::hit!(try_call_status_reread);
-            return Some(StackVal::HostCallResult(Box::new(
+            return Some(StackVal::HostCallResult(Shared::new(
                 SorobanExpr::MethodCall {
                     object: Box::new(SorobanExpr::Local(var_idx)),
                     method: if ne { "is_err" } else { "is_ok" }.to_string(),
@@ -6706,11 +6711,11 @@ impl<'a> LiftContext<'a> {
         // The call's result, and any saved copy of its status, now read the
         // binding; the status keeps its proof.
         let bound = StackVal::LetBinding(var_idx);
-        let result = StackVal::HostCallResult(call.clone());
+        let result = StackVal::HostCallResult(Shared::new((**call).clone()));
         let marker = StackVal::HostCallResult(status.clone());
-        let bound_marker = StackVal::HostCallResult(Box::new(SorobanExpr::SretResult(Box::new(
-            SorobanExpr::Local(var_idx),
-        ))));
+        let bound_marker = StackVal::HostCallResult(Shared::new(SorobanExpr::SretResult(
+            Box::new(SorobanExpr::Local(var_idx)),
+        )));
         self.try_call_ok_statuses
             .borrow_mut()
             .push((SorobanExpr::Local(var_idx), Some(ok)));
@@ -6727,7 +6732,7 @@ impl<'a> LiftContext<'a> {
             .for_each(rebind);
         self.frame_slots.borrow_mut().values_mut().for_each(rebind);
         cov_mark::hit!(try_call_status_test_bound);
-        Some(StackVal::HostCallResult(Box::new(
+        Some(StackVal::HostCallResult(Shared::new(
             SorobanExpr::MethodCall {
                 object: Box::new(SorobanExpr::Local(var_idx)),
                 method: if ne { "is_err" } else { "is_ok" }.to_string(),
@@ -6800,7 +6805,7 @@ impl<'a> LiftContext<'a> {
         let lhs = Box::new(SorobanExpr::Local(var_idx));
         let rhs = Box::new(ok(ok(SorobanExpr::Void)));
         cov_mark::hit!(try_invoke_void_test_bound);
-        Some(StackVal::HostCallResult(Box::new(if ne {
+        Some(StackVal::HostCallResult(Shared::new(if ne {
             SorobanExpr::Ne(lhs, rhs)
         } else {
             SorobanExpr::Eq(lhs, rhs)
@@ -6893,7 +6898,7 @@ impl<'a> LiftContext<'a> {
             return;
         }
         let target = class.target();
-        let conv = StackVal::HostCallResult(Box::new(SorobanExpr::ValConvert {
+        let conv = StackVal::HostCallResult(Shared::new(SorobanExpr::ValConvert {
             value: Box::new(stack_val_to_expr(
                 operand,
                 self.params,
@@ -6911,14 +6916,14 @@ impl<'a> LiftContext<'a> {
                 slots.insert(
                     (id, base + 8),
                     StackVal::I128Limb {
-                        value: Box::new(conv.clone()),
+                        value: Shared::new(conv.clone()),
                         hi: false,
                     },
                 );
                 slots.insert(
                     (id, base + 16),
                     StackVal::I128Limb {
-                        value: Box::new(conv),
+                        value: Shared::new(conv),
                         hi: true,
                     },
                 );
@@ -6927,14 +6932,14 @@ impl<'a> LiftContext<'a> {
                 slots.insert(
                     (id, base + 16),
                     StackVal::I128Limb {
-                        value: Box::new(conv.clone()),
+                        value: Shared::new(conv.clone()),
                         hi: false,
                     },
                 );
                 slots.insert(
                     (id, base + 24),
                     StackVal::I128Limb {
-                        value: Box::new(conv),
+                        value: Shared::new(conv),
                         hi: true,
                     },
                 );
@@ -7745,7 +7750,7 @@ impl<'a> LiftContext<'a> {
                             "obj_to_i128_lo64" | "obj_to_u128_lo64" => {
                                 let src = raw_args.into_iter().next().unwrap_or(StackVal::Unknown);
                                 self.stack.push(StackVal::I128Limb {
-                                    value: Box::new(src),
+                                    value: Shared::new(src),
                                     hi: false,
                                 });
                                 return;
@@ -7753,7 +7758,7 @@ impl<'a> LiftContext<'a> {
                             "obj_to_i128_hi64" | "obj_to_u128_hi64" => {
                                 let src = raw_args.into_iter().next().unwrap_or(StackVal::Unknown);
                                 self.stack.push(StackVal::I128Limb {
-                                    value: Box::new(src),
+                                    value: Shared::new(src),
                                     hi: true,
                                 });
                                 return;
@@ -7835,7 +7840,7 @@ impl<'a> LiftContext<'a> {
                     // Push result(s) onto stack
                     for _ in 0..num_results {
                         self.stack
-                            .push(StackVal::HostCallResult(Box::new(expr.clone())));
+                            .push(StackVal::HostCallResult(Shared::new(expr.clone())));
                     }
 
                     // Struct constructs are value expressions, not side-effecting statements.
@@ -7890,7 +7895,7 @@ impl<'a> LiftContext<'a> {
                         // The key the constructor's own bytecode builds for
                         // this constant (issue #80).
                         cov_mark::hit!(immediate_key_ctor_evaluated);
-                        self.stack.push(StackVal::HostCallResult(Box::new(key)));
+                        self.stack.push(StackVal::HostCallResult(Shared::new(key)));
                         true
                     } else if let Some(variant_idx) = first_arg_i32 {
                         let variant_idx = variant_idx as usize;
@@ -7956,7 +7961,7 @@ impl<'a> LiftContext<'a> {
                                         let sym = SorobanExpr::SymbolLiteral(
                                             variants[variant_idx].clone(),
                                         );
-                                        self.stack.push(StackVal::HostCallResult(Box::new(
+                                        self.stack.push(StackVal::HostCallResult(Shared::new(
                                             SorobanExpr::VecConstruct(vec![sym]),
                                         )));
                                         return Some(true);
@@ -8069,7 +8074,7 @@ impl<'a> LiftContext<'a> {
                             {
                                 if num_results > 0 {
                                     self.stack
-                                        .push(StackVal::HostCallResult(Box::new(tuple_expr)));
+                                        .push(StackVal::HostCallResult(Shared::new(tuple_expr)));
                                 }
                                 self.found_host_calls = true;
                                 true
@@ -8116,7 +8121,7 @@ impl<'a> LiftContext<'a> {
                                     // result_ptr + 8 = the constructed struct Val
                                     self.frame_slots.borrow_mut().insert(
                                         (*id, base.base + 8),
-                                        StackVal::HostCallResult(Box::new(struct_expr)),
+                                        StackVal::HostCallResult(Shared::new(struct_expr)),
                                     );
                                 }
                             }
@@ -8157,8 +8162,9 @@ impl<'a> LiftContext<'a> {
                                             field_names.into_iter().zip(values).collect();
                                         let struct_expr =
                                             SorobanExpr::StructConstruct { type_name, fields };
-                                        self.stack
-                                            .push(StackVal::HostCallResult(Box::new(struct_expr)));
+                                        self.stack.push(StackVal::HostCallResult(Shared::new(
+                                            struct_expr,
+                                        )));
                                         self.found_host_calls = true;
                                         // Already pushed result; skip normal inlining
                                         return;
@@ -8262,7 +8268,7 @@ impl<'a> LiftContext<'a> {
                                 None
                             };
                             let enum_val = match enum_expr {
-                                Some(e) => StackVal::HostCallResult(Box::new(e)),
+                                Some(e) => StackVal::HostCallResult(Shared::new(e)),
                                 None => StackVal::Unknown,
                             };
 
@@ -8490,7 +8496,7 @@ impl<'a> LiftContext<'a> {
                             // would demote the binding while its field
                             // seeds survive — unbound `var_N`).
                             let field = |name: &str| {
-                                StackVal::HostCallResult(Box::new(SorobanExpr::FieldAccess {
+                                StackVal::HostCallResult(Shared::new(SorobanExpr::FieldAccess {
                                     object: Box::new(SorobanExpr::Local(var_idx)),
                                     field: name.to_string(),
                                 }))
@@ -8504,14 +8510,14 @@ impl<'a> LiftContext<'a> {
                             slots.insert(
                                 (out_id, out_base),
                                 StackVal::I128Limb {
-                                    value: Box::new(u128_val.clone()),
+                                    value: Shared::new(u128_val.clone()),
                                     hi: false,
                                 },
                             );
                             slots.insert(
                                 (out_id, out_base + 8),
                                 StackVal::I128Limb {
-                                    value: Box::new(u128_val),
+                                    value: Shared::new(u128_val),
                                     hi: true,
                                 },
                             );
@@ -8652,8 +8658,9 @@ impl<'a> LiftContext<'a> {
                                             object: Box::new(struct_expr.clone()),
                                             field: name.clone(),
                                         };
-                                        let value =
-                                            StackVal::HostCallResult(Box::new(field_expr.clone()));
+                                        let value = StackVal::HostCallResult(Shared::new(
+                                            field_expr.clone(),
+                                        ));
                                         // A 128-bit field is two words, its
                                         // low one first (issue #66: comet's
                                         // `get_balance` encodes a record's
@@ -8673,7 +8680,7 @@ impl<'a> LiftContext<'a> {
                                                 slots.insert(
                                                     (*id, base.base + off + 8 * hi as i32),
                                                     StackVal::I128Limb {
-                                                        value: Box::new(value.clone()),
+                                                        value: Shared::new(value.clone()),
                                                         hi,
                                                     },
                                                 );
@@ -8720,7 +8727,7 @@ impl<'a> LiftContext<'a> {
                                         };
                                         self.frame_slots.borrow_mut().insert(
                                             (*id, base.base + (i as i32) * 8),
-                                            StackVal::HostCallResult(Box::new(elem_expr)),
+                                            StackVal::HostCallResult(Shared::new(elem_expr)),
                                         );
                                     }
                                 }
@@ -8865,7 +8872,7 @@ impl<'a> LiftContext<'a> {
 
                                     // Push result to stack (for return value) or emit as Let
                                     let mut result_val =
-                                        StackVal::HostCallResult(Box::new(get_expr.clone()));
+                                        StackVal::HostCallResult(Shared::new(get_expr.clone()));
                                     if num_results > 0 {
                                         self.stack.push(result_val.clone());
                                     } else {
@@ -8908,14 +8915,14 @@ impl<'a> LiftContext<'a> {
                                         fs.insert(
                                             (*frame_id, base.base + 16),
                                             StackVal::I128Limb {
-                                                value: Box::new(result_val.clone()),
+                                                value: Shared::new(result_val.clone()),
                                                 hi: false,
                                             },
                                         );
                                         fs.insert(
                                             (*frame_id, base.base + 24),
                                             StackVal::I128Limb {
-                                                value: Box::new(result_val),
+                                                value: Shared::new(result_val),
                                                 hi: true,
                                             },
                                         );
@@ -9157,7 +9164,7 @@ impl<'a> LiftContext<'a> {
                                     };
                                     self.frame_slots.borrow_mut().insert(
                                         (id, base + offset),
-                                        StackVal::HostCallResult(Box::new(field_expr)),
+                                        StackVal::HostCallResult(Shared::new(field_expr)),
                                     );
                                 }
                             }
@@ -9382,7 +9389,7 @@ impl<'a> LiftContext<'a> {
                                 }
                                 if num_results > 0 {
                                     let rv = return_expr
-                                        .map(|e| StackVal::HostCallResult(Box::new(e)))
+                                        .map(|e| StackVal::HostCallResult(Shared::new(e)))
                                         .unwrap_or(StackVal::Unknown);
                                     for _ in 0..num_results {
                                         self.stack.push(rv.clone());
@@ -9432,7 +9439,7 @@ impl<'a> LiftContext<'a> {
                                                 })
                                                 .collect();
                                             if idx < variants.len() && variants[idx] != *sym {
-                                                rv = StackVal::HostCallResult(Box::new(
+                                                rv = StackVal::HostCallResult(Shared::new(
                                                     SorobanExpr::VecConstruct(vec![
                                                         SorobanExpr::SymbolLiteral(
                                                             variants[idx].clone(),
@@ -9522,9 +9529,11 @@ impl<'a> LiftContext<'a> {
                             },
                         ));
                     }
-                    _ => self
-                        .stack
-                        .push(StackVal::BinOp(Box::new(a), BinOper::Add, Box::new(b))),
+                    _ => self.stack.push(StackVal::BinOp(
+                        Shared::new(a),
+                        BinOper::Add,
+                        Shared::new(b),
+                    )),
                 }
             }
             WasmInstr::I64Sub | WasmInstr::I32Sub => {
@@ -9556,9 +9565,11 @@ impl<'a> LiftContext<'a> {
                             },
                         ));
                     }
-                    _ => self
-                        .stack
-                        .push(StackVal::BinOp(Box::new(a), BinOper::Sub, Box::new(b))),
+                    _ => self.stack.push(StackVal::BinOp(
+                        Shared::new(a),
+                        BinOper::Sub,
+                        Shared::new(b),
+                    )),
                 }
             }
             WasmInstr::I64Mul | WasmInstr::I32Mul => {
@@ -9571,9 +9582,11 @@ impl<'a> LiftContext<'a> {
                     (StackVal::I64(x), StackVal::I64(y)) => {
                         self.stack.push(StackVal::I64(x.wrapping_mul(*y)));
                     }
-                    _ => self
-                        .stack
-                        .push(StackVal::BinOp(Box::new(a), BinOper::Mul, Box::new(b))),
+                    _ => self.stack.push(StackVal::BinOp(
+                        Shared::new(a),
+                        BinOper::Mul,
+                        Shared::new(b),
+                    )),
                 }
             }
 
@@ -9591,7 +9604,7 @@ impl<'a> LiftContext<'a> {
                     self.stack.push(f);
                 } else {
                     self.stack
-                        .push(StackVal::Compare(Box::new(a), CmpOp::Eq, Box::new(b)));
+                        .push(StackVal::Compare(Shared::new(a), CmpOp::Eq, Shared::new(b)));
                 }
             }
             WasmInstr::I64Eq => {
@@ -9612,7 +9625,7 @@ impl<'a> LiftContext<'a> {
                     (a, b)
                 };
                 self.stack
-                    .push(StackVal::Compare(Box::new(a), CmpOp::Eq, Box::new(b)));
+                    .push(StackVal::Compare(Shared::new(a), CmpOp::Eq, Shared::new(b)));
             }
             WasmInstr::I32Ne | WasmInstr::I64Ne => {
                 let b = self.stack.pop().unwrap_or(StackVal::Unknown);
@@ -9639,7 +9652,7 @@ impl<'a> LiftContext<'a> {
                 if matches!(instr, WasmInstr::I64Ne)
                     && let Some(f) = self.fold_limb_zero_compare(&a, &b)
                 {
-                    self.stack.push(StackVal::Eqz(Box::new(f)));
+                    self.stack.push(StackVal::Eqz(Shared::new(f)));
                     return;
                 }
                 let (a, b) = if self.exact_function && matches!(instr, WasmInstr::I64Ne) {
@@ -9648,7 +9661,7 @@ impl<'a> LiftContext<'a> {
                     (a, b)
                 };
                 self.stack
-                    .push(StackVal::Compare(Box::new(a), CmpOp::Ne, Box::new(b)));
+                    .push(StackVal::Compare(Shared::new(a), CmpOp::Ne, Shared::new(b)));
             }
             WasmInstr::I32LtS | WasmInstr::I64LtS => {
                 let b = self.stack.pop().unwrap_or(StackVal::Unknown);
@@ -9659,19 +9672,28 @@ impl<'a> LiftContext<'a> {
                     self.stack.push(v);
                     return;
                 }
-                self.stack
-                    .push(StackVal::Compare(Box::new(a), CmpOp::LtS, Box::new(b)));
+                self.stack.push(StackVal::Compare(
+                    Shared::new(a),
+                    CmpOp::LtS,
+                    Shared::new(b),
+                ));
             }
             WasmInstr::I32LtU | WasmInstr::I64LtU => {
                 let (a, b) = self.pop_order_operands();
-                self.stack
-                    .push(StackVal::Compare(Box::new(a), CmpOp::LtU, Box::new(b)));
+                self.stack.push(StackVal::Compare(
+                    Shared::new(a),
+                    CmpOp::LtU,
+                    Shared::new(b),
+                ));
             }
             WasmInstr::I32GtS | WasmInstr::I64GtS => {
                 let b = self.stack.pop().unwrap_or(StackVal::Unknown);
                 let a = self.stack.pop().unwrap_or(StackVal::Unknown);
-                self.stack
-                    .push(StackVal::Compare(Box::new(a), CmpOp::GtS, Box::new(b)));
+                self.stack.push(StackVal::Compare(
+                    Shared::new(a),
+                    CmpOp::GtS,
+                    Shared::new(b),
+                ));
             }
             WasmInstr::I32GtU | WasmInstr::I64GtU => {
                 let (a, b) = self.pop_order_operands();
@@ -9682,20 +9704,29 @@ impl<'a> LiftContext<'a> {
                 if let (Some(av), Some(bv)) = (to_u64(&a), to_u64(&b)) {
                     self.stack.push(StackVal::I32(if av > bv { 1 } else { 0 }));
                 } else {
-                    self.stack
-                        .push(StackVal::Compare(Box::new(a), CmpOp::GtU, Box::new(b)));
+                    self.stack.push(StackVal::Compare(
+                        Shared::new(a),
+                        CmpOp::GtU,
+                        Shared::new(b),
+                    ));
                 }
             }
             WasmInstr::I32LeS | WasmInstr::I64LeS => {
                 let b = self.stack.pop().unwrap_or(StackVal::Unknown);
                 let a = self.stack.pop().unwrap_or(StackVal::Unknown);
-                self.stack
-                    .push(StackVal::Compare(Box::new(a), CmpOp::LeS, Box::new(b)));
+                self.stack.push(StackVal::Compare(
+                    Shared::new(a),
+                    CmpOp::LeS,
+                    Shared::new(b),
+                ));
             }
             WasmInstr::I32LeU | WasmInstr::I64LeU => {
                 let (a, b) = self.pop_order_operands();
-                self.stack
-                    .push(StackVal::Compare(Box::new(a), CmpOp::LeU, Box::new(b)));
+                self.stack.push(StackVal::Compare(
+                    Shared::new(a),
+                    CmpOp::LeU,
+                    Shared::new(b),
+                ));
             }
             WasmInstr::I32GeS | WasmInstr::I64GeS => {
                 let b = self.stack.pop().unwrap_or(StackVal::Unknown);
@@ -9706,13 +9737,19 @@ impl<'a> LiftContext<'a> {
                     self.stack.push(v);
                     return;
                 }
-                self.stack
-                    .push(StackVal::Compare(Box::new(a), CmpOp::GeS, Box::new(b)));
+                self.stack.push(StackVal::Compare(
+                    Shared::new(a),
+                    CmpOp::GeS,
+                    Shared::new(b),
+                ));
             }
             WasmInstr::I32GeU | WasmInstr::I64GeU => {
                 let (a, b) = self.pop_order_operands();
-                self.stack
-                    .push(StackVal::Compare(Box::new(a), CmpOp::GeU, Box::new(b)));
+                self.stack.push(StackVal::Compare(
+                    Shared::new(a),
+                    CmpOp::GeU,
+                    Shared::new(b),
+                ));
             }
             WasmInstr::I32Eqz | WasmInstr::I64Eqz => {
                 let a = self.stack.pop().unwrap_or(StackVal::Unknown);
@@ -9723,7 +9760,7 @@ impl<'a> LiftContext<'a> {
                 {
                     self.stack.push(f);
                 } else {
-                    self.stack.push(StackVal::Eqz(Box::new(a)));
+                    self.stack.push(StackVal::Eqz(Shared::new(a)));
                 }
             }
 
@@ -9739,15 +9776,17 @@ impl<'a> LiftContext<'a> {
                     // Only apply to Params — non-Params may be Val-encode intermediates.
                     (_, Some(n)) if (1..=3).contains(&n) && matches!(a, StackVal::Param(_)) => {
                         self.stack.push(StackVal::BinOp(
-                            Box::new(a),
+                            Shared::new(a),
                             BinOper::Mul,
-                            Box::new(StackVal::I64(1i64 << n)),
+                            Shared::new(StackVal::I64(1i64 << n)),
                         ));
                     }
                     // Track as BinOp so strip_val_encode can later remove the (inner << N) part.
-                    _ => self
-                        .stack
-                        .push(StackVal::BinOp(Box::new(a), BinOper::Shl, Box::new(b))),
+                    _ => self.stack.push(StackVal::BinOp(
+                        Shared::new(a),
+                        BinOper::Shl,
+                        Shared::new(b),
+                    )),
                 }
             }
             WasmInstr::I64ShrU => {
@@ -9765,9 +9804,9 @@ impl<'a> LiftContext<'a> {
                     // This is how `b *= 2` gets compiled for u32 parameters.
                     (_, Some(31)) if matches!(a, StackVal::Param(_)) => {
                         self.stack.push(StackVal::BinOp(
-                            Box::new(a),
+                            Shared::new(a),
                             BinOper::Mul,
-                            Box::new(StackVal::I64(2)),
+                            Shared::new(StackVal::I64(2)),
                         ));
                     }
                     // Preserve Param identity through other shifts (e.g., >> 8 for U64Small).
@@ -9781,9 +9820,11 @@ impl<'a> LiftContext<'a> {
                 match (to_u64(&a), to_u64(&b)) {
                     (Some(av), Some(bv)) => self.stack.push(StackVal::I64((av | bv) as i64)),
                     // Track as BinOp so strip_val_encode can later remove the `| tag` part.
-                    _ => self
-                        .stack
-                        .push(StackVal::BinOp(Box::new(a), BinOper::Or, Box::new(b))),
+                    _ => self.stack.push(StackVal::BinOp(
+                        Shared::new(a),
+                        BinOper::Or,
+                        Shared::new(b),
+                    )),
                 }
             }
             WasmInstr::I64And => {
@@ -9794,17 +9835,24 @@ impl<'a> LiftContext<'a> {
                     // `lo & hi` of one `i128`: kept for the `== -1` test
                     // (`fold_limb_all_ones_test`); anything else renders it
                     // as unknown, as before.
-                    _ if self.exact_function && limb_pair_value(&a, &b).is_some() => self
-                        .stack
-                        .push(StackVal::BinOp(Box::new(a), BinOper::And, Box::new(b))),
+                    _ if self.exact_function && limb_pair_value(&a, &b).is_some() => {
+                        self.stack.push(StackVal::BinOp(
+                            Shared::new(a),
+                            BinOper::And,
+                            Shared::new(b),
+                        ))
+                    }
                     // `(x ^ y) & (x ^ r)`: the compiler's overflow test
                     // (`i128_overflow_test`); unknown anywhere else.
                     _ if self.exact_function
                         && matches!(a, StackVal::BinOp(_, BinOper::Xor, _))
                         && matches!(b, StackVal::BinOp(_, BinOper::Xor, _)) =>
                     {
-                        self.stack
-                            .push(StackVal::BinOp(Box::new(a), BinOper::And, Box::new(b)))
+                        self.stack.push(StackVal::BinOp(
+                            Shared::new(a),
+                            BinOper::And,
+                            Shared::new(b),
+                        ))
                     }
                     // `<x>.len() & 0xFFFF_FFFF_0000_0000`, or the same mask on
                     // a declared `u32` parameter: the tag-clearing mask on a raw
@@ -9816,16 +9864,16 @@ impl<'a> LiftContext<'a> {
                     // val-preserving-mask arm below would erase the proof.
                     (_, Some(LEN_VAL_MASK)) if is_masked_u32_operand(&a, self.params) => {
                         self.stack.push(StackVal::BinOp(
-                            Box::new(a),
+                            Shared::new(a),
                             BinOper::And,
-                            Box::new(StackVal::I64(LEN_VAL_MASK as i64)),
+                            Shared::new(StackVal::I64(LEN_VAL_MASK as i64)),
                         ));
                     }
                     (Some(LEN_VAL_MASK), _) if is_masked_u32_operand(&b, self.params) => {
                         self.stack.push(StackVal::BinOp(
-                            Box::new(b),
+                            Shared::new(b),
                             BinOper::And,
-                            Box::new(StackVal::I64(LEN_VAL_MASK as i64)),
+                            Shared::new(StackVal::I64(LEN_VAL_MASK as i64)),
                         ));
                     }
                     // Param/HostCallResult & val-preserving-mask: mask clears tag bits
@@ -9880,9 +9928,9 @@ impl<'a> LiftContext<'a> {
                     // arms can read a Void test on it (`try_invoke_void_test`).
                     (_, Some(0xFF)) if is_untyped_try_invoke(&a) => {
                         self.stack.push(StackVal::BinOp(
-                            Box::new(a),
+                            Shared::new(a),
                             BinOper::And,
-                            Box::new(StackVal::I64(0xFF)),
+                            Shared::new(StackVal::I64(0xFF)),
                         ));
                     }
                     (_, Some(0xFF))
@@ -9890,9 +9938,9 @@ impl<'a> LiftContext<'a> {
                             && !matches!(a, StackVal::I32(_) | StackVal::I64(_)) =>
                     {
                         self.stack.push(StackVal::BinOp(
-                            Box::new(a),
+                            Shared::new(a),
                             BinOper::And,
-                            Box::new(StackVal::I64(0xFF)),
+                            Shared::new(StackVal::I64(0xFF)),
                         ));
                     }
                     (Some(0xFF), _)
@@ -9900,9 +9948,9 @@ impl<'a> LiftContext<'a> {
                             && !matches!(b, StackVal::I32(_) | StackVal::I64(_)) =>
                     {
                         self.stack.push(StackVal::BinOp(
-                            Box::new(b),
+                            Shared::new(b),
                             BinOper::And,
-                            Box::new(StackVal::I64(0xFF)),
+                            Shared::new(StackVal::I64(0xFF)),
                         ));
                     }
                     _ => self.stack.push(StackVal::Unknown),
@@ -9975,9 +10023,9 @@ impl<'a> LiftContext<'a> {
                     // i64 shls keep their existing lowering.
                     (_, Some(n)) if n <= 3 => {
                         self.stack.push(StackVal::BinOp(
-                            Box::new(a),
+                            Shared::new(a),
                             BinOper::Shl,
-                            Box::new(StackVal::I32(n as i32)),
+                            Shared::new(StackVal::I32(n as i32)),
                         ));
                     }
                     // Sign-extend idiom `(x << k) >> k` (k ∈ {8,16,24} narrows to i8/i16/i24).
@@ -9990,9 +10038,9 @@ impl<'a> LiftContext<'a> {
                     (_, Some(n)) if matches!(n, 8 | 16 | 24) => {
                         cov_mark::hit!(i32_sign_extend_shl_tracked);
                         self.stack.push(StackVal::BinOp(
-                            Box::new(a),
+                            Shared::new(a),
                             BinOper::Shl,
-                            Box::new(StackVal::I32(n as i32)),
+                            Shared::new(StackVal::I32(n as i32)),
                         ));
                     }
                     _ => self.stack.push(StackVal::Unknown),
@@ -10057,8 +10105,11 @@ impl<'a> LiftContext<'a> {
                     | (StackVal::I64(_), StackVal::I128Limb { .. })
                         if self.exact_function =>
                     {
-                        self.stack
-                            .push(StackVal::BinOp(Box::new(a), BinOper::Xor, Box::new(b)));
+                        self.stack.push(StackVal::BinOp(
+                            Shared::new(a),
+                            BinOper::Xor,
+                            Shared::new(b),
+                        ));
                     }
                     // Any other `x ^ y`, for the compiler's overflow test
                     // (`i128_overflow_test`). It still reads as unknown
@@ -10067,8 +10118,11 @@ impl<'a> LiftContext<'a> {
                         && !matches!(a, StackVal::Unknown)
                         && !matches!(b, StackVal::Unknown) =>
                     {
-                        self.stack
-                            .push(StackVal::BinOp(Box::new(a), BinOper::Xor, Box::new(b)));
+                        self.stack.push(StackVal::BinOp(
+                            Shared::new(a),
+                            BinOper::Xor,
+                            Shared::new(b),
+                        ));
                     }
                     _ => self.stack.push(StackVal::Unknown),
                 }
@@ -10102,11 +10156,12 @@ impl<'a> LiftContext<'a> {
                             && FUNCTION_PARAMS.with(|p| is_u64_expr(&e, &p.borrow())) =>
                     {
                         cov_mark::hit!(computed_u64_wrapped);
-                        self.stack
-                            .push(StackVal::HostCallResult(Box::new(SorobanExpr::CastAs {
-                                value: e,
+                        self.stack.push(StackVal::HostCallResult(Shared::new(
+                            SorobanExpr::CastAs {
+                                value: Box::new(e.take()),
                                 target_type: "u32".to_string(),
-                            })));
+                            },
+                        )));
                     }
                     other => self.stack.push(other), // Preserve identity for non-constants
                 }
@@ -10464,9 +10519,9 @@ impl<'a> LiftContext<'a> {
                     _ => {
                         let folded = fold_select(&cond, &val1, &val2, self.params);
                         self.stack.push(folded.unwrap_or(StackVal::Select {
-                            cond: Box::new(cond),
-                            then_val: Box::new(val1),
-                            else_val: Box::new(val2),
+                            cond: Shared::new(cond),
+                            then_val: Shared::new(val1),
+                            else_val: Shared::new(val2),
                         }));
                     }
                 }
@@ -10904,7 +10959,7 @@ impl<'a> LiftContext<'a> {
             return None;
         }
         cov_mark::hit!(i128_overflow_test_read);
-        Some(StackVal::HostCallResult(Box::new(
+        Some(StackVal::HostCallResult(Shared::new(
             SorobanExpr::MethodCall {
                 object: Box::new(SorobanExpr::MethodCall {
                     object: Box::new(x),
@@ -10984,9 +11039,9 @@ impl<'a> LiftContext<'a> {
         cov_mark::hit!(i128_limb_zero_test_folded);
         if let [(v, false)] = tests[..] {
             return Some(StackVal::Compare(
-                Box::new(v.clone()),
+                Shared::new(v.clone()),
                 CmpOp::Eq,
-                Box::new(StackVal::I64(0)),
+                Shared::new(StackVal::I64(0)),
             ));
         }
         if tests.iter().any(|(_, min)| *min) {
@@ -11014,7 +11069,7 @@ impl<'a> LiftContext<'a> {
         };
         let mut it = tests.iter().map(|(v, min)| test(v, *min));
         let first = it.next()?;
-        Some(StackVal::HostCallResult(Box::new(
+        Some(StackVal::HostCallResult(Shared::new(
             it.fold(first, |acc, e| SorobanExpr::And(Box::new(acc), Box::new(e))),
         )))
     }
@@ -11479,9 +11534,9 @@ impl<'a> LiftContext<'a> {
         let a = self.stack.pop().unwrap_or(StackVal::Unknown);
         let mark = |v: StackVal| match v {
             StackVal::Param(_) => StackVal::BinOp(
-                Box::new(v),
+                Shared::new(v),
                 BinOper::And,
-                Box::new(StackVal::I64(LEN_VAL_MASK as i64)),
+                Shared::new(StackVal::I64(LEN_VAL_MASK as i64)),
             ),
             other => other,
         };
@@ -11622,15 +11677,15 @@ impl<'a> LiftContext<'a> {
                         _ => None,
                     };
                     let condition = match self.stack.pop() {
-                        Some(StackVal::HostCallResult(e)) => match has_test(*e) {
+                        Some(StackVal::HostCallResult(e)) => match has_test(e.take()) {
                             Some(has) => {
                                 cov_mark::hit!(trap_branch_has_test_kept);
                                 has
                             }
                             None => SorobanExpr::UnknownVal,
                         },
-                        Some(StackVal::Eqz(inner)) => match *inner {
-                            StackVal::HostCallResult(e) => match has_test(*e) {
+                        Some(StackVal::Eqz(inner)) => match inner.take() {
+                            StackVal::HostCallResult(e) => match has_test(e.take()) {
                                 Some(has) => {
                                     cov_mark::hit!(trap_branch_missing_key_kept);
                                     SorobanExpr::Not(Box::new(has))
@@ -12363,9 +12418,9 @@ impl<'a> LiftContext<'a> {
                             {
                                 cov_mark::hit!(guarded_result_code_selected);
                                 self.locals[l as usize] = StackVal::Select {
-                                    cond: Box::new(cond_val.clone()),
-                                    then_val: Box::new(StackVal::I32(pre)),
-                                    else_val: Box::new(StackVal::I32(body)),
+                                    cond: Shared::new(cond_val.clone()),
+                                    then_val: Shared::new(StackVal::I32(pre)),
+                                    else_val: Shared::new(StackVal::I32(body)),
                                 };
                             }
                             let mut then_stmts = then_stmts;
@@ -13322,9 +13377,9 @@ impl<'a> LiftContext<'a> {
                                 } else if is_entry_condition(&cond_val) {
                                     cov_mark::hit!(divergent_slot_join_selected);
                                     StackVal::Select {
-                                        cond: Box::new(cond_val.clone()),
-                                        then_val: Box::new(tv.clone()),
-                                        else_val: Box::new(ev.clone()),
+                                        cond: Shared::new(cond_val.clone()),
+                                        then_val: Shared::new(tv.clone()),
+                                        else_val: Shared::new(ev.clone()),
                                     }
                                 } else {
                                     cov_mark::hit!(divergent_slot_join_unknown);
@@ -13427,9 +13482,12 @@ impl<'a> LiftContext<'a> {
                     {
                         cov_mark::hit!(niche_tag_joined);
                         self.locals[l] = StackVal::Select {
-                            cond: Box::new(cond_val.clone()),
-                            then_val: Box::new(v.clone()),
-                            else_val: Box::new(StackVal::Niche(k, CALLS_LIFTED.with(|c| c.get()))),
+                            cond: Shared::new(cond_val.clone()),
+                            then_val: Shared::new(v.clone()),
+                            else_val: Shared::new(StackVal::Niche(
+                                k,
+                                CALLS_LIFTED.with(|c| c.get()),
+                            )),
                         };
                     }
 
@@ -14031,7 +14089,7 @@ impl<'a> LiftContext<'a> {
         let Some(StackVal::HostCallResult(get)) = self.stack.last_mut() else {
             return;
         };
-        if let SorobanExpr::MethodCall { method, args, .. } = get.as_mut()
+        if let SorobanExpr::MethodCall { method, args, .. } = &mut **get
             && method == "get"
             && let [index] = args.as_mut_slice()
         {
@@ -14288,8 +14346,8 @@ impl<'a> LiftContext<'a> {
         self.memory_stores = ctx.memory_stores;
         self.stmts.extend(ctx.stmts);
         self.found_host_calls = true;
-        Some(StackVal::HostCallResult(Box::new(SorobanExpr::CastAs {
-            value: read,
+        Some(StackVal::HostCallResult(Shared::new(SorobanExpr::CastAs {
+            value: Box::new(read.take()),
             target_type: "bool".to_string(),
         })))
     }
@@ -14554,7 +14612,7 @@ impl<'a> LiftContext<'a> {
         Some(if positive {
             test
         } else {
-            StackVal::Eqz(Box::new(test))
+            StackVal::Eqz(Shared::new(test))
         })
     }
 
@@ -15387,7 +15445,7 @@ impl<'a> LiftContext<'a> {
             }
         }
         let mark = |m: &str| {
-            StackVal::HostCallResult(Box::new(SorobanExpr::MethodCall {
+            StackVal::HostCallResult(Shared::new(SorobanExpr::MethodCall {
                 object: Box::new(SorobanExpr::Param(param.clone())),
                 method: m.to_string(),
                 args: Vec::new(),
@@ -17583,7 +17641,7 @@ impl<'a> LiftContext<'a> {
                 };
                 self.frame_slots.borrow_mut().insert(
                     (*id, base.base + (i as i32) * 8),
-                    StackVal::HostCallResult(Box::new(elem_expr)),
+                    StackVal::HostCallResult(Shared::new(elem_expr)),
                 );
             }
             cov_mark::hit!(vec_unpack_raw_frame_slot);
@@ -17784,7 +17842,7 @@ impl<'a> LiftContext<'a> {
                     };
                     self.frame_slots.borrow_mut().insert(
                         (*id, base.base + (i as i32) * 8),
-                        StackVal::HostCallResult(Box::new(field_expr)),
+                        StackVal::HostCallResult(Shared::new(field_expr)),
                     );
                 }
                 self.note_stored_type(&map_expr, &field_names);
@@ -19446,7 +19504,7 @@ fn lift_inline_call_in(
             .rposition(|s| matches!(s, SorobanStmt::Return(Some(_))))
         {
             if let SorobanStmt::Return(Some(expr)) = ctx.stmts.remove(ret_pos) {
-                Some(StackVal::HostCallResult(Box::new(expr)))
+                Some(StackVal::HostCallResult(Shared::new(expr)))
             } else {
                 ctx.stack.last().cloned()
             }
@@ -19533,7 +19591,7 @@ fn lift_inline_call_in(
                 .map(|s| crate::ir::optimizer::rename_in_stmt(s, &renames))
                 .collect();
             let return_expr = match stack_result {
-                Some(StackVal::HostCallResult(e)) => Some(rename_expr_via_stmt(*e, &renames)),
+                Some(StackVal::HostCallResult(e)) => Some(rename_expr_via_stmt(e.take(), &renames)),
                 Some(v) => {
                     let e =
                         stack_val_to_expr(&v, params, registry, Some(&ctx.frame_slots.borrow()));
@@ -19872,25 +19930,26 @@ fn caller_binding_refs(
     frame_slots: &HashMap<(u32, i32), StackVal>,
 ) -> Box<HashSet<u32>> {
     fn walk(v: &StackVal, out: &mut HashSet<u32>) {
+        let mut part = |v: &Shared<StackVal>| out.extend(v.bindings(walk));
         match v {
-            StackVal::LetBinding(n) | StackVal::LoopPhi(n) => {
-                out.insert(*n);
-            }
-            StackVal::HostCallResult(e) => expr_binding_refs(e, out),
+            StackVal::HostCallResult(e) => out.extend(e.bindings(expr_binding_refs)),
             StackVal::BinOp(a, _, b) | StackVal::Compare(a, _, b) => {
-                walk(a, out);
-                walk(b, out);
+                part(a);
+                part(b);
             }
-            StackVal::Eqz(a) => walk(a, out),
-            StackVal::I128Limb { value, .. } => walk(value, out),
+            StackVal::Eqz(a) => part(a),
+            StackVal::I128Limb { value, .. } => part(value),
             StackVal::Select {
                 cond,
                 then_val,
                 else_val,
             } => {
-                walk(cond, out);
-                walk(then_val, out);
-                walk(else_val, out);
+                part(cond);
+                part(then_val);
+                part(else_val);
+            }
+            StackVal::LetBinding(n) | StackVal::LoopPhi(n) => {
+                out.insert(*n);
             }
             _ => {}
         }
@@ -23799,7 +23858,7 @@ fn option_reencode(cond: &StackVal, val1: &StackVal, val2: &StackVal) -> Option<
     };
     let value = part(present, "unwrap").or_else(|| u32_val(present))?;
     (value == tested && matches!(absent, StackVal::I64(2)))
-        .then(|| StackVal::HostCallResult(Box::new(value)))
+        .then(|| StackVal::HostCallResult(Shared::new(value)))
 }
 
 fn is_option_part_read(e: &SorobanExpr) -> bool {
@@ -24725,7 +24784,7 @@ fn option_unwrap_or(cond: &StackVal, val1: &StackVal, val2: &StackVal) -> Option
         _ => return None,
     };
     cov_mark::hit!(option_getter_default_folded);
-    Some(StackVal::HostCallResult(Box::new(
+    Some(StackVal::HostCallResult(Shared::new(
         SorobanExpr::MethodCall {
             object: Box::new(SorobanExpr::Local(n)),
             method: "unwrap_or".to_string(),
@@ -24741,7 +24800,7 @@ fn option_unwrap_or(cond: &StackVal, val1: &StackVal, val2: &StackVal) -> Option
 fn unsigned_div(a: &StackVal, c: &StackVal) -> Option<StackVal> {
     let e = match a {
         StackVal::HostCallResult(e) => e.clone(),
-        StackVal::LetBinding(n) => Box::new(SorobanExpr::Local(*n)),
+        StackVal::LetBinding(n) => Shared::new(SorobanExpr::Local(*n)),
         _ => return None,
     };
     let typed =
@@ -24752,8 +24811,8 @@ fn unsigned_div(a: &StackVal, c: &StackVal) -> Option<StackVal> {
         _ => return None,
     };
     cov_mark::hit!(unsigned_div_by_constant);
-    Some(StackVal::HostCallResult(Box::new(SorobanExpr::Div(
-        e,
+    Some(StackVal::HostCallResult(Shared::new(SorobanExpr::Div(
+        Box::new(e.take()),
         Box::new(divisor),
     ))))
 }
@@ -28963,7 +29022,7 @@ fn reconstruct_i128_operand(lo: &StackVal, hi: &StackVal) -> Option<(StackVal, b
         (StackVal::I64(l), StackVal::I64(h)) => {
             let v = ((*h as i128) << 64) | (*l as u64 as i128);
             Some((
-                StackVal::HostCallResult(Box::new(SorobanExpr::I128Literal(v))),
+                StackVal::HostCallResult(Shared::new(SorobanExpr::I128Literal(v))),
                 false,
             ))
         }
@@ -29017,7 +29076,7 @@ fn reconstruct_i128_addsub_with(
         let (b, b_clean) = rec(b_lo, b_hi)?;
         return (a_clean && b_clean).then(|| {
             (
-                StackVal::BinOp(Box::new(a), BinOper::Sub, Box::new(b)),
+                StackVal::BinOp(Shared::new(a), BinOper::Sub, Shared::new(b)),
                 true,
             )
         });
@@ -29047,9 +29106,9 @@ fn reconstruct_i128_addsub_with(
             return a_clean.then(|| {
                 (
                     StackVal::BinOp(
-                        Box::new(a),
+                        Shared::new(a),
                         BinOper::Add,
-                        Box::new(StackVal::HostCallResult(Box::new(
+                        Shared::new(StackVal::HostCallResult(Shared::new(
                             SorobanExpr::I128Literal(*kv as i128),
                         ))),
                     ),
@@ -29084,7 +29143,7 @@ fn reconstruct_i128_addsub_with(
                 && b_clean
             {
                 return Some((
-                    StackVal::BinOp(Box::new(a), BinOper::Add, Box::new(b)),
+                    StackVal::BinOp(Shared::new(a), BinOper::Add, Shared::new(b)),
                     true,
                 ));
             }
@@ -29233,7 +29292,7 @@ fn const_add_overflow(
             return Some((
                 x,
                 true,
-                StackVal::HostCallResult(Box::new(SorobanExpr::I128Literal(c as i128))),
+                StackVal::HostCallResult(Shared::new(SorobanExpr::I128Literal(c as i128))),
             ));
         }
     }
@@ -29242,7 +29301,7 @@ fn const_add_overflow(
 
 fn exact_i128_pair(lo: &StackVal, hi: &StackVal) -> Option<StackVal> {
     if let (StackVal::I64(l), StackVal::I64(h)) = (lo, hi) {
-        return Some(StackVal::HostCallResult(Box::new(
+        return Some(StackVal::HostCallResult(Shared::new(
             SorobanExpr::I128Literal(((*h as i128) << 64) | (*l as u64 as i128)),
         )));
     }
@@ -37000,7 +37059,7 @@ fn strip_val_encode(val: StackVal) -> StackVal {
         StackVal::BinOp(inner, BinOper::And, mask)
             if to_u64(mask.as_ref()) == Some(LEN_VAL_MASK) =>
         {
-            strip_val_encode(*inner)
+            strip_val_encode(inner.take())
         }
         // Param + (N << 32): inline Val arithmetic. The SDK adds N directly
         // in Val encoding space. Low 32 bits == 0 confirms this is a shifted
@@ -37010,7 +37069,11 @@ fn strip_val_encode(val: StackVal) -> StackVal {
                 let raw = d as u64;
                 if raw & 0xFFFFFFFF == 0 && matches!(*param, StackVal::Param(_)) {
                     let constant = (raw >> 32) as i64;
-                    return StackVal::BinOp(param, BinOper::Add, Box::new(StackVal::I64(constant)));
+                    return StackVal::BinOp(
+                        param,
+                        BinOper::Add,
+                        Shared::new(StackVal::I64(constant)),
+                    );
                 }
             }
             StackVal::Unknown
@@ -37086,6 +37149,82 @@ impl SlotOffset {
     }
 }
 
+/// A part of a [`StackVal`]. Lifting copies the abstract state for every trial
+/// and child context, so a copy shares the part until one side is changed.
+struct Shared<T>(Rc<SharedPart<T>>);
+
+#[derive(Clone)]
+struct SharedPart<T> {
+    value: T,
+    /// See [`Shared::bindings`].
+    bindings: std::cell::OnceCell<Rc<[u32]>>,
+}
+
+impl<T: Clone> Shared<T> {
+    fn new(value: T) -> Self {
+        Shared(Rc::new(SharedPart {
+            value,
+            bindings: Default::default(),
+        }))
+    }
+
+    fn take(self) -> T {
+        Rc::unwrap_or_clone(self.0).value
+    }
+}
+
+impl<T> Shared<T> {
+    /// The bindings the part names, collected by `collect` the first time and
+    /// kept: every inlined call asks for those of everything on the frame.
+    fn bindings(&self, collect: impl Fn(&T, &mut HashSet<u32>)) -> impl Iterator<Item = u32> {
+        let bindings = self.0.bindings.get_or_init(|| {
+            let mut found = HashSet::new();
+            collect(&self.0.value, &mut found);
+            found.into_iter().collect()
+        });
+        bindings.iter().copied()
+    }
+}
+
+impl<T> Clone for Shared<T> {
+    fn clone(&self) -> Self {
+        Shared(Rc::clone(&self.0))
+    }
+}
+
+impl<T> AsRef<T> for Shared<T> {
+    fn as_ref(&self) -> &T {
+        &self.0.value
+    }
+}
+
+impl<T> std::ops::Deref for Shared<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0.value
+    }
+}
+
+impl<T: Clone> std::ops::DerefMut for Shared<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        let part = Rc::make_mut(&mut self.0);
+        part.bindings.take();
+        &mut part.value
+    }
+}
+
+impl<T: PartialEq> PartialEq for Shared<T> {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0) || self.0.value == other.0.value
+    }
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for Shared<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.value.fmt(f)
+    }
+}
+
 /// Abstract value tracked on the WASM stack during simulation.
 #[derive(Debug, Clone, PartialEq)]
 enum StackVal {
@@ -37097,13 +37236,13 @@ enum StackVal {
     /// A raw WASM parameter (when no spec mapping exists)
     WasmParam(u32),
     /// Result of a host call
-    HostCallResult(Box<SorobanExpr>),
+    HostCallResult(Shared<SorobanExpr>),
     /// Result of a binary operation
-    BinOp(Box<StackVal>, BinOper, Box<StackVal>),
+    BinOp(Shared<StackVal>, BinOper, Shared<StackVal>),
     /// Result of a comparison operation
-    Compare(Box<StackVal>, CmpOp, Box<StackVal>),
+    Compare(Shared<StackVal>, CmpOp, Shared<StackVal>),
     /// Result of eqz (test for zero)
-    Eqz(Box<StackVal>),
+    Eqz(Shared<StackVal>),
     /// Bound to a Let statement; references the Let by WASM local index.
     /// Converted to SorobanExpr::Local(idx) which codegen renders as `var_{idx}`.
     LetBinding(u32),
@@ -37162,7 +37301,7 @@ enum StackVal {
     /// source value's expression (the common case is a sign/zero check on the hi
     /// limb, which is semantically a check on the whole value).
     I128Limb {
-        value: Box<StackVal>,
+        value: Shared<StackVal>,
         hi: bool,
     },
     /// A wasm `select` whose condition is not a lift-time constant: `then_val`
@@ -37170,9 +37309,9 @@ enum StackVal {
     /// [`SorobanExpr::Select`]. A recognizer that wants one of the operands
     /// must prove the condition; it never gets an operand by default.
     Select {
-        cond: Box<StackVal>,
-        then_val: Box<StackVal>,
-        else_val: Box<StackVal>,
+        cond: Shared<StackVal>,
+        then_val: Shared<StackVal>,
+        else_val: Shared<StackVal>,
     },
     /// The constant `k`, as the `else_val` of a [`StackVal::Select`] whose
     /// `then_val` is proven not to be `k`: an `Option` niche tag, `k` where
@@ -38280,7 +38419,7 @@ fn reconcile_exact_branch_locals(
                 (Side::Limb(x), _) => x,
                 (Side::Const(l), StackVal::I64(h)) => {
                     cov_mark::hit!(exact_join_i128_const_pair);
-                    StackVal::HostCallResult(Box::new(SorobanExpr::I128Literal(
+                    StackVal::HostCallResult(Shared::new(SorobanExpr::I128Literal(
                         ((*h as i128) << 64) | (l as u64 as i128),
                     )))
                 }
@@ -38320,7 +38459,7 @@ fn reconcile_exact_branch_locals(
         };
         a_stmts.push(assign(&xa));
         b_stmts.push(assign(&xb));
-        let joined = Box::new(StackVal::LetBinding(id));
+        let joined = Shared::new(StackVal::LetBinding(id));
         parent_locals[lo] = StackVal::I128Limb {
             value: joined.clone(),
             hi: false,
@@ -41836,7 +41975,7 @@ fn fold_constant_select_compare(a: &StackVal, b: &StackVal, ne: bool) -> Option<
     cov_mark::hit!(select_compare_folded);
     Some(match (on_true, on_false) {
         (true, false) => as_zero_one(cond),
-        (false, true) => StackVal::Eqz(Box::new(cond)),
+        (false, true) => StackVal::Eqz(Shared::new(cond)),
         (t, _) => StackVal::I32(t as i32),
     })
 }
@@ -41882,7 +42021,7 @@ fn mask_bool_select(v: &StackVal, mask: u64) -> Option<StackVal> {
     }
     Some(StackVal::Select {
         cond: cond.clone(),
-        then_val: Box::new(StackVal::I32(((k as u32) & (mask as u32)) as i32)),
+        then_val: Shared::new(StackVal::I32(((k as u32) & (mask as u32)) as i32)),
         else_val: else_val.clone(),
     })
 }
@@ -41976,7 +42115,7 @@ fn as_zero_one(c: StackVal) -> StackVal {
         c
     } else {
         cov_mark::hit!(select_compare_condition_normalized);
-        StackVal::Eqz(Box::new(StackVal::Eqz(Box::new(c))))
+        StackVal::Eqz(Shared::new(StackVal::Eqz(Shared::new(c))))
     }
 }
 
@@ -42087,7 +42226,7 @@ fn constant_select(v: &StackVal) -> Option<(StackVal, i32, i32)> {
                     _ => None,
                 };
                 Some((
-                    StackVal::HostCallResult(cond.clone()),
+                    StackVal::HostCallResult(Shared::new((**cond).clone())),
                     lit(then_val)?,
                     lit(else_val)?,
                 ))
@@ -42855,8 +42994,11 @@ fn stack_val_to_expr_inner(
                 // Val-encode artifacts — try strip_val_encode to recover the inner value.
                 // If that fails (Unknown), fall back to arithmetic for Shl or UnknownVal for Or.
                 BinOper::Shl | BinOper::Or => {
-                    let reconstructed =
-                        StackVal::BinOp(Box::new((**a).clone()), *op, Box::new((**b).clone()));
+                    let reconstructed = StackVal::BinOp(
+                        Shared::new((**a).clone()),
+                        *op,
+                        Shared::new((**b).clone()),
+                    );
                     match strip_val_encode(reconstructed) {
                         StackVal::Unknown => {
                             // An i32-const small shift (0-3) is the tracked
@@ -43020,15 +43162,15 @@ fn stack_val_to_expr_inner(
             // as plain arithmetic: the tag and threshold decoders below read
             // raw `Val` constants, and a decoded `u32::MAX` (`0xFFFF_FFFF`)
             // looks like a threshold to them and would be shifted again to 0.
-            let decoded: (Box<StackVal>, Box<StackVal>);
+            let decoded: (Shared<StackVal>, Shared<StackVal>);
             let (a, b, is_decoded) = if matches!(op, CmpOp::Eq | CmpOp::Ne) {
                 let (da, db) = decode_masked_len_compare((**a).clone(), (**b).clone(), params);
                 let changed = da != **a || db != **b;
-                decoded = (Box::new(da), Box::new(db));
+                decoded = (Shared::new(da), Shared::new(db));
                 (&decoded.0, &decoded.1, changed)
             } else if let Some((da, db)) = decode_val_order_compare(a, *op, b, params) {
                 cov_mark::hit!(val_order_compare_decoded);
-                decoded = (Box::new(da), Box::new(db));
+                decoded = (Shared::new(da), Shared::new(db));
                 (&decoded.0, &decoded.1, true)
             } else {
                 (a, b, false)
@@ -43717,7 +43859,7 @@ fn whole_i128_of_limbs(lo: &StackVal, hi: &StackVal, signed: bool) -> Option<(St
             } else {
                 SorobanExpr::U128Literal(bits)
             };
-            Some((StackVal::HostCallResult(Box::new(literal)), false))
+            Some((StackVal::HostCallResult(Shared::new(literal)), false))
         }
         // An open-coded 128-bit add or subtract (carry / borrow limb chains).
         _ => reconstruct_i128_addsub(lo, hi),
@@ -43811,7 +43953,7 @@ fn fold_wide_compare(
         // The two arms order in opposite directions: not one compare.
         _ => return None,
     };
-    Some(StackVal::Compare(Box::new(a), op, Box::new(b)))
+    Some(StackVal::Compare(Shared::new(a), op, Shared::new(b)))
 }
 
 /// A `select` between the same limb of two 128-bit values is that limb of the
@@ -43828,8 +43970,8 @@ fn fold_limb_select(cond: &StackVal, then_val: &StackVal, else_val: &StackVal) -
     }
     cov_mark::hit!(select_limb_pair_folded);
     Some(StackVal::I128Limb {
-        value: Box::new(StackVal::Select {
-            cond: Box::new(cond.clone()),
+        value: Shared::new(StackVal::Select {
+            cond: Shared::new(cond.clone()),
             then_val: a.clone(),
             else_val: b.clone(),
         }),
@@ -44367,7 +44509,7 @@ mod tests {
     /// `Some(..)` is the caller's (Greptile on PR #194).
     #[test]
     fn caller_bindings_nested_in_an_argument_are_the_callers() {
-        let arg = |e: SorobanExpr| StackVal::HostCallResult(Box::new(e));
+        let arg = |e: SorobanExpr| StackVal::HostCallResult(Shared::new(e));
         let args = [
             arg(SorobanExpr::EnumConstruct {
                 type_name: "DataKey".into(),
@@ -44716,7 +44858,7 @@ mod tests {
         ))
         .expect("registry");
         let half = StackVal::I128Limb {
-            value: Box::new(StackVal::Param("amount".into())),
+            value: Shared::new(StackVal::Param("amount".into())),
             hi: true,
         };
         let e = arm_phi_value(&half, &[], &registry, &HashMap::new());
@@ -45191,7 +45333,7 @@ mod tests {
             name: "n".into(),
             type_def: ScSpecTypeDef::U32,
         }];
-        let n = || Box::new(StackVal::Param("n".into()));
+        let n = || Shared::new(StackVal::Param("n".into()));
         let registry = empty_registry();
         let cases: [(BinOper, i32, CmpOp, i32); 8] = [
             (BinOper::Sub, 61, CmpOp::LtU, -59), // blend: n < 2 || n > 60
@@ -45204,7 +45346,7 @@ mod tests {
             (BinOper::Sub, 5, CmpOp::GeU, 3),  // n < 5 || n >= 8
         ];
         for (oper, c, op, k) in cases {
-            let a = StackVal::BinOp(n(), oper, Box::new(StackVal::I32(c)));
+            let a = StackVal::BinOp(n(), oper, Shared::new(StackVal::I32(c)));
             let e = fold_unsigned_range_check(
                 &a,
                 op,
@@ -45249,7 +45391,7 @@ mod tests {
             name: "n".into(),
             type_def: ScSpecTypeDef::U64,
         }];
-        let n = || Box::new(StackVal::Param("n".into()));
+        let n = || Shared::new(StackVal::Param("n".into()));
         let registry = empty_registry();
         let top = 1i64 << 62;
         let cases: [(BinOper, i64, CmpOp, i64); 10] = [
@@ -45265,7 +45407,7 @@ mod tests {
             (BinOper::Add, 0, CmpOp::GeU, -1), // n == u64::MAX
         ];
         for (oper, c, op, k) in cases {
-            let a = StackVal::BinOp(n(), oper, Box::new(StackVal::I64(c)));
+            let a = StackVal::BinOp(n(), oper, Shared::new(StackVal::I64(c)));
             let e = fold_unsigned_range_check(
                 &a,
                 op,
@@ -45304,7 +45446,7 @@ mod tests {
             }
         }
         // `n <=u u64::MAX` holds for every `n`: nothing to render.
-        let all = StackVal::BinOp(n(), BinOper::Add, Box::new(StackVal::I64(0)));
+        let all = StackVal::BinOp(n(), BinOper::Add, Shared::new(StackVal::I64(0)));
         assert!(
             fold_unsigned_range_check(
                 &all,
@@ -45328,9 +45470,9 @@ mod tests {
             type_def: ScSpecTypeDef::I32,
         }];
         let a = StackVal::BinOp(
-            Box::new(StackVal::Param("n".into())),
+            Shared::new(StackVal::Param("n".into())),
             BinOper::Sub,
-            Box::new(StackVal::I32(61)),
+            Shared::new(StackVal::I32(61)),
         );
         let fold = |params: &[FnParam]| {
             fold_unsigned_range_check(
@@ -45645,13 +45787,13 @@ mod tests {
         // BinOp, not a bare FrameSlot), so the path tracker must break the cycle.
         let slot = StackVal::FrameSlot(0, SlotOffset::at(0));
         let encoded = StackVal::BinOp(
-            Box::new(StackVal::BinOp(
-                Box::new(slot.clone()),
+            Shared::new(StackVal::BinOp(
+                Shared::new(slot.clone()),
                 BinOper::Shl,
-                Box::new(StackVal::I64(32)),
+                Shared::new(StackVal::I64(32)),
             )),
             BinOper::Or,
-            Box::new(StackVal::I64(TAG_U32 as i64)),
+            Shared::new(StackVal::I64(TAG_U32 as i64)),
         );
         let mut slots: FrameSlotMap = HashMap::new();
         slots.insert((0, 0), encoded);
@@ -45677,11 +45819,11 @@ mod tests {
         let mut slots: FrameSlotMap = HashMap::new();
         slots.insert(
             (0, 0),
-            StackVal::Eqz(Box::new(StackVal::FrameSlot(0, SlotOffset::at(8)))),
+            StackVal::Eqz(Shared::new(StackVal::FrameSlot(0, SlotOffset::at(8)))),
         );
         slots.insert(
             (0, 8),
-            StackVal::Eqz(Box::new(StackVal::FrameSlot(0, SlotOffset::at(0)))),
+            StackVal::Eqz(Shared::new(StackVal::FrameSlot(0, SlotOffset::at(0)))),
         );
 
         let registry = empty_registry();
@@ -45730,8 +45872,9 @@ mod tests {
             })
         );
         // index * const and const * index (either operand order).
-        let mul =
-            |a: StackVal, b: StackVal| StackVal::BinOp(Box::new(a), BinOper::Mul, Box::new(b));
+        let mul = |a: StackVal, b: StackVal| {
+            StackVal::BinOp(Shared::new(a), BinOper::Mul, Shared::new(b))
+        };
         assert_eq!(
             affine_index_term(&mul(idx.clone(), StackVal::I32(8))),
             Some(SymTerm {
@@ -45748,9 +45891,9 @@ mod tests {
         );
         // index << shift → coeff = 1 << shift.
         let shl = StackVal::BinOp(
-            Box::new(idx.clone()),
+            Shared::new(idx.clone()),
             BinOper::Shl,
-            Box::new(StackVal::I32(3)),
+            Shared::new(StackVal::I32(3)),
         );
         assert_eq!(
             affine_index_term(&shl),
@@ -45919,7 +46062,7 @@ mod tests {
         let rt = None;
         let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![], 1);
 
-        let inner = StackVal::HostCallResult(Box::new(SorobanExpr::Param("a".to_string())));
+        let inner = StackVal::HostCallResult(Shared::new(SorobanExpr::Param("a".to_string())));
         for k in [8i32, 16, 24] {
             ctx.stack.clear();
             ctx.stack.push(inner.clone());
@@ -46064,7 +46207,7 @@ mod tests {
         let wasm = empty_lift_module();
         let reg = empty_registry();
         let rt = None;
-        let call = StackVal::HostCallResult(Box::new(SorobanExpr::RawHostCall {
+        let call = StackVal::HostCallResult(Shared::new(SorobanExpr::RawHostCall {
             module: "l".into(),
             function: "get_new".into(),
             args: vec![],
@@ -46194,24 +46337,27 @@ mod tests {
             cov_mark::check!(niche_tag_compare_folded);
             assert_eq!(
                 lift(&seq(2)),
-                StackVal::Eqz(Box::new(StackVal::Param("c".into())))
+                StackVal::Eqz(Shared::new(StackVal::Param("c".into())))
             );
         }
         // The trap tests another value: `t` may still be `2` past it.
         let other = lift(&seq(3));
-        assert_ne!(other, StackVal::Eqz(Box::new(StackVal::Param("c".into()))));
+        assert_ne!(
+            other,
+            StackVal::Eqz(Shared::new(StackVal::Param("c".into())))
+        );
         // A call between the tag and its test may change what `c` reads.
         let sel = |made_at| StackVal::Select {
-            cond: Box::new(StackVal::Param("c".into())),
-            then_val: Box::new(StackVal::Unknown),
-            else_val: Box::new(StackVal::Niche(2, made_at)),
+            cond: Shared::new(StackVal::Param("c".into())),
+            then_val: Shared::new(StackVal::Unknown),
+            else_val: Shared::new(StackVal::Niche(2, made_at)),
         };
         let now = CALLS_LIFTED.with(|c| c.get());
         assert!(fold_constant_select_compare(&sel(now), &StackVal::I32(2), false).is_some());
         // `!= 2` is `c != 0`, 0 or 1: `c` itself may be any nonzero integer.
         assert_eq!(
             fold_constant_select_compare(&sel(now), &StackVal::I32(2), true),
-            Some(StackVal::Eqz(Box::new(StackVal::Eqz(Box::new(
+            Some(StackVal::Eqz(Shared::new(StackVal::Eqz(Shared::new(
                 StackVal::Param("c".into())
             )))))
         );
@@ -46740,7 +46886,7 @@ mod tests {
         ];
         let read = |ctx: &mut LiftContext, local: StackVal| {
             ctx.locals[1] = local;
-            ctx.stack = vec![StackVal::HostCallResult(Box::new(
+            ctx.stack = vec![StackVal::HostCallResult(Shared::new(
                 SorobanExpr::MethodCall {
                     object: Box::new(SorobanExpr::Param("v".to_string())),
                     method: "get".to_string(),
@@ -46767,7 +46913,7 @@ mod tests {
             SB::Instruction(WI::Call(0)),
         ];
         ctx.locals[1] = StackVal::I64(12);
-        ctx.stack = vec![StackVal::HostCallResult(Box::new(
+        ctx.stack = vec![StackVal::HostCallResult(Shared::new(
             SorobanExpr::MethodCall {
                 object: Box::new(SorobanExpr::Param("v".to_string())),
                 method: "get".to_string(),
@@ -46825,14 +46971,15 @@ mod tests {
             }),
             Box::new(SorobanExpr::I64Literal(1)),
         );
-        let sel = StackVal::HostCallResult(Box::new(SorobanExpr::Select {
+        let sel = StackVal::HostCallResult(Shared::new(SorobanExpr::Select {
             cond: Box::new(has.clone()),
             then_val: Box::new(SorobanExpr::I32Literal(500)),
             else_val: Box::new(SorobanExpr::I32Literal(501)),
         }));
-        let taken_missing =
-            StackVal::Eqz(Box::new(StackVal::HostCallResult(Box::new(has.clone()))));
-        let taken_present = StackVal::HostCallResult(Box::new(has));
+        let taken_missing = StackVal::Eqz(Shared::new(StackVal::HostCallResult(Shared::new(
+            has.clone(),
+        ))));
+        let taken_present = StackVal::HostCallResult(Shared::new(has));
         assert_eq!(error_code_when_taken(&sel, Some(&taken_missing)), Some(501));
         assert_eq!(error_code_when_taken(&sel, Some(&taken_present)), Some(500));
         assert_eq!(error_code_when_taken(&sel, None), None);
@@ -47142,9 +47289,10 @@ mod tests {
             args: vec![],
             return_type: None,
         };
-        ctx.frame_slots
-            .borrow_mut()
-            .insert((0, 8), StackVal::HostCallResult(Box::new(invoke.clone())));
+        ctx.frame_slots.borrow_mut().insert(
+            (0, 8),
+            StackVal::HostCallResult(Shared::new(invoke.clone())),
+        );
 
         ctx.model_sret_discriminant(0, 0);
 
@@ -47162,15 +47310,15 @@ mod tests {
     fn option_decode_none_check_matches_disc_zero_tests() {
         // `eqz disc` and `disc == 0` (either operand order) are the None-arm
         // tests the trap-guard fold recognizes.
-        let disc = || Box::new(StackVal::OptionDecodeDisc);
+        let disc = || Shared::new(StackVal::OptionDecodeDisc);
         assert!(is_option_decode_none_check(&StackVal::Eqz(disc())));
         assert!(is_option_decode_none_check(&StackVal::Compare(
             disc(),
             CmpOp::Eq,
-            Box::new(StackVal::I64(0)),
+            Shared::new(StackVal::I64(0)),
         )));
         assert!(is_option_decode_none_check(&StackVal::Compare(
-            Box::new(StackVal::I32(0)),
+            Shared::new(StackVal::I32(0)),
             CmpOp::Eq,
             disc(),
         )));
@@ -47179,15 +47327,15 @@ mod tests {
         assert!(!is_option_decode_none_check(&StackVal::Compare(
             disc(),
             CmpOp::Ne,
-            Box::new(StackVal::I64(0)),
+            Shared::new(StackVal::I64(0)),
         )));
-        assert!(!is_option_decode_none_check(&StackVal::Eqz(Box::new(
+        assert!(!is_option_decode_none_check(&StackVal::Eqz(Shared::new(
             StackVal::Unknown
         ))));
         assert!(!is_option_decode_none_check(&StackVal::Compare(
             disc(),
             CmpOp::Eq,
-            Box::new(StackVal::I64(1)),
+            Shared::new(StackVal::I64(1)),
         )));
     }
 
@@ -47204,15 +47352,15 @@ mod tests {
 
         let p = || StackVal::Param("amount".to_string());
         let small = StackVal::BinOp(
-            Box::new(StackVal::BinOp(
-                Box::new(p()),
+            Shared::new(StackVal::BinOp(
+                Shared::new(p()),
                 BinOper::Shl,
-                Box::new(StackVal::I64(8)),
+                Shared::new(StackVal::I64(8)),
             )),
             BinOper::Or,
-            Box::new(StackVal::I64(6)),
+            Shared::new(StackVal::I64(6)),
         );
-        let conv = StackVal::HostCallResult(Box::new(SorobanExpr::ValConvert {
+        let conv = StackVal::HostCallResult(Shared::new(SorobanExpr::ValConvert {
             value: Box::new(SorobanExpr::Param("amount".to_string())),
             target_type: "u64".to_string(),
         }));
@@ -47232,15 +47380,15 @@ mod tests {
 
         // An Unknown source can't be proven equal to anything.
         let small_unknown = StackVal::BinOp(
-            Box::new(StackVal::BinOp(
-                Box::new(StackVal::Unknown),
+            Shared::new(StackVal::BinOp(
+                Shared::new(StackVal::Unknown),
                 BinOper::Shl,
-                Box::new(StackVal::I64(8)),
+                Shared::new(StackVal::I64(8)),
             )),
             BinOper::Or,
-            Box::new(StackVal::I64(6)),
+            Shared::new(StackVal::I64(6)),
         );
-        let conv_unknown = StackVal::HostCallResult(Box::new(SorobanExpr::ValConvert {
+        let conv_unknown = StackVal::HostCallResult(Shared::new(SorobanExpr::ValConvert {
             value: Box::new(SorobanExpr::UnknownVal),
             target_type: "u64".to_string(),
         }));
@@ -47249,23 +47397,23 @@ mod tests {
             None
         );
         // Different sources never join.
-        let conv_other = StackVal::HostCallResult(Box::new(SorobanExpr::ValConvert {
+        let conv_other = StackVal::HostCallResult(Shared::new(SorobanExpr::ValConvert {
             value: Box::new(SorobanExpr::Param("other".to_string())),
             target_type: "u64".to_string(),
         }));
         let small_amount = StackVal::BinOp(
-            Box::new(StackVal::BinOp(
-                Box::new(StackVal::Param("amount".to_string())),
+            Shared::new(StackVal::BinOp(
+                Shared::new(StackVal::Param("amount".to_string())),
                 BinOper::Shl,
-                Box::new(StackVal::I64(8)),
+                Shared::new(StackVal::I64(8)),
             )),
             BinOper::Or,
-            Box::new(StackVal::I64(6)),
+            Shared::new(StackVal::I64(6)),
         );
         assert_eq!(ctx.join_if_result_values(&small_amount, &conv_other), None);
         // Identical IMPURE arms (a storage get) never join: re-reading the
         // expression at the consumer would duplicate a host call.
-        let get = StackVal::HostCallResult(Box::new(SorobanExpr::StorageGet {
+        let get = StackVal::HostCallResult(Shared::new(SorobanExpr::StorageGet {
             storage_type: StorageType::Instance,
             key: Box::new(SorobanExpr::SymbolLiteral("K".to_string())),
             unwrap: true,
@@ -47468,13 +47616,13 @@ mod tests {
             "p".to_string()
         )));
         assert!(stack_val_is_loop_invariant_pure(&StackVal::BinOp(
-            Box::new(StackVal::Param("p".to_string())),
+            Shared::new(StackVal::Param("p".to_string())),
             BinOper::Add,
-            Box::new(StackVal::I64(1)),
+            Shared::new(StackVal::I64(1)),
         )));
         assert!(!stack_val_is_loop_invariant_pure(&StackVal::LetBinding(2)));
         assert!(!stack_val_is_loop_invariant_pure(
-            &StackVal::HostCallResult(Box::new(SorobanExpr::LedgerTimestamp))
+            &StackVal::HostCallResult(Shared::new(SorobanExpr::LedgerTimestamp))
         ));
         assert!(!stack_val_is_loop_invariant_pure(&StackVal::Unknown));
     }
@@ -47522,7 +47670,7 @@ mod tests {
         let ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![], 1);
         ctx.frame_slots.borrow_mut().insert(
             (0, 8),
-            StackVal::HostCallResult(Box::new(SorobanExpr::U64Literal(7))),
+            StackVal::HostCallResult(Shared::new(SorobanExpr::U64Literal(7))),
         );
         ctx.model_sret_discriminant(0, 0);
         assert!(ctx.frame_slots.borrow().get(&(0, 0)).is_none());
@@ -47560,15 +47708,19 @@ mod tests {
     // ----- recognize_val_shape (issue #4) ------------------------------
 
     fn shl(inner: StackVal, by: i64) -> StackVal {
-        StackVal::BinOp(Box::new(inner), BinOper::Shl, Box::new(StackVal::I64(by)))
+        StackVal::BinOp(
+            Shared::new(inner),
+            BinOper::Shl,
+            Shared::new(StackVal::I64(by)),
+        )
     }
 
     #[test]
     fn recognize_val_shape_tag_extraction() {
         let v = StackVal::BinOp(
-            Box::new(StackVal::Param("v".to_string())),
+            Shared::new(StackVal::Param("v".to_string())),
             BinOper::And,
-            Box::new(StackVal::I64(0xFF)),
+            Shared::new(StackVal::I64(0xFF)),
         );
         assert_eq!(
             recognize_val_shape(&v),
@@ -47580,9 +47732,9 @@ mod tests {
     fn recognize_val_shape_constructions() {
         // (payload << 32) | U32 tag
         let c32 = StackVal::BinOp(
-            Box::new(shl(StackVal::Param("p".to_string()), 32)),
+            Shared::new(shl(StackVal::Param("p".to_string()), 32)),
             BinOper::Or,
-            Box::new(StackVal::I64(TAG_U32 as i64)),
+            Shared::new(StackVal::I64(TAG_U32 as i64)),
         );
         assert_eq!(
             recognize_val_shape(&c32),
@@ -47595,9 +47747,9 @@ mod tests {
 
         // (payload << 8) | U64Small tag
         let c8 = StackVal::BinOp(
-            Box::new(shl(StackVal::I64(5), 8)),
+            Shared::new(shl(StackVal::I64(5), 8)),
             BinOper::Or,
-            Box::new(StackVal::I64(TAG_U64_SMALL as i64)),
+            Shared::new(StackVal::I64(TAG_U64_SMALL as i64)),
         );
         assert_eq!(
             recognize_val_shape(&c8),
@@ -47613,9 +47765,9 @@ mod tests {
     fn recognize_val_shape_rejects_unknown_tag() {
         // `(x << 32) | 0x99` is not a known tag → not a construction.
         let bogus = StackVal::BinOp(
-            Box::new(shl(StackVal::Param("p".to_string()), 32)),
+            Shared::new(shl(StackVal::Param("p".to_string()), 32)),
             BinOper::Or,
-            Box::new(StackVal::I64(0x99)),
+            Shared::new(StackVal::I64(0x99)),
         );
         assert_eq!(recognize_val_shape(&bogus), None);
     }
@@ -47624,9 +47776,9 @@ mod tests {
 
     fn tag_of(param: &str) -> StackVal {
         StackVal::BinOp(
-            Box::new(StackVal::Param(param.to_string())),
+            Shared::new(StackVal::Param(param.to_string())),
             BinOper::And,
-            Box::new(StackVal::I64(0xFF)),
+            Shared::new(StackVal::I64(0xFF)),
         )
     }
 
@@ -47636,14 +47788,14 @@ mod tests {
     fn a_sign_test_of_or_ed_high_words_tests_each_value() {
         cov_mark::check!(i128_hi_or_sign_test_split);
         let hi = |p: &str| StackVal::I128Limb {
-            value: Box::new(StackVal::Param(p.into())),
+            value: Shared::new(StackVal::Param(p.into())),
             hi: true,
         };
-        let or = |a, b| StackVal::BinOp(Box::new(a), BinOper::Or, Box::new(b));
+        let or = |a, b| StackVal::BinOp(Shared::new(a), BinOper::Or, Shared::new(b));
         let cmp = StackVal::Compare(
-            Box::new(or(or(hi("a"), hi("b")), hi("c"))),
+            Shared::new(or(or(hi("a"), hi("b")), hi("c"))),
             CmpOp::LtS,
-            Box::new(StackVal::I64(0)),
+            Shared::new(StackVal::I64(0)),
         );
         let neg = |p: &str| {
             SorobanExpr::Lt(
@@ -47658,7 +47810,7 @@ mod tests {
         );
         // A low word in the tree is not a sign test of its value.
         let lo = StackVal::I128Limb {
-            value: Box::new(StackVal::Param("d".into())),
+            value: Shared::new(StackVal::Param("d".into())),
             hi: false,
         };
         assert!(i128_hi_or_leaves(&or(hi("a"), lo)).is_none());
@@ -47668,9 +47820,9 @@ mod tests {
     fn tag_check_in_kept_branch_lifts_to_named_guard() {
         // `(arg & 0xFF) != 75` → `arg.get_tag() != Tag::VecObject`.
         let cmp = StackVal::Compare(
-            Box::new(tag_of("arg")),
+            Shared::new(tag_of("arg")),
             CmpOp::Ne,
-            Box::new(StackVal::I64(TAG_VEC_OBJECT as i64)),
+            Shared::new(StackVal::I64(TAG_VEC_OBJECT as i64)),
         );
         let expr = stack_val_to_expr(&cmp, &[], &empty_registry(), None);
         assert_eq!(
@@ -47690,9 +47842,9 @@ mod tests {
     fn tag_check_equality_with_constant_on_left() {
         // `75 == (arg & 0xFF)` → `Tag::VecObject == arg.get_tag()`.
         let cmp = StackVal::Compare(
-            Box::new(StackVal::I64(TAG_VEC_OBJECT as i64)),
+            Shared::new(StackVal::I64(TAG_VEC_OBJECT as i64)),
             CmpOp::Eq,
-            Box::new(tag_of("arg")),
+            Shared::new(tag_of("arg")),
         );
         let expr = stack_val_to_expr(&cmp, &[], &empty_registry(), None);
         assert_eq!(
@@ -47722,9 +47874,9 @@ mod tests {
     fn strip_val_encode_still_strips_small_construction() {
         // `(param << 32) | U32` strips back to the param.
         let encoded = StackVal::BinOp(
-            Box::new(shl(StackVal::Param("p".to_string()), 32)),
+            Shared::new(shl(StackVal::Param("p".to_string()), 32)),
             BinOper::Or,
-            Box::new(StackVal::I64(TAG_U32 as i64)),
+            Shared::new(StackVal::I64(TAG_U32 as i64)),
         );
         assert_eq!(strip_val_encode(encoded), StackVal::Param("p".to_string()));
     }
@@ -47733,9 +47885,9 @@ mod tests {
     fn strip_val_encode_leaves_object_construction_unknown() {
         // Object constructions carry an opaque handle, not a Rust value.
         let encoded = StackVal::BinOp(
-            Box::new(shl(StackVal::I64(7), 32)),
+            Shared::new(shl(StackVal::I64(7), 32)),
             BinOper::Or,
-            Box::new(StackVal::I64(TAG_VEC_OBJECT as i64)),
+            Shared::new(StackVal::I64(TAG_VEC_OBJECT as i64)),
         );
         assert_eq!(strip_val_encode(encoded), StackVal::Unknown);
     }
@@ -47743,9 +47895,9 @@ mod tests {
     #[test]
     fn extract_u32_from_stack_val_still_decodes_construction() {
         let encoded = StackVal::BinOp(
-            Box::new(shl(StackVal::I64(7), 32)),
+            Shared::new(shl(StackVal::I64(7), 32)),
             BinOper::Or,
-            Box::new(StackVal::I64(TAG_U32 as i64)),
+            Shared::new(StackVal::I64(TAG_U32 as i64)),
         );
         assert_eq!(extract_u32_from_stack_val(&encoded), Some(7));
     }
@@ -47810,9 +47962,9 @@ mod tests {
     fn recognize_val_shape_rejects_or_without_shl_inner() {
         // `param | TAG` (no inner shift) is not a Val construction.
         let v = StackVal::BinOp(
-            Box::new(StackVal::Param("p".to_string())),
+            Shared::new(StackVal::Param("p".to_string())),
             BinOper::Or,
-            Box::new(StackVal::I64(TAG_U32 as i64)),
+            Shared::new(StackVal::I64(TAG_U32 as i64)),
         );
         assert_eq!(recognize_val_shape(&v), None);
     }
@@ -47821,9 +47973,9 @@ mod tests {
     fn stack_val_to_expr_non_tag_and_mask_is_unknown() {
         // `v & 0xF0` is not a tag extraction, so it stays unrecovered.
         let v = StackVal::BinOp(
-            Box::new(StackVal::Param("p".to_string())),
+            Shared::new(StackVal::Param("p".to_string())),
             BinOper::And,
-            Box::new(StackVal::I64(0xF0)),
+            Shared::new(StackVal::I64(0xF0)),
         );
         assert_eq!(
             stack_val_to_expr(&v, &[], &empty_registry(), None),
@@ -47835,23 +47987,23 @@ mod tests {
     fn extract_u32_from_stack_val_payload_variants() {
         // i32 payload.
         let i32_payload = StackVal::BinOp(
-            Box::new(shl(StackVal::I32(9), 32)),
+            Shared::new(shl(StackVal::I32(9), 32)),
             BinOper::Or,
-            Box::new(StackVal::I64(TAG_U32 as i64)),
+            Shared::new(StackVal::I64(TAG_U32 as i64)),
         );
         assert_eq!(extract_u32_from_stack_val(&i32_payload), Some(9));
         // Non-integer payload: no value.
         let param_payload = StackVal::BinOp(
-            Box::new(shl(StackVal::Param("p".to_string()), 32)),
+            Shared::new(shl(StackVal::Param("p".to_string()), 32)),
             BinOper::Or,
-            Box::new(StackVal::I64(TAG_U32 as i64)),
+            Shared::new(StackVal::I64(TAG_U32 as i64)),
         );
         assert_eq!(extract_u32_from_stack_val(&param_payload), None);
         // A BinOp that isn't a U32 construction: no value.
         let not_construct = StackVal::BinOp(
-            Box::new(StackVal::Param("p".to_string())),
+            Shared::new(StackVal::Param("p".to_string())),
             BinOper::And,
-            Box::new(StackVal::I64(0xFF)),
+            Shared::new(StackVal::I64(0xFF)),
         );
         assert_eq!(extract_u32_from_stack_val(&not_construct), None);
     }
@@ -47859,9 +48011,9 @@ mod tests {
     #[test]
     fn extract_frame_slot_from_stack_val_decodes_and_rejects() {
         let encoded = StackVal::BinOp(
-            Box::new(shl(StackVal::FrameSlot(3, SlotOffset::at(16)), 32)),
+            Shared::new(shl(StackVal::FrameSlot(3, SlotOffset::at(16)), 32)),
             BinOper::Or,
-            Box::new(StackVal::I64(TAG_U32 as i64)),
+            Shared::new(StackVal::I64(TAG_U32 as i64)),
         );
         assert_eq!(extract_frame_slot_from_stack_val(&encoded), Some((3, 16)));
         // Direct frame slot passes through.
@@ -47871,9 +48023,9 @@ mod tests {
         );
         // A U32 construction over a non-frame-slot payload is rejected.
         let not_slot = StackVal::BinOp(
-            Box::new(shl(StackVal::I64(5), 32)),
+            Shared::new(shl(StackVal::I64(5), 32)),
             BinOper::Or,
-            Box::new(StackVal::I64(TAG_U32 as i64)),
+            Shared::new(StackVal::I64(TAG_U32 as i64)),
         );
         assert_eq!(extract_frame_slot_from_stack_val(&not_slot), None);
     }
@@ -47929,14 +48081,14 @@ mod tests {
     fn select_compare_reads_the_condition_back() {
         let c = StackVal::Param("c".to_string());
         let sel = |x: i32, y: i32| StackVal::Select {
-            cond: Box::new(c.clone()),
-            then_val: Box::new(StackVal::I32(x)),
-            else_val: Box::new(StackVal::I32(y)),
+            cond: Shared::new(c.clone()),
+            then_val: Shared::new(StackVal::I32(x)),
+            else_val: Shared::new(StackVal::I32(y)),
         };
         let k = StackVal::I32;
         // `select(c, 4, 7) != 7` is `c != 0` (0 or 1, where `c` may be any
         // nonzero integer); `== 7` is `!c`; either order.
-        let nonzero = StackVal::Eqz(Box::new(StackVal::Eqz(Box::new(c.clone()))));
+        let nonzero = StackVal::Eqz(Shared::new(StackVal::Eqz(Shared::new(c.clone()))));
         {
             cov_mark::check!(select_compare_condition_normalized);
             assert_eq!(
@@ -47945,11 +48097,15 @@ mod tests {
             );
         }
         // A condition that is already a test is returned as it is.
-        let test = StackVal::Compare(Box::new(c.clone()), CmpOp::LtU, Box::new(StackVal::I32(3)));
+        let test = StackVal::Compare(
+            Shared::new(c.clone()),
+            CmpOp::LtU,
+            Shared::new(StackVal::I32(3)),
+        );
         let on_test = StackVal::Select {
-            cond: Box::new(test.clone()),
-            then_val: Box::new(StackVal::I32(4)),
-            else_val: Box::new(StackVal::I32(7)),
+            cond: Shared::new(test.clone()),
+            then_val: Shared::new(StackVal::I32(4)),
+            else_val: Shared::new(StackVal::I32(7)),
         };
         assert_eq!(
             fold_constant_select_compare(&on_test, &k(7), true),
@@ -47957,12 +48113,12 @@ mod tests {
         );
         assert_eq!(
             fold_constant_select_compare(&k(7), &sel(4, 7), false),
-            Some(StackVal::Eqz(Box::new(c.clone())))
+            Some(StackVal::Eqz(Shared::new(c.clone())))
         );
         // `!= 4` holds exactly when `c` does not.
         assert_eq!(
             fold_constant_select_compare(&sel(4, 7), &k(4), true),
-            Some(StackVal::Eqz(Box::new(c.clone())))
+            Some(StackVal::Eqz(Shared::new(c.clone())))
         );
         // Neither arm is `k`: the test is constant.
         assert_eq!(
@@ -47974,20 +48130,20 @@ mod tests {
             Box::new(SorobanExpr::Param("c".to_string())),
             Box::new(SorobanExpr::I32Literal(0)),
         );
-        let expr = StackVal::HostCallResult(Box::new(SorobanExpr::Select {
+        let expr = StackVal::HostCallResult(Shared::new(SorobanExpr::Select {
             cond: Box::new(has.clone()),
             then_val: Box::new(SorobanExpr::I32Literal(4)),
             else_val: Box::new(SorobanExpr::I32Literal(7)),
         }));
         assert_eq!(
             fold_constant_select_compare(&expr, &k(7), true),
-            Some(StackVal::HostCallResult(Box::new(has)))
+            Some(StackVal::HostCallResult(Shared::new(has)))
         );
         // An arm that is not a constant is not folded.
         let open = StackVal::Select {
-            cond: Box::new(c.clone()),
-            then_val: Box::new(StackVal::Unknown),
-            else_val: Box::new(StackVal::I32(7)),
+            cond: Shared::new(c.clone()),
+            then_val: Shared::new(StackVal::Unknown),
+            else_val: Shared::new(StackVal::I32(7)),
         };
         assert_eq!(fold_constant_select_compare(&open, &k(7), true), None);
     }
@@ -48003,18 +48159,18 @@ mod tests {
                 fields: vec![SorobanExpr::Void],
             }],
         };
-        let bound = StackVal::HostCallResult(Box::new(SorobanExpr::Ne(
+        let bound = StackVal::HostCallResult(Shared::new(SorobanExpr::Ne(
             Box::new(SorobanExpr::Local(7)),
             Box::new(ok_ok),
         )));
         assert!(is_pure_condition(&bound));
-        assert!(is_pure_condition(&StackVal::Eqz(Box::new(bound))));
+        assert!(is_pure_condition(&StackVal::Eqz(Shared::new(bound))));
         // A call would run again where the condition is re-read.
-        let call = StackVal::HostCallResult(Box::new(SorobanExpr::LedgerSequence));
+        let call = StackVal::HostCallResult(Shared::new(SorobanExpr::LedgerSequence));
         assert!(!is_pure_condition(&StackVal::Compare(
-            Box::new(call),
+            Shared::new(call),
             CmpOp::Ne,
-            Box::new(StackVal::I32(0))
+            Shared::new(StackVal::I32(0))
         )));
         assert!(!is_pure_condition(&StackVal::Unknown));
     }
@@ -48114,20 +48270,20 @@ mod tests {
     fn is_tag_check_condition_detects_tag_compares() {
         // `(v & 0xFF) != TAG`, both operand orders.
         assert!(is_tag_check_condition(&StackVal::Compare(
-            Box::new(tag_of("v")),
+            Shared::new(tag_of("v")),
             CmpOp::Ne,
-            Box::new(StackVal::I64(TAG_VEC_OBJECT as i64)),
+            Shared::new(StackVal::I64(TAG_VEC_OBJECT as i64)),
         )));
         assert!(is_tag_check_condition(&StackVal::Compare(
-            Box::new(StackVal::I64(TAG_VEC_OBJECT as i64)),
+            Shared::new(StackVal::I64(TAG_VEC_OBJECT as i64)),
             CmpOp::Eq,
-            Box::new(tag_of("v")),
+            Shared::new(tag_of("v")),
         )));
         // Not a tag comparison.
         assert!(!is_tag_check_condition(&StackVal::Compare(
-            Box::new(StackVal::Param("a".to_string())),
+            Shared::new(StackVal::Param("a".to_string())),
             CmpOp::Eq,
-            Box::new(StackVal::Param("b".to_string())),
+            Shared::new(StackVal::Param("b".to_string())),
         )));
         // Not a comparison at all.
         assert!(!is_tag_check_condition(&StackVal::Param("a".to_string())));
@@ -48205,7 +48361,7 @@ mod tests {
         let rt = None;
         let call = try_transfer_call();
         let marker =
-            StackVal::HostCallResult(Box::new(SorobanExpr::SretResult(Box::new(call.clone()))));
+            StackVal::HostCallResult(Shared::new(SorobanExpr::SretResult(Box::new(call.clone()))));
         let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![StackVal::Unknown], 0);
         ctx.try_call_ok_statuses
             .borrow_mut()
@@ -48246,7 +48402,7 @@ mod tests {
         let rt = None;
         let call = try_transfer_call();
         let marker =
-            StackVal::HostCallResult(Box::new(SorobanExpr::SretResult(Box::new(call.clone()))));
+            StackVal::HostCallResult(Shared::new(SorobanExpr::SretResult(Box::new(call.clone()))));
         let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![StackVal::Unknown], 0);
         ctx.try_call_ok_statuses
             .borrow_mut()
@@ -48535,10 +48691,10 @@ mod tests {
     fn a_ledger_u32_read_survives_its_val_decode() {
         cov_mark::check!(strip_val_encode_u32_host_result);
         for e in [SorobanExpr::LedgerSequence, SorobanExpr::MaxLiveUntilLedger] {
-            let read = StackVal::HostCallResult(Box::new(e));
+            let read = StackVal::HostCallResult(Shared::new(e));
             assert_eq!(strip_val_encode(read.clone()), read);
         }
-        let ts = StackVal::HostCallResult(Box::new(SorobanExpr::LedgerTimestamp));
+        let ts = StackVal::HostCallResult(Shared::new(SorobanExpr::LedgerTimestamp));
         assert_eq!(strip_val_encode(ts), StackVal::Unknown);
     }
 
@@ -48791,7 +48947,7 @@ mod tests {
             on_missing: None,
         };
         let limb = |n, hi| StackVal::I128Limb {
-            value: Box::new(StackVal::LetBinding(n)),
+            value: Shared::new(StackVal::LetBinding(n)),
             hi,
         };
         let read = [limb(7, false), limb(7, true)];
@@ -50890,7 +51046,7 @@ mod tests {
         // An impure operand (a raw storage-get result) seeds nothing —
         // re-reading it at a consumer would duplicate the host call.
         let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![], 0);
-        let impure = StackVal::HostCallResult(Box::new(SorobanExpr::StorageGet {
+        let impure = StackVal::HostCallResult(Shared::new(SorobanExpr::StorageGet {
             storage_type: StorageType::Instance,
             key: Box::new(SorobanExpr::SymbolLiteral("K".to_string())),
             unwrap: true,
@@ -50904,10 +51060,10 @@ mod tests {
     fn purity_accepts_reference_wrapping_host_results() {
         // The value-link seeds wrap plain references (`var_N`); re-reading a
         // binding is free, so joins/seeds may use them.
-        assert!(stack_val_is_pure(&StackVal::HostCallResult(Box::new(
+        assert!(stack_val_is_pure(&StackVal::HostCallResult(Shared::new(
             SorobanExpr::NamedLocal("var_3_2".to_string())
         ))));
-        assert!(!stack_val_is_pure(&StackVal::HostCallResult(Box::new(
+        assert!(!stack_val_is_pure(&StackVal::HostCallResult(Shared::new(
             SorobanExpr::LedgerTimestamp
         ))));
     }
@@ -50919,9 +51075,9 @@ mod tests {
         let reg = empty_registry();
         let rt = None;
         let expected = StackVal::BinOp(
-            Box::new(StackVal::Param("v".to_string())),
+            Shared::new(StackVal::Param("v".to_string())),
             BinOper::And,
-            Box::new(StackVal::I64(0xFF)),
+            Shared::new(StackVal::I64(0xFF)),
         );
 
         // Value on the left, 0xFF mask on the right: `v & 0xFF`.
@@ -50963,9 +51119,9 @@ mod tests {
         let threshold = StackVal::I64(((10u64 << 32) | 0xFFFFFFFF) as i64);
 
         let right = StackVal::Compare(
-            Box::new(StackVal::Param("len".to_string())),
+            Shared::new(StackVal::Param("len".to_string())),
             CmpOp::GtU,
-            Box::new(threshold.clone()),
+            Shared::new(threshold.clone()),
         );
         assert_eq!(
             stack_val_to_expr(&right, &[], &reg, None),
@@ -50976,9 +51132,9 @@ mod tests {
         );
 
         let left = StackVal::Compare(
-            Box::new(threshold),
+            Shared::new(threshold),
             CmpOp::LtU,
-            Box::new(StackVal::Param("len".to_string())),
+            Shared::new(StackVal::Param("len".to_string())),
         );
         assert_eq!(
             stack_val_to_expr(&left, &[], &reg, None),
@@ -50998,7 +51154,7 @@ mod tests {
         let reg = empty_registry();
         for hi in [false, true] {
             let limb = StackVal::I128Limb {
-                value: Box::new(StackVal::Param("amount".to_string())),
+                value: Shared::new(StackVal::Param("amount".to_string())),
                 hi,
             };
             assert_eq!(
@@ -51020,11 +51176,11 @@ mod tests {
     fn reconstruct_i128_operand_pairs_clean_limbs() {
         let src = StackVal::Param("amount".to_string());
         let lo = StackVal::I128Limb {
-            value: Box::new(src.clone()),
+            value: Shared::new(src.clone()),
             hi: false,
         };
         let hi = StackVal::I128Limb {
-            value: Box::new(src.clone()),
+            value: Shared::new(src.clone()),
             hi: true,
         };
         assert_eq!(
@@ -51040,7 +51196,7 @@ mod tests {
         assert_eq!(
             reconstruct_i128_operand(&StackVal::I64(997), &StackVal::I64(0)),
             Some((
-                StackVal::HostCallResult(Box::new(SorobanExpr::I128Literal(997))),
+                StackVal::HostCallResult(Shared::new(SorobanExpr::I128Literal(997))),
                 false
             ))
         );
@@ -51054,10 +51210,10 @@ mod tests {
     #[test]
     fn i128_overflow_test_reads_its_operation() {
         let limb = |v: &str, hi| StackVal::I128Limb {
-            value: Box::new(StackVal::Param(v.to_string())),
+            value: Shared::new(StackVal::Param(v.to_string())),
             hi,
         };
-        let b = |x: StackVal| Box::new(x);
+        let b = |x: StackVal| Shared::new(x);
         let bin = |x, op, y| StackVal::BinOp(b(x), op, b(y));
         let xor = |x, y| bin(x, BinOper::Xor, y);
         let and = |x, y| bin(x, BinOper::And, y);
@@ -51124,7 +51280,7 @@ mod tests {
             Some((
                 x,
                 true,
-                StackVal::HostCallResult(Box::new(SorobanExpr::I128Literal(1)))
+                StackVal::HostCallResult(Shared::new(SorobanExpr::I128Literal(1)))
             ))
         );
     }
@@ -51133,7 +51289,7 @@ mod tests {
     fn exact_i128_pair_needs_both_halves() {
         let x = StackVal::Param("x".to_string());
         let limb = |hi| StackVal::I128Limb {
-            value: Box::new(x.clone()),
+            value: Shared::new(x.clone()),
             hi,
         };
         assert_eq!(exact_i128_pair(&limb(false), &limb(true)), Some(x.clone()));
@@ -51144,61 +51300,61 @@ mod tests {
         );
         // `x + 1`: lo = x_lo + 1, hi = x_hi + (lo == 0).
         let lo = StackVal::BinOp(
-            Box::new(limb(false)),
+            Shared::new(limb(false)),
             BinOper::Add,
-            Box::new(StackVal::I64(1)),
+            Shared::new(StackVal::I64(1)),
         );
         let hi = StackVal::BinOp(
-            Box::new(limb(true)),
+            Shared::new(limb(true)),
             BinOper::Add,
-            Box::new(StackVal::Eqz(Box::new(lo.clone()))),
+            Shared::new(StackVal::Eqz(Shared::new(lo.clone()))),
         );
         assert_eq!(
             exact_i128_pair(&lo, &hi),
             Some(StackVal::BinOp(
-                Box::new(x.clone()),
+                Shared::new(x.clone()),
                 BinOper::Add,
-                Box::new(StackVal::HostCallResult(Box::new(
+                Shared::new(StackVal::HostCallResult(Shared::new(
                     SorobanExpr::I128Literal(1)
                 ))),
             ))
         );
         // The same `+ 1` on a low limb whose high half is not accounted for.
         let bad_hi = StackVal::BinOp(
-            Box::new(StackVal::I64(0)),
+            Shared::new(StackVal::I64(0)),
             BinOper::Add,
-            Box::new(StackVal::Eqz(Box::new(lo.clone()))),
+            Shared::new(StackVal::Eqz(Shared::new(lo.clone()))),
         );
         assert_eq!(exact_i128_pair(&lo, &bad_hi), None);
         // A constant pair is a whole value, but not an add/sub operand (a
         // slot's stale contents), and a "limb" of a constant is no track.
         assert_eq!(
             exact_i128_pair(&StackVal::I64(5), &StackVal::I64(0)),
-            Some(StackVal::HostCallResult(Box::new(
+            Some(StackVal::HostCallResult(Shared::new(
                 SorobanExpr::I128Literal(5)
             )))
         );
         let c = |hi| StackVal::I128Limb {
-            value: Box::new(StackVal::I64(1)),
+            value: Shared::new(StackVal::I64(1)),
             hi,
         };
         assert_eq!(exact_i128_pair(&c(false), &c(true)), None);
         let sum_lo = StackVal::BinOp(
-            Box::new(StackVal::I64(0)),
+            Shared::new(StackVal::I64(0)),
             BinOper::Add,
-            Box::new(limb(false)),
+            Shared::new(limb(false)),
         );
         let sum_hi = StackVal::BinOp(
-            Box::new(StackVal::BinOp(
-                Box::new(StackVal::I64(0)),
+            Shared::new(StackVal::BinOp(
+                Shared::new(StackVal::I64(0)),
                 BinOper::Add,
-                Box::new(limb(true)),
+                Shared::new(limb(true)),
             )),
             BinOper::Add,
-            Box::new(StackVal::Compare(
-                Box::new(sum_lo.clone()),
+            Shared::new(StackVal::Compare(
+                Shared::new(sum_lo.clone()),
                 CmpOp::LtU,
-                Box::new(StackVal::I64(0)),
+                Shared::new(StackVal::I64(0)),
             )),
         );
         assert_eq!(exact_i128_pair(&sum_lo, &sum_hi), None);
@@ -51245,11 +51401,11 @@ mod tests {
     #[test]
     fn reconstruct_i128_operand_rejects_mismatched_and_soup() {
         let lo = StackVal::I128Limb {
-            value: Box::new(StackVal::Param("x".to_string())),
+            value: Shared::new(StackVal::Param("x".to_string())),
             hi: false,
         };
         let hi_other = StackVal::I128Limb {
-            value: Box::new(StackVal::Param("y".to_string())),
+            value: Shared::new(StackVal::Param("y".to_string())),
             hi: true,
         };
         // Two clean limbs of DIFFERENT sources is a genuine mismatch — reject it
@@ -51268,9 +51424,9 @@ mod tests {
             "a clean low limb recovers its source when the high limb degraded"
         );
         let soup = StackVal::BinOp(
-            Box::new(StackVal::Unknown),
+            Shared::new(StackVal::Unknown),
             BinOper::Mul,
-            Box::new(StackVal::Unknown),
+            Shared::new(StackVal::Unknown),
         );
         assert_eq!(
             reconstruct_i128_operand(&soup, &hi_other),
@@ -51594,17 +51750,19 @@ mod tests {
     fn reconstruct_i128_inline_borrow_sub_and_carry_add() {
         // Clean limb pairs for two whole 128-bit operands x and y.
         let lo = |n: &str| StackVal::I128Limb {
-            value: Box::new(StackVal::Param(n.into())),
+            value: Shared::new(StackVal::Param(n.into())),
             hi: false,
         };
         let hi = |n: &str| StackVal::I128Limb {
-            value: Box::new(StackVal::Param(n.into())),
+            value: Shared::new(StackVal::Param(n.into())),
             hi: true,
         };
-        let cmp =
-            |a: StackVal, op: CmpOp, b: StackVal| StackVal::Compare(Box::new(a), op, Box::new(b));
-        let bin =
-            |a: StackVal, op: BinOper, b: StackVal| StackVal::BinOp(Box::new(a), op, Box::new(b));
+        let cmp = |a: StackVal, op: CmpOp, b: StackVal| {
+            StackVal::Compare(Shared::new(a), op, Shared::new(b))
+        };
+        let bin = |a: StackVal, op: BinOper, b: StackVal| {
+            StackVal::BinOp(Shared::new(a), op, Shared::new(b))
+        };
 
         // x - y:  lo = x.lo - y.lo ; hi = (x.hi - y.hi) - (x.lo <u y.lo)
         let sub_lo = bin(lo("x"), BinOper::Sub, lo("y"));
@@ -51670,17 +51828,19 @@ mod tests {
     fn reconstruct_i128_gtu_borrow_and_const_increment() {
         use crate::ir::SorobanExpr;
         let lo = |n: &str| StackVal::I128Limb {
-            value: Box::new(StackVal::Param(n.into())),
+            value: Shared::new(StackVal::Param(n.into())),
             hi: false,
         };
         let hi = |n: &str| StackVal::I128Limb {
-            value: Box::new(StackVal::Param(n.into())),
+            value: Shared::new(StackVal::Param(n.into())),
             hi: true,
         };
-        let cmp =
-            |a: StackVal, op: CmpOp, b: StackVal| StackVal::Compare(Box::new(a), op, Box::new(b));
-        let bin =
-            |a: StackVal, op: BinOper, b: StackVal| StackVal::BinOp(Box::new(a), op, Box::new(b));
+        let cmp = |a: StackVal, op: CmpOp, b: StackVal| {
+            StackVal::Compare(Shared::new(a), op, Shared::new(b))
+        };
+        let bin = |a: StackVal, op: BinOper, b: StackVal| {
+            StackVal::BinOp(Shared::new(a), op, Shared::new(b))
+        };
 
         // x - y with the borrow written as the mirror `y.lo >u x.lo` (GtU form) —
         // equivalent to `x.lo <u y.lo`. Soroswap's get_amount_in emits this spelling.
@@ -51708,7 +51868,7 @@ mod tests {
         let inc_hi = bin(
             hi("q"),
             BinOper::Add,
-            StackVal::Eqz(Box::new(inc_lo.clone())),
+            StackVal::Eqz(Shared::new(inc_lo.clone())),
         );
         assert_eq!(
             reconstruct_i128_operand(&inc_lo, &inc_hi),
@@ -51716,7 +51876,7 @@ mod tests {
                 bin(
                     StackVal::Param("q".into()),
                     BinOper::Add,
-                    StackVal::HostCallResult(Box::new(SorobanExpr::I128Literal(1)))
+                    StackVal::HostCallResult(Shared::new(SorobanExpr::I128Literal(1)))
                 ),
                 true
             )),
@@ -51772,8 +51932,9 @@ mod tests {
     /// not.
     #[test]
     fn a_constant_condition_takes_its_symbol_arm() {
-        let sym =
-            |s: &str| StackVal::HostCallResult(Box::new(SorobanExpr::SymbolLiteral(s.to_string())));
+        let sym = |s: &str| {
+            StackVal::HostCallResult(Shared::new(SorobanExpr::SymbolLiteral(s.to_string())))
+        };
         let (t, e) = (sym("TotalShares"), sym("TokenShare"));
         assert_eq!(
             constant_symbol_arm(&StackVal::I32(1), &t, &e),
@@ -51783,7 +51944,7 @@ mod tests {
             constant_symbol_arm(&StackVal::I32(0), &t, &e),
             Some(e.clone())
         );
-        let zero = StackVal::Eqz(Box::new(StackVal::I64(0)));
+        let zero = StackVal::Eqz(Shared::new(StackVal::I64(0)));
         assert_eq!(constant_symbol_arm(&zero, &t, &e), Some(t.clone()));
         assert_eq!(
             constant_symbol_arm(&StackVal::Param("f".into()), &t, &e),
@@ -53271,9 +53432,9 @@ mod tests {
         {
             cov_mark::check!(divergent_slot_join_unknown);
             let bound = StackVal::Compare(
-                Box::new(StackVal::LetBinding(3)),
+                Shared::new(StackVal::LetBinding(3)),
                 CmpOp::LtS,
-                Box::new(StackVal::I64(0)),
+                Shared::new(StackVal::I64(0)),
             );
             assert_eq!(join_poison_result_with(6, bound), StackVal::Unknown);
         }
@@ -53303,7 +53464,7 @@ mod tests {
     /// `0` it is `r == 0`.
     #[test]
     fn an_obj_cmp_ordering_byte_reads_as_its_sign_tests() {
-        let r = StackVal::HostCallResult(Box::new(SorobanExpr::RawHostCall {
+        let r = StackVal::HostCallResult(Shared::new(SorobanExpr::RawHostCall {
             module: "Context".into(),
             function: "obj_cmp".into(),
             args: vec![
@@ -53311,12 +53472,20 @@ mod tests {
                 SorobanExpr::Param("b".into()),
             ],
         }));
-        let less = StackVal::Compare(Box::new(r.clone()), CmpOp::LtS, Box::new(StackVal::I64(0)));
-        let ne = StackVal::Compare(Box::new(r.clone()), CmpOp::Ne, Box::new(StackVal::I64(0)));
+        let less = StackVal::Compare(
+            Shared::new(r.clone()),
+            CmpOp::LtS,
+            Shared::new(StackVal::I64(0)),
+        );
+        let ne = StackVal::Compare(
+            Shared::new(r.clone()),
+            CmpOp::Ne,
+            Shared::new(StackVal::I64(0)),
+        );
         let ordering = StackVal::Select {
-            cond: Box::new(less.clone()),
-            then_val: Box::new(StackVal::I32(-1)),
-            else_val: Box::new(ne.clone()),
+            cond: Shared::new(less.clone()),
+            then_val: Shared::new(StackVal::I32(-1)),
+            else_val: Shared::new(ne.clone()),
         };
         assert!(is_obj_cmp_ordering(&ordering));
         assert!(is_pure_condition(&less));
@@ -53335,23 +53504,23 @@ mod tests {
             cov_mark::check!(bool_select_compare_reads_cond);
             assert_eq!(
                 fold_constant_select_compare(&byte, &StackVal::I32(255), true),
-                Some(StackVal::Eqz(Box::new(less.clone())))
+                Some(StackVal::Eqz(Shared::new(less.clone())))
             );
         }
         {
             cov_mark::check!(bool_select_compare_reads_test);
             assert_eq!(
                 fold_constant_select_compare(&byte, &StackVal::I32(0), false),
-                Some(StackVal::Eqz(Box::new(ne.clone())))
+                Some(StackVal::Eqz(Shared::new(ne.clone())))
             );
         }
         // `r > 0` does not follow from `r != 0`, so `!= 0` of a select whose
         // else is `r > 0` stays unfolded.
-        let gt = StackVal::Compare(Box::new(r), CmpOp::GtS, Box::new(StackVal::I64(0)));
+        let gt = StackVal::Compare(Shared::new(r), CmpOp::GtS, Shared::new(StackVal::I64(0)));
         let other = StackVal::Select {
-            cond: Box::new(less),
-            then_val: Box::new(StackVal::I32(255)),
-            else_val: Box::new(gt),
+            cond: Shared::new(less),
+            then_val: Shared::new(StackVal::I32(255)),
+            else_val: Shared::new(gt),
         };
         assert_eq!(
             fold_bool_select_compare(&other, &StackVal::I32(0), false),
@@ -53363,9 +53532,9 @@ mod tests {
         // `c == 0`, a test either way.
         let raw = StackVal::Param("c".into());
         let on_raw = StackVal::Select {
-            cond: Box::new(raw.clone()),
-            then_val: Box::new(StackVal::I32(255)),
-            else_val: Box::new(ne.clone()),
+            cond: Shared::new(raw.clone()),
+            then_val: Shared::new(StackVal::I32(255)),
+            else_val: Shared::new(ne.clone()),
         };
         assert_eq!(
             fold_bool_select_compare(&on_raw, &StackVal::I32(255), false),
@@ -53373,7 +53542,7 @@ mod tests {
         );
         assert_eq!(
             fold_bool_select_compare(&on_raw, &StackVal::I32(255), true),
-            Some(StackVal::Eqz(Box::new(raw)))
+            Some(StackVal::Eqz(Shared::new(raw)))
         );
     }
 
@@ -54018,7 +54187,7 @@ mod tests {
     #[test]
     fn len_equality_decodes_only_under_the_proven_mask() {
         let len = || {
-            StackVal::HostCallResult(Box::new(SorobanExpr::MethodCall {
+            StackVal::HostCallResult(Shared::new(SorobanExpr::MethodCall {
                 object: Box::new(SorobanExpr::Param("hash".to_string())),
                 method: "len".to_string(),
                 args: Vec::new(),
@@ -54026,9 +54195,9 @@ mod tests {
         };
         let masked = || {
             StackVal::BinOp(
-                Box::new(len()),
+                Shared::new(len()),
                 BinOper::And,
-                Box::new(StackVal::I64(LEN_VAL_MASK as i64)),
+                Shared::new(StackVal::I64(LEN_VAL_MASK as i64)),
             )
         };
         let k = StackVal::I64(32 << 32);
@@ -54078,9 +54247,9 @@ mod tests {
         ];
         let masked = |name: &str| {
             StackVal::BinOp(
-                Box::new(StackVal::Param(name.to_string())),
+                Shared::new(StackVal::Param(name.to_string())),
                 BinOper::And,
-                Box::new(StackVal::I64(LEN_VAL_MASK as i64)),
+                Shared::new(StackVal::I64(LEN_VAL_MASK as i64)),
             )
         };
         let k = StackVal::I64(7 << 32);
@@ -54138,15 +54307,15 @@ mod tests {
         let raw = |name: &str| StackVal::Param(name.to_string());
         let masked = |name: &str| {
             StackVal::BinOp(
-                Box::new(raw(name)),
+                Shared::new(raw(name)),
                 BinOper::And,
-                Box::new(StackVal::I64(LEN_VAL_MASK as i64)),
+                Shared::new(StackVal::I64(LEN_VAL_MASK as i64)),
             )
         };
         let k = || StackVal::I64(10001 << 32);
         let render = |a: StackVal, op: CmpOp, b: StackVal| {
             stack_val_to_expr(
-                &StackVal::Compare(Box::new(a), op, Box::new(b)),
+                &StackVal::Compare(Shared::new(a), op, Shared::new(b)),
                 &params,
                 &reg,
                 None,
@@ -54217,7 +54386,7 @@ mod tests {
         let wasm = empty_lift_module();
         let reg = empty_registry();
         let rt = None;
-        let x = || Box::new(StackVal::Param("dividend".to_string()));
+        let x = || Shared::new(StackVal::Param("dividend".to_string()));
         let lo = || StackVal::I128Limb {
             value: x(),
             hi: false,
@@ -54396,9 +54565,9 @@ mod tests {
         assert_eq!(
             a,
             StackVal::BinOp(
-                Box::new(StackVal::Param("fee".to_string())),
+                Shared::new(StackVal::Param("fee".to_string())),
                 BinOper::And,
-                Box::new(StackVal::I64(LEN_VAL_MASK as i64)),
+                Shared::new(StackVal::I64(LEN_VAL_MASK as i64)),
             )
         );
         assert_eq!(b, StackVal::I64(k));
@@ -54511,17 +54680,17 @@ mod tests {
     fn strip_val_encode_peels_the_tag_clearing_mask() {
         let bare = StackVal::Param("decimals".to_string());
         let masked = StackVal::BinOp(
-            Box::new(bare.clone()),
+            Shared::new(bare.clone()),
             BinOper::And,
-            Box::new(StackVal::I64(LEN_VAL_MASK as i64)),
+            Shared::new(StackVal::I64(LEN_VAL_MASK as i64)),
         );
         assert_eq!(strip_val_encode(masked), bare);
 
         // Any other mask is not the tag-clearing mark and decodes to nothing.
         let other = StackVal::BinOp(
-            Box::new(bare.clone()),
+            Shared::new(bare.clone()),
             BinOper::And,
-            Box::new(StackVal::I64(0xFF)),
+            Shared::new(StackVal::I64(0xFF)),
         );
         assert_eq!(strip_val_encode(other), StackVal::Unknown);
     }
@@ -54921,8 +55090,9 @@ mod tests {
         let wasm = empty_lift_module();
         let reg = empty_registry();
         let rt = None;
-        let sym =
-            |s: &str| StackVal::HostCallResult(Box::new(SorobanExpr::SymbolLiteral(s.to_string())));
+        let sym = |s: &str| {
+            StackVal::HostCallResult(Shared::new(SorobanExpr::SymbolLiteral(s.to_string())))
+        };
         for (carried, joined) in [
             (sym("Other"), StackVal::Unknown),
             (sym("Stellar"), sym("Stellar")),
@@ -55722,8 +55892,8 @@ mod tests {
     /// against either reads exactly.
     #[test]
     fn iter_marker_cond_reads_a_test_against_either_value() {
-        let m = || Box::new(StackVal::IterHasElem);
-        let cmp = |op, k| StackVal::Compare(m(), op, Box::new(StackVal::I64(k)));
+        let m = || Shared::new(StackVal::IterHasElem);
+        let cmp = |op, k| StackVal::Compare(m(), op, Shared::new(StackVal::I64(k)));
         assert_eq!(iter_marker_cond(&cmp(CmpOp::Eq, 1), 1), Some(true));
         assert_eq!(iter_marker_cond(&cmp(CmpOp::Ne, 1), 1), Some(false));
         assert_eq!(iter_marker_cond(&cmp(CmpOp::Ne, 0), 1), Some(true));
@@ -55734,15 +55904,15 @@ mod tests {
         // `(marker != 0) == 2` is false for both marker values.
         let nested = |k| {
             StackVal::Compare(
-                Box::new(cmp(CmpOp::Ne, 0)),
+                Shared::new(cmp(CmpOp::Ne, 0)),
                 CmpOp::Eq,
-                Box::new(StackVal::I64(k)),
+                Shared::new(StackVal::I64(k)),
             )
         };
         assert_eq!(iter_marker_cond(&nested(2), 2), None);
         assert_eq!(iter_marker_cond(&nested(1), 2), Some(true));
         assert_eq!(
-            iter_marker_cond(&StackVal::Eqz(Box::new(cmp(CmpOp::Eq, 2))), 2),
+            iter_marker_cond(&StackVal::Eqz(Shared::new(cmp(CmpOp::Eq, 2))), 2),
             Some(false)
         );
     }
@@ -55957,9 +56127,9 @@ mod tests {
     fn a_select_never_defaults_to_an_operand() {
         let registry = empty_registry();
         let sel = |cond: StackVal| StackVal::Select {
-            cond: Box::new(cond),
-            then_val: Box::new(StackVal::Param("a".into())),
-            else_val: Box::new(StackVal::Param("b".into())),
+            cond: Shared::new(cond),
+            then_val: Shared::new(StackVal::Param("a".into())),
+            else_val: Shared::new(StackVal::Param("b".into())),
         };
         assert!(matches!(
             stack_val_to_expr(&sel(StackVal::Unknown), &[], &registry, None),
@@ -56011,13 +56181,13 @@ mod tests {
 
     fn limb(name: &str, hi: bool) -> StackVal {
         StackVal::I128Limb {
-            value: Box::new(StackVal::Param(name.into())),
+            value: Shared::new(StackVal::Param(name.into())),
             hi,
         }
     }
 
     fn cmp(a: StackVal, op: CmpOp, b: StackVal) -> StackVal {
-        StackVal::Compare(Box::new(a), op, Box::new(b))
+        StackVal::Compare(Shared::new(a), op, Shared::new(b))
     }
 
     /// `a_hi == b_hi ? a_lo <u b_lo : a_hi <s b_hi` is the one compare
@@ -56025,7 +56195,7 @@ mod tests {
     #[test]
     fn a_two_limb_compare_is_one_wide_compare() {
         let whole = |n: &str| StackVal::Param(n.into());
-        let zero = || StackVal::HostCallResult(Box::new(SorobanExpr::I128Literal(0)));
+        let zero = || StackVal::HostCallResult(Shared::new(SorobanExpr::I128Literal(0)));
         // a < b, signed.
         let lt = fold_wide_compare(
             &cmp(limb("a", true), CmpOp::Eq, limb("b", true)),
@@ -56042,14 +56212,14 @@ mod tests {
         assert_eq!(ge_u, Some(cmp(whole("a"), CmpOp::GeU, whole("b"))));
         // x <= 0: `hi == 0 ? lo == 0 : hi < 0` (issue #80 C3).
         let le_zero = fold_wide_compare(
-            &StackVal::Eqz(Box::new(limb("x", true))),
-            &StackVal::Eqz(Box::new(limb("x", false))),
+            &StackVal::Eqz(Shared::new(limb("x", true))),
+            &StackVal::Eqz(Shared::new(limb("x", false))),
             &cmp(limb("x", true), CmpOp::LtS, StackVal::I64(0)),
         );
         assert_eq!(le_zero, Some(cmp(whole("x"), CmpOp::LeS, zero())));
         // x > 0: `hi == 0 ? lo != 0 : hi > 0`.
         let gt_zero = fold_wide_compare(
-            &StackVal::Eqz(Box::new(limb("x", true))),
+            &StackVal::Eqz(Shared::new(limb("x", true))),
             &cmp(limb("x", false), CmpOp::Ne, StackVal::I64(0)),
             &cmp(limb("x", true), CmpOp::GtS, StackVal::I64(0)),
         );
@@ -56066,7 +56236,7 @@ mod tests {
             Some(cmp(
                 whole("a"),
                 CmpOp::GtU,
-                StackVal::HostCallResult(Box::new(SorobanExpr::U128Literal((1u128 << 127) + 1)))
+                StackVal::HostCallResult(Shared::new(SorobanExpr::U128Literal((1u128 << 127) + 1)))
             ))
         );
         // A high compare written `b_hi > a_hi` is the same `a < b`.
@@ -56131,9 +56301,9 @@ mod tests {
         assert_eq!(
             whole,
             StackVal::Select {
-                cond: Box::new(cond.clone()),
-                then_val: Box::new(StackVal::Param("a".into())),
-                else_val: Box::new(StackVal::Param("b".into())),
+                cond: Shared::new(cond.clone()),
+                then_val: Shared::new(StackVal::Param("a".into())),
+                else_val: Shared::new(StackVal::Param("b".into())),
             }
         );
         // A low limb against a high limb is not a limb of one value.
@@ -56171,19 +56341,19 @@ mod tests {
             )
         };
         let nested = |tag: &str| StackVal::Select {
-            cond: Box::new(StackVal::Param(tag.into())),
-            then_val: Box::new(StackVal::I32(2)),
-            else_val: Box::new(StackVal::I32(0)),
+            cond: Shared::new(StackVal::Param(tag.into())),
+            then_val: Shared::new(StackVal::I32(2)),
+            else_val: Shared::new(StackVal::I32(0)),
         };
         let shifted = |tag: &str| {
             StackVal::BinOp(
-                Box::new(cmp(
+                Shared::new(cmp(
                     StackVal::Param(tag.into()),
                     CmpOp::Ne,
                     StackVal::I32(0),
                 )),
                 BinOper::Shl,
-                Box::new(StackVal::I32(1)),
+                Shared::new(StackVal::I32(1)),
             )
         };
         assert_eq!(
@@ -56218,7 +56388,7 @@ mod tests {
             SorobanExpr::Not(ref e) if matches!(**e, SorobanExpr::Param(ref n) if n == "flag")
         ));
         assert!(matches!(
-            render(StackVal::Eqz(Box::new(flag()))),
+            render(StackVal::Eqz(Shared::new(flag()))),
             SorobanExpr::Not(_)
         ));
     }
@@ -56248,7 +56418,7 @@ mod tests {
             Some(StackVal::Param("b".into()))
         );
         assert_eq!(
-            pick(StackVal::Eqz(Box::new(StackVal::I32(0)))),
+            pick(StackVal::Eqz(Shared::new(StackVal::I32(0)))),
             Some(StackVal::Param("a".into()))
         );
         // Constants of two widths are not one compare.
@@ -56260,13 +56430,13 @@ mod tests {
 
         let registry = empty_registry();
         let lost = StackVal::Select {
-            cond: Box::new(cmp(
+            cond: Shared::new(cmp(
                 StackVal::Param("x".into()),
                 CmpOp::LtS,
                 StackVal::Unknown,
             )),
-            then_val: Box::new(StackVal::Param("a".into())),
-            else_val: Box::new(StackVal::Param("b".into())),
+            then_val: Shared::new(StackVal::Param("a".into())),
+            else_val: Shared::new(StackVal::Param("b".into())),
         };
         assert!(matches!(
             stack_val_to_expr(&lost, &[], &registry, None),

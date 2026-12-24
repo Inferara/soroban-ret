@@ -202,7 +202,7 @@ fn run_agent(
     Ok(())
 }
 
-/// Decompile in the background: a large contract can take minutes, and its
+/// Decompile in the background: a large contract can take seconds, and its
 /// bytecode and signatures can be read meanwhile.
 pub fn decompile(
     wasm: Vec<u8>,
