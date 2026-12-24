@@ -1115,7 +1115,15 @@ use std::process::Command;
 /// 66 (issue #66): soroban-domains compiles. Its last error, an offer read
 /// nothing could type, stood on a key of the wrong variant; with the keys
 /// right, the wrong values it covered are holes.
-const ERROR_CEILING: u32 = 66;
+///
+/// 58 (issue #66): code after a contract error whose condition was lost is
+/// kept, which brings back far more of aqua's and blend's functions, with
+/// errors of their own. A new collection only lost keys or elements go
+/// through is typed `Val`, a statement chain of mutations runs call by call,
+/// and a parameter of the wrong type under a conversion is a hole (each blend
+/// pool 9 -> 5, aqua-rewards 24 -> 21, aqua-amm 15 -> 18: `len` and
+/// `get_unchecked` on a `Val` a recovered call returns).
+const ERROR_CEILING: u32 = 58;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

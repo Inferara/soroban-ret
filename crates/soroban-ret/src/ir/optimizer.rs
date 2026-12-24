@@ -5902,26 +5902,16 @@ fn remove_redundant_lets(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
         } = &stmts[i]
             && let Some(idx) = let_name_to_local_idx(name)
         {
+            let seen = (*storage_type, (**key).clone(), *unwrap, idx, name.clone());
             if let Some((_, _, _, earlier_idx, _)) = seen_gets
                 .iter()
-                .find(|(st, k, uw, _, _)| st == storage_type && k == key.as_ref() && uw == unwrap)
+                .find(|(st, k, uw, _, _)| *st == seen.0 && *k == seen.1 && *uw == seen.2)
+                && merge_binding(&mut stmts, i, idx, *earlier_idx)
             {
                 cov_mark::hit!(cse_duplicate_storage_get_eliminated);
-                let earlier_idx = *earlier_idx;
-                let name_owned = name.clone();
-                stmts.remove(i);
-                // Only substitute up to the next redefinition of the same var.
-                // WASM local reuse means the same var_N can be redefined with
-                // a different value later — substitutions must not cross that.
-                let redef_limit = find_next_redef(&stmts[i..], &name_owned);
-                substitute_local(
-                    &mut stmts[i..i + redef_limit],
-                    idx,
-                    &SorobanExpr::Local(earlier_idx),
-                );
                 continue;
             }
-            seen_gets.push((*storage_type, (**key).clone(), *unwrap, idx, name.clone()));
+            seen_gets.push(seen);
         } else {
             // For any non-StorageGet-let statement, check whether it might
             // mutate storage and invalidate seen_gets accordingly.
@@ -6064,21 +6054,41 @@ fn remove_redundant_lets(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
             && !expr_has_side_effects(value)
         {
             // Check if we've seen an identical value before
-            if let Some((_, earlier_idx, _)) = seen_values.iter().find(|(v, _, _)| v == value) {
+            let seen = (value.clone(), idx, name.clone());
+            if let Some((_, earlier_idx, _)) = seen_values.iter().find(|(v, _, _)| *v == seen.0)
+                && merge_binding(&mut stmts, i, idx, *earlier_idx)
+            {
                 cov_mark::hit!(cse_duplicate_let_eliminated);
-                let earlier_idx = *earlier_idx;
-                // Substitute all references to this binding with the earlier one
-                stmts.remove(i);
-                substitute_local(&mut stmts[i..], idx, &SorobanExpr::Local(earlier_idx));
                 continue; // Don't advance i; re-check statement at i
             }
             // First occurrence — record it
-            seen_values.push((value.clone(), idx, name.clone()));
+            seen_values.push(seen);
         }
         i += 1;
     }
 
     stmts
+}
+
+/// Drop `stmts[at]`, `let var_idx = v`, and read `var_earlier`, bound to the
+/// same `v`, at every use of it: every one, or the uses after the first name
+/// a binding that is gone, and [`bind_unbound_locals`] gives them the value
+/// of whatever stands before them (issue #66: comet's pool exits wrote the
+/// contract's balance under `Balance(contains_key(..))`). Up to the next
+/// `let` of the same name in this list, whose uses are its own. `false`,
+/// with nothing changed, when a nested list binds the name again.
+fn merge_binding(stmts: &mut Vec<SorobanStmt>, at: usize, idx: u32, earlier: u32) -> bool {
+    let name = format!("var_{idx}");
+    let end = at + 1 + find_next_redef(&stmts[at + 1..], &name);
+    let mut bound = Vec::new();
+    let_names_anywhere(&stmts[at + 1..end], &mut bound);
+    if idx == earlier || bound.contains(&name) {
+        return false;
+    }
+    stmts.remove(at);
+    let to = SorobanExpr::Local(earlier);
+    while substitute_local(&mut stmts[at..end - 1], idx, &to) {}
+    true
 }
 
 /// Recurse `remove_redundant_lets` into nested statement scopes.
@@ -10084,6 +10094,54 @@ mod tests {
                 .any(|s| matches!(s, SorobanStmt::Let { name, .. } if name == "var_4")),
             "{out:?}"
         );
+    }
+
+    /// Two bindings of one value merge at every use, not at the first alone;
+    /// not where an arm binds the name again.
+    #[test]
+    fn a_merged_binding_is_replaced_at_every_use() {
+        let bind = |n: u32, value| SorobanStmt::Let {
+            name: format!("var_{n}"),
+            mutable: false,
+            value,
+        };
+        let me = || SorobanExpr::CurrentContractAddress;
+        let auth = |n| SorobanStmt::Expr(SorobanExpr::RequireAuth(Box::new(SorobanExpr::Local(n))));
+        let arm = |body| SorobanStmt::If {
+            condition: SorobanExpr::Param("c".into()),
+            then_body: body,
+            else_body: vec![],
+        };
+        let body = vec![
+            bind(1, me()),
+            auth(1),
+            auth(1),
+            bind(2, me()),
+            auth(2),
+            arm(vec![auth(2)]),
+            auth(2),
+        ];
+        let out = {
+            cov_mark::check!(cse_duplicate_let_eliminated);
+            remove_redundant_lets(body)
+        };
+        let want = vec![
+            bind(1, me()),
+            auth(1),
+            auth(1),
+            auth(1),
+            arm(vec![auth(1)]),
+            auth(1),
+        ];
+        assert_eq!(format!("{out:?}"), format!("{want:?}"));
+        let mut kept = vec![
+            bind(2, me()),
+            auth(2),
+            arm(vec![bind(2, SorobanExpr::Param("u".into())), auth(2)]),
+        ];
+        let before = format!("{kept:?}");
+        assert!(!merge_binding(&mut kept, 0, 2, 1));
+        assert_eq!(format!("{kept:?}"), before);
     }
 
     /// A read inside `Some(..)` is a use: a binding read there and once more

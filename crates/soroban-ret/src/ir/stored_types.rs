@@ -637,6 +637,90 @@ impl CollectionKinds {
         }
     }
 
+    /// `let m = get(&k).unwrap();` whose element type nothing in the function
+    /// gives (E0282; issue #66: comet's `join_pool` stores a record the lift
+    /// lost into the map). When every typed read of `k` in the contract is a
+    /// map, and the element types they name agree, the read is that map.
+    pub fn type_bound_map_reads(&self, stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+        fn go(
+            this: &CollectionKinds,
+            stmts: Vec<SorobanStmt>,
+            lets: &HashMap<String, SorobanExpr>,
+        ) -> Vec<SorobanStmt> {
+            let map_of = |e: &SorobanExpr| -> Option<String> {
+                let SorobanExpr::StorageGet {
+                    storage_type,
+                    key,
+                    unwrap: true,
+                    on_missing: None,
+                } = e
+                else {
+                    return None;
+                };
+                let k = (kind_index(*storage_type), key_shape(key, lets)?);
+                let kinds = this.kinds.get(&k)?;
+                let elements = this.elements.get(&k)?;
+                (kinds.iter().eq(["Map"].iter()) && elements.len() == 1)
+                    .then(|| elements.first().map(|e| format!("Map<_, {e}>")))
+                    .flatten()
+            };
+            let rec = |b| go(this, b, lets);
+            stmts
+                .into_iter()
+                .map(|st| match st {
+                    SorobanStmt::Let {
+                        name,
+                        mutable,
+                        value,
+                    } => {
+                        let value = match map_of(&value) {
+                            Some(target_type) => {
+                                cov_mark::hit!(bound_map_read_typed_by_its_key);
+                                SorobanExpr::CastAs {
+                                    value: Box::new(value),
+                                    target_type,
+                                }
+                            }
+                            None => value,
+                        };
+                        SorobanStmt::Let {
+                            name,
+                            mutable,
+                            value,
+                        }
+                    }
+                    SorobanStmt::If {
+                        condition,
+                        then_body,
+                        else_body,
+                    } => SorobanStmt::If {
+                        condition,
+                        then_body: rec(then_body),
+                        else_body: rec(else_body),
+                    },
+                    SorobanStmt::Match { scrutinee, arms } => SorobanStmt::Match {
+                        scrutinee,
+                        arms: arms
+                            .into_iter()
+                            .map(|a| crate::ir::MatchArm {
+                                pattern: a.pattern,
+                                body: rec(a.body),
+                            })
+                            .collect(),
+                    },
+                    SorobanStmt::Loop { body } => SorobanStmt::Loop { body: rec(body) },
+                    SorobanStmt::Block(body) => SorobanStmt::Block(rec(body)),
+                    other => other,
+                })
+                .collect()
+        }
+        if self.elements.is_empty() {
+            return stmts;
+        }
+        let lets = single_lets(&stmts);
+        go(self, stmts, &lets)
+    }
+
     /// `get(&k).unwrap().len()` (or `.is_empty()`) has nothing to infer the
     /// read's type from (E0282; issue #66: lightecho's
     /// `get_internal_assets`). When every typed read of `k` in the contract
