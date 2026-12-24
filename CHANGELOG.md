@@ -31,6 +31,12 @@ Code or Codex beside the code, with the MCP server attached, and `p` searches
 audit findings on the Stellar Security Portal, with an API key saved by
 `soroban-ret portal-key`. The MCP server gains `explain_host_function`.
 
+### Added — opening the explorer from Rex
+
+`soroban-ret rex-setup` adds "Explore Soroban Contract" to the command palette
+of the Rex terminal. It offers recent contracts and those built in the current
+repository, or takes an address, and opens the explorer in a new window.
+
 ### Fixed — code the passes cut at a stray trap leaves a hole (issue #80)
 
 Stage 4r strips a function's trailing bare `panic!()`, the lift's artifact of

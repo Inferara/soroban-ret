@@ -4,6 +4,7 @@ mod explore;
 mod input;
 mod mcp;
 mod portal;
+mod rex;
 
 use clap::{Parser, Subcommand};
 use input::InputArgs;
@@ -69,6 +70,11 @@ enum Command {
     Tui {
         #[command(flatten)]
         input: InputArgs,
+
+        /// After an error, wait for Enter: a terminal opened for this command
+        /// closes when it ends
+        #[arg(long, hide = true)]
+        pause: bool,
     },
     /// Serve contracts to a coding agent over the Model Context Protocol (stdio)
     Mcp {
@@ -78,6 +84,11 @@ enum Command {
     },
     /// Save your Stellar Security Portal API key, asked for or read from stdin
     PortalKey,
+    /// Add an action to the Rex terminal that picks a contract and opens it here
+    RexSetup,
+    /// List contracts to choose from as JSON, for that action
+    #[command(hide = true)]
+    Contracts { folder: Option<PathBuf> },
 }
 
 /// Render the per-contract recovery signals as a JSON document.
@@ -167,14 +178,20 @@ fn main() {
     // No logger for these: its lines would be written over the screen, or fill
     // the client's log.
     let done = match &cli.command {
-        Some(Command::Tui { input }) => Some(input.load().and_then(explore::run)),
+        Some(Command::Tui { input, .. }) => Some(input.load().and_then(explore::run)),
         Some(Command::PortalKey) => Some(config::save_portal_key()),
+        Some(Command::RexSetup) => Some(rex::set_up()),
+        Some(Command::Contracts { folder }) => Some(rex::list(folder.as_deref())),
         Some(Command::Mcp { known }) => Some(mcp::run(known.as_deref())),
         None => None,
     };
     if let Some(result) = done {
         if let Err(e) = result {
             eprintln!("{e}");
+            if matches!(&cli.command, Some(Command::Tui { pause: true, .. })) {
+                eprintln!("\nPress Enter to close.");
+                let _ = std::io::stdin().read_line(&mut String::new());
+            }
             std::process::exit(1);
         }
         return;

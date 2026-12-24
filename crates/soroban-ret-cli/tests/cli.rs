@@ -332,3 +332,19 @@ fn mcp_answers_a_client_over_stdio() {
     drop(input);
     assert!(server.wait().unwrap().success());
 }
+
+#[cfg(unix)]
+#[test]
+fn rex_setup_writes_where_rex_reads() {
+    let folder = tempfile::tempdir().expect("tempdir");
+    bin()
+        .arg("rex-setup")
+        .env_remove("REX_CONFIG")
+        .env("XDG_CONFIG_HOME", folder.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("rex config reload"));
+    let read = |name| std::fs::read_to_string(folder.path().join("rex").join(name)).unwrap();
+    assert_eq!(read("init.lua"), "require(\"soroban-ret\")\n");
+    assert!(read("soroban-ret.lua").contains("explore_contract"));
+}

@@ -15,6 +15,7 @@ pub mod wat_doc;
 use crate::config::portal_key;
 use crate::input::{Contract, file_reference};
 use crate::portal::{self, Portal};
+use crate::rex::Source;
 use agent::Agent;
 use app::{App, ChatRequest, PortalAnswer, PortalQuestion, PortalRequest};
 pub use app::{Decompiled, Known, Update};
@@ -51,7 +52,12 @@ pub fn run(contract: Contract) -> Result<(), String> {
     app.hash = hash.clone();
     app.agent_setup.folder = chats;
     {
-        let view = View::load(&view_file);
+        let mut view = View::load(&view_file);
+        if let Some(source) = contract.source {
+            // Now, since a terminal that is closed ends the explorer at once.
+            view.opened(source);
+            let _ = view::save(&view_file, &view);
+        }
         (app.wrap, app.shown, app.chat.shown) = (view.wrap, view.shown, view.chat);
         if let Some(place) = view.place(&hash) {
             app.resume(place.clone());
@@ -103,6 +109,12 @@ pub fn run(contract: Contract) -> Result<(), String> {
         eprintln!("Could not save the view in {}: {error}", folder.display());
     }
     Ok(())
+}
+
+/// What was opened in the explorer lately, the latest first.
+pub fn recent_contracts() -> Vec<Source> {
+    let folder = view::folder().unwrap_or_default();
+    View::load(&folder.join("view.json")).recent
 }
 
 /// Save a contract that an agent's tools could not download by themselves.

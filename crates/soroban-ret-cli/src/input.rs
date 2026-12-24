@@ -1,6 +1,7 @@
 //! Where the contract comes from: a local `.wasm` file, or a contract address
 //! downloaded over Stellar RPC.
 
+use crate::rex::Source;
 use clap::{Args, ValueEnum};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -55,6 +56,8 @@ pub struct Contract {
     /// How to name it to the MCP server's tools, or `None` when it came from a
     /// server that they do not know.
     pub reference: Option<String>,
+    /// How to open it again, when the network alone says where it is.
+    pub source: Option<Source>,
     pub wasm: Vec<u8>,
 }
 
@@ -98,6 +101,10 @@ pub fn load(
                     input.display()
                 )
             }),
+            source: rpc_url.is_none().then(|| Source {
+                input: input.display().to_string(),
+                network: Some(network_name.into()),
+            }),
             wasm,
         });
     }
@@ -106,6 +113,13 @@ pub fn load(
     Ok(Contract {
         name: input.display().to_string(),
         reference: Some(file_reference(input)),
+        source: std::path::absolute(input)
+            .ok()
+            .and_then(|path| path.to_str().map(String::from))
+            .map(|input| Source {
+                input,
+                network: None,
+            }),
         rust_file: format!(
             "{}.rs",
             input.file_stem().unwrap_or_default().to_string_lossy()

@@ -3,12 +3,14 @@
 //! and for each contract, where the user was.
 
 use super::app::Focus;
+use crate::rex::Source;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Contracts whose place is remembered, the latest first.
 const MAX_PLACES: usize = 200;
+const MAX_RECENT: usize = 50;
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct View {
@@ -18,6 +20,9 @@ pub struct View {
     #[serde(default)]
     pub chat: bool,
     places: Vec<(String, Place)>,
+    /// The contracts opened lately, the latest first.
+    #[serde(default)]
+    pub recent: Vec<Source>,
 }
 
 /// Where the user was in a contract.
@@ -49,6 +54,7 @@ impl Default for View {
             shown: [true; 3],
             chat: false,
             places: Vec::new(),
+            recent: Vec::new(),
         }
     }
 }
@@ -99,6 +105,12 @@ impl View {
         self.places.insert(0, (contract, place));
         self.places.truncate(MAX_PLACES);
     }
+
+    pub fn opened(&mut self, source: Source) {
+        self.recent.retain(|s| *s != source);
+        self.recent.insert(0, source);
+        self.recent.truncate(MAX_RECENT);
+    }
 }
 
 #[cfg(test)]
@@ -130,6 +142,15 @@ mod tests {
         for contract in 0..=MAX_PLACES {
             view.set_place(contract.to_string(), place.clone());
         }
+        let source = |n: usize| Source {
+            input: n.to_string(),
+            network: None,
+        };
+        for n in (0..=MAX_RECENT).chain([7]) {
+            view.opened(source(n));
+        }
+        assert_eq!(view.recent[..2], [source(7), source(MAX_RECENT)]);
+        assert_eq!(view.recent.len(), MAX_RECENT);
         save(&file, &view).unwrap();
         save(&file, &view).unwrap();
         let loaded = View::load(&file);

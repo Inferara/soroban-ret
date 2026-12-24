@@ -174,6 +174,30 @@ claude mcp add --scope user --transport http raven https://raven.stellar.org/mcp
 codex mcp add raven --url https://raven.stellar.org/mcp
 ```
 
+#### From Rex
+
+In the [Rex](https://www.superlogical.com/rex) terminal, the explorer can open
+from the command palette:
+
+```bash
+soroban-ret rex-setup
+rex config check && rex config reload
+```
+
+"Explore Soroban Contract" then lists the contracts you opened before and the
+`.wasm` files built in the focused pane's repository. Pick one, or type an
+address or a file, and the explorer opens in a new window. To give it a key, add
+a line to Rex's `init.lua`:
+
+```lua
+rex.bind("shift+cmd+e", "explore_contract")
+```
+
+`rex do -s SESSION explore_contract contract=CCQXWMZV... network=mainnet` does
+the same from a script. `rex-setup` writes `soroban-ret.lua` beside `init.lua`
+and adds one line there that loads it. Run it again if you move `soroban-ret`;
+to undo it, delete that line and the file.
+
 ### For coding agents (MCP)
 
 `soroban-ret mcp` gives Claude Code, Codex and other MCP clients the same view
