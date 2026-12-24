@@ -1133,7 +1133,12 @@ use std::process::Command;
 /// getter that also extends its key's lifetime no longer returns for its
 /// caller. blend-backstop 9 -> 7, each blend pool 5 -> 3; aqua-amm 14 -> 16,
 /// where two functions that stopped at a map they read go on.
-const ERROR_CEILING: u32 = 29;
+///
+/// 16 (issue #66): blend-backstop (7) and the two blend pools (3 each)
+/// compile. A stored `Option` is one, a list only pushed to is a `Vec`, a
+/// slot's map compared to a length is a hole, and an arm that lost its value
+/// has one. Only aqua-amm does not compile.
+const ERROR_CEILING: u32 = 16;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

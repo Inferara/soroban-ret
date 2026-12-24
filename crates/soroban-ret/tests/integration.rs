@@ -7225,3 +7225,40 @@ fn comets_shares_are_checked_and_moved() {
         "{balance}"
     );
 }
+
+/// blend-backstop stores a pool's emission data as an `Option` (issue #66):
+/// the read is compared to `Void`, which rendered as `get(..) != 2`.
+#[test]
+fn a_stored_option_is_tested_with_is_some() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/blend-backstop-CAQQR5SW.wasm"
+    ))
+    .expect("blend-backstop should decompile");
+    let body: String = body_after(&src, "pub fn queue_withdrawal(")
+        .split_whitespace()
+        .collect();
+    assert!(
+        body.contains(
+            "ifenv.storage().persistent().get::<_,Option<BackstopEmissionData>>(&b_emis_data)\
+             .unwrap().is_some(){"
+        ),
+        "{body}"
+    );
+    assert!(!body.contains("!=2"), "{body}");
+}
+
+/// The blend pools' `update_pool` walks the reserves (issue #66). With the
+/// counter lost it read reserve `0` on every pass, before the exit test, so
+/// it trapped on a pool without reserves.
+#[test]
+fn a_reserve_loop_tests_before_it_reads() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/blend-fixed-pool-CAJJZSGM.wasm"
+    ))
+    .expect("the blend pool should decompile");
+    let body: String = body_after(&src, "pub fn update_pool(")
+        .split_whitespace()
+        .collect();
+    assert!(!body.contains("res_list.get_unchecked(0)"), "{body}");
+    assert!(body.contains("while!todo!(\"unknownvalue\"){let"), "{body}");
+}
