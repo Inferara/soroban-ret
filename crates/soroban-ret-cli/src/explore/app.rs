@@ -1,5 +1,6 @@
 //! What the explorer shows and how input changes it. Drawing is in `ui`.
 
+use super::command::{self, Command};
 use super::link::{Links, Target};
 use super::rust_doc::RustDoc;
 use super::wat_doc::WatDoc;
@@ -8,6 +9,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::Rect;
 use soroban_ret::{FnRecovery, RecoveryReport};
+use std::io::{ErrorKind, Write};
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
@@ -30,13 +32,15 @@ pub enum Focus {
     Wat,
 }
 
+const ORDER: [Focus; 3] = [Focus::Functions, Focus::Rust, Focus::Wat];
+
 pub enum State {
     Loading { since: Instant },
     Ready,
     Failed(String),
 }
 
-/// A scrollable list of lines with a cursor. `height` and `area` are what the
+/// A scrollable list of lines with a cursor. `area` and `rows` are what the
 /// last drawing gave it.
 #[derive(Debug, Default)]
 pub struct Pane {
@@ -44,11 +48,21 @@ pub struct Pane {
     pub top: usize,
     pub left: usize,
     pub area: Rect,
+    /// The line drawn on each screen row: a wrapped line takes several.
+    pub rows: Vec<usize>,
 }
 
 impl Pane {
     fn height(&self) -> usize {
         usize::from(self.area.height).max(1)
+    }
+
+    /// How many lines the last drawing had room for.
+    fn page(&self) -> usize {
+        match (self.rows.first(), self.rows.last()) {
+            (Some(first), Some(last)) => last - first + 1,
+            _ => self.height(),
+        }
     }
 
     fn move_to(&mut self, line: usize, len: usize) {
@@ -66,7 +80,7 @@ impl Pane {
     /// that it is a third of the way down.
     fn show(&mut self, line: usize) {
         self.cursor = line;
-        if !(self.top..self.top + self.height()).contains(&line) {
+        if !self.rows.contains(&line) {
             self.top = line.saturating_sub(self.height() / 3);
         }
     }
@@ -83,6 +97,16 @@ pub struct Search {
     pub typing: bool,
 }
 
+/// The `:` command line.
+#[derive(Default)]
+pub struct Prompt {
+    /// What is typed so far, while it is open.
+    pub line: Option<String>,
+    history: Vec<String>,
+    /// Which past command is recalled; the history's length for none.
+    recalled: usize,
+}
+
 pub struct App {
     pub name: String,
     pub state: State,
@@ -96,9 +120,14 @@ pub struct App {
     pub rust: Pane,
     pub wat: Pane,
     pub search: Search,
+    pub prompt: Prompt,
     /// Shown in place of the link description until the next key.
     pub message: Option<String>,
     pub help: bool,
+    /// Wrap long lines of code instead of cutting them off.
+    pub wrap: bool,
+    /// Whether each pane is shown, in the order of `Focus`.
+    pub shown: [bool; 3],
     pub quit: bool,
 }
 
@@ -130,8 +159,11 @@ impl App {
             rust: Pane::default(),
             wat: Pane::default(),
             search: Search::default(),
+            prompt: Prompt::default(),
             message: None,
             help: false,
+            wrap: true,
+            shown: [true; 3],
             quit: false,
         };
         app.show_function();
@@ -275,10 +307,13 @@ impl App {
         self.message = None;
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
+                KeyCode::Char('c') if self.search.typing => self.search = Search::default(),
+                KeyCode::Char('c') if self.prompt.line.is_some() => self.prompt.line = None,
                 KeyCode::Char('c') => self.quit = true,
-                KeyCode::Char('d') => self.move_cursor(|p| p.cursor + p.height() / 2),
+                _ if self.search.typing || self.prompt.line.is_some() => {}
+                KeyCode::Char('d') => self.move_cursor(|p| p.cursor + p.page() / 2),
                 KeyCode::Char('u') => {
-                    self.move_cursor(|p| p.cursor.saturating_sub(p.height() / 2));
+                    self.move_cursor(|p| p.cursor.saturating_sub(p.page() / 2));
                 }
                 _ => {}
             }
@@ -286,6 +321,9 @@ impl App {
         }
         if self.search.typing {
             return self.search_key(key.code);
+        }
+        if let Some(line) = self.prompt.line.take() {
+            return self.prompt_key(key.code, line);
         }
         if self.help {
             self.help = false;
@@ -298,15 +336,21 @@ impl App {
             KeyCode::BackTab => self.cycle_focus(2),
             KeyCode::Down | KeyCode::Char('j') => self.move_cursor(|p| p.cursor + 1),
             KeyCode::Up | KeyCode::Char('k') => self.move_cursor(|p| p.cursor.saturating_sub(1)),
-            KeyCode::PageDown => self.move_cursor(|p| p.cursor + p.height()),
-            KeyCode::PageUp => self.move_cursor(|p| p.cursor.saturating_sub(p.height())),
+            KeyCode::PageDown => self.move_cursor(|p| p.cursor + p.page()),
+            KeyCode::PageUp => self.move_cursor(|p| p.cursor.saturating_sub(p.page())),
             KeyCode::Home | KeyCode::Char('g') => self.move_cursor(|_| 0),
             KeyCode::End | KeyCode::Char('G') => self.move_cursor(|_| usize::MAX),
-            KeyCode::Left | KeyCode::Char('h') => {
-                let (pane, _) = self.pane();
-                pane.left = pane.left.saturating_sub(8);
+            KeyCode::Left | KeyCode::Char('h') => self.scroll_sideways(-8),
+            KeyCode::Right | KeyCode::Char('l') => self.scroll_sideways(8),
+            KeyCode::Char('w') => self.set_wrap(!self.wrap),
+            KeyCode::Char(':') => {
+                self.prompt.line = Some(String::new());
+                self.prompt.recalled = self.prompt.history.len();
             }
-            KeyCode::Right | KeyCode::Char('l') => self.pane().0.left += 8,
+            KeyCode::Char('1') => self.toggle(Focus::Functions),
+            KeyCode::Char('2') => self.toggle(Focus::Rust),
+            KeyCode::Char('3') => self.toggle(Focus::Wat),
+            KeyCode::Esc => self.search = Search::default(),
             KeyCode::Enter => self.jump(),
             KeyCode::Char('m') => self.next_candidate(),
             KeyCode::Char(']') => self.go_to_hole(true),
@@ -323,22 +367,57 @@ impl App {
         }
     }
 
+    pub fn is_shown(&self, pane: Focus) -> bool {
+        self.shown[pane as usize]
+    }
+
+    /// Focus the next shown pane, `by` steps on in screen order.
     fn cycle_focus(&mut self, by: usize) {
-        const ORDER: [Focus; 3] = [Focus::Functions, Focus::Rust, Focus::Wat];
-        let at = ORDER.iter().position(|f| *f == self.focus).unwrap_or(0);
-        self.focus = ORDER[(at + by) % ORDER.len()];
+        for _ in 0..ORDER.len() {
+            self.focus = ORDER[(self.focus as usize + by) % ORDER.len()];
+            if self.is_shown(self.focus) {
+                break;
+            }
+        }
+    }
+
+    /// Focus a pane, which brings it back if it is hidden.
+    fn go_to(&mut self, pane: Focus) {
+        self.shown[pane as usize] = true;
+        self.focus = pane;
+    }
+
+    fn toggle(&mut self, pane: Focus) {
+        let shown = self.shown.iter().filter(|s| **s).count();
+        if self.is_shown(pane) && shown == 1 {
+            self.message = Some("This is the only pane left, so it stays".into());
+            return;
+        }
+        self.shown[pane as usize] = !self.is_shown(pane);
+        if !self.is_shown(self.focus) {
+            self.cycle_focus(1);
+        }
+    }
+
+    fn scroll_sideways(&mut self, by: isize) {
+        if self.wrap && self.focus != Focus::Functions {
+            self.message = Some("Lines are wrapped: press w to scroll sideways instead".into());
+            return;
+        }
+        let (pane, _) = self.pane();
+        pane.left = pane.left.saturating_add_signed(by);
     }
 
     /// From the list, start reading the function. From code, move to the
     /// matching line on the other side.
     fn jump(&mut self) {
         match self.focus {
-            Focus::Functions => self.focus = Focus::Rust,
+            Focus::Functions => self.go_to(Focus::Rust),
             _ if self.target().is_none() => {
                 self.message = Some("Nothing on the other side is matched to this line".into());
             }
-            Focus::Rust => self.focus = Focus::Wat,
-            Focus::Wat => self.focus = Focus::Rust,
+            Focus::Rust => self.go_to(Focus::Wat),
+            Focus::Wat => self.go_to(Focus::Rust),
         }
     }
 
@@ -372,11 +451,121 @@ impl App {
         };
         match next.copied() {
             Some(line) => {
-                self.focus = Focus::Rust;
+                self.go_to(Focus::Rust);
                 self.rust.show(line);
                 self.follow();
             }
             None => self.message = Some("This contract has no unresolved holes".into()),
+        }
+    }
+
+    fn set_wrap(&mut self, wrap: bool) {
+        self.wrap = wrap;
+        self.rust.left = 0;
+        self.wat.left = 0;
+        let state = if wrap { "on" } else { "off" };
+        self.message = Some(format!("Line wrap {state}"));
+    }
+
+    /// `line` was taken out of the prompt, which closes unless it is put back.
+    fn prompt_key(&mut self, code: KeyCode, mut line: String) {
+        match code {
+            KeyCode::Esc => return,
+            KeyCode::Enter => {
+                if !line.trim().is_empty() && self.prompt.history.last() != Some(&line) {
+                    self.prompt.history.push(line.clone());
+                }
+                match command::parse(&line) {
+                    Ok(Some(command)) => self.run(command),
+                    Ok(None) => {}
+                    Err(error) => self.message = Some(error),
+                }
+                return;
+            }
+            KeyCode::Backspace if line.pop().is_none() => return,
+            KeyCode::Tab => {
+                if let Some(completed) = command::complete(&line, &self.candidates(&line)) {
+                    line = completed;
+                }
+            }
+            KeyCode::Up | KeyCode::Down => {
+                let last = self.prompt.history.len();
+                let to = match code {
+                    KeyCode::Up => self.prompt.recalled.saturating_sub(1),
+                    _ => (self.prompt.recalled + 1).min(last),
+                };
+                self.prompt.recalled = to;
+                line = self.prompt.history.get(to).cloned().unwrap_or_default();
+            }
+            KeyCode::Char(c) => line.push(c),
+            _ => {}
+        }
+        self.prompt.line = Some(line);
+    }
+
+    pub fn candidates(&self, line: &str) -> Vec<String> {
+        command::candidates(line, self.items.iter().map(|i| i.name.as_str()))
+    }
+
+    fn run(&mut self, command: Command) {
+        match command {
+            Command::Quit => self.quit = true,
+            Command::Help => self.help = true,
+            Command::Line(line) => {
+                let (_, len) = self.pane();
+                let line = line.saturating_sub(1).min(len.saturating_sub(1));
+                self.pane().0.show(line);
+                self.follow();
+            }
+            Command::Function(name) => {
+                // A whole name wins over the start of a longer one.
+                let found = (self.items.iter().position(|i| i.name == name))
+                    .or_else(|| self.items.iter().position(|i| i.name.starts_with(&name)));
+                let Some(i) = found else {
+                    self.message = Some(format!("No function starts with \"{name}\""));
+                    return;
+                };
+                self.functions.move_to(i, self.items.len());
+                self.show_function();
+                if self.focus == Focus::Functions {
+                    self.go_to(Focus::Rust);
+                }
+            }
+            Command::Hole => self.go_to_hole(true),
+            Command::Wrap(wrap) => self.set_wrap(wrap),
+            Command::Show(pane) => self.shown[pane as usize] = true,
+            Command::Hide(pane) => {
+                if self.is_shown(pane) {
+                    self.toggle(pane);
+                }
+            }
+            Command::Only(pane) => {
+                self.shown = [false; 3];
+                self.go_to(pane);
+            }
+            Command::ClearSearch => self.search = Search::default(),
+            Command::Write { path, overwrite } => self.message = Some(self.write(&path, overwrite)),
+        }
+    }
+
+    /// Save the decompiled Rust, and say how that went.
+    fn write(&self, path: &str, overwrite: bool) -> String {
+        if !matches!(self.state, State::Ready) {
+            return "There is no decompiled Rust to save yet".into();
+        }
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .create_new(!overwrite)
+            .open(path);
+        let result = file.and_then(|mut f| f.write_all(self.rust_doc.text.as_bytes()));
+        match result {
+            Ok(()) => format!("Saved the Rust to {path}"),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                format!("{path} exists: use :w! to replace it")
+            }
+            Err(e) => format!("Could not save {path}: {e}"),
         }
     }
 
@@ -387,8 +576,9 @@ impl App {
                 self.search.typing = false;
                 self.find(true);
             }
-            KeyCode::Backspace => {
-                self.search.query.pop();
+            // Deleting past the start leaves the search, as in vim and less.
+            KeyCode::Backspace if self.search.query.pop().is_none() => {
+                self.search = Search::default();
             }
             KeyCode::Char(c) => self.search.query.push(c),
             _ => {}
@@ -451,7 +641,10 @@ impl App {
         self.help = false;
         self.focus = focus;
         if step == 0 {
-            self.move_cursor(|p| p.top + usize::from(mouse.row - p.area.y));
+            self.move_cursor(|p| {
+                let row = usize::from(mouse.row - p.area.y);
+                p.rows.get(row).copied().unwrap_or(p.cursor)
+            });
         } else {
             self.move_cursor(|p| p.cursor.saturating_add_signed(step));
         }
@@ -547,6 +740,7 @@ mod tests {
             let code = match c {
                 '\n' => KeyCode::Enter,
                 '\t' => KeyCode::Tab,
+                '\x1b' => KeyCode::Esc,
                 c => KeyCode::Char(c),
             };
             app.key(code.into());
@@ -589,6 +783,110 @@ mod tests {
             press(&mut app, &mut terminal, "]");
         }
         assert_eq!(app.rust.cursor, first);
+    }
+
+    #[test]
+    fn long_lines_wrap_until_told_not_to() {
+        let (mut app, _) = explore("test_auth");
+        let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        // The end of a line that is wider than the pane.
+        let end = "a.into_val(&env)])";
+        let screen = press(&mut app, &mut terminal, "\n");
+        assert!(screen.contains(end), "{screen}");
+        let screen = press(&mut app, &mut terminal, "w");
+        assert!(!screen.contains(end), "{screen}");
+    }
+
+    #[test]
+    fn the_cursor_stays_on_screen_among_wrapped_lines() {
+        let (mut app, _) = explore("test_liquidity_pool");
+        let mut terminal = Terminal::new(TestBackend::new(50, 16)).unwrap();
+        press(&mut app, &mut terminal, "\ng");
+        while app.rust.cursor + 1 < app.rust_doc.lines.len() {
+            press(&mut app, &mut terminal, "j");
+            assert!(app.rust.rows.contains(&app.rust.cursor));
+            assert!(app.wat.rows.contains(&app.wat.cursor));
+        }
+    }
+
+    #[test]
+    fn escape_leaves_a_search_being_typed_and_clears_a_finished_one() {
+        let (mut app, mut terminal) = explore("test_auth");
+        let screen = press(&mut app, &mut terminal, "\n/auth");
+        assert!(screen.contains("Esc cancel"), "{screen}");
+        let at = app.rust.cursor;
+        press(&mut app, &mut terminal, "\x1b");
+        assert!(!app.search.typing && app.search.query.is_empty());
+        assert_eq!(app.rust.cursor, at);
+
+        let screen = press(&mut app, &mut terminal, "/auth\n");
+        assert!(screen.contains("Esc clear"), "{screen}");
+        let at = app.rust.cursor;
+        let screen = press(&mut app, &mut terminal, "\x1bn");
+        assert!(!screen.contains("Esc clear"), "{screen}");
+        assert_eq!(app.rust.cursor, at);
+
+        // Ctrl+C leaves the search, not the explorer.
+        press(&mut app, &mut terminal, "/x");
+        app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(!app.search.typing && !app.quit);
+    }
+
+    #[test]
+    fn commands_run_from_the_prompt() {
+        let (mut app, mut terminal) = explore("test_auth");
+        let screen = press(&mut app, &mut terminal, ":fn fn");
+        assert!(
+            screen.contains(":fn fn") && screen.contains("fn1  fn2"),
+            "{screen}"
+        );
+        press(&mut app, &mut terminal, "2\n");
+        let at = app.rust_doc.function_at(app.rust.cursor).unwrap();
+        assert_eq!((at.name.as_str(), app.focus), ("fn2", Focus::Rust));
+        press(&mut app, &mut terminal, ":3\n");
+        assert_eq!(app.rust.cursor, 2);
+        press(&mut app, &mut terminal, ":only rust\n:nowrap\n");
+        assert_eq!((app.shown, app.wrap), ([false, true, false], false));
+        let screen = press(&mut app, &mut terminal, ":nope\n");
+        assert!(screen.contains("Not a command: nope"), "{screen}");
+        // Keys typed into the prompt are text, and Esc leaves it.
+        press(&mut app, &mut terminal, ":q\x1b");
+        assert!(!app.quit && app.prompt.line.is_none());
+        press(&mut app, &mut terminal, ":");
+        app.key(KeyCode::Up.into());
+        assert_eq!(app.prompt.line.as_deref(), Some("nope"));
+        press(&mut app, &mut terminal, "\x1b:q\n");
+        assert!(app.quit);
+    }
+
+    #[test]
+    fn writing_does_not_replace_a_file_unless_told_to() {
+        let (mut app, _) = explore("test_auth");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.rs");
+        std::fs::write(&path, "mine").unwrap();
+        let path = path.to_str().unwrap();
+        assert!(app.write(path, false).contains(":w!"));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "mine");
+        app.write(path, true);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), app.rust_doc.text);
+        app.state = State::Failed(String::new());
+        assert!(app.write(path, true).contains("no decompiled Rust"));
+    }
+
+    #[test]
+    fn panes_hide_and_come_back() {
+        let (mut app, mut terminal) = explore("test_auth");
+        let screen = press(&mut app, &mut terminal, "13");
+        assert!(!screen.contains("Functions") && !screen.contains("Bytecode"));
+        assert_eq!(app.focus, Focus::Rust);
+        // The last pane stays, and Tab has nowhere else to go.
+        press(&mut app, &mut terminal, "2\t");
+        assert!(app.is_shown(Focus::Rust) && app.focus == Focus::Rust);
+        // Crossing to a hidden pane brings it back.
+        let screen = press(&mut app, &mut terminal, "/for_args\n\n");
+        assert!(screen.contains("Bytecode"));
+        assert_eq!(app.focus, Focus::Wat);
     }
 
     #[test]

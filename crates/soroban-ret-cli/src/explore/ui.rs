@@ -10,21 +10,28 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use soroban_ret::FnStatus;
+use std::ops::Range;
 
 const HELP: &str = " Tab, Shift+Tab    next or previous pane
+ 1  2  3           hide or show functions, Rust, bytecode
  ↑ ↓  or  j k      move, the other side follows
- ← →  or  h l      scroll sideways
+ w                 wrap long lines, or cut them off
+ ← →  or  h l      scroll sideways when lines are cut off
  PgUp PgDn         move a page (Ctrl+U Ctrl+D: half)
  g  G              first or last line
  Enter             open function, or cross to the matching line
  m                 next possible match
  ]  [              next or previous unresolved hole
  /  n  N           search this pane, next, previous
- q                 quit
+ Esc               cancel or clear the search
+ :                 command line, Tab completes:
+    :fn NAME       go to a function      :42       go to a line
+    :w FILE        save the Rust         :hole     next hole
+    :hide :show :only PANE               :set wrap, :set nowrap
+ q  or  :q         quit
 
  ●  the line's match on the other side
  ○  one of several places it could be
-
  Matches come from the order of host calls such as storage,
  auth and events. They are a reading aid, not proof.";
 
@@ -42,30 +49,34 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     // Border, mark and padding take 6 columns.
     let longest = app.items.iter().map(|i| i.name.chars().count()).max();
     let list_width = (longest.unwrap_or(0) as u16 + 6).clamp(20, 40);
-    let (list, code) = if body.width >= 100 || app.focus == Focus::Functions {
+    let code_shown = app.is_shown(Focus::Rust) || app.is_shown(Focus::Wat);
+    let (list, code) = if !code_shown {
+        (body, Rect::default())
+    } else if app.is_shown(Focus::Functions)
+        // Too narrow for three panes: the list shows only while in use.
+        && (body.width >= 100 || app.focus == Focus::Functions)
+    {
         let [list, code] =
             Layout::horizontal([Constraint::Length(list_width), Constraint::Fill(1)]).areas(body);
         (list, code)
     } else {
-        // Too narrow for three panes: the list shows only while in use.
         (Rect::default(), body)
     };
     let halves = [Constraint::Fill(1), Constraint::Fill(1)];
-    let [rust, wat] = if code.width >= 80 {
+    let [rust, wat] = if !app.is_shown(Focus::Wat) {
+        [code, Rect::default()]
+    } else if !app.is_shown(Focus::Rust) {
+        [Rect::default(), code]
+    } else if code.width >= 80 {
         Layout::horizontal(halves).areas(code)
     } else {
         Layout::vertical(halves).areas(code)
     };
 
-    app.functions.area = frame_pane(frame, list, "Functions", app.focus == Focus::Functions);
-    app.rust.area = frame_pane(frame, rust, "Rust", app.focus == Focus::Rust);
-    app.wat.area = frame_pane(frame, wat, "Bytecode", app.focus == Focus::Wat);
+    app.functions.area = frame_pane(frame, list, "1 Functions", app.focus == Focus::Functions);
+    app.rust.area = frame_pane(frame, rust, "2 Rust", app.focus == Focus::Rust);
+    app.wat.area = frame_pane(frame, wat, "3 Bytecode", app.focus == Focus::Wat);
     app.functions.keep_cursor_visible();
-    let focused = match app.focus {
-        Focus::Wat => &mut app.wat,
-        _ => &mut app.rust,
-    };
-    focused.keep_cursor_visible();
 
     draw_functions(frame, app);
     draw_code(frame, app, Focus::Rust);
@@ -73,12 +84,30 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     let text = if app.search.typing {
         format!("/{}█", app.search.query)
+    } else if let Some(line) = &app.prompt.line {
+        format!(":{line}█")
     } else {
         app.message.clone().unwrap_or_else(|| app.describe())
     };
     frame.render_widget(Line::from(format!(" {text}")), status);
     frame.render_widget(
-        Line::from(" Tab pane  Enter jump  ] next hole  / search  ? help  q quit").dim(),
+        Line::from(if app.search.typing {
+            " Enter find  Esc cancel".to_string()
+        } else if let Some(line) = &app.prompt.line {
+            format!(
+                " Tab complete  Esc cancel   {}",
+                app.candidates(line).join("  ")
+            )
+        } else if !app.search.query.is_empty() {
+            format!(
+                " Search \"{}\"  n next  N previous  Esc clear",
+                app.search.query
+            )
+        } else {
+            " Tab pane  1 2 3 hide/show  w wrap  Enter jump  ] hole  / search  : command  ? help  q quit"
+                .to_string()
+        })
+        .dim(),
         keys,
     );
     if app.help {
@@ -134,7 +163,8 @@ fn status_mark(status: FnStatus) -> (&'static str, Color) {
     }
 }
 
-fn draw_functions(frame: &mut Frame, app: &App) {
+fn draw_functions(frame: &mut Frame, app: &mut App) {
+    app.functions.rows = visible(&app.functions, app.items.len()).collect();
     let pane = &app.functions;
     let lines: Vec<Line> = visible(pane, app.items.len())
         .map(|i| {
@@ -169,70 +199,187 @@ fn cursor_style(focused: bool) -> Style {
     }
 }
 
-fn draw_code(frame: &mut Frame, app: &App, side: Focus) {
+fn draw_code(frame: &mut Frame, app: &mut App, side: Focus) {
     let (pane, len) = match side {
         Focus::Wat => (&app.wat, app.wat_doc.lines.len()),
         _ => (&app.rust, app.rust_doc.lines.len()),
     };
+    let area = pane.area;
+    let height = usize::from(area.height);
     let focused = app.focus == side;
     let target = app.target().filter(|_| !focused);
     let digits = len.max(1).to_string().len();
-    let lines: Vec<Line> = visible(pane, len)
-        .map(|n| {
-            let linked = target.filter(|t| t.lines.contains(&n));
-            let mark = match linked {
-                Some(t) if t.certain => "●",
-                Some(_) => "○",
-                None => " ",
+    // The mark, the line number and a space come before the code.
+    let width = usize::from(area.width).saturating_sub(digits + 2);
+    let layout = |n: usize| {
+        let text = match side {
+            Focus::Wat => app.wat_doc.lines[n].as_str(),
+            _ => app.rust_doc.line(n),
+        };
+        if app.wrap {
+            wrap(text, width, (height / 2).max(1))
+        } else {
+            Wrapped {
+                indent: 0,
+                rows: std::iter::once(pane.left..pane.left + width).collect(),
+                cut: false,
+            }
+        }
+    };
+
+    // Lines take different numbers of rows, so what fits above the cursor is
+    // found by going up from it.
+    let mut top = pane.top.min(pane.cursor);
+    if len > 0 {
+        let mut rows = layout(pane.cursor).rows.len();
+        let mut first = pane.cursor;
+        while first > top {
+            rows += layout(first - 1).rows.len();
+            if rows > height {
+                break;
+            }
+            first -= 1;
+        }
+        top = first;
+    }
+
+    let mut lines: Vec<Line> = Vec::with_capacity(height);
+    let mut drawn = Vec::with_capacity(height);
+    for n in top..len {
+        if lines.len() >= height {
+            break;
+        }
+        let linked = target.filter(|t| t.lines.contains(&n));
+        let mark = match linked {
+            Some(t) if t.certain => "●",
+            Some(_) => "○",
+            None => " ",
+        };
+        let certain = linked.is_some_and(|t| t.certain);
+        let cursor = focused && n == pane.cursor;
+        let style = if cursor {
+            cursor_style(true)
+        } else if certain {
+            Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        } else if linked.is_some() {
+            Style::new().underlined()
+        } else {
+            Style::new()
+        };
+        let mut code = match side {
+            Focus::Wat => wat_spans(&app.wat_doc.lines[n]),
+            _ => rust_spans(&app.rust_doc, n),
+        };
+        let mut dim = Style::new().dim();
+        if cursor || certain {
+            // One solid bar: reversed syntax colors would break it up.
+            code.iter_mut().for_each(|span| span.style = Style::new());
+            dim = Style::new();
+        }
+        let wrapped = layout(n);
+        let last = wrapped.rows.len() - 1;
+        for (i, row) in wrapped.rows.into_iter().enumerate() {
+            let mut spans = if i == 0 {
+                vec![
+                    Span::styled(mark, dim.not_dim().bold()),
+                    Span::styled(format!("{:>digits$} ", n + 1), dim),
+                ]
+            } else {
+                vec![Span::from(" ".repeat(digits + 2 + wrapped.indent))]
             };
-            let mut spans = vec![
-                Span::from(mark).yellow().bold(),
-                Span::from(format!("{:>digits$} ", n + 1)).dim(),
-            ];
-            match side {
-                Focus::Wat => wat_spans(&app.wat_doc.lines[n], pane.left, &mut spans),
-                _ => rust_spans(&app.rust_doc, n, pane.left, &mut spans),
+            slice(&code, row, &mut spans);
+            if wrapped.cut && i == last {
+                spans.push(Span::styled("…", dim));
             }
-            if linked.is_some_and(|t| t.certain) || (focused && n == pane.cursor) {
-                // One solid bar: reversed syntax colors would break it up.
-                for span in &mut spans {
-                    span.style = Style::new();
-                }
-            }
-            let line = Line::from(spans);
-            match linked {
-                _ if focused && n == pane.cursor => line.style(cursor_style(true)),
-                Some(t) if t.certain => {
-                    line.style(Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD))
-                }
-                Some(_) => line.style(Style::new().underlined()),
-                None => line,
-            }
-        })
-        .collect();
-    frame.render_widget(Paragraph::new(lines), pane.area);
+            lines.push(Line::from(spans).style(style));
+            drawn.push(n);
+        }
+    }
+    lines.truncate(height);
+    drawn.truncate(height);
+    let pane = match side {
+        Focus::Wat => &mut app.wat,
+        _ => &mut app.rust,
+    };
+    pane.top = top;
+    pane.rows = drawn;
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
-/// Append `text` without its first `skip` characters, counting them down over
-/// a line's spans.
-fn push<'a>(spans: &mut Vec<Span<'a>>, skip: &mut usize, text: &'a str, style: Style) {
-    let from = text
-        .char_indices()
-        .nth(*skip)
-        .map_or(text.len(), |(at, _)| at);
-    *skip -= text[..from].chars().count();
-    if from < text.len() {
-        spans.push(Span::styled(&text[from..], style));
+/// How a line is laid out over rows, as ranges of its characters.
+struct Wrapped {
+    /// Columns that every row but the first is indented by.
+    indent: usize,
+    rows: Vec<Range<usize>>,
+    /// The line goes on after the last row.
+    cut: bool,
+}
+
+/// Break `text` into rows of `width` columns, after a space or an opening or
+/// separating mark where there is one. Embedded data can be thousands of
+/// characters long, so a line stops after `max_rows`.
+fn wrap(text: &str, width: usize, max_rows: usize) -> Wrapped {
+    let chars: Vec<char> = text.chars().collect();
+    let leading = chars.iter().take_while(|c| **c == ' ').count();
+    let indent = (leading + 2).min(width / 2);
+    let mut rows = Vec::new();
+    let mut start = 0;
+    let mut room = width.max(1);
+    while chars.len() - start > room {
+        // The mark for a cut line needs a column of its own.
+        if rows.len() + 1 == max_rows {
+            rows.push(start..start + room - 1);
+            return Wrapped {
+                indent,
+                rows,
+                cut: true,
+            };
+        }
+        let end = start + room;
+        // Not in the first half: a lone short word would waste the row.
+        let at = (start + room / 2 + 1..=end)
+            .rev()
+            .find(|at| {
+                let separates = matches!(chars[at - 1], ' ' | ',' | '(' | '[' | '{' | ';');
+                let empty_call = chars[at - 1] == '(' && chars[*at] == ')';
+                *at > leading && separates && !empty_call
+            })
+            .unwrap_or(end);
+        rows.push(start..at);
+        start = at;
+        room = (width - indent).max(1);
+    }
+    rows.push(start..chars.len());
+    Wrapped {
+        indent,
+        rows,
+        cut: false,
     }
 }
 
-fn rust_spans<'a>(doc: &'a RustDoc, line: usize, mut skip: usize, spans: &mut Vec<Span<'a>>) {
+/// Append the characters of `spans` that fall in `range`.
+fn slice<'a>(spans: &[Span<'a>], range: Range<usize>, out: &mut Vec<Span<'a>>) {
+    let mut at = 0;
+    for span in spans {
+        let len = span.content.chars().count();
+        let from = range.start.saturating_sub(at).min(len);
+        let to = range.end.saturating_sub(at).min(len);
+        if from < to {
+            let text: String = span.content.chars().skip(from).take(to - from).collect();
+            out.push(Span::styled(text, span.style));
+        }
+        at += len;
+    }
+}
+
+fn rust_spans(doc: &RustDoc, line: usize) -> Vec<Span<'_>> {
+    let mut spans = Vec::new();
     let range = doc.lines[line].clone();
     let mut at = range.start;
     let tokens = doc.tokens_on(line);
     for (i, token) in tokens.iter().enumerate() {
         let (start, end) = (token.start.max(range.start), token.end.min(range.end));
-        push(spans, &mut skip, &doc.text[at..start], Style::new());
+        spans.push(Span::from(&doc.text[at..start]));
         let text = &doc.text[start..end];
         let macro_call = tokens
             .get(i + 1)
@@ -248,10 +395,11 @@ fn rust_spans<'a>(doc: &'a RustDoc, line: usize, mut skip: usize, spans: &mut Ve
             TokenKind::Ident if text.starts_with(char::is_uppercase) => Style::new().cyan(),
             TokenKind::Ident => Style::new(),
         };
-        push(spans, &mut skip, text, style);
+        spans.push(Span::styled(text, style));
         at = end;
     }
-    push(spans, &mut skip, &doc.text[at..range.end], Style::new());
+    spans.push(Span::from(&doc.text[at..range.end]));
+    spans
 }
 
 fn is_keyword(word: &str) -> bool {
@@ -286,7 +434,7 @@ fn is_keyword(word: &str) -> bool {
     )
 }
 
-fn wat_spans<'a>(line: &'a str, mut skip: usize, spans: &mut Vec<Span<'a>>) {
+fn wat_spans(line: &str) -> Vec<Span<'_>> {
     let (code, comment) = match line.find("  ;; ") {
         Some(at) => line.split_at(at),
         None => (line, ""),
@@ -301,10 +449,12 @@ fn wat_spans<'a>(line: &'a str, mut skip: usize, spans: &mut Vec<Span<'a>>) {
         _ if name.starts_with('(') => Style::new().bold(),
         _ => Style::new(),
     };
-    push(spans, &mut skip, &code[..indent], Style::new());
-    push(spans, &mut skip, name, style);
-    push(spans, &mut skip, &code[word..], Style::new());
-    push(spans, &mut skip, comment, Style::new().yellow());
+    vec![
+        Span::from(&code[..indent]),
+        Span::styled(name, style),
+        Span::from(&code[word..]),
+        Span::styled(comment, Style::new().yellow()),
+    ]
 }
 
 fn draw_help(frame: &mut Frame) {
@@ -322,4 +472,34 @@ fn draw_help(frame: &mut Frame) {
         Paragraph::new(HELP).block(Block::bordered().title(" Keys, any key closes ")),
         popup,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows(text: &str, width: usize, max_rows: usize) -> Vec<String> {
+        let wrapped = wrap(text, width, max_rows);
+        let take = |r: Range<usize>| text.chars().skip(r.start).take(r.len()).collect();
+        wrapped.rows.into_iter().map(take).collect()
+    }
+
+    #[test]
+    fn lines_break_after_a_separator_and_keep_every_character() {
+        assert_eq!(rows("short", 10, 9), ["short"]);
+        assert_eq!(rows("  call(one, two)", 12, 9), ["  call(one, ", "two)"]);
+        assert_eq!(rows("a.b(), ccc().d()", 11, 9), ["a.b(), ", "ccc().d()"]);
+        assert_eq!(rows("abcdefghij", 6, 9), ["abcdef", "ghij"]);
+        for width in 0..20 {
+            let text = "    let x = f(a, b).unwrap();";
+            assert_eq!(rows(text, width, 99).concat(), text, "width {width}");
+        }
+    }
+
+    #[test]
+    fn a_very_long_line_is_cut() {
+        let long = "x".repeat(1000);
+        assert_eq!(wrap(&long, 10, 3).rows.len(), 3);
+        assert!(wrap(&long, 10, 3).cut);
+    }
 }

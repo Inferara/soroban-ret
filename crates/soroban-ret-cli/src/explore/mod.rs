@@ -2,6 +2,7 @@
 //! Rust beside its bytecode.
 
 mod app;
+mod command;
 mod link;
 mod rust_doc;
 mod ui;

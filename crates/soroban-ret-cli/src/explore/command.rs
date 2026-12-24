@@ -1,0 +1,168 @@
+//! The `:` command line: what can be typed, and what it means.
+
+use super::app::Focus;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Command {
+    Quit,
+    Help,
+    /// Go to a line of the focused pane, counted from 1.
+    Line(usize),
+    Function(String),
+    Hole,
+    Wrap(bool),
+    Show(Focus),
+    Hide(Focus),
+    Only(Focus),
+    ClearSearch,
+    Write {
+        path: String,
+        overwrite: bool,
+    },
+}
+
+/// Names as completed, and shorter ones that vim users will try.
+const NAMES: [(&str, &[&str]); 12] = [
+    ("fn", &["f"]),
+    ("help", &["h"]),
+    ("hide", &[]),
+    ("hole", &[]),
+    ("nohlsearch", &["noh"]),
+    ("nowrap", &[]),
+    ("only", &["on"]),
+    ("quit", &["q", "q!", "qa", "qa!"]),
+    ("set", &["se"]),
+    ("show", &[]),
+    ("wrap", &[]),
+    ("write", &["w"]),
+];
+
+const PANES: [(&str, Focus); 3] = [
+    ("bytecode", Focus::Wat),
+    ("functions", Focus::Functions),
+    ("rust", Focus::Rust),
+];
+
+fn pane(name: &str) -> Result<Focus, String> {
+    let found = PANES
+        .iter()
+        .find(|(n, _)| !name.is_empty() && n.starts_with(name));
+    found
+        .map(|(_, pane)| *pane)
+        .ok_or_else(|| "Name a pane: functions, rust or bytecode".into())
+}
+
+/// `Ok(None)` for an empty line.
+pub fn parse(line: &str) -> Result<Option<Command>, String> {
+    let line = line.trim();
+    let (word, argument) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+    let argument = argument.trim();
+    if word.is_empty() {
+        return Ok(None);
+    }
+    if let Ok(line) = word.parse() {
+        return Ok(Some(Command::Line(line)));
+    }
+    let (word, overwrite) = match word {
+        "w!" | "write!" => ("write", true),
+        _ => (word, false),
+    };
+    let name = NAMES
+        .iter()
+        .find(|(name, short)| *name == word || short.contains(&word))
+        .map(|(name, _)| *name)
+        .ok_or_else(|| format!("Not a command: {word}"))?;
+    let command = match (name, argument) {
+        ("quit", _) => Command::Quit,
+        ("help", _) => Command::Help,
+        ("hole", _) => Command::Hole,
+        ("nohlsearch", _) => Command::ClearSearch,
+        ("wrap", _) | ("set", "wrap") => Command::Wrap(true),
+        ("nowrap", _) | ("set", "nowrap") => Command::Wrap(false),
+        ("set", _) => return Err("Only wrap and nowrap can be set".into()),
+        ("show", _) => Command::Show(pane(argument)?),
+        ("hide", _) => Command::Hide(pane(argument)?),
+        ("only", _) => Command::Only(pane(argument)?),
+        ("fn", "") => return Err("Name a function, for example :fn transfer".into()),
+        ("fn", _) => Command::Function(argument.into()),
+        (_, "") => return Err("Name a file, for example :w contract.rs".into()),
+        _ => Command::Write {
+            path: argument.into(),
+            overwrite,
+        },
+    };
+    Ok(Some(command))
+}
+
+/// What the word being typed could become, given the contract's functions.
+pub fn candidates<'a>(line: &str, functions: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let Some((word, argument)) = line.split_once(' ') else {
+        let names = NAMES.iter().map(|(name, _)| name.to_string());
+        return names.filter(|n| n.starts_with(line)).collect();
+    };
+    let options: Vec<&str> = match word {
+        "fn" | "f" => functions.collect(),
+        "show" | "hide" | "only" | "on" => PANES.iter().map(|(n, _)| *n).collect(),
+        "set" | "se" => vec!["nowrap", "wrap"],
+        _ => Vec::new(),
+    };
+    let matching = options.into_iter().filter(|o| o.starts_with(argument));
+    matching.map(String::from).collect()
+}
+
+/// `line` with its last word completed as far as all candidates agree.
+pub fn complete(line: &str, candidates: &[String]) -> Option<String> {
+    let mut common = candidates.first()?.as_str();
+    for c in candidates {
+        let same = common
+            .char_indices()
+            .zip(c.chars())
+            .find(|((_, a), b)| a != b)
+            .map_or(common.len().min(c.len()), |((at, _), _)| at);
+        common = &common[..same];
+    }
+    Some(match line.split_once(' ') {
+        Some((word, _)) => format!("{word} {common}"),
+        None => common.to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commands_are_read_with_their_short_names() {
+        let ok = |line: &str| parse(line).unwrap().unwrap();
+        assert_eq!(ok("q!"), Command::Quit);
+        assert_eq!(ok(" 42 "), Command::Line(42));
+        assert_eq!(ok("hide byte"), Command::Hide(Focus::Wat));
+        assert_eq!(ok("set nowrap"), Command::Wrap(false));
+        assert_eq!(ok("f transfer"), Command::Function("transfer".into()));
+        let write = |overwrite| Command::Write {
+            path: "a b.rs".into(),
+            overwrite,
+        };
+        assert_eq!(ok("w a b.rs"), write(false));
+        assert_eq!(ok("w! a b.rs"), write(true));
+        assert_eq!(parse("  "), Ok(None));
+        for bad in ["nope", "w", "fn", "hide", "hide x", "set number"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn completion_goes_as_far_as_the_candidates_agree() {
+        let functions = ["transfer", "transfer_from", "burn"];
+        let run = |line: &str| {
+            let found = candidates(line, functions.into_iter());
+            complete(line, &found)
+        };
+        assert_eq!(run("fn t").unwrap(), "fn transfer");
+        assert_eq!(run("fn b").unwrap(), "fn burn");
+        assert_eq!(run("no").unwrap(), "no");
+        assert_eq!(run("wri").unwrap(), "write");
+        assert_eq!(run("hide f").unwrap(), "hide functions");
+        assert_eq!(run("fn x"), None);
+    }
+}

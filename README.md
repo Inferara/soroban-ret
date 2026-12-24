@@ -119,7 +119,8 @@ Flags:
 
 `soroban-ret tui` shows the decompiled Rust and the bytecode side by side, with
 a list of functions and how much of each was recovered. Moving in one side
-scrolls the other to the matching code. Press `?` for the keys.
+scrolls the other to the matching code. Press `?` for the keys, or `:` for a
+command line in the style of vim (`:fn transfer`, `:w contract.rs`, `:q`).
 
 The decompiler does not record which instructions a Rust line came from, so the
 explorer matches the two by the order of their host calls (storage, auth,
