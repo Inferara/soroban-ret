@@ -331,6 +331,8 @@ impl SorobanExpr {
             // `CastAs` is deliberately NOT here: `todo!() as u128` pins a real
             // type, and methods on it resolve.
             SorobanExpr::ValConvert { value, .. } => value.is_never_rooted(),
+            // `todo!().get_tag()` (E0599).
+            SorobanExpr::ValTag(value) => value.is_never_rooted(),
             SorobanExpr::Add(a, b)
             | SorobanExpr::Sub(a, b)
             | SorobanExpr::Mul(a, b)

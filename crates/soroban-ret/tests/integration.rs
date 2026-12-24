@@ -371,16 +371,17 @@ fn test_lost_collections_render_honest_holes() {
         "get_repos must not fabricate an empty map as the value:\n{body}"
     );
 
-    // The FAITHFUL counterpart must survive: blend-backstop `reward_zone` is
-    // `if has(RZ) { return get(&RZ).unwrap(); } Vec::new(&env)` — the loaded
-    // value escapes through the early return, so the trailing empty vec is a
-    // genuine per-path default arm, not a fabrication.
+    // The FAITHFUL counterpart: blend-backstop's `reward_zone` returns the
+    // stored list, an empty one when there is none.
     let wasm = include_bytes!("../../../benchmark-data/mainnet/blend-backstop-CAQQR5SW.wasm");
     let source = decompile(wasm).expect("decompilation failed");
     assert_in_fn(
         &source,
         "pub fn reward_zone",
-        &[".get(&symbol_short!(\"RZ\"))", "Vec::new(&env)"],
+        &[
+            ".get::<_, Vec<Address>>(&symbol_short!(\"RZ\"))",
+            ".unwrap_or(Vec::new(&env))",
+        ],
     );
 }
 
@@ -4574,8 +4575,15 @@ fn a_bare_option_read_is_not_a_plain_return_value() {
         "../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm"
     ))
     .expect("comet should decompile");
+    // This one's computation is recovered: the fee, or zero.
+    let fee: String = body_after(&src, "pub fn get_swap_fee(")
+        .split_whitespace()
+        .collect();
+    assert!(
+        fee.ends_with(".get::<_,i128>(&DataKey::SwapFee).unwrap_or(0)}"),
+        "{fee}"
+    );
     for f in [
-        "pub fn get_swap_fee(",
         "pub fn get_spot_price(",
         "pub fn decimals(",
         "pub fn name(",
@@ -6437,7 +6445,7 @@ fn a_getter_unwrap_traps_only_when_the_key_is_missing() {
     .expect("decompile blend-fixed-pool");
     let body = body_after(&src, "pub fn claim(");
     let squashed: String = body.split_whitespace().collect();
-    let read = "if !env.storage().persistent().has(&PoolDataKey::ResConfig(todo!(\"unknown value\"))) { panic!(); }";
+    let read = "if !env.storage().persistent().has(&PoolDataKey::ResConfig(res_list.get_unchecked(todo!(\"unknown value\")),)) { panic!(); }";
     let read: String = read.split_whitespace().collect();
     assert!(
         squashed.contains(&read),
@@ -6445,7 +6453,7 @@ fn a_getter_unwrap_traps_only_when_the_key_is_missing() {
     );
     assert!(
         !squashed
-            .contains(".get::<_,Val>(&PoolDataKey::ResConfig(todo!(\"unknownvalue\")));panic!();"),
+            .contains("ResConfig(res_list.get_unchecked(todo!(\"unknownvalue\")),));panic!();"),
         "an unconditional trap still follows the read:\n{body}"
     );
 }
@@ -6511,12 +6519,9 @@ fn a_collection_nothing_types_is_a_val_collection() {
         "../../../benchmark-data/mainnet/blend-fixed-pool-CAJJZSGM.wasm"
     ))
     .expect("blend pool should decompile");
-    // Its position maps are asked for lost keys only, and nothing reads what
-    // they hold.
-    assert!(
-        src.contains("let map = Map::<Val, Val>::new(&env);"),
-        "{src}"
-    );
+    // One of its position maps is asked for lost keys only, and nothing reads
+    // what it holds.
+    assert!(src.contains(" = Map::<Val, Val>::new(&env);"), "{src}");
 }
 
 /// A union parameter's vec decoding is no value of the source: soroban-domains
@@ -7139,5 +7144,84 @@ fn a_key_of_an_unknown_role_is_a_hole() {
              {panic_with_error!(&env,AccessControlError::AnotherActionActive);}"
         ),
         "{commit}"
+    );
+}
+
+/// blend-backstop reads `RzEmis(pool)` as a struct with a default (issue
+/// #66). The missing key was lost, so `gulp_emissions` trapped on a pool with
+/// no emissions yet, where the contract goes on with zeros.
+#[test]
+fn a_struct_read_keeps_its_default() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/blend-backstop-CAQQR5SW.wasm"
+    ))
+    .expect("blend-backstop should decompile");
+    let body = |name: &str| -> String { body_after(&src, name).split_whitespace().collect() };
+    let gulp = body("pub fn gulp_emissions(");
+    assert!(
+        gulp.contains(
+            ".get::<_,RzEmissions>(&BackstopDataKey::RzEmis(pool.clone()))\
+             .unwrap_or(RzEmissions{accrued:0,last_time:0,});"
+        ),
+        "{gulp}"
+    );
+    // The reward zone's getter returns early, once it has read the list:
+    // inlined, that was `distribute`'s own return.
+    let distribute = body("pub fn distribute(");
+    assert!(!distribute.contains("returnenv.storage()"), "{distribute}");
+    // The cap on backfilled emissions, computed on two 64-bit halves.
+    assert!(
+        distribute.contains("100000000000000-backfill_emis"),
+        "{distribute}"
+    );
+}
+
+/// aqua's `config_pool_rewards` returned the reward tokens map it only
+/// checks, and `fill_liquidity` stopped there too (issue #66). Each goes on,
+/// with the map typed by the elements it reads.
+#[test]
+fn a_function_goes_on_past_a_map_it_reads() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/aqua-amm-CBQDHNBF.wasm"
+    ))
+    .expect("aqua-amm should decompile");
+    let body = |name: &str| -> String { body_after(&src, name).split_whitespace().collect() };
+    let config = body("pub fn config_pool_rewards(");
+    assert!(!config.contains("returnenv.storage()"), "{config}");
+    assert!(
+        config.contains(".get::<_,Map<_,LiquidityPoolRewardInfo>>("),
+        "{config}"
+    );
+    let fill = body("pub fn fill_liquidity(");
+    assert!(
+        fill.contains("LiquidityPoolRewardInfo{processed:true,total_liquidity:todo!("),
+        "{fill}"
+    );
+}
+
+/// comet's shares (issue #66). Spending more than the balance fails, with the
+/// contract's own error; the check once read the other way round, so a holder
+/// with enough trapped. The balance written is the one read, less the amount,
+/// and the getters return what they read.
+#[test]
+fn comets_shares_are_checked_and_moved() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm"
+    ))
+    .expect("comet should decompile");
+    let body = |name: &str| -> String { body_after(&src, name).split_whitespace().collect() };
+    let burn = body("pub fn burn(");
+    assert!(
+        burn.contains("ifamount>balance{panic_with_error!(&env,Error::ErrInsufficientBalance);}"),
+        "{burn}"
+    );
+    assert!(
+        burn.contains(".set(&DataKeyToken::Balance(from.clone()),&(balance-amount)"),
+        "{burn}"
+    );
+    let balance = body("pub fn balance(");
+    assert!(
+        balance.ends_with(".get::<_,i128>(&DataKeyToken::Balance(id.clone())).unwrap_or(0)}"),
+        "{balance}"
     );
 }

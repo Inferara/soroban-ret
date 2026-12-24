@@ -1973,6 +1973,13 @@ fn apply(
 /// { return }; .. } fail } fail`, issue #66). Read as falling out of the
 /// loop, the accepted name ran into the failure ([`accepting_loop_arm`]).
 ///
+/// `X` may also end in a check of its own, `..; br_if out; unreachable`: out
+/// when it holds, else its own trap. That is `if !c { unreachable }`, then
+/// out ([`close_trapped_br_ifs`]). comet's share transfers do it: `if
+/// enough { ..; br_if 1 (no overflow) } fail(ErrInsufficientBalance)`. With
+/// the `br_if` a no-op, a holder with enough shares trapped and one without
+/// passed (issue #66).
+///
 /// `Y`'s branches past it are retargeted for the new label. Applied in
 /// every nested sequence; returns how many it rewrote.
 pub fn else_the_rest(seq: &mut Vec<StructuredBlock>) -> usize {
@@ -2042,6 +2049,10 @@ fn else_the_rest_in(seq: &mut Vec<StructuredBlock>, loop_body: bool, same: u32) 
             i += 1;
             continue;
         }
+        close_trapped_br_ifs(then_body_mut(&mut seq[i]));
+        let StructuredBlock::IfElse { then_body, .. } = &seq[i] else {
+            unreachable!("matched above")
+        };
         let rest_traps = only_traps(&seq[i + 1..]);
         // `if C { X } trap` is `if !C { trap } X` when `X` binds a value it
         // tees: `X` stays at this level, where the walk keeps the binding
@@ -2202,6 +2213,17 @@ fn leaves_to_the_end(arm: &[StructuredBlock], same: u32, rest_traps: bool) -> bo
     // `(traps, branches)` over the paths through `seq`, which sits `depth`
     // labels below the `if`; `None` when one can end any other way.
     fn ends(seq: &[SB], depth: u32, same: u32, rest_traps: bool) -> Option<(bool, bool)> {
+        // Out when a check holds, its own trap when not (see
+        // `close_trapped_br_ifs`).
+        if let [
+            init @ ..,
+            SB::Instruction(WasmInstr::BrIf(k)),
+            SB::Instruction(WasmInstr::Unreachable),
+        ] = seq
+        {
+            return ((depth + 1..=depth + 1 + same).contains(k) && !leaves(init, depth))
+                .then_some((true, true));
+        }
         let (last, init) = seq.split_last()?;
         if leaves(init, depth) {
             return None;
@@ -2351,6 +2373,38 @@ fn close_tail_br_ifs(arm: &mut Vec<StructuredBlock>, trap: &[StructuredBlock]) {
             close_tail_br_ifs(else_body, trap);
         }
         _ => {}
+    }
+}
+
+/// `..; c; br_if out; unreachable` at the tail of `arm` (an arm
+/// [`leaves_to_the_end`] accepted) becomes `..; if !c { unreachable }`:
+/// falling off the arm goes where the branch did, once the code after the
+/// `if` is its `else`.
+fn close_trapped_br_ifs(arm: &mut Vec<StructuredBlock>) {
+    use StructuredBlock as SB;
+    if let [
+        ..,
+        SB::Instruction(WasmInstr::BrIf(_)),
+        SB::Instruction(WasmInstr::Unreachable),
+    ] = arm.as_slice()
+    {
+        cov_mark::hit!(trapped_br_if_closed);
+        let trap = arm.split_off(arm.len() - 1);
+        arm.pop();
+        arm.push(SB::Instruction(WasmInstr::I32Eqz));
+        arm.push(SB::IfElse {
+            block_type: BlockType::Empty,
+            then_body: trap,
+            else_body: Vec::new(),
+        });
+    } else if let Some(SB::IfElse {
+        then_body,
+        else_body,
+        ..
+    }) = arm.last_mut()
+    {
+        close_trapped_br_ifs(then_body);
+        close_trapped_br_ifs(else_body);
     }
 }
 
@@ -3511,6 +3565,50 @@ mod tests {
 
     fn trap() -> Vec<StructuredBlock> {
         vec![ins(Call(79)), ins(Unreachable)]
+    }
+
+    /// comet's share check, `block { enough; if { ok; br_if 1; unreachable }
+    /// fail } rest`: `fail` is the `else`, and the inner trap runs when `ok`
+    /// does not hold. A `br_if` to another label is refused.
+    #[test]
+    fn a_check_with_its_own_trap_gets_the_failure_as_else() {
+        let check = |out| {
+            vec![
+                block(
+                    [
+                        vec![
+                            ins(LocalGet(0)),
+                            if_(
+                                vec![ins(LocalGet(1)), ins(BrIf(out)), ins(Unreachable)],
+                                vec![],
+                            ),
+                        ],
+                        trap(),
+                    ]
+                    .concat(),
+                ),
+                ins(Call(77)),
+            ]
+        };
+        cov_mark::check!(trapped_br_if_closed);
+        let mut body = check(1);
+        assert_eq!(else_the_rest(&mut body), 1);
+        let StructuredBlock::Block { body: b, .. } = &body[0] else {
+            panic!("{body:?}")
+        };
+        let want = vec![
+            ins(LocalGet(0)),
+            if_(
+                vec![
+                    ins(LocalGet(1)),
+                    ins(I32Eqz),
+                    if_(vec![ins(Unreachable)], vec![]),
+                ],
+                trap(),
+            ),
+        ];
+        assert_eq!(format!("{b:?}"), format!("{want:?}"));
+        assert_eq!(else_the_rest(&mut check(2)), 0);
     }
 
     /// aqua's role check, `block { c; if { ..; if ok { br 2 } trap } trap }

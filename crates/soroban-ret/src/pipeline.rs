@@ -1164,6 +1164,7 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         let body = clone_reused_move_params(body, &func.params);
         let body = crate::ir::correctness::unfold_mutation_statements(body);
         let body = shadow_straight_line_redefinitions(body);
+        let body = crate::ir::correctness::hole_reads_of_unfilled_vectors(body);
         func.body = crate::ir::correctness::type_scoped_collections(body);
     }
     // A read used only for its length takes the collection kind the
