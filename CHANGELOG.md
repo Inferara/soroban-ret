@@ -402,6 +402,13 @@ holes).
 pool 9 → 8). Restoration 86.8 → 86.9 (blend pools 84.0 → 84.5). Equivalence
 unchanged (0 divergences, 2929 holes).
 
+### Changed — contracts with nested loops and helpers decompile much faster
+
+The Blend pools decompile in about 7 seconds instead of over two minutes, in
+less than half the memory. A trial lift copied every abstract value it could
+see; the copies now share their parts until one is changed. The output is
+unchanged.
+
 ## [0.0.5] - 2026-12-12
 
 The SDK 30 and silent-wrong release. soroban-ret now builds on soroban 30.0.0.
