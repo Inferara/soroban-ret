@@ -31,6 +31,64 @@ pub struct Model {
     pub effort: Option<String>,
 }
 
+/// What the user's agent is signed in with, and so who pays for an answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Account {
+    /// Such as "Max subscription".
+    pub label: String,
+    /// Not covered by a subscription, as far as is known.
+    pub extra: bool,
+}
+
+impl Account {
+    fn new(label: impl Into<String>, extra: bool) -> Self {
+        let label = label.into();
+        Account { label, extra }
+    }
+
+    pub fn api_key() -> Self {
+        Account::new("API key", true)
+    }
+
+    /// What `claude auth status` or `codex login status` says.
+    fn read(agent: Agent, status: &str) -> Option<Self> {
+        if agent == Agent::Codex {
+            let known = [
+                ("using ChatGPT", Account::new("ChatGPT plan", false)),
+                ("Bedrock", Account::new("Bedrock account", true)),
+                ("API key", Account::api_key()),
+                ("access token", Account::new("access token", false)),
+            ];
+            let mut known = known.into_iter();
+            return known.find(|(text, _)| status.contains(text)).map(|k| k.1);
+        }
+        let status: Value = serde_json::from_str(status).ok()?;
+        if status["loggedIn"] == false {
+            return Some(Account::new("not signed in", true));
+        }
+        match status["authMethod"].as_str()? {
+            "claude.ai" => Some(match status["subscriptionType"].as_str() {
+                Some(plan) => Account::new(format!("{} subscription", capitalize(plan)), false),
+                None => Account::new("claude.ai login", false),
+            }),
+            "api_key" => Some(Account::api_key()),
+            // Of a subscription or of a company's gateway: it does not say.
+            "oauth_token" => Some(Account::new("access token", false)),
+            "third_party" => {
+                let provider = capitalize(status["apiProvider"].as_str()?);
+                Some(Account::new(format!("{provider} account"), true))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    let first = chars.next().into_iter().flat_map(char::to_uppercase);
+    first.chain(chars).collect()
+}
+
 /// What the agent does while it works on a question.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
@@ -39,6 +97,10 @@ pub enum Event {
     Session(String),
     /// What answers. It can come again once the effort is known.
     Model(Model),
+    /// Whether it uses an API key. This is about the run itself, so it counts
+    /// more than what the user is signed in with.
+    Key(bool),
+    Account(Account),
     /// A new piece of the answer begins.
     NewText,
     /// More of that piece.
@@ -220,6 +282,41 @@ impl Agent {
         arguments
     }
 
+    /// The names of its program. npm installs a .cmd script on Windows, which
+    /// needs its full name.
+    fn programs(self) -> Vec<String> {
+        let name = self.program();
+        let script = cfg!(windows).then(|| format!("{name}.cmd"));
+        [name.to_string()].into_iter().chain(script).collect()
+    }
+
+    /// Ask the program what the user is signed in with. `Err` when it is not
+    /// installed.
+    fn account(self, folder: &Path) -> Result<Option<Account>, ()> {
+        // For questions from other programs, this one comes before the login.
+        if self == Agent::Codex && std::env::var_os("CODEX_API_KEY").is_some_and(|k| !k.is_empty())
+        {
+            return Ok(Some(Account::api_key()));
+        }
+        let arguments = match self {
+            Agent::Claude => ["auth", "status"],
+            Agent::Codex => ["login", "status"],
+        };
+        let _ = std::fs::create_dir_all(folder);
+        for name in self.programs() {
+            let mut command = Command::new(name);
+            command.args(arguments).current_dir(folder);
+            if let Ok(output) = command.stdin(Stdio::null()).output() {
+                let mut status = String::from_utf8_lossy(&output.stdout).into_owned();
+                if self == Agent::Codex {
+                    status += &String::from_utf8_lossy(&output.stderr);
+                }
+                return Ok(Account::read(self, &status));
+            }
+        }
+        Err(())
+    }
+
     /// Start the program. `Ok(None)` when it is not installed.
     fn start(
         self,
@@ -232,12 +329,7 @@ impl Agent {
         let key = portal_key();
         std::fs::create_dir_all(&setup.folder)
             .map_err(|e| format!("Could not make {}: {e}", setup.folder.display()))?;
-        // npm installs a .cmd script on Windows, which needs its full name.
-        let names = [
-            self.program().to_string(),
-            format!("{}.cmd", self.program()),
-        ];
-        for name in &names[..if cfg!(windows) { 2 } else { 1 }] {
+        for name in self.programs() {
             let mut command = Command::new(name);
             let servers = self.servers(&server, setup.known.as_deref(), key.is_some());
             match self {
@@ -296,6 +388,9 @@ impl Agent {
                             name: name.into(),
                             effort: None,
                         }));
+                    }
+                    if let Some(source) = line["apiKeySource"].as_str() {
+                        events.push(Event::Key(source != "none"));
                     }
                     events
                 }
@@ -421,6 +516,20 @@ impl Record {
         })
     }
 
+    /// The company that Codex is set up to use instead of OpenAI. The user's
+    /// login says nothing about that one.
+    fn provider(&self) -> Option<String> {
+        if self.agent != Agent::Codex {
+            return None;
+        }
+        let mut line = String::new();
+        let file = std::fs::File::open(&self.file).ok()?;
+        BufReader::new(file).read_line(&mut line).ok()?;
+        let line: Value = serde_json::from_str(&line).ok()?;
+        let provider = line["payload"]["model_provider"].as_str()?;
+        (provider != "openai").then(|| format!("{provider} account"))
+    }
+
     /// What the current answer comes from, as far as it is written down yet.
     fn model(&self) -> Option<Model> {
         let mut file = std::fs::File::open(&self.file).ok()?;
@@ -531,6 +640,13 @@ fn not_installed(agent: Option<Agent>) -> String {
     }
 }
 
+/// The agent that would answer, and what it is signed in with.
+pub fn account(agent: Option<Agent>, folder: &Path) -> Option<(Agent, Account)> {
+    let mut agents = wanted(agent).into_iter();
+    let (agent, account) = agents.find_map(|a| Some((a, a.account(folder).ok()?)))?;
+    Some((agent, account?))
+}
+
 /// Put a question to an agent and report what it does until it is done.
 pub fn converse(turn: &Turn, running: &Running, report: impl Fn(Event)) {
     if let Err(error) = run_turn(turn, running, &report) {
@@ -568,6 +684,9 @@ fn run_turn(turn: &Turn, running: &Running, report: &impl Fn(Event)) -> Result<(
         });
         // A program that ended early says why in its output.
         let _ = stdin.map(|mut s| s.write_all(turn.prompt.as_bytes()));
+        // Asked anew each time: the user may have signed in with something else.
+        let folder = turn.setup.folder.clone();
+        let mut account = Some(std::thread::spawn(move || agent.account(&folder)));
         let (mut texts, mut said) = (0, false);
         let mut session = turn.session.clone();
         let (mut model, mut settled) = (None, false);
@@ -580,6 +699,11 @@ fn run_turn(turn: &Turn, running: &Running, report: &impl Fn(Event)) -> Result<(
                     session = Some(name.clone());
                 }
                 report(event);
+                if let Some(asked) = account.take_if(|asked| asked.is_finished())
+                    && let Ok(Ok(Some(account))) = asked.join()
+                {
+                    report(Event::Account(account));
+                }
                 // It is written down at some point after the agent has begun.
                 if !settled && looked.elapsed() >= LOOK_AGAIN {
                     looked = Instant::now();
@@ -605,6 +729,9 @@ fn run_turn(turn: &Turn, running: &Running, report: &impl Fn(Event)) -> Result<(
         let last = record.as_ref().and_then(Record::model);
         if last != model {
             last.into_iter().map(Event::Model).for_each(report);
+        }
+        if let Some(provider) = record.as_ref().and_then(Record::provider) {
+            report(Event::Account(Account::new(provider, true)));
         }
         if !said {
             let complaints = complaints.join().unwrap_or_default();
@@ -721,6 +848,53 @@ mod tests {
     }
 
     #[test]
+    fn what_the_user_is_signed_in_with_is_understood() {
+        let label = |agent, status: &str| {
+            let account = Account::read(agent, status)?;
+            Some((account.label, account.extra))
+        };
+        let is = |label: &str, extra| Some((label.to_string(), extra));
+        for (status, expected) in [
+            (
+                r#"{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max"}"#,
+                is("Max subscription", false),
+            ),
+            (
+                r#"{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":null}"#,
+                is("claude.ai login", false),
+            ),
+            (
+                r#"{"loggedIn":true,"authMethod":"api_key"}"#,
+                is("API key", true),
+            ),
+            (
+                r#"{"loggedIn":true,"authMethod":"third_party","apiProvider":"bedrock"}"#,
+                is("Bedrock account", true),
+            ),
+            (
+                r#"{"loggedIn":false,"authMethod":"none"}"#,
+                is("not signed in", true),
+            ),
+            (r#"{"loggedIn":true,"authMethod":"new"}"#, None),
+            ("error: unknown command", None),
+        ] {
+            assert_eq!(label(Agent::Claude, status), expected, "{status}");
+        }
+        for (status, expected) in [
+            ("Logged in using ChatGPT\n", is("ChatGPT plan", false)),
+            ("API key configured - sk-***\n", is("API key", true)),
+            ("Logged in using an API key - sk-***", is("API key", true)),
+            (
+                "Logged in using Amazon Bedrock API key",
+                is("Bedrock account", true),
+            ),
+            ("Not logged in", None),
+        ] {
+            assert_eq!(label(Agent::Codex, status), expected, "{status}");
+        }
+    }
+
+    #[test]
     fn unknown_tools_are_named_in_words() {
         let input = serde_json::json!({"limit": 3, "query": "auth"});
         assert_eq!(
@@ -737,7 +911,7 @@ mod tests {
             Agent::Claude,
             &[
                 "not JSON",
-                r#"{"type":"system","subtype":"init","session_id":"s1","model":"m-1"}"#,
+                r#"{"type":"system","subtype":"init","session_id":"s1","model":"m-1","apiKeySource":"none"}"#,
                 r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"thinking"}}}"#,
                 r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","id":"t0","name":"ToolSearch","input":{}}}}"#,
                 r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","id":"t1","name":"mcp__soroban-ret__read_rust","input":{}}},"parent_tool_use_id":null}"#,
@@ -756,6 +930,7 @@ mod tests {
                 name: "m-1".into(),
                 effort: None,
             }),
+            Event::Key(false),
             Event::Thinking,
             begun("t1", "Read the Rust"),
             begun("t1", "Read the Rust of `pay`"),

@@ -1,7 +1,7 @@
 //! The conversation with an agent beside the code: what was said, and the
 //! question being typed.
 
-use super::agent::{self, Agent, Event, Model, Running};
+use super::agent::{self, Account, Agent, Event, Model, Running};
 use super::chat_ui::Transcript;
 use super::mention::Mention;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -30,6 +30,8 @@ pub enum Entry {
 pub struct Took {
     pub seconds: u64,
     pub model: Option<Model>,
+    /// What the agent was signed in with.
+    pub account: Option<String>,
 }
 
 /// Conversations used to hold only the time.
@@ -37,16 +39,28 @@ pub struct Took {
 #[serde(untagged)]
 enum SavedTook {
     Seconds(u64),
-    Took { seconds: u64, model: Option<Model> },
+    Took {
+        seconds: u64,
+        model: Option<Model>,
+        account: Option<String>,
+    },
 }
 
 impl From<SavedTook> for Took {
     fn from(saved: SavedTook) -> Self {
-        let (seconds, model) = match saved {
-            SavedTook::Seconds(seconds) => (seconds, None),
-            SavedTook::Took { seconds, model } => (seconds, model),
+        let (seconds, model, account) = match saved {
+            SavedTook::Seconds(seconds) => (seconds, None, None),
+            SavedTook::Took {
+                seconds,
+                model,
+                account,
+            } => (seconds, model, account),
         };
-        Took { seconds, model }
+        Took {
+            seconds,
+            model,
+            account,
+        }
     }
 }
 
@@ -132,6 +146,13 @@ pub struct Chat {
     /// What the agent is doing, in a word.
     pub doing: &'static str,
     failed: bool,
+    /// What the agent is signed in with.
+    pub account: Option<(Agent, Account)>,
+    /// That has been asked for, also if there was no answer.
+    pub account_asked: bool,
+    pub account_pending: bool,
+    /// Whether the current answer is known to use an API key, or not to.
+    key: Option<bool>,
     /// Sent once the answer is there.
     pub queued: Option<String>,
     /// What was typed before going through earlier questions or suggestions,
@@ -172,6 +193,8 @@ impl Chat {
         self.scroll = 0;
         self.stopping = false;
         self.failed = false;
+        self.key = None;
+        self.account_asked = true;
         self.doing = "Starting";
         self.picked = None;
         self.recalled = None;
@@ -201,6 +224,15 @@ impl Chat {
         }
     }
 
+    /// What was found before any question was asked.
+    pub fn signed_in(&mut self, found: Option<(Agent, Account)>) {
+        self.account_pending = false;
+        let mine = |(agent, _): &(Agent, Account)| self.said.agent.is_none_or(|a| a == *agent);
+        if self.running.is_none() && self.account.is_none() {
+            self.account = found.filter(mine);
+        }
+    }
+
     pub fn update(&mut self, turn: usize, event: Event) {
         if turn != self.turn {
             return;
@@ -215,7 +247,28 @@ impl Chat {
                 if self.said.agent != Some(agent) {
                     self.said.model = None;
                 }
+                if self.account.as_ref().is_some_and(|(a, _)| *a != agent) {
+                    self.account = None;
+                }
                 self.said.agent = Some(agent);
+            }
+            Event::Key(used) => {
+                self.key = Some(used);
+                let agent = self.said.agent.unwrap_or(Agent::Claude);
+                let key = Account::api_key();
+                if used {
+                    self.account = Some((agent, key));
+                } else if self.account.as_ref().is_some_and(|(_, a)| *a == key) {
+                    self.account = None;
+                }
+            }
+            Event::Account(account) => {
+                let is_key = account == Account::api_key();
+                if let Some(agent) = self.said.agent
+                    && self.key.is_none_or(|used| !used && !is_key)
+                {
+                    self.account = Some((agent, account));
+                }
             }
             Event::Model(mut model) => {
                 // Until the effort is known, it is most likely the same.
@@ -300,6 +353,7 @@ impl Chat {
                     entries.push(Entry::Took(Took {
                         seconds: took,
                         model: self.said.model.clone(),
+                        account: self.account.as_ref().map(|(_, a)| a.label.clone()),
                     }));
                 }
                 // The next question may have rested on this answer.
@@ -584,9 +638,40 @@ mod tests {
                 Entry::Took(Took {
                     seconds: 7,
                     model: None,
+                    account: None,
                 }),
             ]
         );
+    }
+
+    #[test]
+    fn a_key_in_use_counts_more_than_the_login() {
+        let plan = Account {
+            label: "Max subscription".into(),
+            extra: false,
+        };
+        let shown = |events: &[Event]| {
+            let mut chat = Chat::default();
+            chat.signed_in(Some((Agent::Codex, plan.clone())));
+            let (turn, _) = chat.begin("Why?".into());
+            chat.update(turn, Event::Started(Agent::Claude));
+            // That was about Codex.
+            assert_eq!(chat.account, None);
+            for event in events {
+                chat.update(turn, event.clone());
+            }
+            chat.account.map(|(_, account)| account.label)
+        };
+        let login = || Event::Account(plan.clone());
+        let key = || Event::Account(Account::api_key());
+        let is = |label: &str| Some(label.to_string());
+        assert_eq!(shown(&[login()]), is("Max subscription"));
+        assert_eq!(shown(&[login(), Event::Key(true)]), is("API key"));
+        assert_eq!(shown(&[Event::Key(true), login()]), is("API key"));
+        assert_eq!(shown(&[Event::Key(false), login()]), is("Max subscription"));
+        // The run says otherwise, so it is not known.
+        assert_eq!(shown(&[key(), Event::Key(false)]), None);
+        assert_eq!(shown(&[Event::Key(false), key()]), None);
     }
 
     #[test]

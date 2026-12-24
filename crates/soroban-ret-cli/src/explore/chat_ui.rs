@@ -1,6 +1,5 @@
 //! Draws the conversation with an agent.
 
-use super::agent::Model;
 use super::chat::{Chat, Entry, Input, Step, StepState, Took};
 use super::markdown::{self, Row};
 use super::mention::Mention;
@@ -161,27 +160,60 @@ fn last_rows(chat: &Chat, about: &About, width: usize) -> Vec<Row> {
     rows
 }
 
-/// The model and its effort, for the pane's border: whole if it fits in
-/// `width`, or else the effort alone.
-pub fn model_line(model: &Model, width: usize) -> Option<Line<'static>> {
-    let mut effort = Vec::new();
-    if let Some(name) = &model.effort {
-        const LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
-        if let Some(level) = LEVELS.iter().position(|level| level == name) {
-            let (on, off) = (level + 1, LEVELS.len() - level - 1);
-            effort.push(Span::from("▰".repeat(on)).cyan());
-            effort.push(Span::from("▱".repeat(off)).dim());
-            effort.push(Span::from(" "));
+/// Who answers and who pays, for the pane's border: as much as fits in `width`.
+pub fn status_line(chat: &Chat, width: usize) -> Option<Line<'static>> {
+    let mut account = Vec::new();
+    if let Some((agent, found)) = &chat.account {
+        // The conversation names the agent once there is one.
+        if chat.said.agent.is_none() {
+            account.push(Span::from(format!("{}, ", agent.name())));
         }
-        effort.push(Span::from(format!("{name} ")));
+        let label = Span::from(found.label.clone());
+        account.push(if found.extra { label.yellow() } else { label });
     }
-    let name = Span::from(format!(" {} ", model.name));
-    let whole = Line::from_iter([name].into_iter().chain(effort.clone()));
-    effort.insert(0, Span::from(" "));
-    let short = Line::from(effort);
-    [whole, short]
-        .into_iter()
-        .find(|line| line.width() <= width && line.width() > 1)
+    let mut name = Vec::new();
+    let mut effort = Vec::new();
+    if let Some(model) = &chat.said.model {
+        name.push(Span::from(model.name.clone()));
+        effort.extend(
+            model
+                .effort
+                .as_deref()
+                .map(effort_spans)
+                .unwrap_or_default(),
+        );
+    }
+    let all: &[&[&Vec<Span>]] = &[
+        &[&account, &name, &effort],
+        &[&account, &effort],
+        &[&account],
+        &[&effort],
+    ];
+    all.iter().find_map(|parts| {
+        let parts = parts.iter().filter(|part| !part.is_empty());
+        let mut line = Line::default();
+        for (i, part) in parts.enumerate() {
+            // The effort belongs to the model before it.
+            let apart = i > 0 && !std::ptr::eq(**part, &effort);
+            line.push_span(if apart { " · " } else { " " });
+            line.spans.extend(part.iter().cloned());
+        }
+        line.push_span(" ");
+        (line.width() <= width && line.width() > 1).then_some(line)
+    })
+}
+
+fn effort_spans(effort: &str) -> Vec<Span<'static>> {
+    const LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+    let mut spans = Vec::new();
+    if let Some(level) = LEVELS.iter().position(|level| *level == effort) {
+        let (on, off) = (level + 1, LEVELS.len() - level - 1);
+        spans.push(Span::from("▰".repeat(on)).cyan());
+        spans.push(Span::from("▱".repeat(off)).dim());
+        spans.push(Span::from(" "));
+    }
+    spans.push(Span::from(effort.to_string()));
+    spans
 }
 
 fn opens(row: &Row, question: &str) -> bool {
@@ -324,13 +356,20 @@ fn lay_out_entry(entry: &Entry, look: Look, layout: markdown::Layout) -> Vec<Row
         Entry::Answer(text) => layout.markdown(text.trim()),
         Entry::Steps(steps) => lay_out_steps(steps, look, layout),
         Entry::Note(text) => layout.plain(text, Style::new().yellow()),
-        Entry::Took(Took { seconds, model }) => {
+        Entry::Took(Took {
+            seconds,
+            model,
+            account,
+        }) => {
             let mut took = format!("Answered in {}", duration(*seconds));
             if let Some(model) = model {
                 took += &format!(" by {}", model.name);
                 if let Some(effort) = &model.effort {
                     took += &format!(", {effort} effort");
                 }
+            }
+            if let Some(account) = account {
+                took += &format!(", {account}");
             }
             layout.plain(&took, Style::new().dim())
         }
@@ -382,6 +421,7 @@ fn lay_out_steps(steps: &[Step], look: Look, layout: markdown::Layout) -> Vec<Ro
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::explore::agent::{Account, Agent, Model};
 
     const DONE: Look = Look {
         live: false,
@@ -389,20 +429,32 @@ mod tests {
     };
 
     #[test]
-    fn the_effort_is_a_bar_that_fits() {
-        let line = |effort: Option<&str>, width| {
-            let model = Model {
-                name: "opus".into(),
-                effort: effort.map(String::from),
-            };
-            model_line(&model, width).map(|line| line.to_string())
+    fn the_border_says_who_answers_as_far_as_it_fits() {
+        let line = |account: Option<&str>, effort: Option<&str>, width| {
+            let mut chat = Chat::default();
+            chat.account = account.map(|label| {
+                let label = label.into();
+                (Agent::Claude, Account { label, extra: true })
+            });
+            if let Some(effort) = effort {
+                chat.said.agent = Some(Agent::Claude);
+                chat.said.model = Some(Model {
+                    name: "opus".into(),
+                    effort: Some(effort.into()),
+                });
+            }
+            status_line(&chat, width).map(|line| line.to_string())
         };
-        assert_eq!(line(Some("high"), 30).unwrap(), " opus ▰▰▰▱▱ high ");
-        assert_eq!(line(Some("high"), 14).unwrap(), " ▰▰▰▱▱ high ");
-        assert_eq!(line(Some("high"), 5), None);
-        assert_eq!(line(Some("odd"), 30).unwrap(), " opus odd ");
-        assert_eq!(line(None, 30).unwrap(), " opus ");
-        assert_eq!(line(None, 5), None);
+        let key = Some("API key");
+        assert_eq!(line(key, None, 40).unwrap(), " Claude Code, API key ");
+        let all = line(key, Some("high"), 40).unwrap();
+        assert_eq!(all, " API key · opus ▰▰▰▱▱ high ");
+        let some = line(key, Some("high"), 23).unwrap();
+        assert_eq!(some, " API key ▰▰▰▱▱ high ");
+        assert_eq!(line(key, Some("high"), 9).unwrap(), " API key ");
+        assert_eq!(line(key, Some("high"), 5), None);
+        assert_eq!(line(None, Some("odd"), 30).unwrap(), " opus odd ");
+        assert_eq!(line(None, None, 30), None);
     }
 
     #[test]

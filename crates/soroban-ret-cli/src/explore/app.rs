@@ -57,6 +57,8 @@ pub enum Update {
     Signatures(RustDoc),
     Done(Box<Decompiled>),
     Failed(String),
+    /// The agent that would answer, and what it is signed in with.
+    Account(Option<(Agent, agent::Account)>),
     /// Whether the network has newer code than the saved copy shown.
     Upgraded(Result<bool, String>),
     Portal {
@@ -315,7 +317,11 @@ impl App {
 
     /// Whether something in the background will change the screen.
     pub fn is_waiting(&self) -> bool {
-        self.is_loading() || self.checking || self.waiting.is_some() || self.chat.running.is_some()
+        self.is_loading()
+            || self.checking
+            || self.waiting.is_some()
+            || self.chat.running.is_some()
+            || self.chat.account_pending
     }
 
     fn position(&self) -> Position {
@@ -389,6 +395,7 @@ impl App {
                 }
                 return;
             }
+            Update::Account(found) => return self.chat.signed_in(found),
             Update::Upgraded(answer) => {
                 self.checking = false;
                 self.notice = match answer {
@@ -442,7 +449,10 @@ impl App {
                 self.state = State::Ready;
             }
             Update::Failed(error) => self.state = State::Failed(error),
-            Update::Upgraded(_) | Update::Portal { .. } | Update::Chat { .. } => {}
+            Update::Account(..)
+            | Update::Upgraded(_)
+            | Update::Portal { .. }
+            | Update::Chat { .. } => {}
         }
         match reading.filter(|_| self.focus == Focus::Rust) {
             Some((name, offset)) => {

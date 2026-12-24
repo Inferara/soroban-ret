@@ -278,6 +278,15 @@ fn event_loop(
         if let Some(request) = app.chat_request.take() {
             converse(app, request, lookups.clone());
         }
+        if app.chat.shown && !app.chat.account_asked {
+            app.chat.account_asked = true;
+            app.chat.account_pending = true;
+            let (agent, updates) = (app.chat.said.agent, lookups.clone());
+            let folder = app.agent_setup.folder.clone();
+            std::thread::spawn(move || {
+                let _ = updates.send(Update::Account(agent::account(agent, &folder)));
+            });
+        }
         if let Some(text) = app.copy_request.take() {
             let _ = execute!(stdout(), CopyToClipboard::to_clipboard_from(text));
         }

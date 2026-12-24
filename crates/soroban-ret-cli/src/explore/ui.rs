@@ -143,8 +143,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame_pane(frame, chat, "4 Chat", app.chat.focused);
     // Beside the title, on the border.
     let room = usize::from(chat.width).saturating_sub(12);
-    let model = app.chat.said.model.as_ref();
-    if let Some(line) = model.and_then(|model| chat_ui::model_line(model, room)) {
+    if let Some(line) = chat_ui::status_line(&app.chat, room) {
         let width = line.width() as u16;
         let place = Rect {
             x: chat.right() - width - 1,

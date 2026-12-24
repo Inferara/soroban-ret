@@ -157,9 +157,12 @@ in it, and reads the rest with the tools of `soroban-ret mcp`. Press `Esc` to
 stop an answer, or to go back to the code. The conversation is kept with the
 contract, on your computer.
 
-The model and effort are the ones set in Claude Code or Codex. The chat's border
-shows them while an answer comes in, and each answer keeps them below it. Codex
-does not always say which effort it uses, and then only the model is shown.
+The chat uses the login, model and effort that Claude Code or Codex are set up
+with. Its border shows them, such as "Max subscription" or "API key", and each
+answer keeps them below it. With `ANTHROPIC_API_KEY` set, Claude Code uses that
+key here even if you are signed in with a subscription, and so does Codex with
+`CODEX_API_KEY`. What an agent does not tell, such as the effort in some versions
+of Codex, is left out.
 
 While the agent works, the chat lists what it reads. Lines and functions that an
 answer names are underlined: click one to see it in the code, or step through
