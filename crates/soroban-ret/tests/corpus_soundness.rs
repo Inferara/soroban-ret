@@ -1123,7 +1123,11 @@ use std::process::Command;
 /// and a parameter of the wrong type under a conversion is a hole (each blend
 /// pool 9 -> 5, aqua-rewards 24 -> 21, aqua-amm 15 -> 18: `len` and
 /// `get_unchecked` on a `Val` a recovered call returns).
-const ERROR_CEILING: u32 = 58;
+///
+/// 33 (issue #66): aqua-rewards compiles (21 -> 0) and aqua-amm is 18 -> 14.
+/// Their deadlines are the `u64` getters they are, a storage key the lift
+/// lost is a `Val`, and a read is typed by the place it is written in.
+const ERROR_CEILING: u32 = 33;
 
 #[test]
 fn corpus_soundness_within_ceiling() {

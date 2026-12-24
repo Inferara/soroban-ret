@@ -139,6 +139,7 @@ const MUST_EXECUTE_CONTRACTS: &[&str] = &[
     "reflector-CAFJZQWS",
     "reflector-CALI2BYU",
     "soroban-domains-CATRNPHY",
+    "aqua-rewards-CCY2PXGM",
 ];
 
 /// Minimum functions differentially executed. Guards against silent coverage
@@ -147,7 +148,9 @@ const MUST_EXECUTE_CONTRACTS: &[&str] = &[
 /// two others are `__constructor` and `__check_auth`); floored with headroom.
 ///
 /// 397, as measured, once the corpus contracts that compile were counted.
-const EXECUTED_FN_FLOOR: usize = 397;
+///
+/// 473: aqua-rewards' 76 functions on top.
+const EXECUTED_FN_FLOOR: usize = 473;
 
 /// Maximum cases that may reach a `todo!()` hole. A case that reaches a hole
 /// is not compared, so without this limit a change that turns working bodies
@@ -300,7 +303,10 @@ const EXECUTED_FN_FLOOR: usize = 397;
 ///
 /// 10635, up from 10583: soroban-domains' `burn_offer` no longer traps on a
 /// missing offer and reaches the hole after its lookup.
-const HOLE_CASE_CEILING: usize = 10635;
+///
+/// 14051: aqua-rewards compiles and runs for the first time (3416 cases in 46
+/// functions reach a hole, 0 divergences).
+const HOLE_CASE_CEILING: usize = 14051;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -371,7 +377,9 @@ const HOLE_CASE_CEILING: usize = 10635;
 /// [`HOLE_CASE_CEILING`].
 ///
 /// 144: soroban-domains' `burn_offer` (see [`HOLE_CASE_CEILING`]).
-const HOLE_FN_CEILING: usize = 144;
+///
+/// 190: aqua-rewards' 46 (see [`HOLE_CASE_CEILING`]).
+const HOLE_FN_CEILING: usize = 190;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against

@@ -497,7 +497,65 @@ pub fn annotate_uninferable_gets(
     let stmts = annotate_shadowed_dead_gets(stmts);
     let stmts = annotate_hole_filled_collection_gets(stmts);
     let stmts = annotate_passed_along_gets(stmts);
+    let stmts = map_exprs_in_stmts(stmts, &annotate_gets_in_place);
     annotate_gets(stmts, body_supplies_tail, &used, &assign_kept)
+}
+
+/// An untyped read written where it is used, in a place that fixes its type
+/// (E0283, issue #66: aqua's `apply_upgrade`): a contract's code is installed
+/// or deployed by a hash, a `BytesN<32>`; a value stored again or published
+/// as an event's data is any `Val`.
+fn annotate_gets_in_place(e: SorobanExpr) -> SorobanExpr {
+    let typed = |e: SorobanExpr, ty: &str| {
+        if is_bare_unwrapped_get(&e) {
+            cov_mark::hit!(get_annotated_by_its_place);
+            annotate_with(e, ty)
+        } else {
+            e
+        }
+    };
+    match map_subexprs(e, &annotate_gets_in_place) {
+        SorobanExpr::MethodCall {
+            object,
+            method,
+            mut args,
+        } if matches!(
+            (method.as_str(), args.len()),
+            ("update_current_contract_wasm", 1) | ("deploy_v2", 2)
+        ) =>
+        {
+            args[0] = typed(args[0].clone(), "BytesN<32>");
+            SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            }
+        }
+        SorobanExpr::StorageSet {
+            storage_type,
+            key,
+            value,
+        } => SorobanExpr::StorageSet {
+            storage_type,
+            key,
+            value: Box::new(typed(*value, "Val")),
+        },
+        SorobanExpr::PublishEvent {
+            event_name,
+            topics,
+            data,
+        } => SorobanExpr::PublishEvent {
+            event_name,
+            topics,
+            data: Box::new(match *data {
+                SorobanExpr::VecConstruct(items) if items.iter().all(is_bare_unwrapped_get) => {
+                    SorobanExpr::VecConstruct(items.into_iter().map(|i| typed(i, "Val")).collect())
+                }
+                data => typed(data, "Val"),
+            }),
+        },
+        other => other,
+    }
 }
 
 /// A stored value only passed along: an argument of a contract call, event
@@ -1953,6 +2011,8 @@ pub fn unfold_mutation_statements(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
 ///   has `Val` keys: rustc falls back to `()` there, a hard error;
 /// - a vector given only holes, and then only stored or put in a map as it
 ///   is, has `Val` elements;
+/// - a lost value used only as a storage key is a `Val`
+///   ([`type_lost_storage_key`]);
 /// - a collection no use types at all is all `Val`, though the name is also
 ///   some other `let`'s, whose uses [`annotate_uninferable_collections`]
 ///   cannot tell from this one's.
@@ -1960,11 +2020,35 @@ pub fn unfold_mutation_statements(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
 /// On the finished body: only its `let`s are the scopes Rust sees.
 pub fn type_scoped_collections(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
     let stmts = map_exprs_in_stmts(stmts, &hole_keyed_inline_map);
+    // Names some use of which may give a map's value type: any use but
+    // asking for a key, or reading what is there.
+    let mut filled = HashSet::new();
+    fn fill(e: &SorobanExpr, out: &mut HashSet<String>) {
+        if let SorobanExpr::MethodCall {
+            object,
+            method,
+            args,
+        } = e
+            && matches!(method.as_str(), "contains_key" | "get_unchecked")
+            && var_name_of(object).is_some()
+        {
+            args.iter().for_each(|a| fill(a, out));
+            return;
+        }
+        out.extend(var_name_of(e));
+        for_each_subexpr(e, &mut |c| fill(c, out));
+    }
+    for_each_expr_in_stmts(&stmts, &mut |e| fill(e, &mut filled));
     map_bodies(stmts, &|mut body| {
         for i in 0..body.len() {
             let SorobanStmt::Let { name, value, .. } = &body[i] else {
                 continue;
             };
+            if value.is_never_rooted() {
+                let name = name.clone();
+                type_lost_storage_key(&mut body[i..], &name, &filled);
+                continue;
+            }
             let (new, annotated) = match value {
                 SorobanExpr::CastAs { value, target_type } if target_type == "Val" => {
                     (&**value, true)
@@ -2009,6 +2093,129 @@ pub fn type_scoped_collections(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
         }
         body
     })
+}
+
+/// `body` starts with `let mut k = todo!();`. When `k` only ever holds holes
+/// and untyped reads, and is only used as a storage key, nothing gives its
+/// type and rustc falls back to `()`: a key is any `Val` (issue #66: aqua's
+/// reward pages, whose key the lift lost, read it back into the same slot).
+/// The reads are typed, or the hole itself when there is none.
+///
+/// It may also hold what a new map gives for a lost key, unless a use of the
+/// map (a name in `filled`) may type its values.
+fn type_lost_storage_key(body: &mut [SorobanStmt], name: &str, filled: &HashSet<String>) {
+    let from_map = |e: &SorobanExpr| {
+        let SorobanExpr::MethodCall {
+            object,
+            method,
+            args,
+        } = e
+        else {
+            return false;
+        };
+        method == "get_unchecked"
+            && matches!(args.as_slice(), [k] if k.is_never_rooted())
+            && match object.as_ref() {
+                SorobanExpr::CastAs { value, target_type } => {
+                    target_type.starts_with("Map<Val,")
+                        && matches!(value.as_ref(), SorobanExpr::CollectionNew(_))
+                }
+                m => var_name_of(m).is_some_and(|m| !filled.contains(&m)),
+            }
+    };
+    fn is(e: &SorobanExpr, name: &str) -> bool {
+        var_name_of(e).as_deref() == Some(name)
+    }
+    // Every use of `name` in `e` but as a whole storage key, and whether
+    // there is one of those.
+    fn other_use(e: &SorobanExpr, name: &str, keyed: &mut bool) -> bool {
+        if e.is_never_rooted() {
+            return false;
+        }
+        if is(e, name) {
+            return true;
+        }
+        let key = match e {
+            SorobanExpr::StorageGet { key, .. }
+            | SorobanExpr::StorageHas { key, .. }
+            | SorobanExpr::StorageSet { key, .. }
+            | SorobanExpr::StorageRemove { key, .. }
+            | SorobanExpr::StorageExtendTtl { key, .. }
+                if is(key, name) =>
+            {
+                *keyed = true;
+                Some(key.as_ref())
+            }
+            _ => None,
+        };
+        let mut found = false;
+        for_each_subexpr(e, &mut |c| {
+            if !key.is_some_and(|k| std::ptr::eq(k, c)) {
+                found = other_use(c, name, keyed) || found;
+            }
+        });
+        found
+    }
+    let end = body[1..]
+        .iter()
+        .position(|s| matches!(s, SorobanStmt::Let { name: n, .. } if n == name))
+        .map_or(body.len(), |k| k + 2);
+    let (mut ok, mut keyed, mut read) = (true, false, false);
+    for_each_stmt(&body[1..end], &mut |s| {
+        let mut check = |e: &SorobanExpr| ok = !other_use(e, name, &mut keyed) && ok;
+        match s {
+            SorobanStmt::Assign { target, value } => {
+                check(value);
+                if target == name {
+                    if is_bare_unwrapped_get(value) {
+                        read = true;
+                    } else {
+                        ok = ok && (value.is_never_rooted() || from_map(value));
+                    }
+                }
+            }
+            SorobanStmt::Let { value: e, .. }
+            | SorobanStmt::Expr(e)
+            | SorobanStmt::Return(Some(e))
+            | SorobanStmt::If { condition: e, .. }
+            | SorobanStmt::Match { scrutinee: e, .. } => check(e),
+            SorobanStmt::For { start, end, .. } => {
+                check(start);
+                check(end);
+            }
+            _ => {}
+        }
+    });
+    if !ok || !keyed {
+        return;
+    }
+    cov_mark::hit!(lost_storage_key_typed);
+    if !read {
+        if let SorobanStmt::Let { value, .. } = &mut body[0] {
+            *value = annotate_with(SorobanExpr::UnknownVal, "Val");
+        }
+        return;
+    }
+    for st in &mut body[1..end] {
+        let one = map_bodies(vec![st.clone()], &|b| {
+            b.into_iter()
+                .map(|s| match s {
+                    SorobanStmt::Assign { target, value }
+                        if target == name && is_bare_unwrapped_get(&value) =>
+                    {
+                        SorobanStmt::Assign {
+                            target,
+                            value: annotate_with(value, "Val"),
+                        }
+                    }
+                    s => s,
+                })
+                .collect()
+        });
+        if let [s] = one.as_slice() {
+            *st = s.clone();
+        }
+    }
 }
 
 /// `Map::new(&env).contains_key(todo!())`, with nothing to give the key type.
@@ -9820,6 +10027,74 @@ mod tests {
             matches!(&out[0], SorobanStmt::Let { value: SorobanExpr::CastAs { target_type, .. }, .. }
                 if target_type == "Map<_, Record>"),
             "{out:?}"
+        );
+    }
+
+    /// aqua's `apply_upgrade`: a stored hash it installs is a `BytesN<32>`,
+    /// one it publishes a `Val`.
+    #[test]
+    fn a_read_is_typed_by_the_place_it_is_written_in() {
+        let ty = |e: &SorobanExpr| match e {
+            SorobanExpr::CastAs { target_type, .. } => target_type.clone(),
+            e => panic!("{e:?}"),
+        };
+        let install = annotate_gets_in_place(SorobanExpr::MethodCall {
+            object: Box::new(SorobanExpr::Env),
+            method: "update_current_contract_wasm".into(),
+            args: vec![get("k")],
+        });
+        assert!(
+            matches!(&install, SorobanExpr::MethodCall { args, .. } if ty(&args[0]) == "BytesN<32>")
+        );
+        let event = annotate_gets_in_place(SorobanExpr::PublishEvent {
+            event_name: None,
+            topics: vec![],
+            data: Box::new(SorobanExpr::VecConstruct(vec![get("k")])),
+        });
+        assert!(
+            matches!(&event, SorobanExpr::PublishEvent { data, .. }
+                if matches!(data.as_ref(), SorobanExpr::VecConstruct(v) if ty(&v[0]) == "Val")),
+            "{event:?}"
+        );
+    }
+
+    /// aqua's lost page keys: a slot of holes and untyped reads, used only as
+    /// a storage key, holds `Val`s. Any other use may give the type.
+    #[test]
+    fn a_lost_storage_key_is_a_val() {
+        let m = || SorobanExpr::NamedLocal("m".into());
+        let bind = || SorobanStmt::Let {
+            name: "m".into(),
+            mutable: true,
+            value: SorobanExpr::UnknownVal,
+        };
+        let read = || SorobanExpr::StorageGet {
+            storage_type: StorageType::Persistent,
+            key: Box::new(m()),
+            unwrap: true,
+            on_missing: None,
+        };
+        let reload = || SorobanStmt::If {
+            condition: SorobanExpr::UnknownVal,
+            then_body: vec![SorobanStmt::Assign {
+                target: "m".into(),
+                value: read(),
+            }],
+            else_body: vec![],
+        };
+        let out = type_scoped_collections(vec![bind(), reload()]);
+        assert!(
+            matches!(&out[1], SorobanStmt::If { then_body, .. } if matches!(&then_body[..],
+                [SorobanStmt::Assign { value: SorobanExpr::CastAs { target_type, .. }, .. }]
+                    if target_type == "Val")),
+            "{out:?}"
+        );
+        let out = type_scoped_collections(vec![bind(), SorobanStmt::Expr(read())]);
+        assert_eq!(type_of(&out[0]), Some("Val"), "{out:?}");
+        let kept = vec![bind(), reload(), SorobanStmt::Return(Some(m()))];
+        assert_eq!(
+            format!("{:?}", type_scoped_collections(kept.clone())),
+            format!("{kept:?}")
         );
     }
 
