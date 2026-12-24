@@ -499,8 +499,7 @@ impl CollectionKinds {
                     return;
                 };
                 if let Some(elem) = map_value_type(target_type)
-                    && elem != "Val"
-                    && elem != "_"
+                    && !matches!(elem, "Val" | "soroban_sdk::Val" | "_")
                 {
                     out.elements
                         .entry((kind_index(*storage_type), shape.clone()))
@@ -646,25 +645,39 @@ impl CollectionKinds {
             this: &CollectionKinds,
             stmts: Vec<SorobanStmt>,
             lets: &HashMap<String, SorobanExpr>,
+            uses: &crate::ir::correctness::MapUses,
         ) -> Vec<SorobanStmt> {
-            let map_of = |e: &SorobanExpr| -> Option<String> {
+            let map_of = |name: &str, e: &SorobanExpr| -> Option<String> {
                 let SorobanExpr::StorageGet {
                     storage_type,
                     key,
-                    unwrap: true,
-                    on_missing: None,
+                    unwrap,
+                    on_missing,
                 } = e
                 else {
                     return None;
                 };
+                if !(*unwrap && on_missing.is_none())
+                    && !crate::ir::correctness::is_map_or_empty_get(e)
+                {
+                    return None;
+                }
                 let k = (kind_index(*storage_type), key_shape(key, lets)?);
                 let kinds = this.kinds.get(&k)?;
                 let elements = this.elements.get(&k)?;
                 (kinds.iter().eq(["Map"].iter()) && elements.len() == 1)
-                    .then(|| elements.first().map(|e| format!("Map<_, {e}>")))
+                    .then(|| {
+                        // Asked only for lost keys, any key type will do.
+                        let key = if uses.asked_only_for_holes(name) {
+                            "Val"
+                        } else {
+                            "_"
+                        };
+                        elements.first().map(|e| format!("Map<{key}, {e}>"))
+                    })
                     .flatten()
             };
-            let rec = |b| go(this, b, lets);
+            let rec = |b| go(this, b, lets, uses);
             stmts
                 .into_iter()
                 .map(|st| match st {
@@ -673,7 +686,7 @@ impl CollectionKinds {
                         mutable,
                         value,
                     } => {
-                        let value = match map_of(&value) {
+                        let value = match map_of(&name, &value) {
                             Some(target_type) => {
                                 cov_mark::hit!(bound_map_read_typed_by_its_key);
                                 SorobanExpr::CastAs {
@@ -718,7 +731,9 @@ impl CollectionKinds {
             return stmts;
         }
         let lets = single_lets(&stmts);
-        go(self, stmts, &lets)
+        let mut uses = crate::ir::correctness::MapUses::default();
+        crate::ir::correctness::collect_map_uses(&stmts, &mut uses);
+        go(self, stmts, &lets, &uses)
     }
 
     /// `get(&k).unwrap().len()` (or `.is_empty()`) has nothing to infer the

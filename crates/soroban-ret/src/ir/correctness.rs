@@ -1426,7 +1426,17 @@ pub fn annotate_gets_by_field_reads(
         {
             return None;
         }
-        let ty = format!("Map<_, {}>", struct_with(uses.element_fields.get(name)?)?);
+        // Asked only for lost keys, the map's key type is open: any will do,
+        // since the lost key panics first.
+        let key = if uses.asked_only_for_holes(name) {
+            "Val"
+        } else {
+            "_"
+        };
+        let ty = format!(
+            "Map<{key}, {}>",
+            struct_with(uses.element_fields.get(name)?)?
+        );
         key_admits(get, &ty).then_some(ty)
     };
     let stmts = annotate_bound_map_gets(stmts, &binds, &map_for);
@@ -1465,17 +1475,26 @@ pub fn annotate_gets_by_field_reads(
 
 /// How each name is used as a map (see [`annotate_gets_by_field_reads`]).
 #[derive(Default)]
-struct MapUses {
+pub(crate) struct MapUses {
     /// Fields read off the name's elements: `m.get_unchecked(k).f`,
     /// `m.get(k).unwrap().f`.
     element_fields: HashMap<String, HashSet<String>>,
     /// Names with a `contains_key` call: an SDK `Map` (a `Vec` has none).
     proven_map: HashSet<String>,
     /// Names asked for a key that is no hole: it has a type.
-    typed_key: HashSet<String>,
+    pub(crate) typed_key: HashSet<String>,
     /// Names used any other way than as the receiver of a map method or the
     /// value of a storage write: such a use may fix the type differently.
     other: HashSet<String>,
+}
+
+impl MapUses {
+    /// The map `name` is asked for keys, and every one of them is a hole.
+    pub(crate) fn asked_only_for_holes(&self, name: &str) -> bool {
+        self.proven_map.contains(name)
+            && !self.typed_key.contains(name)
+            && !self.other.contains(name)
+    }
 }
 
 const MAP_METHODS: &[&str] = &[
@@ -1490,7 +1509,7 @@ const MAP_METHODS: &[&str] = &[
     "is_empty",
 ];
 
-fn collect_map_uses(stmts: &[SorobanStmt], uses: &mut MapUses) {
+pub(crate) fn collect_map_uses(stmts: &[SorobanStmt], uses: &mut MapUses) {
     for_each_expr_in_stmts(stmts, &mut |e| visit_map_uses(e, uses));
 }
 
@@ -1588,7 +1607,7 @@ pub(crate) fn annotate_bound_map_gets(
                 name,
                 mutable,
                 value,
-            } if is_bare_unwrapped_get(&value)
+            } if (is_bare_unwrapped_get(&value) || is_map_or_empty_get(&value))
                 && binds.get(&name) == Some(&1)
                 && let Some(ty) = map_for(&name, &value) =>
             {
@@ -1658,6 +1677,12 @@ fn key_holds_hole(e: &SorobanExpr, lets: &HashMap<String, SorobanExpr>, depth: u
 
 /// A bare unwrapped, un-annotated storage get (see
 /// [`annotate_gets_by_field_reads`]).
+/// `get(&k).unwrap_or(Map::new(&env))`: a map, its element types open.
+pub(crate) fn is_map_or_empty_get(e: &SorobanExpr) -> bool {
+    matches!(e, SorobanExpr::StorageGet { unwrap: false, on_missing: Some(d), .. }
+        if matches!(d.as_ref(), SorobanExpr::CollectionNew(c) if c == "Map"))
+}
+
 fn is_bare_unwrapped_get(e: &SorobanExpr) -> bool {
     matches!(
         e,
@@ -2432,6 +2457,7 @@ pub fn hole_mistyped_tuple_elements(
         return stmts;
     };
     let lets = crate::ir::stored_types::single_lets(&stmts);
+    let mut stale: Vec<(String, String)> = Vec::new();
     if let Some(
         SorobanStmt::Expr(SorobanExpr::TupleConstruct(items))
         | SorobanStmt::Return(Some(SorobanExpr::TupleConstruct(items))),
@@ -2443,6 +2469,26 @@ pub fn hole_mistyped_tuple_elements(
                 Some(SorobanExpr::CastAs { target_type, .. }) => Some(target_type.as_str()),
                 _ => None,
             });
+            // A local that also held another value before: what it held then
+            // was that value's, not the element (`let mut v = amount; if ..
+            // { v = digest }`).
+            if let Some(name) = var_name_of(item)
+                && let Some(want) = crate::pipeline::spec_type_to_string(want)
+            {
+                stale.push((name, want));
+            }
+            // An element of a vector of `Val`s was decoded; the lift lost it.
+            if let SorobanExpr::MethodCall { object, method, .. } = item
+                && method == "get_unchecked"
+                && let Some(n) = var_name_of(object)
+                && matches!(lets.get(&n), Some(SorobanExpr::CastAs { target_type: t, .. }
+                    | SorobanExpr::InvokeContract { return_type: Some(t), .. }) if t == "Vec<Val>")
+                && !matches!(want, ScSpecTypeDef::Val)
+            {
+                cov_mark::hit!(undecoded_tuple_element_holed);
+                *item = SorobanExpr::UnknownVal;
+                continue;
+            }
             let known = |t: &str| {
                 matches!(
                     t,
@@ -2458,6 +2504,25 @@ pub fn hole_mistyped_tuple_elements(
                 cov_mark::hit!(mistyped_tuple_element_holed);
                 *item = SorobanExpr::UnknownVal;
             }
+        }
+    }
+    let number = |t: &str| matches!(t, "u32" | "i32" | "u64" | "i64" | "u128" | "i128");
+    for s in &mut stmts {
+        let SorobanStmt::Let {
+            name,
+            mutable: true,
+            value,
+        } = s
+        else {
+            continue;
+        };
+        let held = var_name_of(value).and_then(|n| match lets.get(&n) {
+            Some(SorobanExpr::CastAs { target_type, .. }) => Some(target_type.as_str()),
+            _ => None,
+        });
+        if held.is_some_and(number) && stale.iter().any(|(n, want)| n == name && !number(want)) {
+            cov_mark::hit!(stale_tuple_element_holed);
+            *value = SorobanExpr::UnknownVal;
         }
     }
     stmts
@@ -2556,6 +2621,283 @@ pub fn type_vectors_compared_to_params(
             })
             .collect()
     })
+}
+
+/// An untyped contract call's result compared to the word `2`, the encoding
+/// of `Void`, is `is_void()` (issue #66: aqua's config storage answers `None`
+/// for a value it does not hold). Rust has no such comparison (E0369).
+pub fn void_call_results(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    let raw: HashSet<String> = crate::ir::stored_types::single_lets(&stmts)
+        .into_iter()
+        .filter(|(_, v)| is_raw_val_invoke(v))
+        .map(|(n, _)| n)
+        .collect();
+    fn go(e: SorobanExpr, raw: &HashSet<String>) -> SorobanExpr {
+        use SorobanExpr as E;
+        let e = map_subexprs(e, &|c| go(c, raw));
+        let equal = matches!(e, E::Eq(..));
+        match e {
+            E::Eq(a, b) | E::Ne(a, b)
+                if matches!(*b, E::I64Literal(2))
+                    && (is_raw_val_invoke(&a)
+                        || var_name_of(&a).is_some_and(|n| raw.contains(&n))) =>
+            {
+                cov_mark::hit!(void_call_result_tested);
+                let test = E::MethodCall {
+                    object: a,
+                    method: "is_void".to_string(),
+                    args: Vec::new(),
+                };
+                if equal { test } else { E::Not(Box::new(test)) }
+            }
+            e => e,
+        }
+    }
+    map_exprs_in_stmts(stmts, &|e| go(e, &raw))
+}
+
+/// The result of an untyped contract call, by what is done with it (issue
+/// #66: aqua's calls to its pools and gauges):
+///
+/// - a key looked up in it: a `Map<_, Val>`; an element read by a constant
+///   index: a `Vec<Val>` (a tuple is one too). The SDK checks only which
+///   collection it is, as the contract did;
+/// - a collection returned as it is: the signature's own collection type;
+/// - compared to a number, its decode was lost: a hole (a test for `Void` is
+///   [`void_call_results`]'s).
+///
+/// Only for a result bound once and never assigned.
+pub fn type_call_results(stmts: Vec<SorobanStmt>, ret: Option<&ScSpecTypeDef>) -> Vec<SorobanStmt> {
+    fn deep(e: &SorobanExpr, f: &mut dyn FnMut(&SorobanExpr)) {
+        f(e);
+        for_each_subexpr(e, &mut |c| deep(c, f));
+    }
+    let lets = crate::ir::stored_types::single_lets(&stmts);
+    let raw: HashSet<String> = lets
+        .iter()
+        .filter(|(_, v)| is_raw_val_invoke(v))
+        .map(|(n, _)| n.clone())
+        .collect();
+    let mut types: HashMap<String, String> = HashMap::new();
+    let mut mixed: HashSet<String> = HashSet::new();
+    for_each_expr_in_stmts(&stmts, &mut |e| {
+        deep(e, &mut |e| {
+            let SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            } = e
+            else {
+                return;
+            };
+            let Some(name) = var_name_of(object).filter(|n| raw.contains(n)) else {
+                return;
+            };
+            let ty = match (method.as_str(), args.as_slice()) {
+                ("contains_key", [_]) => "Map<_, Val>",
+                ("get_unchecked", [SorobanExpr::U32Literal(_) | SorobanExpr::I32Literal(_)]) => {
+                    "Vec<Val>"
+                }
+                _ => return,
+            };
+            if types
+                .insert(name.clone(), ty.to_string())
+                .is_some_and(|t| t != ty)
+            {
+                mixed.insert(name);
+            }
+        })
+    });
+    types.retain(|n, _| !mixed.contains(n));
+    // A collection the function returns as it is.
+    if let Some(SorobanStmt::Expr(e) | SorobanStmt::Return(Some(e))) = stmts.last()
+        && let Some(name) = var_name_of(e)
+        && let Some(SorobanExpr::InvokeContract { return_type, .. }) = lets.get(&name)
+        && let Some(want) = ret.and_then(crate::pipeline::spec_type_to_string)
+        && let Some(have) = return_type.as_deref()
+        && have != want
+        && ((have == "Vec<Val>" && want.starts_with("Vec<"))
+            || (have == "Map<Val, Val>" && want.starts_with("Map<")))
+    {
+        cov_mark::hit!(returned_call_collection_typed);
+        types.insert(name, want);
+    }
+    let word = |e: &SorobanExpr| {
+        let mut e = e;
+        while let SorobanExpr::ValConvert { value, .. } | SorobanExpr::SretResult(value) = e {
+            e = value;
+        }
+        is_raw_val_invoke(e)
+            || var_name_of(e).is_some_and(|n| raw.contains(&n) && !types.contains_key(&n))
+    };
+    fn compared(e: SorobanExpr, word: &dyn Fn(&SorobanExpr) -> bool) -> SorobanExpr {
+        use SorobanExpr as E;
+        let e = map_subexprs(e, &|c| compared(c, word));
+        match &e {
+            E::Eq(a, b) | E::Ne(a, b) | E::Lt(a, b) | E::Le(a, b) | E::Gt(a, b) | E::Ge(a, b)
+                if (word(a) && !word(b)) || (word(b) && !word(a)) =>
+            {
+                cov_mark::hit!(undecoded_call_result_compared_holed);
+                E::UnknownVal
+            }
+            _ => e,
+        }
+    }
+    let stmts = map_exprs_in_stmts(stmts, &|e| compared(e, &word));
+    if types.is_empty() {
+        return stmts;
+    }
+    map_bodies(stmts, &|body| {
+        body.into_iter()
+            .map(|s| match s {
+                SorobanStmt::Let {
+                    name,
+                    mutable,
+                    value:
+                        SorobanExpr::InvokeContract {
+                            address,
+                            function,
+                            args,
+                            ..
+                        },
+                } if types.contains_key(&name) => {
+                    cov_mark::hit!(call_result_typed_by_use);
+                    SorobanStmt::Let {
+                        value: SorobanExpr::InvokeContract {
+                            address,
+                            function,
+                            args,
+                            return_type: Some(types[&name].clone()),
+                        },
+                        name,
+                        mutable,
+                    }
+                }
+                s => s,
+            })
+            .collect()
+    })
+}
+
+/// A `sha256` or `keccak256` digest is a `Hash<32>`, which nothing stores,
+/// returns or keys a map with: there it is written as the `BytesN<32>` it
+/// holds (issue #66: aqua keys its pools by the digest of their parameters).
+pub fn digests_as_bytes(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    use SorobanExpr as E;
+    fn digest(e: E) -> E {
+        match e {
+            E::CryptoSha256(_) | E::CryptoKeccak256(_) => {
+                cov_mark::hit!(digest_written_as_bytes);
+                E::MethodCall {
+                    object: Box::new(e),
+                    method: "to_bytes".to_string(),
+                    args: Vec::new(),
+                }
+            }
+            e => e,
+        }
+    }
+    fn go(e: E) -> E {
+        match map_subexprs(e, &go) {
+            E::MethodCall {
+                object,
+                method,
+                mut args,
+            } if method == "set" && args.len() == 2 => {
+                let value = args.pop().expect("two");
+                let key = args.pop().expect("two");
+                E::MethodCall {
+                    object,
+                    method,
+                    args: vec![digest(key), digest(value)],
+                }
+            }
+            e => e,
+        }
+    }
+    let stmts = map_exprs_in_stmts(stmts, &go);
+    map_bodies(stmts, &|body| {
+        body.into_iter()
+            .map(|s| match s {
+                SorobanStmt::Assign { target, value } => SorobanStmt::Assign {
+                    target,
+                    value: digest(value),
+                },
+                s => s,
+            })
+            .collect()
+    })
+}
+
+/// An element of a vector literal that is itself a stored vector, marked
+/// with its type: beside an address, say, the literal holds values of
+/// different types and each is written as a `Val` (E0308, issue #66: aqua
+/// passes the tuple of its privileged addresses, the fifth of them a list, to
+/// `initialize_all`).
+pub fn mark_vector_elements(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    let lets = crate::ir::stored_types::single_lets(&stmts);
+    let vectors: HashMap<String, String> = lets
+        .iter()
+        .filter_map(|(name, v)| match v {
+            SorobanExpr::CastAs { value, target_type }
+                if target_type.starts_with("Vec<")
+                    && matches!(value.as_ref(), SorobanExpr::StorageGet { unwrap, on_missing, .. }
+                        if *unwrap || on_missing.is_some()) =>
+            {
+                Some((name.clone(), target_type.clone()))
+            }
+            SorobanExpr::InvokeContract {
+                return_type: Some(t),
+                ..
+            } if t.starts_with("Vec<") => Some((name.clone(), t.clone())),
+            _ => None,
+        })
+        .collect();
+    // Vectors of `Val`s: an element of one is a `Val`.
+    let of_vals: HashSet<String> = lets
+        .iter()
+        .filter(|(_, v)| {
+            matches!(v, SorobanExpr::CastAs { target_type: t, .. }
+                | SorobanExpr::InvokeContract { return_type: Some(t), .. } if t == "Vec<Val>")
+        })
+        .map(|(n, _)| n.clone())
+        .collect();
+    if vectors.is_empty() && of_vals.is_empty() {
+        return stmts;
+    }
+    let val_element = |e: &SorobanExpr| {
+        matches!(e, SorobanExpr::MethodCall { object, method, .. }
+            if method == "get_unchecked"
+                && var_name_of(object).is_some_and(|n| of_vals.contains(&n)))
+    };
+    let mark = |e: &SorobanExpr| -> Option<String> {
+        if val_element(e) {
+            return Some("Val".to_string());
+        }
+        var_name_of(e).and_then(|n| vectors.get(&n).cloned())
+    };
+    fn go(e: SorobanExpr, mark: &dyn Fn(&SorobanExpr) -> Option<String>) -> SorobanExpr {
+        let e = map_subexprs(e, &|c| go(c, mark));
+        let SorobanExpr::VecConstruct(items) = e else {
+            return e;
+        };
+        SorobanExpr::VecConstruct(
+            items
+                .into_iter()
+                .map(|item| match mark(&item) {
+                    Some(ty) if !matches!(item, SorobanExpr::ValConvert { .. }) => {
+                        cov_mark::hit!(vector_element_marked);
+                        SorobanExpr::ValConvert {
+                            value: Box::new(item),
+                            target_type: ty,
+                        }
+                    }
+                    _ => item,
+                })
+                .collect(),
+        )
+    }
+    map_exprs_in_stmts(stmts, &|e| go(e, &mark))
 }
 
 /// An element read off a vector of `Val`s tested as a condition: its `bool`
@@ -2713,6 +3055,15 @@ pub fn hole_numeric_call_targets(
     // Each name bound to a number at least once, and to nothing but numbers
     // and holes.
     let mut numbers: HashMap<String, (bool, bool)> = HashMap::new();
+    // Vectors of numbers: an element of one is a number.
+    let of_numbers: HashSet<String> = crate::ir::stored_types::single_lets(&stmts)
+        .into_iter()
+        .filter(|(_, v)| {
+            matches!(v, SorobanExpr::CastAs { target_type: t, .. }
+                if matches!(t.as_str(), "Vec<u32>" | "Vec<u64>" | "Vec<u128>" | "Vec<i128>"))
+        })
+        .map(|(n, _)| n)
+        .collect();
     for_each_stmt(&stmts, &mut |s| {
         if let SorobanStmt::Let { name, value, .. }
         | SorobanStmt::Assign {
@@ -2721,7 +3072,15 @@ pub fn hole_numeric_call_targets(
         } = s
         {
             let number = match value {
-                SorobanExpr::MethodCall { method, args, .. } => method == "len" && args.is_empty(),
+                SorobanExpr::MethodCall {
+                    object,
+                    method,
+                    args,
+                } => {
+                    (method == "len" && args.is_empty())
+                        || (matches!(method.as_str(), "get_unchecked" | "get")
+                            && var_name_of(object).is_some_and(|n| of_numbers.contains(&n)))
+                }
                 SorobanExpr::FieldAccess { field, .. } => numeric_field(field),
                 SorobanExpr::I32Literal(_)
                 | SorobanExpr::I64Literal(_)
@@ -2733,6 +3092,43 @@ pub fn hole_numeric_call_targets(
             k.0 |= number;
             k.1 |= !number && !value.is_never_rooted();
         }
+    });
+    // A call's target that is given a number once and an address elsewhere:
+    // the number is another value's.
+    let mut targets: HashSet<String> = HashSet::new();
+    for_each_expr_in_stmts(&stmts, &mut |e| {
+        fn note(e: &SorobanExpr, out: &mut HashSet<String>) {
+            if let SorobanExpr::InvokeContract { address, .. } = e {
+                out.extend(var_name_of(address));
+            }
+            for_each_subexpr(e, &mut |c| note(c, out));
+        }
+        note(e, &mut targets);
+    });
+    targets.retain(|n| {
+        numbers
+            .get(n)
+            .is_some_and(|(number, other)| *number && *other)
+    });
+    let stmts = map_bodies(stmts, &|body| {
+        body.into_iter()
+            .map(|s| match s {
+                SorobanStmt::Assign {
+                    target,
+                    value: SorobanExpr::MethodCall { object, method, .. },
+                } if targets.contains(&target)
+                    && matches!(method.as_str(), "get_unchecked" | "get")
+                    && var_name_of(&object).is_some_and(|n| of_numbers.contains(&n)) =>
+                {
+                    cov_mark::hit!(number_given_to_a_call_target_holed);
+                    SorobanStmt::Assign {
+                        target,
+                        value: SorobanExpr::UnknownVal,
+                    }
+                }
+                s => s,
+            })
+            .collect()
     });
     numbers.retain(|_, (number, other)| *number && !*other);
     if numbers.is_empty() {
@@ -6970,6 +7366,20 @@ pub fn hole_field_reads_of_hole_keyed_gets(stmts: Vec<SorobanStmt>) -> Vec<Sorob
 /// evaluated first. Rust cannot type it (`!` falls back to `()`, E0277;
 /// issue #66: comet's `while todo!() >= 1`).
 pub fn hole_hole_literal_comparisons(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    // What renders as a hole: also a conversion of one, and a query on the
+    // value of a mutator (`m.set(k, v).len()`).
+    fn holed(e: &SorobanExpr) -> bool {
+        match e {
+            SorobanExpr::SretResult(v) | SorobanExpr::ValConvert { value: v, .. } => holed(v),
+            SorobanExpr::MethodCall { object, method, .. }
+                if !IN_PLACE_MUTATORS.contains(&method.as_str())
+                    && crate::codegen::functions::is_mutated_local_value(object) =>
+            {
+                true
+            }
+            e => e.is_never_rooted(),
+        }
+    }
     fn int_lit(e: &SorobanExpr) -> bool {
         matches!(
             e,
@@ -6989,7 +7399,7 @@ pub fn hole_hole_literal_comparisons(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt
             | SorobanExpr::Le(a, b)
             | SorobanExpr::Gt(a, b)
             | SorobanExpr::Ge(a, b)
-                if (a.is_never_rooted() && int_lit(&b)) || (int_lit(&a) && b.is_never_rooted()) =>
+                if (holed(&a) && int_lit(&b)) || (int_lit(&a) && holed(&b)) =>
             {
                 cov_mark::hit!(hole_literal_comparison_holed);
                 SorobanExpr::UnknownVal
@@ -7636,6 +8046,37 @@ pub fn type_bool_struct_fields(
                             | SorobanExpr::I128Literal(_)
                             | SorobanExpr::U128Literal(_)
                     );
+                    // A field of an integer enum: the value names its case
+                    // (issue #66: aqua's `pool_type: 3`).
+                    let case = spec
+                        .fields
+                        .iter()
+                        .find(|f| f.name.to_utf8_string().ok().as_deref() == Some(name.as_str()))
+                        .and_then(|f| match &f.type_ {
+                            ScSpecTypeDef::Udt(u) => u.name.to_utf8_string().ok(),
+                            _ => None,
+                        })
+                        .and_then(|ty| {
+                            let v = match &value {
+                                SorobanExpr::I32Literal(v) => u32::try_from(*v).ok()?,
+                                SorobanExpr::U32Literal(v) => *v,
+                                _ => return None,
+                            };
+                            let case = registry
+                                .get_enum(&ty)?
+                                .cases
+                                .iter()
+                                .find(|c| c.value == v)?;
+                            Some(SorobanExpr::EnumConstruct {
+                                type_name: ty,
+                                variant: case.name.to_utf8_string().ok()?,
+                                fields: Vec::new(),
+                            })
+                        });
+                    if let Some(case) = case {
+                        cov_mark::hit!(enum_struct_field_named);
+                        return (name, case);
+                    }
                     if object && integer {
                         cov_mark::hit!(integer_in_an_object_field_holed);
                         return (name, SorobanExpr::UnknownVal);
@@ -8957,6 +9398,41 @@ const IN_PLACE_MUTATORS: &[&str] = &[
     "append",
     "insert",
 ];
+
+/// A binding a statement changes in place (`m.remove(k);`) is `let mut`
+/// (E0596, issue #66: aqua's `remove_pool`).
+pub fn mutated_bindings_are_mut(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    let mut changed: HashSet<String> = HashSet::new();
+    for_each_stmt(&stmts, &mut |s| {
+        if let SorobanStmt::Expr(e) = s
+            && is_in_place_mutation(e)
+        {
+            changed.extend(receiver_name(e));
+        }
+    });
+    if changed.is_empty() {
+        return stmts;
+    }
+    map_bodies(stmts, &|body| {
+        body.into_iter()
+            .map(|s| match s {
+                SorobanStmt::Let {
+                    name,
+                    mutable: false,
+                    value,
+                } if changed.contains(&name) => {
+                    cov_mark::hit!(mutated_binding_made_mut);
+                    SorobanStmt::Let {
+                        name,
+                        mutable: true,
+                        value,
+                    }
+                }
+                s => s,
+            })
+            .collect()
+    })
+}
 
 fn is_in_place_mutation(e: &SorobanExpr) -> bool {
     matches!(

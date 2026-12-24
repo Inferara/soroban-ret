@@ -521,6 +521,14 @@ fn generate_expr_base(expr: &SorobanExpr) -> TokenStream {
             let args = generate_expr(args);
             quote! { #addr.require_auth_for_args(#args.into_val(&env)) }
         }
+        // A list of nothing but holes panics at its first one, before the
+        // call; typed `Vec<Val>` it would be no list of entries (E0308).
+        SorobanExpr::AuthorizeAsCurrContract(args)
+            if matches!(args.as_ref(), SorobanExpr::VecConstruct(items)
+                if !items.is_empty() && items.iter().all(is_never_rooted)) =>
+        {
+            quote! { env.authorize_as_current_contract(todo!("unknown value")) }
+        }
         SorobanExpr::AuthorizeAsCurrContract(args) => {
             let args = generate_expr(args);
             quote! { env.authorize_as_current_contract(#args) }
@@ -1327,6 +1335,9 @@ fn is_never_typed(e: &SorobanExpr) -> bool {
 fn scalar_class(e: &SorobanExpr) -> Option<&'static str> {
     use SorobanExpr as E;
     match e {
+        // A binding known to hold a vector (`correctness::mark_vector_elements`).
+        E::ValConvert { target_type, .. } if target_type.starts_with("Vec<") => Some("vec"),
+        E::ValConvert { target_type, .. } if target_type == "Val" => Some("val"),
         // Renders as the value itself.
         E::ValConvert { value, .. } => scalar_class(value),
         E::U32Literal(_) => Some("u32"),
@@ -1978,7 +1989,7 @@ fn try_combine_let_if(
 
 /// `local.set(..)`, `local.push_back(..).push_back(..)`, ...: the host's
 /// modified copy of a local collection.
-fn is_mutated_local_value(expr: &SorobanExpr) -> bool {
+pub(crate) fn is_mutated_local_value(expr: &SorobanExpr) -> bool {
     let mut e = expr;
     let mut links = 0;
     while is_collection_mutator(e) {
