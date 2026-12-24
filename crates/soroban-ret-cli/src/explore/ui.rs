@@ -3,6 +3,7 @@
 //! color alone.
 
 use super::app::{App, Focus, Pane, Popup, State};
+use super::chat_ui;
 use super::rust_doc::{RustDoc, TokenKind};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -33,11 +34,11 @@ pub const HELP: &str = " The decompiled Rust and the contract's bytecode are sho
 
  UNDERSTANDING THE CODE
    K               explain the Soroban host function called on this line
-   a               ask Claude Code or Codex about this function
+   a               ask Claude Code or Codex, in a chat beside the code
    p               search published audit findings on the Security Portal
 
  CHANGING THE VIEW
-   1, 2, 3         hide or show the functions, the Rust, the bytecode
+   1, 2, 3, 4      hide or show the functions, Rust, bytecode, chat
    w               wrap long lines, or cut them off at the edge
    Left, Right     scroll sideways when lines are cut off (or h, l)
 
@@ -46,7 +47,9 @@ pub const HELP: &str = " The decompiled Rust and the contract's bytecode are sho
    :42             go to line 42
    :w FILE         save the Rust to a file
    :doc NAME       explain a host function by its name
-   :claude ...     ask Claude Code your own question (or :codex ...)
+   :claude ...     ask Claude Code (or :codex ...)
+   :new            start a new conversation
+   :full           go on with it in the agent's full interface
    :q              quit ( :wq saves the Rust first)
 
  WHAT THE MARKS MEAN
@@ -65,6 +68,19 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     .areas(frame.area());
 
     draw_title(frame, app, title);
+
+    let (body, chat) = if !app.chat.shown {
+        (body, Rect::default())
+    } else if body.width >= 100 {
+        let width = (body.width * 2 / 5).min(90);
+        let [body, chat] =
+            Layout::horizontal([Constraint::Fill(1), Constraint::Length(width)]).areas(body);
+        (body, chat)
+    } else {
+        let halves = [Constraint::Fill(1), Constraint::Fill(1)];
+        let [body, chat] = Layout::vertical(halves).areas(body);
+        (body, chat)
+    };
 
     // Border, mark and padding take 6 columns.
     let longest = app.items.iter().map(|i| i.name.chars().count()).max();
@@ -93,19 +109,24 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Layout::vertical(halves).areas(code)
     };
 
-    app.functions.area = frame_pane(frame, list, "1 Functions", app.focus == Focus::Functions);
+    let focused = |pane: Focus| app.focus == pane && !app.chat.focused;
+    app.functions.area = frame_pane(frame, list, "1 Functions", focused(Focus::Functions));
     let title = |name: &str, pane: &Pane| match pane.left {
         0 => name.to_string(),
         _ => format!("{name} (h scrolls back)"),
     };
     let (rust_title, wat_title) = (title("2 Rust", &app.rust), title("3 Bytecode", &app.wat));
-    app.rust.area = frame_pane(frame, rust, &rust_title, app.focus == Focus::Rust);
-    app.wat.area = frame_pane(frame, wat, &wat_title, app.focus == Focus::Wat);
+    app.rust.area = frame_pane(frame, rust, &rust_title, focused(Focus::Rust));
+    app.wat.area = frame_pane(frame, wat, &wat_title, focused(Focus::Wat));
     app.functions.keep_cursor_visible();
 
     draw_functions(frame, app);
     draw_code(frame, app, Focus::Rust);
     draw_code(frame, app, Focus::Wat);
+
+    let area = frame_pane(frame, chat, "4 Chat", app.chat.focused);
+    let subject = app.subject();
+    chat_ui::draw(frame, &mut app.chat, area, &subject);
 
     let text = if app.search.typing {
         format!("/{}█", app.search.query)
@@ -130,13 +151,32 @@ fn key_hints(app: &App, width: u16) -> Line<'static> {
         hints.extend([("Enter", "find"), ("Esc", "cancel")]);
     } else if let Some(line) = &app.prompt.line {
         hints.extend([("Tab", "complete"), ("Enter", "run"), ("Esc", "cancel")]);
-        note = if line.starts_with("ask ") {
-            "Leave the question empty for a general explanation".into()
-        } else if line.starts_with("portal ") {
+        note = if line.starts_with("portal ") {
             "Words to look for in audit findings".into()
         } else {
             app.candidates(line).join("  ")
         };
+    } else if app.chat.focused {
+        if app.chat.running.is_some() {
+            hints.extend([("Esc", "stop the answer")]);
+        } else if app.chat.input.text.is_empty() {
+            hints.extend([
+                ("Enter", "ask"),
+                ("Esc", "back to the code"),
+                (":", "commands"),
+            ]);
+        } else {
+            hints.extend([
+                ("Enter", "ask"),
+                ("Esc", "clear"),
+                ("Alt+Enter", "new line"),
+            ]);
+        }
+        hints.extend([
+            ("Tab", "next pane"),
+            ("Up", "scroll"),
+            ("PgUp", "scroll a page"),
+        ]);
     } else if !app.search.query.is_empty() {
         hints.extend([
             ("n", "next result"),
@@ -160,7 +200,7 @@ fn key_hints(app: &App, width: u16) -> Line<'static> {
         hints.extend([
             ("p", "search audit findings"),
             ("w", "wrap lines"),
-            ("1 2 3", "hide or show panes"),
+            ("1 2 3 4", "hide or show panes"),
         ]);
         last.extend([("?", "help"), (":q", "quit")]);
     }

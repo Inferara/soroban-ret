@@ -1,6 +1,7 @@
 //! What the explorer shows and how input changes it. Drawing is in `ui`.
 
-use super::agent::{self, Agent};
+use super::agent::{self, Agent, Running, Turn};
+use super::chat::{Action, Chat};
 use super::command::{self, Command};
 use super::link::{Links, Target};
 use super::rust_doc::RustDoc;
@@ -26,6 +27,30 @@ pub struct Decompiled {
     pub interfaces: Vec<String>,
 }
 
+/// The same in a file, for the tools of an agent that reads the contract too.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Known {
+    /// SHA-256 of the contract's code, in hexadecimal.
+    pub hash: String,
+    pub rust: String,
+    pub recovery: Option<RecoveryReport>,
+    pub sdk_version: Option<String>,
+    pub interfaces: Vec<String>,
+}
+
+impl Known {
+    pub fn into_decompiled(self, wat: &WatDoc) -> Decompiled {
+        let rust = RustDoc::new(self.rust);
+        Decompiled {
+            links: Links::new(&rust, wat),
+            rust,
+            recovery: self.recovery,
+            sdk_version: self.sdk_version,
+            interfaces: self.interfaces,
+        }
+    }
+}
+
 pub enum Update {
     /// Types and signatures, ready long before the bodies of a large contract.
     Signatures(RustDoc),
@@ -35,6 +60,11 @@ pub enum Update {
         /// Which `PortalRequest` this answers.
         number: usize,
         answer: Result<PortalAnswer, String>,
+    },
+    /// What an agent does about the question with this number.
+    Chat {
+        turn: usize,
+        event: agent::Event,
     },
 }
 
@@ -143,11 +173,11 @@ pub struct Popup {
     pub selected: usize,
 }
 
-/// An agent to run in this terminal, once drawing is out of its way.
-pub struct AgentRequest {
-    /// `None` for whichever is installed.
-    pub agent: Option<Agent>,
-    pub prompt: String,
+/// A question to put to an agent in the background.
+pub struct ChatRequest {
+    pub number: usize,
+    pub turn: Turn,
+    pub running: Running,
 }
 
 /// The `:` command line.
@@ -188,9 +218,16 @@ pub struct App {
     pub saved: Option<String>,
     /// How an agent's tools name this contract.
     pub reference: String,
-    /// The agent used last in this session.
-    pub agent: Option<Agent>,
-    pub agent_request: Option<AgentRequest>,
+    /// Names the contract's code.
+    pub hash: String,
+    /// What was decompiled, until it is written down for an agent.
+    pub known: Option<Known>,
+    pub chat: Chat,
+    pub agent_setup: agent::Setup,
+    pub chat_request: Option<ChatRequest>,
+    /// A conversation to go on with in the agent's own interface, once drawing
+    /// is out of its way.
+    pub full_request: Option<(Agent, String)>,
     pub portal_request: Option<PortalRequest>,
     /// Number of the lookup being waited for. A late answer to another one, or
     /// to one the user gave up on, is dropped.
@@ -243,8 +280,12 @@ impl App {
             rust_file,
             saved: None,
             reference: String::new(),
-            agent: None,
-            agent_request: None,
+            hash: String::new(),
+            known: None,
+            chat: Chat::default(),
+            agent_setup: agent::Setup::default(),
+            chat_request: None,
+            full_request: None,
             portal_request: None,
             waiting: None,
             lookups: 0,
@@ -261,7 +302,7 @@ impl App {
 
     /// Whether something in the background will change the screen.
     pub fn is_waiting(&self) -> bool {
-        self.is_loading() || self.waiting.is_some()
+        self.is_loading() || self.waiting.is_some() || self.chat.running.is_some()
     }
 
     fn position(&self) -> Position {
@@ -327,6 +368,7 @@ impl App {
                 }
                 return;
             }
+            Update::Chat { turn, event } => return self.chat.update(turn, event),
             update => update,
         };
         let resuming = self.resuming.take();
@@ -340,6 +382,13 @@ impl App {
         match update {
             Update::Signatures(rust) => self.rust_doc = rust,
             Update::Done(done) => {
+                self.known = Some(Known {
+                    hash: self.hash.clone(),
+                    rust: done.rust.text.clone(),
+                    recovery: done.recovery.clone(),
+                    sdk_version: done.sdk_version.clone(),
+                    interfaces: done.interfaces.clone(),
+                });
                 self.rust_doc = done.rust;
                 self.links = done.links;
                 if let Some(recovery) = done.recovery {
@@ -363,7 +412,7 @@ impl App {
                 self.state = State::Ready;
             }
             Update::Failed(error) => self.state = State::Failed(error),
-            Update::Portal { .. } => {}
+            Update::Portal { .. } | Update::Chat { .. } => {}
         }
         match reading.filter(|_| self.focus == Focus::Rust) {
             Some((name, offset)) => {
@@ -470,6 +519,10 @@ impl App {
         if key.code == KeyCode::Esc && self.waiting.take().is_some() {
             return;
         }
+        let elsewhere = self.search.typing || self.prompt.line.is_some() || self.popup.is_some();
+        if self.chat.focused && !elsewhere {
+            return self.chat_key(key);
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
                 KeyCode::Char('c') if self.search.typing => self.search = Search::default(),
@@ -502,8 +555,10 @@ impl App {
             KeyCode::Char('K') => self.explain(None),
             // Not sent at once: a stray key must not start a conversation.
             KeyCode::Char('p') => self.open_prompt("portal "),
-            KeyCode::Char('a') => self.open_prompt("ask "),
+            KeyCode::Char('a') => self.open_chat(),
+            KeyCode::Tab if self.chat.shown && self.is_last_pane() => self.open_chat(),
             KeyCode::Tab => self.cycle_focus(1),
+            KeyCode::BackTab if self.chat.shown && self.is_first_pane() => self.open_chat(),
             KeyCode::BackTab => self.cycle_focus(2),
             KeyCode::Down | KeyCode::Char('j') => self.move_cursor(|p| p.cursor + 1),
             KeyCode::Up | KeyCode::Char('k') => self.move_cursor(|p| p.cursor.saturating_sub(1)),
@@ -518,6 +573,8 @@ impl App {
             KeyCode::Char('1') => self.toggle(Focus::Functions),
             KeyCode::Char('2') => self.toggle(Focus::Rust),
             KeyCode::Char('3') => self.toggle(Focus::Wat),
+            KeyCode::Char('4') if self.chat.shown => self.close_chat(),
+            KeyCode::Char('4') => self.open_chat(),
             KeyCode::Esc => self.search = Search::default(),
             KeyCode::Enter => self.jump(),
             KeyCode::Char('m') => self.next_candidate(),
@@ -539,6 +596,59 @@ impl App {
         self.shown[pane as usize]
     }
 
+    fn is_first_pane(&self) -> bool {
+        ORDER.iter().find(|p| self.is_shown(**p)) == Some(&self.focus)
+    }
+
+    fn is_last_pane(&self) -> bool {
+        ORDER.iter().rfind(|p| self.is_shown(**p)) == Some(&self.focus)
+    }
+
+    fn open_chat(&mut self) {
+        self.chat.shown = true;
+        self.chat.focused = true;
+    }
+
+    /// Hide the conversation. An answer goes on in the background.
+    fn close_chat(&mut self) {
+        self.chat.shown = false;
+        self.chat.focused = false;
+    }
+
+    fn chat_key(&mut self, key: KeyEvent) {
+        match self.chat.key(key) {
+            Action::Send(question) => self.ask(None, &question),
+            Action::Leave => self.chat.focused = false,
+            // On from the last pane to the first, or back from the first to
+            // the last: the chat stands between them.
+            Action::Next => {
+                self.chat.focused = false;
+                self.focus = Focus::Wat;
+                self.cycle_focus(1);
+            }
+            Action::Previous => {
+                self.chat.focused = false;
+                self.focus = Focus::Functions;
+                self.cycle_focus(2);
+            }
+            Action::Command => self.open_prompt(""),
+            Action::Nothing => {}
+        }
+    }
+
+    /// Text pasted into the terminal, which can have several lines.
+    pub fn paste(&mut self, text: &str) {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        let line = text.lines().next().unwrap_or_default();
+        if self.search.typing {
+            self.search.query += line;
+        } else if let Some(typed) = &mut self.prompt.line {
+            *typed += line;
+        } else if self.chat.focused {
+            self.chat.input.insert(&text);
+        }
+    }
+
     /// Focus the next shown pane, `by` steps on in screen order.
     fn cycle_focus(&mut self, by: usize) {
         for _ in 0..ORDER.len() {
@@ -553,6 +663,7 @@ impl App {
     fn go_to(&mut self, pane: Focus) {
         self.shown[pane as usize] = true;
         self.focus = pane;
+        self.chat.focused = false;
     }
 
     fn toggle(&mut self, pane: Focus) {
@@ -702,7 +813,23 @@ impl App {
             Command::Help => self.show_help(),
             Command::Portal(query) => self.look_up(PortalQuestion::Search(query)),
             Command::Doc(name) => self.explain(name.as_deref()),
-            Command::Ask { agent, question } => self.ask(agent, &question),
+            Command::Ask { agent, question } => {
+                self.open_chat();
+                self.ask(agent, &question);
+            }
+            Command::New => {
+                self.chat.clear();
+                self.open_chat();
+            }
+            Command::Full => match (self.chat.said.agent, &self.chat.said.session) {
+                _ if self.chat.running.is_some() => {
+                    self.message = Some("Wait for the answer, or press Esc in the chat".into());
+                }
+                (Some(agent), Some(session)) => {
+                    self.full_request = Some((agent, session.clone()));
+                }
+                _ => self.message = Some("Ask something first: press a".into()),
+            },
             Command::Line(line) => {
                 let (_, len) = self.pane();
                 let line = line.saturating_sub(1).min(len.saturating_sub(1));
@@ -733,6 +860,7 @@ impl App {
             }
             Command::Only(pane) => {
                 self.shown = [false; 3];
+                self.chat.shown = false;
                 self.go_to(pane);
             }
             Command::ClearSearch => self.search = Search::default(),
@@ -880,36 +1008,92 @@ impl App {
         self.show_popup("Host function", found.join("\n\n"));
     }
 
-    /// Ask for an agent to be run on what is being read.
-    fn ask(&mut self, agent: Option<Agent>, question: &str) {
-        let place = match self.focus {
+    /// The function being read, by name, or by index in the bytecode.
+    pub fn subject(&self) -> String {
+        match self.focus {
             Focus::Wat => match self.wat_doc.function_at(self.wat.cursor) {
-                Some(f) => format!(
-                    "bytecode line {}, in the function with index {}",
-                    self.wat.cursor + 1,
-                    f.index
-                ),
-                None => format!("bytecode line {}", self.wat.cursor + 1),
+                Some(f) => format!("bytecode function {}", f.index),
+                None => "this contract".into(),
             },
             Focus::Rust if self.rust_doc.function_at(self.rust.cursor).is_none() => {
-                format!("Rust line {}, outside any function", self.rust.cursor + 1)
+                "this contract".into()
             }
             _ => match self.items.get(self.functions.cursor) {
-                Some(item) if self.focus == Focus::Rust && !self.is_loading() => {
-                    format!(
-                        "Rust line {}, in the function `{}`",
-                        self.rust.cursor + 1,
-                        item.name
-                    )
-                }
-                Some(item) => format!("the function `{}`", item.name),
-                None => "its start".into(),
+                Some(item) => format!("`{}`", item.name),
+                None => "this contract".into(),
             },
+        }
+    }
+
+    /// Where the user is, in words for an agent.
+    fn whereabouts(&self) -> String {
+        let subject = self.subject();
+        match self.focus {
+            Focus::Functions => format!("at {subject} in the list of functions"),
+            Focus::Rust if self.is_loading() => format!("at {subject}"),
+            Focus::Rust => format!("at Rust line {}, in {subject}", self.rust.cursor + 1),
+            Focus::Wat => format!("at bytecode line {}, in {subject}", self.wat.cursor + 1),
+        }
+    }
+
+    /// Put a question about what is being read to an agent.
+    fn ask(&mut self, agent: Option<Agent>, question: &str) {
+        if self.chat.running.is_some() {
+            self.message = Some("Still answering: press Esc in the chat to stop it".into());
+            return;
+        }
+        // Another agent does not know what was said to this one.
+        if agent.is_some() && agent != self.chat.said.agent {
+            self.chat.said.session = None;
+        }
+        let agent = agent.or(self.chat.said.agent);
+        let session = self.chat.said.session.clone();
+        if session.is_none() {
+            self.chat.given = None;
+        }
+
+        let question = match question.trim() {
+            "" => format!("Explain {}", self.subject()),
+            question => question.to_string(),
         };
-        self.agent_request = Some(AgentRequest {
-            agent: agent.or(self.agent),
-            prompt: agent::prompt(&self.reference, &place, question),
+        let mut prompt = String::new();
+        if session.is_none() {
+            prompt += &agent::introduction(&self.reference);
+        }
+        prompt += &format!("I am {}.\n", self.whereabouts());
+        if let Some((name, code)) = self.function_code() {
+            if self.chat.given.as_ref() != Some(&name) {
+                prompt += &format!("Its decompiled Rust, with line numbers:\n```\n{code}```\n");
+            }
+            self.chat.given = Some(name);
+        }
+        prompt += &format!("\n{question}");
+
+        let (number, running) = self.chat.begin(question);
+        self.chat_request = Some(ChatRequest {
+            number,
+            turn: Turn {
+                agent,
+                session,
+                prompt,
+                setup: self.agent_setup.clone(),
+            },
+            running,
         });
+    }
+
+    /// The function being read, unless it is too long to pass on whole.
+    fn function_code(&self) -> Option<(String, String)> {
+        const MAX_LINES: usize = 200;
+        if self.is_loading() || self.focus == Focus::Wat {
+            return None;
+        }
+        let f = self.rust_doc.function_at(self.rust.cursor)?;
+        let lines = f.lines.clone();
+        (lines.len() <= MAX_LINES).then(|| {
+            let numbered = lines.map(|n| format!("{} {}\n", n + 1, self.rust_doc.line(n)));
+            (f.name.clone(), numbered.collect())
+        })
     }
 
     /// Save the decompiled Rust. A file this session did not write is only
@@ -985,6 +1169,15 @@ impl App {
 
     pub fn mouse(&mut self, mouse: MouseEvent) {
         let at = (mouse.column, mouse.row).into();
+        if self.chat.area.contains(at) {
+            match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => self.open_chat(),
+                MouseEventKind::ScrollDown => self.chat.scroll_by(-3),
+                MouseEventKind::ScrollUp => self.chat.scroll_by(3),
+                _ => {}
+            }
+            return;
+        }
         let focus = if self.functions.area.contains(at) {
             Focus::Functions
         } else if self.rust.area.contains(at) {
@@ -1003,6 +1196,7 @@ impl App {
         self.message = None;
         self.popup = None;
         self.focus = focus;
+        self.chat.focused = false;
         if step == 0 {
             self.move_cursor(|p| {
                 let row = usize::from(mouse.row - p.area.y);
@@ -1281,17 +1475,69 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_is_told_the_contract_the_place_and_the_question() {
+    fn a_conversation_goes_on_beside_the_code() {
+        use agent::Event;
         let (mut app, mut terminal) = explore("test_auth");
         app.reference = "contract \"/x.wasm\"".into();
-        press(&mut app, &mut terminal, "ja\n");
-        let request = app.agent_request.take().unwrap();
-        assert_eq!(request.agent, None);
-        assert!(request.prompt.contains("/x.wasm") && request.prompt.contains("`fn2`"));
-        press(&mut app, &mut terminal, ":codex is it safe?\n");
-        let request = app.agent_request.take().unwrap();
-        assert_eq!(request.agent, Some(Agent::Codex));
-        assert!(request.prompt.ends_with("is it safe?"));
+        let screen = press(&mut app, &mut terminal, "ja");
+        assert!(
+            screen.contains("4 Chat") && screen.contains("explain `fn2`"),
+            "{screen}"
+        );
+        press(&mut app, &mut terminal, "\n");
+        let request = app.chat_request.take().unwrap();
+        let prompt = &request.turn.prompt;
+        assert_eq!(request.turn.agent, None);
+        assert!(
+            prompt.contains("/x.wasm") && prompt.contains("pub fn fn2"),
+            "{prompt}"
+        );
+        assert!(prompt.ends_with("Explain `fn2`"), "{prompt}");
+        for event in [
+            Event::Started(Agent::Codex),
+            Event::Session("s".into()),
+            Event::Text("It checks **auth**.".into()),
+        ] {
+            app.update(Update::Chat {
+                turn: request.number,
+                event,
+            });
+        }
+        // Not sent while there is no answer, and not lost.
+        let screen = press(&mut app, &mut terminal, "q?\n");
+        assert!(screen.contains("It checks auth."), "{screen}");
+        assert!(
+            app.chat_request.is_none() && screen.contains("> q?"),
+            "{screen}"
+        );
+        app.update(Update::Chat {
+            turn: request.number,
+            event: Event::Done,
+        });
+
+        // The code is given once, and the conversation is kept.
+        press(&mut app, &mut terminal, "\n");
+        let turn = app.chat_request.take().unwrap().turn;
+        assert_eq!(
+            (turn.agent, turn.session.as_deref()),
+            (Some(Agent::Codex), Some("s"))
+        );
+        assert!(!turn.prompt.contains("pub fn") && turn.prompt.ends_with("q?"));
+        app.chat.running = None;
+        // Another agent starts from nothing.
+        press(&mut app, &mut terminal, ":claude is it safe?\n");
+        let turn = app.chat_request.take().unwrap().turn;
+        assert_eq!((turn.agent, turn.session), (Some(Agent::Claude), None));
+        assert!(turn.prompt.contains("/x.wasm"));
+        app.chat.running = None;
+
+        // Tab goes past the chat, and Esc leaves it for the code.
+        press(&mut app, &mut terminal, "\t");
+        assert!(!app.chat.focused && app.focus == Focus::Functions);
+        press(&mut app, &mut terminal, "\t\t\t");
+        assert!(app.chat.focused);
+        press(&mut app, &mut terminal, "\x1b4");
+        assert!(!app.chat.shown && app.focus == Focus::Wat);
     }
 
     #[test]

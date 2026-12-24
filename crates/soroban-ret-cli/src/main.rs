@@ -71,7 +71,11 @@ enum Command {
         input: InputArgs,
     },
     /// Serve contracts to a coding agent over the Model Context Protocol (stdio)
-    Mcp,
+    Mcp {
+        /// A contract that the explorer has decompiled already
+        #[arg(long, hide = true)]
+        known: Option<PathBuf>,
+    },
     /// Save your Stellar Security Portal API key, asked for or read from stdin
     PortalKey,
 }
@@ -165,7 +169,7 @@ fn main() {
     let done = match &cli.command {
         Some(Command::Tui { input }) => Some(input.load().and_then(explore::run)),
         Some(Command::PortalKey) => Some(config::save_portal_key()),
-        Some(Command::Mcp) => Some(mcp::run()),
+        Some(Command::Mcp { known }) => Some(mcp::run(known.as_deref())),
         None => None,
     };
     if let Some(result) = done {

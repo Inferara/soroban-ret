@@ -4,6 +4,7 @@
 
 use super::app::Focus;
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Contracts whose place is remembered, the latest first.
@@ -14,6 +15,8 @@ pub struct View {
     pub wrap: bool,
     /// In the order of `Focus`.
     pub shown: [bool; 3],
+    #[serde(default)]
+    pub chat: bool,
     places: Vec<(String, Place)>,
 }
 
@@ -44,14 +47,33 @@ impl Default for View {
         View {
             wrap: true,
             shown: [true; 3],
+            chat: false,
             places: Vec::new(),
         }
     }
 }
 
-pub fn file() -> Option<PathBuf> {
+/// Where all of this is kept.
+pub fn folder() -> Option<PathBuf> {
     let folder = dirs::state_dir().or_else(dirs::data_local_dir)?;
-    Some(folder.join("soroban-ret").join("view.json"))
+    Some(folder.join("soroban-ret"))
+}
+
+/// Replace a file that only this user can read. It is renamed into place, so
+/// that two explorers closing at once cannot leave a mix of both.
+pub fn save(file: &Path, content: &impl Serialize) -> std::io::Result<()> {
+    if let Some(folder) = file.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    let new = file.with_extension(format!("{}.new", std::process::id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+        .open(&new)?
+        .write_all(&serde_json::to_vec(content)?)?;
+    std::fs::rename(&new, file)
 }
 
 impl View {
@@ -76,17 +98,6 @@ impl View {
         self.places.retain(|(c, _)| *c != contract);
         self.places.insert(0, (contract, place));
         self.places.truncate(MAX_PLACES);
-    }
-
-    pub fn save(&self, file: &Path) -> std::io::Result<()> {
-        if let Some(folder) = file.parent() {
-            std::fs::create_dir_all(folder)?;
-        }
-        // Renamed into place, so that two explorers closing at once cannot
-        // leave a mix of both.
-        let new = file.with_extension(format!("{}.new", std::process::id()));
-        std::fs::write(&new, serde_json::to_vec(self)?)?;
-        std::fs::rename(&new, file)
     }
 }
 
@@ -119,8 +130,8 @@ mod tests {
         for contract in 0..=MAX_PLACES {
             view.set_place(contract.to_string(), place.clone());
         }
-        view.save(&file).unwrap();
-        view.save(&file).unwrap();
+        save(&file, &view).unwrap();
+        save(&file, &view).unwrap();
         let loaded = View::load(&file);
         assert_eq!(loaded, view);
         assert_eq!(loaded.place("200"), Some(&place));

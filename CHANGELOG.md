@@ -26,8 +26,8 @@ was matched to, and the holes.
 
 ### Added — research and AI in the explorer
 
-`K` explains the host function on the current line, `a` opens Claude Code or
-Codex on the selected function with the MCP server attached, and `p` searches
+`K` explains the host function on the current line, `a` opens a chat with Claude
+Code or Codex beside the code, with the MCP server attached, and `p` searches
 audit findings on the Stellar Security Portal, with an API key saved by
 `soroban-ret portal-key`. The MCP server gains `explain_host_function`.
 

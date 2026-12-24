@@ -3,6 +3,8 @@
 
 mod agent;
 mod app;
+mod chat;
+mod chat_ui;
 mod command;
 pub mod link;
 pub mod rust_doc;
@@ -13,11 +15,13 @@ pub mod wat_doc;
 use crate::config::portal_key;
 use crate::input::{Contract, file_reference};
 use crate::portal::{self, Portal};
-use app::{App, PortalAnswer, PortalQuestion, PortalRequest};
-pub use app::{Decompiled, Update};
+use agent::Agent;
+use app::{App, ChatRequest, PortalAnswer, PortalQuestion, PortalRequest};
+pub use app::{Decompiled, Known, Update};
 use link::Links;
 use ratatui::crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyEventKind,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{EnterAlternateScreen, enable_raw_mode};
@@ -39,13 +43,21 @@ pub fn run(contract: Contract) -> Result<(), String> {
     let hash: String = (Sha256::digest(&contract.wasm).iter())
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    let view_file = view::file();
-    if let Some(file) = &view_file {
-        let view = View::load(file);
-        (app.wrap, app.shown) = (view.wrap, view.shown);
+    let folder = view::folder().unwrap_or_else(|| std::env::temp_dir().join("soroban-ret"));
+    let view_file = folder.join("view.json");
+    // Conversations with agents run in this folder, and are kept in it.
+    let chats = folder.join("chats");
+    let chat_file = chats.join(format!("{hash}.json"));
+    app.hash = hash.clone();
+    app.agent_setup.folder = chats;
+    {
+        let view = View::load(&view_file);
+        (app.wrap, app.shown, app.chat.shown) = (view.wrap, view.shown, view.chat);
         if let Some(place) = view.place(&hash) {
             app.resume(place.clone());
         }
+        let said = std::fs::read(&chat_file).unwrap_or_default();
+        app.chat.said = serde_json::from_slice(&said).unwrap_or_default();
     }
     app.reference = match contract.reference {
         Some(reference) => reference,
@@ -59,11 +71,11 @@ pub fn run(contract: Contract) -> Result<(), String> {
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         if std::thread::current().id() == main {
-            let _ = execute!(stdout(), DisableMouseCapture);
+            let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
             hook(info);
         }
     }));
-    let _ = execute!(stdout(), EnableMouseCapture);
+    let _ = execute!(stdout(), EnableMouseCapture, EnableBracketedPaste);
 
     let (send, updates) = channel();
     let lookups = send.clone();
@@ -72,20 +84,23 @@ pub fn run(contract: Contract) -> Result<(), String> {
     })
     .and_then(|()| event_loop(&mut terminal, &mut app, &updates, &lookups));
 
-    let _ = execute!(stdout(), DisableMouseCapture);
+    let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
     ratatui::restore();
+    app.chat.end();
     if let Some(path) = &app.saved {
         println!("Saved the Rust to {path}");
     }
     result?;
-    if let Some(file) = view_file {
-        // Read again: another explorer may have closed since.
-        let mut view = View::load(&file);
-        (view.wrap, view.shown) = (app.wrap, app.shown);
-        view.set_place(hash, app.place());
-        if let Err(error) = view.save(&file) {
-            eprintln!("Could not save the view to {}: {error}", file.display());
-        }
+    // Read again: another explorer may have closed since.
+    let mut view = View::load(&view_file);
+    (view.wrap, view.shown, view.chat) = (app.wrap, app.shown, app.chat.shown);
+    view.set_place(hash, app.place());
+    let mut saved = view::save(&view_file, &view);
+    if chat_file.exists() || !app.chat.said.entries.is_empty() {
+        saved = saved.and(view::save(&chat_file, &app.chat.said));
+    }
+    if let Err(error) = saved {
+        eprintln!("Could not save the view in {}: {error}", folder.display());
     }
     Ok(())
 }
@@ -124,23 +139,44 @@ fn look_up(request: PortalRequest, updates: Sender<Update>) {
     });
 }
 
+/// Put a question to an agent without holding up the screen.
+fn converse(app: &mut App, mut request: ChatRequest, updates: Sender<Update>) {
+    if let Some(known) = app.known.take() {
+        let file = app.agent_setup.folder.join("known").join(&app.hash);
+        // Without it, the agent's tools decompile the contract themselves.
+        app.agent_setup.known = view::save(&file, &known).ok().map(|()| file);
+        request.turn.setup = app.agent_setup.clone();
+    }
+    std::thread::spawn(move || {
+        agent::converse(&request.turn, &request.running, |event| {
+            let _ = updates.send(Update::Chat {
+                turn: request.number,
+                event,
+            });
+        });
+    });
+}
+
 /// Give the terminal to an agent, and take it back when the user leaves it.
 fn run_agent(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut App,
-    request: app::AgentRequest,
+    (agent, session): (Agent, String),
 ) -> Result<(), String> {
-    let _ = execute!(stdout(), DisableMouseCapture);
+    let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
     ratatui::restore();
-    let result = agent::run(request.agent, &request.prompt);
+    let result = agent::open(agent, &session, &app.agent_setup);
     enable_raw_mode().map_err(|e| e.to_string())?;
-    execute!(stdout(), EnterAlternateScreen, EnableMouseCapture).map_err(|e| e.to_string())?;
+    execute!(
+        stdout(),
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )
+    .map_err(|e| e.to_string())?;
     terminal.clear().map_err(|e| e.to_string())?;
     app.message = Some(match result {
-        Ok(agent) => {
-            app.agent = Some(agent);
-            format!("Back from {}", agent.name())
-        }
+        Ok(()) => format!("Back from {}", agent.name()),
         Err(error) => error,
     });
     Ok(())
@@ -193,11 +229,14 @@ fn event_loop(
         while let Ok(update) = updates.try_recv() {
             app.update(update);
         }
-        if let Some(request) = app.agent_request.take() {
+        if let Some(request) = app.full_request.take() {
             run_agent(terminal, app, request)?;
         }
         if let Some(request) = app.portal_request.take() {
             look_up(request, lookups.clone());
+        }
+        if let Some(request) = app.chat_request.take() {
+            converse(app, request, lookups.clone());
         }
         terminal
             .draw(|frame| ui::draw(frame, app))
@@ -213,10 +252,12 @@ fn event_loop(
             match event::read().map_err(|e| e.to_string())? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => app.key(key),
                 Event::Mouse(mouse) => app.mouse(mouse),
+                Event::Paste(text) => app.paste(&text),
                 _ => {}
             }
             if app.quit
-                || app.agent_request.is_some()
+                || app.full_request.is_some()
+                || app.chat_request.is_some()
                 || app.portal_request.is_some()
                 || !event::poll(Duration::ZERO).map_err(|e| e.to_string())?
             {

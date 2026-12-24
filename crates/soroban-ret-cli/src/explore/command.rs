@@ -26,6 +26,10 @@ pub enum Command {
         agent: Option<Agent>,
         question: String,
     },
+    /// Forget the conversation with the agent.
+    New,
+    /// Go on with it in the agent's own interface.
+    Full,
     Write {
         /// `None` for the file saved last, or one named after the contract.
         path: Option<String>,
@@ -35,15 +39,17 @@ pub enum Command {
 }
 
 /// Names as completed, and shorter ones that vim users will try.
-const NAMES: [(&str, &[&str]); 18] = [
+const NAMES: [(&str, &[&str]); 20] = [
     ("ask", &[]),
     ("claude", &[]),
     ("codex", &[]),
     ("doc", &["K"]),
     ("fn", &["f"]),
+    ("full", &[]),
     ("help", &["h"]),
     ("hide", &[]),
     ("hole", &[]),
+    ("new", &[]),
     ("nohlsearch", &["noh"]),
     ("nowrap", &[]),
     ("only", &["on"]),
@@ -94,6 +100,8 @@ pub fn parse(line: &str) -> Result<Option<Command>, String> {
         .ok_or_else(|| format!("Not a command: {word}"))?;
     let command = match (name, argument) {
         ("quit", _) => Command::Quit,
+        ("new", _) => Command::New,
+        ("full", _) => Command::Full,
         ("help", _) => Command::Help,
         ("hole", _) => Command::Hole,
         ("nohlsearch", _) => Command::ClearSearch,

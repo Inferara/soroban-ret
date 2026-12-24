@@ -139,14 +139,22 @@ its bytecode and signatures can be read meanwhile.
 | Key | Command | Does |
 |---|---|---|
 | `K` | `:doc NAME` | Explains the host function on the line. Works offline |
-| `a` | `:ask QUESTION` | Opens Claude Code or Codex, whichever is installed, on the selected function |
-| | `:claude QUESTION`, `:codex QUESTION` | The same, with the one you name |
+| `a` | `:ask QUESTION` | Opens a chat with Claude Code or Codex beside the code |
+| | `:claude QUESTION`, `:codex QUESTION` | Asks the one you name |
+| | `:new`, `:full` | Starts a new conversation, or goes on with it in the agent's full interface |
 | `p` | `:portal WORDS` | Searches audit findings on the [Stellar Security Portal](https://stellarsecurityportal.com) |
 
-The agent runs in the same terminal, with your own account and settings. It
-gets the contract's file or address, the function and line you were on, and
-the tools of `soroban-ret mcp`, for that run only. Quit it to return to the
-explorer.
+The chat runs the Claude Code or Codex installed on your computer, with your
+own account. The agent is told which contract you are reading and where you are
+in it, and reads the rest with the tools of `soroban-ret mcp`. Press `Esc` to
+stop an answer, or to go back to the code. The conversation is kept with the
+contract, on your computer.
+
+Nobody can approve an action from the chat, so an agent is refused what it would
+have to ask for. Claude Code may use the contract, portal and Raven tools and
+what your own settings allow; Codex runs in its read-only sandbox. Agents work in a folder of the explorer's own, so
+settings and tools of the project you are in do not apply. `:full` asks you to
+trust that folder the first time.
 
 The portal needs an API key, which you create on the API keys tab of your
 profile there. Save it once, or set `SOROBAN_RET_PORTAL_KEY`:
@@ -155,14 +163,14 @@ profile there. Save it once, or set `SOROBAN_RET_PORTAL_KEY`:
 soroban-ret portal-key
 ```
 
-A search sends only the words you type. With a key saved, an agent opened with
-`a` also gets the portal's own MCP server.
+A search sends only the words you type. With a key saved, the agent in the chat
+also gets the portal's own MCP server.
 
 [Raven](https://raven.stellar.org), Stellar's assistant, signs in through the
-browser, so add it to your agent once and it is there whenever you press `a`:
+browser, so add it to your agent once and the chat has it too:
 
 ```bash
-claude mcp add --transport http raven https://raven.stellar.org/mcp
+claude mcp add --scope user --transport http raven https://raven.stellar.org/mcp
 codex mcp add raven --url https://raven.stellar.org/mcp
 ```
 

@@ -33,6 +33,8 @@ sha2 = "0.10"
 # Keeping the Security Portal API key.
 dirs = { workspace = true }
 rpassword = "7"
+# How wide the text of a conversation is.
+unicode-width = "0.2"
 # The `mcp` server.
 rmcp = { version = "3", default-features = false, features = ["macros", "schemars", "server", "transport-io"] }
 serde = { workspace = true }
@@ -41,6 +43,8 @@ tokio = { version = "1", features = ["rt-multi-thread"] }
 # Ctrl+C must not end the explorer while an agent runs in its terminal.
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.3"
+# Stops an agent the way Ctrl+C does.
+rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
 assert_cmd = "2"
