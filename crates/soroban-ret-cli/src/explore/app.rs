@@ -5,6 +5,7 @@ use super::chat::{Action, Chat};
 use super::command::{self, Command};
 use super::link::{Links, Target};
 use super::mention::Mention;
+use super::names::{self, Names, Symbol};
 use super::rust_doc::RustDoc;
 use super::theme::{self, Theme};
 use super::view::{Place, Spot};
@@ -15,6 +16,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::Rect;
 use soroban_ret::{FnRecovery, RecoveryReport};
+use std::cell::OnceCell;
 use std::io::{ErrorKind, Write};
 use std::ops::Range;
 use std::sync::Arc;
@@ -115,6 +117,11 @@ pub struct Pane {
     pub area: Rect,
     /// The line drawn on each screen row: a wrapped line takes several.
     pub rows: Vec<usize>,
+    /// For each of these rows, the column that its text starts at and the
+    /// character of the line that stands there.
+    pub starts: Vec<(usize, usize)>,
+    /// The name chosen on a line, counted from the left.
+    pub name: Option<(usize, usize)>,
 }
 
 impl Pane {
@@ -176,6 +183,9 @@ pub struct Popup {
     pub scroll: u16,
     /// Findings to choose from, shown in place of the text.
     pub findings: Vec<portal::Finding>,
+    /// Places in the code to choose from, and how each is shown.
+    pub places: Vec<(Focus, names::Place)>,
+    pub rows: Vec<String>,
     pub selected: usize,
 }
 
@@ -208,6 +218,13 @@ pub struct App {
     pub functions: Pane,
     pub rust: Pane,
     pub wat: Pane,
+    /// What the names in the code refer to, once it is needed.
+    rust_names: OnceCell<Names>,
+    wat_names: OnceCell<Names>,
+    /// `g` was pressed: the next key says what for.
+    going: bool,
+    /// Where the user jumped from, the latest last.
+    came_from: Vec<Position>,
     pub search: Search,
     pub prompt: Prompt,
     /// Shown in place of the link description until the next key.
@@ -285,6 +302,10 @@ impl App {
             functions: Pane::default(),
             rust: Pane::default(),
             wat: Pane::default(),
+            rust_names: OnceCell::new(),
+            wat_names: OnceCell::new(),
+            going: false,
+            came_from: Vec::new(),
             search: Search::default(),
             prompt: Prompt::default(),
             message: None,
@@ -422,7 +443,10 @@ impl App {
             .function_at(self.rust.cursor)
             .map(|f| (f.name.clone(), self.rust.cursor - f.lines.start));
         match update {
-            Update::Signatures(rust) => self.rust_doc = rust,
+            Update::Signatures(rust) => {
+                self.rust_doc = rust;
+                self.rust_names = OnceCell::new();
+            }
             Update::Done(done) => {
                 self.known = Some(Known {
                     hash: self.hash.clone(),
@@ -432,6 +456,10 @@ impl App {
                     interfaces: done.interfaces.clone(),
                 });
                 self.rust_doc = done.rust;
+                self.rust_names = OnceCell::new();
+                // Lines have moved.
+                self.rust.name = None;
+                self.came_from.clear();
                 self.links = done.links;
                 if let Some(recovery) = done.recovery {
                     let holes = recovery.holes();
@@ -588,6 +616,8 @@ impl App {
                 KeyCode::Char('u') => {
                     self.move_cursor(|p| p.cursor.saturating_sub(p.page() / 2));
                 }
+                KeyCode::Char('o') => self.go_back(),
+                KeyCode::Char(']') => self.go_to_definition(),
                 _ => {}
             }
             return;
@@ -601,7 +631,25 @@ impl App {
         if let Some(popup) = self.popup.take() {
             return self.popup_key(key.code, popup);
         }
+        if std::mem::take(&mut self.going) {
+            match key.code {
+                KeyCode::Char('g') => return self.move_cursor(|_| 0),
+                KeyCode::Char('d') => return self.go_to_definition(),
+                KeyCode::Char('r') => return self.list_references(),
+                KeyCode::Esc => return,
+                _ => {}
+            }
+        }
         match key.code {
+            KeyCode::Char('g') => {
+                self.going = true;
+                self.message = Some("g: first line   d: definition   r: references".into());
+            }
+            KeyCode::F(12) if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.list_references();
+            }
+            KeyCode::F(12) => self.go_to_definition(),
+            KeyCode::Backspace => self.go_back(),
             // Too easy to hit by accident to quit on.
             KeyCode::Char('q') => {
                 self.message = Some("To quit, type :q and press Enter".into());
@@ -619,10 +667,10 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => self.move_cursor(|p| p.cursor.saturating_sub(1)),
             KeyCode::PageDown => self.move_cursor(|p| p.cursor + p.page()),
             KeyCode::PageUp => self.move_cursor(|p| p.cursor.saturating_sub(p.page())),
-            KeyCode::Home | KeyCode::Char('g') => self.move_cursor(|_| 0),
+            KeyCode::Home => self.move_cursor(|_| 0),
             KeyCode::End | KeyCode::Char('G') => self.move_cursor(|_| usize::MAX),
-            KeyCode::Left | KeyCode::Char('h') => self.scroll_sideways(-8),
-            KeyCode::Right | KeyCode::Char('l') => self.scroll_sideways(8),
+            KeyCode::Left | KeyCode::Char('h') => self.step_sideways(false),
+            KeyCode::Right | KeyCode::Char('l') => self.step_sideways(true),
             KeyCode::Char('w') => self.set_wrap(!self.wrap),
             KeyCode::Char(':') => self.open_prompt(""),
             KeyCode::Char('1') => self.toggle(Focus::Functions),
@@ -739,6 +787,7 @@ impl App {
             });
             return;
         };
+        self.leave_from_here();
         self.shown[pane as usize] = true;
         self.focus = pane;
         self.chat.large = false;
@@ -858,6 +907,235 @@ impl App {
         }
     }
 
+    fn names(&self, pane: Focus) -> Option<&Names> {
+        match pane {
+            Focus::Functions => None,
+            Focus::Rust => Some(
+                self.rust_names
+                    .get_or_init(|| Names::of_rust(&self.rust_doc)),
+            ),
+            Focus::Wat => Some(self.wat_names.get_or_init(|| Names::of_wat(&self.wat_doc))),
+        }
+    }
+
+    fn code_pane(&self, pane: Focus) -> &Pane {
+        match pane {
+            Focus::Functions => &self.functions,
+            Focus::Rust => &self.rust,
+            Focus::Wat => &self.wat,
+        }
+    }
+
+    /// The name that the user has chosen on the focused line.
+    fn chosen_name(&self) -> Option<&names::Name> {
+        let pane = self.code_pane(self.focus);
+        let (_, n) = pane.name.filter(|(line, _)| *line == pane.cursor)?;
+        self.names(self.focus)?.on(pane.cursor).get(n)
+    }
+
+    /// The name that keys act on: the chosen one, or else the first on the
+    /// line that is defined elsewhere.
+    fn current_name(&self) -> Option<(usize, &names::Name)> {
+        let pane = self.code_pane(self.focus);
+        let names = self.names(self.focus)?;
+        let on = names.on(pane.cursor);
+        let chosen = pane.name.filter(|(line, _)| *line == pane.cursor);
+        let elsewhere = |n: &names::Name| names.symbols[n.symbol].place.line != pane.cursor;
+        let n = match chosen {
+            Some((_, n)) => n,
+            None => on.iter().position(elsewhere).unwrap_or(0),
+        };
+        on.get(n).map(|name| (n, name))
+    }
+
+    fn current_symbol(&self) -> Option<&Symbol> {
+        let (_, name) = self.current_name()?;
+        Some(&self.names(self.focus)?.symbols[name.symbol])
+    }
+
+    /// What to mark in a line of the focused pane: the characters of the name
+    /// that keys act on, and of other uses of a chosen one.
+    pub fn marks(&self, pane: Focus, line: usize) -> (Option<Range<usize>>, Vec<Range<usize>>) {
+        if pane != self.focus || self.names(pane).is_none() {
+            return (None, Vec::new());
+        }
+        let current = (line == self.code_pane(pane).cursor)
+            .then(|| self.current_name())
+            .flatten()
+            .map(|(_, name)| name.columns.clone());
+        let others = self.chosen_name().map_or(Vec::new(), |chosen| {
+            let on = self.names(pane).map_or(&[][..], |names| names.on(line));
+            let same = on.iter().filter(|n| n.symbol == chosen.symbol);
+            let same = same.map(|n| n.columns.clone());
+            same.filter(|c| Some(c) != current.as_ref()).collect()
+        });
+        (current, others)
+    }
+
+    /// Choose the next name on the line, or scroll when there is none.
+    fn step_sideways(&mut self, right: bool) {
+        let line = self.code_pane(self.focus).cursor;
+        let count = self.names(self.focus).map_or(0, |n| n.on(line).len());
+        let next = self.current_name().and_then(|(n, _)| match right {
+            true => Some(n + 1).filter(|n| *n < count),
+            false => n.checked_sub(1),
+        });
+        match next {
+            Some(n) => self.choose_name(line, n),
+            None if self.wrap && count > 0 => {
+                self.message = Some("There are no more names on this line to go to".into());
+            }
+            None => self.scroll_sideways(if right { 8 } else { -8 }),
+        }
+    }
+
+    /// Choose a name, and scroll so that it can be seen.
+    fn choose_name(&mut self, line: usize, n: usize) {
+        let columns =
+            (self.names(self.focus)).and_then(|names| Some(names.on(line).get(n)?.columns.clone()));
+        let wrap = self.wrap;
+        let (pane, len) = self.pane();
+        pane.name = Some((line, n));
+        if let (false, Some(columns)) = (wrap, columns) {
+            let width = pane.text_width(len);
+            if columns.start < pane.left {
+                pane.left = columns.start.saturating_sub(width / 4);
+            } else if columns.end > pane.left + width {
+                pane.left = (columns.end + width / 4)
+                    .saturating_sub(width)
+                    .min(columns.start);
+            }
+        }
+    }
+
+    /// Remember where the user is, to come back to.
+    fn leave_from_here(&mut self) {
+        const MAX_JUMPS: usize = 100;
+        let here = self.position();
+        if self.came_from.last() != Some(&here) {
+            self.came_from.push(here);
+        }
+        if self.came_from.len() > MAX_JUMPS {
+            self.came_from.remove(0);
+        }
+    }
+
+    fn go_back(&mut self) {
+        let here = self.position();
+        while let Some((focus, [function, rust, wat])) = self.came_from.pop() {
+            if (focus, [function, rust, wat]) == here {
+                continue;
+            }
+            self.go_to(focus);
+            self.functions.move_to(function, self.items.len());
+            self.rust
+                .show(rust.min(self.rust_doc.lines.len().saturating_sub(1)));
+            self.wat.show(wat);
+            return;
+        }
+        self.message = Some("You have not jumped from anywhere yet".into());
+    }
+
+    fn go_to_place(&mut self, pane: Focus, place: &names::Place) {
+        self.leave_from_here();
+        self.go_to(pane);
+        self.pane().0.show(place.line);
+        let on = self
+            .names(pane)
+            .map_or(&[][..], |names| names.on(place.line));
+        if let Some(n) = on.iter().position(|n| n.columns == place.columns) {
+            self.choose_name(place.line, n);
+        }
+        self.follow();
+    }
+
+    fn no_name(&self) -> String {
+        match self.focus {
+            Focus::Functions => "Open the function first, with Enter".into(),
+            _ => "There is no name on this line that is defined in this contract".into(),
+        }
+    }
+
+    fn go_to_definition(&mut self) {
+        if self.focus == Focus::Functions {
+            return self.jump();
+        }
+        let Some(symbol) = self.current_symbol() else {
+            self.message = Some(self.no_name());
+            return;
+        };
+        let place = symbol.place.clone();
+        if self.current_name().is_some_and(|(_, n)| {
+            n.columns == place.columns && self.code_pane(self.focus).cursor == place.line
+        }) {
+            self.message = Some(format!(
+                "{} is defined here: gr lists where it is used",
+                symbol.name
+            ));
+            return;
+        }
+        self.go_to_place(self.focus, &place);
+    }
+
+    fn list_references(&mut self) {
+        match self.current_symbol() {
+            Some(symbol) => {
+                let (title, places) = references(symbol);
+                self.show_places(self.focus, &title, places);
+            }
+            None => self.message = Some(self.no_name()),
+        }
+    }
+
+    fn show_places(&mut self, pane: Focus, title: &str, places: Vec<names::Place>) {
+        let row = |place: &names::Place| {
+            let line = place.line;
+            let (text, function) = match pane {
+                Focus::Wat => {
+                    let function = self.wat_doc.function_at(line);
+                    let name = function.map(|f| format!("function {}", f.index));
+                    (self.wat_doc.lines[line].as_str(), name)
+                }
+                _ => {
+                    let function = self.rust_doc.function_at(line);
+                    (self.rust_doc.line(line), function.map(|f| f.name.clone()))
+                }
+            };
+            // Embedded data can be thousands of characters long.
+            let text: String = text.trim_start().chars().take(200).collect();
+            let function = function.unwrap_or_default();
+            format!("{:>6}  {function:<24}  {text}", line + 1)
+        };
+        let rows: Vec<String> = places.iter().map(row).collect();
+        let here = self.code_pane(pane).cursor;
+        let selected = places.iter().position(|p| p.line >= here).unwrap_or(0);
+        self.findings = None;
+        self.show_popup(title, String::new());
+        if let Some(popup) = &mut self.popup {
+            popup.places = places.into_iter().map(|place| (pane, place)).collect();
+            popup.rows = rows;
+            popup.selected = selected;
+        }
+    }
+
+    /// Find a type, function or other name by itself, in the focused code
+    /// first.
+    fn find_symbol(&self, name: &str) -> Option<(Focus, &Symbol)> {
+        let panes = match self.focus {
+            Focus::Wat => [Focus::Wat, Focus::Rust],
+            _ => [Focus::Rust, Focus::Wat],
+        };
+        let all = || {
+            let both = panes
+                .into_iter()
+                .filter_map(|pane| Some((pane, self.names(pane)?)));
+            both.flat_map(|(pane, names)| names.global().map(move |(_, s)| (pane, s)))
+        };
+        // A whole name wins over the start of a longer one.
+        (all().find(|(_, s)| s.name == name))
+            .or_else(|| all().find(|(_, s)| s.name.starts_with(name)))
+    }
+
     /// Scroll the code sideways, as far as the longest line on the screen goes.
     fn scroll_sideways(&mut self, by: isize) {
         if self.focus == Focus::Functions {
@@ -891,8 +1169,13 @@ impl App {
             _ if self.target().is_none() => {
                 self.message = Some("Nothing on the other side is matched to this line".into());
             }
-            Focus::Rust => self.go_to(Focus::Wat),
-            Focus::Wat => self.go_to(Focus::Rust),
+            from => {
+                self.leave_from_here();
+                self.go_to(match from {
+                    Focus::Rust => Focus::Wat,
+                    _ => Focus::Rust,
+                });
+            }
         }
     }
 
@@ -984,7 +1267,12 @@ impl App {
     }
 
     pub fn candidates(&self, line: &str) -> Vec<String> {
-        command::candidates(line, self.items.iter().map(|i| i.name.as_str()))
+        // Only for the commands that need them.
+        let named = line.starts_with("def ") || line.starts_with("refs ");
+        let names = named.then(|| self.names(Focus::Rust)).flatten();
+        let symbols = names.into_iter().flat_map(|names| names.global());
+        let symbols = symbols.map(|(_, symbol)| symbol.name.as_str());
+        command::candidates(line, self.items.iter().map(|i| i.name.as_str()), symbols)
     }
 
     fn run(&mut self, command: Command) {
@@ -1017,7 +1305,25 @@ impl App {
                 }
                 _ => self.message = Some("Ask something first: press a".into()),
             },
+            Command::Back => self.go_back(),
+            Command::Definition(None) => self.go_to_definition(),
+            Command::References(None) => self.list_references(),
+            Command::Definition(Some(name)) => match self.find_symbol(&name) {
+                Some((pane, symbol)) => {
+                    let place = symbol.place.clone();
+                    self.go_to_place(pane, &place);
+                }
+                None => self.message = Some(format!("Nothing here is called \"{name}\"")),
+            },
+            Command::References(Some(name)) => match self.find_symbol(&name) {
+                Some((pane, symbol)) => {
+                    let (title, places) = references(symbol);
+                    self.show_places(pane, &title, places);
+                }
+                None => self.message = Some(format!("Nothing here is called \"{name}\"")),
+            },
             Command::Line(line) => {
+                self.leave_from_here();
                 let (_, len) = self.pane();
                 let line = line.saturating_sub(1).min(len.saturating_sub(1));
                 self.pane().0.show(line);
@@ -1031,6 +1337,7 @@ impl App {
                     self.message = Some(format!("No function starts with \"{name}\""));
                     return;
                 };
+                self.leave_from_here();
                 self.functions.move_to(i, self.items.len());
                 self.show_function();
                 if self.focus == Focus::Functions {
@@ -1078,13 +1385,15 @@ impl App {
             text,
             scroll: 0,
             findings: Vec::new(),
+            places: Vec::new(),
+            rows: Vec::new(),
             selected: 0,
         });
     }
 
     /// `popup` was taken off the screen, and closes unless it is put back.
     fn popup_key(&mut self, code: KeyCode, mut popup: Popup) {
-        let last = popup.findings.len().saturating_sub(1);
+        let last = popup.rows.len().saturating_sub(1);
         match code {
             KeyCode::Down | KeyCode::Char('j') => {
                 popup.scroll = popup.scroll.saturating_add(1);
@@ -1101,6 +1410,11 @@ impl App {
             KeyCode::PageUp => {
                 popup.scroll = popup.scroll.saturating_sub(10);
                 popup.selected = popup.selected.saturating_sub(10);
+            }
+            KeyCode::Enter if !popup.places.is_empty() => {
+                let (pane, place) = popup.places[popup.selected].clone();
+                self.go_to_place(pane, &place);
+                return;
             }
             KeyCode::Enter if !popup.findings.is_empty() => {
                 let id = popup.findings[popup.selected].id;
@@ -1141,6 +1455,7 @@ impl App {
                 self.findings = None;
                 self.show_popup(&title, String::new());
                 if let Some(popup) = &mut self.popup {
+                    popup.rows = findings.iter().map(|f| f.summary()).collect();
                     popup.findings = findings;
                 }
             }
@@ -1180,11 +1495,43 @@ impl App {
         names
     }
 
+    /// What the current name is, with the code that defines it.
+    fn explain_symbol(&self) -> Option<String> {
+        const MAX_LINES: usize = 20;
+        let symbol = self.current_symbol()?;
+        let line = |n: usize| match self.focus {
+            Focus::Wat => self.wat_doc.lines[n].as_str(),
+            _ => self.rust_doc.line(n),
+        };
+        let shown = symbol.lines.clone().take(MAX_LINES);
+        let indent = |n: usize| line(n).len() - line(n).trim_start().len();
+        let least = shown.clone().filter(|n| !line(*n).trim().is_empty());
+        let least = least.map(indent).min().unwrap_or(0);
+        let mut text = symbol.describe() + "\n";
+        for n in shown {
+            let code: String = line(n).chars().skip(least).take(200).collect();
+            text += &format!("\n{:>6} {code}", n + 1);
+        }
+        if symbol.lines.len() > MAX_LINES {
+            text += &format!("\n       ... {} more lines", symbol.lines.len() - MAX_LINES);
+        }
+        Some(text)
+    }
+
     fn explain(&mut self, name: Option<&str>) {
         let names = name.map_or_else(|| self.host_calls(), |name| vec![name]);
+        let symbol = name.is_none().then(|| self.explain_symbol()).flatten();
+        // A name that was chosen is what the user asks about.
+        let chosen = self.chosen_name().is_some();
+        let names = if symbol.is_some() && chosen {
+            Vec::new()
+        } else {
+            names
+        };
         let found: Vec<String> = (names.iter())
             .filter_map(|name| docs::find(name))
             .map(|doc| doc.render())
+            .chain(symbol)
             .collect();
         if found.is_empty() {
             self.message = Some(match name {
@@ -1193,7 +1540,12 @@ impl App {
             });
             return;
         }
-        self.show_popup("Host function", found.join("\n\n"));
+        let title = match (names.is_empty(), name) {
+            (true, _) => "Name",
+            (false, None) if found.len() > names.len() => "This line",
+            (false, _) => "Host function",
+        };
+        self.show_popup(title, found.join("\n\n"));
     }
 
     /// The function being read, by name, or by index in the bytecode.
@@ -1425,17 +1777,43 @@ impl App {
         self.focus = focus;
         self.leave_chat();
         if step == 0 {
+            let before = self.chosen_name().map(|n| n.columns.clone());
+            let from = self.code_pane(focus).cursor;
             self.move_cursor(|p| {
                 let row = usize::from(mouse.row - p.area.y);
                 p.rows.get(row).copied().unwrap_or(p.cursor)
             });
+            if let Some(n) = self.name_at(focus, mouse) {
+                let line = self.code_pane(focus).cursor;
+                self.choose_name(line, n);
+                let same =
+                    before.is_some() && before == self.chosen_name().map(|n| n.columns.clone());
+                if from == line && same {
+                    self.go_to_definition();
+                }
+            }
         } else {
             self.move_cursor(|p| p.cursor.saturating_add_signed(step));
         }
     }
 
+    /// The name in the code under the mouse, counted from the left.
+    fn name_at(&self, focus: Focus, mouse: MouseEvent) -> Option<usize> {
+        let pane = self.code_pane(focus);
+        let row = usize::from(mouse.row - pane.area.y);
+        let (margin, first) = *pane.starts.get(row)?;
+        let column = usize::from(mouse.column - pane.area.x).checked_sub(margin)? + first;
+        let on = self.names(focus)?.on(*pane.rows.get(row)?);
+        on.iter().position(|n| n.columns.contains(&column))
+    }
+
     /// One line on what the focused line is linked to, and how sure that is.
     pub fn describe(&self) -> String {
+        if self.chosen_name().is_some()
+            && let Some(symbol) = self.current_symbol()
+        {
+            return symbol.describe();
+        }
         let place = |line: usize| match self.wat_doc.function_at(line) {
             Some(f) => format!("bytecode function {}", f.index),
             None => "the bytecode".to_string(),
@@ -1490,6 +1868,20 @@ impl App {
             },
         }
     }
+}
+
+/// A title for the places where something is named, and those places with the
+/// definition first.
+fn references(symbol: &Symbol) -> (String, Vec<names::Place>) {
+    let places = [symbol.place.clone()]
+        .into_iter()
+        .chain(symbol.uses.clone());
+    let title = match symbol.uses.len() {
+        0 => format!("{}: not used elsewhere", symbol.name),
+        1 => format!("{}: definition and one use", symbol.name),
+        n => format!("{}: definition and {n} uses", symbol.name),
+    };
+    (title, places.collect())
 }
 
 fn uncertain(places: usize) -> String {
@@ -1917,6 +2309,77 @@ mod tests {
             assert!(line.contains(" Enter  go to bytecode"), "{line}");
             assert!(line.contains(" ?  help   :q  quit"), "{line}");
         }
+    }
+
+    #[test]
+    fn a_name_leads_to_its_definition_and_back() {
+        let (mut app, mut terminal) = explore("test_udt");
+        press(&mut app, &mut terminal, "\n/pub fn add\n\x1b");
+        let from = app.rust.cursor;
+        assert!(app.rust_doc.line(from).contains("UdtEnum"));
+        // `UdtEnum` is one of several names on the line.
+        let mut screen = String::new();
+        for _ in 0..9 {
+            screen = press(&mut app, &mut terminal, "l");
+            if screen.contains("UdtEnum, enum") {
+                break;
+            }
+        }
+        assert!(screen.contains("UdtEnum, enum, line"), "{screen}");
+        let screen = press(&mut app, &mut terminal, "gd");
+        assert!(screen.contains("UdtEnum, enum"), "{screen}");
+        let definition = app.rust.cursor;
+        assert!(app.rust_doc.line(definition).contains("pub enum UdtEnum"));
+        let screen = press(&mut app, &mut terminal, "gd");
+        assert!(screen.contains("UdtEnum is defined here"), "{screen}");
+
+        // The list has the definition first, and ends where the user was.
+        let screen = press(&mut app, &mut terminal, "gr");
+        assert!(screen.contains("UdtEnum: definition and"), "{screen}");
+        assert!(screen.contains("pub enum UdtEnum"), "{screen}");
+        press(&mut app, &mut terminal, "j\n");
+        assert!(app.popup.is_none() && app.rust.cursor > definition);
+
+        let back = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+        app.key(back);
+        assert_eq!(app.rust.cursor, definition);
+        app.key(back);
+        assert_eq!(app.rust.cursor, from);
+
+        let screen = press(&mut app, &mut terminal, ":def UdtEnum\nK");
+        assert_eq!(app.rust.cursor, definition);
+        assert!(screen.contains("UdtEnum, enum") && screen.contains("UdtA"));
+        press(&mut app, &mut terminal, "\x1b");
+        let screen = press(&mut app, &mut terminal, ":def nothing_like_it\n");
+        assert!(screen.contains("Nothing here is called"), "{screen}");
+    }
+
+    #[test]
+    fn a_called_bytecode_function_can_be_opened() {
+        let (mut app, mut terminal) = explore("test_udt");
+        let call = (app.wat_doc.lines.iter())
+            .position(|line| line.trim_start().starts_with("call "))
+            .unwrap();
+        press(&mut app, &mut terminal, &format!("\t\t:{}\n", call + 1));
+        let called = app.wat_doc.lines[call].split_whitespace().nth(1).unwrap();
+        let (called, call_column) = (
+            format!("(func (;{called};)"),
+            app.wat_doc.lines[call].find("call ").unwrap() + 5,
+        );
+        // A click on the number chooses it, and another one follows it.
+        let row = app.wat.rows.iter().position(|n| *n == call).unwrap();
+        let (margin, first) = app.wat.starts[row];
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: app.wat.area.x + (margin + call_column - first) as u16,
+            row: app.wat.area.y + row as u16,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.mouse(click);
+        assert_eq!(app.wat.cursor, call);
+        app.mouse(click);
+        let line = &app.wat_doc.lines[app.wat.cursor];
+        assert!(line.contains(&called), "{line}");
     }
 
     #[test]

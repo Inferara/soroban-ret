@@ -20,7 +20,7 @@ pub const HELP: &str = " The decompiled Rust and the contract's bytecode are sho
  MOVING AROUND
    Up, Down        move one line (or k, j)
    PgUp, PgDn      move one page
-   g, G            go to the first or last line
+   gg, G           go to the first or last line
    Tab             go to the next pane
    Enter           on a function: open it
                    on a line of code: go to its match in the other pane
@@ -28,13 +28,19 @@ pub const HELP: &str = " The decompiled Rust and the contract's bytecode are sho
    ]               go to the next todo!(), which marks code that could not be
                    recovered ( [ goes to the previous one)
 
+ FOLLOWING A NAME: the one that keys act on is underlined
+   Left, Right     go to another name on this line (or h, l)
+   gd              go to its definition (or F12, or click it twice)
+   gr              list everywhere it is used
+   K               show what it is, and explain the host function called here
+   Ctrl+O          go back to where you jumped from (or Backspace)
+
  SEARCHING
    /               search this pane: type a word, then press Enter
    n, N            go to the next or previous result
    Esc             end the search
 
  UNDERSTANDING THE CODE
-   K               explain the Soroban host function called on this line
    a               ask Claude Code or Codex, in a chat beside the code
    p               search published audit findings on the Security Portal
 
@@ -53,7 +59,7 @@ pub const HELP: &str = " The decompiled Rust and the contract's bytecode are sho
  CHANGING THE VIEW
    1, 2, 3, 4      hide or show the functions, Rust, bytecode, chat
    w               wrap long lines, or cut them off at the edge
-   Left, Right     scroll sideways when lines are cut off (or h, l)
+   Left, Right     past the last name, scroll sideways if lines are cut off
 
  COMMANDS: press : and type one, Tab completes it
    :fn NAME        go to a function
@@ -61,6 +67,7 @@ pub const HELP: &str = " The decompiled Rust and the contract's bytecode are sho
    :colors NAME    use dark, light or the terminal's own colors ( :colors auto
                    picks dark or light to suit the background)
    :w FILE         save the Rust to a file
+   :def NAME       go to a definition ( :refs NAME lists its uses)
    :doc NAME       explain a host function by its name
    :claude ...     ask Claude Code (or :codex ...)
    :new            start a new conversation
@@ -244,7 +251,7 @@ fn key_hints(app: &App, width: u16) -> Line<'static> {
         });
         hints.extend([("Tab", "next pane"), ("/", "search")]);
         if app.focus != Focus::Functions {
-            hints.push(("K", "explain host call"));
+            hints.extend([("gd", "definition"), ("gr", "uses"), ("K", "explain")]);
         }
         hints.push(("a", "ask Claude or Codex"));
         if !app.is_loading() && !app.rust_doc.holes.is_empty() {
@@ -438,6 +445,7 @@ fn draw_code(frame: &mut Frame, app: &mut App, side: Focus) {
     let top = first_line(pane, height, |n| layout(n).rows.len());
 
     let mut lines: Vec<Line> = Vec::with_capacity(height);
+    let mut starts = Vec::with_capacity(height);
     let mut drawn = Vec::with_capacity(height);
     let mut styles = Vec::with_capacity(height);
     for n in top..len {
@@ -461,11 +469,15 @@ fn draw_code(frame: &mut Frame, app: &mut App, side: Focus) {
         } else {
             Style::new()
         };
-        let code = match side {
+        let mut code = match side {
             Focus::Wat => wat_spans(&app.wat_doc.lines[n]),
             _ => rust_spans(&app.rust_doc, n),
         };
         let dim = Style::new().dim();
+        let (name, same) = app.marks(side, n);
+        for range in name.into_iter().chain(same) {
+            code = restyle(code, range, |style| style.underlined().bold());
+        }
         let wrapped = layout(n);
         let last = wrapped.rows.len() - 1;
         for (i, row) in wrapped.rows.into_iter().enumerate() {
@@ -477,6 +489,8 @@ fn draw_code(frame: &mut Frame, app: &mut App, side: Focus) {
             } else {
                 vec![Span::from(" ".repeat(digits + 2 + wrapped.indent))]
             };
+            let margin = digits + 2 + if i == 0 { 0 } else { wrapped.indent };
+            starts.push((margin, row.start));
             slice(&code, row, &mut spans);
             if wrapped.cut && i == last {
                 spans.push(Span::styled("…", dim));
@@ -494,6 +508,7 @@ fn draw_code(frame: &mut Frame, app: &mut App, side: Focus) {
     };
     pane.top = top;
     pane.rows = drawn;
+    pane.starts = starts;
     draw_rows(frame, area, lines, &styles);
 }
 
@@ -503,6 +518,23 @@ fn draw_rows(frame: &mut Frame, area: Rect, lines: Vec<Line>, styles: &[Style]) 
     for (row, style) in area.rows().zip(styles) {
         frame.buffer_mut().set_style(row, *style);
     }
+}
+
+/// Change the style of some characters of a line.
+fn restyle<'a>(
+    spans: Vec<Span<'a>>,
+    range: Range<usize>,
+    style: impl Fn(Style) -> Style,
+) -> Vec<Span<'a>> {
+    let mut out = Vec::new();
+    slice(&spans, 0..range.start, &mut out);
+    let from = out.len();
+    slice(&spans, range.clone(), &mut out);
+    for span in &mut out[from..] {
+        span.style = style(span.style);
+    }
+    slice(&spans, range.end..usize::MAX, &mut out);
+    out
 }
 
 /// How a line is laid out over rows, as ranges of its characters.
@@ -610,7 +642,7 @@ fn is_called(after: &str) -> bool {
     after.starts_with('(') || after.starts_with("::<")
 }
 
-fn is_keyword(word: &str) -> bool {
+pub fn is_keyword(word: &str) -> bool {
     matches!(
         word,
         "as" | "break"
@@ -681,10 +713,10 @@ pub fn wat_spans(line: &str) -> Vec<Span<'_>> {
     ]
 }
 
-fn draw_findings(frame: &mut Frame, popup: &Popup) {
+fn draw_choices(frame: &mut Frame, popup: &Popup) {
     let screen = frame.area();
     let width = 110.min(screen.width);
-    let height = (popup.findings.len() as u16 + 2).min(screen.height);
+    let height = (popup.rows.len() as u16 + 2).min(screen.height);
     let area = Rect {
         x: (screen.width - width) / 2,
         y: (screen.height - height) / 2,
@@ -693,11 +725,11 @@ fn draw_findings(frame: &mut Frame, popup: &Popup) {
     };
     let rows = usize::from(height.saturating_sub(2));
     let top = (popup.selected + 1).saturating_sub(rows);
-    let lines: Vec<Line> = (popup.findings.iter().enumerate())
+    let lines: Vec<Line> = (popup.rows.iter().enumerate())
         .skip(top)
         .take(rows)
-        .map(|(i, finding)| {
-            let line = Line::from(format!(" {:<1$}", finding.summary(), usize::from(width)));
+        .map(|(i, row)| {
+            let line = Line::from(format!(" {:<1$}", row, usize::from(width)));
             line.style(if i == popup.selected {
                 cursor_style(true)
             } else {
@@ -715,8 +747,8 @@ fn draw_findings(frame: &mut Frame, popup: &Popup) {
 
 fn draw_popup(frame: &mut Frame, popup: &mut Popup) {
     let screen = frame.area();
-    if !popup.findings.is_empty() {
-        return draw_findings(frame, popup);
+    if !popup.rows.is_empty() {
+        return draw_choices(frame, popup);
     }
     let width = 80.min(screen.width);
     let text = Paragraph::new(popup.text.as_str()).wrap(Wrap { trim: false });

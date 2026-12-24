@@ -216,10 +216,19 @@ fn nearest(rgb: u32) -> u8 {
     const LEVELS: [i32; 6] = [0, 95, 135, 175, 215, 255];
     let [_, r, g, b] = rgb.to_be_bytes().map(i32::from);
     let off = |c: [i32; 3]| (c[0] - r).pow(2) + (c[1] - g).pow(2) + (c[2] - b).pow(2);
-    let cube = (0..216).map(|n| (16 + n, [n / 36, n / 6 % 6, n % 6].map(|i| LEVELS[i])));
-    let grays = (0..24).map(|n| (232 + n, [8 + 10 * n as i32; 3]));
-    let closest = cube.chain(grays).min_by_key(|(_, c)| off(*c));
-    closest.map_or(0, |(n, _)| n as u8)
+    // The closest in the cube of 6 levels, and of the 24 grays.
+    let steps = [r, g, b].map(|c| {
+        (0..6)
+            .rev()
+            .find(|i| *i == 0 || c * 2 > LEVELS[i - 1] + LEVELS[*i])
+    });
+    let steps = steps.map(Option::unwrap_or_default);
+    let gray = ((r + g + b) / 3 - 3).clamp(0, 239) / 10;
+    if off([8 + 10 * gray; 3]) < off(steps.map(|i| LEVELS[i])) {
+        232 + gray as u8
+    } else {
+        (16 + 36 * steps[0] + 6 * steps[1] + steps[2]) as u8
+    }
 }
 
 #[cfg(test)]

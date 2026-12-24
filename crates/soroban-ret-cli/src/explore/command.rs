@@ -9,6 +9,12 @@ use crate::docs;
 pub enum Command {
     Quit,
     Help,
+    /// Go to where a name is defined; `None` for the current one.
+    Definition(Option<String>),
+    /// List where it is used.
+    References(Option<String>),
+    /// Back to where the last jump started.
+    Back,
     /// Go to a line of the focused pane, counted from 1.
     Line(usize),
     Function(String),
@@ -47,12 +53,14 @@ pub enum Command {
 }
 
 /// Names as completed, and shorter ones that vim users will try.
-const NAMES: [(&str, &[&str]); 22] = [
+const NAMES: [(&str, &[&str]); 25] = [
     ("ask", &[]),
+    ("back", &[]),
     ("claude", &[]),
     ("codex", &[]),
     ("colors", &["colorscheme", "colo"]),
     ("copy", &[]),
+    ("def", &["definition"]),
     ("doc", &["K"]),
     ("fn", &["f"]),
     ("full", &[]),
@@ -65,6 +73,7 @@ const NAMES: [(&str, &[&str]); 22] = [
     ("only", &["on"]),
     ("portal", &[]),
     ("quit", &["q", "q!", "qa", "qa!"]),
+    ("refs", &["ref", "references"]),
     ("set", &["se"]),
     ("show", &[]),
     ("wrap", &[]),
@@ -132,6 +141,9 @@ pub fn parse(line: &str) -> Result<Option<Command>, String> {
         ("hide", _) => Command::Hide(pane(argument)?),
         ("only", _) => Command::Only(pane(argument)?),
         ("portal", _) => Command::Portal(argument.into()),
+        ("def", _) => Command::Definition((!argument.is_empty()).then(|| argument.into())),
+        ("refs", _) => Command::References((!argument.is_empty()).then(|| argument.into())),
+        ("back", _) => Command::Back,
         ("doc", _) => Command::Doc((!argument.is_empty()).then(|| argument.into())),
         ("ask" | "claude" | "codex", _) => Command::Ask {
             agent: match name {
@@ -152,14 +164,20 @@ pub fn parse(line: &str) -> Result<Option<Command>, String> {
     Ok(Some(command))
 }
 
-/// What the word being typed could become, given the contract's functions.
-pub fn candidates<'a>(line: &str, functions: impl Iterator<Item = &'a str>) -> Vec<String> {
+/// What the word being typed could become, given the contract's functions and
+/// everything that is defined in its Rust.
+pub fn candidates<'a>(
+    line: &str,
+    functions: impl Iterator<Item = &'a str>,
+    symbols: impl Iterator<Item = &'a str>,
+) -> Vec<String> {
     let Some((word, argument)) = line.split_once(' ') else {
         let names = NAMES.iter().map(|(name, _)| name.to_string());
         return names.filter(|n| n.starts_with(line)).collect();
     };
     let options: Vec<&str> = match word {
         "fn" | "f" => functions.collect(),
+        "def" | "refs" => symbols.collect(),
         "doc" => docs::all().iter().map(|d| d.name.as_str()).collect(),
         "show" | "hide" | "only" | "on" => {
             let panes = PANES.iter().map(|(name, _)| *name);
@@ -170,6 +188,9 @@ pub fn candidates<'a>(line: &str, functions: impl Iterator<Item = &'a str>) -> V
         _ => Vec::new(),
     };
     let matching = options.into_iter().filter(|o| o.starts_with(argument));
+    // Fields of different types can have the same name.
+    let mut seen = std::collections::HashSet::new();
+    let matching = matching.filter(|name| seen.insert(*name));
     matching.map(String::from).collect()
 }
 
@@ -202,6 +223,8 @@ mod tests {
         assert_eq!(ok("hide byte"), Command::Hide(Focus::Wat));
         assert_eq!(ok("set nowrap"), Command::Wrap(false));
         assert_eq!(ok("colors dark"), Command::Colors(theme::Choice::Dark));
+        assert_eq!(ok("def"), Command::Definition(None));
+        assert_eq!(ok("refs K"), Command::References(Some("K".into())));
         assert_eq!(ok("f transfer"), Command::Function("transfer".into()));
         let write = |path: Option<&str>, overwrite, quit| Command::Write {
             path: path.map(String::from),
@@ -222,7 +245,11 @@ mod tests {
     fn completion_goes_as_far_as_the_candidates_agree() {
         let functions = ["transfer", "transfer_from", "burn"];
         let run = |line: &str| {
-            let found = candidates(line, functions.into_iter());
+            let found = candidates(
+                line,
+                functions.into_iter(),
+                ["Config", "admin", "admin"].into_iter(),
+            );
             complete(line, &found)
         };
         assert_eq!(run("fn t").unwrap(), "fn transfer");
@@ -231,5 +258,6 @@ mod tests {
         assert_eq!(run("wri").unwrap(), "write");
         assert_eq!(run("hide f").unwrap(), "hide functions");
         assert_eq!(run("fn x"), None);
+        assert_eq!(run("def a").unwrap(), "def admin");
     }
 }

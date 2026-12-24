@@ -134,6 +134,21 @@ events, errors). `●` marks a call with only one possible place, `○` one of
 several. A line with no host call has no match, and the explorer says so. Treat
 the marks as a reading aid, not as proof.
 
+Names in the Rust and the bytecode can be followed: types, fields, functions,
+variables and, in the bytecode, functions, locals, globals and block labels. The
+name that the keys act on is underlined, and the status line says what it is
+once you choose it with `Left` and `Right` or a click.
+
+| Key | Command | Does |
+|---|---|---|
+| `gd`, `F12` | `:def NAME` | Goes to the definition. A second click on a name does too |
+| `gr`, `Shift+F12` | `:refs NAME` | Lists everywhere the name is used |
+| `K` | | Shows what the name is, with the code that defines it |
+| `Ctrl+O`, `Backspace` | `:back` | Goes back to where you jumped from |
+
+A name whose meaning is not certain, such as a method of an unknown type, is
+left out.
+
 The colors are chosen for contrast, for a dark or a light terminal, which the
 explorer tells by asking the terminal for its background. `:colors dark` and
 `:colors light` choose for yourself, and `:colors terminal` uses the terminal's
@@ -151,7 +166,7 @@ its bytecode and signatures can be read meanwhile.
 
 | Key | Command | Does |
 |---|---|---|
-| `K` | `:doc NAME` | Explains the host function on the line. Works offline |
+| `K` | `:doc NAME` | Explains the host function on the line, and the chosen name. Works offline |
 | `a` | `:ask QUESTION` | Opens a chat with Claude Code or Codex beside the code |
 | | `:claude QUESTION`, `:codex QUESTION` | Asks the one you name |
 | | `:new`, `:full` | Starts a new conversation, or goes on with it in the agent's full interface |

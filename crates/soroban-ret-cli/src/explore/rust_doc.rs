@@ -182,15 +182,15 @@ fn string_end(bytes: &[u8], i: usize) -> Option<usize> {
 }
 
 /// The source's tokens without comments, for reading its structure.
-struct Code<'a> {
-    text: &'a str,
-    tokens: Vec<Token>,
+pub struct Code<'a> {
+    pub text: &'a str,
+    pub tokens: Vec<Token>,
     /// For each bracket, the index of the one it pairs with.
-    pairs: Vec<Option<usize>>,
+    pub pairs: Vec<Option<usize>>,
 }
 
 impl<'a> Code<'a> {
-    fn new(doc: &'a RustDoc) -> Self {
+    pub fn new(doc: &'a RustDoc) -> Self {
         let tokens: Vec<Token> = doc
             .tokens
             .iter()
@@ -221,13 +221,13 @@ impl<'a> Code<'a> {
         }
     }
 
-    fn at(&self, i: usize) -> &'a str {
+    pub fn at(&self, i: usize) -> &'a str {
         self.tokens
             .get(i)
             .map_or("", |t| &self.text[t.start..t.end])
     }
 
-    fn is(&self, i: usize, expected: &[&str]) -> bool {
+    pub fn is(&self, i: usize, expected: &[&str]) -> bool {
         expected
             .iter()
             .enumerate()

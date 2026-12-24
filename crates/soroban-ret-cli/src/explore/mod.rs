@@ -9,6 +9,7 @@ mod command;
 pub mod link;
 mod markdown;
 mod mention;
+pub mod names;
 pub mod rust_doc;
 mod theme;
 mod ui;
