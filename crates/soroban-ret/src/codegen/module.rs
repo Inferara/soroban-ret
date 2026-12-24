@@ -405,7 +405,7 @@ fn tail_has_another_scalar_type(rt: &ScSpecTypeDef, stmt: &SorobanStmt) -> bool 
 /// Whether a statement in function-tail position evaluates to a non-diverging
 /// `()`. Conservative on purpose — only shapes that are *provably* `()` count, so
 /// a real recovered value tail is never mistaken for a lost one.
-fn tail_is_unit(stmt: &SorobanStmt) -> bool {
+pub(crate) fn tail_is_unit(stmt: &SorobanStmt) -> bool {
     match stmt {
         // `if cond { .. }` with no else is `()` in Rust regardless of the then
         // branch — the strongest, unconditional signal (and the dominant case).

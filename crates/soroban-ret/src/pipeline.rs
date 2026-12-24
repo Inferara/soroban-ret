@@ -1089,6 +1089,7 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
             &func.params,
             body_supplies_tail,
         );
+        let body = crate::ir::correctness::type_stored_options(body, &registry);
         let body =
             crate::ir::correctness::annotate_gets_by_field_reads(body, &registry, &stored_types);
         let body = crate::ir::stored_types::rebind_struct_slots(body, &registry);
@@ -1164,7 +1165,18 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         let body = clone_reused_move_params(body, &func.params);
         let body = crate::ir::correctness::unfold_mutation_statements(body);
         let body = shadow_straight_line_redefinitions(body);
+        let body = crate::ir::correctness::read_loop_elements_after_the_exit_test(body);
         let body = crate::ir::correctness::hole_reads_of_unfilled_vectors(body);
+        let body = crate::ir::correctness::hole_collections_compared_to_numbers(body);
+        // An arm of a `Result<(), E>` that ends in `()` is its `Ok(())`.
+        let ok_unit = matches!(&func.return_type, Some(ScSpecTypeDef::Result(r))
+            if matches!(&*r.ok_type, ScSpecTypeDef::Void)
+                || matches!(&*r.ok_type, ScSpecTypeDef::Tuple(t) if t.value_types.is_empty()));
+        let body = if returns_value && !ok_unit {
+            crate::ir::correctness::hole_unit_arms_of_a_value_tail(body)
+        } else {
+            body
+        };
         func.body = crate::ir::correctness::type_scoped_collections(body);
     }
     // A read used only for its length takes the collection kind the
