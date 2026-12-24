@@ -50,6 +50,8 @@ pub struct InputArgs {
 /// A contract's bytes and what to call it on screen.
 pub struct Contract {
     pub name: String,
+    /// File name for its Rust, when the user gives none.
+    pub rust_file: String,
     pub wasm: Vec<u8>,
 }
 
@@ -77,6 +79,7 @@ impl InputArgs {
             let wasm = download(address, url)?;
             return Ok(Contract {
                 name: format!("{} ({network})", input.display()),
+                rust_file: format!("{}.rs", input.display()),
                 wasm,
             });
         }
@@ -84,6 +87,10 @@ impl InputArgs {
             std::fs::read(input).map_err(|e| format!("Error reading {}: {e}", input.display()))?;
         Ok(Contract {
             name: input.display().to_string(),
+            rust_file: format!(
+                "{}.rs",
+                input.file_stem().unwrap_or_default().to_string_lossy()
+            ),
             wasm,
         })
     }

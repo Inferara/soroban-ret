@@ -16,13 +16,15 @@ pub enum Command {
     Only(Focus),
     ClearSearch,
     Write {
-        path: String,
+        /// `None` for the file saved last, or one named after the contract.
+        path: Option<String>,
         overwrite: bool,
+        quit: bool,
     },
 }
 
 /// Names as completed, and shorter ones that vim users will try.
-const NAMES: [(&str, &[&str]); 12] = [
+const NAMES: [(&str, &[&str]); 13] = [
     ("fn", &["f"]),
     ("help", &["h"]),
     ("hide", &[]),
@@ -34,6 +36,7 @@ const NAMES: [(&str, &[&str]); 12] = [
     ("set", &["se"]),
     ("show", &[]),
     ("wrap", &[]),
+    ("wq", &["x"]),
     ("write", &["w"]),
 ];
 
@@ -65,6 +68,7 @@ pub fn parse(line: &str) -> Result<Option<Command>, String> {
     }
     let (word, overwrite) = match word {
         "w!" | "write!" => ("write", true),
+        "wq!" | "x!" => ("wq", true),
         _ => (word, false),
     };
     let name = NAMES
@@ -85,10 +89,10 @@ pub fn parse(line: &str) -> Result<Option<Command>, String> {
         ("only", _) => Command::Only(pane(argument)?),
         ("fn", "") => return Err("Name a function, for example :fn transfer".into()),
         ("fn", _) => Command::Function(argument.into()),
-        (_, "") => return Err("Name a file, for example :w contract.rs".into()),
         _ => Command::Write {
-            path: argument.into(),
+            path: (!argument.is_empty()).then(|| argument.into()),
             overwrite,
+            quit: name == "wq",
         },
     };
     Ok(Some(command))
@@ -139,14 +143,17 @@ mod tests {
         assert_eq!(ok("hide byte"), Command::Hide(Focus::Wat));
         assert_eq!(ok("set nowrap"), Command::Wrap(false));
         assert_eq!(ok("f transfer"), Command::Function("transfer".into()));
-        let write = |overwrite| Command::Write {
-            path: "a b.rs".into(),
+        let write = |path: Option<&str>, overwrite, quit| Command::Write {
+            path: path.map(String::from),
             overwrite,
+            quit,
         };
-        assert_eq!(ok("w a b.rs"), write(false));
-        assert_eq!(ok("w! a b.rs"), write(true));
+        assert_eq!(ok("w a b.rs"), write(Some("a b.rs"), false, false));
+        assert_eq!(ok("w! a b.rs"), write(Some("a b.rs"), true, false));
+        assert_eq!(ok("wq"), write(None, false, true));
+        assert_eq!(ok("wq!"), write(None, true, true));
         assert_eq!(parse("  "), Ok(None));
-        for bad in ["nope", "w", "fn", "hide", "hide x", "set number"] {
+        for bad in ["nope", "fn", "hide", "hide x", "set number"] {
             assert!(parse(bad).is_err(), "{bad}");
         }
     }

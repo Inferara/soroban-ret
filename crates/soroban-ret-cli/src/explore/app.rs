@@ -129,10 +129,14 @@ pub struct App {
     /// Whether each pane is shown, in the order of `Focus`.
     pub shown: [bool; 3],
     pub quit: bool,
+    /// Where `:w` saves when given no name.
+    pub rust_file: String,
+    /// The file last saved in this session. It is ours to replace.
+    pub saved: Option<String>,
 }
 
 impl App {
-    pub fn new(name: String, wat_doc: Arc<WatDoc>) -> Self {
+    pub fn new(name: String, rust_file: String, wat_doc: Arc<WatDoc>) -> Self {
         let mut items: Vec<FnItem> = wat_doc
             .exports
             .iter()
@@ -165,6 +169,8 @@ impl App {
             wrap: true,
             shown: [true; 3],
             quit: false,
+            rust_file,
+            saved: None,
         };
         app.show_function();
         app
@@ -544,29 +550,44 @@ impl App {
                 self.go_to(pane);
             }
             Command::ClearSearch => self.search = Search::default(),
-            Command::Write { path, overwrite } => self.message = Some(self.write(&path, overwrite)),
+            Command::Write {
+                path,
+                overwrite,
+                quit,
+            } => {
+                let path = path.unwrap_or_else(|| self.rust_file.clone());
+                match self.write(&path, overwrite) {
+                    Ok(()) => {
+                        self.message = Some(format!("Saved the Rust to {path}"));
+                        self.rust_file = path.clone();
+                        self.saved = Some(path);
+                        self.quit = quit;
+                    }
+                    // Stay open, so that the reason can be read.
+                    Err(error) => self.message = Some(error),
+                }
+            }
         }
     }
 
-    /// Save the decompiled Rust, and say how that went.
-    fn write(&self, path: &str, overwrite: bool) -> String {
+    /// Save the decompiled Rust. A file this session did not write is only
+    /// replaced with `overwrite`.
+    fn write(&self, path: &str, overwrite: bool) -> Result<(), String> {
         if !matches!(self.state, State::Ready) {
-            return "There is no decompiled Rust to save yet".into();
+            return Err("There is no decompiled Rust to save yet (:q quits)".into());
         }
-        let file = std::fs::OpenOptions::new()
+        let overwrite = overwrite || self.saved.as_deref() == Some(path);
+        std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .create_new(!overwrite)
-            .open(path);
-        let result = file.and_then(|mut f| f.write_all(self.rust_doc.text.as_bytes()));
-        match result {
-            Ok(()) => format!("Saved the Rust to {path}"),
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                format!("{path} exists: use :w! to replace it")
-            }
-            Err(e) => format!("Could not save {path}: {e}"),
-        }
+            .open(path)
+            .and_then(|mut file| file.write_all(self.rust_doc.text.as_bytes()))
+            .map_err(|e| match e.kind() {
+                ErrorKind::AlreadyExists => format!("{path} exists: add ! to replace it"),
+                _ => format!("Could not save {path}: {e}"),
+            })
     }
 
     fn search_key(&mut self, code: KeyCode) {
@@ -724,7 +745,7 @@ mod tests {
         let options = soroban_ret::DecompileOptions::default();
         let result = soroban_ret::decompile_with_options(&wasm, &options).unwrap();
         let rust = RustDoc::new(result.source);
-        let mut app = App::new(fixture.into(), wat.clone());
+        let mut app = App::new(fixture.into(), "out.rs".into(), wat.clone());
         app.update(Update::Done {
             links: Links::new(&rust, &wat),
             rust,
@@ -862,16 +883,25 @@ mod tests {
     #[test]
     fn writing_does_not_replace_a_file_unless_told_to() {
         let (mut app, _) = explore("test_auth");
+        let mut terminal = Terminal::new(TestBackend::new(300, 30)).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("out.rs");
         std::fs::write(&path, "mine").unwrap();
         let path = path.to_str().unwrap();
-        assert!(app.write(path, false).contains(":w!"));
+        app.rust_file = path.into();
+
+        // `:wq` that cannot save does not quit either.
+        let screen = press(&mut app, &mut terminal, ":wq\n");
+        assert!(screen.contains("add ! to replace it") && !app.quit);
         assert_eq!(std::fs::read_to_string(path).unwrap(), "mine");
-        app.write(path, true);
+        press(&mut app, &mut terminal, ":w!\n");
         assert_eq!(std::fs::read_to_string(path).unwrap(), app.rust_doc.text);
+        // Now it is this session's own file.
+        press(&mut app, &mut terminal, ":wq\n");
+        assert!(app.quit);
+
         app.state = State::Failed(String::new());
-        assert!(app.write(path, true).contains("no decompiled Rust"));
+        assert!(app.write(path, true).is_err());
     }
 
     #[test]

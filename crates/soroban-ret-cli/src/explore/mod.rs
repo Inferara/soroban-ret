@@ -27,7 +27,7 @@ pub fn run(contract: Contract) -> Result<(), String> {
         return Err("the explorer needs an interactive terminal".into());
     }
     let wat = Arc::new(WatDoc::new(&contract.wasm)?);
-    let mut app = App::new(contract.name, wat.clone());
+    let mut app = App::new(contract.name, contract.rust_file, wat.clone());
 
     let mut terminal = ratatui::try_init().map_err(|e| e.to_string())?;
     // The decompiler turns its own panics into errors, so only a panic in this
@@ -47,6 +47,9 @@ pub fn run(contract: Contract) -> Result<(), String> {
 
     let _ = execute!(stdout(), DisableMouseCapture);
     ratatui::restore();
+    if let Some(path) = &app.saved {
+        println!("Saved the Rust to {path}");
+    }
     result
 }
 

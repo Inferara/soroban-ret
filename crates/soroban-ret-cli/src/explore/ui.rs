@@ -26,9 +26,9 @@ const HELP: &str = " Tab, Shift+Tab    next or previous pane
  Esc               cancel or clear the search
  :                 command line, Tab completes:
     :fn NAME       go to a function      :42       go to a line
-    :w FILE        save the Rust         :hole     next hole
+    :w [FILE]      save the Rust         :hole     next hole
     :hide :show :only PANE               :set wrap, :set nowrap
- q  or  :q         quit
+ q  or  :q         quit, :wq saves first, ! replaces a file
 
  ●  the line's match on the other side
  ○  one of several places it could be
