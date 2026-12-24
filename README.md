@@ -131,6 +131,38 @@ the marks as a reading aid, not as proof.
 Bodies are decompiled in the background. A large contract can take minutes, and
 its bytecode and signatures can be read meanwhile.
 
+#### Research and AI
+
+| Key | Command | Does |
+|---|---|---|
+| `K` | `:doc NAME` | Explains the host function on the line. Works offline |
+| `a` | `:ask QUESTION` | Opens Claude Code or Codex, whichever is installed, on the selected function |
+| | `:claude QUESTION`, `:codex QUESTION` | The same, with the one you name |
+| `p` | `:portal WORDS` | Searches audit findings on the [Stellar Security Portal](https://stellarsecurityportal.com) |
+
+The agent runs in the same terminal, with your own account and settings. It
+gets the contract's file or address, the function and line you were on, and
+the tools of `soroban-ret mcp`, for that run only. Quit it to return to the
+explorer.
+
+The portal needs an API key, which you create on the API keys tab of your
+profile there. Save it once, or set `SOROBAN_RET_PORTAL_KEY`:
+
+```bash
+soroban-ret portal-key
+```
+
+A search sends only the words you type. With a key saved, an agent opened with
+`a` also gets the portal's own MCP server.
+
+[Raven](https://raven.stellar.org), Stellar's assistant, signs in through the
+browser, so add it to your agent once and it is there whenever you press `a`:
+
+```bash
+claude mcp add --transport http raven https://raven.stellar.org/mcp
+codex mcp add raven --url https://raven.stellar.org/mcp
+```
+
 ### For coding agents (MCP)
 
 `soroban-ret mcp` gives Claude Code, Codex and other MCP clients the same view
@@ -147,8 +179,9 @@ codex mcp add soroban-ret -- soroban-ret mcp
 | `read_rust` | Decompiled Rust with line numbers and the bytecode lines it was matched to |
 | `read_bytecode` | One function's bytecode, helpers included, and the Rust lines it was matched to |
 | `list_holes` | What could not be recovered, by function |
+| `explain_host_function` | What a host function does, by name |
 
-Each takes the path of a `.wasm` file, or a contract address with its network.
+The others take the path of a `.wasm` file, or a contract address with its network.
 The server only reads. A call waits up to 20 seconds for a large contract, then
 says that it is still decompiling. The server runs the binary it was started
 with, so reconnect it after rebuilding `soroban-ret`.

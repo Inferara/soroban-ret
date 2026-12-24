@@ -4,6 +4,7 @@
 //! Every tool names its contract, so there is no session state to set up. What
 //! has been decompiled is kept and reused by content.
 
+use crate::docs;
 use crate::explore::link::Target;
 use crate::explore::rust_doc::RustDoc;
 use crate::explore::wat_doc::WatDoc;
@@ -102,6 +103,12 @@ struct HoleArgs {
     contract: ContractArgs,
     /// Only the holes of this function
     function: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct HostFunctionArgs {
+    /// Name of the host function
+    name: String,
 }
 
 /// A contract, whose Rust arrives some time after its bytecode.
@@ -229,13 +236,16 @@ fn start(wasm: Vec<u8>) -> Result<Arc<Entry>, String> {
     });
     let target = entry.clone();
     decompile(wasm, entry.wat.clone(), move |update| {
-        *target.state() = match update {
+        let state = match update {
             Update::Signatures(rust) => State::Decompiling {
                 signatures: Some(Arc::new(rust)),
             },
             Update::Done(done) => State::Ready(Arc::from(done)),
             Update::Failed(error) => State::Failed(error),
+            // Only the explorer asks the portal.
+            Update::Portal { .. } => return,
         };
+        *target.state() = state;
         target.changed.notify_all();
     })?;
     Ok(entry)
@@ -290,6 +300,18 @@ impl Server {
             )
         })
         .await
+    }
+
+    /// What a Soroban host function does, with its arguments. Names are the ones after `;;` in the
+    /// bytecode, such as put_contract_data.
+    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
+    async fn explain_host_function(
+        &self,
+        Parameters(args): Parameters<HostFunctionArgs>,
+    ) -> Result<String, String> {
+        let doc = docs::find(&args.name);
+        doc.map(|d| d.render())
+            .ok_or_else(|| format!("No host function is called {}", args.name))
     }
 
     /// The places where the decompiler could not recover a value (`todo!()`), and other signs that

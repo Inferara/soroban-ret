@@ -1,9 +1,11 @@
 //! What the explorer shows and how input changes it. Drawing is in `ui`.
 
+use super::agent::{self, Agent};
 use super::command::{self, Command};
 use super::link::{Links, Target};
 use super::rust_doc::RustDoc;
 use super::wat_doc::WatDoc;
+use crate::{docs, portal};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -28,6 +30,27 @@ pub enum Update {
     Signatures(RustDoc),
     Done(Box<Decompiled>),
     Failed(String),
+    Portal {
+        /// Which `PortalRequest` this answers.
+        number: usize,
+        answer: Result<PortalAnswer, String>,
+    },
+}
+
+pub enum PortalQuestion {
+    Search(String),
+    Finding(u32),
+}
+
+pub enum PortalAnswer {
+    Findings { query: String, page: portal::Page },
+    Finding(Box<portal::Finding>),
+}
+
+/// A lookup to run in the background.
+pub struct PortalRequest {
+    pub number: usize,
+    pub question: PortalQuestion,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +125,23 @@ pub struct Search {
     pub typing: bool,
 }
 
+/// A box of text over the panes.
+pub struct Popup {
+    pub title: String,
+    pub text: String,
+    pub scroll: u16,
+    /// Findings to choose from, shown in place of the text.
+    pub findings: Vec<portal::Finding>,
+    pub selected: usize,
+}
+
+/// An agent to run in this terminal, once drawing is out of its way.
+pub struct AgentRequest {
+    /// `None` for whichever is installed.
+    pub agent: Option<Agent>,
+    pub prompt: String,
+}
+
 /// The `:` command line.
 #[derive(Default)]
 pub struct Prompt {
@@ -128,7 +168,7 @@ pub struct App {
     pub prompt: Prompt,
     /// Shown in place of the link description until the next key.
     pub message: Option<String>,
-    pub help: bool,
+    pub popup: Option<Popup>,
     /// Wrap long lines of code instead of cutting them off.
     pub wrap: bool,
     /// Whether each pane is shown, in the order of `Focus`.
@@ -138,6 +178,18 @@ pub struct App {
     pub rust_file: String,
     /// The file last saved in this session. It is ours to replace.
     pub saved: Option<String>,
+    /// How an agent's tools name this contract.
+    pub reference: String,
+    /// The agent used last in this session.
+    pub agent: Option<Agent>,
+    pub agent_request: Option<AgentRequest>,
+    pub portal_request: Option<PortalRequest>,
+    /// Number of the lookup being waited for. A late answer to another one, or
+    /// to one the user gave up on, is dropped.
+    waiting: Option<usize>,
+    lookups: usize,
+    /// The findings to go back to from one of them.
+    findings: Option<Popup>,
 }
 
 impl App {
@@ -170,12 +222,19 @@ impl App {
             search: Search::default(),
             prompt: Prompt::default(),
             message: None,
-            help: false,
+            popup: None,
             wrap: true,
             shown: [true; 3],
             quit: false,
             rust_file,
             saved: None,
+            reference: String::new(),
+            agent: None,
+            agent_request: None,
+            portal_request: None,
+            waiting: None,
+            lookups: 0,
+            findings: None,
         };
         app.show_function();
         app
@@ -185,7 +244,23 @@ impl App {
         matches!(self.state, State::Loading { .. })
     }
 
+    /// Whether something in the background will change the screen.
+    pub fn is_waiting(&self) -> bool {
+        self.is_loading() || self.waiting.is_some()
+    }
+
     pub fn update(&mut self, update: Update) {
+        let update = match update {
+            Update::Portal { number, answer } => {
+                if self.waiting == Some(number) {
+                    self.waiting = None;
+                    self.message = None;
+                    self.show_answer(answer);
+                }
+                return;
+            }
+            update => update,
+        };
         // Bodies move every line, so go back to the function being read rather
         // than to the line number.
         let reading = self
@@ -212,6 +287,7 @@ impl App {
                 self.state = State::Ready;
             }
             Update::Failed(error) => self.state = State::Failed(error),
+            Update::Portal { .. } => {}
         }
         match reading.filter(|_| self.focus == Focus::Rust) {
             Some((name, offset)) => {
@@ -312,6 +388,9 @@ impl App {
 
     pub fn key(&mut self, key: KeyEvent) {
         self.message = None;
+        if key.code == KeyCode::Esc && self.waiting.take().is_some() {
+            return;
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
                 KeyCode::Char('c') if self.search.typing => self.search = Search::default(),
@@ -332,13 +411,16 @@ impl App {
         if let Some(line) = self.prompt.line.take() {
             return self.prompt_key(key.code, line);
         }
-        if self.help {
-            self.help = false;
-            return;
+        if let Some(popup) = self.popup.take() {
+            return self.popup_key(key.code, popup);
         }
         match key.code {
             KeyCode::Char('q') => self.quit = true,
-            KeyCode::Char('?') => self.help = true,
+            KeyCode::Char('?') => self.show_help(),
+            KeyCode::Char('K') => self.explain(None),
+            // Not sent at once: a stray key must not start a conversation.
+            KeyCode::Char('p') => self.open_prompt("portal "),
+            KeyCode::Char('a') => self.open_prompt("ask "),
             KeyCode::Tab => self.cycle_focus(1),
             KeyCode::BackTab => self.cycle_focus(2),
             KeyCode::Down | KeyCode::Char('j') => self.move_cursor(|p| p.cursor + 1),
@@ -350,10 +432,7 @@ impl App {
             KeyCode::Left | KeyCode::Char('h') => self.scroll_sideways(-8),
             KeyCode::Right | KeyCode::Char('l') => self.scroll_sideways(8),
             KeyCode::Char('w') => self.set_wrap(!self.wrap),
-            KeyCode::Char(':') => {
-                self.prompt.line = Some(String::new());
-                self.prompt.recalled = self.prompt.history.len();
-            }
+            KeyCode::Char(':') => self.open_prompt(""),
             KeyCode::Char('1') => self.toggle(Focus::Functions),
             KeyCode::Char('2') => self.toggle(Focus::Rust),
             KeyCode::Char('3') => self.toggle(Focus::Wat),
@@ -466,6 +545,11 @@ impl App {
         }
     }
 
+    fn open_prompt(&mut self, line: &str) {
+        self.prompt.line = Some(line.into());
+        self.prompt.recalled = self.prompt.history.len();
+    }
+
     fn set_wrap(&mut self, wrap: bool) {
         self.wrap = wrap;
         self.rust.left = 0;
@@ -517,7 +601,10 @@ impl App {
     fn run(&mut self, command: Command) {
         match command {
             Command::Quit => self.quit = true,
-            Command::Help => self.help = true,
+            Command::Help => self.show_help(),
+            Command::Portal(query) => self.look_up(PortalQuestion::Search(query)),
+            Command::Doc(name) => self.explain(name.as_deref()),
+            Command::Ask { agent, question } => self.ask(agent, &question),
             Command::Line(line) => {
                 let (_, len) = self.pane();
                 let line = line.saturating_sub(1).min(len.saturating_sub(1));
@@ -569,6 +656,162 @@ impl App {
                 }
             }
         }
+    }
+
+    fn show_popup(&mut self, title: &str, text: String) {
+        self.popup = Some(Popup {
+            title: title.into(),
+            text,
+            scroll: 0,
+            findings: Vec::new(),
+            selected: 0,
+        });
+    }
+
+    /// `popup` was taken off the screen, and closes unless it is put back.
+    fn popup_key(&mut self, code: KeyCode, mut popup: Popup) {
+        let last = popup.findings.len().saturating_sub(1);
+        match code {
+            KeyCode::Down | KeyCode::Char('j') => {
+                popup.scroll = popup.scroll.saturating_add(1);
+                popup.selected = (popup.selected + 1).min(last);
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                popup.scroll = popup.scroll.saturating_sub(1);
+                popup.selected = popup.selected.saturating_sub(1);
+            }
+            KeyCode::PageDown | KeyCode::Char(' ') => {
+                popup.scroll = popup.scroll.saturating_add(10);
+                popup.selected = (popup.selected + 10).min(last);
+            }
+            KeyCode::PageUp => {
+                popup.scroll = popup.scroll.saturating_sub(10);
+                popup.selected = popup.selected.saturating_sub(10);
+            }
+            KeyCode::Enter if !popup.findings.is_empty() => {
+                let id = popup.findings[popup.selected].id;
+                self.look_up(PortalQuestion::Finding(id));
+            }
+            _ => {
+                // From a finding, back to the list it was opened from.
+                self.popup = self.findings.take();
+                return;
+            }
+        }
+        self.popup = Some(popup);
+    }
+
+    fn look_up(&mut self, question: PortalQuestion) {
+        self.lookups += 1;
+        self.waiting = Some(self.lookups);
+        self.message = Some("Asking the Security Portal... (Esc to stop waiting)".into());
+        self.portal_request = Some(PortalRequest {
+            number: self.lookups,
+            question,
+        });
+    }
+
+    fn show_answer(&mut self, answer: Result<PortalAnswer, String>) {
+        match answer {
+            Ok(PortalAnswer::Findings { query, page }) => {
+                let findings = page.items.unwrap_or_default();
+                if findings.is_empty() {
+                    self.message = Some(format!("No findings for \"{query}\""));
+                    return;
+                }
+                let title = match query.as_str() {
+                    "" => "Newest findings".to_string(),
+                    query => format!("Findings for \"{query}\""),
+                };
+                let title = format!("{title}: {} of {}", findings.len(), page.total);
+                self.findings = None;
+                self.show_popup(&title, String::new());
+                if let Some(popup) = &mut self.popup {
+                    popup.findings = findings;
+                }
+            }
+            Ok(PortalAnswer::Finding(finding)) => {
+                self.findings = self.popup.take();
+                self.show_popup(
+                    "Finding, from the Stellar Security Portal",
+                    finding.render(),
+                );
+            }
+            Err(error) => self.message = Some(error),
+        }
+    }
+
+    fn show_help(&mut self) {
+        self.show_popup("Keys", super::ui::HELP.into());
+    }
+
+    /// Names of the host functions called on the focused line.
+    fn host_calls(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = match self.focus {
+            Focus::Functions => Vec::new(),
+            Focus::Rust => {
+                let line = self.rust.cursor;
+                let anchors = self.rust_doc.function_at(line).map(|f| &f.anchors);
+                (anchors.into_iter().flatten())
+                    .filter(|a| a.lines.contains(&line))
+                    .map(|a| a.anchor.call.as_str())
+                    .collect()
+            }
+            Focus::Wat => (self.wat_doc.lines.get(self.wat.cursor))
+                .and_then(|l| l.split_once("  ;; "))
+                .map(|(_, name)| vec![name])
+                .unwrap_or_default(),
+        };
+        names.dedup();
+        names
+    }
+
+    fn explain(&mut self, name: Option<&str>) {
+        let names = name.map_or_else(|| self.host_calls(), |name| vec![name]);
+        let found: Vec<String> = (names.iter())
+            .filter_map(|name| docs::find(name))
+            .map(|doc| doc.render())
+            .collect();
+        if found.is_empty() {
+            self.message = Some(match name {
+                Some(name) => format!("No host function is called {name}"),
+                None => "No host function is recognized on this line (:doc NAME for any)".into(),
+            });
+            return;
+        }
+        self.show_popup("Host function", found.join("\n\n"));
+    }
+
+    /// Ask for an agent to be run on what is being read.
+    fn ask(&mut self, agent: Option<Agent>, question: &str) {
+        let place = match self.focus {
+            Focus::Wat => match self.wat_doc.function_at(self.wat.cursor) {
+                Some(f) => format!(
+                    "bytecode line {}, in the function with index {}",
+                    self.wat.cursor + 1,
+                    f.index
+                ),
+                None => format!("bytecode line {}", self.wat.cursor + 1),
+            },
+            Focus::Rust if self.rust_doc.function_at(self.rust.cursor).is_none() => {
+                format!("Rust line {}, outside any function", self.rust.cursor + 1)
+            }
+            _ => match self.items.get(self.functions.cursor) {
+                Some(item) if self.focus == Focus::Rust && !self.is_loading() => {
+                    format!(
+                        "Rust line {}, in the function `{}`",
+                        self.rust.cursor + 1,
+                        item.name
+                    )
+                }
+                Some(item) => format!("the function `{}`", item.name),
+                None => "its start".into(),
+            },
+        };
+        self.agent_request = Some(AgentRequest {
+            agent: agent.or(self.agent),
+            prompt: agent::prompt(&self.reference, &place, question),
+        });
     }
 
     /// Save the decompiled Rust. A file this session did not write is only
@@ -660,7 +903,7 @@ impl App {
             _ => return,
         };
         self.message = None;
-        self.help = false;
+        self.popup = None;
         self.focus = focus;
         if step == 0 {
             self.move_cursor(|p| {
@@ -908,6 +1151,79 @@ mod tests {
     }
 
     #[test]
+    fn host_functions_are_explained_from_either_side() {
+        let (mut app, mut terminal) = explore("test_auth");
+        let screen = press(&mut app, &mut terminal, "\n/for_args\nK");
+        assert!(screen.contains("require_auth_for_args(address"), "{screen}");
+        // Any key but the scrolling ones closes it and does nothing else.
+        press(&mut app, &mut terminal, "q");
+        assert!(app.popup.is_none() && !app.quit);
+        let screen = press(&mut app, &mut terminal, "\nK");
+        assert!(screen.contains("require_auth_for_args(address"), "{screen}");
+        press(&mut app, &mut terminal, "q:doc put_c");
+        app.key(KeyCode::Tab.into());
+        let screen = press(&mut app, &mut terminal, "\n");
+        assert!(screen.contains("put_contract_data(k: Val"), "{screen}");
+        let screen = press(&mut app, &mut terminal, "q1ggK");
+        assert!(
+            screen.contains("No host function is recognized"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn an_agent_is_told_the_contract_the_place_and_the_question() {
+        let (mut app, mut terminal) = explore("test_auth");
+        app.reference = "contract \"/x.wasm\"".into();
+        press(&mut app, &mut terminal, "ja\n");
+        let request = app.agent_request.take().unwrap();
+        assert_eq!(request.agent, None);
+        assert!(request.prompt.contains("/x.wasm") && request.prompt.contains("`fn2`"));
+        press(&mut app, &mut terminal, ":codex is it safe?\n");
+        let request = app.agent_request.take().unwrap();
+        assert_eq!(request.agent, Some(Agent::Codex));
+        assert!(request.prompt.ends_with("is it safe?"));
+    }
+
+    #[test]
+    fn portal_findings_open_and_close_back_to_the_list() {
+        use crate::portal::tests::{DETAIL, PAGE};
+        let (mut app, mut terminal) = explore("test_auth");
+        press(&mut app, &mut terminal, "pauth\n");
+        let request = app.portal_request.take().unwrap();
+        assert!(matches!(&request.question, PortalQuestion::Search(q) if q == "auth"));
+        let findings = |number| Update::Portal {
+            number,
+            answer: Ok(PortalAnswer::Findings {
+                query: "auth".into(),
+                page: serde_json::from_str(PAGE).unwrap(),
+            }),
+        };
+        // An answer to a lookup that was given up on is dropped.
+        press(&mut app, &mut terminal, "\x1b");
+        app.update(findings(request.number));
+        assert!(app.popup.is_none());
+
+        press(&mut app, &mut terminal, "pauth\n");
+        let request = app.portal_request.take().unwrap();
+        app.update(findings(request.number));
+        let screen = press(&mut app, &mut terminal, "\n");
+        assert!(screen.contains("Anyone can drain (Pool)"), "{screen}");
+        let request = app.portal_request.take().unwrap();
+        assert!(matches!(request.question, PortalQuestion::Finding(7)));
+        app.update(Update::Portal {
+            number: request.number,
+            answer: Ok(PortalAnswer::Finding(serde_json::from_str(DETAIL).unwrap())),
+        });
+        let screen = press(&mut app, &mut terminal, "j");
+        assert!(screen.contains("No **auth** check."), "{screen}");
+        let screen = press(&mut app, &mut terminal, "\x1b");
+        assert!(screen.contains("Findings for \"auth\""), "{screen}");
+        press(&mut app, &mut terminal, "\x1b");
+        assert!(app.popup.is_none());
+    }
+
+    #[test]
     fn panes_hide_and_come_back() {
         let (mut app, mut terminal) = explore("test_auth");
         let screen = press(&mut app, &mut terminal, "13");
@@ -925,7 +1241,7 @@ mod tests {
     #[test]
     fn it_draws_at_any_size() {
         let (mut app, _) = explore("test_auth");
-        app.help = true;
+        app.show_help();
         for (width, height) in [(1, 1), (10, 3), (60, 12), (99, 20), (300, 90)] {
             for focus in [Focus::Functions, Focus::Rust, Focus::Wat] {
                 app.focus = focus;

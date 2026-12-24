@@ -2,17 +2,17 @@
 //! follows the user's theme; every state also has a symbol, so none is told by
 //! color alone.
 
-use super::app::{App, Focus, Pane, State};
+use super::app::{App, Focus, Pane, Popup, State};
 use super::rust_doc::{RustDoc, TokenKind};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph};
+use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use soroban_ret::FnStatus;
 use std::ops::Range;
 
-const HELP: &str = " Tab, Shift+Tab    next or previous pane
+pub const HELP: &str = " Tab, Shift+Tab    next or previous pane
  1  2  3           hide or show functions, Rust, bytecode
  ↑ ↓  or  j k      move, the other side follows
  w                 wrap long lines, or cut them off
@@ -22,11 +22,16 @@ const HELP: &str = " Tab, Shift+Tab    next or previous pane
  Enter             open function, or cross to the matching line
  m                 next possible match
  ]  [              next or previous unresolved hole
+ K                 explain the host function on this line
+ a                 ask Claude Code or Codex about this function
+ p                 search findings on the Security Portal
  /  n  N           search this pane, next, previous
  Esc               cancel or clear the search
  :                 command line, Tab completes:
     :fn NAME       go to a function      :42       go to a line
     :w [FILE]      save the Rust         :hole     next hole
+    :doc NAME      explain a host function
+    :claude ASK, :codex ASK                ask with your own words
     :hide :show :only PANE               :set wrap, :set nowrap
  q  or  :q         quit, :wq saves first, ! replaces a file
 
@@ -94,24 +99,28 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Line::from(if app.search.typing {
             " Enter find  Esc cancel".to_string()
         } else if let Some(line) = &app.prompt.line {
-            format!(
-                " Tab complete  Esc cancel   {}",
+            let hint = if line.starts_with("ask ") {
+                "Leave the question empty for a general explanation".into()
+            } else if line.starts_with("portal ") {
+                "Words to look for in audit findings".into()
+            } else {
                 app.candidates(line).join("  ")
-            )
+            };
+            format!(" Tab complete  Enter run  Esc cancel   {hint}")
         } else if !app.search.query.is_empty() {
             format!(
                 " Search \"{}\"  n next  N previous  Esc clear",
                 app.search.query
             )
         } else {
-            " Tab pane  1 2 3 hide/show  w wrap  Enter jump  ] hole  / search  : command  ? help  q quit"
+            " Tab pane  1 2 3 hide  w wrap  Enter jump  ] hole  / search  K explain  a ask AI  p portal  ? help  q quit"
                 .to_string()
         })
         .dim(),
         keys,
     );
-    if app.help {
-        draw_help(frame);
+    if let Some(popup) = &mut app.popup {
+        draw_popup(frame, popup);
     }
 }
 
@@ -457,21 +466,64 @@ fn wat_spans(line: &str) -> Vec<Span<'_>> {
     ]
 }
 
-fn draw_help(frame: &mut Frame) {
-    let area = frame.area();
-    let height = (HELP.lines().count() as u16 + 2).min(area.height);
-    let width = 68.min(area.width);
-    let popup = Rect {
-        x: (area.width - width) / 2,
-        y: (area.height - height) / 2,
+fn draw_findings(frame: &mut Frame, popup: &Popup) {
+    let screen = frame.area();
+    let width = 110.min(screen.width);
+    let height = (popup.findings.len() as u16 + 2).min(screen.height);
+    let area = Rect {
+        x: (screen.width - width) / 2,
+        y: (screen.height - height) / 2,
         width,
         height,
     };
-    frame.render_widget(Clear, popup);
-    frame.render_widget(
-        Paragraph::new(HELP).block(Block::bordered().title(" Keys, any key closes ")),
-        popup,
-    );
+    let rows = usize::from(height.saturating_sub(2));
+    let top = (popup.selected + 1).saturating_sub(rows);
+    let lines: Vec<Line> = (popup.findings.iter().enumerate())
+        .skip(top)
+        .take(rows)
+        .map(|(i, finding)| {
+            let line = Line::from(format!(" {}", finding.summary()));
+            line.style(if i == popup.selected {
+                cursor_style(true)
+            } else {
+                Style::new()
+            })
+        })
+        .collect();
+    let block = Block::bordered()
+        .title(format!(" {} ", popup.title))
+        .title_bottom(" j k move, Enter open, Esc close ");
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_popup(frame: &mut Frame, popup: &mut Popup) {
+    let screen = frame.area();
+    if !popup.findings.is_empty() {
+        return draw_findings(frame, popup);
+    }
+    let width = 80.min(screen.width);
+    let text = Paragraph::new(popup.text.as_str()).wrap(Wrap { trim: false });
+    let rows = text.line_count(width.saturating_sub(2)) as u16;
+    let height = rows.saturating_add(2).min(screen.height);
+    let hidden = (rows + 2).saturating_sub(height);
+    popup.scroll = popup.scroll.min(hidden);
+    let area = Rect {
+        x: (screen.width - width) / 2,
+        y: (screen.height - height) / 2,
+        width,
+        height,
+    };
+    let keys = if hidden > 0 {
+        " j k scroll, any other key closes "
+    } else {
+        " any key closes "
+    };
+    let block = Block::bordered()
+        .title(format!(" {} ", popup.title))
+        .title_bottom(keys);
+    frame.render_widget(Clear, area);
+    frame.render_widget(text.scroll((popup.scroll, 0)).block(block), area);
 }
 
 #[cfg(test)]

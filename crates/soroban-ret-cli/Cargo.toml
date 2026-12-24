@@ -25,15 +25,22 @@ wasmparser = { workspace = true }
 wasmprinter = { workspace = true }
 stellar-xdr = { workspace = true }
 # The `tui` explorer. `ratatui` re-exports the crossterm it draws with.
-ratatui = "0.30"
+ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
 # Downloading a contract by address over Stellar RPC. The system trust store is
 # used so that a company proxy's certificate works.
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier", "json"] }
 sha2 = "0.10"
+# Keeping the Security Portal API key.
+dirs = { workspace = true }
+rpassword = "7"
 # The `mcp` server.
 rmcp = { version = "3", default-features = false, features = ["macros", "schemars", "server", "transport-io"] }
 serde = { workspace = true }
 tokio = { version = "1", features = ["rt-multi-thread"] }
+
+# Ctrl+C must not end the explorer while an agent runs in its terminal.
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.3"
 
 [dev-dependencies]
 assert_cmd = "2"

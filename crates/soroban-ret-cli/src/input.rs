@@ -52,6 +52,9 @@ pub struct Contract {
     pub name: String,
     /// File name for its Rust, when the user gives none.
     pub rust_file: String,
+    /// How to name it to the MCP server's tools, or `None` when it came from a
+    /// server that they do not know.
+    pub reference: Option<String>,
     pub wasm: Vec<u8>,
 }
 
@@ -74,7 +77,7 @@ pub fn load(
         .and_then(|s| s.parse::<ScAddress>().ok())
         .filter(|a| matches!(a, ScAddress::Contract(_)));
     if let Some(address) = address.filter(|_| !input.exists()) {
-        let (url, network) = match (rpc_url, network) {
+        let (url, network_name) = match (rpc_url, network) {
             (Some(url), network) => (url, network.map_or("custom RPC", Network::name)),
             (None, Some(network)) => (network.rpc_url(), network.name()),
             (None, None) => {
@@ -84,11 +87,17 @@ pub fn load(
                 ));
             }
         };
-        eprintln!("Downloading {} from {network}...", input.display());
+        eprintln!("Downloading {} from {network_name}...", input.display());
         let wasm = download(address, url)?;
         return Ok(Contract {
-            name: format!("{} ({network})", input.display()),
+            name: format!("{} ({network_name})", input.display()),
             rust_file: format!("{}.rs", input.display()),
+            reference: rpc_url.is_none().then(|| {
+                format!(
+                    "contract \"{}\", network \"{network_name}\"",
+                    input.display()
+                )
+            }),
             wasm,
         });
     }
@@ -96,12 +105,19 @@ pub fn load(
         std::fs::read(input).map_err(|e| format!("Error reading {}: {e}", input.display()))?;
     Ok(Contract {
         name: input.display().to_string(),
+        reference: Some(file_reference(input)),
         rust_file: format!(
             "{}.rs",
             input.file_stem().unwrap_or_default().to_string_lossy()
         ),
         wasm,
     })
+}
+
+/// How to name a file to the MCP server's tools, wherever that runs.
+pub fn file_reference(path: &Path) -> String {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    format!("contract {:?}", path.to_string_lossy())
 }
 
 fn download(contract: ScAddress, url: &str) -> Result<Vec<u8>, String> {
@@ -158,6 +174,18 @@ fn data_key(contract: ScAddress, key: ScVal) -> LedgerKey {
     })
 }
 
+pub fn http_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(30)))
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .build()
+        .into()
+}
+
 fn ledger_entry(url: &str, key: &LedgerKey, missing: &str) -> Result<LedgerEntryData, String> {
     let key = key
         .to_xdr_base64(Limits::none())
@@ -168,16 +196,7 @@ fn ledger_entry(url: &str, key: &LedgerKey, missing: &str) -> Result<LedgerEntry
         "method": "getLedgerEntries",
         "params": { "keys": [key] },
     });
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(30)))
-        .tls_config(
-            ureq::tls::TlsConfig::builder()
-                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-                .build(),
-        )
-        .build()
-        .into();
-    let response: serde_json::Value = agent
+    let response: serde_json::Value = http_agent()
         .post(url)
         .send_json(&request)
         .and_then(|mut r| r.body_mut().read_json())

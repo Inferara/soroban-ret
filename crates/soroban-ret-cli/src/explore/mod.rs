@@ -1,6 +1,7 @@
 //! `soroban-ret tui`: a terminal explorer that shows a contract's decompiled
 //! Rust beside its bytecode.
 
+mod agent;
 mod app;
 mod command;
 pub mod link;
@@ -8,18 +9,22 @@ pub mod rust_doc;
 mod ui;
 pub mod wat_doc;
 
-use crate::input::Contract;
-use app::App;
+use crate::config::portal_key;
+use crate::input::{Contract, file_reference};
+use crate::portal::{self, Portal};
+use app::{App, PortalAnswer, PortalQuestion, PortalRequest};
 pub use app::{Decompiled, Update};
 use link::Links;
 use ratatui::crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind,
 };
 use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::{EnterAlternateScreen, enable_raw_mode};
 use rust_doc::RustDoc;
+use sha2::{Digest, Sha256};
 use std::io::{IsTerminal, stdout};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 use wat_doc::WatDoc;
 
@@ -29,6 +34,10 @@ pub fn run(contract: Contract) -> Result<(), String> {
     }
     let wat = Arc::new(WatDoc::new(&contract.wasm)?);
     let mut app = App::new(contract.name, contract.rust_file, wat.clone());
+    app.reference = match contract.reference {
+        Some(reference) => reference,
+        None => keep_copy(&contract.wasm)?,
+    };
 
     let mut terminal = ratatui::try_init().map_err(|e| e.to_string())?;
     // The decompiler turns its own panics into errors, so only a panic in this
@@ -44,10 +53,11 @@ pub fn run(contract: Contract) -> Result<(), String> {
     let _ = execute!(stdout(), EnableMouseCapture);
 
     let (send, updates) = channel();
+    let lookups = send.clone();
     let result = decompile(contract.wasm, wat, move |update| {
         let _ = send.send(update);
     })
-    .and_then(|()| event_loop(&mut terminal, &mut app, &updates));
+    .and_then(|()| event_loop(&mut terminal, &mut app, &updates, &lookups));
 
     let _ = execute!(stdout(), DisableMouseCapture);
     ratatui::restore();
@@ -55,6 +65,65 @@ pub fn run(contract: Contract) -> Result<(), String> {
         println!("Saved the Rust to {path}");
     }
     result
+}
+
+/// Save a contract that an agent's tools could not download by themselves.
+fn keep_copy(wasm: &[u8]) -> Result<String, String> {
+    let hash: String = (Sha256::digest(wasm).iter().take(8))
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let path = std::env::temp_dir().join(format!("soroban-ret-{hash}.wasm"));
+    std::fs::write(&path, wasm).map_err(|e| format!("saving {}: {e}", path.display()))?;
+    Ok(file_reference(&path))
+}
+
+/// Ask the Security Portal without holding up the screen.
+fn look_up(request: PortalRequest, updates: Sender<Update>) {
+    std::thread::spawn(move || {
+        let ask = || {
+            let key = portal_key().ok_or(
+                "To search the Security Portal, save your API key: quit and run \
+                 `soroban-ret portal-key`",
+            )?;
+            let portal = Portal {
+                url: portal::URL.into(),
+                key,
+            };
+            Ok(match request.question {
+                PortalQuestion::Search(query) => PortalAnswer::Findings {
+                    page: portal.search(&query)?,
+                    query,
+                },
+                PortalQuestion::Finding(id) => PortalAnswer::Finding(portal.finding(id)?.into()),
+            })
+        };
+        let _ = updates.send(Update::Portal {
+            number: request.number,
+            answer: ask(),
+        });
+    });
+}
+
+/// Give the terminal to an agent, and take it back when the user leaves it.
+fn run_agent(
+    terminal: &mut ratatui::DefaultTerminal,
+    app: &mut App,
+    request: app::AgentRequest,
+) -> Result<(), String> {
+    let _ = execute!(stdout(), DisableMouseCapture);
+    ratatui::restore();
+    let result = agent::run(request.agent, &request.prompt);
+    enable_raw_mode().map_err(|e| e.to_string())?;
+    execute!(stdout(), EnterAlternateScreen, EnableMouseCapture).map_err(|e| e.to_string())?;
+    terminal.clear().map_err(|e| e.to_string())?;
+    app.message = Some(match result {
+        Ok(agent) => {
+            app.agent = Some(agent);
+            format!("Back from {}", agent.name())
+        }
+        Err(error) => error,
+    });
+    Ok(())
 }
 
 /// Decompile in the background: a large contract can take minutes, and its
@@ -98,16 +167,23 @@ fn event_loop(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut App,
     updates: &Receiver<Update>,
+    lookups: &Sender<Update>,
 ) -> Result<(), String> {
     while !app.quit {
         while let Ok(update) = updates.try_recv() {
             app.update(update);
         }
+        if let Some(request) = app.agent_request.take() {
+            run_agent(terminal, app, request)?;
+        }
+        if let Some(request) = app.portal_request.take() {
+            look_up(request, lookups.clone());
+        }
         terminal
             .draw(|frame| ui::draw(frame, app))
             .map_err(|e| e.to_string())?;
         // Wake up without input only while there is a result to wait for.
-        let wait = Duration::from_millis(if app.is_loading() { 100 } else { 60_000 });
+        let wait = Duration::from_millis(if app.is_waiting() { 100 } else { 60_000 });
         if !event::poll(wait).map_err(|e| e.to_string())? {
             continue;
         }
@@ -119,7 +195,11 @@ fn event_loop(
                 Event::Mouse(mouse) => app.mouse(mouse),
                 _ => {}
             }
-            if app.quit || !event::poll(Duration::ZERO).map_err(|e| e.to_string())? {
+            if app.quit
+                || app.agent_request.is_some()
+                || app.portal_request.is_some()
+                || !event::poll(Duration::ZERO).map_err(|e| e.to_string())?
+            {
                 break;
             }
         }

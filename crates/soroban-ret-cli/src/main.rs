@@ -1,6 +1,9 @@
+mod config;
+mod docs;
 mod explore;
 mod input;
 mod mcp;
+mod portal;
 
 use clap::{Parser, Subcommand};
 use input::InputArgs;
@@ -69,6 +72,8 @@ enum Command {
     },
     /// Serve contracts to a coding agent over the Model Context Protocol (stdio)
     Mcp,
+    /// Save your Stellar Security Portal API key, asked for or read from stdin
+    PortalKey,
 }
 
 /// Render the per-contract recovery signals as a JSON document.
@@ -159,6 +164,7 @@ fn main() {
     // the client's log.
     let done = match &cli.command {
         Some(Command::Tui { input }) => Some(input.load().and_then(explore::run)),
+        Some(Command::PortalKey) => Some(config::save_portal_key()),
         Some(Command::Mcp) => Some(mcp::run()),
         None => None,
     };

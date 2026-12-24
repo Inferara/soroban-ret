@@ -22,6 +22,13 @@ is checked against the hash the contract points to.
 Codex and other MCP clients: an overview, Rust and bytecode with the lines each
 was matched to, and the holes.
 
+### Added — research and AI in the explorer
+
+`K` explains the host function on the current line, `a` opens Claude Code or
+Codex on the selected function with the MCP server attached, and `p` searches
+audit findings on the Stellar Security Portal, with an API key saved by
+`soroban-ret portal-key`. The MCP server gains `explain_host_function`.
+
 ### Fixed — code the passes cut at a stray trap leaves a hole (issue #80)
 
 Stage 4r strips a function's trailing bare `panic!()`, the lift's artifact of

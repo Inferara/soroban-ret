@@ -308,6 +308,7 @@ fn mcp_answers_a_client_over_stdio() {
         names,
         [
             "contract_overview",
+            "explain_host_function",
             "list_holes",
             "read_bytecode",
             "read_rust"

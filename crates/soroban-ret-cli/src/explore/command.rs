@@ -1,6 +1,8 @@
 //! The `:` command line: what can be typed, and what it means.
 
+use super::agent::Agent;
 use super::app::Focus;
+use crate::docs;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
@@ -15,6 +17,15 @@ pub enum Command {
     Hide(Focus),
     Only(Focus),
     ClearSearch,
+    /// Search the Security Portal's findings.
+    Portal(String),
+    /// Explain a host function; `None` for the one on the current line.
+    Doc(Option<String>),
+    /// Ask an agent about the current function; `None` for any installed one.
+    Ask {
+        agent: Option<Agent>,
+        question: String,
+    },
     Write {
         /// `None` for the file saved last, or one named after the contract.
         path: Option<String>,
@@ -24,7 +35,11 @@ pub enum Command {
 }
 
 /// Names as completed, and shorter ones that vim users will try.
-const NAMES: [(&str, &[&str]); 13] = [
+const NAMES: [(&str, &[&str]); 18] = [
+    ("ask", &[]),
+    ("claude", &[]),
+    ("codex", &[]),
+    ("doc", &["K"]),
     ("fn", &["f"]),
     ("help", &["h"]),
     ("hide", &[]),
@@ -32,6 +47,7 @@ const NAMES: [(&str, &[&str]); 13] = [
     ("nohlsearch", &["noh"]),
     ("nowrap", &[]),
     ("only", &["on"]),
+    ("portal", &[]),
     ("quit", &["q", "q!", "qa", "qa!"]),
     ("set", &["se"]),
     ("show", &[]),
@@ -87,6 +103,16 @@ pub fn parse(line: &str) -> Result<Option<Command>, String> {
         ("show", _) => Command::Show(pane(argument)?),
         ("hide", _) => Command::Hide(pane(argument)?),
         ("only", _) => Command::Only(pane(argument)?),
+        ("portal", _) => Command::Portal(argument.into()),
+        ("doc", _) => Command::Doc((!argument.is_empty()).then(|| argument.into())),
+        ("ask" | "claude" | "codex", _) => Command::Ask {
+            agent: match name {
+                "claude" => Some(Agent::Claude),
+                "codex" => Some(Agent::Codex),
+                _ => None,
+            },
+            question: argument.into(),
+        },
         ("fn", "") => return Err("Name a function, for example :fn transfer".into()),
         ("fn", _) => Command::Function(argument.into()),
         _ => Command::Write {
@@ -106,6 +132,7 @@ pub fn candidates<'a>(line: &str, functions: impl Iterator<Item = &'a str>) -> V
     };
     let options: Vec<&str> = match word {
         "fn" | "f" => functions.collect(),
+        "doc" => docs::all().iter().map(|d| d.name.as_str()).collect(),
         "show" | "hide" | "only" | "on" => PANES.iter().map(|(n, _)| *n).collect(),
         "set" | "se" => vec!["nowrap", "wrap"],
         _ => Vec::new(),
