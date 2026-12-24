@@ -2344,10 +2344,27 @@ pub(super) fn fresh_map_set_chain(e: &SorobanExpr) -> Option<Vec<(&SorobanExpr, 
 /// ```
 fn try_fresh_map_chain(e: &SorobanExpr) -> Option<TokenStream> {
     let links = fresh_map_set_chain(e)?;
+    let variable = |v: &SorobanExpr| {
+        let v = match v {
+            SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            } if method == "clone" && args.is_empty() => object,
+            v => v,
+        };
+        matches!(
+            v,
+            SorobanExpr::NamedLocal(_) | SorobanExpr::Local(_) | SorobanExpr::Param(_)
+        )
+    };
+    // One variable is no mix of types: the map holds values of its type, and
+    // takes another one later (aqua's `withdraw`).
+    let one_variable = matches!(links.as_slice(), [(_, v)] if variable(v));
     let rendered: Vec<(TokenStream, TokenStream)> = links
         .iter()
         .map(|(k, v)| {
-            let v = if is_never_rooted(v) {
+            let v = if is_never_rooted(v) || one_variable {
                 generate_expr(v)
             } else {
                 generate_val_elem(v)
@@ -2358,9 +2375,20 @@ fn try_fresh_map_chain(e: &SorobanExpr) -> Option<TokenStream> {
     let parts: Vec<&TokenStream> = rendered.iter().flat_map(|(k, v)| [k, v]).collect();
     let acc = fresh_acc_ident("map_acc", &parts);
     let sets = rendered.iter().map(|(k, v)| quote! { #acc.set(#k, #v); });
+    // Lost keys give no key type, and rustc would fall back to `()`.
+    let key = if links.iter().all(|(k, _)| is_never_rooted(k)) {
+        quote! { Val }
+    } else {
+        quote! { _ }
+    };
+    let value = if one_variable {
+        quote! { _ }
+    } else {
+        quote! { Val }
+    };
     Some(quote! {
         {
-            let mut #acc: Map<_, Val> = Map::new(&env);
+            let mut #acc: Map<#key, #value> = Map::new(&env);
             #(#sets)*
             #acc
         }
@@ -4226,7 +4254,20 @@ mod generate_expr_tests {
         };
         assert_eq!(
             collapse(&s(generate_expr(&map))),
-            "{ let mut map_acc : Map < _ , Val > = Map :: new (& env) ; map_acc . set (k , IntoVal :: < _ , Val > :: into_val (& (x) , & env)) ; map_acc }"
+            "{ let mut map_acc : Map < _ , _ > = Map :: new (& env) ; map_acc . set (k , x) ; map_acc }"
+        );
+        // A second value may be of another type.
+        let two = SorobanExpr::MethodCall {
+            object: boxed(map),
+            method: "set".into(),
+            args: vec![
+                SorobanExpr::Param("l".into()),
+                SorobanExpr::Param("y".into()),
+            ],
+        };
+        assert!(
+            collapse(&s(generate_expr(&two)))
+                .contains("map_acc . set (l , IntoVal :: < _ , Val > :: into_val (& (y) , & env))")
         );
     }
 

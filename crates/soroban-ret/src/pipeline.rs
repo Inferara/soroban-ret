@@ -982,7 +982,7 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
 
         // Stage 4v: Recover has-guarded StorageGet return values.
         for func in &mut contract_module.functions {
-            recover_has_get_return_value(func, &registry);
+            recover_has_get_return_value(func, &wasm_module);
         }
         log::trace!("Pipeline pass: stage_4v recover_has_get_return_value");
 
@@ -9456,127 +9456,90 @@ fn ends_in_unread_typed_get(body: &[SorobanStmt]) -> bool {
     )
 }
 
+/// Recover the return value of a function that ends in a `has`-guarded read
+/// whose result the lift dropped:
+///
+/// ```text
+/// if has(k) { get(k).unwrap(); extend_ttl(k); }
+///   → if has(k) { let value = get(k).unwrap(); extend_ttl(k); value } else { d }
+/// ```
+///
+/// `d` is what the bytecode returns for a missing key
+/// ([`crate::pattern::lifter::missing_key_default`]), or a hole: it used to be
+/// the type's zero, and aqua's `get_rewards_state` defaults to `true` (issue
+/// #66). Only the read the function ends in is its value; one further up is a
+/// statement of its own.
+fn recover_has_get_return_value(
+    func: &mut crate::ir::high_level_ir::ContractFn,
+    module: &WasmModule,
+) {
+    let Some(
+        returns @ (ScSpecTypeDef::I128
+        | ScSpecTypeDef::I64
+        | ScSpecTypeDef::I32
+        | ScSpecTypeDef::U128
+        | ScSpecTypeDef::U64
+        | ScSpecTypeDef::U32
+        | ScSpecTypeDef::Bool),
+    ) = &func.return_type
+    else {
+        return;
+    };
+    let Some(SorobanStmt::If {
+        condition: SorobanExpr::StorageHas { storage_type, key },
+        then_body,
+        else_body,
+    }) = func.body.last_mut()
+    else {
+        return;
+    };
+    let read = matches!(then_body.first(), Some(SorobanStmt::Expr(SorobanExpr::StorageGet {
+        storage_type: st,
+        key: k,
+        unwrap: true,
+        ..
+    })) if st == storage_type && k == key);
+    if !read || !else_body.is_empty() || then_body.len() < 2 {
+        return;
+    }
+    let Some(SorobanStmt::Expr(get)) = then_body.first().cloned() else {
+        return;
+    };
+    then_body[0] = SorobanStmt::Let {
+        name: "value".to_string(),
+        mutable: false,
+        value: get,
+    };
+    // The key made again under its own name (a reused WASM local) is the
+    // outer one.
+    if let SorobanExpr::NamedLocal(key_name) = key.as_ref() {
+        then_body.retain(|s| !matches!(s, SorobanStmt::Let { name, .. } if name == key_name));
+    }
+    then_body.push(SorobanStmt::Expr(SorobanExpr::NamedLocal(
+        "value".to_string(),
+    )));
+    let params: Vec<ScSpecTypeDef> = func.params.iter().map(|p| p.type_def.clone()).collect();
+    let default = module
+        .exports
+        .functions
+        .iter()
+        .find(|e| e.name == func.name)
+        .and_then(|e| {
+            crate::pattern::lifter::missing_key_default(module, e.func_index, &params, returns)
+        });
+    if default.is_some() {
+        cov_mark::hit!(missing_key_default_proven);
+    } else {
+        cov_mark::hit!(missing_key_default_holed);
+    }
+    *else_body = vec![SorobanStmt::Expr(
+        default.unwrap_or(SorobanExpr::UnknownVal),
+    )];
+}
+
 /// Remove `Let { value: SymbolLiteral(_), ... }` bindings that shadow function parameters.
 /// These are enum discriminant artifacts from the lifter (e.g., `let amount = symbol_short!("Allowance")`)
 /// that incorrectly shadow parameters with wrong values. Recurses into nested bodies.
-/// Recover return values from has-guarded StorageGet in non-void functions.
-///
-/// Pattern: `if has(key) { get(key).unwrap(); side_effects... }` where the
-/// get() result is discarded. In the original source, the get result was the
-/// return value (e.g., `read_balance` returning `i128`). WASM local reuse +
-/// dead-store elimination converted the Let to a bare Expr.
-///
-/// Transform: capture the get result in a Let, add it as a tail return,
-/// and add an else branch with the appropriate zero value.
-fn recover_has_get_return_value(
-    func: &mut crate::ir::high_level_ir::ContractFn,
-    _registry: &TypeRegistry,
-) {
-    // Only for functions with numeric return types where we know the default value.
-    let zero_expr = match &func.return_type {
-        Some(ScSpecTypeDef::I128) => SorobanExpr::I128Literal(0),
-        Some(ScSpecTypeDef::I64) => SorobanExpr::I64Literal(0),
-        Some(ScSpecTypeDef::I32) => SorobanExpr::I32Literal(0),
-        Some(ScSpecTypeDef::U128) => SorobanExpr::U128Literal(0),
-        Some(ScSpecTypeDef::U64) => SorobanExpr::U64Literal(0),
-        Some(ScSpecTypeDef::U32) => SorobanExpr::U32Literal(0),
-        Some(ScSpecTypeDef::Bool) => SorobanExpr::BoolLiteral(false),
-        _ => return,
-    };
-
-    recover_has_get_in_stmts(&mut func.body, &zero_expr);
-}
-
-fn recover_has_get_in_stmts(stmts: &mut [SorobanStmt], zero_expr: &SorobanExpr) {
-    for stmt in stmts.iter_mut() {
-        if let SorobanStmt::If {
-            condition,
-            then_body,
-            else_body,
-        } = stmt
-        {
-            // Recurse into nested bodies first.
-            recover_has_get_in_stmts(then_body, zero_expr);
-            recover_has_get_in_stmts(else_body, zero_expr);
-
-            // Check pattern: condition is StorageHas, body starts with Expr(StorageGet),
-            // body has more than 1 statement, and else is empty.
-            let is_has_condition = matches!(condition, SorobanExpr::StorageHas { .. });
-            if !is_has_condition || !else_body.is_empty() || then_body.len() < 2 {
-                continue;
-            }
-
-            // Check that body[0] is a standalone Expr(StorageGet { unwrap: true })
-            // with matching key and storage type.
-            let (has_st, has_key) = if let SorobanExpr::StorageHas { storage_type, key } = condition
-            {
-                (*storage_type, key.clone())
-            } else {
-                continue;
-            };
-
-            let matches_get = matches!(
-                &then_body[0],
-                SorobanStmt::Expr(SorobanExpr::StorageGet {
-                    storage_type,
-                    key,
-                    unwrap: true,
-                    ..
-                }) if *storage_type == has_st && *key == has_key
-            );
-
-            if !matches_get {
-                continue;
-            }
-
-            // Transform: convert Expr(StorageGet) to Let, add tail return + else default.
-            let binding_name = "value".to_string();
-
-            // Replace body[0] with Let binding.
-            let get_expr = if let SorobanStmt::Expr(e) = &then_body[0] {
-                e.clone()
-            } else {
-                continue;
-            };
-            then_body[0] = SorobanStmt::Let {
-                name: binding_name.clone(),
-                mutable: false,
-                value: get_expr,
-            };
-
-            // Remove redundant key re-creation lets: when the has() key is
-            // NamedLocal("X") and the then-body re-creates `let X = ...`,
-            // it's a WASM local reuse artifact. The outer-scope binding
-            // already provides the same value, so the inner Let is redundant.
-            if let SorobanExpr::NamedLocal(key_name) = has_key.as_ref() {
-                let key_name = key_name.clone();
-                then_body.retain(
-                    |stmt| !matches!(stmt, SorobanStmt::Let { name, .. } if *name == key_name),
-                );
-            }
-
-            // Append the variable as a tail return at the end of then_body.
-            then_body.push(SorobanStmt::Expr(SorobanExpr::NamedLocal(binding_name)));
-
-            // Add else branch with zero default.
-            *else_body = vec![SorobanStmt::Expr(zero_expr.clone())];
-        }
-
-        // Also recurse into Match/Loop/Block.
-        match stmt {
-            SorobanStmt::Match { arms, .. } => {
-                for arm in arms.iter_mut() {
-                    recover_has_get_in_stmts(&mut arm.body, zero_expr);
-                }
-            }
-            SorobanStmt::Loop { body } | SorobanStmt::Block(body) => {
-                recover_has_get_in_stmts(body, zero_expr);
-            }
-            _ => {}
-        }
-    }
-}
-
 fn remove_symbol_param_shadows(stmts: &mut Vec<SorobanStmt>, param_names: &[String]) {
     stmts.retain(|stmt| {
         if let SorobanStmt::Let {
