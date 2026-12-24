@@ -6,6 +6,7 @@ use super::command::{self, Command};
 use super::link::{Links, Target};
 use super::mention::Mention;
 use super::rust_doc::RustDoc;
+use super::theme::{self, Theme};
 use super::view::{Place, Spot};
 use super::wat_doc::WatDoc;
 use crate::{docs, portal};
@@ -214,6 +215,9 @@ pub struct App {
     pub popup: Option<Popup>,
     /// Wrap long lines of code instead of cutting them off.
     pub wrap: bool,
+    pub colors: theme::Choice,
+    /// The theme that suits the terminal.
+    pub detected: Theme,
     /// Whether each pane is shown, in the order of `Focus`.
     pub shown: [bool; 3],
     pub quit: bool,
@@ -286,6 +290,8 @@ impl App {
             message: None,
             popup: None,
             wrap: true,
+            colors: theme::Choice::Auto,
+            detected: Theme::Terminal,
             shown: [true; 3],
             quit: false,
             rust_file,
@@ -1033,6 +1039,7 @@ impl App {
             }
             Command::Hole => self.go_to_hole(true),
             Command::Wrap(wrap) => self.set_wrap(wrap),
+            Command::Colors(choice) => self.colors = choice,
             Command::Show(pane) => self.shown[pane as usize] = true,
             Command::Hide(pane) => {
                 if self.is_shown(pane) {

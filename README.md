@@ -134,6 +134,12 @@ events, errors). `●` marks a call with only one possible place, `○` one of
 several. A line with no host call has no match, and the explorer says so. Treat
 the marks as a reading aid, not as proof.
 
+The colors are chosen for contrast, for a dark or a light terminal, which the
+explorer tells by asking the terminal for its background. `:colors dark` and
+`:colors light` choose for yourself, and `:colors terminal` uses the terminal's
+own colors, as the explorer also does when `NO_COLOR` is set or the terminal
+shows fewer than 256 colors.
+
 The explorer remembers which panes are shown, whether lines wrap, and where you
 were in each contract, and opens the same way next time, even if you closed the
 terminal's window without quitting.

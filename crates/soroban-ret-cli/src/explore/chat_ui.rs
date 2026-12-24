@@ -3,10 +3,11 @@
 use super::chat::{Chat, Entry, Input, Step, StepState, Took};
 use super::markdown::{self, Row};
 use super::mention::Mention;
+use super::theme;
 use super::ui::spinner;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
-use ratatui::style::{Modifier, Style, Stylize};
+use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -68,7 +69,7 @@ pub fn draw(frame: &mut Frame, chat: &mut Chat, area: Rect, about: &About) {
             width: columns.len() as u16,
             height: 1,
         };
-        let style = Style::new().add_modifier(Modifier::REVERSED);
+        let style = Style::new().bg(theme::KEY).bold();
         frame.buffer_mut().set_style(area, style);
     }
 
@@ -76,7 +77,10 @@ pub fn draw(frame: &mut Frame, chat: &mut Chat, area: Rect, about: &About) {
         0 => format!(" You are {} ", about.place),
         rows => format!(" {rows} more rows below "),
     };
-    let rule = Block::new().borders(Borders::TOP).dim().title(title);
+    let rule = Block::new()
+        .borders(Borders::TOP)
+        .border_style(theme::BORDER)
+        .title(Line::from(title).reset().dim());
     let box_area = rule.inner(input);
     frame.render_widget(rule, input);
     let first = (cursor.0 + 1).saturating_sub(MAX_INPUT);

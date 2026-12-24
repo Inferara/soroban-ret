@@ -2,6 +2,7 @@
 
 use super::agent::Agent;
 use super::app::Focus;
+use super::theme;
 use crate::docs;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -13,6 +14,7 @@ pub enum Command {
     Function(String),
     Hole,
     Wrap(bool),
+    Colors(theme::Choice),
     Show(Focus),
     Hide(Focus),
     Only(Focus),
@@ -45,10 +47,11 @@ pub enum Command {
 }
 
 /// Names as completed, and shorter ones that vim users will try.
-const NAMES: [(&str, &[&str]); 21] = [
+const NAMES: [(&str, &[&str]); 22] = [
     ("ask", &[]),
     ("claude", &[]),
     ("codex", &[]),
+    ("colors", &["colorscheme", "colo"]),
     ("copy", &[]),
     ("doc", &["K"]),
     ("fn", &["f"]),
@@ -117,6 +120,11 @@ pub fn parse(line: &str) -> Result<Option<Command>, String> {
         ("wrap", _) | ("set", "wrap") => Command::Wrap(true),
         ("nowrap", _) | ("set", "nowrap") => Command::Wrap(false),
         ("set", _) => return Err("Only wrap and nowrap can be set".into()),
+        ("colors", _) => {
+            let found = theme::CHOICES.iter().find(|(name, _)| *name == argument);
+            let (_, choice) = found.ok_or("Name the colors: auto, dark, light or terminal")?;
+            Command::Colors(*choice)
+        }
         ("show", CHAT) => Command::Chat(true),
         ("hide", CHAT) => Command::Chat(false),
         ("only", CHAT) => Command::OnlyChat,
@@ -157,6 +165,7 @@ pub fn candidates<'a>(line: &str, functions: impl Iterator<Item = &'a str>) -> V
             let panes = PANES.iter().map(|(name, _)| *name);
             panes.chain([CHAT]).collect()
         }
+        "colors" => theme::CHOICES.iter().map(|(name, _)| *name).collect(),
         "set" | "se" => vec!["nowrap", "wrap"],
         _ => Vec::new(),
     };
@@ -192,6 +201,7 @@ mod tests {
         assert_eq!(ok(" 42 "), Command::Line(42));
         assert_eq!(ok("hide byte"), Command::Hide(Focus::Wat));
         assert_eq!(ok("set nowrap"), Command::Wrap(false));
+        assert_eq!(ok("colors dark"), Command::Colors(theme::Choice::Dark));
         assert_eq!(ok("f transfer"), Command::Function("transfer".into()));
         let write = |path: Option<&str>, overwrite, quit| Command::Write {
             path: path.map(String::from),

@@ -1,13 +1,13 @@
-//! Draws the explorer. Colors come from the terminal's own palette, so it
-//! follows the user's theme; every state also has a symbol, so none is told by
-//! color alone.
+//! Draws the explorer. Every state has a symbol besides its color, so none is
+//! told by color alone.
 
 use super::app::{App, Focus, Pane, Popup, State};
 use super::chat_ui::{self, About};
 use super::rust_doc::{RustDoc, TokenKind};
+use super::theme::{self, Theme};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use soroban_ret::FnStatus;
@@ -58,6 +58,8 @@ pub const HELP: &str = " The decompiled Rust and the contract's bytecode are sho
  COMMANDS: press : and type one, Tab completes it
    :fn NAME        go to a function
    :42             go to line 42
+   :colors NAME    use dark, light or the terminal's own colors ( :colors auto
+                   picks dark or light to suit the background)
    :w FILE         save the Rust to a file
    :doc NAME       explain a host function by its name
    :claude ...     ask Claude Code (or :codex ...)
@@ -172,6 +174,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if let Some(popup) = &mut app.popup {
         draw_popup(frame, popup);
     }
+    Theme::chosen(app.colors, app.detected).paint(frame.buffer_mut());
 }
 
 /// The keys that matter now, as many as fit.
@@ -264,7 +267,7 @@ fn key_hints(app: &App, width: u16) -> Line<'static> {
     });
     let mut spans = Vec::new();
     for (key, label) in fitting.chain(last) {
-        spans.push(Span::from(format!(" {key} ")).reversed());
+        spans.push(Span::from(format!(" {key} ")).bg(theme::KEY).bold());
         spans.push(Span::from(format!(" {label}  ")).dim());
     }
     spans.push(Span::from(note).dim());
@@ -307,11 +310,15 @@ fn frame_pane(frame: &mut Frame, area: Rect, title: &str, focused: bool) -> Rect
     if area.is_empty() {
         return Rect::default();
     }
-    let block = Block::bordered().title(format!(" {title} "));
+    let title = Line::from(format!(" {title} "));
     let block = if focused {
-        block.border_style(Style::new().cyan().bold())
+        Block::bordered()
+            .title(title)
+            .border_style(Style::new().cyan().bold())
     } else {
-        block.border_style(Style::new().dim())
+        Block::bordered()
+            .title(title.reset().dim())
+            .border_style(theme::BORDER)
     };
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -336,6 +343,7 @@ fn draw_functions(frame: &mut Frame, app: &mut App) {
 
     let mut lines: Vec<Line> = Vec::with_capacity(height);
     let mut drawn = Vec::with_capacity(height);
+    let mut styles = Vec::with_capacity(height);
     for n in top..app.items.len() {
         if lines.len() >= height {
             break;
@@ -358,17 +366,18 @@ fn draw_functions(frame: &mut Frame, app: &mut App) {
             if wrapped.cut && i == last {
                 spans.push(Span::from("…"));
             }
-            lines.push(Line::from(spans).style(if n == pane.cursor {
+            lines.push(Line::from(spans));
+            styles.push(if n == pane.cursor {
                 cursor_style(app.focus == Focus::Functions)
             } else {
                 Style::new()
-            }));
+            });
             drawn.push(n);
         }
     }
     lines.truncate(height);
     drawn.truncate(height);
-    frame.render_widget(Paragraph::new(lines), pane.area);
+    draw_rows(frame, pane.area, lines, &styles);
     app.functions.top = top;
     app.functions.rows = drawn;
 }
@@ -393,9 +402,9 @@ fn first_line(pane: &Pane, height: usize, rows_of: impl Fn(usize) -> usize) -> u
 
 fn cursor_style(focused: bool) -> Style {
     if focused {
-        Style::new().add_modifier(Modifier::REVERSED)
+        Style::new().bg(theme::CURSOR)
     } else {
-        Style::new().add_modifier(Modifier::BOLD)
+        Style::new().bg(theme::MAYBE).bold()
     }
 }
 
@@ -430,6 +439,7 @@ fn draw_code(frame: &mut Frame, app: &mut App, side: Focus) {
 
     let mut lines: Vec<Line> = Vec::with_capacity(height);
     let mut drawn = Vec::with_capacity(height);
+    let mut styles = Vec::with_capacity(height);
     for n in top..len {
         if lines.len() >= height {
             break;
@@ -445,28 +455,23 @@ fn draw_code(frame: &mut Frame, app: &mut App, side: Focus) {
         let style = if cursor {
             cursor_style(true)
         } else if certain {
-            Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            Style::new().bg(theme::LINKED)
         } else if linked.is_some() {
-            Style::new().underlined()
+            Style::new().bg(theme::MAYBE)
         } else {
             Style::new()
         };
-        let mut code = match side {
+        let code = match side {
             Focus::Wat => wat_spans(&app.wat_doc.lines[n]),
             _ => rust_spans(&app.rust_doc, n),
         };
-        let mut dim = Style::new().dim();
-        if cursor || certain {
-            // One solid bar: reversed syntax colors would break it up.
-            code.iter_mut().for_each(|span| span.style = Style::new());
-            dim = Style::new();
-        }
+        let dim = Style::new().dim();
         let wrapped = layout(n);
         let last = wrapped.rows.len() - 1;
         for (i, row) in wrapped.rows.into_iter().enumerate() {
             let mut spans = if i == 0 {
                 vec![
-                    Span::styled(mark, dim.not_dim().bold()),
+                    Span::from(mark).cyan().bold(),
                     Span::styled(format!("{:>digits$} ", n + 1), dim),
                 ]
             } else {
@@ -476,7 +481,8 @@ fn draw_code(frame: &mut Frame, app: &mut App, side: Focus) {
             if wrapped.cut && i == last {
                 spans.push(Span::styled("…", dim));
             }
-            lines.push(Line::from(spans).style(style));
+            lines.push(Line::from(spans));
+            styles.push(style);
             drawn.push(n);
         }
     }
@@ -488,7 +494,15 @@ fn draw_code(frame: &mut Frame, app: &mut App, side: Focus) {
     };
     pane.top = top;
     pane.rows = drawn;
+    draw_rows(frame, area, lines, &styles);
+}
+
+/// Draw rows of text, each with a style over the whole width.
+fn draw_rows(frame: &mut Frame, area: Rect, lines: Vec<Line>, styles: &[Style]) {
     frame.render_widget(Paragraph::new(lines), area);
+    for (row, style) in area.rows().zip(styles) {
+        frame.buffer_mut().set_style(row, *style);
+    }
 }
 
 /// How a line is laid out over rows, as ranges of its characters.
@@ -575,12 +589,13 @@ pub fn rust_spans(doc: &RustDoc, line: usize) -> Vec<Span<'_>> {
         let style = match token.kind {
             TokenKind::Comment => Style::new().dim(),
             TokenKind::Text => Style::new().green(),
-            TokenKind::Number => Style::new().yellow(),
+            TokenKind::Number => Style::new().fg(theme::NUMBER),
             TokenKind::Punct => Style::new(),
             TokenKind::Ident if macro_call && text == "todo" => Style::new().red().bold(),
-            TokenKind::Ident if macro_call => Style::new().cyan(),
+            TokenKind::Ident if macro_call => Style::new().fg(theme::CALL),
             TokenKind::Ident if is_keyword(text) => Style::new().magenta().bold(),
             TokenKind::Ident if text.starts_with(char::is_uppercase) => Style::new().cyan(),
+            TokenKind::Ident if is_called(&doc.text[end..]) => Style::new().fg(theme::CALL),
             TokenKind::Ident => Style::new(),
         };
         spans.push(Span::styled(text, style));
@@ -588,6 +603,11 @@ pub fn rust_spans(doc: &RustDoc, line: usize) -> Vec<Span<'_>> {
     }
     spans.push(Span::from(&doc.text[at..range.end]));
     spans
+}
+
+/// Whether the name before this text is a function that is defined or called.
+fn is_called(after: &str) -> bool {
+    after.starts_with('(') || after.starts_with("::<")
 }
 
 fn is_keyword(word: &str) -> bool {
@@ -631,16 +651,32 @@ pub fn wat_spans(line: &str) -> Vec<Span<'_>> {
     let word = code[indent..].find(' ').map_or(code.len(), |n| indent + n);
     let name = &code[indent..word];
     let style = match name {
-        "call" | "call_indirect" => Style::new().cyan(),
+        "call" | "call_indirect" => Style::new().fg(theme::CALL),
         "block" | "loop" | "if" | "else" | "end" | "br" | "br_if" | "br_table" | "return"
         | "unreachable" => Style::new().magenta().bold(),
         _ if name.starts_with('(') => Style::new().bold(),
         _ => Style::new(),
     };
+    // What the printer notes about a block, such as `;; label = @1`.
+    let (operand, note) = match code[word..].find([';', '(']) {
+        Some(at) if !name.starts_with('(') && code[word + at..].contains(';') => {
+            code[word..].split_at(at)
+        }
+        _ => (&code[word..], ""),
+    };
+    let number = name.ends_with(".const");
     vec![
         Span::from(&code[..indent]),
         Span::styled(name, style),
-        Span::from(&code[word..]),
+        Span::styled(
+            operand,
+            if number {
+                Style::new().fg(theme::NUMBER)
+            } else {
+                Style::new()
+            },
+        ),
+        Span::from(note).dim(),
         Span::styled(comment, Style::new().yellow()),
     ]
 }
@@ -661,7 +697,7 @@ fn draw_findings(frame: &mut Frame, popup: &Popup) {
         .skip(top)
         .take(rows)
         .map(|(i, finding)| {
-            let line = Line::from(format!(" {}", finding.summary()));
+            let line = Line::from(format!(" {:<1$}", finding.summary(), usize::from(width)));
             line.style(if i == popup.selected {
                 cursor_style(true)
             } else {
@@ -670,6 +706,7 @@ fn draw_findings(frame: &mut Frame, popup: &Popup) {
         })
         .collect();
     let block = Block::bordered()
+        .border_style(Style::new().cyan())
         .title(format!(" {} ", popup.title))
         .title_bottom(" j k move, Enter open, Esc close ");
     frame.render_widget(Clear, area);
@@ -699,6 +736,7 @@ fn draw_popup(frame: &mut Frame, popup: &mut Popup) {
         " any key closes "
     };
     let block = Block::bordered()
+        .border_style(Style::new().cyan())
         .title(format!(" {} ", popup.title))
         .title_bottom(keys);
     frame.render_widget(Clear, area);

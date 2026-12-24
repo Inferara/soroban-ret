@@ -41,6 +41,7 @@ unicode-width = "0.2"
 rmcp = { version = "3", default-features = false, features = ["macros", "schemars", "server", "transport-io"] }
 serde = { workspace = true }
 tokio = { version = "1", features = ["rt-multi-thread"] }
+terminal-colorsaurus = "1.0.3"
 
 # Ctrl+C must not end the explorer while an agent runs in its terminal.
 [target.'cfg(unix)'.dependencies]

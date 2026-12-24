@@ -3,6 +3,7 @@
 //! and for each contract, where the user was.
 
 use super::app::Focus;
+use super::theme;
 use crate::rex::Source;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -19,6 +20,8 @@ pub struct View {
     pub shown: [bool; 3],
     #[serde(default)]
     pub chat: bool,
+    #[serde(default)]
+    pub colors: theme::Choice,
     places: Vec<(String, Place)>,
     /// The contracts opened lately, the latest first.
     #[serde(default)]
@@ -53,6 +56,7 @@ impl Default for View {
             wrap: true,
             shown: [true; 3],
             chat: false,
+            colors: theme::Choice::Auto,
             places: Vec::new(),
             recent: Vec::new(),
         }

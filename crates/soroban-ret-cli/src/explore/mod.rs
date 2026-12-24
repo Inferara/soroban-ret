@@ -10,6 +10,7 @@ pub mod link;
 mod markdown;
 mod mention;
 pub mod rust_doc;
+mod theme;
 mod ui;
 mod view;
 pub mod wat_doc;
@@ -35,6 +36,7 @@ use std::io::{IsTerminal, stdout};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
+use theme::Theme;
 use view::View;
 use wat_doc::WatDoc;
 
@@ -65,6 +67,7 @@ pub fn run(contract: Contract) -> Result<(), String> {
             let _ = view::save(&view_file, &view);
         }
         (app.wrap, app.shown, app.chat.shown) = (view.wrap, view.shown, view.chat);
+        app.colors = view.colors;
         if let Some(place) = view.place(&hash) {
             app.resume(place.clone());
         }
@@ -80,6 +83,7 @@ pub fn run(contract: Contract) -> Result<(), String> {
         // Read again: another explorer may have saved since.
         let mut view = View::load(&view_file);
         (view.wrap, view.shown, view.chat) = (app.wrap, app.shown, app.chat.shown);
+        view.colors = app.colors;
         view.set_place(hash.clone(), app.place());
         let saved = view::save(&view_file, &view);
         if chat_file.exists() || !app.chat.said.entries.is_empty() {
@@ -88,6 +92,7 @@ pub fn run(contract: Contract) -> Result<(), String> {
         saved
     };
 
+    app.detected = Theme::detect();
     let mut terminal = ratatui::try_init().map_err(|e| e.to_string())?;
     // The decompiler turns its own panics into errors, so only a panic in this
     // thread may tear the screen down or print over it.
