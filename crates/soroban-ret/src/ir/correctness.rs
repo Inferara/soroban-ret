@@ -4805,6 +4805,7 @@ pub fn clone_reused_move_params(stmts: Vec<SorobanStmt>, params: &[FnParam]) -> 
     if eligible.is_empty() {
         return stmts;
     }
+    let stmts = map_exprs_in_stmts(stmts, &|e| clone_elements_read_again(e, &eligible));
     let mut counts: HashMap<String, u32> = HashMap::new();
     for_each_expr_in_stmts(&stmts, &mut |e| {
         count_enum_field_params(e, &eligible, &mut counts)
@@ -4817,6 +4818,42 @@ pub fn clone_reused_move_params(stmts: Vec<SorobanStmt>, params: &[FnParam]) -> 
         return stmts;
     }
     map_exprs_in_stmts(stmts, &|e| clone_enum_field_params(e, &to_clone))
+}
+
+/// `vec![&env, token, gauges.get(token)]` moves `token` into the vector before
+/// its next element reads it (E0382, issue #66: the event of aqua's
+/// `gauge_remove`): the element is a clone.
+fn clone_elements_read_again(e: SorobanExpr, eligible: &HashSet<String>) -> SorobanExpr {
+    let e = map_subexprs(e, &|c| clone_elements_read_again(c, eligible));
+    let SorobanExpr::VecConstruct(items) = e else {
+        return e;
+    };
+    let read_later: Vec<bool> = items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            var_name_of(item).is_some_and(|n| {
+                eligible.contains(&n) && items[i + 1..].iter().any(|l| expr_reads_name(l, &n))
+            })
+        })
+        .collect();
+    SorobanExpr::VecConstruct(
+        items
+            .into_iter()
+            .zip(read_later)
+            .map(|(item, again)| {
+                if !again {
+                    return item;
+                }
+                cov_mark::hit!(vector_element_read_again_cloned);
+                SorobanExpr::MethodCall {
+                    object: Box::new(item),
+                    method: "clone".to_string(),
+                    args: vec![],
+                }
+            })
+            .collect(),
+    )
 }
 
 /// Count bare-variable occurrences of `eligible` names in `EnumConstruct` field
@@ -9681,7 +9718,106 @@ fn stmt_own_exprs(s: &SorobanStmt) -> Vec<&SorobanExpr> {
 pub fn materialize_in_place_mutation_values(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
     let mut bound = HashSet::new();
     collect_let_names(&stmts, &mut bound);
+    let stmts = keep_collections_read_after_a_mutation(stmts, &bound);
     materialize_in(stmts, &bound, &HashSet::new(), false, &[])
+}
+
+/// The lift's collections are the host's: `m.remove(k)` is the new map, and
+/// `m.get(k)` after it still reads the old one. Run in place, the removal
+/// would come first (issue #66: aqua's `gauge_remove` publishes the gauge it
+/// has just removed, and the read trapped). Those reads take a copy made
+/// before the change.
+///
+/// Only where the lift is seen to hold the new collection as the call's value:
+/// the call runs as a statement and a later statement of the same body uses
+/// its value. A loop's own collection is one variable, changed in place.
+fn keep_collections_read_after_a_mutation(
+    stmts: Vec<SorobanStmt>,
+    bound: &HashSet<String>,
+) -> Vec<SorobanStmt> {
+    const READS: &[&str] = &[
+        "get",
+        "get_unchecked",
+        "contains_key",
+        "contains",
+        "len",
+        "is_empty",
+        "keys",
+        "values",
+        "first",
+        "last",
+        "first_index_of",
+        "last_index_of",
+    ];
+    // `name` read other than by a mutation: `name.get(..)`, `name.len()`.
+    fn reads(e: &SorobanExpr, name: &str) -> bool {
+        expr_any(e, &|e| {
+            matches!(e, SorobanExpr::MethodCall { object, method, .. }
+                if READS.contains(&method.as_str())
+                    && var_name_of(object).as_deref() == Some(name))
+        })
+    }
+    fn reread(e: SorobanExpr, name: &str, copy: &SorobanExpr) -> SorobanExpr {
+        match map_subexprs(e, &|c| reread(c, name, copy)) {
+            SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            } if READS.contains(&method.as_str())
+                && var_name_of(&object).as_deref() == Some(name) =>
+            {
+                SorobanExpr::MethodCall {
+                    object: Box::new(copy.clone()),
+                    method,
+                    args,
+                }
+            }
+            e => e,
+        }
+    }
+    let lets = crate::ir::stored_types::single_lets(&stmts);
+    let mut out: Vec<SorobanStmt> = Vec::with_capacity(stmts.len());
+    let mut rest = stmts;
+    let mut taken: HashSet<String> = bound.clone();
+    while !rest.is_empty() {
+        let stmt = rest.remove(0);
+        if let SorobanStmt::Expr(call) = &stmt
+            && is_in_place_mutation(call)
+            && let Some(name) = receiver_name(call)
+            && lets.contains_key(&name)
+        {
+            let mut used = false;
+            let mut read = false;
+            for_each_expr_in_stmts(&rest, &mut |e| {
+                used |= expr_any(e, &|e| e == call);
+                read |= reads(e, &name);
+            });
+            // As a statement again it is a second change, not a value.
+            let again = rest
+                .iter()
+                .any(|s| matches!(s, SorobanStmt::Expr(e) if e == call));
+            let copy = format!("{name}_before");
+            if used && read && !again && taken.insert(copy.clone()) {
+                cov_mark::hit!(collection_read_after_its_mutation);
+                let SorobanExpr::MethodCall { object, .. } = call else {
+                    unreachable!("a mutation is a call");
+                };
+                out.push(SorobanStmt::Let {
+                    name: copy.clone(),
+                    mutable: false,
+                    value: SorobanExpr::MethodCall {
+                        object: object.clone(),
+                        method: "clone".to_string(),
+                        args: Vec::new(),
+                    },
+                });
+                let copy = SorobanExpr::NamedLocal(copy);
+                rest = map_exprs_in_stmts(rest, &|e| reread(e, &name, &copy));
+            }
+        }
+        out.push(stmt);
+    }
+    out
 }
 
 /// Does `s` hold a body of statements?

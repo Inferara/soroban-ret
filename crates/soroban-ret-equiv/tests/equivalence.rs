@@ -329,7 +329,10 @@ const EXECUTED_FN_FLOOR: usize = 616;
 /// 21609: aqua-amm's admin checks and pool lookups are read whole, so 39 of
 /// its functions reach no hole any more (4054 cases). The other 600 cases are
 /// aqua-rewards' and blend-emitter's.
-const HOLE_CASE_CEILING: usize = 21609;
+///
+/// 20208: aqua-rewards' role checks are read whole (1377 cases), and
+/// aqua-amm's upgrade deadline and token set counter (24).
+const HOLE_CASE_CEILING: usize = 20208;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -410,7 +413,9 @@ const HOLE_CASE_CEILING: usize = 21609;
 /// 300: aqua-amm's 63.
 ///
 /// 254 (see [`HOLE_CASE_CEILING`]).
-const HOLE_FN_CEILING: usize = 254;
+///
+/// 228 (see [`HOLE_CASE_CEILING`]).
+const HOLE_FN_CEILING: usize = 228;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against
