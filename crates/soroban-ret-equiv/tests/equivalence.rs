@@ -99,11 +99,10 @@ const DIVERGENCE_CEILING: usize = 0;
 /// is a ratchet like the global one: lower it as the divergences are fixed,
 /// and remove the entry at 0. A divergence in any other contract still fails.
 ///
-/// `soroban-domains-CATRNPHY` at 180 (issue #66), all in code that read the
-/// same before it compiled: `set_record` (60) and `set_sub` (88) run their
-/// name check's failure after the loop that accepts the name, and lose it
-/// for a name over 15 bytes; `burn_offer` (32) unwraps an offer the contract
-/// first looks for, and traps where it returns `OfferDoesntExist`.
+/// None at present. `soroban-domains-CATRNPHY` was listed at 180 (issue #66:
+/// a name check that failed the names it accepts, and a read made where the
+/// contract had found nothing stored); it was removed at 0 once a check that
+/// loops kept its exit and the getter its test.
 ///
 /// `xycloans-CBV4OSTR` was listed at 491 (issue #73: the
 /// change that made it compile exposed 378 cases that lost an `amount <= 0`
@@ -112,7 +111,7 @@ const DIVERGENCE_CEILING: usize = 0;
 /// with `AlreadyInitialized`, and 5 `withdraw_matured` cases that trapped);
 /// it was removed at 0 once its decoded `i128` arguments, its defaulting
 /// getters and its table-returned errors were recovered.
-const KNOWN_DIVERGENT_CONTRACTS: &[(&str, usize)] = &[("soroban-domains-CATRNPHY", 180)];
+const KNOWN_DIVERGENT_CONTRACTS: &[(&str, usize)] = &[];
 
 /// Corpus contracts whose output recompiles today and must be executed when
 /// selected. A corpus contract that stops recompiling goes to the
@@ -139,6 +138,7 @@ const MUST_EXECUTE_CONTRACTS: &[&str] = &[
     "soroswap-CAG5LRYQ",
     "reflector-CAFJZQWS",
     "reflector-CALI2BYU",
+    "soroban-domains-CATRNPHY",
 ];
 
 /// Minimum functions differentially executed. Guards against silent coverage
@@ -294,11 +294,13 @@ const EXECUTED_FN_FLOOR: usize = 397;
 /// more matched on a value.
 ///
 /// 10583 with soroban-domains, up from 8731: it compiles and is executed for
-/// the first time (15 functions, 2352 cases; its divergences are counted at
-/// [`KNOWN_DIVERGENT_CONTRACTS`]). 1852 of its cases reach a hole, in 13
-/// functions: all but `burn_offer` and `parse_domain`. The other contracts'
-/// count is unchanged at 8731.
-const HOLE_CASE_CEILING: usize = 10583;
+/// the first time (15 functions, 2352 cases). 1852 of its cases reach a
+/// hole, in 13 functions: all but `burn_offer` and `parse_domain`. The other
+/// contracts' count is unchanged at 8731.
+///
+/// 10635, up from 10583: soroban-domains' `burn_offer` no longer traps on a
+/// missing offer and reaches the hole after its lookup.
+const HOLE_CASE_CEILING: usize = 10635;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -367,7 +369,9 @@ const HOLE_CASE_CEILING: usize = 10583;
 ///
 /// 143 with soroban-domains, up from 130: its thirteen functions listed at
 /// [`HOLE_CASE_CEILING`].
-const HOLE_FN_CEILING: usize = 143;
+///
+/// 144: soroban-domains' `burn_offer` (see [`HOLE_CASE_CEILING`]).
+const HOLE_FN_CEILING: usize = 144;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against

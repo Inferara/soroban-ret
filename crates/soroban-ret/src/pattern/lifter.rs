@@ -11801,6 +11801,38 @@ impl<'a> LiftContext<'a> {
                     let rewrite = early_exit_value_block(body, block_type, &|_| false)
                         .map(|b| (b, None))
                         .or_else(|| {
+                            // A block with no result: `if c { A } else {
+                            // rest }` is the same program whatever the arms
+                            // call (issue #66).
+                            if !matches!(block_type, crate::wasm::ir::BlockType::Empty) {
+                                return None;
+                            }
+                            let b = early_exit_value_block(body, block_type, &|_| true)?;
+                            // Two paths that join: a rest that returns or
+                            // traps leaves nothing to join, and the walk
+                            // reads such a pair off its original shape.
+                            let mut instrs = Vec::new();
+                            collect_instrs(body, &mut instrs);
+                            if never_falls_through(body)
+                                || matches!(
+                                    body.last(),
+                                    Some(
+                                        StructuredBlock::SafetyNetUnreachable
+                                            | StructuredBlock::Instruction(
+                                                crate::wasm::ir::WasmInstr::Unreachable
+                                            )
+                                    )
+                                )
+                                || instrs
+                                    .iter()
+                                    .any(|i| matches!(i, crate::wasm::ir::WasmInstr::Return))
+                            {
+                                return None;
+                            }
+                            cov_mark::hit!(early_exit_block_made_if_else);
+                            Some((b, None))
+                        })
+                        .or_else(|| {
                             let b = early_exit_value_block(body, block_type, &|t| {
                                 is_symbol_builder(module, t)
                             })?;
@@ -17994,6 +18026,7 @@ fn lift_function_body_parts(
     let mut lifted =
         lift_function_body_once(wasm_module, registry, func_index, params, return_type);
     lifted.stmts = variant_tests_as_matches(std::mem::take(&mut lifted.stmts), registry);
+    lifted.stmts = hole_joined_enum_parts(std::mem::take(&mut lifted.stmts));
     // A decoded enum argument's discriminant or payload read by the body
     // itself (a `match` on the argument): the lifter does not model the parts
     // apart from the argument, and the code around such a read is lifted
@@ -18024,6 +18057,63 @@ fn lift_function_body_parts(
     let plain = lift_function_body_once(wasm_module, registry, func_index, params, return_type);
     ENUM_ARG_DECODE.with(|c| c.set(true));
     plain
+}
+
+/// A join of two paths carries every local that differs between them, among
+/// them one that held a decoded enum argument's discriminant or payload on
+/// one path and was reused on the other (soroban-domains' offer getter,
+/// issue #66). Stored there, the part is a hole, which is what a read of the
+/// variable then gives; the function need not be lifted without its decoded
+/// argument for it. A part read any other way still makes it so.
+fn hole_joined_enum_parts(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    let part = |e: &SorobanExpr| {
+        matches!(e, SorobanExpr::MethodCall { method, .. }
+            if method == ENUM_DISC_MARK || method == ENUM_PAYLOAD_MARK)
+    };
+    let go = hole_joined_enum_parts;
+    stmts
+        .into_iter()
+        .map(|s| match s {
+            SorobanStmt::Let {
+                name,
+                mutable: true,
+                value,
+            } if part(&value) => {
+                cov_mark::hit!(joined_enum_part_holed);
+                SorobanStmt::Let {
+                    name,
+                    mutable: true,
+                    value: SorobanExpr::UnknownVal,
+                }
+            }
+            SorobanStmt::Assign { target, value } if part(&value) => SorobanStmt::Assign {
+                target,
+                value: SorobanExpr::UnknownVal,
+            },
+            SorobanStmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => SorobanStmt::If {
+                condition,
+                then_body: go(then_body),
+                else_body: go(else_body),
+            },
+            SorobanStmt::Match { scrutinee, arms } => SorobanStmt::Match {
+                scrutinee,
+                arms: arms
+                    .into_iter()
+                    .map(|a| MatchArm {
+                        pattern: a.pattern,
+                        body: go(a.body),
+                    })
+                    .collect(),
+            },
+            SorobanStmt::Loop { body } => SorobanStmt::Loop { body: go(body) },
+            SorobanStmt::Block(body) => SorobanStmt::Block(go(body)),
+            other => other,
+        })
+        .collect()
 }
 
 /// `if <p's discriminant> == k { a } else { b }`, `p` a decoded enum
@@ -19098,7 +19188,9 @@ fn lift_inline_call_in(
             &mut structured,
             &|f| {
                 (exact && detect_i128_intrinsic(wasm_module, f).is_some())
-                    || (getter && checks_contract_storage(wasm_module, f))
+                    || (getter
+                        && (checks_contract_storage(wasm_module, f)
+                            || is_contract_data_read(wasm_module, f)))
             },
             &[],
             &[],
@@ -24549,6 +24641,18 @@ fn checks_contract_storage(module: &WasmModule, f: u32) -> bool {
     }
 }
 
+/// Whether `f` is the host's `get_contract_data`: in a getter, a region that
+/// reads is one the check before it guards, also where the check itself was
+/// made once ahead of the region (issue #66: soroban-domains' offer getter
+/// reads either of two records after one `has`, and read them on the path
+/// where neither is stored).
+fn is_contract_data_read(module: &WasmModule, f: u32) -> bool {
+    module
+        .imports
+        .get_by_index(f)
+        .is_some_and(|h| h.module == HostModule::Ledger && h.name == "get_contract_data")
+}
+
 fn reads_contract_storage(module: &WasmModule, f: u32) -> bool {
     f >= module.num_imported_functions
         && function_calls_host_in_chain(
@@ -26559,10 +26663,11 @@ fn is_datakey_dispatcher(module: &WasmModule, func_idx: u32) -> bool {
 }
 
 /// A two-variant enum's key constructor: `(selector, payload) -> key` that
-/// passes its arguments and the variants' name pointers straight to a
-/// shared builder, which tests the selector against `0` (`local.get 0;
-/// i64.eqz; if`) where a wider enum has a `br_table`
-/// ([`is_datakey_dispatcher`]). A gate only: the key comes from running it.
+/// tests the selector against `0` (`local.get 0; i64.eqz; if`) where a
+/// wider enum has a `br_table` ([`is_datakey_dispatcher`]). It builds the
+/// key itself (ybx's `DistributorKey`), or passes its arguments and the
+/// variants' name pointers straight to a builder it shares with another
+/// enum (soroban-domains). A gate only: the key comes from running it.
 fn is_two_variant_key_ctor(module: &WasmModule, func_idx: u32) -> bool {
     use crate::wasm::ir::{WasmInstr as W, WasmType as WT};
     if module.imports.get_by_index(func_idx).is_some()
@@ -26572,34 +26677,38 @@ fn is_two_variant_key_ctor(module: &WasmModule, func_idx: u32) -> bool {
     {
         return false;
     }
-    let Some(
-        [
-            W::LocalGet(0),
-            W::LocalGet(1),
-            names @ ..,
-            W::Call(builder),
-            W::End,
-        ],
-    ) = module.get_function(func_idx).map(|f| f.body.as_slice())
-    else {
-        return false;
+    let builds = |f: u32| {
+        module.imports.get_by_index(f).is_none()
+            && module.get_function(f).is_some_and(|b| {
+                b.body.len() <= DK_MAX_BODY
+                    && !b.body.iter().any(|i| {
+                        matches!(i, W::Loop { .. } | W::CallIndirect(_) | W::BrTable { .. })
+                    })
+                    && b.body.windows(4).any(|w| {
+                        matches!(
+                            w,
+                            [W::LocalGet(0), W::I64Eqz, W::If { .. }, _]
+                                | [W::LocalGet(0), W::I64Eqz, W::I32Eqz, W::If { .. }]
+                        )
+                    })
+            })
+            && func_reaches_symbol_encoder(module, f, 0)
     };
-    if names.is_empty()
-        || !names.iter().all(|i| matches!(i, W::I32Const(_)))
-        || module.imports.get_by_index(*builder).is_some()
-    {
-        return false;
+    match module.get_function(func_idx).map(|f| f.body.as_slice()) {
+        Some(
+            [
+                W::LocalGet(0),
+                W::LocalGet(1),
+                names @ ..,
+                W::Call(builder),
+                W::End,
+            ],
+        ) if !names.is_empty() && names.iter().all(|i| matches!(i, W::I32Const(_))) => {
+            builds(*builder)
+        }
+        Some(_) => builds(func_idx),
+        None => false,
     }
-    module.get_function(*builder).is_some_and(|b| {
-        b.body.len() <= DK_MAX_BODY
-            && !b
-                .body
-                .iter()
-                .any(|i| matches!(i, W::Loop { .. } | W::CallIndirect(_) | W::BrTable { .. }))
-            && b.body
-                .windows(3)
-                .any(|w| matches!(w, [W::LocalGet(0), W::I64Eqz, W::If { .. }]))
-    }) && func_reaches_symbol_encoder(module, *builder, 0)
 }
 
 /// For each `Block`/`If` in a flat body: instr index → (matching `End`, `Else`).
@@ -52095,6 +52204,17 @@ mod tests {
         let mut ctx = LiftContext::new(&m, &reg, &[], &rt, Vec::new(), 0);
         assert!(ctx.try_fold_datakey_dispatcher(52, &[StackVal::Unknown, node()]));
         assert!(matches!(ctx.stack.last(), Some(StackVal::Unknown)));
+        // ybx's constructor tests the selector itself.
+        let ybx = WasmModule::parse(include_bytes!(
+            "../../../../benchmark-data/mainnet/ybx-claim-contract-CBBM3WOK.wasm"
+        ))
+        .expect("module parses");
+        assert!(is_two_variant_key_ctor(&ybx, 24));
+        for (sel, name) in [(0, "Claim"), (1, "Dist")] {
+            let mut ctx = LiftContext::new(&ybx, &reg, &[], &rt, Vec::new(), 0);
+            assert!(ctx.try_fold_datakey_dispatcher(24, &[StackVal::I64(sel), node()]));
+            assert_eq!(first_symbol(&ctx), name);
+        }
     }
 
     #[test]

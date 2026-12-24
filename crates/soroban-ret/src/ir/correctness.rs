@@ -2309,6 +2309,10 @@ pub fn hole_non_address_auth_fields(
 /// the lift saw the contract go on past it (issue #243: reflector's
 /// `set_fee_config` stores the new fee config after a lone `panic!()` that
 /// cut the arm short, a silent divergence). Its condition is a hole.
+///
+/// So is that of a `panic!()` followed by a contract error the list goes on
+/// to raise (issue #66: blend's reserve loader traps on overflow, and may
+/// then fail with `InternalError`).
 pub fn hole_conditions_of_mid_block_traps(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
     fn writes(stmts: &[SorobanStmt]) -> bool {
         let mut found = false;
@@ -2323,13 +2327,19 @@ pub fn hole_conditions_of_mid_block_traps(stmts: Vec<SorobanStmt>) -> Vec<Soroba
         });
         found
     }
+    let fails = |stmts: &[SorobanStmt]| {
+        stmts
+            .iter()
+            .any(|s| matches!(s, SorobanStmt::Expr(SorobanExpr::PanicWithError(_))))
+    };
     let n = stmts.len();
     let later_writes: Vec<bool> = (0..n).map(|i| writes(&stmts[i + 1..])).collect();
+    let later_fails: Vec<bool> = (0..n).map(|i| fails(&stmts[i + 1..])).collect();
     stmts
         .into_iter()
         .enumerate()
         .map(|(i, stmt)| match stmt {
-            SorobanStmt::Expr(SorobanExpr::Panic) if later_writes[i] => {
+            SorobanStmt::Expr(SorobanExpr::Panic) if later_writes[i] || later_fails[i] => {
                 cov_mark::hit!(mid_block_trap_condition_holed);
                 SorobanStmt::If {
                     condition: SorobanExpr::UnknownVal,
@@ -5338,6 +5348,93 @@ pub fn annotate_round_trip_and_membership_gets(
     map_exprs_in_stmts(stmts, &|e| collapse(e, &vec_names))
 }
 
+/// Every value each name of `stmts` is bound to, or `None` for a name
+/// ever assigned or a loop variable.
+fn name_bindings<'a>(
+    stmts: &'a [SorobanStmt],
+    out: &mut HashMap<&'a str, Option<Vec<&'a SorobanExpr>>>,
+) {
+    for st in stmts {
+        match st {
+            SorobanStmt::Let { name, value, .. } => {
+                if let Some(values) = out.entry(name).or_insert_with(|| Some(Vec::new())) {
+                    values.push(value);
+                }
+            }
+            SorobanStmt::Assign { target, .. } => {
+                out.insert(target, None);
+            }
+            SorobanStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                name_bindings(then_body, out);
+                name_bindings(else_body, out);
+            }
+            SorobanStmt::Match { arms, .. } => {
+                for a in arms {
+                    name_bindings(&a.body, out);
+                }
+            }
+            SorobanStmt::Loop { body } | SorobanStmt::Block(body) => name_bindings(body, out),
+            SorobanStmt::For { var, body, .. } => {
+                out.insert(var, None);
+                name_bindings(body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `x == 0` is `!x` and `x == 1` is `x` (`!=` the other way) for a name `x`
+/// bound only to `bool`s and never assigned: the wasm compares the host
+/// call's `i32`, which the optimizer folds where the `bool` is written in
+/// place but not behind a name (E0308; issue #66: soroban-domains'
+/// `burn_offer`, whose one `has` is tested on two paths).
+pub fn compare_bool_names_as_bools(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    let before = stmts.clone();
+    let mut bound = HashMap::new();
+    name_bindings(&before, &mut bound);
+    let bools: HashSet<String> = bound
+        .iter()
+        .filter(|(_, values)| {
+            values.as_ref().is_some_and(|v| {
+                !v.is_empty() && v.iter().all(|e| crate::ir::optimizer::is_bool_typed(e))
+            })
+        })
+        .map(|(name, _)| name.to_string())
+        .collect();
+    if bools.is_empty() {
+        return stmts;
+    }
+    fn rewrite(e: SorobanExpr, bools: &HashSet<String>) -> SorobanExpr {
+        let e = map_subexprs(e, &|x| rewrite(x, bools));
+        let (a, b, eq) = match &e {
+            SorobanExpr::Eq(a, b) => (a, b, true),
+            SorobanExpr::Ne(a, b) => (a, b, false),
+            _ => return e,
+        };
+        let one = match b.as_ref() {
+            SorobanExpr::I32Literal(0) | SorobanExpr::I64Literal(0) => false,
+            SorobanExpr::I32Literal(1) | SorobanExpr::I64Literal(1) => true,
+            _ => return e,
+        };
+        if matches!(a.as_ref(), SorobanExpr::Param(_))
+            || !var_name_of(a).is_some_and(|n| bools.contains(&n))
+        {
+            return e;
+        }
+        cov_mark::hit!(bool_name_compared_as_bool);
+        if eq == one {
+            (**a).clone()
+        } else {
+            SorobanExpr::Not(a.clone())
+        }
+    }
+    map_exprs_in_stmts(stmts, &|e| rewrite(e, &bools))
+}
+
 /// A contract call whose address is an integer (a collection's `len()`, an
 /// integer literal) lost its address: no integer is a contract, so the lift
 /// read the wrong value (issue #239: phoenix-amm's `simulate_reverse_swap`
@@ -5350,47 +5447,9 @@ pub fn hole_integer_call_addresses(
     stmts: Vec<SorobanStmt>,
     registry: &crate::spec::registry::TypeRegistry,
 ) -> Vec<SorobanStmt> {
-    /// Every value each name of `stmts` is bound to, or `None` for a name
-    /// ever assigned or a loop variable.
-    fn bindings<'a>(
-        stmts: &'a [SorobanStmt],
-        out: &mut HashMap<&'a str, Option<Vec<&'a SorobanExpr>>>,
-    ) {
-        for st in stmts {
-            match st {
-                SorobanStmt::Let { name, value, .. } => {
-                    if let Some(values) = out.entry(name).or_insert_with(|| Some(Vec::new())) {
-                        values.push(value);
-                    }
-                }
-                SorobanStmt::Assign { target, .. } => {
-                    out.insert(target, None);
-                }
-                SorobanStmt::If {
-                    then_body,
-                    else_body,
-                    ..
-                } => {
-                    bindings(then_body, out);
-                    bindings(else_body, out);
-                }
-                SorobanStmt::Match { arms, .. } => {
-                    for a in arms {
-                        bindings(&a.body, out);
-                    }
-                }
-                SorobanStmt::Loop { body } | SorobanStmt::Block(body) => bindings(body, out),
-                SorobanStmt::For { var, body, .. } => {
-                    out.insert(var, None);
-                    bindings(body, out);
-                }
-                _ => {}
-            }
-        }
-    }
     let before = stmts.clone();
     let mut bound = HashMap::new();
-    bindings(&before, &mut bound);
+    name_bindings(&before, &mut bound);
     let struct_read = |e: &SorobanExpr| -> Option<String> {
         match e {
             SorobanExpr::CastAs { value, target_type }
@@ -11146,6 +11205,74 @@ mod tests {
         assert!(!out.contains("address: NamedLocal"), "{out}");
         let mixed = body(SorobanExpr::Param("pool".into()));
         assert_eq!(run(mixed.clone()), format!("{mixed:?}"));
+    }
+
+    /// `let x = has(k); if x == 0 {..}`: a test of a `bool`. A name also
+    /// bound to a number, or assigned, is left alone.
+    #[test]
+    fn a_bool_name_is_compared_as_a_bool() {
+        let has = || SorobanExpr::StorageHas {
+            storage_type: StorageType::Persistent,
+            key: Box::new(SorobanExpr::Param("k".into())),
+        };
+        let bind = |value| SorobanStmt::Let {
+            name: "x".into(),
+            mutable: false,
+            value,
+        };
+        let x = || Box::new(SorobanExpr::NamedLocal("x".into()));
+        let lit = |v| Box::new(SorobanExpr::I32Literal(v));
+        let run = |b: Vec<SorobanStmt>| format!("{:?}", compare_bool_names_as_bools(b));
+        for (test, want) in [
+            (SorobanExpr::Eq(x(), lit(0)), SorobanExpr::Not(x())),
+            (SorobanExpr::Eq(x(), lit(1)), *x()),
+            (SorobanExpr::Ne(x(), lit(0)), *x()),
+            (SorobanExpr::Ne(x(), lit(1)), SorobanExpr::Not(x())),
+        ] {
+            assert_eq!(
+                run(vec![bind(has()), SorobanStmt::Expr(test)]),
+                format!("{:?}", vec![bind(has()), SorobanStmt::Expr(want)])
+            );
+        }
+        let test = || SorobanStmt::Expr(SorobanExpr::Eq(x(), lit(0)));
+        for other in [
+            bind(SorobanExpr::U32Literal(3)),
+            SorobanStmt::Assign {
+                target: "x".into(),
+                value: has(),
+            },
+        ] {
+            let kept = vec![bind(has()), other, test()];
+            assert_eq!(run(kept.clone()), format!("{kept:?}"));
+        }
+    }
+
+    /// A `panic!()` the list goes on past to a contract error lost its
+    /// condition too. The last failure of a list keeps none.
+    #[test]
+    fn a_trap_followed_by_a_contract_error_is_conditional() {
+        let error = || {
+            SorobanStmt::Expr(SorobanExpr::PanicWithError(Box::new(
+                SorobanExpr::U32Literal(4),
+            )))
+        };
+        let panic = || SorobanStmt::Expr(SorobanExpr::Panic);
+        let perhaps = |s| SorobanStmt::If {
+            condition: SorobanExpr::UnknownVal,
+            then_body: vec![s],
+            else_body: vec![],
+        };
+        let write = || store(SorobanExpr::Param("v".into()));
+        for (body, want) in [
+            (vec![panic(), error()], vec![perhaps(panic()), error()]),
+            (vec![error(), panic()], vec![error(), panic()]),
+            (vec![write(), error()], vec![write(), error()]),
+        ] {
+            assert_eq!(
+                format!("{:?}", hole_conditions_of_mid_block_traps(body)),
+                format!("{want:?}")
+            );
+        }
     }
 
     /// A `panic!()` followed by a write lost its condition: a hole, with the
