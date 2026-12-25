@@ -111,11 +111,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let longest = app.items.iter().map(|i| i.name.chars().count()).max();
     let list_width = (longest.unwrap_or(0) as u16 + 6).clamp(20, 40);
     let code_shown = app.is_shown(Focus::Rust) || app.is_shown(Focus::Wat);
+    // Too narrow for three panes: the list shows only while in use.
+    app.list_folded = code_shown && body.width < 100;
     let (list, code) = if !code_shown {
         (body, Rect::default())
-    } else if app.is_shown(Focus::Functions)
-        // Too narrow for three panes: the list shows only while in use.
-        && (body.width >= 100 || app.focus == Focus::Functions)
+    } else if app.is_shown(Focus::Functions) && (!app.list_folded || app.focus == Focus::Functions)
     {
         let [list, code] =
             Layout::horizontal([Constraint::Length(list_width), Constraint::Fill(1)]).areas(body);

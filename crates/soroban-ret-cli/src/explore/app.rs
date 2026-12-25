@@ -246,6 +246,9 @@ pub struct App {
     pub detected: Theme,
     /// Whether each pane is shown, in the order of `Focus`.
     pub shown: [bool; 3],
+    /// The window is too narrow to keep the function list open beside the
+    /// code, so it is on screen only while it has the focus.
+    pub list_folded: bool,
     pub quit: bool,
     /// Where `:w` saves when given no name.
     pub rust_file: String,
@@ -323,6 +326,7 @@ impl App {
             colors: theme::Choice::Auto,
             detected: Theme::Terminal,
             shown: [true; 3],
+            list_folded: false,
             quit: false,
             rust_file,
             saved: None,
@@ -714,12 +718,18 @@ impl App {
         self.shown[pane as usize]
     }
 
+    /// Whether a pane is on the screen now.
+    fn is_visible(&self, pane: Focus) -> bool {
+        let folded = pane == Focus::Functions && self.list_folded && self.focus != pane;
+        self.is_shown(pane) && !folded
+    }
+
     fn is_first_pane(&self) -> bool {
-        ORDER.iter().find(|p| self.is_shown(**p)) == Some(&self.focus)
+        ORDER.iter().find(|p| self.is_visible(**p)) == Some(&self.focus)
     }
 
     fn is_last_pane(&self) -> bool {
-        ORDER.iter().rfind(|p| self.is_shown(**p)) == Some(&self.focus)
+        ORDER.iter().rfind(|p| self.is_visible(**p)) == Some(&self.focus)
     }
 
     fn open_chat(&mut self) {
@@ -893,13 +903,21 @@ impl App {
         }
     }
 
-    /// Focus the next shown pane, `by` steps on in screen order.
+    /// Focus the next pane on the screen, `by` steps on in screen order.
     fn cycle_focus(&mut self, by: usize) {
+        let mut next = self.focus;
         for _ in 0..ORDER.len() {
-            self.focus = ORDER[(self.focus as usize + by) % ORDER.len()];
-            if self.is_shown(self.focus) {
-                break;
+            next = ORDER[(next as usize + by) % ORDER.len()];
+            // A folded list is not on the screen, so only its key opens it.
+            let folded = next == Focus::Functions && self.list_folded;
+            if self.is_shown(next) && !folded {
+                self.focus = next;
+                return;
             }
+        }
+        // Nothing else is on the screen: a hidden focus still has to move.
+        if !self.is_shown(self.focus) {
+            self.focus = Focus::Functions;
         }
     }
 
@@ -911,6 +929,15 @@ impl App {
     }
 
     fn toggle(&mut self, pane: Focus) {
+        if pane == Focus::Functions && self.is_shown(pane) && !self.is_visible(pane) {
+            self.focus = pane;
+            self.message = Some(
+                "The window is too narrow to keep the function list open: it closes when you \
+                 leave it"
+                    .into(),
+            );
+            return;
+        }
         let shown = self.shown.iter().filter(|s| **s).count();
         if self.is_shown(pane) && shown == 1 {
             self.message = Some("This is the only pane left, so it stays".into());
@@ -2251,8 +2278,8 @@ mod tests {
 
         // Tab goes past the chat, and Esc leaves it for the code.
         press(&mut app, &mut terminal, "\t");
-        assert!(!app.chat.focused && app.focus == Focus::Functions);
-        press(&mut app, &mut terminal, "\t\t\t");
+        assert!(!app.chat.focused && app.focus == Focus::Rust);
+        press(&mut app, &mut terminal, "\t\t");
         assert!(app.chat.focused);
         press(&mut app, &mut terminal, "\x1b4");
         assert!(!app.chat.shown && app.focus == Focus::Wat);
@@ -2661,6 +2688,36 @@ mod tests {
         let screen = press(&mut app, &mut terminal, "/for_args\n\n");
         assert!(screen.contains("Bytecode"));
         assert_eq!(app.focus, Focus::Wat);
+    }
+
+    #[test]
+    fn a_list_that_does_not_fit_opens_only_with_its_key() {
+        let (mut app, mut terminal) = explore("test_auth");
+        // The chat leaves too little room for three panes.
+        let screen = press(&mut app, &mut terminal, "\n4");
+        assert!(
+            app.chat.shown && !screen.contains("1 Functions"),
+            "{screen}"
+        );
+        press(&mut app, &mut terminal, "\x1b");
+        assert_eq!(app.focus, Focus::Rust);
+        // Tab goes around what is on the screen: Rust, bytecode, chat.
+        press(&mut app, &mut terminal, "\t");
+        assert_eq!(app.focus, Focus::Wat);
+        press(&mut app, &mut terminal, "\t");
+        assert!(app.chat.focused);
+        let screen = press(&mut app, &mut terminal, "\t");
+        assert!(!app.chat.focused && app.focus == Focus::Rust);
+        assert!(!screen.contains("1 Functions"), "{screen}");
+        app.key(KeyCode::BackTab.into());
+        assert!(app.chat.focused);
+        // Its key opens it, Tab leaves it, and the key hides it for good.
+        let screen = press(&mut app, &mut terminal, "\x1b1");
+        assert!(app.focus == Focus::Functions && screen.contains("1 Functions"));
+        let screen = press(&mut app, &mut terminal, "\t");
+        assert!(app.focus == Focus::Rust && !screen.contains("1 Functions"));
+        press(&mut app, &mut terminal, "11");
+        assert!(!app.is_shown(Focus::Functions) && app.focus == Focus::Rust);
     }
 
     #[test]
