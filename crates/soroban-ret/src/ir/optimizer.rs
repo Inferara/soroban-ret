@@ -181,6 +181,10 @@ fn optimize_stmts_to_fixpoint_in(
 }
 
 fn optimize_stmts_inner(stmts: Vec<SorobanStmt>, preserve_orphans: bool) -> Vec<SorobanStmt> {
+    // First: a pass that inlines or drops a `let`, or merges a statement into
+    // the next, makes a second call look like a repeat, or a repeat like a
+    // second call.
+    let stmts = bind_collection_calls(stmts);
     let stmts = hoist_post_break_code(stmts);
     log::trace!(
         "Optimizer pass: hoist_post_break_code ({} stmts)",
@@ -272,8 +276,6 @@ fn optimize_stmts_inner(stmts: Vec<SorobanStmt>, preserve_orphans: bool) -> Vec<
         "Optimizer pass: remove_standalone_collection_new ({} stmts)",
         stmts.len()
     );
-    // Before the repeats of a call and a second call look alike.
-    let stmts = bind_collection_calls(stmts);
     let stmts = remove_duplicate_exprs(stmts);
     log::trace!(
         "Optimizer pass: remove_duplicate_exprs ({} stmts)",
@@ -4095,9 +4097,9 @@ fn stmt_invoke(stmt: &SorobanStmt) -> Option<&SorobanExpr> {
 /// statement (`Expr(call)`, or the `let` it is bound by), and any other
 /// occurrence is a repeat of the last one. So is a `let` right after the
 /// check that has no check of its own: the checked value put in a local.
-/// [`remove_duplicate_exprs`] then
-/// merges such a statement into the use after it, and a second call can no
-/// longer be told from a repeat.
+/// [`remove_redundant_lets`] and [`remove_duplicate_exprs`] then merge such a
+/// statement into the use after it, and a second call can no longer be told
+/// from a repeat.
 fn bind_collection_calls(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
     let mut stmts: Vec<SorobanStmt> = stmts
         .into_iter()

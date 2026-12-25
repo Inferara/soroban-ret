@@ -4439,20 +4439,15 @@ fn the_ledger_timestamp_helper_is_one_value() {
     );
 }
 
-/// Two calls of `pop()` on another contract, the first one's result checked to
-/// be a vector and stored under `k`, the second one's stored unchecked under
-/// `j`: both are made (PR #270 review). The first one's repeats are not calls.
-#[test]
-fn a_second_call_is_not_the_first_ones_value() {
-    // The spec of `f(pool: Address)`, XDR.
-    let wat = r#"(module
-      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\01\00\00\00\00\00\00\00\04pool\00\00\00\13\00\00\00\00")
-      (import "d" "_" (func $call (param i64 i64 i64) (result i64)))
-      (import "v" "_" (func $vec_new (result i64)))
-      (import "l" "_" (func $put (param i64 i64 i64) (result i64)))
-      (func $pop (param $pool i64) (result i64) (local $list i64)
+/// A contract `f(pool: Address)` with `body`, which can call `$pop` and `$top`
+/// (a call on `pool` whose result is checked to be a vector), `$raw_pop` (the
+/// same call unchecked), `$poke`, and `$put` to store under a key.
+fn with_checked_calls(body: &str) -> String {
+    let checked = |name: &str, symbol: u64| {
+        format!(
+            r#"(func ${name} (param $pool i64) (result i64) (local $list i64)
         local.get $pool
-        i64.const 56440078
+        i64.const {symbol}
         call $vec_new
         call $call
         local.tee $list
@@ -4463,8 +4458,20 @@ fn a_second_call_is_not_the_first_ones_value() {
         if
           unreachable
         end
-        local.get $list)
-      (func (export "f") (param $pool i64) (result i64) (local $first i64)
+        local.get $list)"#
+        )
+    };
+    // The spec of `f(pool: Address)`, XDR.
+    let wat = format!(
+        r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\01\00\00\00\00\00\00\00\04pool\00\00\00\13\00\00\00\00")
+      (import "d" "_" (func $call (param i64 i64 i64) (result i64)))
+      (import "v" "_" (func $vec_new (result i64)))
+      (import "l" "_" (func $put (param i64 i64 i64) (result i64)))
+      (import "x" "3" (func $sequence (result i64)))
+      {}
+      {}
+      (func (export "f") (param $pool i64) (result i64) (local $a i64) (local $b i64)
         local.get $pool
         i64.const 255
         i64.and
@@ -4473,31 +4480,91 @@ fn a_second_call_is_not_the_first_ones_value() {
         if
           unreachable
         end
-        local.get $pool
-        call $pop
-        local.set $first
-        i64.const 12302
-        local.get $first
-        i64.const 1
-        call $put
-        drop
-        i64.const 12046
-        local.get $pool
-        i64.const 56440078
-        call $vec_new
-        call $call
-        i64.const 1
-        call $put
-        drop
-        i64.const 2))"#;
-    let wasm = wat::parse_str(wat).expect("wat assembles");
-    let src = decompile(&wasm).expect("decompile");
+        {body}
+        i64.const 2))"#,
+        checked("pop", POP),
+        checked("top", TOP),
+    );
+    let wasm = wat::parse_str(&wat).expect("wat assembles");
+    decompile(&wasm).expect("decompile")
+}
+
+/// The small symbols `pop`, `top` and `poke`, as `Val`s.
+const POP: u64 = 56_440_078;
+const TOP: u64 = 60_634_382;
+const POKE: u64 = 3_612_092_942;
+
+/// `local.get $<local>` stored under the small symbol `key`.
+fn stored(key: u64, local: &str) -> String {
+    format!("i64.const {key} local.get ${local} i64.const 1 call $put drop\n")
+}
+
+fn call_unchecked(symbol: u64) -> String {
+    format!("local.get $pool i64.const {symbol} call $vec_new call $call\n")
+}
+
+/// Two calls of `pop()` on another contract, the first one's result checked to
+/// be a vector and stored under `k`, the second one's stored unchecked under
+/// `j`: both are made, whether the second result stays on the stack or goes
+/// through a local, and with another call between them (PR #270 review). The
+/// first one's repeats are not calls.
+#[test]
+fn a_second_call_is_not_the_first_ones_value() {
+    let first = format!(
+        "local.get $pool call $pop local.set $a\n{}",
+        stored(12302, "a")
+    );
+    let on_the_stack = format!(
+        "{first} i64.const 12046 {} i64.const 1 call $put drop",
+        call_unchecked(POP)
+    );
+    let in_a_local = format!(
+        "{first} {} local.set $b {}",
+        call_unchecked(POP),
+        stored(12046, "b")
+    );
+    let after_a_poke = format!(
+        "{first} {} drop {} local.set $b {}",
+        call_unchecked(POKE),
+        call_unchecked(POP),
+        stored(12046, "b")
+    );
+    for body in [on_the_stack, in_a_local, after_a_poke] {
+        let src = with_checked_calls(&body);
+        let flat = squashed(&src);
+        assert_eq!(flat.matches("&symbol_short!(\"pop\")").count(), 2, "{src}");
+        let pokes = usize::from(body.contains(&POKE.to_string()));
+        assert_eq!(
+            flat.matches("&symbol_short!(\"poke\")").count(),
+            pokes,
+            "{src}"
+        );
+        // The second store holds the second call's value.
+        let second = flat.rfind("&symbol_short!(\"pop\")").expect(&src);
+        let k = flat.find("&symbol_short!(\"k\")").expect(&src);
+        assert!(k < second, "{src}");
+    }
+}
+
+/// A checked call in each arm, its value leaving the arm in a local: each arm
+/// makes one call (PR #270 review).
+#[test]
+fn a_checked_call_in_an_arm_is_made_once() {
+    let body = format!(
+        "call $sequence i64.const 32 i64.shr_u i64.const 4 i64.ne
+         if
+           local.get $pool call $pop local.set $a
+         else
+           local.get $pool call $top local.set $a
+         end {}",
+        stored(12302, "a")
+    );
+    let src = with_checked_calls(&body);
     let flat = squashed(&src);
-    assert_eq!(flat.matches("&symbol_short!(\"pop\")").count(), 2, "{src}");
-    let second = flat
-        .find("&symbol_short!(\"j\"), &env.invoke_contract::<")
-        .expect(&src);
-    assert!(flat.find("&symbol_short!(\"k\")") < Some(second), "{src}");
+    for symbol in ["pop", "top"] {
+        let made = format!("&symbol_short!(\"{symbol}\")");
+        assert_eq!(flat.matches(&made).count(), 1, "{src}");
+    }
 }
 
 /// A function whose only host read is the SDK's timestamp helper keeps its
