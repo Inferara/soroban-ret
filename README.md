@@ -136,12 +136,22 @@ Press `o` for what the contract is: its code hash, to compare with a block
 explorer, its SDK version, and what each function does as far as its host calls
 show: whether it requires authorization, which kind of storage it writes,
 whether it publishes events, calls other contracts or can replace the
-contract's code. Functions that change something without requiring
-authorization themselves are listed apart. This is a map of where to look, not
-a verdict: an authorization that another contract checks does not show there.
-Press `s` for the contract's storage: each entry, whether it is instance,
-persistent or temporary, and every place in the Rust that reads, writes or
-deletes it. Enter goes to that place.
+contract's code. Functions that change the contract's data or code without
+requiring authorization are listed apart, and so are those that only call other
+contracts. Press `s` for the contract's storage: each entry, whether it is
+instance, persistent or temporary, and every place in the Rust that reads,
+writes or deletes it. Enter goes to that place.
+
+How far to trust the two: what each function does is read from the bytecode, so
+it does not depend on how much Rust was recovered. Checked against the published
+source of five mainnet contracts (Soroswap factory, Phoenix multihop, Blend
+emitter and pool factory, XycLoans pool; 45 functions), every authorization,
+write, call and deployment matched. It cannot show what another contract
+requires when it is called, and it says so where a function is chosen while
+running. The storage list is read from the recovered Rust, so it is only as
+complete as that: an entry is listed as "a key that was not recovered" where
+the Rust has a gap, and the overview names the writes that the bytecode has and
+the list lacks. The overview ends with this, and with what the words mean.
 
 The decompiler does not record which instructions a Rust line came from, so the
 explorer matches the two by the order of their host calls (storage, auth,

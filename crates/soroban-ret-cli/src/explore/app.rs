@@ -236,6 +236,8 @@ pub struct App {
     pub wat: Pane,
     /// What the names in the code refer to, once it is needed.
     rust_names: OnceCell<Names>,
+    /// Where the Rust uses storage, found when first asked for.
+    storage: OnceCell<Vec<storage::Use>>,
     wat_names: OnceCell<Names>,
     /// `g` was pressed: the next key says what for.
     going: bool,
@@ -322,6 +324,7 @@ impl App {
             rust: Pane::default(),
             wat: Pane::default(),
             rust_names: OnceCell::new(),
+            storage: OnceCell::new(),
             wat_names: OnceCell::new(),
             going: false,
             came_from: Vec::new(),
@@ -466,6 +469,7 @@ impl App {
             Update::Signatures(rust) => {
                 self.rust_doc = rust;
                 self.rust_names = OnceCell::new();
+                self.storage = OnceCell::new();
             }
             Update::Done(done) => {
                 self.known = Some(Known {
@@ -477,6 +481,7 @@ impl App {
                 });
                 self.rust_doc = done.rust;
                 self.rust_names = OnceCell::new();
+                self.storage = OnceCell::new();
                 // Lines have moved.
                 self.rust.name = None;
                 self.came_from.clear();
@@ -1477,7 +1482,7 @@ impl App {
             self.message = Some("Still decompiling: storage is listed once that is done".into());
             return;
         }
-        let uses = storage::uses(&self.rust_doc);
+        let uses = self.storage();
         if uses.is_empty() {
             self.message = Some("The decompiled Rust does not use storage".into());
             return;
@@ -1536,7 +1541,26 @@ impl App {
     /// What a function does, as far as its host calls show.
     fn facts(&self, name: &str) -> Option<Facts> {
         let export = self.wat_doc.exports.iter().find(|e| e.name == name)?;
-        Facts::of(export)
+        let mut facts = Facts::of(export)?;
+        // A helper that is given the kind hides it in the bytecode, where the
+        // Rust may have it.
+        let written: Vec<Durability> = self.written(name).collect();
+        if facts.writes.contains(&None) && !written.is_empty() {
+            facts.writes.remove(&None);
+            facts.writes.extend(written.into_iter().map(Some));
+        }
+        Some(facts)
+    }
+
+    fn storage(&self) -> &[storage::Use] {
+        self.storage.get_or_init(|| storage::uses(&self.rust_doc))
+    }
+
+    /// The kinds of storage that the Rust shows a function writing.
+    fn written<'a>(&'a self, function: &'a str) -> impl Iterator<Item = Durability> + 'a {
+        (self.storage().iter())
+            .filter(move |u| u.function == function && u.access != Access::Read)
+            .map(|u| u.kind)
     }
 
     /// What the contract is, and what each of its functions does.
@@ -1587,10 +1611,13 @@ impl App {
                 rest = rest[at..].trim_start();
                 indent = under;
             }
-            let _ = writeln!(out, "{:indent$}{rest}\n     {phrases}", "");
+            let _ = writeln!(out, "{:indent$}{rest}", "");
+            for line in wrapped(&phrases, OVERVIEW_WIDTH - 6) {
+                let _ = writeln!(out, "     {line}");
+            }
         }
 
-        let uses = storage::uses(&self.rust_doc);
+        let uses = self.storage();
         if !uses.is_empty() {
             out += "\n STORAGE (press s for every place)\n";
         }
@@ -1611,37 +1638,82 @@ impl App {
                     n => format!("{done} by {n} functions"),
                 }
             };
-            let _ = writeln!(
-                out,
-                " {key}, {}\n     {}; {}",
-                storage::kind_name(kind),
+            let _ = writeln!(out, " {key}, {}", storage::kind_name(kind));
+            let users = format!(
+                "{}; {}",
                 by("write", "written", &|access| access != Access::Read),
                 by("read", "read", &|access| access == Access::Read),
             );
+            for line in wrapped(&users, OVERVIEW_WIDTH - 6) {
+                let _ = writeln!(out, "     {line}");
+            }
+        }
+        // The bytecode shows every write, so it tells where the list is short.
+        let mut missing = Vec::new();
+        for (name, facts) in &facts {
+            let written: Vec<Durability> = self.written(name).collect();
+            let kinds = facts.iter().flat_map(|f| f.writes.iter().flatten());
+            for kind in kinds.filter(|kind| !written.contains(kind)) {
+                missing.push(format!("{name} ({})", storage::kind_name(*kind)));
+            }
+        }
+        if !missing.is_empty() && matches!(self.state, State::Ready) {
+            out += "\n Writes that are in the bytecode but not in the list above, because the Rust lacks them:\n";
+            for line in wrapped(&missing.join(", "), OVERVIEW_WIDTH - 4) {
+                let _ = writeln!(out, "   {line}");
+            }
         }
 
-        let names = |wanted: &dyn Fn(&Facts) -> bool| -> Vec<&str> {
+        let names = |wanted: &dyn Fn(&Facts) -> bool| -> String {
             let mut names = Vec::new();
             for (name, facts) in &facts {
-                if facts.as_ref().is_some_and(wanted) {
+                // Only deploying the contract runs its constructor.
+                if *name != "__constructor" && facts.as_ref().is_some_and(wanted) {
                     names.push(*name);
                 }
             }
-            names
+            names.join(", ")
         };
-        let mut worth = |title: &str, names: Vec<&str>| {
+        let mut worth = |title: &str, names: String, note: &str| {
             if !names.is_empty() {
-                let _ = writeln!(out, "\n {title}\n   {}", names.join(", "));
+                let _ = writeln!(out, "\n {title}");
+                for line in wrapped(&names, OVERVIEW_WIDTH - 4) {
+                    let _ = writeln!(out, "   {line}");
+                }
+                if !note.is_empty() {
+                    let _ = writeln!(out, "   {note}");
+                }
             }
         };
-        worth("CAN REPLACE THE CONTRACT'S CODE", names(&|f| f.upgrades));
         worth(
-            "CHANGE SOMETHING WITHOUT REQUIRING AUTHORIZATION THEMSELVES",
-            names(&|f| f.changes() && !f.authorizes),
+            "CAN REPLACE THE CONTRACT'S CODE",
+            names(&|f| f.upgrades),
+            "",
         );
-        out += "\n This is read from the host calls that each function reaches in the bytecode. An\n \
-                authorization checked by another contract, or a call through a table, does not\n \
-                show here: use it as a map of where to look, not as proof.\n";
+        worth(
+            "CHANGE THIS CONTRACT'S DATA OR CODE WITHOUT REQUIRING AUTHORIZATION",
+            names(&|f| f.changes_itself() && !f.authorizes),
+            "Often meant, as for a one-time setup or a step anyone may take. Worth reading first.",
+        );
+        worth(
+            "ONLY CALL OTHER CONTRACTS, WITHOUT REQUIRING AUTHORIZATION THEMSELVES",
+            names(&|f| f.calls_out && !f.changes_itself() && !f.authorizes),
+            "The contract that is called may require it.",
+        );
+        out += "\n HOW FAR TO TRUST THIS\n \
+                What each function does is read from the bytecode, not from the recovered Rust. So\n \
+                what is named here is in the code that the function can run, though it may sit\n \
+                behind a condition. And a write, a call to another contract, a deployment or a\n \
+                change of code that is not named is not there, with two exceptions: what another\n \
+                contract does or requires when it is called, and a function chosen while running,\n \
+                which is said where it happens.\n \
+                The storage list is read from the recovered Rust, so it is as complete as the Rust\n \
+                is: an entry can be missing or without a name where the Rust has gaps.\n\n \
+                WORDS\n \
+                requires authorization  the call fails unless an address signs it; the Rust shows which\n \
+                instance storage        kept with the contract itself: settings, such as the admin\n \
+                persistent storage      kept until it is removed: balances, positions\n \
+                temporary storage       gone after a while by itself: allowances, price quotes\n";
         out
     }
 
@@ -2217,6 +2289,20 @@ fn uncertain(places: usize) -> String {
         1 => "○ May match the marked line, but this is not certain".into(),
         n => format!("○ Could be any of {n} places (press m for the next)"),
     }
+}
+
+/// A list in lines of at most `width`, broken after its commas.
+fn wrapped(list: &str, width: usize) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    for item in list.split_inclusive(", ") {
+        let line = lines.last_mut().expect("there is a first line");
+        if !line.is_empty() && line.chars().count() + item.trim_end().chars().count() > width {
+            *line = line.trim_end().to_string();
+            lines.push(String::new());
+        }
+        *lines.last_mut().expect("there is a first line") += item;
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -2982,13 +3068,63 @@ mod tests {
                 "{screen}"
             );
         }
-        // What stands out is listed by itself.
-        let (app, _) = explore("test_events");
+        // What stands out is listed by itself, and the words are explained.
+        let (app, _) = explore("test_contract_data");
         let about = app.about();
-        let after = about
-            .split("WITHOUT REQUIRING AUTHORIZATION THEMSELVES")
-            .nth(1);
-        assert!(after.unwrap().contains("transfer"), "{about}");
+        let after = about.split("WITHOUT REQUIRING AUTHORIZATION\n").nth(1);
+        assert!(after.unwrap().starts_with("   del, put\n"), "{about}");
+        assert!(about.contains(" the argument `key`, persistent"), "{about}");
+        assert!(about.contains(" HOW FAR TO TRUST THIS"), "{about}");
+        assert!(
+            about.contains(" persistent storage      kept until"),
+            "{about}"
+        );
+    }
+
+    /// A contract from the mainnet set that the benchmark uses.
+    fn explore_mainnet(name: &str) -> App {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../benchmark-data/mainnet");
+        explore_code(
+            name,
+            &std::fs::read(format!("{folder}/{name}.wasm")).unwrap(),
+        )
+        .0
+    }
+
+    #[test]
+    fn the_overview_says_where_it_falls_short() {
+        // The Rust lacks the write that records a deployed pool.
+        let about = explore_mainnet("blend-pool-factory-CDSYOAVX").about();
+        let missing = about.split("because the Rust lacks them:\n").nth(1);
+        assert!(
+            missing.unwrap().starts_with("   deploy (persistent)\n"),
+            "{about}"
+        );
+        // Only deploying runs the constructor, so it does not stand out.
+        assert!(
+            !about.contains("WITHOUT REQUIRING AUTHORIZATION"),
+            "{about}"
+        );
+
+        // A function chosen while running can do what is not listed.
+        let app = explore_mainnet("phoenix-amm-CCLZRD4E");
+        assert!(app.facts("simulate_swap").unwrap().indirect);
+        assert!(!app.facts("query_admin").unwrap().indirect);
+        let about = app.about();
+        assert!(
+            about.contains("calls other contracts, may do more through a function chosen"),
+            "{about}"
+        );
+        // The admin's key is text, and is listed as that.
+        assert!(about.contains(" \"p_admin\", instance\n"), "{about}");
+
+        // Where a helper hides the kind of storage, the Rust has it.
+        let (app, _) = explore("test_liquidity_pool");
+        let phrases = app.facts("deposit").unwrap().phrases();
+        assert!(
+            phrases.contains(&"writes persistent and instance storage".to_string()),
+            "{phrases:?}"
+        );
     }
 
     #[test]

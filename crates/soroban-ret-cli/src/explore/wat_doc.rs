@@ -42,6 +42,9 @@ pub struct WatExport {
     /// Host calls in text order, helpers expanded where they are called.
     /// `None` when there are too many to match.
     pub anchors: Option<Vec<WatAnchor>>,
+    /// Whether it can call a function chosen while running, through the
+    /// table, which the calls above then do not cover.
+    pub indirect: bool,
 }
 
 pub struct WatDoc {
@@ -58,6 +61,8 @@ pub struct WatDoc {
 enum Step {
     Host(WatAnchor),
     Call(u32),
+    /// A call through the table: to a function chosen while running.
+    Indirect,
 }
 
 impl WatDoc {
@@ -113,7 +118,8 @@ impl WatDoc {
         for export in module.exports.contract_functions() {
             // An export uses itself, even if its calls are not followed.
             let mut reached = BTreeSet::from([export.func_index]);
-            if left_to_reach > 0 {
+            let followed = left_to_reach > 0;
+            if followed {
                 reached.clear();
                 reach(export.func_index, &bodies, &mut reached);
                 left_to_reach = left_to_reach.saturating_sub(reached.len());
@@ -144,10 +150,15 @@ impl WatDoc {
                 &mut anchors,
             );
             left -= most - steps;
+            let indirect = |index: &u32| {
+                let steps = bodies.get(index).into_iter().flatten();
+                steps.into_iter().any(|step| matches!(step, Step::Indirect))
+            };
             exports.push(WatExport {
                 name: export.name.clone(),
                 line,
                 anchors: complete.then_some(anchors),
+                indirect: !followed || reached.iter().any(indirect),
             });
         }
         Ok(WatDoc {
@@ -231,6 +242,7 @@ fn read_bodies(
                         None => steps.push(Step::Call(function_index)),
                     }
                 }
+                Operator::CallIndirect { .. } => steps.push(Step::Indirect),
                 _ => {}
             }
         }
@@ -291,7 +303,7 @@ fn reach(index: u32, bodies: &HashMap<u32, Vec<Step>>, seen: &mut BTreeSet<u32>)
                     .flatten()
                     .filter_map(|step| match step {
                         Step::Call(callee) => Some(*callee),
-                        Step::Host(_) => None,
+                        Step::Host(_) | Step::Indirect => None,
                     }),
             );
         }
@@ -307,6 +319,7 @@ fn calls_host(bodies: &HashMap<u32, Vec<Step>>) -> BTreeSet<u32> {
             match step {
                 Step::Host(_) => todo.push(*index),
                 Step::Call(callee) => callers.entry(*callee).or_default().push(*index),
+                Step::Indirect => {}
             }
         }
     }
@@ -349,6 +362,7 @@ fn expand(
                 out.len() <= MAX_ANCHORS
             }
             Step::Call(callee) => expand(*callee, bodies, calls_host, stack, left, out),
+            Step::Indirect => true,
         };
         if !complete {
             break;

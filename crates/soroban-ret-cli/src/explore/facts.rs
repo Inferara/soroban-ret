@@ -20,12 +20,18 @@ pub struct Facts {
     /// Calls a host function that is not known here, which could do any of
     /// these.
     pub unknown: bool,
+    /// Calls a function that is chosen while running, which could do any of
+    /// these too.
+    pub indirect: bool,
 }
 
 impl Facts {
     /// `None` when the function reaches too many host calls to list.
     pub fn of(export: &WatExport) -> Option<Self> {
-        let mut facts = Facts::default();
+        let mut facts = Facts {
+            indirect: export.indirect,
+            ..Facts::default()
+        };
         for anchor in export.anchors.as_ref()? {
             match anchor.anchor.call.as_str() {
                 "require_auth" | "require_auth_for_args" => facts.authorizes = true,
@@ -57,6 +63,20 @@ impl Facts {
             self.deploys,
             self.uploads,
             self.unknown,
+            self.indirect,
+        ];
+        !self.writes.is_empty() || acts.contains(&true)
+    }
+
+    /// Whether a call can change the contract's own data or code, or make
+    /// contracts and code, rather than only call others and publish events.
+    pub fn changes_itself(&self) -> bool {
+        let acts = [
+            self.upgrades,
+            self.deploys,
+            self.uploads,
+            self.unknown,
+            self.indirect,
         ];
         !self.writes.is_empty() || acts.contains(&true)
     }
@@ -104,6 +124,9 @@ impl Facts {
         if self.unknown {
             phrases.push("calls a host function that is not known here".into());
         }
+        if self.indirect {
+            phrases.push("may do more through a function chosen while running".into());
+        }
         if !self.changes() {
             phrases.push("changes nothing".into());
         }
@@ -139,6 +162,7 @@ mod tests {
             name: "f".into(),
             line: 0,
             anchors: Some(calls.iter().map(anchor).collect()),
+            indirect: false,
         })
         .unwrap()
     }
