@@ -4778,6 +4778,26 @@ fn an_arm_shared_by_two_cases_makes_its_call_in_each() {
         // Only the arm of the case that leaves the `match` is a hole.
         assert_eq!(flat.matches("todo!(").count(), 1, "{src}");
     }
+    // The value each arm leaves in a local, read after the `match`: the
+    // copied arm leaves its own call's.
+    let teed = |symbol| format!("{} local.tee $a drop", call_unchecked(symbol));
+    for in_the_arm in ["".to_string(), stored(12046, "a")] {
+        let body = format!(
+            "block $d block $x block $y {index} br_table $y $x $x $d end
+             {} br $d end
+             {} {in_the_arm} end {}",
+            teed(POKE),
+            teed(POP),
+            stored(12302, "a")
+        );
+        let src = with_checked_calls(&body);
+        let flat = squashed(&src);
+        assert_eq!(flat.matches("&symbol_short!(\"pop\")").count(), 2, "{src}");
+        // The variable's value before the `match`, and the arm of the case
+        // that leaves it: no arm assigns a hole.
+        assert_eq!(flat.matches("todo!(").count(), 2, "{src}");
+        assert!(!flat.contains("= todo!(\"unknown value\"); }"), "{src}");
+    }
 }
 
 /// A call whose result is only compared in the next `if` is still made,
