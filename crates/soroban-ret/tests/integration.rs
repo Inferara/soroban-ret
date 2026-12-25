@@ -4715,6 +4715,40 @@ fn a_checked_result_in_two_locals_is_one_call() {
     }
 }
 
+/// Two stores of `pop()` under one key, one after the other, are two calls:
+/// each call instruction is its own call, however equal the statements
+/// (issue #66).
+#[test]
+fn two_equal_stores_of_a_call_are_two_calls() {
+    let store = format!(
+        "i64.const 12046 {} i64.const 1 call $put drop\n",
+        call_unchecked(POP)
+    );
+    let src = with_checked_calls(&format!("{store}{store}"));
+    let flat = squashed(&src);
+    assert_eq!(flat.matches("&symbol_short!(\"pop\")").count(), 2, "{src}");
+    assert_eq!(flat.matches("&symbol_short!(\"j\")").count(), 2, "{src}");
+}
+
+/// An unchecked result put in two locals is one call, and both locals read it
+/// (issue #66).
+#[test]
+fn an_unchecked_result_in_two_locals_is_one_call() {
+    let both = format!("{} local.tee $b local.set $a\n", call_unchecked(POP));
+    let (a, b) = (stored(12302, "a"), stored(12046, "b"));
+    for body in [
+        format!("{both}{b}"),
+        format!("{both}{a}"),
+        format!("{both}{a}{b}"),
+        format!("{both}{b}{a}"),
+    ] {
+        let src = with_checked_calls(&body);
+        let flat = squashed(&src);
+        assert_eq!(flat.matches("&symbol_short!(\"pop\")").count(), 1, "{src}");
+        assert!(!flat.contains("todo!("), "{src}");
+    }
+}
+
 /// A checked result in two locals, one of them then set from a second call:
 /// two calls (PR #270 review).
 #[test]

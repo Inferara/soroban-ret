@@ -455,6 +455,7 @@ fn lift_contract_call(name: &str, mut args: Vec<SorobanExpr>) -> SorobanExpr {
                 function: Box::new(func),
                 args: unwrap_invoke_args(args_vec),
                 return_type: None,
+                site: crate::ir::CallSite::NONE,
             }
         }
         "try_call" => {
@@ -466,6 +467,7 @@ fn lift_contract_call(name: &str, mut args: Vec<SorobanExpr>) -> SorobanExpr {
                 function: Box::new(func),
                 args: unwrap_invoke_args(args_vec),
                 return_type: None,
+                site: crate::ir::CallSite::NONE,
             }
         }
         _ => SorobanExpr::RawHostCall {

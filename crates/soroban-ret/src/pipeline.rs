@@ -10349,6 +10349,7 @@ mod tests {
             function: Box::new(SorobanExpr::SymbolLiteral("get_value".into())),
             args: vec![],
             return_type: return_type.map(Into::into),
+            site: crate::ir::CallSite::NONE,
         };
         let udt = ScSpecTypeDef::Udt(ScSpecTypeUdt {
             name: "Kind".try_into().unwrap(),
@@ -10751,6 +10752,7 @@ mod tests {
             function: Box::new(SorobanExpr::SymbolLiteral("balance".to_string())),
             args: vec![],
             return_type: None,
+            site: crate::ir::CallSite::NONE,
         };
         let mut body = vec![SorobanStmt::Expr(SorobanExpr::Sub(
             Box::new(invoke),
@@ -10840,6 +10842,7 @@ mod tests {
             function: Box::new(SorobanExpr::SymbolLiteral("balance".to_string())),
             args: vec![],
             return_type: Some("i128".to_string()),
+            site: crate::ir::CallSite::NONE,
         };
         let get = SorobanExpr::StorageGet {
             storage_type: StorageType::Instance,
@@ -10884,6 +10887,7 @@ mod tests {
                     function: Box::new(SorobanExpr::SymbolLiteral("balance".to_string())),
                     args: vec![],
                     return_type: Some("u128".to_string()),
+                    site: crate::ir::CallSite::NONE,
                 },
             },
             SorobanStmt::Expr(SorobanExpr::Mul(
@@ -10962,6 +10966,7 @@ mod tests {
             function: Box::new(function),
             args: vec![SorobanExpr::U64Literal(7)],
             return_type: None,
+            site: crate::ir::CallSite::NONE,
         }
     }
 
@@ -10971,6 +10976,7 @@ mod tests {
             function: Box::new(function),
             args: vec![SorobanExpr::U64Literal(7)],
             return_type: None,
+            site: crate::ir::CallSite::NONE,
         }
     }
 
@@ -13287,6 +13293,7 @@ mod tests {
                 function: Box::new(SorobanExpr::SymbolLiteral("get_m".into())),
                 args: vec![],
                 return_type: Some(ty.into()),
+                site: crate::ir::CallSite::NONE,
             })]
         };
         let mut stmts = vec![SorobanStmt::If {

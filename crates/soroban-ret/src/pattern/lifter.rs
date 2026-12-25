@@ -7196,6 +7196,7 @@ impl<'a> LiftContext<'a> {
             function,
             args,
             return_type: None,
+            site,
         } = &**call
         else {
             return None;
@@ -7217,6 +7218,7 @@ impl<'a> LiftContext<'a> {
             function: function.clone(),
             args: args.clone(),
             return_type: Some(class.target().to_string()),
+            site: *site,
         };
         *self.stmts.last_mut()? = SorobanStmt::Let {
             name: format!("var_{var_idx}"),
@@ -7469,6 +7471,7 @@ impl<'a> LiftContext<'a> {
             function,
             args,
             return_type: None,
+            site,
         } = &**call
         else {
             return None;
@@ -7489,6 +7492,7 @@ impl<'a> LiftContext<'a> {
                 function: function.clone(),
                 args: args.clone(),
                 return_type: Some("()".to_string()),
+                site: *site,
             },
         };
         let bound = StackVal::LetBinding(var_idx);
@@ -8536,6 +8540,8 @@ impl<'a> LiftContext<'a> {
                     } else {
                         (super::host_calls::lift_host_call(host_fn, args), false)
                     };
+                    let mut expr = expr;
+                    number_call_site(&mut expr);
 
                     // Push result(s) onto stack
                     for _ in 0..num_results {
@@ -19011,6 +19017,26 @@ impl<'a> LiftContext<'a> {
             .collect();
 
         Some(exprs)
+    }
+}
+
+thread_local! {
+    /// The number of the last contract call the lift numbered
+    /// ([`crate::ir::CallSite`]): one for each call instruction it reads, in
+    /// every inlined helper too, so no two calls of a function share one.
+    static LAST_CALL_SITE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Number `expr` if it is a contract call: this call instruction, and no
+/// other, has that number.
+fn number_call_site(expr: &mut SorobanExpr) {
+    if let SorobanExpr::InvokeContract { site, .. } | SorobanExpr::TryInvokeContract { site, .. } =
+        expr
+    {
+        *site = crate::ir::CallSite(LAST_CALL_SITE.with(|c| {
+            c.set(c.get() + 1);
+            c.get()
+        }));
     }
 }
 
@@ -30931,22 +30957,26 @@ fn force_i128_type(expr: SorobanExpr) -> SorobanExpr {
             function,
             args,
             return_type: None,
+            site,
         } => SorobanExpr::InvokeContract {
             address,
             function,
             args,
             return_type: Some("i128".to_string()),
+            site,
         },
         SorobanExpr::TryInvokeContract {
             address,
             function,
             args,
             return_type: None,
+            site,
         } => SorobanExpr::TryInvokeContract {
             address,
             function,
             args,
             return_type: Some("i128".to_string()),
+            site,
         },
         other => other,
     }
@@ -32978,6 +33008,7 @@ fn place_struct_invoke_bindings(
                         address,
                         function,
                         args,
+                        site,
                         ..
                     },
                     var,
@@ -32992,6 +33023,7 @@ fn place_struct_invoke_bindings(
                         function: function.clone(),
                         args: args.clone(),
                         return_type: Some(ty.clone()),
+                        site: *site,
                     },
                 };
                 cov_mark::hit!(struct_invoke_result_bound);
@@ -43229,7 +43261,8 @@ fn own_call_statement(
     value: &SorobanExpr,
     is_symbol: bool,
 ) -> Option<usize> {
-    if matches!(stmts.last(), Some(SorobanStmt::Expr(e)) if e == value) {
+    if matches!(stmts.last(), Some(SorobanStmt::Expr(e)) if e == value && !other_call_sites(e, value))
+    {
         return Some(stmts.len() - 1);
     }
     if is_symbol {
@@ -43271,13 +43304,31 @@ fn is_statement_of_value(stmt: &SorobanExpr, value: &SorobanExpr) -> bool {
     any_sub(value, stmt)
 }
 
+/// Equal expressions `a` and `b` hold contract calls the lift numbered
+/// differently ([`crate::ir::CallSite`]): two calls with the same arguments,
+/// not one call and its copy.
+fn other_call_sites(a: &SorobanExpr, b: &SorobanExpr) -> bool {
+    fn sites(e: &SorobanExpr, out: &mut Vec<u32>) {
+        if let SorobanExpr::InvokeContract { site, .. }
+        | SorobanExpr::TryInvokeContract { site, .. } = e
+        {
+            out.push(site.0);
+        }
+        crate::ir::correctness::for_each_subexpr(e, &mut |x| sites(x, out));
+    }
+    let (mut x, mut y) = (Vec::new(), Vec::new());
+    sites(a, &mut x);
+    sites(b, &mut y);
+    x.iter().zip(&y).any(|(p, q)| *p != 0 && *q != 0 && p != q)
+}
+
 /// `b` is `a` with some of its call operands lost to holes since.
 fn same_call_refined(a: &SorobanExpr, b: &SorobanExpr) -> bool {
     fn all(a: &[SorobanExpr], b: &[SorobanExpr]) -> bool {
         a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_call_refined(x, y))
     }
     match (a, b) {
-        _ if a == b => true,
+        _ if a == b => !other_call_sites(a, b),
         (_, SorobanExpr::UnknownVal) => true,
         (
             SorobanExpr::MethodCall {
@@ -46642,6 +46693,7 @@ mod tests {
             function: Box::new(SorobanExpr::SymbolLiteral("pool_data".into())),
             args: vec![],
             return_type: None,
+            site: crate::ir::CallSite::NONE,
         }
     }
 
@@ -46682,6 +46734,7 @@ mod tests {
                         function: Box::new(SorobanExpr::SymbolLiteral("pool_data".into())),
                         args: vec![],
                         return_type: Some("PoolDataResult".into()),
+                        site: crate::ir::CallSite::NONE,
                     },
                 }
             )
@@ -49165,6 +49218,7 @@ mod tests {
             function: Box::new(SorobanExpr::SymbolLiteral("estimate_swap".to_string())),
             args: vec![],
             return_type: None,
+            site: crate::ir::CallSite::NONE,
         };
         ctx.frame_slots.borrow_mut().insert(
             (0, 8),
@@ -49522,6 +49576,7 @@ mod tests {
             function: Box::new(SorobanExpr::SymbolLiteral("foo".to_string())),
             args: vec![],
             return_type: None,
+            site: crate::ir::CallSite::NONE,
         };
         assert!(expr_contains_invoke_contract(&invoke));
         let wrapped = SorobanExpr::ValConvert {
@@ -50251,6 +50306,7 @@ mod tests {
             function: Box::new(SorobanExpr::SymbolLiteral("transfer".to_string())),
             args: Vec::new(),
             return_type: None,
+            site: crate::ir::CallSite::NONE,
         }
     }
 
@@ -50416,6 +50472,7 @@ mod tests {
             function: Box::new(SorobanExpr::SymbolLiteral("balance".into())),
             args: vec![arg],
             return_type: None,
+            site: crate::ir::CallSite::NONE,
         };
         let me = || call(SorobanExpr::CurrentContractAddress);
         let positive = |e: SorobanExpr| SorobanStmt::If {
@@ -57380,6 +57437,7 @@ mod tests {
             function: Box::new(SorobanExpr::SymbolLiteral("balance".into())),
             args: vec![],
             return_type: Some("i128".into()),
+            site: crate::ir::CallSite::NONE,
         };
         assert_eq!(ty(&invoke), Some("i128"));
         let read = SorobanExpr::StorageGet {

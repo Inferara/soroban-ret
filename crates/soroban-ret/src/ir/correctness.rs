@@ -662,11 +662,13 @@ fn annotate_passed_along_gets(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
                 function,
                 args,
                 return_type,
+                site,
             } => SorobanExpr::InvokeContract {
                 address,
                 function,
                 args: args.into_iter().map(drop).collect(),
                 return_type,
+                site,
             },
             SorobanExpr::PublishEvent {
                 event_name,
@@ -2498,6 +2500,7 @@ fn type_returned_collection(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
                         function,
                         args,
                         return_type: Some(ty),
+                        site,
                     },
             } if name == returned && matches!(ty.as_str(), "Vec<Val>" | "Map<Val, Val>") => {
                 cov_mark::hit!(returned_collection_typed_by_signature);
@@ -2514,6 +2517,7 @@ fn type_returned_collection(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
                         function,
                         args,
                         return_type: Some(open.to_string()),
+                        site,
                     },
                 }
             }
@@ -2910,6 +2914,7 @@ pub fn type_call_results(stmts: Vec<SorobanStmt>, ret: Option<&ScSpecTypeDef>) -
                             address,
                             function,
                             args,
+                            site,
                             ..
                         },
                 } if types.contains_key(&name) => {
@@ -2920,6 +2925,7 @@ pub fn type_call_results(stmts: Vec<SorobanStmt>, ret: Option<&ScSpecTypeDef>) -
                             function,
                             args,
                             return_type: Some(types[&name].clone()),
+                            site,
                         },
                         name,
                         mutable,
@@ -3418,11 +3424,13 @@ pub fn hole_numeric_call_targets(
                 function,
                 args,
                 return_type,
+                site,
             } => SorobanExpr::InvokeContract {
                 address: target(address),
                 function: target(function),
                 args,
                 return_type,
+                site,
             },
             e => e,
         }
@@ -5855,22 +5863,26 @@ pub(crate) fn map_subexprs(
             function,
             args,
             return_type,
+            site,
         } => E::InvokeContract {
             address: b(address, f),
             function: b(function, f),
             args: args.into_iter().map(f).collect(),
             return_type,
+            site,
         },
         E::TryInvokeContract {
             address,
             function,
             args,
             return_type,
+            site,
         } => E::TryInvokeContract {
             address: b(address, f),
             function: b(function, f),
             args: args.into_iter().map(f).collect(),
             return_type,
+            site,
         },
         E::StructConstruct { type_name, fields } => E::StructConstruct {
             type_name,
@@ -8187,6 +8199,7 @@ pub fn hole_integer_call_addresses(
                 function,
                 args,
                 return_type,
+                site,
             } if integer(&address) => {
                 cov_mark::hit!(integer_call_address_holed);
                 SorobanExpr::InvokeContract {
@@ -8194,6 +8207,7 @@ pub fn hole_integer_call_addresses(
                     function,
                     args,
                     return_type,
+                    site,
                 }
             }
             e => e,
@@ -10408,6 +10422,7 @@ mod tests {
                 function: Box::new(SorobanExpr::SymbolLiteral("get_value".into())),
                 args: vec![],
                 return_type: return_type.map(Into::into),
+                site: crate::ir::CallSite::NONE,
             })
         };
         let guard = |cond| SorobanStmt::If {
@@ -10547,6 +10562,7 @@ mod tests {
             function: Box::new(SorobanExpr::SymbolLiteral(f.into())),
             args: vec![],
             return_type: None,
+            site: crate::ir::CallSite::NONE,
         };
         let let_call = |n: &str| SorobanStmt::Let {
             name: n.into(),
@@ -11924,6 +11940,7 @@ mod tests {
                     function: Box::new(SorobanExpr::SymbolLiteral("transfer".into())),
                     args: vec![used],
                     return_type: None,
+                    site: crate::ir::CallSite::NONE,
                 }),
             ]
         };
@@ -12051,6 +12068,7 @@ mod tests {
             function: Box::new(SorobanExpr::SymbolLiteral("get_reserves".into())),
             args: vec![],
             return_type: Some(ty.into()),
+            site: crate::ir::CallSite::NONE,
         }
     }
 
@@ -12193,6 +12211,7 @@ mod tests {
             function: Box::new(SorobanExpr::SymbolLiteral("poke".into())),
             args: vec![],
             return_type: Some("()".into()),
+            site: crate::ir::CallSite::NONE,
         });
         let twice = vec![
             SorobanStmt::Expr(invoke("u32")),
@@ -12234,6 +12253,7 @@ mod tests {
                 function: Box::new(SorobanExpr::SymbolLiteral("transfer".into())),
                 args: vec![],
                 return_type: None,
+                site: crate::ir::CallSite::NONE,
             })
         };
         let registry = field_registry();
@@ -12255,6 +12275,7 @@ mod tests {
             function: Box::new(SorobanExpr::SymbolLiteral("poke".into())),
             args: vec![],
             return_type: None,
+            site: crate::ir::CallSite::NONE,
         });
         let arm = SorobanStmt::If {
             condition: SorobanExpr::Param("c".into()),
@@ -14747,6 +14768,7 @@ mod tests {
                 function: Box::new(SorobanExpr::SymbolLiteral("swap".into())),
                 args: vec![],
                 return_type: None,
+                site: crate::ir::CallSite::NONE,
             })
         };
         let len = SorobanExpr::MethodCall {
@@ -15642,6 +15664,7 @@ mod tests {
                 function: Box::new(SorobanExpr::SymbolLiteral("get".into())),
                 args: vec![],
                 return_type: None,
+                site: crate::ir::CallSite::NONE,
             },
         };
         let has = |key| SorobanStmt::Expr(call("contains_key", vec![key]));
