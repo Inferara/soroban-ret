@@ -4747,48 +4747,14 @@ impl<'a> LiftContext<'a> {
     /// from: the binding, then `(index, number)` for each value the index can
     /// have here. `v` is the binding, or a constant picked by it.
     fn index_cases(&self, v: &StackVal) -> Option<(u32, Vec<(i32, i32)>)> {
-        fn binding(v: &StackVal) -> Option<u32> {
-            match v {
-                StackVal::LetBinding(r) => Some(*r),
-                StackVal::HostCallResult(e) => match **e {
-                    SorobanExpr::Local(r) => Some(r),
-                    _ => None,
-                },
-                StackVal::Select { cond, .. } => match &**cond {
-                    StackVal::Compare(a, CmpOp::Eq, _) => binding(a),
-                    _ => None,
-                },
-                _ => None,
-            }
-        }
-        fn at(v: &StackVal, r: u32, index: i32) -> Option<i32> {
-            match v {
-                StackVal::I32(k) => Some(*k),
-                StackVal::Select {
-                    cond,
-                    then_val,
-                    else_val,
-                } => match &**cond {
-                    StackVal::Compare(a, CmpOp::Eq, k) if binding(a) == Some(r) => {
-                        if as_i32_const(k)? == index {
-                            at(then_val, r, index)
-                        } else {
-                            at(else_val, r, index)
-                        }
-                    }
-                    _ => None,
-                },
-                v => (binding(v) == Some(r)).then_some(index),
-            }
-        }
-        let r = binding(v)?;
+        let r = index_binding(v)?;
         let domain = match self.index_domains.get(&r) {
             Some(d) => d.clone(),
             None => INDEX_VALUES.with(|d| d.borrow().get(&r).cloned())?,
         };
         let cases = domain
             .iter()
-            .map(|k| Some((*k, at(v, r, *k)?)))
+            .map(|k| Some((*k, index_value_at(v, r, *k)?)))
             .collect::<Option<Vec<_>>>()?;
         (!cases.is_empty()).then_some((r, cases))
     }
@@ -8824,6 +8790,16 @@ impl<'a> LiftContext<'a> {
                                     // A helper's one-element list would be
                                     // handed back as its element.
                                     if self.inline_depth > 0 {
+                                        return None;
+                                    }
+                                    // A slot only one path wrote is unknown
+                                    // to a load, and so here (PR #273 review).
+                                    let (id, base) =
+                                        extract_frame_slot_from_stack_val(args.first()?)?;
+                                    if (0..c as i32)
+                                        .any(|i| self.slot_join_tainted(id, base + i * 8))
+                                    {
+                                        cov_mark::hit!(one_path_slot_is_no_element);
                                         return None;
                                     }
                                     let values =
@@ -38490,6 +38466,47 @@ fn as_i32_const(sv: &StackVal) -> Option<i32> {
     }
 }
 
+/// The index binding `v` is made from: the binding itself, or a constant
+/// picked by it ([`LiftContext::index_cases`]).
+fn index_binding(v: &StackVal) -> Option<u32> {
+    match v {
+        StackVal::LetBinding(r) => Some(*r),
+        StackVal::HostCallResult(e) => match **e {
+            SorobanExpr::Local(r) => Some(r),
+            _ => None,
+        },
+        StackVal::Select { cond, .. } => match &**cond {
+            StackVal::Compare(a, CmpOp::Eq, _) => index_binding(a),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The number `v` is where the index binding `r` is `index`. A choice tests
+/// what its own operand is there, which is the index only when the operand is
+/// the binding: `helper(index) == 5` is not `index == 5` (PR #273 review).
+fn index_value_at(v: &StackVal, r: u32, index: i32) -> Option<i32> {
+    match v {
+        StackVal::I32(k) => Some(*k),
+        StackVal::Select {
+            cond,
+            then_val,
+            else_val,
+        } => match &**cond {
+            StackVal::Compare(a, CmpOp::Eq, k) if index_binding(a) == Some(r) => {
+                if index_value_at(a, r, index)? == as_i32_const(k)? {
+                    index_value_at(then_val, r, index)
+                } else {
+                    index_value_at(else_val, r, index)
+                }
+            }
+            _ => None,
+        },
+        v => (index_binding(v) == Some(r)).then_some(index),
+    }
+}
+
 /// Extract a u64 value from a StackVal if it's a known constant.
 fn to_u64(val: &StackVal) -> Option<u64> {
     match val {
@@ -49866,6 +49883,31 @@ mod tests {
             Shared::new(StackVal::I64(0xFF)),
         );
         assert_eq!(extract_u32_from_stack_val(&not_construct), None);
+    }
+
+    /// A choice by what a helper gives for the index, `helper(index) == 5`
+    /// with `helper` mapping 0, 1, 2 to 5, 7, 5, tests that number and not
+    /// the index (PR #273 review).
+    #[test]
+    fn an_index_choice_tests_its_operands_value() {
+        let r = 9;
+        let pick = |operand: StackVal, k: i32, then_val: i32, else_val: i32| StackVal::Select {
+            cond: Shared::new(StackVal::Compare(
+                Shared::new(operand),
+                CmpOp::Eq,
+                Shared::new(StackVal::I32(k)),
+            )),
+            then_val: Shared::new(StackVal::I32(then_val)),
+            else_val: Shared::new(StackVal::I32(else_val)),
+        };
+        let helper = pick(StackVal::LetBinding(r), 1, 7, 5);
+        let key = pick(helper.clone(), 5, 100, 200);
+        assert_eq!(index_binding(&key), Some(r));
+        let at = |v: &StackVal| [0, 1, 2].map(|i| index_value_at(v, r, i));
+        assert_eq!(at(&helper), [Some(5), Some(7), Some(5)]);
+        assert_eq!(at(&key), [Some(100), Some(200), Some(100)]);
+        assert_eq!(at(&StackVal::LetBinding(r)), [Some(0), Some(1), Some(2)]);
+        assert_eq!(index_value_at(&key, r + 1, 0), None);
     }
 
     #[test]

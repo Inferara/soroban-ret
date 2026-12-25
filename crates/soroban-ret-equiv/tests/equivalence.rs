@@ -337,7 +337,11 @@ const EXECUTED_FN_FLOOR: usize = 616;
 /// (`commit_`, `apply_` and `revert_transfer_ownership`), with aqua-amm's
 /// `apply_upgrade` and `revert_upgrade`, aqua-rewards' `revert_upgrade` and
 /// `get_protocol_fees`, and the blend pools' `cancel_set_reserve`.
-const HOLE_CASE_CEILING: usize = 20081;
+///
+/// 20065: a branch that lands on a trap is left to the recovery that reads it
+/// (PR #273 review), so the reflectors' `set_fee_config` and the blend pools'
+/// `set_emissions_config` keep the check they had.
+const HOLE_CASE_CEILING: usize = 20065;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.

@@ -4559,6 +4559,145 @@ fn a_second_call_is_not_the_first_ones_value() {
     }
 }
 
+/// `block block has(i) != 1; br_if 0; has(p) == 1; br_if 1; fail(1) end; set;
+/// return end; panic`: with both keys present the contract traps. The branch
+/// to the trap was rewritten into a `br` the walk passes over, and the output
+/// went on to write storage (PR #273 review).
+#[test]
+fn a_branch_to_a_panic_is_not_passed_over() {
+    // The spec of `f(pool: Address)`, XDR.
+    let wat = r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\01\00\00\00\00\00\00\00\04pool\00\00\00\13\00\00\00\00")
+      (import "l" "0" (func $has (param i64 i64) (result i64)))
+      (import "l" "_" (func $put (param i64 i64 i64) (result i64)))
+      (import "x" "5" (func $fail (param i64) (result i64)))
+      (func $panic unreachable)
+      (func (export "f") (param $pool i64) (result i64)
+        block
+          block
+            i64.const 11790
+            i64.const 1
+            call $has
+            i64.const 1
+            i64.ne
+            br_if 0
+            i64.const 13582
+            i64.const 1
+            call $has
+            i64.const 1
+            i64.eq
+            br_if 1
+            i64.const 4294967299
+            call $fail
+            drop
+            unreachable
+          end
+          i64.const 12302
+          i64.const 12302
+          i64.const 1
+          call $put
+          drop
+          i64.const 2
+          return
+        end
+        call $panic
+        unreachable))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    let flat = squashed(&src);
+    let trap = flat.find("panic!()").expect(&src);
+    let write = flat.find(".set(&symbol_short!(\"k\")").expect(&src);
+    assert!(trap < write, "{src}");
+    assert!(flat.contains("has(&symbol_short!(\"p\"))"), "{src}");
+}
+
+/// A list encoded by a counted loop, `3, 11`, its first element written again
+/// only where a key exists: the frame holds that later value, which is the
+/// element on one path only. Read off the frame, the list was the same two
+/// values whether or not the key exists (PR #273 review).
+#[test]
+fn a_list_element_one_path_wrote_is_not_read_off_the_frame() {
+    // The spec of `f() -> Vec<u64>`, XDR.
+    let wat = r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\00\00\00\00\01\00\00\03\ea\00\00\00\06")
+      (import "v" "g" (func $vec_new (param i64 i64) (result i64)))
+      (import "l" "0" (func $has (param i64 i64) (result i64)))
+      (import "i" "_" (func $encode (param i64) (result i64)))
+      (memory 1)
+      (global $sp (mut i32) (i32.const 65536))
+      (func $vec (param i32 i32) (result i64)
+        local.get 0
+        i64.extend_i32_u
+        i64.const 32
+        i64.shl
+        i64.const 4
+        i64.or
+        local.get 1
+        i64.extend_i32_u
+        i64.const 32
+        i64.shl
+        i64.const 4
+        i64.or
+        call $vec_new)
+      (func (export "f") (result i64)
+        (local $fp i32) (local $i i32) (local $out i64)
+        global.get $sp
+        i32.const 32
+        i32.sub
+        local.tee $fp
+        global.set $sp
+        i32.const 0
+        local.set $i
+        loop
+          local.get $i
+          i32.const 16
+          i32.ne
+          if
+            local.get $fp
+            local.get $i
+            i32.add
+            local.get $i
+            i64.extend_i32_u
+            i64.const 3
+            i64.add
+            call $encode
+            i64.store
+            local.get $i
+            i32.const 8
+            i32.add
+            local.set $i
+            br 1
+          end
+        end
+        i64.const 12302
+        i64.const 1
+        call $has
+        i64.const 1
+        i64.eq
+        if
+          local.get $fp
+          i64.const 5
+          call $encode
+          i64.store
+        end
+        local.get $fp
+        i32.const 2
+        call $vec
+        local.set $out
+        local.get $fp
+        i32.const 32
+        i32.add
+        global.set $sp
+        local.get $out))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    cov_mark::check!(one_path_slot_is_no_element);
+    let src = decompile(&wasm).expect("decompile");
+    let flat = squashed(&src);
+    // Not a list of values the function may not return.
+    assert!(!flat.contains("vec!["), "{src}");
+    assert!(flat.contains("has(&symbol_short!(\"k\"))"), "{src}");
+}
+
 /// A checked result put in two locals is one call, whichever of them are used
 /// (PR #270 review).
 #[test]

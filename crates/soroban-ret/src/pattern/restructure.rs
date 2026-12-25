@@ -467,13 +467,17 @@ fn counted_call_passes(
         }
         Some(stack)
     };
+    // The test is run before each pass and once more to leave: what it
+    // writes (a `local.tee`, a store, a call) is kept, its result dropped.
     let mut out = Vec::new();
-    for _ in 0..=MAX_FLAG_PASSES {
+    for passes in 0..=MAX_FLAG_PASSES {
         let [Some(again)] = run(test)?[..] else {
             return None;
         };
+        out.extend(test.iter().cloned());
+        out.push(SB::Instruction(WasmInstr::Drop));
         if again == 0 {
-            return (!out.is_empty()).then_some(out);
+            return (passes > 0).then_some(out);
         }
         if !run(pass)?.is_empty() {
             return None;
@@ -2896,6 +2900,17 @@ pub fn return_after_the_guard(seq: &mut Vec<StructuredBlock>) -> bool {
 /// straight-line code ending in one `if` or in its own way out. Returns how
 /// many it rewrote.
 pub fn guard_the_rest_of_a_block(seq: &mut Vec<StructuredBlock>) -> usize {
+    guard_the_rest_in(seq, &mut Vec::new(), false)
+}
+
+/// [`guard_the_rest_of_a_block`] for `seq` inside `labels`, innermost last:
+/// whether a branch to each lands on a trap. `falls`: whether the end of
+/// `seq` does.
+///
+/// A branch that lands on a trap is left as it is: the walk reads `c  br_if k`
+/// to a trap as `if c { panic }`, and would pass over the `br k` this writes,
+/// so the trap was lost and the function carried on (PR #273 review).
+fn guard_the_rest_in(seq: &mut Vec<StructuredBlock>, labels: &mut Vec<bool>, falls: bool) -> usize {
     use StructuredBlock as SB;
     // `part`, `depth` labels inside the branch, ends at label `k` or traps.
     fn leaves(part: &[SB], k: u32) -> bool {
@@ -2932,16 +2947,31 @@ pub fn guard_the_rest_of_a_block(seq: &mut Vec<StructuredBlock>) -> usize {
             }
     }
     let mut n = 0;
-    for b in seq.iter_mut() {
-        match b {
-            SB::Block { body, .. } | SB::Loop { body, .. } => n += guard_the_rest_of_a_block(body),
+    for j in 0..seq.len() {
+        // Where the code after `seq[j]` leads.
+        let after = &seq[j + 1..];
+        let lands = if after.is_empty() {
+            falls
+        } else {
+            lands_on_a_trap(after)
+        };
+        let mut inside = |body: &mut Vec<SB>, label: bool| {
+            labels.push(label);
+            let n = guard_the_rest_in(body, labels, lands);
+            labels.pop();
+            n
+        };
+        match &mut seq[j] {
+            SB::Block { body, .. } => n += inside(body, lands),
+            // A branch to a loop goes round again.
+            SB::Loop { body, .. } => n += inside(body, false),
             SB::IfElse {
                 then_body,
                 else_body,
                 ..
             } => {
-                n += guard_the_rest_of_a_block(then_body);
-                n += guard_the_rest_of_a_block(else_body);
+                n += inside(then_body, lands);
+                n += inside(else_body, lands);
             }
             _ => {}
         }
@@ -2951,6 +2981,14 @@ pub fn guard_the_rest_of_a_block(seq: &mut Vec<StructuredBlock>) -> usize {
         let SB::Instruction(WasmInstr::BrIf(k)) = seq[i] else {
             continue;
         };
+        let to_a_trap = labels
+            .len()
+            .checked_sub(1 + k as usize)
+            .is_some_and(|at| labels[at]);
+        if to_a_trap {
+            cov_mark::hit!(branch_to_a_trap_is_left);
+            continue;
+        }
         if k == 0 || !leaves(&seq[i + 1..], k) {
             continue;
         }
@@ -3324,6 +3362,24 @@ fn only_traps(seq: &[StructuredBlock]) -> bool {
                 | WasmInstr::GlobalSet(_)
         ),
         _ => false,
+    })
+}
+
+/// `seq`, where a branch lands, is straight-line code that ends in a trap:
+/// a contract error, a `panic!("msg")`, a bare `unreachable`, or the one the
+/// compiler puts after a call that does not return.
+fn lands_on_a_trap(seq: &[StructuredBlock]) -> bool {
+    use StructuredBlock as SB;
+    let Some((last, before)) = seq.split_last() else {
+        return false;
+    };
+    matches!(
+        last,
+        SB::Instruction(WasmInstr::Unreachable) | SB::SafetyNetUnreachable
+    ) && before.iter().all(|b| {
+        matches!(b, SB::Instruction(w)
+            if !matches!(w, WasmInstr::Br(_) | WasmInstr::BrIf(_)
+                | WasmInstr::BrTable { .. } | WasmInstr::Return))
     })
 }
 
@@ -5090,6 +5146,47 @@ mod tests {
         }
     }
 
+    /// A branch that lands on a trap is the walk's `if c { panic }`: written
+    /// as a `br` after a guard, the walk would pass over it and the function
+    /// carry on (PR #273 review). `block block c0 br_if 0  c1 br_if 1  fail
+    /// end  set  return end  panic`.
+    #[test]
+    fn a_branch_to_a_trap_is_left_to_the_walk() {
+        let body = |landing: Vec<WasmInstr>| {
+            code(
+                [
+                    vec![blk(), blk(), LocalGet(0), BrIf(0), LocalGet(1), BrIf(1)],
+                    vec![I64Const(7), Call(9), Unreachable],
+                    vec![End, Call(3), Return, End],
+                    landing,
+                    vec![End],
+                ]
+                .concat(),
+            )
+        };
+        let mut seq = body(vec![Call(4), Unreachable]);
+        let before = format!("{seq:?}");
+        cov_mark::check!(branch_to_a_trap_is_left);
+        assert_eq!(guard_the_rest_of_a_block(&mut seq), 0);
+        assert_eq!(format!("{seq:?}"), before);
+        // The trap the compiler puts after a call that does not return.
+        let mut seq = body(vec![Call(4), Unreachable]);
+        *seq.last_mut().unwrap() = StructuredBlock::SafetyNetUnreachable;
+        assert_eq!(guard_the_rest_of_a_block(&mut seq), 0);
+        // The same landing on code that goes on is guarded.
+        assert_eq!(guard_the_rest_of_a_block(&mut body(vec![Call(4)])), 1);
+        // The trap may be further out: the end of the block it lands on.
+        let mut nested = code(
+            [
+                vec![blk(), blk(), blk(), LocalGet(1), BrIf(1)],
+                vec![I64Const(7), Call(9), Unreachable],
+                vec![End, Call(3), Return, End, End, Call(4), Unreachable, End],
+            ]
+            .concat(),
+        );
+        assert_eq!(guard_the_rest_of_a_block(&mut nested), 0);
+    }
+
     /// A counted loop that stores what an encode gives is its passes; one
     /// whose count is not known, or that has no call, is left.
     #[test]
@@ -5135,5 +5232,71 @@ mod tests {
         assert_eq!(encode(zero(), Call(9)), (1, 2));
         assert_eq!(encode(zero(), I64Load(0)), (0, 0));
         assert_eq!(encode(vec![LocalGet(0), LocalSet(4)], Call(9)), (0, 0));
+    }
+
+    /// What the test of a counted loop writes is kept: it is run before each
+    /// pass and once more to leave, its result dropped (PR #273 review: a
+    /// test that copies the counter to the local the pass indexes by).
+    #[test]
+    fn a_counted_loops_test_keeps_its_writes() {
+        let mut seq = code(vec![
+            I32Const(0),
+            LocalSet(4),
+            Loop {
+                block_type: BlockType::Empty,
+            },
+            LocalGet(4),
+            LocalTee(7),
+            I32Const(16),
+            I32Ne,
+            If {
+                block_type: BlockType::Empty,
+            },
+            LocalGet(5),
+            LocalGet(7),
+            Call(9),
+            I64Store(0),
+            LocalGet(4),
+            I32Const(8),
+            I32Add,
+            LocalSet(4),
+            Br(1),
+            End,
+            End,
+            End,
+        ]);
+        assert_eq!(unroll_flag_loops(&mut seq, 3, &|_| Some((1, 1))), 1);
+        let i = StructuredBlock::Instruction;
+        let test = || {
+            vec![
+                i(LocalGet(4)),
+                i(LocalTee(7)),
+                i(I32Const(16)),
+                i(I32Ne),
+                i(Drop),
+            ]
+        };
+        let pass = || {
+            vec![
+                i(LocalGet(5)),
+                i(LocalGet(7)),
+                i(Call(9)),
+                i(I64Store(0)),
+                i(LocalGet(4)),
+                i(I32Const(8)),
+                i(I32Add),
+                i(LocalSet(4)),
+            ]
+        };
+        let want = [
+            vec![i(I32Const(0)), i(LocalSet(4))],
+            test(),
+            pass(),
+            test(),
+            pass(),
+            test(),
+        ]
+        .concat();
+        assert_eq!(format!("{seq:?}"), format!("{want:?}"));
     }
 }
