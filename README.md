@@ -139,6 +139,9 @@ whether it publishes events, calls other contracts or can replace the
 contract's code. Functions that change something without requiring
 authorization themselves are listed apart. This is a map of where to look, not
 a verdict: an authorization that another contract checks does not show there.
+Press `s` for the contract's storage: each entry, whether it is instance,
+persistent or temporary, and every place in the Rust that reads, writes or
+deletes it. Enter goes to that place.
 
 The decompiler does not record which instructions a Rust line came from, so the
 explorer matches the two by the order of their host calls (storage, auth,

@@ -12,6 +12,7 @@ mod markdown;
 mod mention;
 pub mod names;
 pub mod rust_doc;
+mod storage;
 mod theme;
 mod ui;
 mod view;

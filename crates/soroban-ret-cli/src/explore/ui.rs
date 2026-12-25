@@ -44,6 +44,8 @@ pub const HELP: &str = " The decompiled Rust and the contract's bytecode are sho
    o               about this contract: its code hash and SDK, what each function
                    does (authorization, storage, events, calls), and which ones
                    to look at first
+   s               list every storage entry, its kind, and where it is read and
+                   written; Enter goes there
    a               ask Claude Code or Codex, in a chat beside the code
    p               search published audit findings on the Security Portal
 
@@ -66,7 +68,7 @@ pub const HELP: &str = " The decompiled Rust and the contract's bytecode are sho
 
  COMMANDS: press : and type one, Tab completes it
    :fn NAME        go to a function
-   :about          the same as o
+   :about          the same as o ( :storage is the same as s)
    :42             go to line 42
    :colors NAME    use dark, light or the terminal's own colors ( :colors auto
                    picks dark or light to suit the background)
@@ -258,7 +260,7 @@ fn key_hints(app: &App, width: u16) -> Line<'static> {
             Focus::Wat => ("Enter", "go to Rust"),
         });
         hints.extend([("Tab", "next pane"), ("/", "search")]);
-        hints.push(("o", "about this contract"));
+        hints.extend([("o", "about this contract"), ("s", "storage")]);
         if app.focus != Focus::Functions {
             hints.extend([("gd", "definition"), ("gr", "uses"), ("K", "explain")]);
         }

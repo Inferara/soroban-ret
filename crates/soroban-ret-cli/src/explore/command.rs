@@ -11,6 +11,8 @@ pub enum Command {
     Help,
     /// What the contract is and what its functions do.
     Overview,
+    /// Where storage is read and written.
+    Storage,
     /// Go to where a name is defined; `None` for the current one.
     Definition(Option<String>),
     /// List where it is used.
@@ -55,7 +57,7 @@ pub enum Command {
 }
 
 /// Names as completed, and shorter ones that vim users will try.
-const NAMES: [(&str, &[&str]); 26] = [
+const NAMES: [(&str, &[&str]); 27] = [
     ("about", &["overview", "info"]),
     ("ask", &[]),
     ("back", &[]),
@@ -79,6 +81,7 @@ const NAMES: [(&str, &[&str]); 26] = [
     ("refs", &["ref", "references"]),
     ("set", &["se"]),
     ("show", &[]),
+    ("storage", &[]),
     ("wrap", &[]),
     ("wq", &["x"]),
     ("write", &["w"]),
@@ -128,6 +131,7 @@ pub fn parse(line: &str) -> Result<Option<Command>, String> {
         ("copy", _) => Command::Copy,
         ("help", _) => Command::Help,
         ("about", _) => Command::Overview,
+        ("storage", _) => Command::Storage,
         ("hole", _) => Command::Hole,
         ("nohlsearch", _) => Command::ClearSearch,
         ("wrap", _) | ("set", "wrap") => Command::Wrap(true),

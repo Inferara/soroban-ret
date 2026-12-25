@@ -19,6 +19,7 @@ contract. `gd` goes to the definition of a name in the Rust or the bytecode,
 them. `o` sums the contract up: its code hash and SDK, and for each function
 whether it requires authorization, which storage it writes, and whether it
 publishes events, calls other contracts or can replace the contract's code.
+`s` lists every storage entry with its kind and where it is read and written.
 Without a contract named, `soroban-ret tui` offers those built in the project
 and those opened before. Every command also takes a contract address, or a
 link to the contract on a block explorer; without `--network`, mainnet is tried

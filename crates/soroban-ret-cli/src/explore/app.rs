@@ -4,10 +4,11 @@ use super::agent::{self, Agent, Running, Turn};
 use super::chat::{Action, Chat};
 use super::command::{self, Command};
 use super::facts::Facts;
-use super::link::{Links, Target};
+use super::link::{Durability, Links, Target};
 use super::mention::Mention;
 use super::names::{self, Names, Symbol};
 use super::rust_doc::RustDoc;
+use super::storage::{self, Access};
 use super::theme::{self, Theme};
 use super::view::{Place, Spot};
 use super::wat_doc::WatDoc;
@@ -681,6 +682,7 @@ impl App {
             }
             KeyCode::Char('?') => self.show_help(),
             KeyCode::Char('o') => self.show_overview(),
+            KeyCode::Char('s') => self.show_storage(),
             KeyCode::Char('K') => self.explain(None),
             // Not sent at once: a stray key must not start a conversation.
             KeyCode::Char('p') => self.open_prompt("portal "),
@@ -1358,6 +1360,7 @@ impl App {
             Command::Quit => self.quit = true,
             Command::Help => self.show_help(),
             Command::Overview => self.show_overview(),
+            Command::Storage => self.show_storage(),
             Command::Portal(query) => self.look_up(PortalQuestion::Search(query)),
             Command::Doc(name) => self.explain(name.as_deref()),
             Command::Ask { agent, question } => {
@@ -1467,6 +1470,69 @@ impl App {
         }
     }
 
+    /// List every place where the Rust reads or writes the contract's
+    /// storage, to choose from.
+    fn show_storage(&mut self) {
+        if self.is_loading() {
+            self.message = Some("Still decompiling: storage is listed once that is done".into());
+            return;
+        }
+        let uses = storage::uses(&self.rust_doc);
+        if uses.is_empty() {
+            self.message = Some("The decompiled Rust does not use storage".into());
+            return;
+        }
+        let width = uses.iter().map(|u| u.key.chars().count()).max();
+        let width = width.unwrap_or(0).min(44);
+        let row = |u: &storage::Use| {
+            let (kind, access) = (storage::kind_name(u.kind), u.access.word());
+            let line = u.line + 1;
+            format!(
+                "{:<width$}  {kind:<10}  {access:<7}  in {}, line {line}",
+                u.key, u.function
+            )
+        };
+        let rows: Vec<String> = uses.iter().map(row).collect();
+        let place = |u: &storage::Use| names::Place {
+            line: u.line,
+            columns: 0..0,
+        };
+        let places = uses.iter().map(|u| (Focus::Rust, place(u))).collect();
+        self.findings = None;
+        self.show_popup(
+            "Storage: each entry, its kind, and where it is used",
+            String::new(),
+        );
+        if let Some(popup) = &mut self.popup {
+            (popup.places, popup.rows) = (places, rows);
+        }
+    }
+
+    /// A function's name with its arguments and what it returns, as far as
+    /// the Rust has it.
+    fn signature(&self, name: &str) -> String {
+        let Some(lines) = self.rust_lines(name) else {
+            return name.into();
+        };
+        let (first, last) = (
+            self.rust_doc.lines[lines.start].start,
+            self.rust_doc.lines[lines.end - 1].end,
+        );
+        let code = &self.rust_doc.text[first..last];
+        let head = code.split_once('{').map_or(code, |(head, _)| head);
+        let head: String = head.split_whitespace().collect::<Vec<_>>().join(" ");
+        let head = head
+            .replace("( ", "(")
+            .replace(", )", ")")
+            .replace(" )", ")");
+        // Every function can have the environment, which says nothing.
+        let head = head.replace("(env: Env, ", "(").replace("(env: Env)", "()");
+        match head.split_once("fn ") {
+            Some((_, signature)) if signature.starts_with(name) => signature.into(),
+            _ => name.into(),
+        }
+    }
+
     /// What a function does, as far as its host calls show.
     fn facts(&self, name: &str) -> Option<Facts> {
         let export = self.wat_doc.exports.iter().find(|e| e.name == name)?;
@@ -1499,32 +1565,58 @@ impl App {
         let facts: Vec<(&str, Option<Facts>)> = (self.items.iter())
             .map(|item| (item.name.as_str(), self.facts(&item.name)))
             .collect();
-        let width = facts.iter().map(|(name, _)| name.chars().count()).max();
-        let width = width.unwrap_or(0).min(32);
         out += "\n WHAT EACH FUNCTION DOES\n";
         for (name, facts) in &facts {
             let phrases = match facts {
-                Some(facts) => facts.phrases(),
-                None => vec!["too many host calls to tell".into()],
+                Some(facts) => facts.phrases().join(", "),
+                None => "too many host calls to tell".into(),
             };
-            // Phrases that do not fit go on under the first one.
-            let mut line = format!(" {name:<width$} ");
-            let mut used = 0;
-            for (n, phrase) in phrases.iter().enumerate() {
-                let phrase = match n + 1 == phrases.len() {
-                    true => phrase.clone(),
-                    false => format!("{phrase},"),
-                };
-                if used > 0 && used + phrase.len() + 1 > OVERVIEW_WIDTH - width - 3 {
-                    let _ = writeln!(out, "{line}");
-                    line = " ".repeat(width + 2);
-                    used = 0;
-                }
-                line += " ";
-                line += &phrase;
-                used += phrase.len() + 1;
+            // A long one goes on under its first argument.
+            let signature = self.signature(name);
+            let mut rest = signature.as_str();
+            let under = rest.find('(').map_or(1, |at| at + 2);
+            let mut indent = 1;
+            while rest.chars().count() + indent > OVERVIEW_WIDTH
+                && let Some(at) = (rest.char_indices())
+                    .take(OVERVIEW_WIDTH - indent)
+                    .filter(|(at, _)| rest[*at..].starts_with(", "))
+                    .map(|(at, _)| at + 1)
+                    .last()
+            {
+                let _ = writeln!(out, "{:indent$}{}", "", &rest[..at]);
+                rest = rest[at..].trim_start();
+                indent = under;
             }
-            let _ = writeln!(out, "{line}");
+            let _ = writeln!(out, "{:indent$}{rest}\n     {phrases}", "");
+        }
+
+        let uses = storage::uses(&self.rust_doc);
+        if !uses.is_empty() {
+            out += "\n STORAGE (press s for every place)\n";
+        }
+        let mut entries: Vec<(&str, Durability)> = uses.iter().map(|u| (&*u.key, u.kind)).collect();
+        entries.dedup();
+        for (key, kind) in entries {
+            let by = |wanted: &dyn Fn(Access) -> bool| {
+                let mut names: Vec<&str> = (uses.iter())
+                    .filter(|u| (&*u.key, u.kind) == (key, kind) && wanted(u.access))
+                    .map(|u| u.function.as_str())
+                    .collect();
+                names.sort();
+                names.dedup();
+                match names.len() {
+                    0 => "nothing".to_string(),
+                    1..=4 => names.join(", "),
+                    n => format!("{n} functions"),
+                }
+            };
+            let _ = writeln!(
+                out,
+                " {key}, {}\n     written by {}; read by {}",
+                storage::kind_name(kind),
+                by(&|access| access != Access::Read),
+                by(&|access| access == Access::Read),
+            );
         }
 
         let names = |wanted: &dyn Fn(&Facts) -> bool| -> Vec<&str> {
@@ -2059,7 +2151,7 @@ impl App {
                     recovery: Some(r), ..
                 }) => {
                     let name = &self.items[self.functions.cursor].name;
-                    let mut text = format!("{name}: {}", r.status.label());
+                    let mut text = format!("{}: {}", self.signature(name), r.status.label());
                     if r.unknown_nodes > 0 {
                         let plural = if r.unknown_nodes == 1 { "" } else { "s" };
                         text += &format!(", {} missing part{plural}", r.unknown_nodes);
@@ -2873,14 +2965,21 @@ mod tests {
         let (mut app, mut terminal) = explore("test_auth");
         let screen = press(&mut app, &mut terminal, "");
         assert!(
-            screen.contains("fn1: recovered · requires authorization, changes nothing"),
+            screen.contains("fn1(a: Address) -> u64: recovered · requires authorization"),
             "{screen}"
         );
         for keys in ["o", "\x1b:about\n"] {
             let screen = press(&mut app, &mut terminal, keys);
             assert!(screen.contains("About this contract"), "{screen}");
             assert!(screen.contains("Code hash"), "{screen}");
-            assert!(screen.contains("fn1  requires authorization"), "{screen}");
+            assert!(
+                screen.contains(" fn2(a: Address, sub: Address) -> u64 "),
+                "{screen}"
+            );
+            assert!(
+                screen.contains("     requires authorization, calls other"),
+                "{screen}"
+            );
         }
         // What stands out is listed by itself.
         let (app, _) = explore("test_events");
@@ -2889,6 +2988,24 @@ mod tests {
             .split("WITHOUT REQUIRING AUTHORIZATION THEMSELVES")
             .nth(1);
         assert!(after.unwrap().contains("transfer"), "{about}");
+    }
+
+    #[test]
+    fn storage_is_listed_and_leads_to_the_code() {
+        let (mut app, mut terminal) = explore("test_liquidity_pool");
+        let about = app.about();
+        assert!(about.contains("STORAGE (press s"), "{about}");
+        let screen = press(&mut app, &mut terminal, "s");
+        assert!(screen.contains("Storage: each entry"), "{screen}");
+        let (_, place) = app.popup.as_ref().unwrap().places[0].clone();
+        press(&mut app, &mut terminal, "\n");
+        assert!(app.popup.is_none() && app.focus == Focus::Rust);
+        assert_eq!(app.rust.cursor, place.line);
+        assert!(app.rust_doc.line(place.line).contains("storage()"));
+        // A contract without storage says so.
+        let (mut app, mut terminal) = explore("test_auth");
+        let screen = press(&mut app, &mut terminal, ":storage\n");
+        assert!(screen.contains("does not use storage"), "{screen}");
     }
 
     #[test]
