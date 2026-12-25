@@ -886,6 +886,10 @@ struct LiftContext<'a> {
     /// these locals because the phi-merge already captured per-arm values.
     /// Set by `try_recognize_match` after phi-merge fires, cleared by `lift_structured`.
     phi_protected_locals: Vec<u32>,
+    /// Locals this context bound again under their own name (`let var_N`)
+    /// while they read that name: the new `let` is the name's value only to
+    /// the end of this context's block.
+    rebound_bindings: Vec<u32>,
     /// Locals recovered as loop-carried by the loop dataflow analysis. While
     /// lifting a loop body, `LocalSet`/`LocalTee` to one of these emits an
     /// `Assign { target: var_idx, value }` statement (the loop mutates a real
@@ -1105,6 +1109,7 @@ impl<'a> LiftContext<'a> {
             enum_match_scrutinee: None,
             enum_match_counter: Rc::new(RefCell::new(HashMap::new())),
             phi_protected_locals: Vec::new(),
+            rebound_bindings: Vec::new(),
             loop_carried_locals: Vec::new(),
             promoted_slots: HashMap::new(),
             dynamic_slots: Rc::new(RefCell::new(HashMap::new())),
@@ -1166,6 +1171,7 @@ impl<'a> LiftContext<'a> {
             enum_match_scrutinee: self.enum_match_scrutinee.clone(),
             enum_match_counter: Rc::clone(&self.enum_match_counter),
             phi_protected_locals: Vec::new(),
+            rebound_bindings: Vec::new(),
             loop_carried_locals: self.loop_carried_locals.clone(),
             promoted_slots: self.promoted_slots.clone(),
             dynamic_slots: Rc::clone(&self.dynamic_slots),
@@ -8343,6 +8349,9 @@ impl<'a> LiftContext<'a> {
                         self.stmts.push(let_stmt);
                     }
                     if let Some(local) = self.locals.get_mut(*idx as usize) {
+                        if binding == *idx && *local == StackVal::LetBinding(*idx) {
+                            self.rebound_bindings.push(*idx);
+                        }
                         *local = StackVal::LetBinding(binding);
                     }
                     return;
@@ -14263,6 +14272,39 @@ impl<'a> LiftContext<'a> {
                             Some(&self.frame_slots.borrow()),
                             super::restructure::is_exact_if(block_type),
                         );
+                    }
+                    // A local an arm bound again under its own name: the new
+                    // `let var_N` ends with the arm, and both paths then
+                    // hold "the binding `var_N`", so the merge saw nothing
+                    // and the local read its value from before the `if` on
+                    // every path (issue #66). Which value it has is not
+                    // known after the `if`.
+                    for (terminates, rebound, locals) in [
+                        (
+                            then_terminates,
+                            &then_ctx.rebound_bindings,
+                            &then_ctx.locals,
+                        ),
+                        (
+                            else_terminates,
+                            &else_ctx.rebound_bindings,
+                            &else_ctx.locals,
+                        ),
+                    ] {
+                        if terminates {
+                            continue;
+                        }
+                        for &idx in rebound {
+                            let binding = StackVal::LetBinding(idx);
+                            let i = idx as usize;
+                            if pre_locals.get(i) == Some(&binding)
+                                && locals.get(i) == Some(&binding)
+                                && self.locals.get(i) == Some(&binding)
+                            {
+                                cov_mark::hit!(local_rebound_in_an_arm_is_unknown_after_it);
+                                self.locals[i] = StackVal::Unknown;
+                            }
+                        }
                     }
                     // The merge skips the parameters' locals. In a helper the
                     // caller passed a constant to, or that reuses one for a

@@ -4816,6 +4816,50 @@ fn a_call_only_compared_is_still_made() {
     }
 }
 
+/// A local set from a call, and set again from a second call in one arm of an
+/// `if`: what is stored after the `if` is not the first call's value on every
+/// path (issue #66).
+#[test]
+fn a_local_set_again_in_an_arm_is_not_read_as_the_first_call() {
+    let body = format!(
+        "{call} local.set $a
+         call $sequence i64.const 32 i64.shr_u i64.const 4 i64.ne
+         if
+           {call} local.set $a
+         end {}",
+        stored(12302, "a"),
+        call = call_unchecked(POP),
+    );
+    let src = {
+        cov_mark::check!(local_rebound_in_an_arm_is_unknown_after_it);
+        with_checked_calls(&body)
+    };
+    let flat = squashed(&src);
+    assert_eq!(flat.matches("&symbol_short!(\"pop\")").count(), 2, "{src}");
+    // Which call's value is stored depends on the path: a hole, and neither
+    // call's value.
+    assert!(
+        flat.contains("(&symbol_short!(\"k\"), todo!(\"unknown value\"))"),
+        "{src}"
+    );
+    // Set again in both arms, or in an arm that returns: no hole needed in
+    // the second case, where only the other path reaches the store.
+    let returning = format!(
+        "{call} local.set $a
+         call $sequence i64.const 32 i64.shr_u i64.const 4 i64.ne
+         if
+           {call} local.set $a
+           i64.const 2 return
+         end {}",
+        stored(12302, "a"),
+        call = call_unchecked(POP),
+    );
+    let src = with_checked_calls(&returning);
+    let flat = squashed(&src);
+    assert_eq!(flat.matches("&symbol_short!(\"pop\")").count(), 2, "{src}");
+    assert!(flat.contains("(&symbol_short!(\"k\"), &pop)"), "{src}");
+}
+
 /// A checked result in two locals, one of them then set from a second call:
 /// two calls (PR #270 review).
 #[test]
