@@ -284,8 +284,9 @@ fn start(wasm: Vec<u8>, wat: Arc<WatDoc>, known: Option<Known>) -> Result<Arc<En
 #[tool_router]
 impl Server {
     /// What a contract is and how much of it was recovered: SDK version, standard interfaces, and
-    /// each exported function with its recovery status. Call this first. If the contract is still
-    /// decompiling, it returns the signatures and says so.
+    /// each exported function with its recovery status. Functions that the contract's specification
+    /// leaves out are listed as bytecode only. Call this first. If the contract is still
+    /// decompiling, it returns the names and says so.
     #[tool(annotations(read_only_hint = true, open_world_hint = true))]
     async fn contract_overview(
         &self,
@@ -373,12 +374,22 @@ fn overview(entry: &Entry) -> Result<String, String> {
     );
     let done = match &*entry.wait(PATIENCE) {
         State::Ready(done) => done.clone(),
-        State::Failed(error) => return Err(format!("Decompiling failed: {error}")),
+        State::Failed(error) => {
+            let mut out = format!("Decompiling failed: {error}\n");
+            bytecode_only(&mut out, &entry.wat, &[]);
+            return Err(out);
+        }
         State::Decompiling { signatures } => {
             out += &entry.still_decompiling();
             out += "\n\nFunctions so far, signatures only:\n";
+            let mut listed = Vec::new();
             for f in signatures.iter().flat_map(|s| &s.functions) {
                 let _ = writeln!(out, "  {}", f.name);
+                listed.push(f.name.as_str());
+            }
+            // Before the signatures are read, nothing says which ones have none.
+            if signatures.is_some() {
+                bytecode_only(&mut out, &entry.wat, &listed);
             }
             return Ok(out);
         }
@@ -402,7 +413,24 @@ fn overview(entry: &Entry) -> Result<String, String> {
             out.push('\n');
         }
     }
+    let recovered = done.recovery.iter().flat_map(|r| &r.functions);
+    let in_rust = done.rust.functions.iter().map(|f| f.name.as_str());
+    let listed: Vec<&str> = recovered.map(|f| f.name.as_str()).chain(in_rust).collect();
+    bytecode_only(&mut out, &entry.wat, &listed);
     Ok(out)
+}
+
+/// The exported functions that are not among those `listed`.
+fn bytecode_only(out: &mut String, wat: &WatDoc, listed: &[&str]) {
+    let names = wat.exports.iter().map(|e| e.name.as_str());
+    // The SDK exports an empty `_` as a build marker.
+    let rest: Vec<&str> = names.filter(|n| *n != "_" && !listed.contains(n)).collect();
+    if !rest.is_empty() {
+        *out += "\nBytecode only, open with read_bytecode:\n";
+        for name in rest {
+            let _ = writeln!(out, "  {name}");
+        }
+    }
 }
 
 /// The lines an answer shows: `whole`, from `start_line` on, up to the limit.
@@ -669,6 +697,30 @@ mod tests {
         assert!(read_bytecode(&entry, None, None, None).is_err());
         assert!(read_bytecode(&entry, None, Some(99_999), None).is_err());
         assert!(list_holes(&done, &entry.wat, Some("nope")).is_err());
+    }
+
+    #[test]
+    fn exports_that_the_specification_leaves_out_are_listed() {
+        let file = tempfile::NamedTempFile::with_suffix(".wasm").unwrap();
+        let mut wasm = crate::explore::wat_doc::two_functions(["go", "again"]);
+        // Its specification has only `go`, without documentation or arguments.
+        let words = [0, 0, 2, u32::from_be_bytes(*b"go\0\0"), 0, 0];
+        wasm.extend(b"\0\x27\x0econtractspecv0");
+        wasm.extend(words.iter().flat_map(|word| word.to_be_bytes()));
+        std::fs::write(file.path(), wasm).unwrap();
+        let args = ContractArgs {
+            contract: file.path().to_str().unwrap().into(),
+            network: None,
+        };
+        let entry = Server::new(None).open(&args).unwrap();
+        entry.ready().unwrap();
+        let text = overview(&entry).unwrap();
+        assert!(text.contains("\n  go: "), "{text}");
+        let rest = "\nBytecode only, open with read_bytecode:\n  again\n";
+        assert!(text.ends_with(rest), "{text}");
+        let (entry, _) = open("test_auth");
+        let text = overview(&entry).unwrap();
+        assert!(!text.contains("Bytecode only"), "{text}");
     }
 
     #[test]

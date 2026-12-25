@@ -277,16 +277,25 @@ impl Names {
 }
 
 /// The words of a line of bytecode with their columns, without the brackets
-/// around them and what is in quotes or, after the code, in a comment.
+/// around them and what is in quotes or, after the code, in a comment. A name
+/// with unusual characters, `$".."`, is one word.
 fn words(line: &str) -> Vec<(usize, &str)> {
-    let code = line.find("  ;; ").map_or(line, |at| &line[..at]);
+    let mut end = line.len();
     let mut words = Vec::new();
     let mut start = None;
     let mut quoted = false;
-    for (column, (at, c)) in code.char_indices().enumerate() {
-        let separates = quoted || " ();\"".contains(c);
+    let mut name = false;
+    for (column, (at, c)) in line.char_indices().enumerate() {
+        if !quoted {
+            if line[at..].starts_with("  ;; ") {
+                end = at;
+                break;
+            }
+            name = c == '"' && start.is_some_and(|(_, from)| &line[from..at] == "$");
+        }
+        let separates = !name && (quoted || " ();\"".contains(c));
         if separates && let Some((column, from)) = start.take() {
-            words.push((column, &code[from..at]));
+            words.push((column, &line[from..at]));
         } else if !separates && start.is_none() {
             start = Some((column, at));
         }
@@ -299,7 +308,7 @@ fn words(line: &str) -> Vec<(usize, &str)> {
         }
     }
     if let Some((column, from)) = start {
-        words.push((column, &code[from..]));
+        words.push((column, &line[from..end]));
     }
     words
 }
@@ -315,11 +324,10 @@ fn definition<'a>(words: &[(usize, &'a str)]) -> Option<(&'a str, &'a str, usize
     if !["type", "func", "global"].contains(&kind) {
         return None;
     }
-    let after = words.get(at + 1)?;
-    let (column, number) = match after.1.starts_with('$') {
-        true => words.get(at + 2)?,
-        false => after,
-    };
+    // A name comes first, and `(@name "..")` after it if others have it too.
+    let is_name = |word: &str| word.starts_with('$') || word == "@name";
+    let mut after = words.iter().skip(at + 1);
+    let (column, number) = after.find(|(_, word)| !is_name(word))?;
     let is_number = number.bytes().all(|b| b.is_ascii_digit());
     is_number.then_some((kind, *number, *column))
 }
@@ -835,6 +843,7 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::explore::wat_doc::two_functions;
 
     /// `source` marks a use as `«name»` and its definition as `‹name›`.
     fn check(source: &str) {
@@ -940,6 +949,18 @@ mod tests {
     fn fixture(name: &str) -> Vec<u8> {
         let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures");
         std::fs::read(format!("{folder}/{name}.wasm")).unwrap()
+    }
+
+    #[test]
+    fn calls_of_functions_with_odd_names_are_followed() {
+        for called in [["a, b", "c, d"], ["a  ;; b", "c(;0;)"], ["same", "same"]] {
+            let doc = WatDoc::new(&two_functions(called)).unwrap();
+            let names = Names::of_wat(&doc);
+            let call = |line: &String| line.trim_start().starts_with("call ");
+            let on = names.on(doc.lines.iter().position(call).unwrap());
+            assert_eq!(on.len(), 1, "{called:?}");
+            assert_eq!(names.symbols[on[0].symbol].name, "function 1 (again)");
+        }
     }
 
     #[test]

@@ -12,7 +12,12 @@ use wasmparser::{Operator, Parser, Payload};
 const MAX_ANCHORS: usize = 4000;
 /// The same for the calls followed to find them: helpers that call each other
 /// can be walked in endless orders without another host call.
-const MAX_CALLS: usize = 50_000;
+const MAX_STEPS_EACH: usize = 50_000;
+/// And for all exports together.
+const MAX_STEPS: usize = 2_000_000;
+/// Helpers that call helpers this deep are not followed: the walk uses the
+/// thread's stack.
+const MAX_DEPTH: usize = 500;
 
 /// A host call in the bytecode.
 #[derive(Clone, Debug)]
@@ -66,8 +71,13 @@ impl WatDoc {
         }
 
         let mut functions: Vec<WatFn> = Vec::new();
+        // Counted, not read from the line: a name before the index can hold
+        // any text, such as another index.
+        let mut indices = module.num_imported_functions..;
         for (n, line) in lines.iter().enumerate() {
-            if let Some(index) = function_index(line) {
+            if line.starts_with("  (func ")
+                && let Some(index) = indices.next()
+            {
                 let mut end = n + 1;
                 // The printer indents a function's body deeper than its header
                 // and closes it at the header's own indent.
@@ -88,22 +98,16 @@ impl WatDoc {
         let bodies = read_bodies(wasm, &module, &line_at, &mut lines)?;
         // Helpers that never reach the host add nothing to match, and skipping
         // them keeps the expansion below as small as its output.
-        let calls_host: BTreeSet<u32> = bodies
-            .keys()
-            .copied()
-            .filter(|index| {
-                let mut reached = BTreeSet::new();
-                reach(*index, &bodies, &mut reached);
-                reached.iter().any(|i| {
-                    let steps = bodies.get(i).into_iter().flatten();
-                    steps.into_iter().any(|s| matches!(s, Step::Host(_)))
-                })
-            })
-            .collect();
+        let calls_host = calls_host(&bodies);
+        // Shared by all exports, since a contract can have thousands.
+        let mut left = MAX_STEPS;
         let mut exports = Vec::new();
         for export in module.exports.contract_functions() {
             let mut reached = BTreeSet::new();
-            reach(export.func_index, &bodies, &mut reached);
+            if left > 0 {
+                reach(export.func_index, &bodies, &mut reached);
+            }
+            left = left.saturating_sub(reached.len());
             for f in &mut functions {
                 if reached.contains(&f.index) {
                     f.used_by.push(export.name.clone());
@@ -117,14 +121,17 @@ impl WatDoc {
                 continue;
             };
             let mut anchors = Vec::new();
+            let most = left.min(MAX_STEPS_EACH);
+            let mut steps = most;
             let complete = expand(
                 export.func_index,
                 &bodies,
                 &calls_host,
                 &mut Vec::new(),
-                &mut 0,
+                &mut steps,
                 &mut anchors,
             );
+            left -= most - steps;
             exports.push(WatExport {
                 name: export.name.clone(),
                 line,
@@ -142,13 +149,6 @@ impl WatDoc {
         let i = self.functions.partition_point(|f| f.lines.end <= line);
         self.functions.get(i).filter(|f| f.lines.contains(&line))
     }
-}
-
-/// N of a `  (func (;N;) ...` or `  (func $name (;N;) ...` line.
-fn function_index(line: &str) -> Option<u32> {
-    let rest = line.strip_prefix("  (func ")?;
-    let (_, rest) = rest.split_once("(;")?;
-    rest.split_once(";)")?.0.parse().ok()
 }
 
 /// Each function's calls in text order. Lines get a comment where the number in
@@ -273,22 +273,46 @@ fn reach(index: u32, bodies: &HashMap<u32, Vec<Step>>, seen: &mut BTreeSet<u32>)
     }
 }
 
+/// The functions that reach the host, directly or through others.
+fn calls_host(bodies: &HashMap<u32, Vec<Step>>) -> BTreeSet<u32> {
+    let mut callers: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut todo = Vec::new();
+    for (index, steps) in bodies {
+        for step in steps {
+            match step {
+                Step::Host(_) => todo.push(*index),
+                Step::Call(callee) => callers.entry(*callee).or_default().push(*index),
+            }
+        }
+    }
+    let mut found = BTreeSet::new();
+    while let Some(index) = todo.pop() {
+        if found.insert(index) {
+            todo.extend(callers.get(&index).into_iter().flatten());
+        }
+    }
+    found
+}
+
 /// Returns false when the function has too many host calls to list, or takes
-/// too many calls to walk.
+/// more than `left` steps to walk.
 fn expand(
     index: u32,
     bodies: &HashMap<u32, Vec<Step>>,
     calls_host: &BTreeSet<u32>,
     stack: &mut Vec<u32>,
-    calls: &mut usize,
+    left: &mut usize,
     out: &mut Vec<WatAnchor>,
 ) -> bool {
-    *calls += 1;
-    if *calls > MAX_CALLS {
+    if *left == 0 {
         return false;
     }
+    *left -= 1;
     if stack.contains(&index) || !calls_host.contains(&index) {
         return true;
+    }
+    if stack.len() == MAX_DEPTH {
+        return false;
     }
     stack.push(index);
     let mut complete = true;
@@ -296,9 +320,10 @@ fn expand(
         complete = match step {
             Step::Host(anchor) => {
                 out.push(anchor.clone());
+                *left = left.saturating_sub(1);
                 out.len() <= MAX_ANCHORS
             }
-            Step::Call(callee) => expand(*callee, bodies, calls_host, stack, calls, out),
+            Step::Call(callee) => expand(*callee, bodies, calls_host, stack, left, out),
         };
         if !complete {
             break;
@@ -306,6 +331,25 @@ fn expand(
     }
     stack.pop();
     complete
+}
+
+/// A contract without a specification that exports `go`, which calls the other
+/// export, `again`. `names` are what its name section calls the two.
+#[cfg(test)]
+pub fn two_functions(names: [&str; 2]) -> Vec<u8> {
+    let text = |s: &str| [&[s.len() as u8], s.as_bytes()].concat();
+    let section = |id: u8, body: &[u8]| [&[id, body.len() as u8], body].concat();
+    let exports = [&[2], &text("go")[..], &[0, 0], &text("again"), &[0, 1]].concat();
+    let named = [&[2, 0], &text(names[0])[..], &[1], &text(names[1])].concat();
+    [
+        b"\0asm\x01\0\0\0".to_vec(),
+        section(1, &[1, 0x60, 0, 0]),
+        section(3, &[2, 0, 0]),
+        section(7, &exports),
+        section(10, &[2, 4, 0, 0x10, 1, 0x0b, 2, 0, 0x0b]),
+        section(0, &[text("name"), section(1, &named)].concat()),
+    ]
+    .concat()
 }
 
 #[cfg(test)]
@@ -322,17 +366,50 @@ mod tests {
         for helper in 1..=30 {
             bodies.insert(helper, (0..=30).map(Step::Call).collect());
         }
-        let calls_host = bodies.keys().copied().collect();
-        let (mut calls, mut found) = (0, Vec::new());
+        let calls_host = calls_host(&bodies);
+        assert_eq!(calls_host.len(), 31);
+        let (mut left, mut found) = (MAX_STEPS_EACH, Vec::new());
         let stack = &mut Vec::new();
         assert!(!expand(
             0,
             &bodies,
             &calls_host,
             stack,
-            &mut calls,
+            &mut left,
             &mut found
         ));
+    }
+
+    #[test]
+    fn a_long_chain_of_helpers_is_given_up_on() {
+        let host = Step::Host(WatAnchor {
+            anchor: host_anchor("require_auth", None),
+            line: 0,
+        });
+        let last = 100_000;
+        let mut bodies: HashMap<u32, Vec<Step>> =
+            (0..last).map(|i| (i, vec![Step::Call(i + 1)])).collect();
+        bodies.insert(last, vec![host]);
+        let calls_host = calls_host(&bodies);
+        assert_eq!(calls_host.len(), bodies.len());
+        let run = |from| {
+            let (mut left, mut found) = (MAX_STEPS_EACH, Vec::new());
+            let stack = &mut Vec::new();
+            expand(from, &bodies, &calls_host, stack, &mut left, &mut found)
+        };
+        assert!(!run(0));
+        assert!(run(last - 100));
+    }
+
+    #[test]
+    fn a_name_cannot_pass_for_another_function() {
+        let wat = WatDoc::new(&two_functions(["go(;1;)", "again"])).unwrap();
+        assert!(wat.lines.iter().any(|l| l.contains("$\"go(;1;)\" (;0;)")));
+        let indices: Vec<u32> = wat.functions.iter().map(|f| f.index).collect();
+        assert_eq!(indices, [0, 1]);
+        let of = |e: &WatExport| (e.name.clone(), wat.function_at(e.line).unwrap().index);
+        let exports: Vec<_> = wat.exports.iter().map(of).collect();
+        assert_eq!(exports, [("go".into(), 0), ("again".into(), 1)]);
     }
 
     #[test]
