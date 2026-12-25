@@ -12,6 +12,7 @@ use super::storage::{self, Access};
 use super::theme::{self, Theme};
 use super::view::{Place, Spot};
 use super::wat_doc::{WatAnchor, WatDoc};
+use super::wat_words;
 use crate::input::Network;
 use crate::rex::Source;
 use crate::{docs, portal};
@@ -1954,9 +1955,16 @@ impl App {
         } else {
             names
         };
-        let found: Vec<String> = (names.iter())
-            .filter_map(|name| docs::find(name))
-            .map(|doc| doc.render())
+        // In the bytecode, first what the line itself does.
+        let line = (name.is_none() && self.focus == Focus::Wat)
+            .then(|| wat_words::explain(&self.wat_doc, self.wat.cursor))
+            .flatten();
+        let found: Vec<String> = (line.clone().into_iter())
+            .chain(
+                (names.iter())
+                    .filter_map(|name| docs::find(name))
+                    .map(|doc| doc.render()),
+            )
             .chain(symbol)
             .collect();
         if found.is_empty() {
@@ -1967,6 +1975,7 @@ impl App {
             return;
         }
         let title = match (names.is_empty(), name) {
+            _ if line.is_some() => "This line",
             (true, _) => "Name",
             (false, None) if found.len() > names.len() => "This line",
             (false, _) => "Host function",
@@ -2591,7 +2600,20 @@ mod tests {
         app.key(KeyCode::Tab.into());
         let screen = press(&mut app, &mut terminal, "\n");
         assert!(screen.contains("put_contract_data(k: Val"), "{screen}");
+        // Every line of bytecode is put in words, with or without a call.
         let screen = press(&mut app, &mut terminal, "q1ggK");
+        assert!(screen.contains("The contract starts here."), "{screen}");
+        let screen = press(&mut app, &mut terminal, "q/require_auth_for\nK");
+        assert!(screen.contains("This line"), "{screen}");
+        assert!(
+            screen.contains("a function of the Soroban host"),
+            "{screen}"
+        );
+        assert!(screen.contains("require_auth_for_args(address"), "{screen}");
+        // The Rust is words already.
+        app.focus = Focus::Rust;
+        app.rust.cursor = 0;
+        let screen = press(&mut app, &mut terminal, "qK");
         assert!(
             screen.contains("No host function is recognized"),
             "{screen}"

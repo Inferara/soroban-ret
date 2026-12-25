@@ -32,7 +32,8 @@ pub const HELP: &str = " The decompiled Rust and the contract's bytecode are sho
    Left, Right     go to another name on this line (or h, l)
    gd              go to its definition (or F12, or click it twice)
    gr              list everywhere it is used
-   K               show what it is, and explain the host function called here
+   K               show what it is, and explain the host function called here.
+                   In the bytecode, also say in plain words what the line does
    Ctrl+O          go back to where you jumped from (or Backspace)
 
  SEARCHING

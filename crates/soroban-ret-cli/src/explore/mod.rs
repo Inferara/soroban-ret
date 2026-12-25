@@ -17,6 +17,7 @@ mod theme;
 mod ui;
 mod view;
 pub mod wat_doc;
+mod wat_words;
 
 use crate::config::portal_key;
 use crate::input::{Contract, Say, file_reference};

@@ -196,7 +196,7 @@ its bytecode and signatures can be read meanwhile.
 
 | Key | Command | Does |
 |---|---|---|
-| `K` | `:doc NAME` | Explains the host function on the line, and the chosen name. Works offline |
+| `K` | `:doc NAME` | Explains the host function on the line, and the chosen name. In the bytecode it first says in plain words what the line does to the stack, to memory or to where the code goes next, and what a number stands for as a Soroban value. Works offline |
 | `a` | `:ask QUESTION` | Opens a chat with Claude Code or Codex beside the code |
 | | `:claude QUESTION`, `:codex QUESTION` | Asks the one you name |
 | | `:new`, `:full` | Starts a new conversation, or goes on with it in the agent's full interface |
