@@ -125,6 +125,10 @@ fn tokenize(text: &str) -> Vec<Token> {
             }
             TokenKind::Number
         } else if ident(b) {
+            // `r#try` is one name.
+            if bytes[i..].starts_with(b"r#") && bytes.get(i + 2).copied().is_some_and(ident) {
+                i += 2;
+            }
             while i < bytes.len() && ident(bytes[i]) {
                 i += 1;
             }
@@ -268,7 +272,8 @@ impl<'a> Code<'a> {
                 }
             };
             functions.push(RustFn {
-                name: self.at(i + 1).to_string(),
+                // As it is exported, also when it is a keyword.
+                name: self.at(i + 1).trim_start_matches("r#").to_string(),
                 lines: self.tokens[i].line..self.tokens[end].line + 1,
                 anchors: self.anchors(body + 1..end),
             });

@@ -350,7 +350,7 @@ impl Server {
     async fn list_holes(&self, Parameters(args): Parameters<HoleArgs>) -> Result<String, String> {
         self.answer(move |server| {
             let entry = server.open(&args.contract)?;
-            list_holes(&*entry.ready()?, args.function.as_deref())
+            list_holes(&*entry.ready()?, &entry.wat, args.function.as_deref())
         })
         .await
     }
@@ -565,11 +565,11 @@ fn matches(
     }
 }
 
-fn list_holes(done: &Decompiled, function: Option<&str>) -> Result<String, String> {
+fn list_holes(done: &Decompiled, wat: &WatDoc, function: Option<&str>) -> Result<String, String> {
     if let Some(name) = function
         && !done.rust.functions.iter().any(|f| f.name == name)
     {
-        return Err(format!("No function named {name}: see contract_overview"));
+        return Err(unknown_function(name, wat));
     }
     let wanted = |name: &str| function.is_none_or(|f| f == name);
     let mut out = String::new();
@@ -609,6 +609,12 @@ fn list_holes(done: &Decompiled, function: Option<&str>) -> Result<String, Strin
 }
 
 fn unknown_function(name: &str, wat: &WatDoc) -> String {
+    if wat.exports.iter().any(|e| e.name == name) {
+        return format!(
+            "{name} has no Rust, because the contract's specification does not list it: use \
+             read_bytecode"
+        );
+    }
     let names: Vec<&str> = wat.exports.iter().map(|e| e.name.as_str()).collect();
     format!(
         "No function named {name}. The contract has: {}",
@@ -662,7 +668,7 @@ mod tests {
         assert!(read_rust(&entry, &done, None, Some(99_999)).is_err());
         assert!(read_bytecode(&entry, None, None, None).is_err());
         assert!(read_bytecode(&entry, None, Some(99_999), None).is_err());
-        assert!(list_holes(&done, Some("nope")).is_err());
+        assert!(list_holes(&done, &entry.wat, Some("nope")).is_err());
     }
 
     #[test]
@@ -676,8 +682,8 @@ mod tests {
 
     #[test]
     fn holes_are_listed_by_function() {
-        let (_, done) = open("test_events");
-        let holes = list_holes(&done, Some("transfer")).unwrap();
+        let (entry, done) = open("test_events");
+        let holes = list_holes(&done, &entry.wat, Some("transfer")).unwrap();
         assert!(
             holes.contains("transfer:") && holes.contains("todo!"),
             "{holes}"

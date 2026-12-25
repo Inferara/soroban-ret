@@ -1176,11 +1176,28 @@ impl App {
             .min(limit.max(pane.left));
     }
 
+    /// Go from the list to the selected function.
+    fn open_function(&mut self) {
+        let bytecode_only = self.selected_without_rust().is_some();
+        self.go_to(if bytecode_only {
+            Focus::Wat
+        } else {
+            Focus::Rust
+        });
+    }
+
+    /// The selected function's name, if it is known to have no Rust. The
+    /// decompiler leaves out what the contract's specification does not list.
+    fn selected_without_rust(&self) -> Option<&str> {
+        let name = &self.items.get(self.functions.cursor)?.name;
+        (!self.is_loading() && self.rust_lines(name).is_none()).then_some(name)
+    }
+
     /// From the list, start reading the function. From code, move to the
     /// matching line on the other side.
     fn jump(&mut self) {
         match self.focus {
-            Focus::Functions => self.go_to(Focus::Rust),
+            Focus::Functions => self.open_function(),
             _ if self.target().is_none() => {
                 self.message = Some("Nothing on the other side is matched to this line".into());
             }
@@ -1355,8 +1372,9 @@ impl App {
                 self.leave_from_here();
                 self.functions.move_to(i, self.items.len());
                 self.show_function();
-                if self.focus == Focus::Functions {
-                    self.go_to(Focus::Rust);
+                let only_bytecode = self.selected_without_rust().is_some();
+                if self.focus == Focus::Functions || (self.focus == Focus::Rust && only_bytecode) {
+                    self.open_function();
                 }
             }
             Command::Hole => self.go_to_hole(true),
@@ -1603,10 +1621,11 @@ impl App {
                 Some(f) => format!("bytecode function {}", f.index),
                 None => "this contract".into(),
             },
-            Focus::Rust if self.rust_doc.function_at(self.rust.cursor).is_none() => {
-                "this contract".into()
-            }
-            _ => match self.items.get(self.functions.cursor) {
+            Focus::Rust => match self.rust_doc.function_at(self.rust.cursor) {
+                Some(f) => format!("`{}`", f.name),
+                None => "this contract".into(),
+            },
+            Focus::Functions => match self.items.get(self.functions.cursor) {
                 Some(item) => format!("`{}`", item.name),
                 None => "this contract".into(),
             },
@@ -1695,20 +1714,32 @@ impl App {
     fn function_code(&self) -> Option<(String, String)> {
         const MAX_LINES: usize = 300;
         let wat = &self.wat_doc;
-        let (name, lines) = match self.focus {
-            Focus::Wat => {
-                let f = wat.function_at(self.wat.cursor)?;
-                (format!("bytecode function {}", f.index), &f.lines)
+        let bytecode_at = match self.focus {
+            Focus::Wat => Some(self.wat.cursor),
+            Focus::Functions => self.selected_without_rust().and_then(|name| {
+                let export = wat.exports.iter().find(|e| e.name == name)?;
+                Some(export.line)
+            }),
+            Focus::Rust => None,
+        };
+        let (name, lines) = match bytecode_at {
+            Some(line) => {
+                let f = wat.function_at(line)?;
+                (format!("bytecode function {}", f.index), f.lines.clone())
             }
-            _ if self.is_loading() => return None,
-            _ => {
+            None if self.is_loading() => return None,
+            None if self.focus == Focus::Functions => {
+                let name = &self.items.get(self.functions.cursor)?.name;
+                (name.clone(), self.rust_lines(name)?)
+            }
+            None => {
                 let f = self.rust_doc.function_at(self.rust.cursor)?;
-                (f.name.clone(), &f.lines)
+                (f.name.clone(), f.lines.clone())
             }
         };
-        let line = |n: usize| match self.focus {
-            Focus::Wat => wat.lines[n].as_str(),
-            _ => self.rust_doc.line(n),
+        let line = |n: usize| match bytecode_at {
+            Some(_) => wat.lines[n].as_str(),
+            None => self.rust_doc.line(n),
         };
         (lines.len() <= MAX_LINES).then(|| {
             let numbered = lines.clone().map(|n| format!("{} {}\n", n + 1, line(n)));
@@ -1868,6 +1899,13 @@ impl App {
             Some(f) => format!("bytecode function {}", f.index),
             None => "the bytecode".to_string(),
         };
+        if self.focus == Focus::Functions
+            && let Some(name) = self.selected_without_rust()
+        {
+            return format!(
+                "{name}: only bytecode, because the contract's specification does not list it"
+            );
+        }
         match self.focus {
             Focus::Functions => match self.items.get(self.functions.cursor) {
                 Some(FnItem {
@@ -1954,12 +1992,15 @@ mod tests {
             "{}/../../tests/fixtures/{fixture}.wasm",
             env!("CARGO_MANIFEST_DIR")
         );
-        let wasm = std::fs::read(path).unwrap();
-        let wat = Arc::new(WatDoc::new(&wasm).unwrap());
+        explore_code(fixture, &std::fs::read(path).unwrap())
+    }
+
+    fn explore_code(name: &str, wasm: &[u8]) -> (App, Terminal<TestBackend>) {
+        let wat = Arc::new(WatDoc::new(wasm).unwrap());
         let options = soroban_ret::DecompileOptions::default();
-        let result = soroban_ret::decompile_with_options(&wasm, &options).unwrap();
+        let result = soroban_ret::decompile_with_options(wasm, &options).unwrap();
         let rust = RustDoc::new(result.source);
-        let mut app = App::new(fixture.into(), "out.rs".into(), wat.clone());
+        let mut app = App::new(name.into(), "out.rs".into(), wat.clone());
         app.update(Update::Done(Box::new(Decompiled {
             links: Links::new(&rust, &wat),
             rust,
@@ -2572,6 +2613,42 @@ mod tests {
         let position = app.position();
         app.update(done(&before));
         assert_eq!((app.focus, app.wat.cursor), (position.0, position.1[2]));
+    }
+
+    /// Like `explore`, with `from` replaced by `to` in the contract.
+    fn explore_changed(from: &[u8], to: &[u8]) -> (App, Terminal<TestBackend>) {
+        let mut wasm = std::fs::read("../../tests/fixtures/test_auth.wasm").unwrap();
+        let at = wasm.windows(from.len()).position(|w| w == from).unwrap();
+        wasm[at..at + to.len()].copy_from_slice(to);
+        // Where a second one is, it is changed too.
+        if let Some(at) = wasm.windows(from.len()).position(|w| w == from) {
+            wasm[at..at + to.len()].copy_from_slice(to);
+        }
+        explore_code("test_auth", &wasm)
+    }
+
+    #[test]
+    fn a_function_named_like_a_keyword_is_found() {
+        let (mut app, mut terminal) = explore_changed(b"\x03fn2", b"\x03try");
+        press(&mut app, &mut terminal, ":fn try\n");
+        let line = app.rust_doc.line(app.rust.cursor);
+        assert!(line.contains("pub fn r#try("), "{line}");
+        assert_eq!(app.subject(), "`try`");
+    }
+
+    #[test]
+    fn a_function_without_rust_opens_in_the_bytecode() {
+        // Only its export is renamed, so the specification does not list it.
+        let (mut app, mut terminal) = explore_changed(b"\x03fn2\x00\x08", b"\x03fnX\x00\x08");
+        let at = app.items.iter().position(|i| i.name == "fnX").unwrap();
+        let screen = press(&mut app, &mut terminal, &"j".repeat(at));
+        assert!(screen.contains("fnX: only bytecode"), "{screen}");
+        assert_eq!(app.subject(), "`fnX`");
+        let (name, code) = app.function_code().unwrap();
+        assert!(name.starts_with("bytecode function"), "{name}");
+        assert!(code.contains("(func") && !code.contains("pub fn"), "{code}");
+        press(&mut app, &mut terminal, "\n");
+        assert_eq!(app.focus, Focus::Wat);
     }
 
     #[test]
