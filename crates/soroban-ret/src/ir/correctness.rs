@@ -3067,6 +3067,15 @@ pub fn mark_vector_elements(
         }
         var_name_of(e).and_then(|n| vectors.get(&n).cloned())
     };
+    // A type that is no vector, nor may give one when unwrapped.
+    fn plain(t: &ScSpecTypeDef) -> bool {
+        match t {
+            ScSpecTypeDef::Vec(_) | ScSpecTypeDef::Val => false,
+            ScSpecTypeDef::Option(o) => plain(&o.value_type),
+            ScSpecTypeDef::Result(r) => plain(&r.ok_type),
+            _ => true,
+        }
+    }
     // Known to be a value of another kind than a vector.
     fn no_vector(
         e: &SorobanExpr,
@@ -3076,14 +3085,12 @@ pub fn mark_vector_elements(
     ) -> bool {
         use SorobanExpr as E;
         match e {
-            E::Param(p) => params.iter().any(|q| {
-                q.name == *p && !matches!(q.type_def, ScSpecTypeDef::Vec(_) | ScSpecTypeDef::Val)
-            }),
+            E::Param(p) => params.iter().any(|q| q.name == *p && plain(&q.type_def)),
             E::Local(_) | E::NamedLocal(_) => {
                 var_name_of(e).and_then(|n| lets.get(&n)).is_some_and(|v| {
                     matches!(v, E::CastAs { target_type: t, .. }
                         | E::InvokeContract { return_type: Some(t), .. }
-                        if !t.starts_with("Vec<") && t != "Val" && !t.ends_with("::Val"))
+                        if !t.contains("Vec<") && t != "Val" && !t.ends_with("::Val"))
                         // A field read bound to a name.
                         || matches!(v, E::FieldAccess { .. })
                             && no_vector(v, lets, params, registry)
@@ -3098,8 +3105,7 @@ pub fn mark_vector_elements(
                     .filter(|f| f.name.to_utf8_string().ok().as_deref() == Some(field))
                     .map(|f| &f.type_)
                     .peekable();
-                types.peek().is_some()
-                    && types.all(|t| !matches!(t, ScSpecTypeDef::Vec(_) | ScSpecTypeDef::Val))
+                types.peek().is_some() && types.all(plain)
             }
             E::Select {
                 then_val, else_val, ..
@@ -15320,6 +15326,12 @@ mod tests {
         }))
     }
 
+    fn optional(t: ScSpecTypeDef) -> ScSpecTypeDef {
+        ScSpecTypeDef::Option(Box::new(stellar_xdr::ScSpecTypeOption {
+            value_type: Box::new(t),
+        }))
+    }
+
     /// A stored vector is marked beside an address, not beside another vector:
     /// that list is one type (PR #271 review).
     #[test]
@@ -15340,6 +15352,8 @@ mod tests {
         let params = [
             param("more", addresses()),
             param("admin", ScSpecTypeDef::Address),
+            param("extra", optional(addresses())),
+            param("owner", optional(ScSpecTypeDef::Address)),
         ];
         let registry = field_registry();
         let marked = |other: &str| {
@@ -15352,6 +15366,22 @@ mod tests {
         assert!(marked("admin"));
         assert!(!marked("more"));
         assert!(!marked("unknown"));
+        // Nor beside an optional vector, unwrapped.
+        let unwrapped = |p: &str| {
+            let mut body = list(p);
+            body[1] = SorobanStmt::Expr(SorobanExpr::VecConstruct(vec![
+                SorobanExpr::NamedLocal("stored".into()),
+                SorobanExpr::MethodCall {
+                    object: Box::new(SorobanExpr::Param(p.into())),
+                    method: "unwrap".into(),
+                    args: vec![],
+                },
+            ]));
+            format!("{:?}", mark_vector_elements(body, &params, &registry)[1])
+                .contains("ValConvert")
+        };
+        assert!(!unwrapped("extra"));
+        assert!(unwrapped("owner"));
     }
 
     /// `let mut h = sha256(a); if c { h = sha256(b); }` is one `BytesN<32>` (PR
