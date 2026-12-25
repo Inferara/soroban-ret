@@ -929,24 +929,33 @@ impl App {
     }
 
     fn toggle(&mut self, pane: Focus) {
+        match self.is_visible(pane) {
+            true => self.hide(pane),
+            false => self.show_pane(pane),
+        }
+    }
+
+    fn show_pane(&mut self, pane: Focus) {
+        self.shown[pane as usize] = true;
         // A folded list is only on the screen while it has the focus, so
         // showing it means going to it.
         if pane == Focus::Functions && self.list_folded && !self.is_visible(pane) {
-            self.shown[pane as usize] = true;
-            self.focus = pane;
+            self.go_to(pane);
             self.message = Some(
                 "The window is too narrow to keep the function list open: it closes when you \
                  leave it"
                     .into(),
             );
-            return;
         }
+    }
+
+    fn hide(&mut self, pane: Focus) {
         let shown = self.shown.iter().filter(|s| **s).count();
         if self.is_shown(pane) && shown == 1 {
             self.message = Some("This is the only pane left, so it stays".into());
             return;
         }
-        self.shown[pane as usize] = !self.is_shown(pane);
+        self.shown[pane as usize] = false;
         if !self.is_shown(self.focus) {
             self.cycle_focus(1);
         }
@@ -1410,10 +1419,10 @@ impl App {
             Command::Hole => self.go_to_hole(true),
             Command::Wrap(wrap) => self.set_wrap(wrap),
             Command::Colors(choice) => self.colors = choice,
-            Command::Show(pane) => self.shown[pane as usize] = true,
+            Command::Show(pane) => self.show_pane(pane),
             Command::Hide(pane) => {
                 if self.is_shown(pane) {
-                    self.toggle(pane);
+                    self.hide(pane);
                 }
             }
             Command::Only(pane) => {
@@ -2724,6 +2733,16 @@ mod tests {
         // And once more brings it back at once.
         let screen = press(&mut app, &mut terminal, "1");
         assert!(app.focus == Focus::Functions && screen.contains("1 Functions"));
+    }
+
+    #[test]
+    fn commands_show_and_hide_a_list_that_does_not_fit() {
+        let (mut app, mut terminal) = explore("test_auth");
+        press(&mut app, &mut terminal, "\n4\x1b:hide functions\n");
+        assert!(!app.is_shown(Focus::Functions) && app.focus == Focus::Rust);
+        let screen = press(&mut app, &mut terminal, ":show functions\n");
+        assert!(app.focus == Focus::Functions && screen.contains("1 Functions"));
+        assert!(screen.contains("too narrow"), "{screen}");
     }
 
     #[test]
