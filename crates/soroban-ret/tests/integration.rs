@@ -4901,6 +4901,30 @@ fn a_local_set_again_in_the_only_live_arm_keeps_its_value() {
             "{src}"
         );
     }
+    // Set from a second call in the arm after the local stopped reading its
+    // binding there (an `if` of the arm left it unknown, or it was set to a
+    // constant): still a hole after the `if`.
+    let poke = call_unchecked(POKE);
+    for arm in [
+        format!(
+            "block {test} if {call} local.set $a else i64.const 2 return end end
+             {poke} local.set $a"
+        ),
+        format!("{test} if {call} local.set $a end {poke} local.set $a"),
+        format!("i64.const 5 local.set $a {poke} local.set $a"),
+    ] {
+        let body = format!(
+            "{call} local.set $a {test} if {arm} end {}",
+            stored(12302, "a"),
+        );
+        let src = with_checked_calls(&body);
+        let flat = squashed(&src);
+        assert_eq!(flat.matches("&symbol_short!(\"poke\")").count(), 1, "{src}");
+        assert!(
+            flat.contains("(&symbol_short!(\"k\"), todo!(\"unknown value\"))"),
+            "{src}"
+        );
+    }
     // Set again two `if`s deep, then set from the parameter after them: the
     // last store is the parameter's, and no variable is declared for the
     // hole.

@@ -886,9 +886,9 @@ struct LiftContext<'a> {
     /// these locals because the phi-merge already captured per-arm values.
     /// Set by `try_recognize_match` after phi-merge fires, cleared by `lift_structured`.
     phi_protected_locals: Vec<u32>,
-    /// Locals this context bound again under their own name (`let var_N`)
-    /// while they read that name: the new `let` is the name's value only to
-    /// the end of this context's block.
+    /// Locals this context bound under their own name (`let var_N`): where
+    /// the name was bound before this context, the new `let` is the name's
+    /// value only to the end of this context's block.
     rebound_bindings: Vec<u32>,
     /// Locals left unknown after an `if` of this context whose arm bound
     /// them again: unknown after an enclosing `if` too, with no variable
@@ -8355,7 +8355,11 @@ impl<'a> LiftContext<'a> {
                         self.stmts.push(let_stmt);
                     }
                     if let Some(local) = self.locals.get_mut(*idx as usize) {
-                        if binding == *idx && *local == StackVal::LetBinding(*idx) {
+                        // Whatever the local held: it may have been set
+                        // to a constant, or left unknown, since its
+                        // binding from before this context. The join
+                        // checks what it held then (PR #275 review).
+                        if binding == *idx {
                             self.rebound_bindings.push(*idx);
                         }
                         *local = StackVal::LetBinding(binding);
