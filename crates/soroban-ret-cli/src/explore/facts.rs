@@ -146,6 +146,7 @@ impl Facts {
 mod tests {
     use super::*;
     use crate::explore::wat_doc::WatDoc;
+    use std::sync::Arc;
 
     fn facts(fixture: &str, function: &str) -> Facts {
         let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures");
@@ -170,7 +171,7 @@ mod tests {
             name: "f".into(),
             line: 0,
             anchors: Some(calls.iter().map(anchor).collect()),
-            via_table: Vec::new(),
+            via_table: Vec::new().into(),
             indirect: false,
         })
         .unwrap()
@@ -202,7 +203,7 @@ mod tests {
             name: "f".into(),
             line: 0,
             anchors: Some(Vec::new()),
-            via_table: Vec::new(),
+            via_table: Vec::new().into(),
             indirect: true,
         };
         let lost = Facts::of(&export).unwrap();
@@ -215,10 +216,10 @@ mod tests {
             error_code: None,
         };
         // It may not be the one that asks for authorization that runs.
-        export.via_table = vec![
+        export.via_table = Arc::new([
             by_table("put_contract_data", Some(Durability::Persistent)),
             by_table("require_auth", None),
-        ];
+        ]);
         assert_eq!(
             Facts::of(&export).unwrap().phrases(),
             ["writes persistent storage"]

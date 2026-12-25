@@ -5,6 +5,7 @@ use super::link::{Anchor, Durability};
 use soroban_ret::WasmModule;
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
+use std::sync::Arc;
 use wasmparser::{Operator, Parser, Payload};
 
 /// Stop following helpers past this many host calls in one export: helpers
@@ -43,8 +44,9 @@ pub struct WatExport {
     /// `None` when there are too many to match.
     pub anchors: Option<Vec<WatAnchor>>,
     /// The host calls it can reach through the table, where the function
-    /// called is chosen while running. They have no place in the order above.
-    pub via_table: Vec<Anchor>,
+    /// called is chosen while running: each kind of call once, in no order.
+    /// One list for all exports, since a contract can have thousands of both.
+    pub via_table: Arc<[Anchor]>,
     /// Whether it can call a function chosen while running that could not be
     /// followed, so that the calls here do not cover it.
     pub indirect: bool,
@@ -126,7 +128,18 @@ impl WatDoc {
                 Step::Call(_) | Step::Indirect => None,
             })
         };
-        let via_table: Vec<Anchor> = by_table.iter().flat_map(hosts).collect();
+        let mut via_table: Vec<Anchor> = Vec::new();
+        let mut listed = BTreeSet::new();
+        for anchor in by_table.iter().flat_map(hosts) {
+            if listed.insert((anchor.call.clone(), anchor.durability)) {
+                via_table.push(Anchor {
+                    error_code: None,
+                    ..anchor
+                });
+            }
+        }
+        let via_table: Arc<[Anchor]> = via_table.into();
+        let nothing: Arc<[Anchor]> = Vec::new().into();
         // Shared by all exports, since a contract can have thousands.
         let mut left = MAX_STEPS;
         let mut left_to_reach = MAX_STEPS;
@@ -178,7 +191,7 @@ impl WatDoc {
                 anchors: complete.then_some(anchors),
                 via_table: match (indirect, &table) {
                     (true, Some(_)) => via_table.clone(),
-                    _ => Vec::new(),
+                    _ => nothing.clone(),
                 },
                 indirect: indirect && (!followed || table.is_none()),
             });
