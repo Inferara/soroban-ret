@@ -5073,6 +5073,7 @@ pub fn clone_reused_move_params(stmts: Vec<SorobanStmt>, params: &[FnParam]) -> 
     if eligible.is_empty() {
         return stmts;
     }
+    let stmts = map_exprs_in_stmts(stmts, &|e| clone_elements_read_again(e, &eligible));
     let mut counts: HashMap<String, u32> = HashMap::new();
     for_each_expr_in_stmts(&stmts, &mut |e| {
         count_enum_field_params(e, &eligible, &mut counts)
@@ -5085,6 +5086,42 @@ pub fn clone_reused_move_params(stmts: Vec<SorobanStmt>, params: &[FnParam]) -> 
         return stmts;
     }
     map_exprs_in_stmts(stmts, &|e| clone_enum_field_params(e, &to_clone))
+}
+
+/// `vec![&env, token, gauges.get(token)]` moves `token` into the vector before
+/// its next element reads it (E0382, issue #66: the event of aqua's
+/// `gauge_remove`): the element is a clone.
+fn clone_elements_read_again(e: SorobanExpr, eligible: &HashSet<String>) -> SorobanExpr {
+    let e = map_subexprs(e, &|c| clone_elements_read_again(c, eligible));
+    let SorobanExpr::VecConstruct(items) = e else {
+        return e;
+    };
+    let read_later: Vec<bool> = items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            var_name_of(item).is_some_and(|n| {
+                eligible.contains(&n) && items[i + 1..].iter().any(|l| expr_reads_name(l, &n))
+            })
+        })
+        .collect();
+    SorobanExpr::VecConstruct(
+        items
+            .into_iter()
+            .zip(read_later)
+            .map(|(item, again)| {
+                if !again {
+                    return item;
+                }
+                cov_mark::hit!(vector_element_read_again_cloned);
+                SorobanExpr::MethodCall {
+                    object: Box::new(item),
+                    method: "clone".to_string(),
+                    args: vec![],
+                }
+            })
+            .collect(),
+    )
 }
 
 /// Count bare-variable occurrences of `eligible` names in `EnumConstruct` field
@@ -9949,7 +9986,137 @@ fn stmt_own_exprs(s: &SorobanStmt) -> Vec<&SorobanExpr> {
 pub fn materialize_in_place_mutation_values(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
     let mut bound = HashSet::new();
     collect_let_names(&stmts, &mut bound);
+    let stmts = keep_collections_read_after_a_mutation(stmts, &bound);
     materialize_in(stmts, &bound, &HashSet::new(), false, &[])
+}
+
+/// The lift's collections are the host's: `m.remove(k)` is the new map, and
+/// `m.get(k)` after it still reads the old one. Run in place, the removal
+/// would come first (issue #66: aqua's `gauge_remove` publishes the gauge it
+/// has just removed, and the read trapped). Those reads take a copy made
+/// before the change.
+///
+/// Only where the lift is seen to hold the new collection as the call's value:
+/// the call runs as a statement and a later statement of the same body uses
+/// its value. A loop's own collection is one variable, changed in place.
+fn keep_collections_read_after_a_mutation(
+    stmts: Vec<SorobanStmt>,
+    bound: &HashSet<String>,
+) -> Vec<SorobanStmt> {
+    const READS: &[&str] = &[
+        "get",
+        "get_unchecked",
+        "contains_key",
+        "contains",
+        "len",
+        "is_empty",
+        "keys",
+        "values",
+        "first",
+        "first_unchecked",
+        "last",
+        "first_index_of",
+        "last_index_of",
+        "binary_search",
+        "slice",
+    ];
+    // `name` read other than by a mutation: `name.get(..)`, `name.len()`. Not
+    // inside `call`, which is the mutation, or stands for the value it left.
+    fn reads(e: &SorobanExpr, name: &str, call: &SorobanExpr) -> bool {
+        if e == call {
+            return false;
+        }
+        if let SorobanExpr::MethodCall { object, method, .. } = e
+            && READS.contains(&method.as_str())
+            && var_name_of(object).as_deref() == Some(name)
+        {
+            return true;
+        }
+        let mut found = false;
+        for_each_subexpr(e, &mut |c| found |= reads(c, name, call));
+        found
+    }
+    fn reread(e: SorobanExpr, name: &str, call: &SorobanExpr, copy: &SorobanExpr) -> SorobanExpr {
+        if e == *call {
+            return e;
+        }
+        match map_subexprs(e, &|c| reread(c, name, call, copy)) {
+            SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            } if READS.contains(&method.as_str())
+                && var_name_of(&object).as_deref() == Some(name) =>
+            {
+                SorobanExpr::MethodCall {
+                    object: Box::new(copy.clone()),
+                    method,
+                    args,
+                }
+            }
+            e => e,
+        }
+    }
+    let lets = crate::ir::stored_types::single_lets(&stmts);
+    let mut out: Vec<SorobanStmt> = Vec::with_capacity(stmts.len());
+    let mut rest = stmts;
+    // Names a copy may not take: what is bound, and the parameters read.
+    let mut taken: HashSet<String> = bound.clone();
+    for_each_expr_in_stmts(&rest, &mut |e| {
+        fn params(e: &SorobanExpr, out: &mut HashSet<String>) {
+            if let SorobanExpr::Param(p) = e {
+                out.insert(p.clone());
+            }
+            for_each_subexpr(e, &mut |c| params(c, out));
+        }
+        params(e, &mut taken);
+    });
+    while !rest.is_empty() {
+        let stmt = rest.remove(0);
+        if let SorobanStmt::Expr(call) = &stmt
+            && is_in_place_mutation(call)
+            && let Some(name) = receiver_name(call)
+            && lets.contains_key(&name)
+        {
+            let mut used = false;
+            let mut read = false;
+            for_each_expr_in_stmts(&rest, &mut |e| {
+                used |= expr_any(e, &|e| e == call);
+                read |= reads(e, &name, call);
+            });
+            // As a statement again, at any depth, it is a second change, not a
+            // value.
+            let mut again = false;
+            for_each_stmt(&rest, &mut |s| {
+                again |= matches!(s, SorobanStmt::Expr(e) if e == call);
+            });
+            if used && read && !again {
+                let mut copy = format!("{name}_before");
+                let mut n = 2;
+                while !taken.insert(copy.clone()) {
+                    copy = format!("{name}_before_{n}");
+                    n += 1;
+                }
+                cov_mark::hit!(collection_read_after_its_mutation);
+                let SorobanExpr::MethodCall { object, .. } = call else {
+                    unreachable!("a mutation is a call");
+                };
+                out.push(SorobanStmt::Let {
+                    name: copy.clone(),
+                    mutable: false,
+                    value: SorobanExpr::MethodCall {
+                        object: object.clone(),
+                        method: "clone".to_string(),
+                        args: Vec::new(),
+                    },
+                });
+                let copy = SorobanExpr::NamedLocal(copy);
+                rest = map_exprs_in_stmts(rest, &|e| reread(e, &name, call, &copy));
+            }
+        }
+        out.push(stmt);
+    }
+    out
 }
 
 /// Does `s` hold a body of statements?
@@ -15486,6 +15653,72 @@ mod tests {
         assert!(
             matches!(out[2], SorobanStmt::Expr(SorobanExpr::UnknownVal)),
             "{out:?}"
+        );
+    }
+
+    /// PR #272 review: the copy made before a change is for reads of the old
+    /// collection only.
+    #[test]
+    fn a_copy_is_made_only_for_reads_of_the_old_collection() {
+        let v = || SorobanExpr::NamedLocal("v".into());
+        let on = |object: SorobanExpr, method: &str, args| SorobanExpr::MethodCall {
+            object: Box::new(object),
+            method: method.into(),
+            args,
+        };
+        let len = || on(v(), "len", vec![]);
+        let bind = || SorobanStmt::Let {
+            name: "v".into(),
+            mutable: true,
+            value: SorobanExpr::CollectionNew("Vec".into()),
+        };
+        let store = |value| {
+            SorobanStmt::Expr(SorobanExpr::StorageSet {
+                storage_type: StorageType::Instance,
+                key: Box::new(SorobanExpr::SymbolLiteral("k".into())),
+                value: Box::new(value),
+            })
+        };
+        let run = |stmts| format!("{:?}", materialize_in_place_mutation_values(stmts));
+        // The change reads the collection itself: it is made once.
+        let shrink = || on(v(), "remove", vec![len()]);
+        let out = run(vec![bind(), SorobanStmt::Expr(shrink()), store(shrink())]);
+        assert_eq!(out.matches("\"remove\"").count(), 1, "{out}");
+        assert!(!out.contains("v_before"), "{out}");
+        // The same call in an arm is a second change, not the first's value.
+        let push = || on(v(), "push_back", vec![SorobanExpr::Param("x".into())]);
+        let body = vec![
+            bind(),
+            SorobanStmt::Expr(push()),
+            SorobanStmt::If {
+                condition: SorobanExpr::Param("c".into()),
+                then_body: vec![SorobanStmt::Expr(push())],
+                else_body: vec![],
+            },
+            SorobanStmt::Return(Some(len())),
+        ];
+        assert_eq!(run(body.clone()), format!("{body:?}"));
+        // A slice of the old collection is a read of it.
+        let cut = || on(v(), "remove", vec![SorobanExpr::U32Literal(0)]);
+        let slice = on(v(), "slice", vec![]);
+        let changed = |more: Option<SorobanStmt>| {
+            let mut body = vec![bind(), SorobanStmt::Expr(cut()), store(cut())];
+            body.extend(more);
+            body.push(SorobanStmt::Return(Some(slice.clone())));
+            run(body)
+        };
+        assert!(
+            changed(None).contains("object: NamedLocal(\"v_before\"), method: \"slice\""),
+            "{}",
+            changed(None)
+        );
+        // The copy does not take a parameter's name.
+        let auth = SorobanExpr::RequireAuth(Box::new(SorobanExpr::Param("v_before".into())));
+        let out = changed(Some(SorobanStmt::Expr(auth)));
+        assert!(!out.contains("name: \"v_before\""), "{out}");
+        assert!(
+            out.contains("object: NamedLocal(\"v_before_2\"), method: \"slice\""),
+            "{out}"
         );
     }
 }

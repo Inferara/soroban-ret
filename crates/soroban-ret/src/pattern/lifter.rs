@@ -2834,8 +2834,23 @@ impl<'a> LiftContext<'a> {
             StackVal::I64(v) => DkVal::I64(*v),
             _ => DkVal::Arg(i),
         }));
-        let paths = proto_enumerate_seeded(self.wasm_module, target, &dk, &[ProtoNode::Param(0)])?;
-        let Some(getter) = classify_defaulting_i128_getter(&paths) else {
+        let paths =
+            || proto_enumerate_seeded(self.wasm_module, target, &dk, &[ProtoNode::Param(0)]);
+        let read = paths();
+        let getter = read
+            .as_deref()
+            .and_then(classify_defaulting_i128_getter)
+            .or_else(|| {
+                if read.is_some() {
+                    return None;
+                }
+                PROTO_UNWRITTEN.with(|c| c.set(true));
+                let read = paths();
+                PROTO_UNWRITTEN.with(|c| c.set(false));
+                classify_defaulting_i128_getter(&read?)
+            });
+        let Some(getter) = getter else {
+            let paths = read?;
             let (key, storage_type) = classify_i128_option_getter(&paths)?;
             return self.lower_i128_option_getter(*id, base.base, &key, storage_type, extra);
         };
@@ -2851,6 +2866,18 @@ impl<'a> LiftContext<'a> {
             *ctr += 1;
             PROTO_BINDING_BASE + *ctr
         };
+        for (threshold, extend_to) in &getter.instance_ttl_bumps {
+            self.stmts
+                .push(SorobanStmt::Expr(SorobanExpr::ExtendInstanceAndCodeTtl {
+                    threshold: Box::new(SorobanExpr::U32Literal(*threshold)),
+                    extend_to: Box::new(SorobanExpr::U32Literal(*extend_to)),
+                }));
+        }
+        let (ty, zero) = if getter.unsigned {
+            ("u128", SorobanExpr::U128Literal(0))
+        } else {
+            ("i128", SorobanExpr::I128Literal(0))
+        };
         self.stmts.push(SorobanStmt::Let {
             name: format!("var_{var_idx}"),
             mutable: false,
@@ -2859,14 +2886,14 @@ impl<'a> LiftContext<'a> {
                     storage_type: getter.storage_type,
                     key: Box::new(key.clone()),
                     unwrap: false,
-                    on_missing: Some(Box::new(SorobanExpr::I128Literal(0))),
+                    on_missing: Some(Box::new(zero)),
                 }),
-                target_type: "i128".to_string(),
+                target_type: ty.to_string(),
             },
         });
         // Its type is proven: the encoder it is returned through asks for it
         // (comet's `balance`, issue #66).
-        INT128_BINDINGS.with(|b| b.borrow_mut().insert(var_idx, Some("i128")));
+        INT128_BINDINGS.with(|b| b.borrow_mut().insert(var_idx, Some(ty)));
         if let Some((threshold, extend_to)) = getter.ttl {
             self.stmts.push(SorobanStmt::If {
                 condition: SorobanExpr::StorageHas {
@@ -13703,6 +13730,7 @@ impl<'a> LiftContext<'a> {
                             &pre_locals,
                             &mut then_ctx.locals,
                             &mut else_ctx.locals,
+                            true,
                         );
                     }
                     if !(then_terminates && else_terminates) {
@@ -13838,6 +13866,9 @@ impl<'a> LiftContext<'a> {
                                 (arm_value(&then_ctx.stack), arm_value(&else_ctx.stack))
                         {
                             joined = self.join_bool_if_result(&cond_val, &mut condition, &t, &e);
+                            if joined.is_none() && then_stmts.is_empty() && else_stmts.is_empty() {
+                                joined = self.join_flag_result(&cond_val, &condition, &t, &e);
+                            }
                         }
                         if let Some(joined) = joined {
                             cov_mark::hit!(if_result_value_joined);
@@ -14918,6 +14949,7 @@ impl<'a> LiftContext<'a> {
         pre: &[StackVal],
         then_locals: &mut [StackVal],
         else_locals: &mut [StackVal],
+        are_locals: bool,
     ) {
         if !is_settled_test(cond_val) || !crate::ir::optimizer::is_bool_typed(condition) {
             return;
@@ -14961,11 +14993,35 @@ impl<'a> LiftContext<'a> {
             then_locals[l] = StackVal::LetBinding(var_idx);
             else_locals[l] = StackVal::LetBinding(var_idx);
             // The merge skips a parameter's local.
-            if let Some(slot) = self.locals.get_mut(l) {
+            if are_locals && let Some(slot) = self.locals.get_mut(l) {
                 *slot = StackVal::LetBinding(var_idx);
             }
             cov_mark::hit!(local_flag_joined);
         }
+    }
+
+    /// The value of an `if` one arm of which leaves `0` and the other a test:
+    /// `c && t` or `!c && t`, bound once, as for a local
+    /// ([`Self::join_local_flags`]).
+    #[inline(never)]
+    fn join_flag_result(
+        &mut self,
+        cond_val: &StackVal,
+        condition: &SorobanExpr,
+        t: &StackVal,
+        e: &StackVal,
+    ) -> Option<StackVal> {
+        let (mut then_side, mut else_side) = ([t.clone()], [e.clone()]);
+        self.join_local_flags(
+            cond_val,
+            condition,
+            &[StackVal::Unknown],
+            &mut then_side,
+            &mut else_side,
+            false,
+        );
+        let [joined] = then_side;
+        (matches!(joined, StackVal::LetBinding(_)) && joined == else_side[0]).then_some(joined)
     }
 
     /// Registers the branches in `body` that leave it (`br k` / `br_if k`
@@ -19704,8 +19760,22 @@ fn lift_inline_call_in(
     // critical at inline_depth > 0, where trailing safety-net Panics would
     // otherwise splice into the caller's top level and trip remove_dead_code.
     let mut structured = super::structurize::structurize(&func.body);
+    let constants: HashMap<u32, i32> = ctx.locals[..num_wasm_params as usize]
+        .iter()
+        .enumerate()
+        .filter_map(|(l, v)| match v {
+            StackVal::I32(v) => Some((l as u32, *v)),
+            _ => None,
+        })
+        .collect();
+    super::restructure::specialize_constant_params(&mut structured, &constants, &|f| {
+        let ft = wasm_module.get_func_type(f)?;
+        Some((ft.params.len() as u32, ft.results.len() as u32))
+    });
     if func_type.results.len() == 1 {
         super::restructure::return_after_the_guard(&mut structured);
+    } else if func_type.results.is_empty() {
+        super::restructure::nest_block_exits(&mut structured);
     }
     super::restructure::unroll_flag_loops(&mut structured, num_wasm_params);
     super::cfg_analysis::classify_safety_net_unreachables(&mut structured, wasm_module);
@@ -23853,9 +23923,13 @@ enum ProtoNode {
     },
     /// The decoded `u64` of `v` (on the success path of its decode).
     U64Of(u32),
-    /// The low / high 64 bits of the decoded `i128` of `v`.
+    /// The low / high 64 bits of the decoded `i128` (or `u128`) of `v`.
     I128Lo(u32),
     I128Hi(u32),
+    /// What the shadow stack holds at this offset before anything is written
+    /// there. aqua's `u128` getter loads its value cells before it tests
+    /// whether the key was there, and drops them (issue #66).
+    Unwritten(i32),
 }
 
 /// An SDK value conversion identified by its exact compiled shape
@@ -23878,6 +23952,10 @@ enum SdkHelper {
     /// (arithmetic), tag 69 the host's two halves, else an error;
     /// `out = [disc, lo, hi]`.
     I128Decode,
+    /// `(out, v)`: `u128::try_from_val` as aqua's build lays its result out —
+    /// tag 10 `(v >> 8, 0)`, tag 68 the host's two halves, else an error;
+    /// `out = [disc, _, lo, hi]`.
+    U128Decode,
     /// `(r, err, base) -> Val`: `Result<i128, E>`'s `IntoVal`, `r` the
     /// `Result` as `[disc: u32, code: u32, lo@8, hi@16]`. `disc != 0` is
     /// `Err`: the contract error `((code - base) << 32) + err` (an `E`
@@ -24060,6 +24138,8 @@ fn is_sdk_i128_decode(module: &WasmModule, idx: u32) -> bool {
             && sdk_helper_shape(module, idx)
                 .is_some_and(|sh| sh == SDK_I128_TRY_FROM_VAL_B_SHAPE.replace('\r', "")))
 }
+const SDK_U128_TRY_FROM_VAL_SHAPE: &str =
+    include_str!("known_shapes/soroban_sdk_u128_try_from_val.txt");
 const SDK_RESULT_I128_INTO_VAL_SHAPE: &str =
     include_str!("known_shapes/soroban_sdk_result_i128_into_val.txt");
 const SDK_LEDGER_TIMESTAMP_SHAPE: &str =
@@ -24131,6 +24211,8 @@ fn sdk_helper_kind(module: &WasmModule, func_idx: u32) -> Option<SdkHelper> {
         || is(SDK_I128_TRY_FROM_VAL_C_SHAPE)
     {
         Some(SdkHelper::I128Decode)
+    } else if is(SDK_U128_TRY_FROM_VAL_SHAPE) {
+        Some(SdkHelper::U128Decode)
     } else if SDK_BYTES_N32_TRY_FROM_VAL_SHAPES.iter().any(|k| is(k)) {
         Some(SdkHelper::BytesN32Decode)
     } else if is(SDK_RESULT_I128_INTO_VAL_SHAPE) {
@@ -24274,6 +24356,11 @@ thread_local! {
     /// function whose body reads the decoded parts other than through the
     /// proven re-encode (see [`lift_function_body`]).
     static ENUM_ARG_DECODE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// The evaluator gives a value to a stack word nothing has written
+    /// ([`ProtoNode::Unwritten`]). Only while a defaulting 128-bit getter is
+    /// read: elsewhere such a load means the helper is not one the model
+    /// describes.
+    static PROTO_UNWRITTEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Summaries model `a >=u b` on two symbols (as `!(a <u b)`). Only for
     /// the first `next` of an enum argument's decode
     /// (`try_lower_iter_next_call`), whose lowering the decode's absorption
@@ -25115,6 +25202,10 @@ fn is_u64_expr(e: &SorobanExpr, params: &[FnParam]) -> bool {
             .iter()
             .any(|q| q.name == *p && q.type_def == ScSpecTypeDef::U64),
         SorobanExpr::Local(n) => U64_LOOP_VARS.with(|b| b.borrow().contains(n)),
+        // The ledger's time as its decoder gives it.
+        SorobanExpr::ValConvert { value, target_type } => {
+            target_type == "u64" && matches!(**value, SorobanExpr::LedgerTimestamp)
+        }
         SorobanExpr::Div(a, b) => {
             matches!(**b, SorobanExpr::U64Literal(_)) && is_u64_expr(a, params)
         }
@@ -26544,10 +26635,15 @@ struct ProtoDefaultingI128Getter {
     storage_type: StorageType,
     /// `(threshold, extend_to)` of the bump on the present path.
     ttl: Option<(u32, u32)>,
+    /// The value is a `u128`, by its decoder.
+    unsigned: bool,
+    /// The instance TTL bumps every path makes first.
+    instance_ttl_bumps: Vec<(u32, u32)>,
 }
 
 /// Accept the paths of a call (the output pointer symbolic) as a
-/// [`ProtoDefaultingI128Getter`] only when they are EXACTLY these three:
+/// [`ProtoDefaultingI128Getter`] only when they are EXACTLY these three,
+/// each after the same constant instance TTL bumps:
 ///
 /// 1. key absent → `out = [0, 0]`, nothing else;
 /// 2. present, the SDK's `i128` decode of the read fails → trap;
@@ -26562,6 +26658,23 @@ fn classify_defaulting_i128_getter(paths: &[ProtoPath]) -> Option<ProtoDefaultin
         return None;
     }
     let (mut absent, mut trap, mut present) = (None, None, None);
+    let mut bumps: Option<Vec<(u32, u32)>> = None;
+    let unsigned = paths.iter().any(|p| {
+        p.nodes.iter().any(|n| {
+            matches!(
+                n,
+                ProtoNode::DecodeOk {
+                    helper: SdkHelper::U128Decode,
+                    ..
+                }
+            )
+        })
+    });
+    let decoder = if unsigned {
+        SdkHelper::U128Decode
+    } else {
+        SdkHelper::I128Decode
+    };
     for p in paths {
         if p.param_mem
             .iter()
@@ -26569,7 +26682,15 @@ fn classify_defaulting_i128_getter(paths: &[ProtoPath]) -> Option<ProtoDefaultin
         {
             return None;
         }
-        let mut eff = p.effects.iter();
+        let mut eff = p.effects.iter().peekable();
+        let mut first = Vec::new();
+        while let Some(ProtoEffect::InstanceTtl(threshold, extend_to)) = eff.peek() {
+            first.push((*threshold, *extend_to));
+            eff.next();
+        }
+        if bumps.replace(first.clone()).is_some_and(|b| b != first) {
+            return None;
+        }
         let Some(ProtoEffect::Has(h)) = eff.next() else {
             return None;
         };
@@ -26610,7 +26731,7 @@ fn classify_defaulting_i128_getter(paths: &[ProtoPath]) -> Option<ProtoDefaultin
         // The decode is the SDK's `i128` one, of this path's get.
         let decodes = |d: u32, g: u32| {
             matches!(p.nodes.get(d as usize),
-                Some(ProtoNode::DecodeOk { helper: SdkHelper::I128Decode, v }) if *v == g)
+                Some(ProtoNode::DecodeOk { helper, v }) if *helper == decoder && *v == g)
         };
         let cell = |off: u32| p.param_mem.get(&(0, off));
         let limb_of = |off: u32, g: u32, hi: bool| match cell(off) {
@@ -26667,6 +26788,8 @@ fn classify_defaulting_i128_getter(paths: &[ProtoPath]) -> Option<ProtoDefaultin
         key,
         storage_type,
         ttl,
+        unsigned,
+        instance_ttl_bumps: bumps?,
     })
 }
 
@@ -28203,7 +28326,7 @@ impl DkEval<'_> {
                     Some(())
                 })())
             }
-            SdkHelper::U64Decode | SdkHelper::I128Decode => {
+            SdkHelper::U64Decode | SdkHelper::I128Decode | SdkHelper::U128Decode => {
                 let (DkVal::StackPtr(out), DkVal::Sym(v)) = (&stack[n - 2], &stack[n - 1]) else {
                     return None;
                 };
@@ -28221,10 +28344,11 @@ impl DkEval<'_> {
                             let x = self.proto_node(ProtoNode::U64Of(v))?;
                             self.store(out.checked_add(8)?, x, 8);
                         } else {
+                            let at = if kind == SdkHelper::U128Decode { 16 } else { 8 };
                             let lo = self.proto_node(ProtoNode::I128Lo(v))?;
                             let hi = self.proto_node(ProtoNode::I128Hi(v))?;
-                            self.store(out.checked_add(8)?, lo, 8);
-                            self.store(out.checked_add(16)?, hi, 8);
+                            self.store(out.checked_add(at)?, lo, 8);
+                            self.store(out.checked_add(at + 8)?, hi, 8);
                         }
                     } else {
                         self.store(out, DkVal::I64(1), 8);
@@ -28497,7 +28621,15 @@ impl DkEval<'_> {
                         });
                     }
                 }
-                None
+                let written = self
+                    .mem
+                    .iter()
+                    .any(|(b, (_, w))| *b < a + width as i32 && a < b + *w as i32);
+                if written || width != 8 || !PROTO_UNWRITTEN.with(|c| c.get()) {
+                    return None;
+                }
+                self.proto.as_ref()?;
+                self.proto_node(ProtoNode::Unwritten(a))
             }
             // Static data reads (e.g. variant-name tables); never shadow-stack.
             DkVal::I32(a) if *a > 1024 => {

@@ -6795,6 +6795,82 @@ fn aqua_admin_functions_check_the_stored_role() {
     );
 }
 
+/// aqua-rewards asks one helper about every role, and the helper keeps the
+/// emergency pause admins in a list (issue #66). The admin's functions check
+/// the admin, not that list; `kill_claim` lets in either pause role or the
+/// admin; and an unkill does not let in the emergency pause admins.
+#[test]
+fn aqua_rewards_functions_check_their_own_roles() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm"
+    ))
+    .expect("aqua-rewards should decompile");
+    let admin = "if !(stored_admin.is_some() && admin == stored_admin.unwrap()) \
+                 { panic_with_error!(&env, AccessControlError::Unauthorized); }";
+    let pause = "if !(pause_admin.is_some() && admin == pause_admin.unwrap()) {";
+    let list = "em_pause_admins.first_index_of(admin.clone()).is_none()";
+    let body = |sig: &str| squashed(body_after(&src, sig));
+    let plane = body("pub fn set_pools_plane(");
+    assert!(
+        plane.contains(admin) && !plane.contains("EmPause"),
+        "{plane}"
+    );
+    let unkill = body("pub fn unkill_claim(");
+    assert!(unkill.contains(pause) && unkill.contains(admin), "{unkill}");
+    assert!(!unkill.contains("EmPause"), "{unkill}");
+    let kill = body("pub fn kill_claim(");
+    let at = |needle: &str| {
+        kill.find(needle)
+            .unwrap_or_else(|| panic!("{needle}\n{kill}"))
+    };
+    assert!(at(pause) < at(list) && at(list) < at(admin), "{kill}");
+}
+
+/// `gauge_remove` publishes the gauge it removed: read before the removal
+/// (issue #66). Upgrade deadlines are the time now plus the delay, and the
+/// `u128` counters read `0` where nothing is stored.
+#[test]
+fn aqua_values_are_read_as_the_contract_reads_them() {
+    let rewards = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm"
+    ))
+    .expect("aqua-rewards should decompile");
+    let body = squashed(body_after(&rewards, "pub fn gauge_remove("));
+    let copy = body.find("let reward_gauges_map_before = reward_gauges_map.clone();");
+    let removed = body.find("reward_gauges_map.remove(");
+    assert!(copy.is_some() && copy < removed, "{body}");
+    assert!(
+        body.contains("reward_gauges_map_before.get_unchecked("),
+        "{body}"
+    );
+    let amm = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/aqua-amm-CBQDHNBF.wasm"
+    ))
+    .expect("aqua-amm should decompile");
+    let body = squashed(body_after(&amm, "pub fn commit_upgrade("));
+    assert!(
+        body.contains("&(env.ledger().timestamp() + 259200)"),
+        "{body}"
+    );
+    for (src, sig, key) in [
+        (&amm, "pub fn get_tokens_sets_count(", "TokensSetCounter"),
+        (
+            &rewards,
+            "pub fn get_total_excluded_shares(",
+            "ExcludedShares",
+        ),
+    ] {
+        let body = squashed(body_after(src, sig));
+        assert!(!body.contains("todo!("), "{body}");
+        assert!(
+            body.contains(&format!(
+                ".get::<_, u128>(&vec![&env, Symbol::new(&env, \"{key}\")]) .unwrap_or(0)"
+            )),
+            "{body}"
+        );
+    }
+}
+
 /// The pool lookup returns from inside its own `if`: that return ends the
 /// lookup, not the function it is inlined into (issue #66). `get_pool` gives
 /// the pool's address; `claim` goes on to call it.

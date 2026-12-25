@@ -2727,6 +2727,272 @@ pub fn return_after_the_guard(seq: &mut Vec<StructuredBlock>) -> bool {
     true
 }
 
+/// A helper that is one block with several ways out,
+///
+/// ```text
+/// block  A  c1  br_if 0  B  c2  br_if 0  C  end
+/// ```
+///
+/// is `A  if !c1 { B  if !c2 { C } }`. The walk reads the first `br_if` so and
+/// passes over the others, so `C` ran whatever `c2` was (issue #66: aqua's
+/// `kill_claim` lets in the pause admin, the emergency pause admins and the
+/// admin, and lost the second). Only for a block that is the helper's whole
+/// body, each way out after the first behind a call of its own: an argument
+/// check has none.
+pub fn nest_block_exits(seq: &mut [StructuredBlock]) -> bool {
+    use StructuredBlock as SB;
+    fn nest(body: &[SB]) -> Option<Vec<SB>> {
+        let Some(at) = body
+            .iter()
+            .position(|b| matches!(b, SB::Instruction(WasmInstr::BrIf(0))))
+        else {
+            return Some(body.to_vec());
+        };
+        let mut out = body[..at].to_vec();
+        out.push(SB::Instruction(WasmInstr::I32Eqz));
+        out.push(SB::IfElse {
+            block_type: BlockType::Empty,
+            then_body: shift_free_branches(&nest(&body[at + 1..])?, 0)?,
+            else_body: Vec::new(),
+        });
+        Some(out)
+    }
+    let [
+        SB::Block {
+            block_type: BlockType::Empty,
+            body,
+        },
+    ] = seq
+    else {
+        return false;
+    };
+    let mut segments = body.split(|b| matches!(b, SB::Instruction(WasmInstr::BrIf(0))));
+    segments.next();
+    let calls = |part: &[SB]| {
+        part.iter()
+            .any(|b| matches!(b, SB::Instruction(WasmInstr::Call(_))))
+    };
+    let segments: Vec<&[SB]> = segments.collect();
+    if segments.len() < 2 || !segments.iter().all(|s| calls(s)) {
+        return false;
+    }
+    let Some(nested) = nest(body) else {
+        return false;
+    };
+    cov_mark::hit!(block_exits_nested);
+    *body = nested;
+    true
+}
+
+/// Specialize a helper to the constants it is called with (`constants`, by
+/// parameter): an `if` on one of them is the arm it takes (issue #66: aqua's
+/// `has_role(addr, role)` reads the emergency pause admins' list for role 5
+/// and the role's one address for any other, and the walk ran both, taking
+/// the list for the admin). A parameter the helper writes is not known.
+/// Returns how many `if`s it resolved.
+///
+/// Code after an arm that leaves is dead and goes. A block left with one
+/// constant way out becomes the value `if` it is ([`value_exit_as_if`]).
+pub fn specialize_constant_params(
+    seq: &mut Vec<StructuredBlock>,
+    constants: &std::collections::HashMap<u32, i32>,
+    call_arity: &dyn Fn(u32) -> Option<(u32, u32)>,
+) -> usize {
+    let mut written = std::collections::HashSet::new();
+    written_locals(seq, &mut written);
+    let constants: std::collections::HashMap<u32, i32> = constants
+        .iter()
+        .filter(|(l, _)| !written.contains(l))
+        .map(|(l, v)| (*l, *v))
+        .collect();
+    if constants.is_empty() {
+        return 0;
+    }
+    specialize_in(seq, &constants, call_arity)
+}
+
+fn specialize_in(
+    seq: &mut Vec<StructuredBlock>,
+    constants: &std::collections::HashMap<u32, i32>,
+    call_arity: &dyn Fn(u32) -> Option<(u32, u32)>,
+) -> usize {
+    use StructuredBlock as SB;
+    let mut n = 0;
+    let mut i = 0;
+    while i < seq.len() {
+        if let SB::IfElse {
+            block_type,
+            then_body,
+            else_body,
+        } = &seq[i]
+            && let Some((start, taken)) = constant_condition(&seq[..i], constants)
+        {
+            let arm = if taken { then_body } else { else_body };
+            let flat = unshift_branches(arm, 0).unwrap_or_else(|| {
+                vec![SB::Block {
+                    block_type: block_type.clone(),
+                    body: arm.clone(),
+                }]
+            });
+            let leaves = matches!(
+                flat.last(),
+                Some(SB::Instruction(
+                    WasmInstr::Br(_) | WasmInstr::Return | WasmInstr::Unreachable
+                ))
+            );
+            cov_mark::hit!(constant_param_if_resolved);
+            n += 1;
+            let after = start + flat.len();
+            seq.splice(start..=i, flat);
+            if leaves {
+                seq.truncate(after);
+            }
+            i = start;
+            continue;
+        }
+        let mut as_if = None;
+        match &mut seq[i] {
+            SB::Block { block_type, body } => {
+                let k = specialize_in(body, constants, call_arity);
+                n += k;
+                if k > 0 {
+                    // A block nothing branches to any more is its body.
+                    as_if = unshift_branches(body, 0).or_else(|| {
+                        matches!(block_type, BlockType::Value(_))
+                            .then(|| value_exit_as_if(block_type, body, call_arity))
+                            .flatten()
+                    });
+                }
+            }
+            SB::Loop { body, .. } => n += specialize_in(body, constants, call_arity),
+            SB::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                n += specialize_in(then_body, constants, call_arity);
+                n += specialize_in(else_body, constants, call_arity);
+            }
+            _ => {}
+        }
+        if let Some(flat) = as_if {
+            let k = flat.len();
+            seq.splice(i..=i, flat);
+            i += k;
+        } else {
+            i += 1;
+        }
+    }
+    n
+}
+
+/// The instructions ending `before` that push one constant, the condition of
+/// the `if` after them: where they start, and whether it holds.
+fn constant_condition(
+    before: &[StructuredBlock],
+    constants: &std::collections::HashMap<u32, i32>,
+) -> Option<(usize, bool)> {
+    const LONGEST: usize = 8;
+    (1..=before.len().min(LONGEST)).find_map(|k| {
+        let start = before.len() - k;
+        let mut stack: Vec<i32> = Vec::new();
+        let mut read = false;
+        for b in &before[start..] {
+            let StructuredBlock::Instruction(w) = b else {
+                return None;
+            };
+            match w {
+                WasmInstr::I32Const(v) => stack.push(*v),
+                WasmInstr::LocalGet(l) => {
+                    stack.push(*constants.get(l)?);
+                    read = true;
+                }
+                WasmInstr::I32Eqz => {
+                    let v = stack.pop()?;
+                    stack.push((v == 0) as i32);
+                }
+                w => {
+                    let b = stack.pop()?;
+                    let a = stack.pop()?;
+                    stack.push(match w {
+                        WasmInstr::I32And => a & b,
+                        WasmInstr::I32Eq => (a == b) as i32,
+                        WasmInstr::I32Ne => (a != b) as i32,
+                        WasmInstr::I32LtU => ((a as u32) < b as u32) as i32,
+                        WasmInstr::I32GtU => (a as u32 > b as u32) as i32,
+                        WasmInstr::I32LeU => (a as u32 <= b as u32) as i32,
+                        WasmInstr::I32GeU => (a as u32 >= b as u32) as i32,
+                        _ => return None,
+                    });
+                }
+            }
+        }
+        match stack.as_slice() {
+            [v] if read => Some((start, *v != 0)),
+            _ => None,
+        }
+    })
+}
+
+/// A value block with one early way out, carrying a constant:
+///
+/// ```text
+/// block (result t)  P  t.const v  C  br_if 0  drop  X  [br 0]  end
+/// ```
+///
+/// is `P  C  if (result t) { t.const v } else { X }`. `P`, `C` and `X` are
+/// straight-line, and leave nothing, the condition and the value on the
+/// stack.
+fn value_exit_as_if(
+    block_type: &BlockType,
+    body: &[StructuredBlock],
+    call_arity: &dyn Fn(u32) -> Option<(u32, u32)>,
+) -> Option<Vec<StructuredBlock>> {
+    use StructuredBlock as SB;
+    let body = match body {
+        [rest @ .., SB::Instruction(WasmInstr::Br(0))] => rest,
+        body => body,
+    };
+    // Operands `part` leaves, never reaching below where it starts.
+    let height = |part: &[SB]| -> Option<u32> {
+        part.iter().try_fold(0u32, |h, b| match b {
+            SB::Instruction(WasmInstr::BrIf(_)) => None,
+            SB::Instruction(w) => {
+                let (pop, push) = stack_effect(w, call_arity)?;
+                Some(h.checked_sub(pop)? + push)
+            }
+            _ => None,
+        })
+    };
+    let exit = body
+        .iter()
+        .position(|b| matches!(b, SB::Instruction(WasmInstr::BrIf(0))))?;
+    let (before, after) = (&body[..exit], &body[exit + 1..]);
+    let [SB::Instruction(WasmInstr::Drop), value @ ..] = after else {
+        return None;
+    };
+    if height(value) != Some(1) {
+        return None;
+    }
+    let at = before.iter().enumerate().find_map(|(k, b)| {
+        (matches!(
+            b,
+            SB::Instruction(WasmInstr::I32Const(_) | WasmInstr::I64Const(_))
+        ) && height(&before[..k]) == Some(0)
+            && height(&before[k + 1..]) == Some(1))
+        .then_some(k)
+    })?;
+    cov_mark::hit!(value_exit_became_an_if);
+    let mut out = before[..at].to_vec();
+    out.extend_from_slice(&before[at + 1..]);
+    out.push(SB::IfElse {
+        block_type: block_type.clone(),
+        then_body: vec![before[at].clone()],
+        else_body: value.to_vec(),
+    });
+    Some(out)
+}
+
 /// `seq` holds a `return`, at any depth.
 fn holds_return(seq: &[StructuredBlock]) -> bool {
     seq.iter().any(|b| match b {
@@ -4409,5 +4675,124 @@ mod tests {
             unroll_flag_loops(&mut code([fill(4), again, fill(4), vec![End]].concat()), 3),
             2
         );
+    }
+
+    fn arity(f: u32) -> Option<(u32, u32)> {
+        // 1: `(out, role)`; 2: `(a, b) -> eq`; 3: `() -> list`.
+        [None, Some((2, 0)), Some((2, 1)), Some((0, 1))]
+            .get(f as usize)
+            .copied()
+            .flatten()
+    }
+
+    /// aqua's `has_role(addr, role)`: role 5 is a list, any other one address.
+    fn has_role() -> Vec<StructuredBlock> {
+        let bt = |v| BlockType::Value(v);
+        code(vec![
+            Block {
+                block_type: bt(crate::wasm::ir::WasmType::I32),
+            },
+            LocalGet(1),
+            I32Const(255),
+            I32And,
+            I32Const(5),
+            I32Ne,
+            If {
+                block_type: BlockType::Empty,
+            },
+            LocalGet(2),
+            LocalGet(1),
+            Call(1),
+            I32Const(0),
+            LocalGet(2),
+            I32Load(0),
+            I32Eqz,
+            BrIf(1),
+            Drop,
+            LocalGet(0),
+            LocalGet(2),
+            Call(2),
+            Br(1),
+            End,
+            Call(3),
+            End,
+            End,
+        ])
+    }
+
+    /// Called with a constant role the helper is the arm it takes, and that
+    /// arm's early way out an `if`.
+    #[test]
+    fn a_helper_is_the_arm_its_constant_takes() {
+        let i = StructuredBlock::Instruction;
+        let with = |role: i32| {
+            let mut seq = has_role();
+            let n = specialize_constant_params(&mut seq, &[(1, role)].into(), &arity);
+            (n, format!("{seq:?}"))
+        };
+        {
+            cov_mark::check!(value_exit_became_an_if);
+            let want = vec![
+                i(LocalGet(2)),
+                i(LocalGet(1)),
+                i(Call(1)),
+                i(LocalGet(2)),
+                i(I32Load(0)),
+                i(I32Eqz),
+                StructuredBlock::IfElse {
+                    block_type: BlockType::Value(crate::wasm::ir::WasmType::I32),
+                    then_body: vec![i(I32Const(0))],
+                    else_body: vec![i(LocalGet(0)), i(LocalGet(2)), i(Call(2))],
+                },
+            ];
+            assert_eq!(with(0), (1, format!("{want:?}")));
+        }
+        assert_eq!(with(5), (1, format!("{:?}", vec![i(Call(3))])));
+        // A parameter the helper writes is not the constant it was given.
+        let mut seq = has_role();
+        seq.push(i(LocalSet(1)));
+        let before = format!("{seq:?}");
+        assert_eq!(
+            specialize_constant_params(&mut seq, &[(1, 5)].into(), &arity),
+            0
+        );
+        assert_eq!(before, format!("{seq:?}"));
+    }
+
+    /// Three roles, any of which will do: each way out keeps the checks after
+    /// it from running.
+    #[test]
+    fn every_way_out_of_a_helpers_block_counts() {
+        let check = |call| vec![LocalGet(0), Call(call), BrIf(0)];
+        let body = |last: Vec<WasmInstr>| {
+            code([vec![blk()], check(1), check(2), last, vec![End, End]].concat())
+        };
+        let mut seq = body(vec![I64Const(7), Call(9), Unreachable]);
+        cov_mark::check!(block_exits_nested);
+        assert!(nest_block_exits(&mut seq));
+        let i = StructuredBlock::Instruction;
+        let unless = |then_body| StructuredBlock::IfElse {
+            block_type: BlockType::Empty,
+            then_body,
+            else_body: vec![],
+        };
+        let want = vec![StructuredBlock::Block {
+            block_type: BlockType::Empty,
+            body: vec![
+                i(LocalGet(0)),
+                i(Call(1)),
+                i(I32Eqz),
+                unless(vec![
+                    i(LocalGet(0)),
+                    i(Call(2)),
+                    i(I32Eqz),
+                    unless(vec![i(I64Const(7)), i(Call(9)), i(Unreachable)]),
+                ]),
+            ],
+        }];
+        assert_eq!(format!("{seq:?}"), format!("{want:?}"));
+        // One way out is read as it stands.
+        let mut one = code([vec![blk()], check(1), vec![Call(9), End, End]].concat());
+        assert!(!nest_block_exits(&mut one));
     }
 }
