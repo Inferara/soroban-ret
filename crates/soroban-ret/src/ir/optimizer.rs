@@ -181,6 +181,10 @@ fn optimize_stmts_to_fixpoint_in(
 }
 
 fn optimize_stmts_inner(stmts: Vec<SorobanStmt>, preserve_orphans: bool) -> Vec<SorobanStmt> {
+    // First: a pass that inlines or drops a `let`, or merges a statement into
+    // the next, makes a second call look like a repeat, or a repeat like a
+    // second call.
+    let stmts = bind_collection_calls(stmts);
     let stmts = hoist_post_break_code(stmts);
     log::trace!(
         "Optimizer pass: hoist_post_break_code ({} stmts)",
@@ -272,8 +276,6 @@ fn optimize_stmts_inner(stmts: Vec<SorobanStmt>, preserve_orphans: bool) -> Vec<
         "Optimizer pass: remove_standalone_collection_new ({} stmts)",
         stmts.len()
     );
-    // Before the repeats of a call and a second call look alike.
-    let stmts = bind_collection_calls(stmts);
     let stmts = remove_duplicate_exprs(stmts);
     log::trace!(
         "Optimizer pass: remove_duplicate_exprs ({} stmts)",
@@ -4095,9 +4097,9 @@ fn stmt_invoke(stmt: &SorobanStmt) -> Option<&SorobanExpr> {
 /// statement (`Expr(call)`, or the `let` it is bound by), and any other
 /// occurrence is a repeat of the last one. So is a `let` right after the
 /// check that has no check of its own: the checked value put in a local.
-/// [`remove_duplicate_exprs`] then
-/// merges such a statement into the use after it, and a second call can no
-/// longer be told from a repeat.
+/// [`remove_redundant_lets`] and [`remove_duplicate_exprs`] then merge such a
+/// statement into the use after it, and a second call can no longer be told
+/// from a repeat.
 fn bind_collection_calls(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
     let mut stmts: Vec<SorobanStmt> = stmts
         .into_iter()
@@ -4143,25 +4145,43 @@ fn bind_collection_calls(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
         .collect();
     let checked =
         |s: Option<&SorobanStmt>| matches!(s.and_then(stmt_as_type_tag_husk), Some(75 | 76));
-    let mut i = 0;
-    while i + 1 < stmts.len() {
-        i += 1;
-        let i = i - 1;
+    let mut next = 0;
+    while next + 1 < stmts.len() {
+        let i = next;
+        next += 1;
         if !checked(stmts.get(i + 1)) {
             continue;
         }
-        let SorobanStmt::Expr(call) = &stmts[i] else {
-            continue;
-        };
         if stmt_invoke(&stmts[i]).is_none() {
             continue;
         }
-        let call = call.clone();
+        let call = match &stmts[i] {
+            SorobanStmt::Expr(call) => call.clone(),
+            // Bound by the lift, and a repeat may still be written out.
+            SorobanStmt::Let {
+                name,
+                mutable: false,
+                value,
+            } => {
+                let (name, call) = (name.clone(), value.clone());
+                let n = name.strip_prefix("var_").and_then(|n| n.parse().ok());
+                let rest = stmts.split_off(i + 1);
+                let rebound = rest.iter().flat_map(bound_names).any(|n| n == name);
+                stmts.extend(match n {
+                    Some(n) if !rebound => read_binding(rest, &call, n, &mut false).0,
+                    _ => rest,
+                });
+                continue;
+            }
+            _ => continue,
+        };
         if matches!(stmts.get(i + 2), Some(SorobanStmt::Let { value, .. }) if *value == call)
             && !checked(stmts.get(i + 3))
         {
             cov_mark::hit!(checked_call_bound_by_its_let);
             stmts[i] = stmts.remove(i + 2);
+            // Again, for the repeats after it.
+            next = i;
             continue;
         }
         // A name no other statement here has.
@@ -13021,6 +13041,27 @@ mod tests {
             let out = run(rest);
             assert_eq!(calls(&out), want, "{out:?}");
         }
+        // Bound by the lift, with a repeat still written out.
+        let run_bound = |rest: Vec<SorobanStmt>| {
+            let mut stmts = vec![
+                SorobanStmt::Let {
+                    name: "var_3".into(),
+                    mutable: false,
+                    value: bare_invoke(),
+                },
+                unknown_tag_husk(false, 75, false),
+            ];
+            stmts.extend(rest);
+            recover_invoke_return_types(bind_collection_calls(stmts))
+        };
+        assert_eq!(calls(&run_bound(vec![first(), ret()])), 1);
+        assert_eq!(calls(&run_bound(vec![first(), made(), ret()])), 3);
+        let other = SorobanStmt::Let {
+            name: "var_3".into(),
+            mutable: false,
+            value: SorobanExpr::U32Literal(1),
+        };
+        assert_eq!(calls(&run_bound(vec![other, ret()])), 2);
         // The checked value put in a local, and a second call bound by one.
         let bind = || SorobanStmt::Let {
             name: "var_4".into(),
