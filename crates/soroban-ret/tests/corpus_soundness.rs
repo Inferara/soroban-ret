@@ -1138,7 +1138,10 @@ use std::process::Command;
 /// compile. A stored `Option` is one, a list only pushed to is a `Vec`, a
 /// slot's map compared to a length is a hole, and an arm that lost its value
 /// has one. Only aqua-amm does not compile.
-const ERROR_CEILING: u32 = 16;
+///
+/// 0 (issue #66): aqua-amm compiles, and with it every contract of the
+/// corpus. A contract that stops compiling fails this gate.
+const ERROR_CEILING: u32 = 0;
 
 #[test]
 fn corpus_soundness_within_ceiling() {
@@ -1173,7 +1176,7 @@ fn corpus_soundness_within_ceiling() {
         .expect("could not parse TOTAL_ERRORS from check-corpus-soundness.sh output");
 
     assert!(
-        total <= ERROR_CEILING,
+        total == ERROR_CEILING,
         "corpus hard-error total {total} exceeds the {ERROR_CEILING} ceiling — a change made \
          decompiled output more wrong; investigate before raising the ceiling"
     );

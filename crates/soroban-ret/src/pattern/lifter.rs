@@ -5042,6 +5042,7 @@ impl<'a> LiftContext<'a> {
             ProtoGetterValue::Object(75) => "Vec<Val>",
             ProtoGetterValue::U32 => "u32",
             ProtoGetterValue::U64 => "u64",
+            ProtoGetterValue::BytesN32 => "BytesN<32>",
             ProtoGetterValue::Object(_) => {
                 cov_mark::hit!(proto_fallible_getter_untypable_tag_declined);
                 return None;
@@ -5275,7 +5276,9 @@ impl<'a> LiftContext<'a> {
         if ft.params.as_slice() != [WasmType::I32] || ft.results.as_slice() != [WasmType::I64] {
             return false;
         }
-        if !is_datakey_dispatcher(self.wasm_module, target_idx) {
+        // A tuple's encoder packs the row as it is; a key's picks an arm.
+        let tuple = is_frame_tuple_encoder(self.wasm_module, target_idx);
+        if !tuple && !is_datakey_dispatcher(self.wasm_module, target_idx) {
             return false;
         }
         // A synthetic address for the descriptor row, far above the shadow
@@ -5391,7 +5394,11 @@ impl<'a> LiftContext<'a> {
             sp: DkVal::StackPtr(0),
             steps: 0,
             gap_zero: None,
-            limits: DkLimits::STANDARD,
+            limits: if tuple {
+                DkLimits::PROTO_LOOPS
+            } else {
+                DkLimits::STANDARD
+            },
             proto: None,
             static_reads: Vec::new(),
             unlisted_static: false,
@@ -5406,6 +5413,31 @@ impl<'a> LiftContext<'a> {
             }
             return false;
         };
+        if tuple {
+            // Every element is one the row holds, in the order it is packed.
+            let DkVal::VecVal(items) = &result else {
+                return false;
+            };
+            let slots = self.frame_slots.borrow();
+            let packed: Option<Vec<SorobanExpr>> = items
+                .iter()
+                .map(|v| match v {
+                    DkVal::Arg(i) => payloads
+                        .get(*i)
+                        .map(|p| stack_val_to_expr(p, self.params, self.registry, Some(&slots))),
+                    _ => None,
+                })
+                .collect();
+            drop(slots);
+            let Some(packed) = packed.filter(|p| !p.is_empty()) else {
+                return false;
+            };
+            cov_mark::hit!(frame_tuple_packed);
+            self.stack.push(StackVal::HostCallResult(Shared::new(
+                SorobanExpr::VecConstruct(packed),
+            )));
+            return true;
+        }
         let Some(key) = self.dk_result_to_key_expr(&result, &payloads) else {
             if *DBG_FDK {
                 eprintln!("[FDK] ctor={target_idx} result not a key: {result:?}");
@@ -18655,7 +18687,7 @@ fn lift_function_body_once(
     super::cfg_analysis::classify_safety_net_unreachables(&mut structured, wasm_module);
     // rustc's rotated `[CONST; N]` fill with the code after it in the exit
     // arm (issue #73): straight-line, so no loop model has to carry it.
-    super::restructure::unroll_fill_loops(&mut structured);
+    super::restructure::unroll_fill_loops(&mut structured, num_wasm_params);
     // Layer B (issue #12): rewrite multi-level `br_if` to a `fail_with_error`
     // tail into a nested `if cond { panic_with_error!(…) }` (see
     // `recover_fail_with_error_branches`).
@@ -23680,6 +23712,9 @@ enum SdkHelper {
     /// when `some & 1 == 0`, else `v` as [`SdkHelper::U64EncodeOut`] makes
     /// it (whose `Err` it traps on is never written).
     OptionU64Encode,
+    /// `(out, v)`: `BytesN<32>::try_from_val` — tag 72 and `bytes_len(v) ==
+    /// 32`, else an error; `out = [disc, v]`, the value itself.
+    BytesN32Decode,
 }
 
 /// The SDK's `Result<T, E>` `IntoVal` for a `T` held as one `Val` (a
@@ -23808,6 +23843,12 @@ const SDK_U64_TRY_FROM_VAL_SHAPES: [&str; 3] = [
     include_str!("known_shapes/soroban_sdk_u64_try_from_val_b.txt"),
     include_str!("known_shapes/soroban_sdk_u64_try_from_val_c.txt"),
 ];
+/// `BytesN<32>`'s `TryFromVal` as the corpus's builds compile it: aqua's, and
+/// the blend pool factory's.
+const SDK_BYTES_N32_TRY_FROM_VAL_SHAPES: [&str; 2] = [
+    include_str!("known_shapes/soroban_sdk_bytes_n32_try_from_val.txt"),
+    include_str!("known_shapes/soroban_sdk_bytes_n32_try_from_val_b.txt"),
+];
 const SDK_I128_TRY_FROM_VAL_SHAPE: &str =
     include_str!("known_shapes/soroban_sdk_i128_try_from_val.txt");
 /// The blend pools' and backstop's build of `i128`'s `TryFromVal`: the same
@@ -23902,6 +23943,8 @@ fn sdk_helper_kind(module: &WasmModule, func_idx: u32) -> Option<SdkHelper> {
         || is(SDK_I128_TRY_FROM_VAL_C_SHAPE)
     {
         Some(SdkHelper::I128Decode)
+    } else if SDK_BYTES_N32_TRY_FROM_VAL_SHAPES.iter().any(|k| is(k)) {
+        Some(SdkHelper::BytesN32Decode)
     } else if is(SDK_RESULT_I128_INTO_VAL_SHAPE) {
         Some(SdkHelper::ResultI128Encode)
     } else if is(SDK_LEDGER_TIMESTAMP_SHAPE) {
@@ -26964,11 +27007,16 @@ enum ProtoGetterValue {
     U32,
     /// The `u64` the SDK decodes the `Val` to ([`SdkHelper::U64Decode`]).
     U64,
+    /// The stored `Val` itself, checked to be 32 bytes
+    /// ([`SdkHelper::BytesN32Decode`]).
+    BytesN32,
 }
 
 /// Stands for the SDK's `u64` decode where [`classify_fallible_getter`]
 /// compares the check each path makes; no `Val` tag.
 const U64_DECODE_CHECK: i64 = -1;
+/// The same for the SDK's `BytesN<32>` decode.
+const BYTES_N32_DECODE_CHECK: i64 = -2;
 
 /// A helper call PROVEN to be
 /// `env.storage().<st>().get::<_, T>(&KEY).unwrap_or_else(|| panic_with_error!(env, E))`
@@ -27102,6 +27150,10 @@ fn classify_fallible_getter(paths: &[ProtoPath]) -> Option<ProtoFallibleGetter> 
             }
             data_ttl = ttl;
         }
+        let hash_decode_of = |d: u32, g: u32| {
+            matches!(p.nodes.get(d as usize),
+                Some(ProtoNode::DecodeOk { helper: SdkHelper::BytesN32Decode, v }) if *v == g)
+        };
         let u64_decode_of = |d: u32, g: u32| {
             matches!(p.nodes.get(d as usize),
                 Some(ProtoNode::DecodeOk { helper: SdkHelper::U64Decode, v }) if *v == g)
@@ -27132,6 +27184,38 @@ fn classify_fallible_getter(paths: &[ProtoPath]) -> Option<ProtoFallibleGetter> 
             ([(ProtoPred::Has(ph), false)], Ok(Some(DkVal::I64(d))), None) if ph == h => {
                 if missing
                     .replace((Absent::U64(*d as u64), bumps, key.clone(), *st))
+                    .is_some()
+                {
+                    return None;
+                }
+            }
+            (
+                [(ProtoPred::Has(ph), true), (ProtoPred::DecodeOk(d), false)],
+                Err(ProtoEnd::Trap),
+                Some(g),
+            ) if ph == h && hash_decode_of(*d, g) => {
+                if trap
+                    .replace((bumps, key.clone(), *st, BYTES_N32_DECODE_CHECK))
+                    .is_some()
+                {
+                    return None;
+                }
+            }
+            (
+                [(ProtoPred::Has(ph), true), (ProtoPred::DecodeOk(d), true)],
+                Ok(Some(DkVal::Sym(r))),
+                Some(g),
+            ) if ph == h && hash_decode_of(*d, g) && !authed && *r == g => {
+                let value = ProtoGetterValue::BytesN32;
+                if success
+                    .replace((
+                        bumps,
+                        key.clone(),
+                        *st,
+                        BYTES_N32_DECODE_CHECK,
+                        value,
+                        false,
+                    ))
                     .is_some()
                 {
                     return None;
@@ -27324,6 +27408,34 @@ fn encode_symbol_small(name: &str) -> Option<i64> {
         body = (body << 6) | code;
     }
     Some(((body << 8) | TAG_SYMBOL_SMALL) as i64)
+}
+
+/// The SDK's `IntoVal` of a tuple held in the caller's frame: `(row: i32) ->
+/// Val` that copies the row's words and makes a vector of them, building
+/// nothing else (issue #66: the topics `(symbol, tokens, user)` of aqua's
+/// events). A gate only: the vector comes from running it.
+fn is_frame_tuple_encoder(module: &WasmModule, func_idx: u32) -> bool {
+    use crate::wasm::ir::WasmInstr as W;
+    if module.imports.get_by_index(func_idx).is_some() {
+        return false;
+    }
+    module.get_function(func_idx).is_some_and(|f| {
+        f.body.len() <= 120
+            && f.body.iter().any(|i| matches!(i, W::Loop { .. }))
+            && !f.body.iter().any(|i| {
+                matches!(
+                    i,
+                    W::BrTable { .. } | W::CallIndirect(_) | W::I32Load8U(_) | W::I64Load8U(_)
+                )
+            })
+    }) && function_calls_host_in_chain(
+        module,
+        func_idx,
+        HostModule::Vec,
+        "vec_new_from_linear_memory",
+        2,
+    ) && is_pure_key_ctor(module, func_idx)
+        && !func_reaches_symbol_encoder(module, func_idx, 0)
 }
 
 /// Cheap shape gate for `try_fold_datakey_dispatcher`: an internal function
@@ -27803,6 +27915,29 @@ impl DkEval<'_> {
                 let node = ProtoNode::U128Val { hi: *hi, lo: *lo };
                 stack.truncate(n - 2);
                 Some(self.proto_node(node).map(|v| stack.push(v)))
+            }
+            SdkHelper::BytesN32Decode => {
+                let (DkVal::StackPtr(out), DkVal::Sym(v)) = (&stack[n - 2], &stack[n - 1]) else {
+                    return None;
+                };
+                let (out, v) = (*out, *v);
+                stack.truncate(n - 2);
+                Some((|| {
+                    let DkVal::Sym(ok) =
+                        self.proto_node(ProtoNode::DecodeOk { helper: kind, v })?
+                    else {
+                        return None;
+                    };
+                    // The value word of a failed decode is left alone: a
+                    // read of it is out of model.
+                    if self.proto_decide(ok)? {
+                        self.store(out, DkVal::I64(0), 8);
+                        self.store(out.checked_add(8)?, DkVal::Sym(v), 8);
+                    } else {
+                        self.store(out, DkVal::I64(1), 8);
+                    }
+                    Some(())
+                })())
             }
             SdkHelper::U64Decode | SdkHelper::I128Decode => {
                 let (DkVal::StackPtr(out), DkVal::Sym(v)) = (&stack[n - 2], &stack[n - 1]) else {
@@ -55877,6 +56012,22 @@ mod tests {
         .expect("blend-backstop parses");
         assert_eq!(sdk_helper_kind(&blend, 90), Some(SdkHelper::U64Decode));
         assert_eq!(sdk_helper_kind(&blend, 91), Some(SdkHelper::I128Decode));
+        // The 32-byte decoder's two builds.
+        for (wasm, f) in [
+            (
+                &include_bytes!("../../../../benchmark-data/mainnet/aqua-amm-CBQDHNBF.wasm")[..],
+                56,
+            ),
+            (
+                &include_bytes!(
+                    "../../../../benchmark-data/mainnet/blend-pool-factory-CDSYOAVX.wasm"
+                )[..],
+                32,
+            ),
+        ] {
+            let m = WasmModule::parse(wasm).expect("parses");
+            assert_eq!(sdk_helper_kind(&m, f), Some(SdkHelper::BytesN32Decode));
+        }
         assert_eq!(sdk_helper_kind(&m, 52), Some(SdkHelper::I128Decode));
         // xycloans's build carries `i128`'s encoder and decoder.
         let x = WasmModule::parse(include_bytes!(

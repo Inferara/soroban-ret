@@ -5,12 +5,12 @@
     {
       "file": "aqua-amm-CBQDHNBF.wasm",
       "entity": "Aqua AMM",
-      "restoration_pct": 89.4,
+      "restoration_pct": 89.0,
       "spec_functions": 75,
       "fn_clean": 11,
       "fn_partial": 63,
       "fn_logic_lost": 1,
-      "artifacts_total": 660,
+      "artifacts_total": 758,
       "wasm_size": 44514,
       "error": null
     },
@@ -53,12 +53,12 @@
     {
       "file": "blend-backstop-CAQQR5SW.wasm",
       "entity": "Blend Backstop",
-      "restoration_pct": 87.9,
+      "restoration_pct": 88.2,
       "spec_functions": 17,
       "fn_clean": 3,
       "fn_partial": 13,
       "fn_logic_lost": 1,
-      "artifacts_total": 246,
+      "artifacts_total": 241,
       "wasm_size": 30772,
       "error": null
     },
@@ -113,12 +113,12 @@
     {
       "file": "comet-blnd-usdc-amm-CAS3FL6T.wasm",
       "entity": "Comet BLND-USDC AMM",
-      "restoration_pct": 88.5,
+      "restoration_pct": 88.7,
       "spec_functions": 30,
       "fn_clean": 9,
       "fn_partial": 21,
       "fn_logic_lost": 0,
-      "artifacts_total": 646,
+      "artifacts_total": 645,
       "wasm_size": 29046,
       "error": null
     },
@@ -233,12 +233,12 @@
     {
       "file": "soroswap-CA4HEQTL.wasm",
       "entity": "Soroswap",
-      "restoration_pct": 88.8,
+      "restoration_pct": 89.0,
       "spec_functions": 12,
       "fn_clean": 4,
       "fn_partial": 8,
       "fn_logic_lost": 0,
-      "artifacts_total": 39,
+      "artifacts_total": 37,
       "wasm_size": 9894,
       "error": null
     },
