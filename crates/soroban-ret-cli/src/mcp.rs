@@ -207,19 +207,28 @@ impl Server {
         let contract = input::load(Path::new(&args.contract), network, None)?;
         let hash: [u8; 32] = Sha256::digest(&contract.wasm).into();
 
-        let mut cache = self.cache();
-        let entry = match cache.entries.get(&hash) {
-            Some(entry) => entry.clone(),
+        let opened = self.cache().entries.get(&hash).cloned();
+        let entry = match opened {
+            Some(entry) => entry,
             None => {
-                let hex: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
-                let known = cache.known.take_if(|k| k.hash == hex);
-                let entry = start(contract.wasm, known)?;
-                cache.entries.insert(hash, entry.clone());
-                entry
+                // Without the lock, so that a slow contract holds up no other.
+                let wat = Arc::new(WatDoc::new(&contract.wasm)?);
+                let mut cache = self.cache();
+                match cache.entries.get(&hash) {
+                    // Another call has opened it meanwhile.
+                    Some(entry) => entry.clone(),
+                    None => {
+                        let hex: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+                        let known = cache.known.take_if(|k| k.hash == hex);
+                        let entry = start(contract.wasm, wat, known)?;
+                        cache.entries.insert(hash, entry.clone());
+                        entry
+                    }
+                }
             }
         };
         if let Some(address) = address {
-            cache.addresses.insert(address, entry.clone());
+            self.cache().addresses.insert(address, entry.clone());
         }
         Ok(entry)
     }
@@ -236,8 +245,7 @@ impl Server {
     }
 }
 
-fn start(wasm: Vec<u8>, known: Option<Known>) -> Result<Arc<Entry>, String> {
-    let wat = Arc::new(WatDoc::new(&wasm)?);
+fn start(wasm: Vec<u8>, wat: Arc<WatDoc>, known: Option<Known>) -> Result<Arc<Entry>, String> {
     let is_known = known.is_some();
     let state = match known {
         Some(known) => State::Ready(Arc::new(known.into_decompiled(&wat))),

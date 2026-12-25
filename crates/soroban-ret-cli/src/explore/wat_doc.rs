@@ -10,6 +10,9 @@ use wasmparser::{Operator, Parser, Payload};
 /// Stop following helpers past this many host calls in one export: helpers
 /// that call helpers can otherwise multiply without end.
 const MAX_ANCHORS: usize = 4000;
+/// The same for the calls followed to find them: helpers that call each other
+/// can be walked in endless orders without another host call.
+const MAX_CALLS: usize = 50_000;
 
 /// A host call in the bytecode.
 #[derive(Clone, Debug)]
@@ -119,6 +122,7 @@ impl WatDoc {
                 &bodies,
                 &calls_host,
                 &mut Vec::new(),
+                &mut 0,
                 &mut anchors,
             );
             exports.push(WatExport {
@@ -269,14 +273,20 @@ fn reach(index: u32, bodies: &HashMap<u32, Vec<Step>>, seen: &mut BTreeSet<u32>)
     }
 }
 
-/// Returns false when the function has too many host calls to list.
+/// Returns false when the function has too many host calls to list, or takes
+/// too many calls to walk.
 fn expand(
     index: u32,
     bodies: &HashMap<u32, Vec<Step>>,
     calls_host: &BTreeSet<u32>,
     stack: &mut Vec<u32>,
+    calls: &mut usize,
     out: &mut Vec<WatAnchor>,
 ) -> bool {
+    *calls += 1;
+    if *calls > MAX_CALLS {
+        return false;
+    }
     if stack.contains(&index) || !calls_host.contains(&index) {
         return true;
     }
@@ -288,7 +298,7 @@ fn expand(
                 out.push(anchor.clone());
                 out.len() <= MAX_ANCHORS
             }
-            Step::Call(callee) => expand(*callee, bodies, calls_host, stack, out),
+            Step::Call(callee) => expand(*callee, bodies, calls_host, stack, calls, out),
         };
         if !complete {
             break;
@@ -301,6 +311,29 @@ fn expand(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn helpers_that_all_call_each_other_are_given_up_on() {
+        let host = Step::Host(WatAnchor {
+            anchor: host_anchor("require_auth", None),
+            line: 0,
+        });
+        let mut bodies = HashMap::from([(0, vec![host, Step::Call(1)])]);
+        for helper in 1..=30 {
+            bodies.insert(helper, (0..=30).map(Step::Call).collect());
+        }
+        let calls_host = bodies.keys().copied().collect();
+        let (mut calls, mut found) = (0, Vec::new());
+        let stack = &mut Vec::new();
+        assert!(!expand(
+            0,
+            &bodies,
+            &calls_host,
+            stack,
+            &mut calls,
+            &mut found
+        ));
+    }
 
     #[test]
     fn numbers_that_stand_for_something_are_explained() {
