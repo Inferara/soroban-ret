@@ -2362,6 +2362,11 @@ fn source(named: &str) -> Source {
         (Some(rest), Some(home)) => home.join(rest).display().to_string(),
         _ => input.to_string(),
     };
+    // A link can name the network, which the one typed after it overrides.
+    let linked = || {
+        let (_, network) = crate::input::linked(named)?;
+        Some(network?.name().to_string())
+    };
     match network {
         Some((input, network)) => Source {
             input: home(input),
@@ -2369,7 +2374,7 @@ fn source(named: &str) -> Source {
         },
         None => Source {
             input: home(named),
-            network: None,
+            network: linked(),
         },
     }
 }
@@ -3230,6 +3235,12 @@ mod tests {
         assert_eq!(source("my contract.wasm").input, "my contract.wasm");
         assert_eq!(source("C1 public").network.as_deref(), Some("mainnet"));
         assert_eq!(source("testnet").network, None);
+        // A link's network holds against the one the explorer was started with.
+        let link = "https://stellar.expert/explorer/public/contract/\
+                    CCQXWMZVM3KRTXTUPTN53YHL272QGKF32L7XEDNZ2S6OSUFK3NFBGG5M";
+        assert_eq!(source(link).network.as_deref(), Some("mainnet"));
+        let typed = source(&format!("{link} testnet"));
+        assert_eq!(typed.network.as_deref(), Some("testnet"));
 
         // From the list, Enter opens the one chosen.
         let listed = Source {

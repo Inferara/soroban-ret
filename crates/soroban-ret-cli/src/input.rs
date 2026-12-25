@@ -93,12 +93,17 @@ impl InputArgs {
 
     pub fn load(&self) -> Result<Contract, String> {
         let (input, network) = self.named()?;
-        load(&input, network, self.rpc_url.as_deref())
+        load(&input, network, self.rpc_url.as_deref(), &to_stderr)
     }
 
     /// Like `load`, but a contract that was downloaded before opens at once.
     /// `Contract::unchecked` then says what is left to check.
     pub fn open(&self) -> Result<Contract, String> {
+        self.open_saying(&to_stderr)
+    }
+
+    /// Like `open`, for a caller that has the terminal to itself.
+    pub fn open_saying(&self, say: Say) -> Result<Contract, String> {
         let (input, network) = self.named()?;
         // Without a network, the one it was found on before.
         let networks = match network {
@@ -118,8 +123,16 @@ impl InputArgs {
                 }
             }
         }
-        load(&input, network, self.rpc_url.as_deref())
+        load(&input, network, self.rpc_url.as_deref(), say)
     }
+}
+
+/// Takes what is said while a contract is looked for. The flag is set for
+/// what still matters once it is found.
+pub type Say<'a> = &'a dyn Fn(&str, bool);
+
+pub fn to_stderr(line: &str, _matters: bool) {
+    eprintln!("{line}");
 }
 
 /// Where an address is looked for when no network is named, in this order.
@@ -130,7 +143,7 @@ const NO_CONTRACT: &str =
 
 /// The contract address in a link to a block explorer, and the network if the
 /// link names one, as `https://stellar.expert/explorer/public/contract/C...`.
-fn linked(input: &str) -> Option<(&str, Option<Network>)> {
+pub fn linked(input: &str) -> Option<(&str, Option<Network>)> {
     let (_, rest) = input.split_once("://")?;
     let is_address = |part: &&str| {
         part.len() == 56 && matches!(part.parse::<ScAddress>(), Ok(ScAddress::Contract(_)))
@@ -164,6 +177,7 @@ pub fn load(
     input: &Path,
     network: Option<Network>,
     rpc_url: Option<&str>,
+    say: Say,
 ) -> Result<Contract, String> {
     if let Some(address) = address(input) {
         let places = match (rpc_url, network) {
@@ -182,26 +196,23 @@ pub fn load(
             let ask = |key: &LedgerKey, missing: &str| ledger_entry(&deployed.url, key, missing);
             let known = (cache.as_ref().zip(deployed.network))
                 .and_then(|(cache, network)| cache.last(network, &deployed.address));
-            eprintln!(
-                "{} {} {} {}...",
-                if known.is_some() {
-                    "Checking"
-                } else {
-                    "Downloading"
-                },
-                input.display(),
-                if known.is_some() { "on" } else { "from" },
-                deployed.network_name
-            );
+            let (doing, place) = match known {
+                Some(_) => ("Checking", "on"),
+                None => ("Downloading", "from"),
+            };
+            let (named, network) = (input.display(), &deployed.network_name);
+            say(&format!("{doing} {named} {place} {network}..."), false);
             let wasm = match (deployed.download(cache.as_ref(), &ask), known) {
                 (Ok((_, wasm)), _) => wasm,
                 (Err(Failure::Unreachable(e)), Some((_, wasm))) => {
-                    eprintln!("Using the copy saved before, which may be out of date: {e}");
+                    let line =
+                        format!("Using the copy saved before, which may be out of date: {e}");
+                    say(&line, true);
                     wasm
                 }
                 // It may be on the next network.
                 (Err(Failure::Answer(e)), _) if e == NO_CONTRACT && n < last => {
-                    eprintln!("It is not on {}.", deployed.network_name);
+                    say(&format!("It is not on {}.", deployed.network_name), false);
                     continue;
                 }
                 (Err(Failure::Answer(e)), _) if e == NO_CONTRACT && last > 0 => {

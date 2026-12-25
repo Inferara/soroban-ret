@@ -180,7 +180,7 @@ fn main() {
     // the client's log.
     let done = match &cli.command {
         Some(Command::Tui { input, .. }) if input.is_given() => {
-            let another = |source| input.with(source).open();
+            let another = |source, say: input::Say| input.with(source).open_saying(say);
             Some(
                 input
                     .open()
@@ -190,7 +190,11 @@ fn main() {
         Some(Command::Tui { input, .. }) => Some(
             rex::pick()
                 .and_then(|source| input.with(source).open())
-                .and_then(|contract| explore::run(contract, |source| input.with(source).open())),
+                .and_then(|contract| {
+                    explore::run(contract, |source, say: input::Say| {
+                        input.with(source).open_saying(say)
+                    })
+                }),
         ),
         Some(Command::PortalKey) => Some(config::save_portal_key()),
         Some(Command::RexSetup) => Some(rex::set_up()),

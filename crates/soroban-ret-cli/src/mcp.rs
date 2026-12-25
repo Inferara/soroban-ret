@@ -205,7 +205,7 @@ impl Server {
             NetworkArg::Mainnet => Network::Mainnet,
             NetworkArg::Testnet => Network::Testnet,
         });
-        let contract = input::load(Path::new(&args.contract), network, None)?;
+        let contract = input::load(Path::new(&args.contract), network, None, &input::to_stderr)?;
         let hash: [u8; 32] = Sha256::digest(&contract.wasm).into();
 
         let opened = self.cache().entries.get(&hash).cloned();

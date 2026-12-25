@@ -19,7 +19,7 @@ mod view;
 pub mod wat_doc;
 
 use crate::config::portal_key;
-use crate::input::{Contract, file_reference};
+use crate::input::{Contract, Say, file_reference};
 use crate::portal::{self, Portal};
 use crate::rex::Source;
 use agent::Agent;
@@ -49,22 +49,29 @@ const KEEP_AFTER: Duration = Duration::from_secs(1);
 const CHAT_NOT_KEPT: &str = "Another window has saved a newer chat about this contract, so the \
                              chat in this one is not kept";
 
-/// A contract with its bytecode read, which is what can fail.
-type Opened = (Contract, Arc<WatDoc>);
+/// A contract with its bytecode read, which is what can fail, and what was
+/// said on the way that the user should still read.
+type Opened = (Contract, Arc<WatDoc>, Option<String>);
 
 /// `open` finds the contract that the user names inside the explorer.
 pub fn run(
     contract: Contract,
-    open: impl Fn(Source) -> Result<Contract, String>,
+    open: impl Fn(Source, Say) -> Result<Contract, String>,
 ) -> Result<(), String> {
     if !stdout().is_terminal() || !std::io::stdin().is_terminal() {
         return Err("the explorer needs an interactive terminal".into());
     }
     let wat = Arc::new(WatDoc::new(&contract.wasm)?);
     let open = |source: Source| -> Result<Opened, String> {
-        let contract = open(source)?;
+        // Nothing may be printed while the explorer has the screen.
+        let note = std::cell::RefCell::new(None);
+        let contract = open(source, &|line, matters| {
+            if matters {
+                *note.borrow_mut() = Some(line.to_string());
+            }
+        })?;
         let wat = Arc::new(WatDoc::new(&contract.wasm)?);
-        Ok((contract, wat))
+        Ok((contract, wat, note.into_inner()))
     };
     let detected = Theme::detect();
     let mut terminal = ratatui::try_init().map_err(|e| e.to_string())?;
@@ -82,7 +89,7 @@ pub fn run(
 
     // One contract after another, until the user quits. What is to be said
     // waits for the screen to be given back.
-    let mut next = Some((contract, wat));
+    let mut next = Some((contract, wat, None));
     let mut said = Said::default();
     let mut result = Ok(());
     while let Some(opened) = next.take() {
@@ -114,12 +121,13 @@ struct Said {
 /// returned.
 fn session(
     terminal: &mut ratatui::DefaultTerminal,
-    (contract, wat): Opened,
+    (contract, wat, note): Opened,
     detected: Theme,
     open: &impl Fn(Source) -> Result<Opened, String>,
     said: &mut Said,
 ) -> Result<Option<Opened>, String> {
     let mut app = App::new(contract.name, contract.rust_file, wat.clone());
+    app.message = note;
     let hash: String = (Sha256::digest(&contract.wasm).iter())
         .map(|byte| format!("{byte:02x}"))
         .collect();
