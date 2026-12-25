@@ -92,10 +92,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     draw_title(frame, app, title);
 
+    let whole = body;
     let (body, chat) = if !app.chat.shown {
         (body, Rect::default())
-    } else if app.chat.large {
-        (Rect::default(), body)
     } else if body.width >= 100 {
         let width = (body.width * 2 / 5).min(90);
         let [body, chat] =
@@ -111,8 +110,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let longest = app.items.iter().map(|i| i.name.chars().count()).max();
     let list_width = (longest.unwrap_or(0) as u16 + 6).clamp(20, 40);
     let code_shown = app.is_shown(Focus::Rust) || app.is_shown(Focus::Wat);
-    // Too narrow for three panes: the list shows only while in use.
+    // Too narrow for three panes: the list shows only while in use. An
+    // enlarged chat covers the code without changing how it is laid out.
     app.list_folded = code_shown && body.width < 100;
+    let (body, chat) = match app.chat.shown && app.chat.large {
+        true => (Rect::default(), whole),
+        false => (body, chat),
+    };
     let (list, code) = if !code_shown {
         (body, Rect::default())
     } else if app.is_shown(Focus::Functions) && (!app.list_folded || app.focus == Focus::Functions)

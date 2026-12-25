@@ -929,7 +929,10 @@ impl App {
     }
 
     fn toggle(&mut self, pane: Focus) {
-        if pane == Focus::Functions && self.is_shown(pane) && !self.is_visible(pane) {
+        // A folded list is only on the screen while it has the focus, so
+        // showing it means going to it.
+        if pane == Focus::Functions && self.list_folded && !self.is_visible(pane) {
+            self.shown[pane as usize] = true;
             self.focus = pane;
             self.message = Some(
                 "The window is too narrow to keep the function list open: it closes when you \
@@ -2718,6 +2721,21 @@ mod tests {
         assert!(app.focus == Focus::Rust && !screen.contains("1 Functions"));
         press(&mut app, &mut terminal, "11");
         assert!(!app.is_shown(Focus::Functions) && app.focus == Focus::Rust);
+        // And once more brings it back at once.
+        let screen = press(&mut app, &mut terminal, "1");
+        assert!(app.focus == Focus::Functions && screen.contains("1 Functions"));
+    }
+
+    #[test]
+    fn tab_from_an_enlarged_chat_finds_the_list_in_a_wide_window() {
+        let (mut app, mut terminal) = explore("test_auth");
+        terminal.backend_mut().resize(220, 30);
+        press(&mut app, &mut terminal, "4");
+        app.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        assert!(app.chat.large);
+        let screen = press(&mut app, &mut terminal, "\t");
+        assert!(!app.chat.focused && app.focus == Focus::Functions);
+        assert!(screen.contains("1 Functions"), "{screen}");
     }
 
     #[test]
