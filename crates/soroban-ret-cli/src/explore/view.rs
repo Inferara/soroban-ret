@@ -5,6 +5,7 @@
 use super::app::Focus;
 use super::theme;
 use crate::rex::Source;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -88,6 +89,41 @@ pub fn write(file: &Path, content: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&new, file)
 }
 
+/// A file that other explorers can change too, and that only one of them can
+/// go on writing.
+pub struct Shared {
+    file: PathBuf,
+    /// What it held when it was last read or written here.
+    seen: Vec<u8>,
+    /// What this explorer has that is not worth saving again.
+    kept: Vec<u8>,
+}
+
+impl Shared {
+    pub fn load<T: Serialize + DeserializeOwned + Default>(file: PathBuf) -> (Self, T) {
+        let seen = std::fs::read(&file).unwrap_or_default();
+        let content: T = serde_json::from_slice(&seen).unwrap_or_default();
+        let kept = serde_json::to_vec(&content).unwrap_or_default();
+        (Shared { file, seen, kept }, content)
+    }
+
+    /// Save what has changed. `Ok(false)` when another explorer has changed
+    /// the file meanwhile: it is then left alone.
+    pub fn save(&mut self, content: &impl Serialize) -> std::io::Result<bool> {
+        let content = serde_json::to_vec(content)?;
+        if content == self.kept {
+            return Ok(true);
+        }
+        if std::fs::read(&self.file).unwrap_or_default() != self.seen {
+            return Ok(false);
+        }
+        write(&self.file, &content)?;
+        self.seen.clone_from(&content);
+        self.kept = content;
+        Ok(true)
+    }
+}
+
 impl View {
     /// The saved view, or the usual one if there is none that can be read.
     pub fn load(file: &Path) -> Self {
@@ -122,6 +158,22 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_explorer_does_not_undo_what_another_saved() {
+        let folder = std::env::temp_dir().join(format!("shared-{}", std::process::id()));
+        let open = || Shared::load::<Vec<u32>>(folder.join("chat.json"));
+        let (mut first, _) = open();
+        let (mut second, _) = open();
+        assert!(second.save(&vec![1]).unwrap());
+        // It has nothing new, so it has nothing to save.
+        assert!(first.save(&Vec::<u32>::new()).unwrap());
+        assert_eq!(open().1, [1]);
+        assert!(!first.save(&vec![2]).unwrap());
+        assert!(second.save(&vec![1, 3]).unwrap());
+        assert_eq!(open().1, [1, 3]);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 
     #[test]
     fn a_view_is_kept_and_a_damaged_one_ignored() {

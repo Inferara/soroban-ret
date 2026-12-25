@@ -44,6 +44,9 @@ use wat_doc::WatDoc;
 /// How soon a change is written down.
 const KEEP_AFTER: Duration = Duration::from_secs(1);
 
+const CHAT_NOT_KEPT: &str = "Another window has saved a newer chat about this contract, so the \
+                             chat in this one is not kept";
+
 pub fn run(contract: Contract) -> Result<(), String> {
     if !stdout().is_terminal() || !std::io::stdin().is_terminal() {
         return Err("the explorer needs an interactive terminal".into());
@@ -60,6 +63,8 @@ pub fn run(contract: Contract) -> Result<(), String> {
     let chat_file = chats.join(format!("{hash}.json"));
     app.hash = hash.clone();
     app.agent_setup.folder = chats;
+    let (mut chat_file, said) = view::Shared::load(chat_file);
+    app.chat.said = said;
     {
         let mut view = View::load(&view_file);
         if let Some(source) = contract.source {
@@ -72,8 +77,6 @@ pub fn run(contract: Contract) -> Result<(), String> {
         if let Some(place) = view.place(&hash) {
             app.resume(place.clone());
         }
-        let said = std::fs::read(&chat_file).unwrap_or_default();
-        app.chat.said = serde_json::from_slice(&said).unwrap_or_default();
     }
     // An agent's tools read the very code that is shown: the network may have
     // newer code, and a local file can be built again.
@@ -86,17 +89,20 @@ pub fn run(contract: Contract) -> Result<(), String> {
     }
     app.reference = file_reference(&copy);
 
-    let keep = |app: &App| {
+    let mut chat_is_kept = true;
+    let mut keep = |app: &mut App| {
         // Read again: another explorer may have saved since.
         let mut view = View::load(&view_file);
         (view.wrap, view.shown, view.chat) = (app.wrap, app.shown, app.chat.shown);
         view.colors = app.colors;
         view.set_place(hash.clone(), app.place());
         let saved = view::save(&view_file, &view);
-        if chat_file.exists() || !app.chat.said.entries.is_empty() {
-            return saved.and(view::save(&chat_file, &app.chat.said));
+        let is_kept = chat_file.save(&app.chat.said)?;
+        if chat_is_kept && !is_kept {
+            app.message = Some(CHAT_NOT_KEPT.into());
         }
-        saved
+        chat_is_kept = is_kept;
+        saved.map(|()| is_kept)
     };
 
     app.detected = Theme::detect();
@@ -125,7 +131,7 @@ pub fn run(contract: Contract) -> Result<(), String> {
     let result = decompile(contract.wasm, wat, move |update| {
         let _ = send.send(update);
     })
-    .and_then(|()| event_loop(&mut terminal, &mut app, &updates, &lookups, &keep));
+    .and_then(|()| event_loop(&mut terminal, &mut app, &updates, &lookups, &mut keep));
 
     let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
     ratatui::restore();
@@ -133,10 +139,12 @@ pub fn run(contract: Contract) -> Result<(), String> {
     if let Some(path) = &app.saved {
         println!("Saved the Rust to {path}");
     }
-    let saved = keep(&app);
+    let saved = keep(&mut app);
     result?;
-    if let Err(error) = saved {
-        eprintln!("Could not save the view in {}: {error}", folder.display());
+    match saved {
+        Ok(true) => {}
+        Ok(false) => eprintln!("{CHAT_NOT_KEPT}"),
+        Err(error) => eprintln!("Could not save the view in {}: {error}", folder.display()),
     }
     Ok(())
 }
@@ -259,7 +267,7 @@ fn event_loop(
     app: &mut App,
     updates: &Receiver<Update>,
     lookups: &Sender<Update>,
-    keep: &impl Fn(&App) -> std::io::Result<()>,
+    keep: &mut impl FnMut(&mut App) -> std::io::Result<bool>,
 ) -> Result<(), String> {
     // Since when there is something to keep. It is not left until the end,
     // because closing the terminal's window ends the explorer at once.
