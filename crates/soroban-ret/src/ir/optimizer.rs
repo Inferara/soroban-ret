@@ -4145,10 +4145,10 @@ fn bind_collection_calls(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
         .collect();
     let checked =
         |s: Option<&SorobanStmt>| matches!(s.and_then(stmt_as_type_tag_husk), Some(75 | 76));
-    let mut i = 0;
-    while i + 1 < stmts.len() {
-        i += 1;
-        let i = i - 1;
+    let mut next = 0;
+    while next + 1 < stmts.len() {
+        let i = next;
+        next += 1;
         if !checked(stmts.get(i + 1)) {
             continue;
         }
@@ -4180,6 +4180,8 @@ fn bind_collection_calls(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
         {
             cov_mark::hit!(checked_call_bound_by_its_let);
             stmts[i] = stmts.remove(i + 2);
+            // Again, for the repeats after it.
+            next = i;
             continue;
         }
         // A name no other statement here has.
