@@ -4118,13 +4118,34 @@ fn type_collection_call(
             _ => false,
         }
     }
+    // Where the lift bound the call itself, its uses read that binding: a
+    // statement whose whole value is the call makes it again.
+    let bound = matches!(rest.first(), Some(SorobanStmt::Let { .. }));
+    let whole = |s: &SorobanStmt| {
+        matches!(s, SorobanStmt::Return(Some(e))
+            | SorobanStmt::Let { value: e, .. }
+            | SorobanStmt::Assign { value: e, .. } if e == call)
+    };
     let mut end = 1;
-    while end < rest.len() && !makes(&rest[end], call) {
+    while end < rest.len() && !makes(&rest[end], call) && !(bound && whole(&rest[end])) {
         let others = c::map_exprs_in_stmts(vec![rest[end].clone()], &|e| {
             substitute(e, call, &SorobanExpr::Void)
         });
+        let calls = c::runs_a_contract_call(&others);
+        // The arguments of a call are evaluated before it; a body may hold a
+        // repeat after one.
+        let simple = matches!(
+            rest[end],
+            SorobanStmt::Expr(_)
+                | SorobanStmt::Let { .. }
+                | SorobanStmt::Assign { .. }
+                | SorobanStmt::Return(_)
+        );
+        if calls && !simple {
+            break;
+        }
         end += 1;
-        if c::runs_a_contract_call(&others) {
+        if calls {
             break;
         }
     }
@@ -12903,10 +12924,38 @@ mod tests {
         let out = recover_invoke_return_types(vec![
             SorobanStmt::Expr(bare_invoke()),
             unknown_tag_husk(false, 75, false),
-            poke,
+            poke.clone(),
             first(),
         ]);
         assert_eq!(calls(&out), 2, "{out:?}");
+        // Nor one after the other contract ran in the same arm.
+        let out = recover_invoke_return_types(vec![
+            SorobanStmt::Expr(bare_invoke()),
+            unknown_tag_husk(false, 75, false),
+            SorobanStmt::If {
+                condition: SorobanExpr::Param("f".into()),
+                then_body: vec![poke, first()],
+                else_body: vec![],
+            },
+        ]);
+        assert_eq!(calls(&out), 2, "{out:?}");
+        // Bound by the lift, the call returned later is a second one; bare, it
+        // is the first one's value.
+        let returned = |first| {
+            let out = recover_invoke_return_types(vec![
+                first,
+                unknown_tag_husk(false, 75, false),
+                SorobanStmt::Return(Some(bare_invoke())),
+            ]);
+            calls(&out)
+        };
+        let bound = SorobanStmt::Let {
+            name: "var_3".into(),
+            mutable: false,
+            value: bare_invoke(),
+        };
+        assert_eq!(returned(bound), 2);
+        assert_eq!(returned(SorobanStmt::Expr(bare_invoke())), 1);
     }
 
     #[test]
