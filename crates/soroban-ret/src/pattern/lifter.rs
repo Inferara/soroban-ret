@@ -14334,16 +14334,22 @@ impl<'a> LiftContext<'a> {
                     // every path (issue #66). Which value it has is not
                     // known after the `if`.
                     //
-                    // Not where the other arm never falls through and what
-                    // follows the `if` is lifted into the live arm, or the
-                    // live arm's statements are put at this level (both
-                    // below): the new `let` is then in scope for it, and to
-                    // an enclosing `if` it is this context that bound the
-                    // local again (PR #275 review).
-                    let rest_in_the_live_arms_scope = (then_void_exit && !else_terminates)
-                        || (else_void_exit && !then_terminates)
+                    // Not where the other arm never falls through and the
+                    // new `let` stays in scope for what follows the `if`
+                    // (PR #275 review):
+                    // - the rest of this block is lifted into the live arm
+                    //   (below). The local keeps its binding for it, and is
+                    //   unknown once the arm ends, since what follows the
+                    //   block is written after the `if`;
+                    // - the live arm's statements are put at this level
+                    //   (below). To an enclosing `if` it is then this
+                    //   context that bound the local again.
+                    let rest_lifted_into_the_live_arm = (then_void_exit && !else_terminates)
+                        || (else_void_exit && !then_terminates);
+                    let rest_in_the_live_arms_scope = rest_lifted_into_the_live_arm
                         || (super::restructure::is_exact_if(block_type)
                             && then_terminates != else_terminates);
+                    let mut bound_in_the_live_arm: Vec<u32> = Vec::new();
                     for (terminates, rebound, locals) in [
                         (
                             then_terminates,
@@ -14368,8 +14374,11 @@ impl<'a> LiftContext<'a> {
                             {
                                 continue;
                             }
-                            if rest_in_the_live_arms_scope {
+                            if rest_lifted_into_the_live_arm {
                                 cov_mark::hit!(local_rebound_in_the_live_arm_keeps_its_binding);
+                                bound_in_the_live_arm.push(idx);
+                            } else if rest_in_the_live_arms_scope {
+                                cov_mark::hit!(local_rebound_in_a_spliced_arm_keeps_its_binding);
                                 self.rebound_bindings.push(idx);
                             } else {
                                 cov_mark::hit!(local_rebound_in_an_arm_is_unknown_after_it);
@@ -14614,7 +14623,22 @@ impl<'a> LiftContext<'a> {
                         // The block ends on the staying path.
                         self.stack = rest.stack;
                         self.locals = rest.locals;
-                        self.rebound_bindings.extend(rest.rebound_bindings);
+                        // The arm ends here, and with it the `let`s that
+                        // bound a local again in it. A plain `block` is
+                        // lifted by its parent's context, so what follows
+                        // this block is written after the `if`, where such
+                        // a local's name is the binding from before it
+                        // (PR #275 review).
+                        bound_in_the_live_arm.extend(rest.rebound_bindings);
+                        for idx in bound_in_the_live_arm {
+                            if let Some(v) = self.locals.get_mut(idx as usize)
+                                && *v == StackVal::LetBinding(idx)
+                            {
+                                cov_mark::hit!(local_rebound_in_the_live_arm_is_unknown_after_it);
+                                *v = StackVal::Unknown;
+                                self.lost_bindings.push(idx);
+                            }
+                        }
                         self.lost_bindings.extend(rest.lost_bindings);
                         self.memory_stores = rest.memory_stores;
                         break;

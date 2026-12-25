@@ -4878,6 +4878,29 @@ fn a_local_set_again_in_the_only_live_arm_keeps_its_value() {
     let flat = squashed(&src);
     assert_eq!(flat.matches("&symbol_short!(\"pop\")").count(), 2, "{src}");
     assert!(!flat.contains("todo!("), "{src}");
+    // The same `if` in a `block`, the store after the block: the arm's `let`
+    // has ended there, and the store is a hole, never the first call's
+    // value. Either arm may be the one that returns.
+    for arms in [
+        format!("if {call} local.set $a else i64.const 2 return end"),
+        format!("if i64.const 2 return else {call} local.set $a end"),
+    ] {
+        let body = format!(
+            "{call} local.set $a
+             block {test} {arms} end {}",
+            stored(12302, "a"),
+        );
+        let src = {
+            cov_mark::check!(local_rebound_in_the_live_arm_is_unknown_after_it);
+            with_checked_calls(&body)
+        };
+        let flat = squashed(&src);
+        assert_eq!(flat.matches("&symbol_short!(\"pop\")").count(), 2, "{src}");
+        assert!(
+            flat.contains("(&symbol_short!(\"k\"), todo!(\"unknown value\"))"),
+            "{src}"
+        );
+    }
     // Set again two `if`s deep, then set from the parameter after them: the
     // last store is the parameter's, and no variable is declared for the
     // hole.
