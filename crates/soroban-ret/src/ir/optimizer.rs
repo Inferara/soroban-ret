@@ -6848,7 +6848,19 @@ fn remove_redundant_lets(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
                 // into the branch, so the path not taking it skipped a
                 // trapping read the original always performs (PR #83
                 // review).
-                if count_unconditional_uses(&stmts[i + 1], idx) == 1 {
+                //
+                // Nor a numbered contract call into a condition: a later
+                // pass that takes the comparison for a hole would take the
+                // call with it, and nothing else in the output makes it
+                // (PR #274 review).
+                let call_into_condition = holds_numbered_call(value)
+                    && matches!(
+                        &stmts[i + 1],
+                        SorobanStmt::If { .. } | SorobanStmt::Match { .. }
+                    );
+                if call_into_condition {
+                    cov_mark::hit!(numbered_call_kept_out_of_a_condition);
+                } else if count_unconditional_uses(&stmts[i + 1], idx) == 1 {
                     let SorobanStmt::Let { value, .. } = stmts.remove(i) else {
                         unreachable!()
                     };
@@ -13562,6 +13574,44 @@ mod tests {
         assert_ne!(fresh, "var_3");
         assert_eq!(calls_and_reads(&out), (1, 2), "{out:?}");
         assert!(format!("{:?}", out[3]).contains("Local("), "{out:?}");
+    }
+
+    /// A bound call read once, in the next statement, is written there; but
+    /// not in a condition, which a later pass may take for a hole.
+    #[test]
+    fn a_numbered_call_is_not_inlined_into_a_condition() {
+        let bound = || SorobanStmt::Let {
+            name: "var_3".into(),
+            mutable: false,
+            value: numbered_call(1),
+        };
+        let compared = || {
+            SorobanExpr::Eq(
+                Box::new(SorobanExpr::Local(3)),
+                Box::new(SorobanExpr::Param("pool".into())),
+            )
+        };
+        let test = SorobanStmt::If {
+            condition: compared(),
+            then_body: vec![SorobanStmt::Return(None)],
+            else_body: vec![],
+        };
+        let out = {
+            cov_mark::check!(numbered_call_kept_out_of_a_condition);
+            remove_redundant_lets(vec![bound(), test])
+        };
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(matches!(&out[0], SorobanStmt::Let { .. }), "{out:?}");
+        let scrutinee = SorobanStmt::Match {
+            scrutinee: compared(),
+            arms: vec![],
+        };
+        let out = remove_redundant_lets(vec![bound(), scrutinee]);
+        assert!(matches!(&out[0], SorobanStmt::Let { .. }), "{out:?}");
+        // Any other statement takes it.
+        let out = remove_redundant_lets(vec![bound(), stored_under("k", SorobanExpr::Local(3))]);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(calls_and_reads(&out), (1, 0), "{out:?}");
     }
 
     /// A call with no statement of its own is bound before the statement

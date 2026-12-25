@@ -16817,6 +16817,7 @@ impl<'a> LiftContext<'a> {
             // body from values inherited from the parent context (the child starts with a
             // clone of self.stack, so inherited values are NOT the case's own return value).
             let parent_stack_len = self.stack.len();
+            let calls_before = LAST_CALL_SITE.with(|c| c.get());
             let mut case_ctx = self.child_context();
             case_ctx.lift_structured(blocks[target_idx]);
 
@@ -16907,11 +16908,17 @@ impl<'a> LiftContext<'a> {
             ));
             let case_stmts = case_ctx.stmts;
 
-            // Create pattern for each discriminant
-            for &disc in discriminants {
+            // Create pattern for each discriminant. The arms of a body
+            // several discriminants share are that many places in the
+            // output, and each makes the body's calls itself.
+            for (k, &disc) in discriminants.iter().enumerate() {
                 arms.push(MatchArm {
                     pattern: make_pattern(disc),
-                    body: case_stmts.clone(),
+                    body: if k == 0 {
+                        case_stmts.clone()
+                    } else {
+                        with_own_call_sites(&case_stmts, calls_before)
+                    },
                 });
             }
         }
@@ -19038,6 +19045,34 @@ fn number_call_site(expr: &mut SorobanExpr) {
             c.get()
         }));
     }
+}
+
+/// A copy of `stmts` for a second place in the output: each contract call
+/// numbered after `floor` (the calls these statements make) has a number of
+/// its own in the copy, the same at each of its copies there. A call made
+/// before them keeps its number: the copy reads the same value.
+fn with_own_call_sites(stmts: &[SorobanStmt], floor: u32) -> Vec<SorobanStmt> {
+    use crate::ir::correctness as c;
+    use std::cell::RefCell;
+    fn walk(e: SorobanExpr, floor: u32, own: &RefCell<HashMap<u32, u32>>) -> SorobanExpr {
+        let mut e = c::map_subexprs(e, &|x| walk(x, floor, own));
+        if let SorobanExpr::InvokeContract { site, .. }
+        | SorobanExpr::TryInvokeContract { site, .. } = &mut e
+            && let Some(n) = site.number().filter(|n| *n > floor)
+        {
+            cov_mark::hit!(shared_arm_call_numbered_again);
+            let n = *own.borrow_mut().entry(n).or_insert_with(|| {
+                LAST_CALL_SITE.with(|c| {
+                    c.set(c.get() + 1);
+                    c.get()
+                })
+            });
+            *site = crate::ir::CallSite(n);
+        }
+        e
+    }
+    let own = RefCell::new(HashMap::new());
+    c::map_exprs_in_stmts(stmts.to_vec(), &|e| walk(e, floor, &own))
 }
 
 thread_local! {
@@ -49938,6 +49973,45 @@ mod tests {
             Shared::new(StackVal::I64(0xFF)),
         );
         assert_eq!(extract_u32_from_stack_val(&not_construct), None);
+    }
+
+    /// The copy of a shared arm numbers the calls the arm makes again, each
+    /// the same at its copies there; a call from before the arm keeps its
+    /// number.
+    #[test]
+    fn a_copied_arm_makes_its_own_calls() {
+        let call = |site: u32| SorobanExpr::InvokeContract {
+            address: Box::new(SorobanExpr::Param("pool".into())),
+            function: Box::new(SorobanExpr::SymbolLiteral("pop".into())),
+            args: vec![],
+            return_type: None,
+            site: crate::ir::CallSite(site),
+        };
+        let numbers = |stmts: &[SorobanStmt]| {
+            let mut out = Vec::new();
+            crate::ir::correctness::for_each_expr_in_stmts(stmts, &mut |e| {
+                if let SorobanExpr::InvokeContract { site, .. } = e {
+                    out.push(site.number());
+                }
+            });
+            out
+        };
+        LAST_CALL_SITE.with(|c| c.set(7));
+        let arm = vec![
+            SorobanStmt::Expr(call(3)),
+            SorobanStmt::Expr(call(6)),
+            SorobanStmt::If {
+                condition: call(6),
+                then_body: vec![SorobanStmt::Expr(call(7))],
+                else_body: vec![],
+            },
+        ];
+        let copy = {
+            cov_mark::check!(shared_arm_call_numbered_again);
+            with_own_call_sites(&arm, 5)
+        };
+        assert_eq!(numbers(&arm), [Some(3), Some(6), Some(6), Some(7)]);
+        assert_eq!(numbers(&copy), [Some(3), Some(8), Some(8), Some(9)]);
     }
 
     /// A choice by what a helper gives for the index, `helper(index) == 5`

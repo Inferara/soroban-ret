@@ -2638,7 +2638,8 @@ fn a_transfer_through_the_argument_array_keeps_its_arguments() {
 /// Issue #80: `if token.try_transfer(..).is_err() { panic_with_error!(..) }`.
 /// The SDK's helper stores `2` for a result that is not an `Error`, and the
 /// caller tests the status against it; it rendered as the call compared with
-/// `2` (E0369), the call made twice.
+/// `2` (E0369), the call made twice. The call is bound and then tested: a
+/// contract call is not written inside a condition (PR #274 review).
 #[test]
 fn a_try_call_status_test_is_is_err() {
     let wasm = include_bytes!(
@@ -2649,9 +2650,8 @@ fn a_try_call_status_test_is_is_err() {
         &src,
         "pub fn deposit",
         &[
-            "if env",
-            ".try_invoke_contract::<soroban_sdk::Val, soroban_sdk::Error>(",
-            ".is_err()",
+            "let transfer = env.try_invoke_contract::<soroban_sdk::Val, soroban_sdk::Error>(",
+            "if transfer.is_err() {",
             "panic_with_error!(&env, ContractErrors::FundsDepositFailed);",
         ],
     );
@@ -4746,6 +4746,53 @@ fn an_unchecked_result_in_two_locals_is_one_call() {
         let flat = squashed(&src);
         assert_eq!(flat.matches("&symbol_short!(\"pop\")").count(), 1, "{src}");
         assert!(!flat.contains("todo!("), "{src}");
+    }
+}
+
+/// Two discriminants of a `br_table` share one arm, which makes a call: each
+/// arm of the `match` makes it (PR #274 review).
+#[test]
+fn an_arm_shared_by_two_cases_makes_its_call_in_each() {
+    let index = "call $sequence i64.const 32 i64.shr_u i32.wrap_i64";
+    let on_the_stack = format!(
+        "i64.const 12046 {} i64.const 1 call $put drop",
+        call_unchecked(POP)
+    );
+    let through_a_local = format!(
+        "{} local.set $a\n{}{}",
+        call_unchecked(POP),
+        stored(12046, "a"),
+        stored(12302, "a")
+    );
+    for shared in [on_the_stack, through_a_local] {
+        let body = format!(
+            "block $d block $x block $y {index} br_table $y $x $x $d end
+             {} drop br $d end
+             {shared} end",
+            call_unchecked(POKE)
+        );
+        let src = with_checked_calls(&body);
+        let flat = squashed(&src);
+        assert_eq!(flat.matches("&symbol_short!(\"pop\")").count(), 2, "{src}");
+        assert_eq!(flat.matches("&symbol_short!(\"j\")").count(), 2, "{src}");
+        // Only the arm of the case that leaves the `match` is a hole.
+        assert_eq!(flat.matches("todo!(").count(), 1, "{src}");
+    }
+}
+
+/// A call whose result is only compared in the next `if` is still made,
+/// whether the comparison is kept or is a hole (PR #274 review).
+#[test]
+fn a_call_only_compared_is_still_made() {
+    for second in ["local.get $pool call $pop".to_string(), call_unchecked(POP)] {
+        let body = format!(
+            "local.get $pool call $pop local.set $a
+             {second} local.get $a i64.eq if {} end",
+            stored(12302, "pool")
+        );
+        let src = with_checked_calls(&body);
+        let calls = squashed(&src).matches("&symbol_short!(\"pop\")").count();
+        assert_eq!(calls, 2, "{src}");
     }
 }
 
