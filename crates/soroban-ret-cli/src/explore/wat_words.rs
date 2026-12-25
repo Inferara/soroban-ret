@@ -241,6 +241,11 @@ fn call(index: &str, comment: &str) -> String {
             "Calls `{host}`, a function of the Soroban host, which is explained below. Its \
              arguments come off the stack, and its result goes on."
         ),
+        // Only a call to the host has a comment, which is then its code.
+        None if !host.is_empty() => format!(
+            "Calls a function of the Soroban host that this version of the explorer does not \
+             know (`{host}`). Its arguments come off the stack, and its result goes on."
+        ),
         None => format!(
             "Calls function {index} of this contract. Its arguments come off the stack, and \
              its result, if it has one, goes on."
@@ -422,7 +427,14 @@ fn soroban_value(value: i64) -> Option<String> {
 /// which is where a Soroban value keeps a 32-bit number.
 fn upper_half(value: i64) -> Option<String> {
     let bits = value as u64;
-    (bits != 0 && bits & 0xffff_ffff == 0).then(|| {
+    if value == -4_294_967_296 {
+        return Some(
+            " This is a mask: with `and`, it keeps the upper half of a number and clears the \
+             lower half."
+                .into(),
+        );
+    }
+    (value > 0 && bits & 0xffff_ffff == 0).then(|| {
         format!(
             " This is {} in the upper half of the number, where a Soroban value keeps a 32-bit \
              number: adding it adds {0} to such a value.",
@@ -494,6 +506,13 @@ mod tests {
         assert!(said("i64.const 4294967300").contains("the u32 1"));
         assert_eq!(said("i32.const 16"), "Puts the number 16 on the stack.");
         assert!(said("i64.const 4294967296").contains("This is 1 in the upper half"));
+        assert!(said("i64.const -4294967296").contains("This is a mask"));
+        assert_eq!(
+            said("i64.const -9223372036854775808"),
+            "Puts the number -9223372036854775808 on the stack."
+        );
+        // A host function newer than the list is still not the contract's own.
+        assert!(said("call 0  ;; ~").contains("a function of the Soroban host that this"));
         assert!(said("i64.lt_u").contains("less than the second"));
         assert!(said("i64.load32_u offset=4").contains("the 4 bytes"));
         assert!(said("i64.load32_u offset=4").contains("4 bytes after the address"));

@@ -1950,7 +1950,8 @@ impl App {
         let symbol = name.is_none().then(|| self.explain_symbol()).flatten();
         // A name that was chosen is what the user asks about.
         let chosen = self.chosen_name().is_some();
-        let names = if symbol.is_some() && chosen {
+        // In the bytecode the line is explained whole, its host call included.
+        let names = if symbol.is_some() && chosen && self.focus != Focus::Wat {
             Vec::new()
         } else {
             names
@@ -2609,6 +2610,12 @@ mod tests {
             screen.contains("a function of the Soroban host"),
             "{screen}"
         );
+        assert!(screen.contains("require_auth_for_args(address"), "{screen}");
+        // With the function's number chosen, what is promised below is there.
+        press(&mut app, &mut terminal, "q");
+        app.choose_name(app.wat.cursor, 0);
+        let screen = press(&mut app, &mut terminal, "K");
+        assert!(screen.contains("explained below."), "{screen}");
         assert!(screen.contains("require_auth_for_args(address"), "{screen}");
         // The Rust is words already.
         app.focus = Focus::Rust;
