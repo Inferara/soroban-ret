@@ -1597,7 +1597,8 @@ impl App {
         let mut entries: Vec<(&str, Durability)> = uses.iter().map(|u| (&*u.key, u.kind)).collect();
         entries.dedup();
         for (key, kind) in entries {
-            let by = |wanted: &dyn Fn(Access) -> bool| {
+            // The Rust may lack a use: its key or its function was not recovered.
+            let by = |act: &str, done: &str, wanted: &dyn Fn(Access) -> bool| {
                 let mut names: Vec<&str> = (uses.iter())
                     .filter(|u| (&*u.key, u.kind) == (key, kind) && wanted(u.access))
                     .map(|u| u.function.as_str())
@@ -1605,17 +1606,17 @@ impl App {
                 names.sort();
                 names.dedup();
                 match names.len() {
-                    0 => "nothing".to_string(),
-                    1..=4 => names.join(", "),
-                    n => format!("{n} functions"),
+                    0 => format!("no {act} found in the Rust"),
+                    1..=4 => format!("{done} by {}", names.join(", ")),
+                    n => format!("{done} by {n} functions"),
                 }
             };
             let _ = writeln!(
                 out,
-                " {key}, {}\n     written by {}; read by {}",
+                " {key}, {}\n     {}; {}",
                 storage::kind_name(kind),
-                by(&|access| access != Access::Read),
-                by(&|access| access == Access::Read),
+                by("write", "written", &|access| access != Access::Read),
+                by("read", "read", &|access| access == Access::Read),
             );
         }
 

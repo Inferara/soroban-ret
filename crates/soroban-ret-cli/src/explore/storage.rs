@@ -98,13 +98,39 @@ fn read(code: &str) -> Option<(Durability, Access, String)> {
         }
         false
     })?;
-    let key = rest[..end].trim().trim_start_matches('&').trim();
-    let key = match key.split_once('(') {
-        _ if key.contains("todo!") => "a key that was not recovered".into(),
-        Some((name, _)) if !name.ends_with('!') => format!("{name}(..)"),
-        _ => key.split_whitespace().collect::<Vec<_>>().join(" "),
-    };
+    let key = name_of(&rest[..end]);
     (!key.is_empty()).then_some((kind, access, key))
+}
+
+/// A key as it is listed. The values an enum key is built from are left out,
+/// so that every use of `DataKey::Balance(..)` is one entry. Other keys keep
+/// their text, which is what tells them apart: `Symbol::new(&env, "admin")`.
+fn name_of(code: &str) -> String {
+    let joined = code.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut key = joined.trim_start_matches('&').trim().to_string();
+    for (from, to) in [
+        ("( ", "("),
+        ("[ ", "["),
+        (", )", ")"),
+        (", ]", "]"),
+        (" )", ")"),
+    ] {
+        key = key.replace(from, to);
+    }
+    let Some((name, _)) = key.split_once('(') else {
+        return key;
+    };
+    let is_path = name
+        .chars()
+        .all(|c| c.is_alphanumeric() || c == '_' || c == ':');
+    let variant = name.rsplit("::").next().unwrap_or(name);
+    if name.contains("todo!") {
+        "a key that was not recovered".into()
+    } else if is_path && variant.starts_with(char::is_uppercase) {
+        format!("{name}(..)")
+    } else {
+        key
+    }
 }
 
 /// The name in `.name::<..>(`, and what follows the bracket.
@@ -149,6 +175,15 @@ mod tests {
         env.storage().instance().set(&symbol_short!(\"ADMIN\"), &a);
         env.storage().temporary().remove(&todo!(\"unknown value\"));
         let x = env.storage().instance().get::<_, Address>(&KEY).unwrap();
+        env.storage().instance().set(&String::from_str(&env, \"admin\"), &a);
+        env.storage().persistent().set(&Key::Dist(todo!(\"unknown value\")), &a);
+        env.storage().instance().set(
+            &vec![
+                &env,
+                Symbol::new(&env, \"Fee\"),
+            ],
+            &a,
+        );
     }
 }";
         let found: Vec<_> = uses(&RustDoc::new(code.into()))
@@ -183,6 +218,20 @@ mod tests {
                 ),
                 ("KEY".into(), "instance", "read", put.clone(), 16),
                 (
+                    "Key::Dist(..)".into(),
+                    "persistent",
+                    "written",
+                    put.clone(),
+                    18
+                ),
+                (
+                    "String::from_str(&env, \"admin\")".into(),
+                    "instance",
+                    "written",
+                    put.clone(),
+                    17
+                ),
+                (
                     "a key that was not recovered".into(),
                     "temporary",
                     "deleted",
@@ -193,8 +242,15 @@ mod tests {
                     "symbol_short!(\"ADMIN\")".into(),
                     "instance",
                     "written",
-                    put,
+                    put.clone(),
                     14
+                ),
+                (
+                    "vec![&env, Symbol::new(&env, \"Fee\")]".into(),
+                    "instance",
+                    "written",
+                    put,
+                    19
                 ),
             ]
         );
