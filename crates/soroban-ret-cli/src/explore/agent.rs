@@ -169,6 +169,15 @@ impl Running {
 
     pub fn kill(&self) {
         self.with(|child| {
+            // npm's scripts run the agent as a child of their own, which would
+            // go on by itself.
+            #[cfg(windows)]
+            let _ = Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &child.id().to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
             let _ = child.kill();
         });
     }
@@ -768,10 +777,11 @@ pub fn open(agent: Agent, session: &str, setup: &Setup) -> Result<(), String> {
     result
 }
 
-/// What an agent is told first. `contract` says how its tools reach it.
-pub fn introduction(contract: &str) -> String {
+/// What an agent is told first. `contract` says how its tools reach the
+/// contract that the user opened as `name`.
+pub fn introduction(name: &str, contract: &str) -> String {
     format!(
-        "I am reading a Stellar Soroban contract in soroban-ret's terminal explorer, which shows \
+        "I am reading the Stellar Soroban contract {name} in soroban-ret's terminal explorer, which shows \
          its decompiled Rust beside its bytecode. Your answers appear in a narrow pane next to \
          it: start with the answer itself, keep it short, and use Markdown, with tables only for \
          a few short columns. Name the places you talk about as `Rust line 12`, `bytecode lines \
@@ -786,6 +796,29 @@ pub fn introduction(contract: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn stopping_a_script_stops_what_it_runs() {
+        let mut child = Command::new("cmd")
+            .args(["/c", "ping -n 60 127.0.0.1"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let mut text = String::new();
+        // Now it runs.
+        while !text.contains("127.0.0.1") {
+            output.read_line(&mut text).unwrap();
+        }
+        let running = Running::default();
+        *running.0.lock().unwrap() = Some(child);
+        let since = Instant::now();
+        running.stop();
+        // The output ends once nobody holds it.
+        output.read_to_string(&mut text).unwrap();
+        assert!(since.elapsed() < Duration::from_secs(30));
+    }
 
     #[test]
     fn the_portal_key_is_never_an_argument() {

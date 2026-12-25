@@ -75,20 +75,16 @@ pub fn run(contract: Contract) -> Result<(), String> {
         let said = std::fs::read(&chat_file).unwrap_or_default();
         app.chat.said = serde_json::from_slice(&said).unwrap_or_default();
     }
-    app.reference = match contract.reference {
-        Some(reference) => reference,
-        None => {
-            // An agent's tools could not download this one by themselves.
-            let file = folder.join("contracts").join(format!("{hash}.wasm"));
-            if let Err(error) = view::write(&file, &contract.wasm) {
-                let file = file.display();
-                app.message = Some(format!(
-                    "An agent cannot read this contract: saving {file} failed: {error}"
-                ));
-            }
-            file_reference(&file)
-        }
-    };
+    // An agent's tools read the very code that is shown: the network may have
+    // newer code, and a local file can be built again.
+    let copy = folder.join("contracts").join(format!("{hash}.wasm"));
+    if let Err(error) = view::write(&copy, &contract.wasm) {
+        let copy = copy.display();
+        app.message = Some(format!(
+            "An agent cannot read this contract: saving {copy} failed: {error}"
+        ));
+    }
+    app.reference = file_reference(&copy);
 
     let keep = |app: &App| {
         // Read again: another explorer may have saved since.

@@ -54,9 +54,6 @@ pub struct Contract {
     pub name: String,
     /// File name for its Rust, when the user gives none.
     pub rust_file: String,
-    /// How to name it to the MCP server's tools, or `None` when it came from a
-    /// server that they do not know.
-    pub reference: Option<String>,
     /// How to open it again, when the network alone says where it is.
     pub source: Option<Source>,
     pub wasm: Vec<u8>,
@@ -148,7 +145,6 @@ pub fn load(
         std::fs::read(input).map_err(|e| format!("Error reading {}: {e}", input.display()))?;
     Ok(Contract {
         name: input.display().to_string(),
-        reference: Some(file_reference(input)),
         source: std::path::absolute(input)
             .ok()
             .and_then(|path| path.to_str().map(String::from))
@@ -221,7 +217,6 @@ impl Deployed {
         Contract {
             name: format!("{input} ({})", self.network_name),
             rust_file: format!("{input}.rs"),
-            reference: network.map(|name| format!("contract \"{input}\", network \"{name}\"")),
             source: network.map(|name| Source {
                 input: input.to_string(),
                 network: Some(name.into()),

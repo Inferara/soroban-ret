@@ -2,6 +2,7 @@
 //! question being typed.
 
 use super::agent::{self, Account, Agent, Event, Model, Running};
+use super::app::is_control;
 use super::chat_ui::Transcript;
 use super::mention::Mention;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -449,7 +450,7 @@ impl Chat {
 
     pub fn key(&mut self, key: KeyEvent) -> Action {
         let page = isize::try_from(self.area.height / 2).unwrap_or(1);
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let control = is_control(&key);
         let newline = key
             .modifiers
             .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
@@ -775,10 +776,15 @@ mod tests {
         press(KeyCode::Right, none);
         press(KeyCode::Backspace, none);
         press(KeyCode::Char('e'), none);
+        // AltGr on Windows, as `@` is typed on a German keyboard.
+        press(
+            KeyCode::Char('@'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
         press(KeyCode::End, none);
         press(KeyCode::Enter, KeyModifiers::ALT);
         let sent = press(KeyCode::Enter, none);
-        assert_eq!(sent, Action::Send("wer :x \n".into()));
+        assert_eq!(sent, Action::Send("we@r :x \n".into()));
         assert_eq!(press(KeyCode::Char(':'), none), Action::Command);
         assert_eq!(press(KeyCode::Esc, none), Action::Leave);
     }

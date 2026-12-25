@@ -176,6 +176,12 @@ pub struct Search {
     pub typing: bool,
 }
 
+/// Whether a key is pressed with Ctrl. Windows reports AltGr, which types
+/// characters such as `@` on many keyboards, as both Ctrl and Alt.
+pub fn is_control(key: &KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL) && !key.modifiers.contains(KeyModifiers::ALT)
+}
+
 /// A box of text over the panes.
 pub struct Popup {
     pub title: String,
@@ -615,7 +621,7 @@ impl App {
         if self.chat.focused && !elsewhere {
             return self.chat_key(key);
         }
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
+        if is_control(&key) {
             match key.code {
                 KeyCode::Char('c') if self.search.typing => self.search = Search::default(),
                 KeyCode::Char('c') if self.prompt.line.is_some() => self.prompt.line = None,
@@ -1639,7 +1645,7 @@ impl App {
         };
         let mut prompt = String::new();
         if session.is_none() {
-            prompt += &agent::introduction(&self.reference);
+            prompt += &agent::introduction(&self.name, &self.reference);
             prompt += &self.overview();
         }
         prompt += &format!("I am {}.\n", self.whereabouts());
