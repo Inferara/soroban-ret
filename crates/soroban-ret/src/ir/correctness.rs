@@ -2968,25 +2968,43 @@ pub fn digests_as_bytes(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
         }
     }
     let stmts = map_exprs_in_stmts(stmts, &go);
-    let mut assigned: HashSet<String> = HashSet::new();
-    for_each_stmt(&stmts, &mut |s| {
-        if let SorobanStmt::Assign { target, .. } = s {
-            assigned.insert(target.clone());
-        }
-    });
+    // Is the binding `body[i]` makes of `name` assigned before another takes
+    // the name?
+    fn reassigned(body: &[SorobanStmt], i: usize, name: &str) -> bool {
+        let rest = &body[i + 1..];
+        let end = rest
+            .iter()
+            .position(|s| matches!(s, SorobanStmt::Let { name: n, .. } if n == name))
+            .unwrap_or(rest.len());
+        let mut found = false;
+        for_each_stmt(&rest[..end], &mut |s| {
+            found |= matches!(s, SorobanStmt::Assign { target, .. } if target == name);
+        });
+        found
+    }
     map_bodies(stmts, &|body| {
+        // One variable, one type: a digest assigned over takes its first
+        // value along.
+        let first: Vec<bool> = body
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                matches!(s, SorobanStmt::Let { name, mutable: true, .. }
+                    if reassigned(&body, i, name))
+            })
+            .collect();
         body.into_iter()
-            .map(|s| match s {
+            .zip(first)
+            .map(|(s, first)| match s {
                 SorobanStmt::Assign { target, value } => SorobanStmt::Assign {
                     target,
                     value: digest(value),
                 },
-                // One variable, one type: its first value too.
                 SorobanStmt::Let {
                     name,
                     mutable: true,
                     value,
-                } if assigned.contains(&name) => SorobanStmt::Let {
+                } if first => SorobanStmt::Let {
                     name,
                     mutable: true,
                     value: digest(value),
