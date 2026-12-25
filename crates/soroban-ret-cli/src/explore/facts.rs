@@ -2,6 +2,7 @@
 
 use super::link::Durability;
 use super::wat_doc::WatExport;
+use crate::docs;
 use std::collections::BTreeSet;
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -14,6 +15,11 @@ pub struct Facts {
     pub calls_out: bool,
     pub upgrades: bool,
     pub deploys: bool,
+    /// Puts code on the ledger without deploying a contract.
+    pub uploads: bool,
+    /// Calls a host function that is not known here, which could do any of
+    /// these.
+    pub unknown: bool,
 }
 
 impl Facts {
@@ -28,13 +34,15 @@ impl Facts {
                 }
                 "contract_event" => facts.events = true,
                 "call" | "try_call" => facts.calls_out = true,
-                "update_current_contract_wasm" => facts.upgrades = true,
+                "update_current_contract_wasm" | "update_current_contract_executable_ref" => {
+                    facts.upgrades = true;
+                }
                 "create_contract"
                 | "create_asset_contract"
-                | "create_contract_with_constructor" => {
-                    facts.deploys = true;
-                }
-                _ => {}
+                | "create_contract_with_constructor"
+                | "create_external_ref_contract" => facts.deploys = true,
+                "upload_wasm" | "create_executable_tag" => facts.uploads = true,
+                name => facts.unknown |= docs::find(name).is_none(),
             }
         }
         Some(facts)
@@ -42,7 +50,15 @@ impl Facts {
 
     /// Whether a call can leave anything changed.
     pub fn changes(&self) -> bool {
-        !self.writes.is_empty() || self.events || self.calls_out || self.upgrades || self.deploys
+        let acts = [
+            self.events,
+            self.calls_out,
+            self.upgrades,
+            self.deploys,
+            self.uploads,
+            self.unknown,
+        ];
+        !self.writes.is_empty() || acts.contains(&true)
     }
 
     /// The facts as phrases, the most telling first.
@@ -62,9 +78,15 @@ impl Facts {
                     Durability::Instance => "instance",
                 })
                 .collect();
-            phrases.push(match kinds.is_empty() {
-                true => "writes storage".into(),
-                false => format!("writes {} storage", kinds.join(" and ")),
+            // A helper that is given the kind does not show which it writes.
+            let hidden = self.writes.contains(&None);
+            phrases.push(match (kinds.is_empty(), hidden) {
+                (true, _) => "writes storage".into(),
+                (false, false) => format!("writes {} storage", kinds.join(" and ")),
+                (false, true) => format!(
+                    "writes {} storage and storage of a kind not shown",
+                    kinds.join(" and ")
+                ),
             });
         }
         if self.calls_out {
@@ -73,8 +95,14 @@ impl Facts {
         if self.deploys {
             phrases.push("deploys contracts".into());
         }
+        if self.uploads {
+            phrases.push("uploads code".into());
+        }
         if self.events {
             phrases.push("publishes events".into());
+        }
+        if self.unknown {
+            phrases.push("calls a host function that is not known here".into());
         }
         if !self.changes() {
             phrases.push("changes nothing".into());
@@ -94,6 +122,55 @@ mod tests {
         let wat = WatDoc::new(&wasm).unwrap();
         let export = wat.exports.iter().find(|e| e.name == function).unwrap();
         Facts::of(export).unwrap()
+    }
+
+    fn of_calls(calls: &[(&str, Option<Durability>)]) -> Facts {
+        use crate::explore::link::Anchor;
+        use crate::explore::wat_doc::WatAnchor;
+        let anchor = |(call, durability): &(&str, Option<Durability>)| WatAnchor {
+            anchor: Anchor {
+                call: call.to_string(),
+                durability: *durability,
+                error_code: None,
+            },
+            line: 0,
+        };
+        Facts::of(&WatExport {
+            name: "f".into(),
+            line: 0,
+            anchors: Some(calls.iter().map(anchor).collect()),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn nothing_that_changes_the_ledger_is_called_harmless() {
+        for call in [
+            "update_current_contract_wasm",
+            "update_current_contract_executable_ref",
+        ] {
+            let facts = of_calls(&[(call, None)]);
+            assert!(facts.upgrades && facts.changes(), "{call}");
+        }
+        assert!(of_calls(&[("create_external_ref_contract", None)]).deploys);
+        assert_eq!(
+            of_calls(&[("upload_wasm", None)]).phrases(),
+            ["uploads code"]
+        );
+        let new = of_calls(&[("added_in_a_later_protocol", None)]);
+        assert!(new.changes() && !new.phrases().contains(&"changes nothing".to_string()));
+        assert_eq!(
+            of_calls(&[("vec_len", None)]).phrases(),
+            ["changes nothing"]
+        );
+        // A kind that a helper hides is not left out.
+        let put = "put_contract_data";
+        let mixed = of_calls(&[(put, Some(Durability::Instance)), (put, None)]);
+        assert_eq!(
+            mixed.phrases(),
+            ["writes instance storage and storage of a kind not shown"]
+        );
+        assert_eq!(of_calls(&[(put, None)]).phrases(), ["writes storage"]);
     }
 
     #[test]
