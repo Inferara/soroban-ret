@@ -245,6 +245,8 @@ impl Chat {
                     entries.insert(question, Entry::Agent(agent));
                 }
                 if self.said.agent != Some(agent) {
+                    // It does not know what was said to the other one.
+                    self.said.session = None;
                     self.said.model = None;
                 }
                 if self.account.as_ref().is_some_and(|(a, _)| *a != agent) {
@@ -355,6 +357,10 @@ impl Chat {
                         model: self.said.model.clone(),
                         account: self.account.as_ref().map(|(_, a)| a.label.clone()),
                     }));
+                }
+                if self.stopping || self.failed {
+                    // It may not have got that far.
+                    self.given = None;
                 }
                 // The next question may have rested on this answer.
                 if (self.stopping || self.failed)

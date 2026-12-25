@@ -713,7 +713,7 @@ pub fn wat_spans(line: &str) -> Vec<Span<'_>> {
     ]
 }
 
-fn draw_choices(frame: &mut Frame, popup: &Popup) {
+fn draw_choices(frame: &mut Frame, popup: &mut Popup) {
     let screen = frame.area();
     let width = 110.min(screen.width);
     let height = (popup.rows.len() as u16 + 2).min(screen.height);
@@ -725,6 +725,7 @@ fn draw_choices(frame: &mut Frame, popup: &Popup) {
     };
     let rows = usize::from(height.saturating_sub(2));
     let top = (popup.selected + 1).saturating_sub(rows);
+    (popup.area, popup.top) = (area, top);
     let lines: Vec<Line> = (popup.rows.iter().enumerate())
         .skip(top)
         .take(rows)
@@ -762,6 +763,7 @@ fn draw_popup(frame: &mut Frame, popup: &mut Popup) {
         width,
         height,
     };
+    popup.area = area;
     let keys = if hidden > 0 {
         " j k scroll, any other key closes "
     } else {

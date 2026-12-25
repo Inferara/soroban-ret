@@ -77,7 +77,17 @@ pub fn run(contract: Contract) -> Result<(), String> {
     }
     app.reference = match contract.reference {
         Some(reference) => reference,
-        None => keep_copy(&contract.wasm, &hash)?,
+        None => {
+            // An agent's tools could not download this one by themselves.
+            let file = folder.join("contracts").join(format!("{hash}.wasm"));
+            if let Err(error) = view::write(&file, &contract.wasm) {
+                let file = file.display();
+                app.message = Some(format!(
+                    "An agent cannot read this contract: saving {file} failed: {error}"
+                ));
+            }
+            file_reference(&file)
+        }
     };
 
     let keep = |app: &App| {
@@ -139,13 +149,6 @@ pub fn run(contract: Contract) -> Result<(), String> {
 pub fn recent_contracts() -> Vec<Source> {
     let folder = view::folder().unwrap_or_default();
     View::load(&folder.join("view.json")).recent
-}
-
-/// Save a contract that an agent's tools could not download by themselves.
-fn keep_copy(wasm: &[u8], hash: &str) -> Result<String, String> {
-    let path = std::env::temp_dir().join(format!("soroban-ret-{}.wasm", &hash[..16]));
-    std::fs::write(&path, wasm).map_err(|e| format!("saving {}: {e}", path.display()))?;
-    Ok(file_reference(&path))
 }
 
 /// Ask the Security Portal without holding up the screen.

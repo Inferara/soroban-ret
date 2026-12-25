@@ -69,9 +69,13 @@ pub fn folder() -> Option<PathBuf> {
     Some(folder.join("soroban-ret"))
 }
 
+pub fn save(file: &Path, content: &impl Serialize) -> std::io::Result<()> {
+    write(file, &serde_json::to_vec(content)?)
+}
+
 /// Replace a file that only this user can read. It is renamed into place, so
 /// that two explorers closing at once cannot leave a mix of both.
-pub fn save(file: &Path, content: &impl Serialize) -> std::io::Result<()> {
+pub fn write(file: &Path, content: &[u8]) -> std::io::Result<()> {
     if let Some(folder) = file.parent() {
         std::fs::create_dir_all(folder)?;
     }
@@ -80,9 +84,7 @@ pub fn save(file: &Path, content: &impl Serialize) -> std::io::Result<()> {
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options
-        .open(&new)?
-        .write_all(&serde_json::to_vec(content)?)?;
+    options.open(&new)?.write_all(content)?;
     std::fs::rename(&new, file)
 }
 

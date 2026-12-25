@@ -187,6 +187,9 @@ pub struct Popup {
     pub places: Vec<(Focus, names::Place)>,
     pub rows: Vec<String>,
     pub selected: usize,
+    /// Where it was drawn, border included, and its first row.
+    pub area: Rect,
+    pub top: usize,
 }
 
 /// A question to put to an agent in the background.
@@ -460,6 +463,12 @@ impl App {
                 // Lines have moved.
                 self.rust.name = None;
                 self.came_from.clear();
+                let listed = |popup: &Popup| popup.places.iter().any(|(p, _)| *p == Focus::Rust);
+                if self.popup.as_ref().is_some_and(listed) {
+                    self.popup = None;
+                    self.message =
+                        Some("The function bodies are here now: press gr to list again".into());
+                }
                 self.links = done.links;
                 if let Some(recovery) = done.recovery {
                     let holes = recovery.holes();
@@ -1388,6 +1397,8 @@ impl App {
             places: Vec::new(),
             rows: Vec::new(),
             selected: 0,
+            area: Rect::default(),
+            top: 0,
         });
     }
 
@@ -1427,6 +1438,37 @@ impl App {
             }
         }
         self.popup = Some(popup);
+    }
+
+    /// The wheel scrolls, a click on a row opens it, and one outside closes.
+    fn popup_mouse(&mut self, mouse: MouseEvent) {
+        let Some(mut popup) = self.popup.take() else {
+            return;
+        };
+        let inside = popup.area.contains((mouse.column, mouse.row).into());
+        let (key, times) = match mouse.kind {
+            MouseEventKind::ScrollDown => (KeyCode::Down, 3),
+            MouseEventKind::ScrollUp => (KeyCode::Up, 3),
+            MouseEventKind::Down(MouseButton::Left) if !inside => (KeyCode::Esc, 1),
+            MouseEventKind::Down(MouseButton::Left) => {
+                let row = usize::from(mouse.row - popup.area.y);
+                let on_border = row == 0 || mouse.row + 1 == popup.area.bottom();
+                let row = popup.top + row.saturating_sub(1);
+                if on_border || row >= popup.rows.len() {
+                    (KeyCode::Null, 0)
+                } else {
+                    popup.selected = row;
+                    (KeyCode::Enter, 1)
+                }
+            }
+            _ => (KeyCode::Null, 0),
+        };
+        self.popup = Some(popup);
+        for _ in 0..times {
+            if let Some(popup) = self.popup.take() {
+                self.popup_key(key, popup);
+            }
+        }
     }
 
     fn look_up(&mut self, question: PortalQuestion) {
@@ -1582,12 +1624,11 @@ impl App {
             self.message = Some("Still answering: press Esc in the chat to stop it".into());
             return;
         }
-        // Another agent does not know what was said to this one.
-        if agent.is_some() && agent != self.chat.said.agent {
-            self.chat.said.session = None;
-        }
+        // Another agent does not know what was said to this one. This one's
+        // conversation is kept until the other has started.
+        let same = agent.is_none() || agent == self.chat.said.agent;
+        let session = self.chat.said.session.clone().filter(|_| same);
         let agent = agent.or(self.chat.said.agent);
-        let session = self.chat.said.session.clone();
         if session.is_none() {
             self.chat.given = None;
         }
@@ -1742,6 +1783,9 @@ impl App {
 
     pub fn mouse(&mut self, mouse: MouseEvent) {
         let at = (mouse.column, mouse.row).into();
+        if self.popup.is_some() {
+            return self.popup_mouse(mouse);
+        }
         if self.chat.area.contains(at) {
             match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left) => {
@@ -2142,6 +2186,18 @@ mod tests {
         );
         assert!(!turn.prompt.contains("pub fn") && turn.prompt.ends_with("q?"));
         app.chat.running = None;
+        // One that is not installed leaves the conversation as it was.
+        press(&mut app, &mut terminal, ":claude is it safe?\n");
+        let request = app.chat_request.take().unwrap();
+        for event in [Event::Failed("not installed".into()), Event::Done] {
+            let turn = request.number;
+            app.update(Update::Chat { turn, event });
+        }
+        let said = &app.chat.said;
+        assert_eq!(
+            (said.agent, said.session.as_deref()),
+            (Some(Agent::Codex), Some("s"))
+        );
         // Another agent starts from nothing.
         press(&mut app, &mut terminal, ":claude is it safe?\n");
         let turn = app.chat_request.take().unwrap().turn;
@@ -2352,6 +2408,62 @@ mod tests {
         press(&mut app, &mut terminal, "\x1b");
         let screen = press(&mut app, &mut terminal, ":def nothing_like_it\n");
         assert!(screen.contains("Nothing here is called"), "{screen}");
+    }
+
+    #[test]
+    fn a_list_of_uses_does_not_outlive_its_lines() {
+        let (mut app, mut terminal) = explore("test_udt");
+        let options = soroban_ret::DecompileOptions::default();
+        let wasm = std::fs::read("../../tests/fixtures/test_udt.wasm").unwrap();
+        let mut result = soroban_ret::decompile_with_options(&wasm, &options).unwrap();
+        press(&mut app, &mut terminal, ":refs UdtEnum\n");
+        assert!(app.popup.is_some());
+        result.source.insert_str(0, "// One more line.\n");
+        let rust = RustDoc::new(result.source);
+        app.update(Update::Done(Box::new(Decompiled {
+            links: Links::new(&rust, &app.wat_doc),
+            rust,
+            recovery: None,
+            sdk_version: None,
+            interfaces: result.standard_interfaces,
+        })));
+        assert!(app.popup.is_none());
+    }
+
+    #[test]
+    fn the_mouse_stays_in_an_open_popup() {
+        let (mut app, mut terminal) = explore("test_udt");
+        press(&mut app, &mut terminal, "\n:refs UdtEnum\n");
+        let before = app.position();
+        let popup = app.popup.as_ref().unwrap();
+        let (area, from) = (popup.area, popup.selected);
+        let mouse = |kind, row| MouseEvent {
+            kind,
+            column: area.x + 3,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.mouse(mouse(MouseEventKind::ScrollUp, area.y + 1));
+        app.mouse(mouse(MouseEventKind::ScrollDown, area.y + 1));
+        assert!(app.popup.as_ref().unwrap().selected > 0 || from > 0);
+        let click = MouseEventKind::Down(MouseButton::Left);
+        // The border does nothing.
+        app.mouse(mouse(click, area.y));
+        assert!(app.popup.is_some() && app.position() == before);
+        app.mouse(mouse(click, area.y + 1));
+        assert!(app.popup.is_none());
+        let line = app.rust_doc.line(app.rust.cursor);
+        assert!(line.contains("pub enum UdtEnum"), "{line}");
+
+        // Help scrolls, and a click outside closes it without moving.
+        press(&mut app, &mut terminal, "?");
+        let before = app.position();
+        app.mouse(mouse(MouseEventKind::ScrollDown, area.y));
+        assert_eq!(app.popup.as_ref().unwrap().scroll, 3);
+        let mut outside = mouse(click, 5);
+        outside.column = 0;
+        app.mouse(outside);
+        assert!(app.popup.is_none() && app.position() == before);
     }
 
     #[test]
