@@ -13,7 +13,8 @@ const MAX_ANCHORS: usize = 4000;
 /// The same for the calls followed to find them: helpers that call each other
 /// can be walked in endless orders without another host call.
 const MAX_STEPS_EACH: usize = 50_000;
-/// And for all exports together.
+/// And for all exports together. Finding which exports use a function has as
+/// many steps of its own.
 const MAX_STEPS: usize = 2_000_000;
 /// Helpers that call helpers this deep are not followed: the walk uses the
 /// thread's stack.
@@ -47,6 +48,9 @@ pub struct WatDoc {
     pub lines: Vec<String>,
     pub functions: Vec<WatFn>,
     pub exports: Vec<WatExport>,
+    /// Whether every export's calls were followed, so that `used_by` is
+    /// complete.
+    all_followed: bool,
 }
 
 enum Step {
@@ -101,13 +105,19 @@ impl WatDoc {
         let calls_host = calls_host(&bodies);
         // Shared by all exports, since a contract can have thousands.
         let mut left = MAX_STEPS;
+        let mut left_to_reach = MAX_STEPS;
+        let mut all_followed = true;
         let mut exports = Vec::new();
         for export in module.exports.contract_functions() {
-            let mut reached = BTreeSet::new();
-            if left > 0 {
+            // An export uses itself, even if its calls are not followed.
+            let mut reached = BTreeSet::from([export.func_index]);
+            if left_to_reach > 0 {
+                reached.clear();
                 reach(export.func_index, &bodies, &mut reached);
+                left_to_reach = left_to_reach.saturating_sub(reached.len());
+            } else {
+                all_followed = false;
             }
-            left = left.saturating_sub(reached.len());
             for f in &mut functions {
                 if reached.contains(&f.index) {
                     f.used_by.push(export.name.clone());
@@ -142,7 +152,19 @@ impl WatDoc {
             lines,
             functions,
             exports,
+            all_followed,
         })
+    }
+
+    /// Which exports use a function, in words.
+    pub fn users(&self, function: &WatFn) -> String {
+        let names = function.used_by.join(", ");
+        match (names.as_str(), self.all_followed) {
+            ("", true) => "not reached by a direct call".into(),
+            ("", false) => "the contract has too many calls to tell what uses it".into(),
+            (names, true) => format!("used by {names}"),
+            (names, false) => format!("used by {names}, and maybe by others"),
+        }
     }
 
     pub fn function_at(&self, line: usize) -> Option<&WatFn> {
@@ -399,6 +421,17 @@ mod tests {
         };
         assert!(!run(0));
         assert!(run(last - 100));
+    }
+
+    #[test]
+    fn functions_are_not_called_unused_when_calls_were_not_followed() {
+        let mut wat = WatDoc::new(&two_functions(["go", "again"])).unwrap();
+        assert_eq!(wat.users(&wat.functions[1]), "used by go, again");
+        wat.functions[1].used_by.clear();
+        assert_eq!(wat.users(&wat.functions[1]), "not reached by a direct call");
+        wat.all_followed = false;
+        assert!(wat.users(&wat.functions[1]).contains("too many calls"));
+        assert!(wat.users(&wat.functions[0]).contains("maybe by others"));
     }
 
     #[test]

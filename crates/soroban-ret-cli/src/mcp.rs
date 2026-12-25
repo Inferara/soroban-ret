@@ -518,11 +518,7 @@ fn read_bytecode(
     };
     let f = found.ok_or("There is no function with this index: it may be an imported host call")?;
     let shown = window(f.lines.clone(), start_line)?;
-    let mut out = format!("Function {}", f.index);
-    if !f.used_by.is_empty() {
-        let _ = write!(out, ", used by {}", f.used_by.join(", "));
-    }
-    out.push('\n');
+    let mut out = format!("Function {}, {}\n", f.index, wat.users(f));
     numbered(&mut out, shown.clone(), |n| wat.lines[n].as_str());
     more(&mut out, &shown, &f.lines);
     // Most contracts are done in a moment, so a first call can have matches too.

@@ -1947,10 +1947,7 @@ impl App {
                 },
                 Some(t) => uncertain(t.lines.len()),
                 None => match self.wat_doc.function_at(self.wat.cursor) {
-                    Some(f) if f.used_by.is_empty() => {
-                        format!("Function {}: not reached by a direct call", f.index)
-                    }
-                    Some(f) => format!("Function {}, used by {}", f.index, f.used_by.join(", ")),
+                    Some(f) => format!("Function {}, {}", f.index, self.wat_doc.users(f)),
                     None => String::new(),
                 },
             },
