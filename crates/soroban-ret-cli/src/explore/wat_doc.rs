@@ -42,8 +42,11 @@ pub struct WatExport {
     /// Host calls in text order, helpers expanded where they are called.
     /// `None` when there are too many to match.
     pub anchors: Option<Vec<WatAnchor>>,
-    /// Whether it can call a function chosen while running, through the
-    /// table, which the calls above then do not cover.
+    /// The host calls it can reach through the table, where the function
+    /// called is chosen while running. They have no place in the order above.
+    pub via_table: Vec<Anchor>,
+    /// Whether it can call a function chosen while running that could not be
+    /// followed, so that the calls here do not cover it.
     pub indirect: bool,
 }
 
@@ -110,6 +113,20 @@ impl WatDoc {
         // Helpers that never reach the host add nothing to match, and skipping
         // them keeps the expansion below as small as its output.
         let calls_host = calls_host(&bodies);
+        let table = read_table(wasm, &module);
+        // What any call through the table can reach.
+        let mut by_table = BTreeSet::new();
+        for index in table.iter().flatten() {
+            reach(*index, &bodies, &table, &mut by_table);
+        }
+        let hosts = |index: &u32| {
+            let steps = bodies.get(index).into_iter().flatten();
+            steps.filter_map(|step| match step {
+                Step::Host(host) => Some(host.anchor.clone()),
+                Step::Call(_) | Step::Indirect => None,
+            })
+        };
+        let via_table: Vec<Anchor> = by_table.iter().flat_map(hosts).collect();
         // Shared by all exports, since a contract can have thousands.
         let mut left = MAX_STEPS;
         let mut left_to_reach = MAX_STEPS;
@@ -121,7 +138,7 @@ impl WatDoc {
             let followed = left_to_reach > 0;
             if followed {
                 reached.clear();
-                reach(export.func_index, &bodies, &mut reached);
+                reach(export.func_index, &bodies, &table, &mut reached);
                 left_to_reach = left_to_reach.saturating_sub(reached.len());
             } else {
                 all_followed = false;
@@ -154,11 +171,16 @@ impl WatDoc {
                 let steps = bodies.get(index).into_iter().flatten();
                 steps.into_iter().any(|step| matches!(step, Step::Indirect))
             };
+            let indirect = !followed || reached.iter().any(indirect);
             exports.push(WatExport {
                 name: export.name.clone(),
                 line,
                 anchors: complete.then_some(anchors),
-                indirect: !followed || reached.iter().any(indirect),
+                via_table: match (indirect, &table) {
+                    (true, Some(_)) => via_table.clone(),
+                    _ => Vec::new(),
+                },
+                indirect: indirect && (!followed || table.is_none()),
             });
         }
         Ok(WatDoc {
@@ -292,20 +314,77 @@ fn host_anchor(name: &str, constant: Option<i64>) -> Anchor {
     }
 }
 
-fn reach(index: u32, bodies: &HashMap<u32, Vec<Step>>, seen: &mut BTreeSet<u32>) {
+/// The functions that a call through the table can run. `None` when the
+/// table is not only what the contract's elements put in it.
+fn read_table(wasm: &[u8], module: &WasmModule) -> Option<BTreeSet<u32>> {
+    use wasmparser::ElementItems;
+    let mut table = BTreeSet::new();
+    for payload in Parser::new(0).parse_all(wasm) {
+        match payload.ok()? {
+            Payload::ElementSection(elements) => {
+                for element in elements {
+                    match element.ok()?.items {
+                        ElementItems::Functions(indices) => {
+                            for index in indices {
+                                table.insert(index.ok()?);
+                            }
+                        }
+                        ElementItems::Expressions(_, values) => {
+                            for value in values {
+                                for op in value.ok()?.get_operators_reader() {
+                                    match op.ok()? {
+                                        Operator::RefFunc { function_index } => {
+                                            table.insert(function_index);
+                                        }
+                                        Operator::RefNull { .. } | Operator::End => {}
+                                        _ => return None,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(body) => {
+                for op in body.get_operators_reader().ok()? {
+                    // The code can put any function it has a reference to there.
+                    if matches!(
+                        op.ok()?,
+                        Operator::TableSet { .. }
+                            | Operator::TableFill { .. }
+                            | Operator::TableCopy { .. }
+                            | Operator::TableGrow { .. }
+                    ) {
+                        return None;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // A host function in the table is called without a call to follow.
+    let ours = table.iter().all(|i| *i >= module.num_imported_functions);
+    ours.then_some(table)
+}
+
+/// Adds what `index` can run to `seen`. A call through the table can run any
+/// function in it.
+fn reach(
+    index: u32,
+    bodies: &HashMap<u32, Vec<Step>>,
+    table: &Option<BTreeSet<u32>>,
+    seen: &mut BTreeSet<u32>,
+) {
     let mut todo = vec![index];
     while let Some(index) = todo.pop() {
         if seen.insert(index) {
-            todo.extend(
-                bodies
-                    .get(&index)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|step| match step {
-                        Step::Call(callee) => Some(*callee),
-                        Step::Host(_) | Step::Indirect => None,
-                    }),
-            );
+            for step in bodies.get(&index).into_iter().flatten() {
+                match step {
+                    Step::Call(callee) => todo.push(*callee),
+                    Step::Indirect => todo.extend(table.iter().flatten()),
+                    Step::Host(_) => {}
+                }
+            }
         }
     }
 }

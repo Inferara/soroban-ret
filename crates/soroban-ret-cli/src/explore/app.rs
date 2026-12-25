@@ -11,7 +11,7 @@ use super::rust_doc::RustDoc;
 use super::storage::{self, Access};
 use super::theme::{self, Theme};
 use super::view::{Place, Spot};
-use super::wat_doc::WatDoc;
+use super::wat_doc::{WatAnchor, WatDoc};
 use crate::{docs, portal};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -1545,8 +1545,19 @@ impl App {
         // A helper that is given the kind hides it in the bytecode, where the
         // Rust may have it.
         let written: Vec<Durability> = self.written(name).collect();
-        if facts.writes.contains(&None) && !written.is_empty() {
-            facts.writes.remove(&None);
+        if facts.writes.contains(&None) {
+            // Only where the Rust has every write is none of them left hidden.
+            let writes = |a: &&WatAnchor| {
+                matches!(&*a.anchor.call, "put_contract_data" | "del_contract_data")
+            };
+            let in_bytecode = (export.anchors.iter().flatten()).filter(writes).count();
+            let hidden_in_table = (export.via_table.iter()).any(|a| {
+                a.durability.is_none()
+                    && matches!(&*a.call, "put_contract_data" | "del_contract_data")
+            });
+            if written.len() >= in_bytecode && !hidden_in_table {
+                facts.writes.remove(&None);
+            }
             facts.writes.extend(written.into_iter().map(Some));
         }
         Some(facts)
@@ -1656,6 +1667,9 @@ impl App {
             for kind in kinds.filter(|kind| !written.contains(kind)) {
                 missing.push(format!("{name} ({})", storage::kind_name(*kind)));
             }
+            if facts.as_ref().is_some_and(|f| f.writes.contains(&None)) {
+                missing.push(format!("{name} (kind not shown)"));
+            }
         }
         if !missing.is_empty() && matches!(self.state, State::Ready) {
             out += "\n Writes that are in the bytecode but not in the list above, because the Rust lacks them:\n";
@@ -1696,8 +1710,13 @@ impl App {
             "Often meant, as for a one-time setup or a step anyone may take. Worth reading first.",
         );
         worth(
+            "MAY DO MORE THAN IS SEEN HERE, WITHOUT REQUIRING AUTHORIZATION",
+            names(&|f| f.may_do_more() && !f.changes_itself() && !f.authorizes),
+            "They make a call that could not be followed. Nothing shows that they change anything.",
+        );
+        worth(
             "ONLY CALL OTHER CONTRACTS, WITHOUT REQUIRING AUTHORIZATION THEMSELVES",
-            names(&|f| f.calls_out && !f.changes_itself() && !f.authorizes),
+            names(&|f| f.calls_out && !f.changes_itself() && !f.may_do_more() && !f.authorizes),
             "The contract that is called may require it.",
         );
         out += "\n HOW FAR TO TRUST THIS\n \
@@ -1705,7 +1724,7 @@ impl App {
                 what is named here is in the code that the function can run, though it may sit\n \
                 behind a condition. And a write, a call to another contract, a deployment or a\n \
                 change of code that is not named is not there, with two exceptions: what another\n \
-                contract does or requires when it is called, and a function chosen while running,\n \
+                contract does or requires when it is called, and a call that could not be followed,\n \
                 which is said where it happens.\n \
                 The storage list is read from the recovered Rust, so it is as complete as the Rust\n \
                 is: an entry can be missing or without a name where the Rust has gaps.\n\n \
@@ -3106,15 +3125,24 @@ mod tests {
             "{about}"
         );
 
-        // A function chosen while running can do what is not listed.
+        // A function chosen while running is one of those in the table. Here
+        // none of them reaches the host, so nothing more can happen.
         let app = explore_mainnet("phoenix-amm-CCLZRD4E");
-        assert!(app.facts("simulate_swap").unwrap().indirect);
-        assert!(!app.facts("query_admin").unwrap().indirect);
+        let simulate = app.facts("simulate_swap").unwrap();
+        assert_eq!(simulate.phrases(), ["calls other contracts"]);
         let about = app.about();
+        let only_call = about.split("ONLY CALL OTHER CONTRACTS").nth(1);
+        assert!(only_call.unwrap().contains("simulate_swap"), "{about}");
+
+        // Where the Rust lacks writes, one of a hidden kind stays said.
+        let app = explore_mainnet("aqua-rewards-CCY2PXGM");
+        let phrases = app.facts("get_unused_reward").unwrap().phrases();
         assert!(
-            about.contains("calls other contracts, may do more through a function chosen"),
-            "{about}"
+            phrases.iter().any(|p| p.ends_with("of a kind not shown")),
+            "{phrases:?}"
         );
+        assert!(app.about().contains("get_unused_reward (kind not shown)"));
+
         // The admin's key is text, and is listed as that.
         assert!(about.contains(" \"p_admin\", instance\n"), "{about}");
 

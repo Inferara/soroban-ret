@@ -32,11 +32,12 @@ impl Facts {
             indirect: export.indirect,
             ..Facts::default()
         };
-        for anchor in export.anchors.as_ref()? {
-            match anchor.anchor.call.as_str() {
+        let direct = export.anchors.as_ref()?.iter().map(|a| &a.anchor);
+        for anchor in direct.chain(&export.via_table) {
+            match anchor.call.as_str() {
                 "require_auth" | "require_auth_for_args" => facts.authorizes = true,
                 "put_contract_data" | "del_contract_data" => {
-                    facts.writes.insert(anchor.anchor.durability);
+                    facts.writes.insert(anchor.durability);
                 }
                 "contract_event" => facts.events = true,
                 "call" | "try_call" => facts.calls_out = true,
@@ -68,17 +69,17 @@ impl Facts {
         !self.writes.is_empty() || acts.contains(&true)
     }
 
-    /// Whether a call can change the contract's own data or code, or make
-    /// contracts and code, rather than only call others and publish events.
+    /// Whether a call is seen to change the contract's own data or code, or
+    /// to make contracts and code, rather than only call others and publish
+    /// events.
     pub fn changes_itself(&self) -> bool {
-        let acts = [
-            self.upgrades,
-            self.deploys,
-            self.uploads,
-            self.unknown,
-            self.indirect,
-        ];
+        let acts = [self.upgrades, self.deploys, self.uploads];
         !self.writes.is_empty() || acts.contains(&true)
+    }
+
+    /// Whether it may do what is not seen here.
+    pub fn may_do_more(&self) -> bool {
+        self.unknown || self.indirect
     }
 
     /// The facts as phrases, the most telling first.
@@ -125,7 +126,10 @@ impl Facts {
             phrases.push("calls a host function that is not known here".into());
         }
         if self.indirect {
-            phrases.push("may do more through a function chosen while running".into());
+            phrases.push(
+                "may do more through a function chosen while running, which could not be followed"
+                    .into(),
+            );
         }
         if !self.changes() {
             phrases.push("changes nothing".into());
@@ -162,6 +166,7 @@ mod tests {
             name: "f".into(),
             line: 0,
             anchors: Some(calls.iter().map(anchor).collect()),
+            via_table: Vec::new(),
             indirect: false,
         })
         .unwrap()
@@ -187,6 +192,28 @@ mod tests {
         for call in ["vec_len", "create_executable_tag"] {
             assert_eq!(of_calls(&[(call, None)]).phrases(), ["changes nothing"]);
         }
+        // A call that could not be followed is not called harmless either,
+        // and what the table's functions do counts as the function's own.
+        let mut export = WatExport {
+            name: "f".into(),
+            line: 0,
+            anchors: Some(Vec::new()),
+            via_table: Vec::new(),
+            indirect: true,
+        };
+        let lost = Facts::of(&export).unwrap();
+        assert!(lost.may_do_more() && !lost.changes_itself());
+        assert!(!lost.phrases().contains(&"changes nothing".to_string()));
+        export.indirect = false;
+        export.via_table = vec![crate::explore::link::Anchor {
+            call: "put_contract_data".into(),
+            durability: Some(Durability::Persistent),
+            error_code: None,
+        }];
+        assert_eq!(
+            Facts::of(&export).unwrap().phrases(),
+            ["writes persistent storage"]
+        );
         // A kind that a helper hides is not left out.
         let put = "put_contract_data";
         let mixed = of_calls(&[(put, Some(Durability::Instance)), (put, None)]);
