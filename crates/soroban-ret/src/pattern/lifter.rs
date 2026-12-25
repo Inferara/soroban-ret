@@ -890,6 +890,10 @@ struct LiftContext<'a> {
     /// while they read that name: the new `let` is the name's value only to
     /// the end of this context's block.
     rebound_bindings: Vec<u32>,
+    /// Locals left unknown after an `if` of this context whose arm bound
+    /// them again: unknown after an enclosing `if` too, with no variable
+    /// merged for them.
+    lost_bindings: Vec<u32>,
     /// Locals recovered as loop-carried by the loop dataflow analysis. While
     /// lifting a loop body, `LocalSet`/`LocalTee` to one of these emits an
     /// `Assign { target: var_idx, value }` statement (the loop mutates a real
@@ -1110,6 +1114,7 @@ impl<'a> LiftContext<'a> {
             enum_match_counter: Rc::new(RefCell::new(HashMap::new())),
             phi_protected_locals: Vec::new(),
             rebound_bindings: Vec::new(),
+            lost_bindings: Vec::new(),
             loop_carried_locals: Vec::new(),
             promoted_slots: HashMap::new(),
             dynamic_slots: Rc::new(RefCell::new(HashMap::new())),
@@ -1172,6 +1177,7 @@ impl<'a> LiftContext<'a> {
             enum_match_counter: Rc::clone(&self.enum_match_counter),
             phi_protected_locals: Vec::new(),
             rebound_bindings: Vec::new(),
+            lost_bindings: Vec::new(),
             loop_carried_locals: self.loop_carried_locals.clone(),
             promoted_slots: self.promoted_slots.clone(),
             dynamic_slots: Rc::clone(&self.dynamic_slots),
@@ -14254,6 +14260,39 @@ impl<'a> LiftContext<'a> {
                             true,
                         );
                     }
+                    // A local an arm left unknown after an `if` of its own
+                    // that bound it again is unknown here too. The merge is
+                    // not shown it: it would declare a variable for the
+                    // hole, and a later write to the local would go to that
+                    // variable (PR #275 review).
+                    let mut lost: Vec<(usize, Option<StackVal>, Option<StackVal>)> = Vec::new();
+                    for (terminates, arm_lost, locals) in [
+                        (then_terminates, &then_ctx.lost_bindings, &then_ctx.locals),
+                        (else_terminates, &else_ctx.lost_bindings, &else_ctx.locals),
+                    ] {
+                        if terminates {
+                            continue;
+                        }
+                        for &idx in arm_lost {
+                            let i = idx as usize;
+                            if locals.get(i) == Some(&StackVal::Unknown)
+                                && i < pre_locals.len()
+                                && lost.iter().all(|(l, _, _)| *l != i)
+                            {
+                                lost.push((i, None, None));
+                            }
+                        }
+                    }
+                    for (i, then_was, else_was) in &mut lost {
+                        for (locals, was) in [
+                            (&mut then_ctx.locals, then_was),
+                            (&mut else_ctx.locals, else_was),
+                        ] {
+                            if let Some(v) = locals.get_mut(*i) {
+                                *was = Some(std::mem::replace(v, pre_locals[*i].clone()));
+                            }
+                        }
+                    }
                     if !(then_terminates && else_terminates) {
                         reconcile_branch_locals(
                             &mut self.locals,
@@ -14273,12 +14312,38 @@ impl<'a> LiftContext<'a> {
                             super::restructure::is_exact_if(block_type),
                         );
                     }
+                    for (i, then_was, else_was) in lost {
+                        cov_mark::hit!(local_lost_in_a_nested_if_stays_unknown);
+                        for (locals, was) in [
+                            (&mut then_ctx.locals, then_was),
+                            (&mut else_ctx.locals, else_was),
+                        ] {
+                            if let (Some(v), Some(was)) = (locals.get_mut(i), was) {
+                                *v = was;
+                            }
+                        }
+                        if let Some(v) = self.locals.get_mut(i) {
+                            *v = StackVal::Unknown;
+                        }
+                        self.lost_bindings.push(i as u32);
+                    }
                     // A local an arm bound again under its own name: the new
                     // `let var_N` ends with the arm, and both paths then
                     // hold "the binding `var_N`", so the merge saw nothing
                     // and the local read its value from before the `if` on
                     // every path (issue #66). Which value it has is not
                     // known after the `if`.
+                    //
+                    // Not where the other arm never falls through and what
+                    // follows the `if` is lifted into the live arm, or the
+                    // live arm's statements are put at this level (both
+                    // below): the new `let` is then in scope for it, and to
+                    // an enclosing `if` it is this context that bound the
+                    // local again (PR #275 review).
+                    let rest_in_the_live_arms_scope = (then_void_exit && !else_terminates)
+                        || (else_void_exit && !then_terminates)
+                        || (super::restructure::is_exact_if(block_type)
+                            && then_terminates != else_terminates);
                     for (terminates, rebound, locals) in [
                         (
                             then_terminates,
@@ -14297,12 +14362,19 @@ impl<'a> LiftContext<'a> {
                         for &idx in rebound {
                             let binding = StackVal::LetBinding(idx);
                             let i = idx as usize;
-                            if pre_locals.get(i) == Some(&binding)
-                                && locals.get(i) == Some(&binding)
-                                && self.locals.get(i) == Some(&binding)
+                            if pre_locals.get(i) != Some(&binding)
+                                || locals.get(i) != Some(&binding)
+                                || self.locals.get(i) != Some(&binding)
                             {
+                                continue;
+                            }
+                            if rest_in_the_live_arms_scope {
+                                cov_mark::hit!(local_rebound_in_the_live_arm_keeps_its_binding);
+                                self.rebound_bindings.push(idx);
+                            } else {
                                 cov_mark::hit!(local_rebound_in_an_arm_is_unknown_after_it);
                                 self.locals[i] = StackVal::Unknown;
+                                self.lost_bindings.push(idx);
                             }
                         }
                     }
@@ -14542,6 +14614,8 @@ impl<'a> LiftContext<'a> {
                         // The block ends on the staying path.
                         self.stack = rest.stack;
                         self.locals = rest.locals;
+                        self.rebound_bindings.extend(rest.rebound_bindings);
+                        self.lost_bindings.extend(rest.lost_bindings);
                         self.memory_stores = rest.memory_stores;
                         break;
                     }

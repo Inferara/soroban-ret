@@ -4860,6 +4860,59 @@ fn a_local_set_again_in_an_arm_is_not_read_as_the_first_call() {
     assert!(flat.contains("(&symbol_short!(\"k\"), &pop)"), "{src}");
 }
 
+/// The local set again in the only arm that goes on (the other returns):
+/// what follows reads the second call's value (PR #275 review).
+#[test]
+fn a_local_set_again_in_the_only_live_arm_keeps_its_value() {
+    let test = "call $sequence i64.const 32 i64.shr_u i64.const 4 i64.ne";
+    let call = call_unchecked(POP);
+    let body = format!(
+        "{call} local.set $a
+         {test} if i64.const 2 return else {call} local.set $a end {}",
+        stored(12302, "a"),
+    );
+    let src = {
+        cov_mark::check!(local_rebound_in_the_live_arm_keeps_its_binding);
+        with_checked_calls(&body)
+    };
+    let flat = squashed(&src);
+    assert_eq!(flat.matches("&symbol_short!(\"pop\")").count(), 2, "{src}");
+    assert!(!flat.contains("todo!("), "{src}");
+    // Set again two `if`s deep, then set from the parameter after them: the
+    // last store is the parameter's, and no variable is declared for the
+    // hole.
+    let nested = format!(
+        "{call} local.set $a {}
+         {test} if {test} if {call} local.set $a {} end end
+         local.get $pool local.set $a {}",
+        stored(12302, "a"),
+        stored(12046, "a"),
+        stored(12558, "a"),
+    );
+    let src = {
+        cov_mark::check!(local_lost_in_a_nested_if_stays_unknown);
+        with_checked_calls(&nested)
+    };
+    let flat = squashed(&src);
+    assert_eq!(flat.matches("&symbol_short!(\"pop\")").count(), 2, "{src}");
+    assert!(flat.contains("(&symbol_short!(\"l\"), &pool)"), "{src}");
+    assert!(!flat.contains("todo!("), "{src}");
+    // The same without the last write: a hole after both `if`s.
+    let read = format!(
+        "{call} local.set $a
+         {test} if {test} if {call} local.set $a end end {}",
+        stored(12558, "a"),
+    );
+    let src = with_checked_calls(&read);
+    let flat = squashed(&src);
+    assert_eq!(flat.matches("&symbol_short!(\"pop\")").count(), 2, "{src}");
+    assert!(
+        flat.contains("(&symbol_short!(\"l\"), todo!(\"unknown value\"))"),
+        "{src}"
+    );
+    assert_eq!(flat.matches("todo!(").count(), 1, "{src}");
+}
+
 /// A checked result in two locals, one of them then set from a second call:
 /// two calls (PR #270 review).
 #[test]
