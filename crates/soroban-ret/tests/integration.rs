@@ -4611,6 +4611,71 @@ fn a_branch_to_a_panic_is_not_passed_over() {
     assert!(flat.contains("has(&symbol_short!(\"p\"))"), "{src}");
 }
 
+/// A list `27, 11` whose elements are stored through two pointers, so both
+/// stores have the instruction offset `0`, after an unrelated store at offset
+/// `16`. Told apart by that offset, the second element hid the first and the
+/// list was `11, 43`; the elements are the stores to the list's two words
+/// (issue #66).
+#[test]
+fn list_elements_stored_through_two_pointers_are_both_read() {
+    // The spec of `f() -> Vec<u64>`, XDR.
+    let wat = r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\00\00\00\00\01\00\00\03\ea\00\00\00\06")
+      (import "v" "g" (func $vec_new (param i64 i64) (result i64)))
+      (import "i" "_" (func $encode (param i64) (result i64)))
+      (memory 1)
+      (global $sp (mut i32) (i32.const 65536))
+      (func $vec (param i32 i32) (result i64)
+        local.get 0
+        i64.extend_i32_u
+        i64.const 32
+        i64.shl
+        i64.const 4
+        i64.or
+        local.get 1
+        i64.extend_i32_u
+        i64.const 32
+        i64.shl
+        i64.const 4
+        i64.or
+        call $vec_new)
+      (func (export "f") (result i64)
+        (local $fp i32) (local $out i64)
+        global.get $sp
+        i32.const 32
+        i32.sub
+        local.tee $fp
+        global.set $sp
+        local.get $fp
+        i64.const 43
+        call $encode
+        i64.store offset=16
+        local.get $fp
+        i64.const 27
+        call $encode
+        i64.store
+        local.get $fp
+        i32.const 8
+        i32.add
+        i64.const 11
+        call $encode
+        i64.store
+        local.get $fp
+        i32.const 2
+        call $vec
+        local.set $out
+        local.get $fp
+        i32.const 32
+        i32.add
+        global.set $sp
+        local.get $out))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    cov_mark::check!(elements_by_the_word_stored);
+    let src = decompile(&wasm).expect("decompile");
+    let flat = squashed(&src);
+    assert!(flat.contains("vec![&env, 27, 11]"), "{src}");
+}
+
 /// A list encoded by a counted loop, `3, 11`, its first element written again
 /// only where a key exists: the frame holds that later value, which is the
 /// element on one path only. Read off the frame, the list was the same two
