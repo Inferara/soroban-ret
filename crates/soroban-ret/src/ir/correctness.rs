@@ -10084,8 +10084,13 @@ fn keep_collections_read_after_a_mutation(
             for_each_stmt(&rest, &mut |s| {
                 again |= matches!(s, SorobanStmt::Expr(e) if e == call);
             });
-            let copy = format!("{name}_before");
-            if used && read && !again && taken.insert(copy.clone()) {
+            if used && read && !again {
+                let mut copy = format!("{name}_before");
+                let mut n = 2;
+                while !taken.insert(copy.clone()) {
+                    copy = format!("{name}_before_{n}");
+                    n += 1;
+                }
                 cov_mark::hit!(collection_read_after_its_mutation);
                 let SorobanExpr::MethodCall { object, .. } = call else {
                     unreachable!("a mutation is a call");
@@ -15681,5 +15686,9 @@ mod tests {
         let auth = SorobanExpr::RequireAuth(Box::new(SorobanExpr::Param("v_before".into())));
         let out = changed(Some(SorobanStmt::Expr(auth)));
         assert!(!out.contains("name: \"v_before\""), "{out}");
+        assert!(
+            out.contains("object: NamedLocal(\"v_before_2\"), method: \"slice\""),
+            "{out}"
+        );
     }
 }
