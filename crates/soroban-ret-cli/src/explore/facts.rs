@@ -41,7 +41,7 @@ impl Facts {
                 | "create_asset_contract"
                 | "create_contract_with_constructor"
                 | "create_external_ref_contract" => facts.deploys = true,
-                "upload_wasm" | "create_executable_tag" => facts.uploads = true,
+                "upload_wasm" => facts.uploads = true,
                 name => facts.unknown |= docs::find(name).is_none(),
             }
         }
@@ -159,10 +159,10 @@ mod tests {
         );
         let new = of_calls(&[("added_in_a_later_protocol", None)]);
         assert!(new.changes() && !new.phrases().contains(&"changes nothing".to_string()));
-        assert_eq!(
-            of_calls(&[("vec_len", None)]).phrases(),
-            ["changes nothing"]
-        );
+        // A tag only names code: it is an object, and nothing on the ledger.
+        for call in ["vec_len", "create_executable_tag"] {
+            assert_eq!(of_calls(&[(call, None)]).phrases(), ["changes nothing"]);
+        }
         // A kind that a helper hides is not left out.
         let put = "put_contract_data";
         let mixed = of_calls(&[(put, Some(Durability::Instance)), (put, None)]);
