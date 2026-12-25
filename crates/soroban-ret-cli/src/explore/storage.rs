@@ -117,6 +117,22 @@ fn name_of(code: &str) -> String {
     ] {
         key = key.replace(from, to);
     }
+    // A key of several parts is named by its first: the others are values,
+    // which differ from one use to the next.
+    for (open, close) in [("vec![", ']'), ("(", ')')] {
+        if let Some(inside) = key.strip_prefix(open).and_then(|k| k.strip_suffix(close)) {
+            let parts = parts(inside);
+            let named = parts.iter().position(|part| *part != "&env");
+            if let Some(named) = named.filter(|named| parts.len() > named + 1) {
+                let before = parts[..named].iter().map(|part| format!("{part}, "));
+                let before: String = before.collect();
+                return format!("{open}{before}{}, ..{close}", value(parts[named]));
+            }
+            if let (Some(named), "vec![") = (named, open) {
+                return key.replace(parts[named], &value(parts[named]));
+            }
+        }
+    }
     let Some((name, _)) = key.split_once('(') else {
         return key;
     };
@@ -131,6 +147,43 @@ fn name_of(code: &str) -> String {
     } else {
         key
     }
+}
+
+/// A value without the conversion around it:
+/// `IntoVal::<_, Val>::into_val(&(X), &env)` is `X`.
+fn value(code: &str) -> String {
+    let inside = code
+        .strip_prefix("IntoVal::<_, Val>::into_val(&(")
+        .and_then(|rest| rest.strip_suffix("), &env)"));
+    inside.unwrap_or(code).to_string()
+}
+
+/// The parts of a list, which commas outside of brackets, type arguments and
+/// text separate.
+fn parts(list: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut depth, mut text, mut start) = (0, false, 0);
+    let mut before = ' ';
+    for (at, c) in list.char_indices() {
+        match c {
+            '"' if before != '\\' => text = !text,
+            _ if text => {}
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            // Only `::<` opens type arguments; elsewhere it compares.
+            '<' if before == ':' => depth += 1,
+            '>' if before != '-' && before != '=' && depth > 0 => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(list[start..at].trim());
+                start = at + 1;
+            }
+            _ => {}
+        }
+        before = c;
+    }
+    parts.push(list[start..].trim());
+    parts.retain(|part| !part.is_empty());
+    parts
 }
 
 /// The name in `.name::<..>(`, and what follows the bracket.
@@ -184,6 +237,14 @@ mod tests {
             ],
             &a,
         );
+        for hash in [\"hash\", \"env.crypto().sha256(&bytes_1)\", \"todo!(\\\"unknown value\\\")\"] {
+            env.storage().persistent().has(&vec![
+                &env,
+                IntoVal::<_, Val>::into_val(&(Symbol::new(&env, \"Pools, all\")), &env),
+                IntoVal::<_, Val>::into_val(&(hash), &env),
+            ]);
+        }
+        env.storage().temporary().has(&(symbol_short!(\"A\"), a.clone()));
     }
 }";
         let found: Vec<_> = uses(&RustDoc::new(code.into()))
@@ -202,6 +263,13 @@ mod tests {
         assert_eq!(
             found,
             [
+                (
+                    "(symbol_short!(\"A\"), ..)".into(),
+                    "temporary",
+                    "read",
+                    put.clone(),
+                    33
+                ),
                 (
                     "DataKey::Balance(..)".into(),
                     "persistent",
@@ -249,8 +317,15 @@ mod tests {
                     "vec![&env, Symbol::new(&env, \"Fee\")]".into(),
                     "instance",
                     "written",
-                    put,
+                    put.clone(),
                     19
+                ),
+                (
+                    "vec![&env, Symbol::new(&env, \"Pools, all\"), ..]".into(),
+                    "persistent",
+                    "read",
+                    put,
+                    27
                 ),
             ]
         );
