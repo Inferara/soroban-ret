@@ -332,7 +332,12 @@ const EXECUTED_FN_FLOOR: usize = 616;
 ///
 /// 20208: aqua-rewards' role checks are read whole, and aqua-amm's upgrade
 /// deadline and token set counter.
-const HOLE_CASE_CEILING: usize = 20208;
+///
+/// 20081: the ownership transfers of both aqua contracts are read whole
+/// (`commit_`, `apply_` and `revert_transfer_ownership`), with aqua-amm's
+/// `apply_upgrade` and `revert_upgrade`, aqua-rewards' `revert_upgrade` and
+/// `get_protocol_fees`, and the blend pools' `cancel_set_reserve`.
+const HOLE_CASE_CEILING: usize = 20081;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -415,7 +420,9 @@ const HOLE_CASE_CEILING: usize = 20208;
 /// 254 (see [`HOLE_CASE_CEILING`]).
 ///
 /// 228 (see [`HOLE_CASE_CEILING`]).
-const HOLE_FN_CEILING: usize = 228;
+///
+/// 219 (see [`HOLE_CASE_CEILING`]).
+const HOLE_FN_CEILING: usize = 219;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against

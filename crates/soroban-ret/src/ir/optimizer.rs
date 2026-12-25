@@ -8579,6 +8579,21 @@ fn derive_name_from_expr(expr: &SorobanExpr) -> Option<String> {
             derive_name_from_expr(value)
         }
 
+        // A number picked by a name (`if role_name == "Admin" { 0 } ..`).
+        SorobanExpr::Select { cond, then_val, .. }
+            if matches!(**then_val, SorobanExpr::I32Literal(_))
+                && matches!(&**cond, SorobanExpr::Eq(_, s)
+                    if matches!(**s, SorobanExpr::SymbolLiteral(_))) =>
+        {
+            match &**cond {
+                SorobanExpr::Eq(name, _) => match &**name {
+                    SorobanExpr::Param(p) => Some(format!("{p}_index")),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+
         // Method call → derive from method name for specific patterns
         SorobanExpr::MethodCall { method, object, .. } => {
             match method.as_str() {

@@ -1033,6 +1033,11 @@ struct LiftContext<'a> {
     /// Locals holding a decoded `bool` parameter, with the parameter's name
     /// (see [`decoded_bool_param_locals`]). Top-level function only.
     bool_param_locals: Rc<Vec<(u32, String)>>,
+    /// The numbers a name was mapped to ([`Self::try_lower_symbol_index`]), by
+    /// the binding that holds the number: the values it can still have here. A
+    /// guard that leaves narrows them for what follows, so each context has
+    /// its own.
+    index_domains: HashMap<u32, Vec<i32>>,
     /// The WASM function whose body this context lifts (the callee, in an
     /// inlined call), when known. Child contexts lift the same body.
     func_index: Option<u32>,
@@ -1127,6 +1132,7 @@ impl<'a> LiftContext<'a> {
             raw_u32_param_locals: Rc::new(Vec::new()),
             raw_param_compare: None,
             bool_param_locals: Rc::new(Vec::new()),
+            index_domains: INDEX_DOMAINS.with(|d| d.borrow().clone()),
             func_index: None,
             loop_entry_locals: Rc::new(HashMap::new()),
             try_call_ok_statuses: Rc::new(RefCell::new(Vec::new())),
@@ -1190,6 +1196,7 @@ impl<'a> LiftContext<'a> {
             raw_u32_param_locals: Rc::clone(&self.raw_u32_param_locals),
             raw_param_compare: None,
             bool_param_locals: Rc::clone(&self.bool_param_locals),
+            index_domains: self.index_domains.clone(),
             func_index: self.func_index,
             loop_entry_locals: Rc::clone(&self.loop_entry_locals),
             try_call_ok_statuses: Rc::clone(&self.try_call_ok_statuses),
@@ -2686,6 +2693,13 @@ impl<'a> LiftContext<'a> {
         let Some((StackVal::FrameSlot(id, base), extra)) = args.split_first() else {
             return None;
         };
+        if let [index] = extra
+            && num_results == 0
+            && base.is_static()
+            && let Some((r, cases)) = self.index_cases(index)
+        {
+            return self.lower_index_option_getter(target, *id, base.base, r, &cases);
+        }
         let consts: Vec<DkVal> = extra
             .iter()
             .map(|a| match a {
@@ -2716,6 +2730,23 @@ impl<'a> LiftContext<'a> {
             proto_enumerate_seeded(self.wasm_module, target, &dk, &[ProtoNode::Param(0)])
         };
         let getter = paths.as_deref().and_then(classify_option_getter_out)?;
+        let key = match &getter.key {
+            DkVal::StrObj(s) => SorobanExpr::StringLiteral(s.clone()),
+            other => dk_result_to_const_key(other)?,
+        };
+        self.lower_option_getter(*id, base.base, &getter, key)
+    }
+
+    /// The statements of a proven `Option` getter
+    /// ([`classify_option_getter_out`]) that reads `key` and writes at frame
+    /// slot `(id, base)`.
+    fn lower_option_getter(
+        &mut self,
+        id: u32,
+        base: i32,
+        getter: &ProtoOptionGetter,
+        key: SorobanExpr,
+    ) -> Option<bool> {
         // The helper traps unless the value carries the asserted tag: only
         // the object tags whose `TryFromVal` makes exactly that check
         // (`Address`, `Map`, `Vec`). The read's type is left to the consumer.
@@ -2725,10 +2756,6 @@ impl<'a> LiftContext<'a> {
             OptionOutLayout::Object if getter.decoded || matches!(getter.tag, 75..=77) => 8,
             OptionOutLayout::U32 => 4,
             OptionOutLayout::Object => return None,
-        };
-        let key = match &getter.key {
-            DkVal::StrObj(s) => SorobanExpr::StringLiteral(s.clone()),
-            other => dk_result_to_const_key(other)?,
         };
         let var_idx = {
             let mut ctr = self.next_frame_id.borrow_mut();
@@ -2782,11 +2809,11 @@ impl<'a> LiftContext<'a> {
             }))
         };
         let mut slots = self.frame_slots.borrow_mut();
-        slots.insert((*id, base.base), on("is_some"));
-        slots.insert((*id, base.base + value_off), on("unwrap"));
+        slots.insert((id, base), on("is_some"));
+        slots.insert((id, base + value_off), on("unwrap"));
         drop(slots);
-        self.note_slot_written((*id, base.base));
-        self.note_slot_written((*id, base.base + value_off));
+        self.note_slot_written((id, base));
+        self.note_slot_written((id, base + value_off));
         self.found_host_calls = true;
         cov_mark::hit!(proto_option_getter_out_recovered);
         Some(true)
@@ -4352,12 +4379,29 @@ impl<'a> LiftContext<'a> {
                 if FUNCTION_PARAMS.with(|p| is_u64_expr(e, &p.borrow())))
         };
         // A `u64` plus a constant too (aqua's upgrade deadline, `timestamp +
-        // DELAY`, issue #66).
+        // DELAY`, issue #66), and a constant.
         let is_u64 = |v: &StackVal| {
             is_u64_read(v)
                 || matches!(v, StackVal::BinOp(a, BinOper::Add, k)
                     if is_u64_read(a) && matches!(**k, StackVal::I64(k) if k >= 0))
         };
+        // A constant is the `u64` it encodes (the `0` aqua clears a deadline
+        // with).
+        let constant = match args {
+            [out @ StackVal::FrameSlot(..), StackVal::I64(k)] => Some([
+                out.clone(),
+                StackVal::HostCallResult(Shared::new(SorobanExpr::U64Literal(
+                    u64::try_from(*k).ok()?,
+                ))),
+            ]),
+            _ => None,
+        };
+        let is_u64 = |v: &StackVal| {
+            is_u64(v)
+                || matches!(v, StackVal::HostCallResult(e)
+                    if matches!(**e, SorobanExpr::U64Literal(_)))
+        };
+        let args = constant.as_ref().map_or(args, |a| a.as_slice());
         match (args, num_results) {
             ([StackVal::FrameSlot(id, base), v], 0)
                 if base.is_static()
@@ -4619,6 +4663,431 @@ impl<'a> LiftContext<'a> {
             .borrow()
             .get(&(id, off))
             .is_some_and(|t| slots.get(&(id, off)) == Some(&t.val))
+    }
+
+    /// The SDK's `IntoVal` of a tuple whose `Val`s are passed one by one, `(a:
+    /// i64, b: i64) -> Val` (issue #66: the topics `(event, role)` of aqua's
+    /// ownership events): run on opaque arguments, the helper must give
+    /// exactly the vector of them, in order.
+    #[inline(never)]
+    fn try_lower_value_tuple(
+        &mut self,
+        target: u32,
+        args: &[StackVal],
+        num_results: usize,
+    ) -> Option<bool> {
+        use crate::wasm::ir::{WasmInstr as W, WasmType};
+        let ft = self.wasm_module.get_func_type(target)?;
+        if num_results != 1
+            || !(2..=4).contains(&args.len())
+            || ft.params.len() != args.len()
+            || ft.params.iter().any(|t| *t != WasmType::I64)
+            || ft.results.as_slice() != [WasmType::I64]
+        {
+            return None;
+        }
+        let func = self.wasm_module.get_function(target)?;
+        if func.body.len() > 120
+            || !func.body.iter().any(|i| matches!(i, W::Loop { .. }))
+            || !function_calls_host_in_chain(
+                self.wasm_module,
+                target,
+                HostModule::Vec,
+                "vec_new_from_linear_memory",
+                2,
+            )
+            || !is_pure_key_ctor(self.wasm_module, target)
+        {
+            return None;
+        }
+        let mut ev = DkEval {
+            module: self.wasm_module,
+            mem: HashMap::new(),
+            sp: DkVal::StackPtr(0),
+            steps: 0,
+            gap_zero: None,
+            limits: DkLimits::PROTO_LOOPS,
+            proto: None,
+            static_reads: Vec::new(),
+            unlisted_static: false,
+        };
+        let opaque: Vec<DkVal> = (0..args.len()).map(DkVal::Arg).collect();
+        let DkVal::VecVal(items) = ev.eval_call(target, opaque.clone(), 0)?? else {
+            return None;
+        };
+        if items != opaque {
+            return None;
+        }
+        let items: Vec<SorobanExpr> = args
+            .iter()
+            .map(|a| {
+                stack_val_to_expr(
+                    a,
+                    self.params,
+                    self.registry,
+                    Some(&self.frame_slots.borrow()),
+                )
+            })
+            .collect();
+        if items
+            .iter()
+            .any(|e| expr_contains_unknown(e) || matches!(e, SorobanExpr::Void))
+        {
+            return None;
+        }
+        cov_mark::hit!(value_tuple_encoder_run);
+        self.stack.push(StackVal::HostCallResult(Shared::new(
+            SorobanExpr::VecConstruct(items),
+        )));
+        self.found_host_calls = true;
+        Some(true)
+    }
+
+    /// The numbers `v` can be, by the value of the index binding it is made
+    /// from: the binding, then `(index, number)` for each value the index can
+    /// have here. `v` is the binding, or a constant picked by it.
+    fn index_cases(&self, v: &StackVal) -> Option<(u32, Vec<(i32, i32)>)> {
+        fn binding(v: &StackVal) -> Option<u32> {
+            match v {
+                StackVal::LetBinding(r) => Some(*r),
+                StackVal::HostCallResult(e) => match **e {
+                    SorobanExpr::Local(r) => Some(r),
+                    _ => None,
+                },
+                StackVal::Select { cond, .. } => match &**cond {
+                    StackVal::Compare(a, CmpOp::Eq, _) => binding(a),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        fn at(v: &StackVal, r: u32, index: i32) -> Option<i32> {
+            match v {
+                StackVal::I32(k) => Some(*k),
+                StackVal::Select {
+                    cond,
+                    then_val,
+                    else_val,
+                } => match &**cond {
+                    StackVal::Compare(a, CmpOp::Eq, k) if binding(a) == Some(r) => {
+                        if as_i32_const(k)? == index {
+                            at(then_val, r, index)
+                        } else {
+                            at(else_val, r, index)
+                        }
+                    }
+                    _ => None,
+                },
+                v => (binding(v) == Some(r)).then_some(index),
+            }
+        }
+        let r = binding(v)?;
+        let domain = match self.index_domains.get(&r) {
+            Some(d) => d.clone(),
+            None => INDEX_VALUES.with(|d| d.borrow().get(&r).cloned())?,
+        };
+        let cases = domain
+            .iter()
+            .map(|k| Some((*k, at(v, r, *k)?)))
+            .collect::<Option<Vec<_>>>()?;
+        (!cases.is_empty()).then_some((r, cases))
+    }
+
+    /// What `cond` being `truth` says of the indexes it tests: the values it
+    /// rules out are gone.
+    #[inline(never)]
+    fn narrow_index_domains(&mut self, cond: &StackVal, truth: bool) {
+        if INDEX_VALUES.with(|d| d.borrow().is_empty()) {
+            return;
+        }
+        let (mut cond, mut truth) = (cond, truth);
+        while let StackVal::Eqz(inner) = cond {
+            (cond, truth) = (inner, !truth);
+        }
+        let StackVal::Compare(a, op, b) = cond else {
+            return;
+        };
+        let Some(k) = as_i32_const(b) else {
+            return;
+        };
+        let Some((r, cases)) = self.index_cases(a) else {
+            return;
+        };
+        let holds = |v: i32| match op {
+            CmpOp::Eq => Some(v == k),
+            CmpOp::Ne => Some(v != k),
+            CmpOp::LtU if v >= 0 && k >= 0 => Some(v < k),
+            CmpOp::GeU if v >= 0 && k >= 0 => Some(v >= k),
+            CmpOp::GtU if v >= 0 && k >= 0 => Some(v > k),
+            CmpOp::LeU if v >= 0 && k >= 0 => Some(v <= k),
+            _ => None,
+        };
+        let left: Option<Vec<i32>> = cases
+            .iter()
+            .filter_map(|(i, v)| match holds(*v) {
+                Some(h) if h == truth => Some(Some(*i)),
+                Some(_) => None,
+                None => Some(None),
+            })
+            .collect();
+        if let Some(left) = left {
+            cov_mark::hit!(index_domain_narrowed);
+            self.index_domains.insert(r, left);
+        }
+    }
+
+    /// `if r == k1 { v1 } else if r == k2 { v2 } else { v3 }` for the value each
+    /// index picks; one value for all of them is that value.
+    fn pick_by_index(r: u32, mut cases: Vec<(i32, SorobanExpr)>) -> Option<SorobanExpr> {
+        let (_, mut picked) = cases.pop()?;
+        while let Some((k, v)) = cases.pop() {
+            if v == picked {
+                continue;
+            }
+            picked = SorobanExpr::Select {
+                cond: Box::new(SorobanExpr::Eq(
+                    Box::new(SorobanExpr::Local(r)),
+                    Box::new(SorobanExpr::I32Literal(k)),
+                )),
+                then_val: Box::new(v),
+                else_val: Box::new(picked),
+            };
+        }
+        Some(picked)
+    }
+
+    /// The indexes `fails` of binding `r` end in the contract error `error`:
+    /// say so, and leave the others.
+    fn guard_failing_indexes(&mut self, r: u32, fails: &[i32], error: i64) -> Option<()> {
+        if fails.is_empty() {
+            return Some(());
+        }
+        let err = match try_decode_val(error, self.registry) {
+            err @ SorobanExpr::ContractError { .. } => err,
+            _ => return None,
+        };
+        let (_, domain) = self.index_cases(&StackVal::LetBinding(r))?;
+        let left: Vec<i32> = domain
+            .iter()
+            .map(|(k, _)| *k)
+            .filter(|k| !fails.contains(k))
+            .collect();
+        let first = *fails.iter().min()?;
+        let index = || Box::new(SorobanExpr::Local(r));
+        let condition = if left.iter().all(|k| *k < first) {
+            SorobanExpr::Ge(index(), Box::new(SorobanExpr::I32Literal(first)))
+        } else {
+            fails
+                .iter()
+                .map(|k| SorobanExpr::Eq(index(), Box::new(SorobanExpr::I32Literal(*k))))
+                .reduce(|a, b| SorobanExpr::Or(Box::new(a), Box::new(b)))?
+        };
+        self.stmts.push(SorobanStmt::If {
+            condition,
+            then_body: vec![SorobanStmt::Expr(SorobanExpr::PanicWithError(Box::new(
+                err,
+            )))],
+            else_body: Vec::new(),
+        });
+        self.index_domains.insert(r, left);
+        Some(())
+    }
+
+    /// A helper that maps a name to a number, `if name == "Admin" { 0 } else
+    /// if .. else { fail }` ([`symbol_index_cases`]; issue #66: aqua's roles by
+    /// name): the number is bound once, and what it can be remembered, for the
+    /// helpers that pick their keys by it.
+    #[inline(never)]
+    fn try_lower_symbol_index(
+        &mut self,
+        target: u32,
+        args: &[StackVal],
+        num_results: usize,
+    ) -> Option<bool> {
+        let [name] = args else {
+            return None;
+        };
+        if num_results != 1 {
+            return None;
+        }
+        let (names, error) = symbol_index_cases(self.wasm_module, target)?;
+        let name = stack_val_to_expr(
+            name,
+            self.params,
+            self.registry,
+            Some(&self.frame_slots.borrow()),
+        );
+        if !matches!(name, SorobanExpr::Param(_) | SorobanExpr::Local(_)) {
+            return None;
+        }
+        let err = match try_decode_val(error, self.registry) {
+            err @ SorobanExpr::ContractError { .. } => err,
+            _ => return None,
+        };
+        let var_idx = {
+            let mut ctr = self.next_frame_id.borrow_mut();
+            *ctr += 1;
+            PROTO_BINDING_BASE + *ctr
+        };
+        let value = names.iter().rev().fold(
+            SorobanExpr::PanicWithError(Box::new(err)),
+            |rest, (symbol, k)| SorobanExpr::Select {
+                cond: Box::new(SorobanExpr::Eq(
+                    Box::new(name.clone()),
+                    Box::new(SorobanExpr::SymbolLiteral(symbol.clone())),
+                )),
+                then_val: Box::new(SorobanExpr::I32Literal(*k)),
+                else_val: Box::new(rest),
+            },
+        );
+        self.stmts.push(SorobanStmt::Let {
+            name: format!("var_{var_idx}"),
+            mutable: false,
+            value,
+        });
+        let values: Vec<i32> = names.iter().map(|(_, k)| *k).collect();
+        INDEX_VALUES.with(|d| d.borrow_mut().insert(var_idx, values.clone()));
+        self.index_domains.insert(var_idx, values);
+        self.stack.push(StackVal::LetBinding(var_idx));
+        self.found_host_calls = true;
+        cov_mark::hit!(symbol_index_named);
+        Some(true)
+    }
+
+    /// A helper called with a number an index picks ([`Self::index_cases`]), run
+    /// once for each: a constant (another number, a name, a storage key), a
+    /// proven getter that differs only in its key, or a contract error, which
+    /// becomes a guard on the index. The call is what each index gives.
+    #[inline(never)]
+    fn try_lower_index_call(
+        &mut self,
+        target: u32,
+        args: &[StackVal],
+        num_results: usize,
+    ) -> Option<bool> {
+        use crate::wasm::ir::WasmType;
+        let [arg] = args else {
+            return None;
+        };
+        let (r, cases) = self.index_cases(arg)?;
+        if num_results != 1
+            || self.wasm_module.get_func_type(target)?.params.as_slice() != [WasmType::I32]
+        {
+            return None;
+        }
+        let mut numbers: Vec<(i32, StackVal)> = Vec::new();
+        let mut values: Vec<(i32, SorobanExpr)> = Vec::new();
+        let mut getter: Option<ProtoFallibleGetter> = None;
+        let mut fails: Vec<i32> = Vec::new();
+        let mut error: Option<i64> = None;
+        for (index, number) in cases {
+            let paths =
+                proto_enumerate_seeded(self.wasm_module, target, &[DkVal::I32(number)], &[])?;
+            if let [p] = paths.as_slice()
+                && p.effects.is_empty()
+            {
+                match &p.end {
+                    Err(ProtoEnd::Fail(e)) if error.is_none_or(|e0| e0 == *e) => {
+                        error = Some(*e);
+                        fails.push(index);
+                    }
+                    Ok(Some(DkVal::I32(v))) => numbers.push((index, StackVal::I32(*v))),
+                    Ok(Some(v)) => values.push((index, index_constant(v)?)),
+                    _ => return None,
+                }
+                continue;
+            }
+            let mut g = classify_fallible_getter(&paths)?;
+            let key = std::mem::replace(&mut g.key, DkVal::I32(0));
+            values.push((index, index_constant(&key)?));
+            if getter.get_or_insert_with(|| g.clone()) != &g {
+                return None;
+            }
+        }
+        // One kind of answer from every index that has one.
+        let result = match (numbers.is_empty(), values.is_empty()) {
+            (false, true) if getter.is_none() => {
+                let (_, mut picked) = numbers.pop()?;
+                while let Some((k, v)) = numbers.pop() {
+                    if v != picked {
+                        picked = StackVal::Select {
+                            cond: Shared::new(StackVal::Compare(
+                                Shared::new(StackVal::LetBinding(r)),
+                                CmpOp::Eq,
+                                Shared::new(StackVal::I32(k)),
+                            )),
+                            then_val: Shared::new(v),
+                            else_val: Shared::new(picked),
+                        };
+                    }
+                }
+                Err(picked)
+            }
+            (true, false) => Ok(Self::pick_by_index(r, values)?),
+            _ => return None,
+        };
+        if let Some(e) = error {
+            self.guard_failing_indexes(r, &fails, e)?;
+        }
+        cov_mark::hit!(index_call_run_for_each);
+        match (result, getter) {
+            (Err(number), _) => self.stack.push(number),
+            (Ok(key), Some(g)) => {
+                return self.lower_fallible_getter(target, &g, key, num_results);
+            }
+            (Ok(value), None) => self
+                .stack
+                .push(StackVal::HostCallResult(Shared::new(value))),
+        }
+        self.found_host_calls = true;
+        Some(true)
+    }
+
+    /// The same for an `Option` getter with an output pointer (aqua's stored
+    /// address of a role).
+    #[inline(never)]
+    fn lower_index_option_getter(
+        &mut self,
+        target: u32,
+        id: u32,
+        base: i32,
+        r: u32,
+        cases: &[(i32, i32)],
+    ) -> Option<bool> {
+        let mut keys: Vec<(i32, SorobanExpr)> = Vec::new();
+        let mut getter: Option<ProtoOptionGetter> = None;
+        let mut fails: Vec<i32> = Vec::new();
+        let mut error: Option<i64> = None;
+        for (index, number) in cases {
+            let paths = proto_enumerate_seeded(
+                self.wasm_module,
+                target,
+                &[DkVal::Sym(0), DkVal::I32(*number)],
+                &[ProtoNode::Param(0)],
+            )?;
+            if let [p] = paths.as_slice()
+                && p.effects.is_empty()
+                && p.param_mem.is_empty()
+                && let Err(ProtoEnd::Fail(e)) = p.end
+                && error.is_none_or(|e0| e0 == e)
+            {
+                error = Some(e);
+                fails.push(*index);
+                continue;
+            }
+            let mut g = classify_option_getter_out(&paths)?;
+            let key = std::mem::replace(&mut g.key, DkVal::I32(0));
+            keys.push((*index, index_constant(&key)?));
+            if getter.get_or_insert_with(|| g.clone()) != &g {
+                return None;
+            }
+        }
+        let (getter, key) = (getter?, Self::pick_by_index(r, keys)?);
+        if let Some(e) = error {
+            self.guard_failing_indexes(r, &fails, e)?;
+        }
+        cov_mark::hit!(index_option_getter_run_for_each);
+        self.lower_option_getter(id, base, &getter, key)
     }
 
     /// `Symbol::new(&env, "name")` lowered as `call f(str_ptr, str_len) ->
@@ -4928,6 +5397,9 @@ impl<'a> LiftContext<'a> {
             return None;
         }
         let Some(dk_args) = dk_args else {
+            if let Some(h) = self.try_lower_index_call(target_idx, args, num_results) {
+                return Some(h);
+            }
             if let Some(h) = self.try_lower_unknown_index_getter(target_idx, args, num_results) {
                 return Some(h);
             }
@@ -8244,6 +8716,18 @@ impl<'a> LiftContext<'a> {
                     let did_key_construct = did_key_construct
                         || self.try_push_descriptor_key(*target_idx, first_arg_i32);
 
+                    // A tuple's `Val`s passed one by one.
+                    let did_key_construct = did_key_construct
+                        || self
+                            .try_lower_value_tuple(*target_idx, &args, num_results)
+                            .is_some();
+
+                    // A key, a name or another number picked by a named index.
+                    let did_key_construct = did_key_construct
+                        || self
+                            .try_lower_index_call(*target_idx, &args, num_results)
+                            .is_some();
+
                     // *Frame-descriptor* DataKey constructor: the same `(i32) ->
                     // i64` ctor, but the descriptor row was built at runtime in
                     // the caller's frame (keyed variants — selector at `+0`,
@@ -8331,9 +8815,35 @@ impl<'a> LiftContext<'a> {
                                     _ => None,
                                 })
                             };
-                            if let Some(tuple_expr) =
-                                count.and_then(|c| self.try_lift_tuple_construct_with_count(c))
-                            {
+                            // The stores tell elements apart by the offset in
+                            // the instruction, which an unrolled loop's stores
+                            // share; the frame holds each where it was put
+                            // (issue #66: aqua's `get_protocol_fees`).
+                            let tuple = count.and_then(|c| {
+                                self.try_lift_tuple_construct_with_count(c).or_else(|| {
+                                    // A helper's one-element list would be
+                                    // handed back as its element.
+                                    if self.inline_depth > 0 {
+                                        return None;
+                                    }
+                                    let values =
+                                        self.extract_vals_from_frame_slots(args.first()?, c)?;
+                                    let whole = !values.is_empty()
+                                        && !values.iter().any(|v| {
+                                            matches!(
+                                                v,
+                                                SorobanExpr::Void
+                                                    | SorobanExpr::BoolLiteral(false)
+                                                    | SorobanExpr::UnknownVal
+                                            )
+                                        });
+                                    whole.then(|| {
+                                        cov_mark::hit!(vector_read_off_the_frame);
+                                        SorobanExpr::VecConstruct(values)
+                                    })
+                                })
+                            });
+                            if let Some(tuple_expr) = tuple {
                                 if num_results > 0 {
                                     self.stack
                                         .push(StackVal::HostCallResult(Shared::new(tuple_expr)));
@@ -9297,6 +9807,10 @@ impl<'a> LiftContext<'a> {
                             // limbs are, or unknown (issue #73).
                             handled
                         } else if let Some(handled) =
+                            self.try_lower_symbol_index(*target_idx, &args, num_results)
+                        {
+                            handled
+                        } else if let Some(handled) =
                             self.try_lower_symbol_new(*target_idx, &args, num_results)
                         {
                             // `Symbol::new(&env, "name")` proven by executing
@@ -9364,6 +9878,8 @@ impl<'a> LiftContext<'a> {
                                         .collect()
                                 })
                                 .unwrap_or_default();
+                            let outer =
+                                INDEX_DOMAINS.with(|d| d.replace(self.index_domains.clone()));
                             let mut inline_result = lift_inline_call_in(
                                 self.wasm_module,
                                 self.registry,
@@ -9375,6 +9891,7 @@ impl<'a> LiftContext<'a> {
                                 Rc::clone(&self.slot_write_log),
                                 self.exact_function,
                             );
+                            INDEX_DOMAINS.with(|d| d.replace(outer));
                             // Always propagate memory stores from inlined calls — helper
                             // functions may store Val-encoded values to memory without
                             // making host calls, and these stores are consumed by later
@@ -10264,6 +10781,14 @@ impl<'a> LiftContext<'a> {
                     // writes exactly 0 or 1 there (issue #73, reflector's
                     // `decimals`).
                     (_, Some(1)) if is_option_getter_disc(&a) => self.stack.push(a),
+                    // A number a name was mapped to is its own low byte.
+                    (_, Some(0xFF))
+                        if self
+                            .index_cases(&a)
+                            .is_some_and(|(_, c)| c.iter().all(|(_, v)| (0..=255).contains(v))) =>
+                    {
+                        self.stack.push(a)
+                    }
                     // The low byte of `select(c, k, b)` with `b` a 0/1 test:
                     // the SDK's `Ordering` byte from `obj_cmp`
                     // (`select(-1, r != 0, r < 0) & 255`). `b` is its own
@@ -13401,11 +13926,11 @@ impl<'a> LiftContext<'a> {
                                 crate::wasm::ir::WasmInstr::Unreachable
                             )] | [StructuredBlock::SafetyNetUnreachable]
                         )
-                        && is_param_tag_guard_composite(
+                        && (is_param_tag_guard_composite(
                             &blocks[..i],
                             self.params,
                             self.num_wasm_params,
-                        )
+                        ) || is_symbol_tag_guard(&blocks[..i], self.params))
                     {
                         cov_mark::hit!(param_tag_guard_composite_spliced);
                         let mut then_ctx = self.child_context();
@@ -13444,6 +13969,7 @@ impl<'a> LiftContext<'a> {
                     // Lift then branch with child context
                     let mut then_ctx = self.child_context();
                     then_ctx.refine_selects_on(&cond_val, true);
+                    then_ctx.narrow_index_domains(&cond_val, true);
                     then_ctx.lift_structured(then_body);
                     let mut then_stmts = std::mem::take(&mut then_ctx.stmts);
                     let then_void_exit = self.make_arm_return_explicit(
@@ -13517,6 +14043,7 @@ impl<'a> LiftContext<'a> {
                     // Lift else branch with child context
                     let mut else_ctx = self.child_context();
                     else_ctx.refine_selects_on(&cond_val, false);
+                    else_ctx.narrow_index_domains(&cond_val, false);
                     else_ctx.lift_structured(else_body);
                     let mut else_stmts = std::mem::take(&mut else_ctx.stmts);
                     let else_void_exit = self.make_arm_return_explicit(
@@ -13699,6 +14226,9 @@ impl<'a> LiftContext<'a> {
                     } else {
                         else_stmts.iter().any(is_terminator_stmt)
                     };
+                    if then_terminates != else_terminates {
+                        self.narrow_index_domains(&cond_val, else_terminates);
+                    }
                     // An exact arm that falls through reaches the code after
                     // the `if`. A standalone panic at its top level is then an
                     // inlined helper's trap path whose condition the lift lost
@@ -18875,6 +19405,7 @@ fn lift_function_body_once(
 
     JOIN_BINDING_CTR.with(|c| c.set(0));
     OPTION_GETTER_BINDINGS.with(|b| b.borrow_mut().clear());
+    INDEX_VALUES.with(|d| d.borrow_mut().clear());
     U32_OPTION_BINDINGS.with(|b| b.borrow_mut().clear());
     U64_OPTION_BINDINGS.with(|b| b.borrow_mut().clear());
     INT128_BINDINGS.with(|b| b.borrow_mut().clear());
@@ -18927,7 +19458,11 @@ fn lift_function_body_once(
     // rustc's rotated `[CONST; N]` fill with the code after it in the exit
     // arm (issue #73): straight-line, so no loop model has to carry it.
     super::restructure::unroll_fill_loops(&mut structured, num_wasm_params);
-    super::restructure::unroll_flag_loops(&mut structured, num_wasm_params);
+    super::restructure::guard_the_rest_of_a_block(&mut structured);
+    super::restructure::unroll_flag_loops(&mut structured, num_wasm_params, &|f| {
+        let ft = wasm_module.get_func_type(f)?;
+        Some((ft.params.len() as u32, ft.results.len() as u32))
+    });
     // Layer B (issue #12): rewrite multi-level `br_if` to a `fail_with_error`
     // tail into a nested `if cond { panic_with_error!(…) }` (see
     // `recover_fail_with_error_branches`).
@@ -19777,7 +20312,9 @@ fn lift_inline_call_in(
     } else if func_type.results.is_empty() {
         super::restructure::nest_block_exits(&mut structured);
     }
-    super::restructure::unroll_flag_loops(&mut structured, num_wasm_params);
+    // Counted loops with a call are left to the walk here: it reads the SDK's
+    // own (a map or an iterator's encode) off their shape.
+    super::restructure::unroll_flag_loops(&mut structured, num_wasm_params, &|_| None);
     super::cfg_analysis::classify_safety_net_unreachables(&mut structured, wasm_module);
     // Layer B (issue #12): nest multi-level `br_if` to a `fail_with_error` tail
     // as `if cond { panic_with_error!(…) }` so the contract error survives
@@ -24269,7 +24806,7 @@ enum ProtoEnd {
 
 /// Base of the binding-index range used for getters recovered by execution
 /// (see `try_lower_proto_fallible_getter`): far above any WASM local index.
-const PROTO_BINDING_BASE: u32 = 1 << 20;
+pub(crate) const PROTO_BINDING_BASE: u32 = 1 << 20;
 
 /// `var_N.is_some()` / `var_N.unwrap()` on an `Option` bound by
 /// [`LiftContext::try_lower_option_getter_out`]: the two halves of its output
@@ -24356,6 +24893,12 @@ thread_local! {
     /// function whose body reads the decoded parts other than through the
     /// proven re-encode (see [`lift_function_body`]).
     static ENUM_ARG_DECODE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// [`LiftContext::index_domains`] of the caller, for the context an
+    /// inlined helper is lifted in; empty outside one.
+    static INDEX_DOMAINS: RefCell<HashMap<u32, Vec<i32>>> = RefCell::new(HashMap::new());
+    /// Every value each index of the function can have, whatever the guards
+    /// before a use rule out: for a context that did not see the index made.
+    static INDEX_VALUES: RefCell<HashMap<u32, Vec<i32>>> = RefCell::new(HashMap::new());
     /// The evaluator gives a value to a stack word nothing has written
     /// ([`ProtoNode::Unwritten`]). Only while a defaulting 128-bit getter is
     /// read: elsewhere such a load means the helper is not one the model
@@ -26036,6 +26579,110 @@ fn proto_pred(nodes: &[ProtoNode], n: u32) -> Option<(ProtoPred, bool)> {
     }
 }
 
+/// A constant an index picks: a name, or a storage key made of names.
+fn index_constant(v: &DkVal) -> Option<SorobanExpr> {
+    match v {
+        DkVal::StrObj(s) => Some(SorobanExpr::StringLiteral(s.clone())),
+        DkVal::SymObj(s) => Some(SorobanExpr::SymbolLiteral(s.clone())),
+        DkVal::I64(raw) => crate::wasm::data::DataSection::decode_symbol_val(*raw as u64)
+            .map(SorobanExpr::SymbolLiteral),
+        v => dk_result_to_const_key(v),
+    }
+}
+
+/// The SDK's `Symbol` equality `(a, b) -> bool`, by its exact shape: two small
+/// symbols character by character, anything else by `obj_cmp`.
+const SDK_SYMBOL_EQ_SHAPE: &str = include_str!("known_shapes/soroban_sdk_symbol_eq.txt");
+
+/// The cases of a helper `(name) -> number` that is nothing but
+///
+/// ```text
+/// local.get 0; i32.const PTR; i32.const LEN; call symbol_new; call symbol_eq
+/// if  i32.const K; return  end
+/// ..                                   ;; one per name
+/// i64.const E; call fail; unreachable
+/// ```
+///
+/// and the error it fails with for any other name. The names are read by
+/// running `symbol_new` on its constants.
+fn symbol_index_cases(module: &WasmModule, func_idx: u32) -> Option<(Vec<(String, i32)>, i64)> {
+    use crate::wasm::ir::{BlockType, WasmInstr as W, WasmType};
+    let ft = module.get_func_type(func_idx)?;
+    if ft.params.as_slice() != [WasmType::I64] || ft.results.as_slice() != [WasmType::I32] {
+        return None;
+    }
+    let mut body = module.get_function(func_idx)?.body.as_slice();
+    let mut cases: Vec<(String, i32)> = Vec::new();
+    let mut eq: Option<u32> = None;
+    while let [
+        W::LocalGet(0),
+        W::I32Const(ptr),
+        W::I32Const(len),
+        W::Call(new),
+        W::Call(same),
+        W::If {
+            block_type: BlockType::Empty,
+        },
+        W::I32Const(k),
+        W::Return,
+        W::End,
+        rest @ ..,
+    ] = body
+    {
+        if eq.is_none()
+            && sdk_helper_shape(module, *same)
+                .is_none_or(|sh| sh != SDK_SYMBOL_EQ_SHAPE.replace('\r', ""))
+        {
+            return None;
+        }
+        if *eq.get_or_insert(*same) != *same {
+            return None;
+        }
+        let name = static_symbol(module, *new, *ptr, *len)?;
+        if cases.iter().any(|(n, v)| *n == name || v == k) {
+            return None;
+        }
+        cases.push((name, *k));
+        body = rest;
+    }
+    let [W::I64Const(e), W::Call(fail), W::Unreachable, ..] = body else {
+        return None;
+    };
+    if cases.len() < 2 || !matches!(body[3..], [] | [W::End]) {
+        return None;
+    }
+    // `fail(E)` fails with `E` and does nothing else.
+    match proto_enumerate_seeded(module, *fail, &[DkVal::I64(*e)], &[])?.as_slice() {
+        [p] if p.effects.is_empty() && p.end == Err(ProtoEnd::Fail(*e)) => Some((cases, *e)),
+        _ => None,
+    }
+}
+
+/// The symbol `f(ptr, len)` makes of the static string there, by running it.
+fn static_symbol(module: &WasmModule, f: u32, ptr: i32, len: i32) -> Option<String> {
+    if ptr <= 1024 || !(1..=32).contains(&len) {
+        return None;
+    }
+    let name = module.data_sections.read_string(ptr as u32, len as u32)?;
+    let mut ev = DkEval {
+        module,
+        mem: HashMap::new(),
+        sp: DkVal::StackPtr(0),
+        steps: 0,
+        gap_zero: None,
+        limits: DkLimits::SYMBOL,
+        proto: None,
+        static_reads: Vec::new(),
+        unlisted_static: false,
+    };
+    let built = match ev.eval_call(f, vec![DkVal::I32(ptr), DkVal::I32(len)], 0)?? {
+        DkVal::I64(raw) => crate::wasm::data::DataSection::decode_symbol_val(raw as u64)?,
+        DkVal::SymObj(n) => n,
+        _ => return None,
+    };
+    (built == name).then_some(name)
+}
+
 /// The contract's sorted-tokens check, the one function that fails with both
 /// `sorted` and `duplicate`, traps on an empty list: it goes through
 /// `0..tokens.len() - 1`, whose `len - 1` is tested first,
@@ -27408,7 +28055,7 @@ const BYTES_N32_DECODE_CHECK: i64 = -2;
 /// A helper call PROVEN to be
 /// `env.storage().<st>().get::<_, T>(&KEY).unwrap_or_else(|| panic_with_error!(env, E))`
 /// preceded by constant instance TTL bumps. See [`classify_fallible_getter`].
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct ProtoFallibleGetter {
     key: DkVal,
     storage_type: StorageType,
@@ -43669,6 +44316,41 @@ fn is_param_tag_guard_composite(
         }
     }
     groups >= 2
+}
+
+/// The same guard for a lone `Symbol` parameter, whose `Val` has either of two
+/// tags (issue #66: aqua's `get_future_address(role_name)`):
+///
+/// ```text
+/// local.get p; i32.wrap_i64; i32.const 255; i32.and; local.tee t
+/// i32.const 14; i32.ne; local.get t; i32.const 74; i32.ne; i32.and; i32.eqz
+/// ```
+fn is_symbol_tag_guard(
+    preceding: &[super::structurize::StructuredBlock],
+    params: &[FnParam],
+) -> bool {
+    use super::structurize::StructuredBlock::Instruction as I;
+    use crate::wasm::ir::WasmInstr as W;
+    matches!(preceding, [
+        ..,
+        I(W::LocalGet(p)),
+        I(W::I32WrapI64),
+        I(W::I32Const(255)),
+        I(W::I32And),
+        I(W::LocalTee(t)),
+        I(W::I32Const(small)),
+        I(W::I32Ne),
+        I(W::LocalGet(t2)),
+        I(W::I32Const(object)),
+        I(W::I32Ne),
+        I(W::I32And),
+        I(W::I32Eqz),
+    ] if t == t2
+        && *small as u64 == TAG_SYMBOL_SMALL
+        && *object as u64 == TAG_SYMBOL_OBJECT
+        && params
+            .get(*p as usize)
+            .is_some_and(|q| q.type_def == ScSpecTypeDef::Symbol))
 }
 
 /// Narrow I32Literal(0/1) to BoolLiteral when the function's return type is bool.

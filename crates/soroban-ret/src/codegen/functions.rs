@@ -156,7 +156,14 @@ fn generate_expr_prec(expr: &SorobanExpr, parent_prec: u8, is_right: bool) -> To
         let c = generate_expr_prec(cond, 0, false);
         let a = generate_expr_prec(then_val, 0, false);
         let b = generate_expr_prec(else_val, 0, false);
-        let inner = quote! { if #c { #a } else { #b } };
+        // A choice among several reads as one chain.
+        let inner = if matches!(else_val.as_ref(), SorobanExpr::Select { .. })
+            && !is_never_rooted(else_val)
+        {
+            quote! { if #c { #a } else #b }
+        } else {
+            quote! { if #c { #a } else { #b } }
+        };
         return if parent_prec > 0 {
             quote! { (#inner) }
         } else {
@@ -445,6 +452,16 @@ fn generate_expr_base(expr: &SorobanExpr) -> TokenStream {
                 }
                 SorobanExpr::CollectionNew(c) if c == "Vec" => {
                     quote! { &Vec::<soroban_sdk::Val>::new(&env) }
+                }
+                // Nothing types a literal stored by itself: bare, a `u64` zero
+                // would be stored as an `i32` (issue #66: aqua's
+                // `revert_upgrade` clears its deadline).
+                SorobanExpr::U32Literal(_)
+                | SorobanExpr::U64Literal(_)
+                | SorobanExpr::U128Literal(_)
+                | SorobanExpr::I128Literal(_) => {
+                    let literal = generate_suffixed_scalar(value);
+                    quote! { &#literal }
                 }
                 _ => ref_arg(value),
             };
@@ -3288,6 +3305,14 @@ mod generate_expr_tests {
         let out = collapse(&s(generate_expr(&set)));
         assert!(out.contains(". instance ()"), "got: {out}");
         assert!(out.contains(". set (&"), "got: {out}");
+        // A literal keeps its width: nothing else in the call has it.
+        let clear = SorobanExpr::StorageSet {
+            storage_type: StorageType::Instance,
+            key: boxed(k.clone()),
+            value: boxed(SorobanExpr::U64Literal(0)),
+        };
+        let out = collapse(&s(generate_expr(&clear)));
+        assert!(out.contains("& 0u64)"), "got: {out}");
 
         let has = SorobanExpr::StorageHas {
             storage_type: StorageType::Persistent,

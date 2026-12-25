@@ -9959,6 +9959,20 @@ fn resolve_var_to_param(
         return;
     }
 
+    // A binding the lift made for a value it proved (numbered far above any
+    // wasm local) is that value, never a parameter (issue #66: the address
+    // aqua's `apply_transfer_ownership` publishes became `role_name`).
+    let made = match &*expr {
+        SorobanExpr::Local(n) => Some(*n),
+        SorobanExpr::NamedLocal(name) => name
+            .strip_prefix("var_")
+            .and_then(|n| n.parse::<u32>().ok()),
+        _ => None,
+    };
+    if made.is_some_and(|n| n >= crate::pattern::lifter::PROTO_BINDING_BASE) {
+        return;
+    }
+
     // Collect param names used in topics (to exclude from data candidates).
     // Recurse into VecConstruct/TupleConstruct since topics may be wrapped.
     let mut topic_param_names: std::collections::HashSet<String> = std::collections::HashSet::new();
