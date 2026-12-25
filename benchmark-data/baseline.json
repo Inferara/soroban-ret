@@ -10,7 +10,7 @@
       "fn_clean": 36,
       "fn_partial": 38,
       "fn_logic_lost": 1,
-      "artifacts_total": 576,
+      "artifacts_total": 570,
       "wasm_size": 44514,
       "error": null
     },

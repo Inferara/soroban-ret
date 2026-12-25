@@ -3187,6 +3187,13 @@ impl<'a> LiftContext<'a> {
             union_name,
             variants,
         };
+        for (threshold, extend_to) in &getter.instance_ttl_bumps {
+            self.stmts
+                .push(SorobanStmt::Expr(SorobanExpr::ExtendInstanceAndCodeTtl {
+                    threshold: Box::new(SorobanExpr::U32Literal(*threshold)),
+                    extend_to: Box::new(SorobanExpr::U32Literal(*extend_to)),
+                }));
+        }
         let var_idx = {
             let mut ctr = self.next_frame_id.borrow_mut();
             *ctr += 1;
