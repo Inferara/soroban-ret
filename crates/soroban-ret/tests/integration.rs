@@ -4562,6 +4562,21 @@ fn a_checked_result_in_two_locals_is_one_call() {
     }
 }
 
+/// A checked result in two locals, one of them then set from a second call:
+/// two calls (PR #270 review).
+#[test]
+fn a_local_set_again_from_a_second_call_is_two_calls() {
+    let body = format!(
+        "local.get $pool call $pop local.tee $b local.set $a\n{}{} local.set $a\n{}",
+        stored(12302, "b"),
+        call_unchecked(POP),
+        stored(12558, "a")
+    );
+    let src = with_checked_calls(&body);
+    let calls = squashed(&src).matches("&symbol_short!(\"pop\")").count();
+    assert_eq!(calls, 2, "{src}");
+}
+
 /// A checked call in each arm, its value leaving the arm in a local: each arm
 /// makes one call (PR #270 review).
 #[test]
