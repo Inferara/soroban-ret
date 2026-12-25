@@ -5387,9 +5387,16 @@ fn set_invoke_return_type_in_expr(
         // invoke_contract::<T> returns T, so use the function's return type
         // directly. A type the call already has is proven from its own
         // decode (`()`, `i128`, ...) and is kept: a call proven to return
-        // something else is not the function's value (issue #66).
+        // something else is not the function's value (issue #66). One proven
+        // to be a vector or a map, its elements unread, is the signature's.
         SorobanExpr::InvokeContract { return_type, .. }
-            if !matches!(spec, stellar_xdr::ScSpecTypeDef::Result(_)) && return_type.is_none() =>
+            if !matches!(spec, stellar_xdr::ScSpecTypeDef::Result(_))
+                && matches!(
+                    (return_type.as_deref(), spec),
+                    (None, _)
+                        | (Some("Vec<Val>"), stellar_xdr::ScSpecTypeDef::Vec(_))
+                        | (Some("Map<Val, Val>"), stellar_xdr::ScSpecTypeDef::Map(_))
+                ) =>
         {
             *return_type = Some(type_str.to_string());
         }
@@ -13236,5 +13243,38 @@ mod tests {
         let mut stmts = before.clone();
         hoist_stored_collection_updates(&mut stmts);
         assert_eq!(format!("{stmts:?}"), format!("{before:?}"));
+    }
+
+    /// A call known only to return a map returns the signature's map, in either
+    /// arm; one proven to return something else keeps its type (PR #270
+    /// review).
+    #[test]
+    fn a_returned_collection_has_the_signatures_type() {
+        use stellar_xdr::{ScSpecTypeDef, ScSpecTypeMap};
+        let map = ScSpecTypeDef::Map(Box::new(ScSpecTypeMap {
+            key_type: Box::new(ScSpecTypeDef::Address),
+            value_type: Box::new(ScSpecTypeDef::U128),
+        }));
+        let call = |ty: &str| {
+            vec![SorobanStmt::Expr(SorobanExpr::InvokeContract {
+                address: Box::new(SorobanExpr::Param("pool".into())),
+                function: Box::new(SorobanExpr::SymbolLiteral("get_m".into())),
+                args: vec![],
+                return_type: Some(ty.into()),
+            })]
+        };
+        let mut stmts = vec![SorobanStmt::If {
+            condition: SorobanExpr::Param("flag".into()),
+            then_body: call("Map<Val, Val>"),
+            else_body: call("i128"),
+        }];
+        let ty = spec_type_to_string(&map).unwrap();
+        set_invoke_return_type_in_tail(&mut stmts, &ty, &map);
+        let want = vec![SorobanStmt::If {
+            condition: SorobanExpr::Param("flag".into()),
+            then_body: call(&ty),
+            else_body: call("i128"),
+        }];
+        assert_eq!(format!("{stmts:?}"), format!("{want:?}"));
     }
 }
