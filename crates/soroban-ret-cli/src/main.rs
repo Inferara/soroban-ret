@@ -180,12 +180,17 @@ fn main() {
     // the client's log.
     let done = match &cli.command {
         Some(Command::Tui { input, .. }) if input.is_given() => {
-            Some(input.open().and_then(explore::run))
+            let another = |source| input.with(source).open();
+            Some(
+                input
+                    .open()
+                    .and_then(|contract| explore::run(contract, another)),
+            )
         }
         Some(Command::Tui { input, .. }) => Some(
             rex::pick()
                 .and_then(|source| input.with(source).open())
-                .and_then(explore::run),
+                .and_then(|contract| explore::run(contract, |source| input.with(source).open())),
         ),
         Some(Command::PortalKey) => Some(config::save_portal_key()),
         Some(Command::RexSetup) => Some(rex::set_up()),

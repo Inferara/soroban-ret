@@ -132,6 +132,11 @@ a list of functions and how much of each was recovered. Moving in one side
 scrolls the other to the matching code. Press `?` for the keys, or `:` for a
 command line in the style of vim (`:fn transfer`, `:w contract.rs`, `:q`, `:wq`).
 
+To look at another contract without leaving, type `:load` and a `.wasm` file,
+a contract address or a link to it on stellar.expert (`:load C... testnet`
+names the network). `:load` alone lists the contracts built in the project and
+those opened before.
+
 Press `o` for what the contract is: its code hash, to compare with a block
 explorer, its SDK version, and what each function does as far as its host calls
 show: whether it requires authorization, which kind of storage it writes,

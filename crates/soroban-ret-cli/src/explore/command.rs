@@ -13,6 +13,8 @@ pub enum Command {
     Overview,
     /// Where storage is read and written.
     Storage,
+    /// Open another contract; `None` to choose from a list.
+    Load(Option<String>),
     /// Go to where a name is defined; `None` for the current one.
     Definition(Option<String>),
     /// List where it is used.
@@ -57,7 +59,7 @@ pub enum Command {
 }
 
 /// Names as completed, and shorter ones that vim users will try.
-const NAMES: [(&str, &[&str]); 27] = [
+const NAMES: [(&str, &[&str]); 28] = [
     ("about", &["overview", "info"]),
     ("ask", &[]),
     ("back", &[]),
@@ -72,6 +74,7 @@ const NAMES: [(&str, &[&str]); 27] = [
     ("help", &["h"]),
     ("hide", &[]),
     ("hole", &[]),
+    ("load", &["open", "e", "edit"]),
     ("new", &[]),
     ("nohlsearch", &["noh"]),
     ("nowrap", &[]),
@@ -132,6 +135,7 @@ pub fn parse(line: &str) -> Result<Option<Command>, String> {
         ("help", _) => Command::Help,
         ("about", _) => Command::Overview,
         ("storage", _) => Command::Storage,
+        ("load", _) => Command::Load((!argument.is_empty()).then(|| argument.into())),
         ("hole", _) => Command::Hole,
         ("nohlsearch", _) => Command::ClearSearch,
         ("wrap", _) | ("set", "wrap") => Command::Wrap(true),
@@ -232,6 +236,11 @@ mod tests {
         assert_eq!(ok("set nowrap"), Command::Wrap(false));
         assert_eq!(ok("colors dark"), Command::Colors(theme::Choice::Dark));
         assert_eq!(ok("def"), Command::Definition(None));
+        assert_eq!(ok("load"), Command::Load(None));
+        assert_eq!(
+            ok("e CABC testnet"),
+            Command::Load(Some("CABC testnet".into()))
+        );
         assert_eq!(ok("refs K"), Command::References(Some("K".into())));
         assert_eq!(ok("f transfer"), Command::Function("transfer".into()));
         let write = |path: Option<&str>, overwrite, quit| Command::Write {

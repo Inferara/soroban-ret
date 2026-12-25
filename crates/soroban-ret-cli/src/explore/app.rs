@@ -12,6 +12,8 @@ use super::storage::{self, Access};
 use super::theme::{self, Theme};
 use super::view::{Place, Spot};
 use super::wat_doc::{WatAnchor, WatDoc};
+use crate::input::Network;
+use crate::rex::Source;
 use crate::{docs, portal};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -197,6 +199,8 @@ pub struct Popup {
     /// Places in the code to choose from, and how each is shown.
     pub places: Vec<(Focus, names::Place)>,
     pub rows: Vec<String>,
+    /// Contracts to choose from, one for each row.
+    pub sources: Vec<Source>,
     pub selected: usize,
     /// Text laid out for a wider box than usual.
     pub wide: bool,
@@ -278,6 +282,8 @@ pub struct App {
     /// is out of its way.
     pub full_request: Option<(Agent, String)>,
     pub portal_request: Option<PortalRequest>,
+    /// Another contract to show in place of this one.
+    pub load_request: Option<Source>,
     /// Number of the lookup being waited for. A late answer to another one, or
     /// to one the user gave up on, is dropped.
     waiting: Option<usize>,
@@ -349,6 +355,7 @@ impl App {
             copy_request: None,
             full_request: None,
             portal_request: None,
+            load_request: None,
             waiting: None,
             checking: false,
             notice: None,
@@ -1366,6 +1373,8 @@ impl App {
             Command::Help => self.show_help(),
             Command::Overview => self.show_overview(),
             Command::Storage => self.show_storage(),
+            Command::Load(Some(named)) => self.load_request = Some(source(&named)),
+            Command::Load(None) => self.show_contracts(),
             Command::Portal(query) => self.look_up(PortalQuestion::Search(query)),
             Command::Doc(name) => self.explain(name.as_deref()),
             Command::Ask { agent, question } => {
@@ -1510,6 +1519,27 @@ impl App {
         );
         if let Some(popup) = &mut self.popup {
             (popup.places, popup.rows) = (places, rows);
+        }
+    }
+
+    /// List the contracts built here and those opened before, to open one.
+    fn show_contracts(&mut self) {
+        let offered = crate::rex::offered();
+        if offered.is_empty() {
+            self.message = Some(
+                "Name a contract: :load and a .wasm file, a contract address (C...) or a link \
+                 to it on stellar.expert"
+                    .into(),
+            );
+            return;
+        }
+        self.findings = None;
+        self.show_popup(
+            "Open a contract (or :load and a file, an address or a link)",
+            String::new(),
+        );
+        if let Some(popup) = &mut self.popup {
+            (popup.sources, popup.rows) = offered.into_iter().unzip();
         }
     }
 
@@ -1744,6 +1774,7 @@ impl App {
             findings: Vec::new(),
             places: Vec::new(),
             rows: Vec::new(),
+            sources: Vec::new(),
             selected: 0,
             wide: false,
             area: Rect::default(),
@@ -1770,6 +1801,10 @@ impl App {
             KeyCode::PageUp => {
                 popup.scroll = popup.scroll.saturating_sub(10);
                 popup.selected = popup.selected.saturating_sub(10);
+            }
+            KeyCode::Enter if !popup.sources.is_empty() => {
+                self.load_request = Some(popup.sources[popup.selected].clone());
+                return;
             }
             KeyCode::Enter if !popup.places.is_empty() => {
                 let (pane, place) = popup.places[popup.selected].clone();
@@ -2307,6 +2342,35 @@ fn uncertain(places: usize) -> String {
     match places {
         1 => "○ May match the marked line, but this is not certain".into(),
         n => format!("○ Could be any of {n} places (press m for the next)"),
+    }
+}
+
+/// The contract that `:load` names: a file, an address or a link, and for an
+/// address the network after it, if the user gives one.
+fn source(named: &str) -> Source {
+    let network = named
+        .rsplit_once(char::is_whitespace)
+        .and_then(|(input, last)| {
+            let network = match last {
+                "public" | "pubnet" => "mainnet",
+                other => other,
+            };
+            Network::named(network).map(|network| (input.trim_end(), network.name()))
+        });
+    // The shell is not there to do it.
+    let home = |input: &str| match (input.strip_prefix("~/"), dirs::home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest).display().to_string(),
+        _ => input.to_string(),
+    };
+    match network {
+        Some((input, network)) => Source {
+            input: home(input),
+            network: Some(network.into()),
+        },
+        None => Source {
+            input: home(named),
+            network: None,
+        },
     }
 }
 
@@ -3153,6 +3217,31 @@ mod tests {
             phrases.contains(&"writes persistent and instance storage".to_string()),
             "{phrases:?}"
         );
+    }
+
+    #[test]
+    fn another_contract_is_asked_for_by_name_or_from_the_list() {
+        let (mut app, mut terminal) = explore("test_auth");
+        press(&mut app, &mut terminal, ":load CABC testnet\n");
+        let asked = app.load_request.take().unwrap();
+        assert_eq!(asked.input, "CABC");
+        assert_eq!(asked.network.as_deref(), Some("testnet"));
+        // A network is only read after the contract, and a path keeps its spaces.
+        assert_eq!(source("my contract.wasm").input, "my contract.wasm");
+        assert_eq!(source("C1 public").network.as_deref(), Some("mainnet"));
+        assert_eq!(source("testnet").network, None);
+
+        // From the list, Enter opens the one chosen.
+        let listed = Source {
+            input: "a.wasm".into(),
+            network: None,
+        };
+        app.show_popup("Open a contract", String::new());
+        let popup = app.popup.as_mut().unwrap();
+        (popup.sources, popup.rows) = (vec![listed.clone()], vec!["a.wasm".into()]);
+        press(&mut app, &mut terminal, "\n");
+        assert_eq!(app.load_request, Some(listed));
+        assert!(app.popup.is_none());
     }
 
     #[test]

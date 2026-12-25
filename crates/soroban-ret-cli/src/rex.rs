@@ -51,6 +51,20 @@ pub fn pick() -> Result<Source, String> {
     chosen(items, &answer).ok_or_else(|| HOW_TO_NAME.into())
 }
 
+/// The contracts to choose from inside the explorer, each with the line that
+/// shows it.
+pub fn offered() -> Vec<(Source, String)> {
+    let folder = std::env::current_dir().ok();
+    let items = items(folder.as_deref(), recent_contracts());
+    let width = items.iter().map(|i| i.title.chars().count()).max();
+    let width = width.unwrap_or(0).min(56);
+    let shown = |item: Item| {
+        let line = format!("{:<width$}  {}", item.title, item.subtitle);
+        (item.source, line)
+    };
+    items.into_iter().map(shown).collect()
+}
+
 /// How many contracts are offered at most.
 const MAX_CHOICES: usize = 15;
 

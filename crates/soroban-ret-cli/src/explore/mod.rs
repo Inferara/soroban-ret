@@ -49,11 +49,76 @@ const KEEP_AFTER: Duration = Duration::from_secs(1);
 const CHAT_NOT_KEPT: &str = "Another window has saved a newer chat about this contract, so the \
                              chat in this one is not kept";
 
-pub fn run(contract: Contract) -> Result<(), String> {
+/// A contract with its bytecode read, which is what can fail.
+type Opened = (Contract, Arc<WatDoc>);
+
+/// `open` finds the contract that the user names inside the explorer.
+pub fn run(
+    contract: Contract,
+    open: impl Fn(Source) -> Result<Contract, String>,
+) -> Result<(), String> {
     if !stdout().is_terminal() || !std::io::stdin().is_terminal() {
         return Err("the explorer needs an interactive terminal".into());
     }
     let wat = Arc::new(WatDoc::new(&contract.wasm)?);
+    let open = |source: Source| -> Result<Opened, String> {
+        let contract = open(source)?;
+        let wat = Arc::new(WatDoc::new(&contract.wasm)?);
+        Ok((contract, wat))
+    };
+    let detected = Theme::detect();
+    let mut terminal = ratatui::try_init().map_err(|e| e.to_string())?;
+    // The decompiler turns its own panics into errors, so only a panic in this
+    // thread may tear the screen down or print over it.
+    let main = std::thread::current().id();
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().id() == main {
+            let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
+            hook(info);
+        }
+    }));
+    let _ = execute!(stdout(), EnableMouseCapture, EnableBracketedPaste);
+
+    // One contract after another, until the user quits. What is to be said
+    // waits for the screen to be given back.
+    let mut next = Some((contract, wat));
+    let mut said = Said::default();
+    let mut result = Ok(());
+    while let Some(opened) = next.take() {
+        match session(&mut terminal, opened, detected, &open, &mut said) {
+            Ok(another) => next = another,
+            Err(error) => result = Err(error),
+        }
+    }
+
+    let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
+    ratatui::restore();
+    for line in said.out {
+        println!("{line}");
+    }
+    for line in said.err {
+        eprintln!("{line}");
+    }
+    result
+}
+
+/// What to print once the explorer has ended.
+#[derive(Default)]
+struct Said {
+    out: Vec<String>,
+    err: Vec<String>,
+}
+
+/// Show one contract until the user quits or opens another, which is then
+/// returned.
+fn session(
+    terminal: &mut ratatui::DefaultTerminal,
+    (contract, wat): Opened,
+    detected: Theme,
+    open: &impl Fn(Source) -> Result<Opened, String>,
+    said: &mut Said,
+) -> Result<Option<Opened>, String> {
     let mut app = App::new(contract.name, contract.rust_file, wat.clone());
     let hash: String = (Sha256::digest(&contract.wasm).iter())
         .map(|byte| format!("{byte:02x}"))
@@ -65,8 +130,8 @@ pub fn run(contract: Contract) -> Result<(), String> {
     let chat_file = chats.join(format!("{hash}.json"));
     app.hash = hash.clone();
     app.agent_setup.folder = chats;
-    let (mut chat_file, said) = view::Shared::load(chat_file);
-    app.chat.said = said;
+    let (mut chat_file, chat) = view::Shared::load(chat_file);
+    app.chat.said = chat;
     {
         let mut view = View::load(&view_file);
         if let Some(source) = contract.source {
@@ -107,20 +172,7 @@ pub fn run(contract: Contract) -> Result<(), String> {
         saved.map(|()| is_kept)
     };
 
-    app.detected = Theme::detect();
-    let mut terminal = ratatui::try_init().map_err(|e| e.to_string())?;
-    // The decompiler turns its own panics into errors, so only a panic in this
-    // thread may tear the screen down or print over it.
-    let main = std::thread::current().id();
-    let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        if std::thread::current().id() == main {
-            let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
-            hook(info);
-        }
-    }));
-    let _ = execute!(stdout(), EnableMouseCapture, EnableBracketedPaste);
-
+    app.detected = detected;
     let (send, updates) = channel();
     let lookups = send.clone();
     if let Some(deployed) = contract.unchecked {
@@ -133,22 +185,22 @@ pub fn run(contract: Contract) -> Result<(), String> {
     let result = decompile(contract.wasm, wat, move |update| {
         let _ = send.send(update);
     })
-    .and_then(|()| event_loop(&mut terminal, &mut app, &updates, &lookups, &mut keep));
+    .and_then(|()| event_loop(terminal, &mut app, &updates, &lookups, &mut keep, open));
 
-    let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
-    ratatui::restore();
     app.chat.end();
     if let Some(path) = &app.saved {
-        println!("Saved the Rust to {path}");
+        said.out.push(format!("Saved the Rust to {path}"));
     }
-    let saved = keep(&mut app);
-    result?;
-    match saved {
+    match keep(&mut app) {
         Ok(true) => {}
-        Ok(false) => eprintln!("{CHAT_NOT_KEPT}"),
-        Err(error) => eprintln!("Could not save the view in {}: {error}", folder.display()),
+        Ok(false) => said.err.push(CHAT_NOT_KEPT.into()),
+        Err(error) => {
+            let folder = folder.display();
+            said.err
+                .push(format!("Could not save the view in {folder}: {error}"));
+        }
     }
-    Ok(())
+    result
 }
 
 /// What was opened in the explorer lately, the latest first.
@@ -270,7 +322,8 @@ fn event_loop(
     updates: &Receiver<Update>,
     lookups: &Sender<Update>,
     keep: &mut impl FnMut(&mut App) -> std::io::Result<bool>,
-) -> Result<(), String> {
+    open: &impl Fn(Source) -> Result<Opened, String>,
+) -> Result<Option<Opened>, String> {
     // Since when there is something to keep. It is not left until the end,
     // because closing the terminal's window ends the explorer at once.
     let mut changed: Option<Instant> = None;
@@ -283,6 +336,17 @@ fn event_loop(
             changed = None;
             // A failure is reported at the end, where the user can read it.
             let _ = keep(app);
+        }
+        if let Some(source) = app.load_request.take() {
+            // Finding it can take a while over the network.
+            app.message = Some(format!("Opening {}...", source.input));
+            terminal
+                .draw(|frame| ui::draw(frame, app))
+                .map_err(|e| e.to_string())?;
+            match open(source) {
+                Ok(opened) => return Ok(Some(opened)),
+                Err(error) => app.message = Some(format!("Not opened: {error}")),
+            }
         }
         if let Some(request) = app.full_request.take() {
             run_agent(terminal, app, request)?;
@@ -328,6 +392,7 @@ fn event_loop(
                 _ => {}
             }
             if app.quit
+                || app.load_request.is_some()
                 || app.full_request.is_some()
                 || app.chat_request.is_some()
                 || app.portal_request.is_some()
@@ -337,5 +402,5 @@ fn event_loop(
             }
         }
     }
-    Ok(())
+    Ok(None)
 }

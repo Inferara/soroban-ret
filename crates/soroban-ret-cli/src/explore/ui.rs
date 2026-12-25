@@ -72,6 +72,9 @@ pub const HELP: &str = " The decompiled Rust and the contract's bytecode are sho
    :42             go to line 42
    :colors NAME    use dark, light or the terminal's own colors ( :colors auto
                    picks dark or light to suit the background)
+   :load CONTRACT  open another contract: a .wasm file, an address (C...) or a
+                   link to it on stellar.expert. Without one, choose from
+                   those built here and those opened before
    :w FILE         save the Rust to a file
    :def NAME       go to a definition ( :refs NAME lists its uses)
    :doc NAME       explain a host function by its name

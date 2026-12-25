@@ -20,6 +20,8 @@ them. `o` sums the contract up: its code hash and SDK, and for each function
 whether it requires authorization, which storage it writes, and whether it
 publishes events, calls other contracts or can replace the contract's code.
 `s` lists every storage entry with its kind and where it is read and written.
+`:load` opens another contract in place of the one shown, by file, address or
+link, or from a list of those built here and opened before.
 Storage entries are named as a reader knows them (`Admin`, `Balance(..)`,
 `"config"`), a key held in a variable is named by what the variable holds, and
 the overview says how far it can be trusted, what its words mean, and which
