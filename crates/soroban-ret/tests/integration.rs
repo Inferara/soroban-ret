@@ -4912,6 +4912,7 @@ fn a_local_set_again_in_the_only_live_arm_keeps_its_value() {
         ),
         format!("{test} if {call} local.set $a end {poke} local.set $a"),
         format!("i64.const 5 local.set $a {poke} local.set $a"),
+        format!("i64.const 5 local.set $a {test} if {poke} local.set $a end"),
     ] {
         let body = format!(
             "{call} local.set $a {test} if {arm} end {}",

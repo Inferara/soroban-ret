@@ -14316,6 +14316,18 @@ impl<'a> LiftContext<'a> {
                             super::restructure::is_exact_if(block_type),
                         );
                     }
+                    // A variable the merge declared for a local is a `let`
+                    // of this context under the local's name too: an
+                    // enclosing `if` must see that this context bound it
+                    // (PR #275 review: a constant, then a call in an `if`
+                    // of the arm).
+                    for (i, pre) in pre_locals.iter().enumerate() {
+                        let binding = StackVal::LetBinding(i as u32);
+                        if *pre != binding && self.locals.get(i) == Some(&binding) {
+                            cov_mark::hit!(merged_variable_is_a_bind_of_this_context);
+                            self.rebound_bindings.push(i as u32);
+                        }
+                    }
                     for (i, then_was, else_was) in lost {
                         cov_mark::hit!(local_lost_in_a_nested_if_stays_unknown);
                         for (locals, was) in [
