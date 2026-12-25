@@ -9,6 +9,8 @@ use crate::docs;
 pub enum Command {
     Quit,
     Help,
+    /// What the contract is and what its functions do.
+    Overview,
     /// Go to where a name is defined; `None` for the current one.
     Definition(Option<String>),
     /// List where it is used.
@@ -53,7 +55,8 @@ pub enum Command {
 }
 
 /// Names as completed, and shorter ones that vim users will try.
-const NAMES: [(&str, &[&str]); 25] = [
+const NAMES: [(&str, &[&str]); 26] = [
+    ("about", &["overview", "info"]),
     ("ask", &[]),
     ("back", &[]),
     ("claude", &[]),
@@ -124,6 +127,7 @@ pub fn parse(line: &str) -> Result<Option<Command>, String> {
         ("full", _) => Command::Full,
         ("copy", _) => Command::Copy,
         ("help", _) => Command::Help,
+        ("about", _) => Command::Overview,
         ("hole", _) => Command::Hole,
         ("nohlsearch", _) => Command::ClearSearch,
         ("wrap", _) | ("set", "wrap") => Command::Wrap(true),

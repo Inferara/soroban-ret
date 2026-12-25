@@ -48,6 +48,8 @@ pub struct WatDoc {
     pub lines: Vec<String>,
     pub functions: Vec<WatFn>,
     pub exports: Vec<WatExport>,
+    /// The contract's size in bytes.
+    pub size: usize,
     /// Whether every export's calls were followed, so that `used_by` is
     /// complete.
     all_followed: bool,
@@ -152,6 +154,7 @@ impl WatDoc {
             lines,
             functions,
             exports,
+            size: wasm.len(),
             all_followed,
         })
     }

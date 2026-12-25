@@ -6,6 +6,7 @@ mod app;
 mod chat;
 mod chat_ui;
 mod command;
+pub mod facts;
 pub mod link;
 mod markdown;
 mod mention;

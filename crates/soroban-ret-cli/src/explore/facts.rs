@@ -1,0 +1,110 @@
+//! What an exported function does, read from the host calls that it reaches.
+
+use super::link::Durability;
+use super::wat_doc::WatExport;
+use std::collections::BTreeSet;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Facts {
+    pub authorizes: bool,
+    /// The kinds of storage written or deleted; `None` where the bytecode does
+    /// not show the kind.
+    pub writes: BTreeSet<Option<Durability>>,
+    pub events: bool,
+    pub calls_out: bool,
+    pub upgrades: bool,
+    pub deploys: bool,
+}
+
+impl Facts {
+    /// `None` when the function reaches too many host calls to list.
+    pub fn of(export: &WatExport) -> Option<Self> {
+        let mut facts = Facts::default();
+        for anchor in export.anchors.as_ref()? {
+            match anchor.anchor.call.as_str() {
+                "require_auth" | "require_auth_for_args" => facts.authorizes = true,
+                "put_contract_data" | "del_contract_data" => {
+                    facts.writes.insert(anchor.anchor.durability);
+                }
+                "contract_event" => facts.events = true,
+                "call" | "try_call" => facts.calls_out = true,
+                "update_current_contract_wasm" => facts.upgrades = true,
+                "create_contract"
+                | "create_asset_contract"
+                | "create_contract_with_constructor" => {
+                    facts.deploys = true;
+                }
+                _ => {}
+            }
+        }
+        Some(facts)
+    }
+
+    /// Whether a call can leave anything changed.
+    pub fn changes(&self) -> bool {
+        !self.writes.is_empty() || self.events || self.calls_out || self.upgrades || self.deploys
+    }
+
+    /// The facts as phrases, the most telling first.
+    pub fn phrases(&self) -> Vec<String> {
+        let mut phrases = Vec::new();
+        if self.authorizes {
+            phrases.push("requires authorization".to_string());
+        }
+        if self.upgrades {
+            phrases.push("can replace the contract's code".into());
+        }
+        if !self.writes.is_empty() {
+            let kinds: Vec<&str> = (self.writes.iter().flatten())
+                .map(|kind| match kind {
+                    Durability::Temporary => "temporary",
+                    Durability::Persistent => "persistent",
+                    Durability::Instance => "instance",
+                })
+                .collect();
+            phrases.push(match kinds.is_empty() {
+                true => "writes storage".into(),
+                false => format!("writes {} storage", kinds.join(" and ")),
+            });
+        }
+        if self.calls_out {
+            phrases.push("calls other contracts".into());
+        }
+        if self.deploys {
+            phrases.push("deploys contracts".into());
+        }
+        if self.events {
+            phrases.push("publishes events".into());
+        }
+        if !self.changes() {
+            phrases.push("changes nothing".into());
+        }
+        phrases
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::explore::wat_doc::WatDoc;
+
+    fn facts(fixture: &str, function: &str) -> Facts {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures");
+        let wasm = std::fs::read(format!("{folder}/{fixture}.wasm")).unwrap();
+        let wat = WatDoc::new(&wasm).unwrap();
+        let export = wat.exports.iter().find(|e| e.name == function).unwrap();
+        Facts::of(export).unwrap()
+    }
+
+    #[test]
+    fn host_calls_say_what_a_function_does() {
+        let transfer = facts("test_events", "transfer");
+        assert!(transfer.events && !transfer.authorizes);
+        assert_eq!(transfer.phrases(), ["publishes events"]);
+        let auth = facts("test_auth", "fn1");
+        assert_eq!(
+            auth.phrases(),
+            ["requires authorization", "changes nothing"]
+        );
+    }
+}

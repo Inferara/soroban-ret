@@ -90,12 +90,16 @@ soroban-ret path/to/contract.wasm --info
 # Force generic WASM mode (no Soroban assumptions)
 soroban-ret path/to/contract.wasm --generic
 
-# Decompile a deployed contract by its address
-soroban-ret CCQXWMZV... --network mainnet
+# Decompile a deployed contract by its address, or by a link to it
+soroban-ret CCQXWMZV...
+soroban-ret https://stellar.expert/explorer/public/contract/CCQXWMZV...
 
 # Explore a file or a deployed contract in the terminal
 soroban-ret tui path/to/contract.wasm
-soroban-ret tui CCQXWMZV... --network testnet
+soroban-ret tui CCQXWMZV...
+
+# Or pick from the contracts built in this project and those opened before
+soroban-ret tui
 ```
 
 Flags:
@@ -108,7 +112,7 @@ Flags:
 | `--info` | Print contract metadata (SDK version, functions, types, events) and exit |
 | `--report` | Emit per-contract recovery signals as JSON and exit (see [below](#per-contract-recovery-signals)); incompatible with `--spec-only` |
 | `--generic` | Force generic WASM mode (no Soroban assumptions) |
-| `-n, --network <NETWORK>` | Network to download a contract address from: `mainnet` or `testnet` |
+| `-n, --network <NETWORK>` | Network to download a contract address from: `mainnet` or `testnet`. Without it, mainnet is tried first and then testnet |
 | `--rpc-url <URL>` | Stellar RPC server to use instead of the network's default one |
 | `-v, --verbose` | Enable debug logging |
 
@@ -127,6 +131,14 @@ if that could not be checked. The folder can be deleted at any time.
 a list of functions and how much of each was recovered. Moving in one side
 scrolls the other to the matching code. Press `?` for the keys, or `:` for a
 command line in the style of vim (`:fn transfer`, `:w contract.rs`, `:q`, `:wq`).
+
+Press `o` for what the contract is: its code hash, to compare with a block
+explorer, its SDK version, and what each function does as far as its host calls
+show: whether it requires authorization, which kind of storage it writes,
+whether it publishes events, calls other contracts or can replace the
+contract's code. Functions that change something without requiring
+authorization themselves are listed apart. This is a map of where to look, not
+a verdict: an authorization that another contract checks does not show there.
 
 The decompiler does not record which instructions a Rust line came from, so the
 explorer matches the two by the order of their host calls (storage, auth,

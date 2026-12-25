@@ -7,7 +7,7 @@ mod mcp;
 mod portal;
 mod rex;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use input::InputArgs;
 use std::fs;
 use std::path::PathBuf;
@@ -179,7 +179,14 @@ fn main() {
     // No logger for these: its lines would be written over the screen, or fill
     // the client's log.
     let done = match &cli.command {
-        Some(Command::Tui { input, .. }) => Some(input.open().and_then(explore::run)),
+        Some(Command::Tui { input, .. }) if input.is_given() => {
+            Some(input.open().and_then(explore::run))
+        }
+        Some(Command::Tui { input, .. }) => Some(
+            rex::pick()
+                .and_then(|source| input.with(source).open())
+                .and_then(explore::run),
+        ),
         Some(Command::PortalKey) => Some(config::save_portal_key()),
         Some(Command::RexSetup) => Some(rex::set_up()),
         Some(Command::Contracts { folder }) => Some(rex::list(folder.as_deref())),
@@ -202,6 +209,11 @@ fn main() {
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("debug")).init();
     } else {
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    }
+
+    if !cli.input.is_given() {
+        let _ = Cli::command().print_help();
+        std::process::exit(2);
     }
 
     let wasm = match cli.input.load() {

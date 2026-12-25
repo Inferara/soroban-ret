@@ -3,6 +3,7 @@
 use super::agent::{self, Agent, Running, Turn};
 use super::chat::{Action, Chat};
 use super::command::{self, Command};
+use super::facts::Facts;
 use super::link::{Links, Target};
 use super::mention::Mention;
 use super::names::{self, Names, Symbol};
@@ -17,6 +18,7 @@ use ratatui::crossterm::event::{
 use ratatui::layout::Rect;
 use soroban_ret::{FnRecovery, RecoveryReport};
 use std::cell::OnceCell;
+use std::fmt::Write as _;
 use std::io::{ErrorKind, Write};
 use std::ops::Range;
 use std::sync::Arc;
@@ -99,6 +101,8 @@ pub enum Focus {
     Wat,
 }
 
+/// Columns of text in the box that says what the contract is.
+pub const OVERVIEW_WIDTH: usize = 96;
 const ORDER: [Focus; 3] = [Focus::Functions, Focus::Rust, Focus::Wat];
 
 pub enum State {
@@ -193,6 +197,8 @@ pub struct Popup {
     pub places: Vec<(Focus, names::Place)>,
     pub rows: Vec<String>,
     pub selected: usize,
+    /// Text laid out for a wider box than usual.
+    pub wide: bool,
     /// Where it was drawn, border included, and its first row.
     pub area: Rect,
     pub top: usize,
@@ -674,6 +680,7 @@ impl App {
                 self.message = Some("To quit, type :q and press Enter".into());
             }
             KeyCode::Char('?') => self.show_help(),
+            KeyCode::Char('o') => self.show_overview(),
             KeyCode::Char('K') => self.explain(None),
             // Not sent at once: a stray key must not start a conversation.
             KeyCode::Char('p') => self.open_prompt("portal "),
@@ -1350,6 +1357,7 @@ impl App {
         match command {
             Command::Quit => self.quit = true,
             Command::Help => self.show_help(),
+            Command::Overview => self.show_overview(),
             Command::Portal(query) => self.look_up(PortalQuestion::Search(query)),
             Command::Doc(name) => self.explain(name.as_deref()),
             Command::Ask { agent, question } => {
@@ -1451,6 +1459,99 @@ impl App {
         }
     }
 
+    fn show_overview(&mut self) {
+        self.findings = None;
+        self.show_popup("About this contract", self.about());
+        if let Some(popup) = &mut self.popup {
+            popup.wide = true;
+        }
+    }
+
+    /// What a function does, as far as its host calls show.
+    fn facts(&self, name: &str) -> Option<Facts> {
+        let export = self.wat_doc.exports.iter().find(|e| e.name == name)?;
+        Facts::of(export)
+    }
+
+    /// What the contract is, and what each of its functions does.
+    pub fn about(&self) -> String {
+        let mut out = String::new();
+        let mut fact = |name: &str, value: &str| {
+            let _ = writeln!(out, " {name:<12} {value}");
+        };
+        fact("Contract", &self.name);
+        fact("Code hash", &self.hash);
+        fact("Size", &format!("{} bytes", self.wat_doc.size));
+        if let Some(known) = &self.known {
+            let sdk = known.sdk_version.as_deref().unwrap_or("not recorded");
+            fact("soroban-sdk", sdk.split('#').next().unwrap_or(sdk));
+            if !known.interfaces.is_empty() {
+                fact("Implements", &known.interfaces.join(", "));
+            }
+        }
+        match (&self.state, &self.summary) {
+            (State::Loading { .. }, _) => fact("Recovered", "still decompiling"),
+            (State::Failed(error), _) => fact("Recovered", &format!("nothing: {error}")),
+            (State::Ready, Some(summary)) => fact("Recovered", summary),
+            (State::Ready, None) => {}
+        }
+
+        let facts: Vec<(&str, Option<Facts>)> = (self.items.iter())
+            .map(|item| (item.name.as_str(), self.facts(&item.name)))
+            .collect();
+        let width = facts.iter().map(|(name, _)| name.chars().count()).max();
+        let width = width.unwrap_or(0).min(32);
+        out += "\n WHAT EACH FUNCTION DOES\n";
+        for (name, facts) in &facts {
+            let phrases = match facts {
+                Some(facts) => facts.phrases(),
+                None => vec!["too many host calls to tell".into()],
+            };
+            // Phrases that do not fit go on under the first one.
+            let mut line = format!(" {name:<width$} ");
+            let mut used = 0;
+            for (n, phrase) in phrases.iter().enumerate() {
+                let phrase = match n + 1 == phrases.len() {
+                    true => phrase.clone(),
+                    false => format!("{phrase},"),
+                };
+                if used > 0 && used + phrase.len() + 1 > OVERVIEW_WIDTH - width - 3 {
+                    let _ = writeln!(out, "{line}");
+                    line = " ".repeat(width + 2);
+                    used = 0;
+                }
+                line += " ";
+                line += &phrase;
+                used += phrase.len() + 1;
+            }
+            let _ = writeln!(out, "{line}");
+        }
+
+        let names = |wanted: &dyn Fn(&Facts) -> bool| -> Vec<&str> {
+            let mut names = Vec::new();
+            for (name, facts) in &facts {
+                if facts.as_ref().is_some_and(wanted) {
+                    names.push(*name);
+                }
+            }
+            names
+        };
+        let mut worth = |title: &str, names: Vec<&str>| {
+            if !names.is_empty() {
+                let _ = writeln!(out, "\n {title}\n   {}", names.join(", "));
+            }
+        };
+        worth("CAN REPLACE THE CONTRACT'S CODE", names(&|f| f.upgrades));
+        worth(
+            "CHANGE SOMETHING WITHOUT REQUIRING AUTHORIZATION THEMSELVES",
+            names(&|f| f.changes() && !f.authorizes),
+        );
+        out += "\n This is read from the host calls that each function reaches in the bytecode. An\n \
+                authorization checked by another contract, or a call through a table, does not\n \
+                show here: use it as a map of where to look, not as proof.\n";
+        out
+    }
+
     fn show_popup(&mut self, title: &str, text: String) {
         self.popup = Some(Popup {
             title: title.into(),
@@ -1460,6 +1561,7 @@ impl App {
             places: Vec::new(),
             rows: Vec::new(),
             selected: 0,
+            wide: false,
             area: Rect::default(),
             top: 0,
         });
@@ -1735,7 +1837,10 @@ impl App {
         if !matches!(self.state, State::Ready) || self.items.len() > MAX_FUNCTIONS {
             return String::new();
         }
-        let mut text = String::from("The contract's functions, with their Rust lines:\n");
+        let mut text = String::from(
+            "The contract's functions, with their Rust lines and what the host calls they reach \
+             show:\n",
+        );
         for item in &self.items {
             text += &format!("- {}", item.name);
             if let Some(lines) = self.rust_lines(&item.name) {
@@ -1743,6 +1848,9 @@ impl App {
             }
             if let Some(recovery) = &item.recovery {
                 text += &format!(", {}", recovery.status.label());
+            }
+            if let Some(facts) = self.facts(&item.name) {
+                text += &format!("; {}", facts.phrases().join(", "));
             }
             text.push('\n');
         }
@@ -1958,6 +2066,9 @@ impl App {
                     }
                     for reason in &r.incomplete {
                         text += &format!("; {reason}");
+                    }
+                    if let Some(facts) = self.facts(name) {
+                        text += &format!(" · {}", facts.phrases().join(", "));
                     }
                     text
                 }
@@ -2755,6 +2866,29 @@ mod tests {
         let screen = press(&mut app, &mut terminal, "\t");
         assert!(!app.chat.focused && app.focus == Focus::Functions);
         assert!(screen.contains("1 Functions"), "{screen}");
+    }
+
+    #[test]
+    fn the_contract_and_its_functions_are_summed_up() {
+        let (mut app, mut terminal) = explore("test_auth");
+        let screen = press(&mut app, &mut terminal, "");
+        assert!(
+            screen.contains("fn1: recovered · requires authorization, changes nothing"),
+            "{screen}"
+        );
+        for keys in ["o", "\x1b:about\n"] {
+            let screen = press(&mut app, &mut terminal, keys);
+            assert!(screen.contains("About this contract"), "{screen}");
+            assert!(screen.contains("Code hash"), "{screen}");
+            assert!(screen.contains("fn1  requires authorization"), "{screen}");
+        }
+        // What stands out is listed by itself.
+        let (app, _) = explore("test_events");
+        let about = app.about();
+        let after = about
+            .split("WITHOUT REQUIRING AUTHORIZATION THEMSELVES")
+            .nth(1);
+        assert!(after.unwrap().contains("transfer"), "{about}");
     }
 
     #[test]

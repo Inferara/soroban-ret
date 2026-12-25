@@ -16,8 +16,13 @@ that could be in several places is marked as such. The view is kept as
 you go: the explorer opens again with the same panes, at the same place in the
 contract. `gd` goes to the definition of a name in the Rust or the bytecode,
 `gr` lists its uses, and `Ctrl+O` goes back. The colors suit a dark or a light terminal, and `:colors` changes
-them. Every command also takes a contract address with `--network mainnet`
-or `--network testnet`; the download is checked against the hash the contract
+them. `o` sums the contract up: its code hash and SDK, and for each function
+whether it requires authorization, which storage it writes, and whether it
+publishes events, calls other contracts or can replace the contract's code.
+Without a contract named, `soroban-ret tui` offers those built in the project
+and those opened before. Every command also takes a contract address, or a
+link to the contract on a block explorer; without `--network`, mainnet is tried
+first and then testnet. The download is checked against the hash the contract
 points to, and kept in `~/.soroban-ret` until the contract is upgraded.
 
 ### Added — an MCP server for coding agents

@@ -4,7 +4,7 @@
 use crate::explore::recent_contracts;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 const ACTION: &str = include_str!("../assets/rex.lua");
@@ -27,7 +27,64 @@ struct Item {
 
 /// Print the contracts opened lately and those built around `folder`, as JSON.
 pub fn list(folder: Option<&Path>) -> Result<(), String> {
-    let recent = recent_contracts();
+    println!("{}", serde_json::json!(items(folder, recent_contracts())));
+    Ok(())
+}
+
+const HOW_TO_NAME: &str = "Name a contract to open: a .wasm file, the address of a deployed \
+                           contract (C...), or a link to it on stellar.expert.";
+
+/// Ask which contract to open, when none was named: one built in this
+/// project, one opened before, or another that the user types.
+pub fn pick() -> Result<Source, String> {
+    let stdin = std::io::stdin();
+    if !stdin.is_terminal() {
+        return Err(HOW_TO_NAME.into());
+    }
+    let folder = std::env::current_dir().ok();
+    let items = items(folder.as_deref(), recent_contracts());
+    println!("{}", choices(&items));
+    print!("> ");
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    stdin.read_line(&mut answer).map_err(|e| e.to_string())?;
+    chosen(items, &answer).ok_or_else(|| HOW_TO_NAME.into())
+}
+
+/// How many contracts are offered at most.
+const MAX_CHOICES: usize = 15;
+
+fn choices(items: &[Item]) -> String {
+    if items.is_empty() {
+        return format!(
+            "{HOW_TO_NAME}\nNo contract is built in this folder yet (`stellar contract build` \
+             makes one), and none was opened before."
+        );
+    }
+    let mut text = String::from("Which contract?\n\n");
+    let width = items.iter().take(MAX_CHOICES).map(|i| i.title.len()).max();
+    for (n, item) in items.iter().take(MAX_CHOICES).enumerate() {
+        let (title, width) = (&item.title, width.unwrap_or(0));
+        text += &format!("  {:>2}  {title:<width$}  {}\n", n + 1, item.subtitle);
+    }
+    text + "\nType a number and press Enter. Or type a .wasm file, the address of a deployed \
+            contract (C...),\nor a link to it on stellar.expert."
+}
+
+/// What an answer to the list picks; `None` for an empty one.
+fn chosen(items: Vec<Item>, answer: &str) -> Option<Source> {
+    let answer = answer.trim();
+    let listed = |n: usize| items.into_iter().take(MAX_CHOICES).nth(n.checked_sub(1)?);
+    match answer.parse() {
+        Ok(n) => listed(n).map(|item| item.source),
+        Err(_) => (!answer.is_empty()).then(|| Source {
+            input: answer.into(),
+            network: None,
+        }),
+    }
+}
+
+fn items(folder: Option<&Path>, recent: Vec<Source>) -> Vec<Item> {
     let mut items: Vec<Item> = Vec::new();
     let built = folder.map(built_contracts).unwrap_or_default();
     for (files, sources) in [(true, built), (false, recent)] {
@@ -59,8 +116,7 @@ pub fn list(folder: Option<&Path>) -> Result<(), String> {
             });
         }
     }
-    println!("{}", serde_json::json!(items));
-    Ok(())
+    items
 }
 
 /// The `.wasm` files in a folder, and those Cargo built there or in a folder
@@ -176,6 +232,29 @@ fn install(config: &Path, program: &str) -> std::io::Result<(PathBuf, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_contract_is_picked_by_number_or_typed() {
+        let address = "CAFJZQWSED6YAWZU3GWRTOCNPPCGBN32L7QV43XX5LZLFTK6JLN34DLN";
+        let recent = || {
+            vec![Source {
+                input: address.into(),
+                network: Some("testnet".into()),
+            }]
+        };
+        let text = choices(&items(None, recent()));
+        assert!(
+            text.contains(&format!("   1  {address}  testnet (opened before)")),
+            "{text}"
+        );
+        assert!(choices(&[]).contains("stellar contract build"));
+        let pick = |answer: &str| chosen(items(None, recent()), answer);
+        assert_eq!(pick("1\n"), recent().pop());
+        assert_eq!(pick("2\n"), None);
+        assert_eq!(pick("0\n"), None);
+        assert_eq!(pick("\n"), None);
+        assert_eq!(pick(" a.wasm \n").unwrap().input, "a.wasm");
+    }
 
     #[test]
     fn the_action_is_added_once_and_the_rest_is_left_alone() {

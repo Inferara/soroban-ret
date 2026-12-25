@@ -1,7 +1,7 @@
 //! Draws the explorer. Every state has a symbol besides its color, so none is
 //! told by color alone.
 
-use super::app::{App, Focus, Pane, Popup, State};
+use super::app::{App, Focus, OVERVIEW_WIDTH, Pane, Popup, State};
 use super::chat_ui::{self, About};
 use super::rust_doc::{RustDoc, TokenKind};
 use super::theme::{self, Theme};
@@ -41,6 +41,9 @@ pub const HELP: &str = " The decompiled Rust and the contract's bytecode are sho
    Esc             end the search
 
  UNDERSTANDING THE CODE
+   o               about this contract: its code hash and SDK, what each function
+                   does (authorization, storage, events, calls), and which ones
+                   to look at first
    a               ask Claude Code or Codex, in a chat beside the code
    p               search published audit findings on the Security Portal
 
@@ -63,6 +66,7 @@ pub const HELP: &str = " The decompiled Rust and the contract's bytecode are sho
 
  COMMANDS: press : and type one, Tab completes it
    :fn NAME        go to a function
+   :about          the same as o
    :42             go to line 42
    :colors NAME    use dark, light or the terminal's own colors ( :colors auto
                    picks dark or light to suit the background)
@@ -254,6 +258,7 @@ fn key_hints(app: &App, width: u16) -> Line<'static> {
             Focus::Wat => ("Enter", "go to Rust"),
         });
         hints.extend([("Tab", "next pane"), ("/", "search")]);
+        hints.push(("o", "about this contract"));
         if app.focus != Focus::Functions {
             hints.extend([("gd", "definition"), ("gr", "uses"), ("K", "explain")]);
         }
@@ -755,7 +760,12 @@ fn draw_popup(frame: &mut Frame, popup: &mut Popup) {
     if !popup.rows.is_empty() {
         return draw_choices(frame, popup);
     }
-    let width = 80.min(screen.width);
+    let width = if popup.wide {
+        OVERVIEW_WIDTH as u16 + 3
+    } else {
+        80
+    };
+    let width = width.min(screen.width);
     let text = Paragraph::new(popup.text.as_str()).wrap(Wrap { trim: false });
     let rows = text.line_count(width.saturating_sub(2)) as u16;
     let height = rows.saturating_add(2).min(screen.height);

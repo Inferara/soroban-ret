@@ -32,15 +32,20 @@ impl Network {
             Network::Testnet => "testnet",
         }
     }
+
+    pub fn named(name: &str) -> Option<Self> {
+        NETWORKS.into_iter().find(|network| network.name() == name)
+    }
 }
 
 #[derive(Args, Debug)]
 pub struct InputArgs {
-    /// WASM file, or the address (C...) of a deployed contract
-    #[arg(required = true)]
+    /// WASM file, the address (C...) of a deployed contract, or a link to the
+    /// contract on a block explorer such as stellar.expert
     input: Option<PathBuf>,
 
-    /// Network to download a contract address from
+    /// Network to download a contract address from. Without it, mainnet is
+    /// tried first and then testnet
     #[arg(short, long, value_enum)]
     network: Option<Network>,
 
@@ -63,29 +68,87 @@ pub struct Contract {
 }
 
 impl InputArgs {
-    pub fn load(&self) -> Result<Contract, String> {
+    pub fn is_given(&self) -> bool {
+        self.input.is_some()
+    }
+
+    /// The same arguments for another contract.
+    pub fn with(&self, source: Source) -> Self {
+        let network = source.network.as_deref().and_then(Network::named);
+        InputArgs {
+            input: Some(source.input.into()),
+            network: network.or(self.network),
+            rpc_url: self.rpc_url.clone(),
+        }
+    }
+
+    /// What was named, with a link to a contract read as its address.
+    fn named(&self) -> Result<(PathBuf, Option<Network>), String> {
         let input = self.input.as_deref().ok_or("no input given")?;
-        load(input, self.network, self.rpc_url.as_deref())
+        Ok(match input.to_str().and_then(linked) {
+            Some((address, network)) => (address.into(), self.network.or(network)),
+            None => (input.into(), self.network),
+        })
+    }
+
+    pub fn load(&self) -> Result<Contract, String> {
+        let (input, network) = self.named()?;
+        load(&input, network, self.rpc_url.as_deref())
     }
 
     /// Like `load`, but a contract that was downloaded before opens at once.
     /// `Contract::unchecked` then says what is left to check.
     pub fn open(&self) -> Result<Contract, String> {
-        let input = self.input.as_deref().ok_or("no input given")?;
-        if let (Some(address), Some(network), None) = (address(input), self.network, &self.rpc_url)
-            && let Some(cache) = Cache::new()
-            && let deployed = Deployed::new(address, network.rpc_url(), Some(network))
-            && let Some((hash, wasm)) = cache.last(network, &deployed.address)
-        {
-            let mut contract = deployed.contract(input, wasm);
-            contract.unchecked = Some(Deployed {
-                shown: Some(hash),
-                ..deployed
-            });
-            return Ok(contract);
+        let (input, network) = self.named()?;
+        // Without a network, the one it was found on before.
+        let networks = match network {
+            Some(network) => vec![network],
+            None => NETWORKS.to_vec(),
+        };
+        if let (Some(address), None, Some(cache)) = (address(&input), &self.rpc_url, Cache::new()) {
+            for network in networks {
+                let deployed = Deployed::new(address.clone(), network.rpc_url(), Some(network));
+                if let Some((hash, wasm)) = cache.last(network, &deployed.address) {
+                    let mut contract = deployed.contract(&input, wasm);
+                    contract.unchecked = Some(Deployed {
+                        shown: Some(hash),
+                        ..deployed
+                    });
+                    return Ok(contract);
+                }
+            }
         }
-        self.load()
+        load(&input, network, self.rpc_url.as_deref())
     }
+}
+
+/// Where an address is looked for when no network is named, in this order.
+const NETWORKS: [Network; 2] = [Network::Mainnet, Network::Testnet];
+
+const NO_CONTRACT: &str =
+    "no contract with this address exists on this network, or its entry is archived";
+
+/// The contract address in a link to a block explorer, and the network if the
+/// link names one, as `https://stellar.expert/explorer/public/contract/C...`.
+fn linked(input: &str) -> Option<(&str, Option<Network>)> {
+    let (_, rest) = input.split_once("://")?;
+    let is_address = |part: &&str| {
+        part.len() == 56 && matches!(part.parse::<ScAddress>(), Ok(ScAddress::Contract(_)))
+    };
+    let separator = |c: char| !c.is_ascii_alphanumeric();
+    let address = rest.split(separator).find(is_address)?;
+    let names = |name: &str| {
+        rest.split(separator)
+            .any(|part| part.eq_ignore_ascii_case(name))
+    };
+    let network = if names("testnet") {
+        Some(Network::Testnet)
+    } else if names("public") || names("mainnet") || names("pubnet") {
+        Some(Network::Mainnet)
+    } else {
+        None
+    };
+    Some((address, network))
 }
 
 /// The contract address that an argument is, unless a file is named like it.
@@ -103,43 +166,55 @@ pub fn load(
     rpc_url: Option<&str>,
 ) -> Result<Contract, String> {
     if let Some(address) = address(input) {
-        let deployed = match (rpc_url, network) {
-            (Some(url), network) => Deployed {
+        let places = match (rpc_url, network) {
+            (Some(url), network) => vec![Deployed {
                 network: None,
                 ..Deployed::new(address, url, network)
-            },
-            (None, Some(network)) => Deployed::new(address, network.rpc_url(), Some(network)),
-            (None, None) => {
-                return Err(format!(
-                    "{} is a contract address: name its network, mainnet or testnet (--network)",
-                    input.display()
-                ));
-            }
+            }],
+            (None, Some(network)) => vec![Deployed::new(address, network.rpc_url(), Some(network))],
+            (None, None) => (NETWORKS.iter())
+                .map(|network| Deployed::new(address.clone(), network.rpc_url(), Some(*network)))
+                .collect(),
         };
         let cache = Cache::new();
-        let ask = |key: &LedgerKey, missing: &str| ledger_entry(&deployed.url, key, missing);
-        let known = (cache.as_ref().zip(deployed.network))
-            .and_then(|(cache, network)| cache.last(network, &deployed.address));
-        eprintln!(
-            "{} {} {} {}...",
-            if known.is_some() {
-                "Checking"
-            } else {
-                "Downloading"
-            },
-            input.display(),
-            if known.is_some() { "on" } else { "from" },
-            deployed.network_name
-        );
-        let wasm = match (deployed.download(cache.as_ref(), &ask), known) {
-            (Ok((_, wasm)), _) => wasm,
-            (Err(Failure::Unreachable(e)), Some((_, wasm))) => {
-                eprintln!("Using the copy saved before, which may be out of date: {e}");
-                wasm
-            }
-            (Err(Failure::Unreachable(e) | Failure::Answer(e)), _) => return Err(e),
-        };
-        return Ok(deployed.contract(input, wasm));
+        let last = places.len() - 1;
+        for (n, deployed) in places.iter().enumerate() {
+            let ask = |key: &LedgerKey, missing: &str| ledger_entry(&deployed.url, key, missing);
+            let known = (cache.as_ref().zip(deployed.network))
+                .and_then(|(cache, network)| cache.last(network, &deployed.address));
+            eprintln!(
+                "{} {} {} {}...",
+                if known.is_some() {
+                    "Checking"
+                } else {
+                    "Downloading"
+                },
+                input.display(),
+                if known.is_some() { "on" } else { "from" },
+                deployed.network_name
+            );
+            let wasm = match (deployed.download(cache.as_ref(), &ask), known) {
+                (Ok((_, wasm)), _) => wasm,
+                (Err(Failure::Unreachable(e)), Some((_, wasm))) => {
+                    eprintln!("Using the copy saved before, which may be out of date: {e}");
+                    wasm
+                }
+                // It may be on the next network.
+                (Err(Failure::Answer(e)), _) if e == NO_CONTRACT && n < last => {
+                    eprintln!("It is not on {}.", deployed.network_name);
+                    continue;
+                }
+                (Err(Failure::Answer(e)), _) if e == NO_CONTRACT && last > 0 => {
+                    return Err(format!(
+                        "No contract with this address exists on mainnet or testnet, or its \
+                         entry is archived: {}",
+                        input.display()
+                    ));
+                }
+                (Err(Failure::Unreachable(e) | Failure::Answer(e)), _) => return Err(e),
+            };
+            return Ok(deployed.contract(input, wasm));
+        }
     }
     let wasm =
         std::fs::read(input).map_err(|e| format!("Error reading {}: {e}", input.display()))?;
@@ -241,7 +316,7 @@ impl Deployed {
     fn download(&self, cache: Option<&Cache>, ask: Ask) -> Result<(Hash, Vec<u8>), Failure> {
         let instance = ask(
             &data_key(self.address.clone(), ScVal::LedgerKeyContractInstance),
-            "no contract with this address exists on this network, or its entry is archived",
+            NO_CONTRACT,
         )?;
         let hash = code_hash(instance)?;
         let wasm = match cache.and_then(|cache| cache.code(&hash)) {
@@ -346,6 +421,27 @@ fn parse_entry(response: &serde_json::Value, missing: &str) -> Result<LedgerEntr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_link_to_a_contract_is_read_as_its_address() {
+        let address = "CAFJZQWSED6YAWZU3GWRTOCNPPCGBN32L7QV43XX5LZLFTK6JLN34DLN";
+        let expert = format!("https://stellar.expert/explorer/public/contract/{address}?filter=x");
+        assert_eq!(linked(&expert), Some((address, Some(Network::Mainnet))));
+        let lab = format!("https://lab.stellar.org/r/testnet/contract/{address}");
+        assert_eq!(linked(&lab), Some((address, Some(Network::Testnet))));
+        let other = format!("https://example.org/{address}/");
+        assert_eq!(linked(&other), Some((address, None)));
+        assert_eq!(linked("https://stellar.expert/explorer/public"), None);
+        assert_eq!(linked(address), None);
+        // An account is not a contract.
+        let account = "GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVSGZ";
+        assert_eq!(
+            linked(&format!(
+                "https://stellar.expert/explorer/public/account/{account}"
+            )),
+            None
+        );
+    }
 
     #[test]
     fn code_is_checked_against_its_hash() {

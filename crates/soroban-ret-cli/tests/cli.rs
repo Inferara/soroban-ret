@@ -249,12 +249,17 @@ fn report_conflicts_with_spec_only() {
 }
 
 #[test]
-fn a_contract_address_needs_a_network() {
+fn without_a_contract_the_commands_say_what_to_name() {
     bin()
-        .arg("CCQXWMZVM3KRTXTUPTN53YHL272QGKF32L7XEDNZ2S6OSUFK3NFBGG5M")
+        .assert()
+        .code(2)
+        .stdout(predicate::str::contains("Usage:"));
+    // Nobody is there to pick one from a list.
+    bin()
+        .arg("tui")
         .assert()
         .failure()
-        .stderr(predicate::str::contains("--network"));
+        .stderr(predicate::str::contains("link to it on stellar.expert"));
 }
 
 #[test]

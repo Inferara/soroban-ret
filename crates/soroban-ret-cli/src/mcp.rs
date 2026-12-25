@@ -5,6 +5,7 @@
 //! has been decompiled is kept and reused by content.
 
 use crate::docs;
+use crate::explore::facts::Facts;
 use crate::explore::link::Target;
 use crate::explore::rust_doc::RustDoc;
 use crate::explore::wat_doc::WatDoc;
@@ -284,7 +285,8 @@ fn start(wasm: Vec<u8>, wat: Arc<WatDoc>, known: Option<Known>) -> Result<Arc<En
 #[tool_router]
 impl Server {
     /// What a contract is and how much of it was recovered: SDK version, standard interfaces, and
-    /// each exported function with its recovery status. Functions that the contract's specification
+    /// each exported function with its recovery status and what its host calls show (authorization,
+    /// storage written, events, calls to other contracts). Functions that the contract's specification
     /// leaves out are listed as bytecode only. Call this first. If the contract is still
     /// decompiling, it returns the names and says so.
     #[tool(annotations(read_only_hint = true, open_world_hint = true))]
@@ -409,6 +411,10 @@ fn overview(entry: &Entry) -> Result<String, String> {
             }
             if let Some(r) = done.rust.functions.iter().find(|r| r.name == f.name) {
                 let _ = write!(out, ", Rust lines {}-{}", r.lines.start + 1, r.lines.end);
+            }
+            let export = entry.wat.exports.iter().find(|e| e.name == f.name);
+            if let Some(facts) = export.and_then(Facts::of) {
+                let _ = write!(out, "; {}", facts.phrases().join(", "));
             }
             out.push('\n');
         }

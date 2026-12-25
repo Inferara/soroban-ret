@@ -10,7 +10,7 @@ use super::rust_doc::RustDoc;
 use super::wat_doc::WatDoc;
 use std::collections::{BTreeSet, HashMap};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Durability {
     Temporary,
     Persistent,
