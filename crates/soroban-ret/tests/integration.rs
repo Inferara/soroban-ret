@@ -4438,6 +4438,67 @@ fn the_ledger_timestamp_helper_is_one_value() {
     );
 }
 
+/// Two calls of `pop()` on another contract, the first one's result checked to
+/// be a vector and stored under `k`, the second one's stored unchecked under
+/// `j`: both are made (PR #270 review). The first one's repeats are not calls.
+#[test]
+fn a_second_call_is_not_the_first_ones_value() {
+    // The spec of `f(pool: Address)`, XDR.
+    let wat = r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\01\00\00\00\00\00\00\00\04pool\00\00\00\13\00\00\00\00")
+      (import "d" "_" (func $call (param i64 i64 i64) (result i64)))
+      (import "v" "_" (func $vec_new (result i64)))
+      (import "l" "_" (func $put (param i64 i64 i64) (result i64)))
+      (func $pop (param $pool i64) (result i64) (local $list i64)
+        local.get $pool
+        i64.const 56440078
+        call $vec_new
+        call $call
+        local.tee $list
+        i64.const 255
+        i64.and
+        i64.const 75
+        i64.ne
+        if
+          unreachable
+        end
+        local.get $list)
+      (func (export "f") (param $pool i64) (result i64) (local $first i64)
+        local.get $pool
+        i64.const 255
+        i64.and
+        i64.const 77
+        i64.ne
+        if
+          unreachable
+        end
+        local.get $pool
+        call $pop
+        local.set $first
+        i64.const 12302
+        local.get $first
+        i64.const 1
+        call $put
+        drop
+        i64.const 12046
+        local.get $pool
+        i64.const 56440078
+        call $vec_new
+        call $call
+        i64.const 1
+        call $put
+        drop
+        i64.const 2))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    let flat = squashed(&src);
+    assert_eq!(flat.matches("&symbol_short!(\"pop\")").count(), 2, "{src}");
+    let second = flat
+        .find("&symbol_short!(\"j\"), &env.invoke_contract::<")
+        .expect(&src);
+    assert!(flat.find("&symbol_short!(\"k\")") < Some(second), "{src}");
+}
+
 /// A function whose only host read is the SDK's timestamp helper keeps its
 /// lifted body: with no host call seen, the arithmetic-only shortcut
 /// replaced the body by its return value, and the time check before it was

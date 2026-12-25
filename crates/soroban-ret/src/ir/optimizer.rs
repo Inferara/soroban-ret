@@ -272,6 +272,8 @@ fn optimize_stmts_inner(stmts: Vec<SorobanStmt>, preserve_orphans: bool) -> Vec<
         "Optimizer pass: remove_standalone_collection_new ({} stmts)",
         stmts.len()
     );
+    // Before the repeats of a call and a second call look alike.
+    let stmts = bind_collection_calls(stmts);
     let stmts = remove_duplicate_exprs(stmts);
     log::trace!(
         "Optimizer pass: remove_duplicate_exprs ({} stmts)",
@@ -4022,7 +4024,14 @@ fn recover_invoke_return_types(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
         {
             cov_mark::hit!(invoke_result_collection_typed);
             let rest = stmts.split_off(i);
-            stmts.extend(type_collection_call(rest, &call, ty));
+            // Its repeats read a binding already ([`bind_collection_calls`]):
+            // any other such call is one of its own.
+            let mut rest = rest.into_iter();
+            let checked = rest.next().into_iter().collect();
+            stmts.extend(crate::ir::correctness::map_exprs_in_stmts(checked, &|e| {
+                type_untyped_call(e, &call, ty)
+            }));
+            stmts.extend(rest);
             continue;
         }
         let Some(ty) = val_tag_rust_type(tag) else {
@@ -4054,32 +4063,135 @@ fn stmt_invoke(stmt: &SorobanStmt) -> Option<&SorobanExpr> {
     }
 }
 
-/// `rest` starts with the statement that makes the untyped `call`, whose result
-/// is a collection of type `ty`. The lift repeats the call where its value is
-/// used; typed, each repeat would read as a call of its own, so the call is
-/// bound where it is made and its repeats read the binding. They end at the
-/// next statement that makes the call again, and after one that calls another
-/// contract: a repeat past it may be a second call whose result nothing
-/// checks. Those are only typed.
-fn type_collection_call(
-    mut rest: Vec<SorobanStmt>,
-    call: &SorobanExpr,
-    ty: &str,
-) -> Vec<SorobanStmt> {
-    use crate::ir::correctness as c;
-    fn mentions(e: &SorobanExpr, call: &SorobanExpr) -> bool {
-        c::expr_any(e, &|x| x == call)
-    }
-    fn substitute(e: SorobanExpr, call: &SorobanExpr, with: &SorobanExpr) -> SorobanExpr {
-        if e == *call {
-            return with.clone();
+/// A contract call whose result the next statement checks to be a vector or a
+/// map, bound where it is made. The lift repeats the call where its value is
+/// used; typed ([`recover_invoke_return_types`]), each repeat would read as a
+/// call of its own (issue #66, PR #270 review).
+///
+/// Runs on the lift's own output, where each call the contract makes is a
+/// statement (`Expr(call)`, or the `let` it is bound by), and any other
+/// occurrence is a repeat of the last one. So is a `let` right after the
+/// check that has no check of its own: the checked value put in a local.
+/// [`remove_duplicate_exprs`] then
+/// merges such a statement into the use after it, and a second call can no
+/// longer be told from a repeat.
+fn bind_collection_calls(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    let mut stmts: Vec<SorobanStmt> = stmts
+        .into_iter()
+        .map(|s| match s {
+            SorobanStmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => SorobanStmt::If {
+                condition,
+                then_body: bind_collection_calls(then_body),
+                else_body: bind_collection_calls(else_body),
+            },
+            SorobanStmt::Match { scrutinee, arms } => SorobanStmt::Match {
+                scrutinee,
+                arms: arms
+                    .into_iter()
+                    .map(|a| MatchArm {
+                        pattern: a.pattern,
+                        body: bind_collection_calls(a.body),
+                    })
+                    .collect(),
+            },
+            SorobanStmt::Loop { body } => SorobanStmt::Loop {
+                body: bind_collection_calls(body),
+            },
+            SorobanStmt::Block(body) => SorobanStmt::Block(bind_collection_calls(body)),
+            SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body,
+            } => SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body: bind_collection_calls(body),
+            },
+            s => s,
+        })
+        .collect();
+    let checked =
+        |s: Option<&SorobanStmt>| matches!(s.and_then(stmt_as_type_tag_husk), Some(75 | 76));
+    let mut i = 0;
+    while i + 1 < stmts.len() {
+        i += 1;
+        let i = i - 1;
+        if !checked(stmts.get(i + 1)) {
+            continue;
         }
-        c::map_subexprs(e, &|x| substitute(x, call, with))
+        let SorobanStmt::Expr(call) = &stmts[i] else {
+            continue;
+        };
+        if stmt_invoke(&stmts[i]).is_none() {
+            continue;
+        }
+        let call = call.clone();
+        if matches!(stmts.get(i + 2), Some(SorobanStmt::Let { value, .. }) if *value == call)
+            && !checked(stmts.get(i + 3))
+        {
+            cov_mark::hit!(checked_call_bound_by_its_let);
+            stmts[i] = stmts.remove(i + 2);
+            continue;
+        }
+        // A name no other statement here has.
+        const BASE: u32 = 1 << 22;
+        let n = stmts
+            .iter()
+            .flat_map(bound_names)
+            .filter_map(|name| name.strip_prefix("var_")?.parse::<u32>().ok())
+            .filter(|k| *k >= BASE)
+            .max()
+            .map_or(BASE, |k| k + 1);
+        let rest = stmts.split_off(i + 1);
+        let mut read = false;
+        let (rest, _) = read_binding(rest, &call, n, &mut read);
+        if read {
+            cov_mark::hit!(collection_call_bound);
+            stmts[i] = SorobanStmt::Let {
+                name: format!("var_{n}"),
+                mutable: false,
+                value: call,
+            };
+        }
+        stmts.extend(rest);
     }
-    // Does `s`, at any depth, make the call as a statement of its own?
+    stmts
+}
+
+/// `stmts` with the repeats of `call` read off `var_{n}`, up to where the call
+/// is made again; whether it is (`true`: what follows `stmts` is no longer the
+/// binding's). A loop that makes the call is left whole: a repeat in it may be
+/// of the call its last pass made.
+fn read_binding(
+    stmts: Vec<SorobanStmt>,
+    call: &SorobanExpr,
+    n: u32,
+    read: &mut bool,
+) -> (Vec<SorobanStmt>, bool) {
+    use crate::ir::correctness as c;
+    fn substitute(
+        e: SorobanExpr,
+        call: &SorobanExpr,
+        n: u32,
+        read: &std::cell::Cell<bool>,
+    ) -> SorobanExpr {
+        if e == *call {
+            read.set(true);
+            return SorobanExpr::Local(n);
+        }
+        c::map_subexprs(e, &|x| substitute(x, call, n, read))
+    }
     fn makes(s: &SorobanStmt, call: &SorobanExpr) -> bool {
         match s {
-            SorobanStmt::Expr(e) => e == call,
+            SorobanStmt::Expr(e) | SorobanStmt::Let { value: e, .. } => e == call,
             SorobanStmt::If {
                 then_body,
                 else_body,
@@ -4088,97 +4200,73 @@ fn type_collection_call(
             SorobanStmt::Match { arms, .. } => {
                 arms.iter().flat_map(|a| &a.body).any(|s| makes(s, call))
             }
-            SorobanStmt::Loop { body } | SorobanStmt::Block(body) => {
-                body.iter().any(|s| makes(s, call))
-            }
-            SorobanStmt::For { body, .. } => body.iter().any(|s| makes(s, call)),
+            SorobanStmt::Loop { body }
+            | SorobanStmt::Block(body)
+            | SorobanStmt::For { body, .. } => body.iter().any(|s| makes(s, call)),
             _ => false,
         }
     }
-    // Where the lift bound the call itself, its uses read that binding: a
-    // statement whose whole value is the call makes it again.
-    let bound = matches!(rest.first(), Some(SorobanStmt::Let { .. }));
-    let whole = |s: &SorobanStmt| {
-        matches!(s, SorobanStmt::Return(Some(e))
-            | SorobanStmt::Let { value: e, .. }
-            | SorobanStmt::Assign { value: e, .. } if e == call)
-    };
-    let mut end = 1;
-    while end < rest.len() && !makes(&rest[end], call) && !(bound && whole(&rest[end])) {
-        let others = c::map_exprs_in_stmts(vec![rest[end].clone()], &|e| {
-            substitute(e, call, &SorobanExpr::Void)
-        });
-        let calls = c::runs_a_contract_call(&others);
-        // The arguments of a call are evaluated before it; a body may hold a
-        // repeat after one.
-        let simple = matches!(
-            rest[end],
-            SorobanStmt::Expr(_)
-                | SorobanStmt::Let { .. }
-                | SorobanStmt::Assign { .. }
-                | SorobanStmt::Return(_)
-        );
-        if calls && !simple {
-            break;
-        }
-        end += 1;
-        if calls {
-            break;
-        }
-    }
-    let mut repeated = false;
-    c::for_each_expr_in_stmts(&rest[1..end], &mut |e| repeated |= mentions(e, call));
-    let after = rest.split_off(end);
-    let mut out = rest;
-    if repeated {
-        let name = match &out[0] {
-            SorobanStmt::Let {
-                name,
-                mutable: false,
-                ..
-            } => Some(name.clone()),
-            SorobanStmt::Expr(_) => {
-                // A name no other statement here has.
-                const BASE: u32 = 1 << 22;
-                let mut n = BASE;
-                let mut see = |name: &str| {
-                    if let Some(k) = name
-                        .strip_prefix("var_")
-                        .and_then(|k| k.parse::<u32>().ok())
-                        && k >= n
-                    {
-                        n = k + 1;
-                    }
-                };
-                for name in out.iter().chain(&after).flat_map(bound_names) {
-                    see(&name);
-                }
-                let name = format!("var_{n}");
-                if let SorobanStmt::Expr(value) = out[0].clone() {
-                    out[0] = SorobanStmt::Let {
-                        name: name.clone(),
-                        mutable: false,
-                        value,
-                    };
-                }
-                Some(name)
+    let mut out = Vec::with_capacity(stmts.len());
+    let mut stmts = stmts.into_iter();
+    while let Some(s) = stmts.next() {
+        let seen = std::cell::Cell::new(false);
+        let value = |e| substitute(e, call, n, &seen);
+        let mut again = false;
+        let s = match s {
+            s @ (SorobanStmt::Expr(_) | SorobanStmt::Let { .. }) if makes(&s, call) => {
+                again = true;
+                s
             }
-            _ => None,
+            s @ (SorobanStmt::Loop { .. } | SorobanStmt::For { .. }) if makes(&s, call) => {
+                again = true;
+                s
+            }
+            SorobanStmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => {
+                let condition = value(condition);
+                let (then_body, a) = read_binding(then_body, call, n, read);
+                let (else_body, b) = read_binding(else_body, call, n, read);
+                again = a || b;
+                SorobanStmt::If {
+                    condition,
+                    then_body,
+                    else_body,
+                }
+            }
+            SorobanStmt::Match { scrutinee, arms } => SorobanStmt::Match {
+                scrutinee: value(scrutinee),
+                arms: arms
+                    .into_iter()
+                    .map(|a| {
+                        let (body, made) = read_binding(a.body, call, n, read);
+                        again |= made;
+                        MatchArm {
+                            pattern: a.pattern,
+                            body,
+                        }
+                    })
+                    .collect(),
+            },
+            SorobanStmt::Block(body) => {
+                let (body, made) = read_binding(body, call, n, read);
+                again = made;
+                SorobanStmt::Block(body)
+            }
+            s => c::map_exprs_in_stmts(vec![s], &value)
+                .pop()
+                .expect("one statement"),
         };
-        if let Some(name) = name {
-            cov_mark::hit!(collection_call_bound);
-            let local = match name.strip_prefix("var_").and_then(|n| n.parse().ok()) {
-                Some(n) => SorobanExpr::Local(n),
-                None => SorobanExpr::NamedLocal(name),
-            };
-            let used = out.split_off(1);
-            out.extend(c::map_exprs_in_stmts(used, &|e| {
-                substitute(e, call, &local)
-            }));
+        *read |= seen.get();
+        out.push(s);
+        if again {
+            out.extend(stmts);
+            return (out, true);
         }
     }
-    out.extend(after);
-    c::map_exprs_in_stmts(out, &|e| type_untyped_call(e, call, ty))
+    (out, false)
 }
 
 /// The names `s` binds, at any depth.
@@ -12715,11 +12803,12 @@ mod tests {
         }
     }
 
-    /// The lift repeats a call where its value is used. Typed, the repeats read
-    /// the one call made (PR #270 review); a call after another contract ran
-    /// is left as its own.
+    /// The lift repeats a call where its value is used: the repeats read the
+    /// one call made. Each call the contract makes is a statement of its own,
+    /// so a second one is told from a repeat (PR #270 review).
     #[test]
     fn a_collection_call_is_made_once() {
+        let made = || SorobanStmt::Expr(bare_invoke());
         let first = || {
             SorobanStmt::Expr(SorobanExpr::MethodCall {
                 object: Box::new(bare_invoke()),
@@ -12727,15 +12816,15 @@ mod tests {
                 args: vec![SorobanExpr::U32Literal(0)],
             })
         };
+        let run = |rest: Vec<SorobanStmt>| {
+            let mut stmts = vec![made(), unknown_tag_husk(false, 75, false)];
+            stmts.extend(rest);
+            recover_invoke_return_types(bind_collection_calls(stmts))
+        };
         let calls = |stmts: &[SorobanStmt]| format!("{stmts:?}").matches("get_x").count();
         let out = {
             cov_mark::check!(collection_call_bound);
-            recover_invoke_return_types(vec![
-                SorobanStmt::Expr(bare_invoke()),
-                unknown_tag_husk(false, 75, false),
-                first(),
-                first(),
-            ])
+            run(vec![first(), first()])
         };
         assert_eq!(calls(&out), 1, "{out:?}");
         assert!(
@@ -12744,47 +12833,39 @@ mod tests {
             }, .. } if t == "Vec<Val>"),
             "{out:?}"
         );
-        let poke = SorobanStmt::Expr(SorobanExpr::InvokeContract {
-            address: Box::new(SorobanExpr::Param("pool".into())),
-            function: Box::new(SorobanExpr::SymbolLiteral("poke".into())),
-            args: vec![],
-            return_type: None,
-        });
-        let out = recover_invoke_return_types(vec![
-            SorobanStmt::Expr(bare_invoke()),
-            unknown_tag_husk(false, 75, false),
-            poke.clone(),
-            first(),
-        ]);
-        assert_eq!(calls(&out), 2, "{out:?}");
-        // Nor one after the other contract ran in the same arm.
-        let out = recover_invoke_return_types(vec![
-            SorobanStmt::Expr(bare_invoke()),
-            unknown_tag_husk(false, 75, false),
-            SorobanStmt::If {
-                condition: SorobanExpr::Param("f".into()),
-                then_body: vec![poke, first()],
-                else_body: vec![],
-            },
-        ]);
-        assert_eq!(calls(&out), 2, "{out:?}");
-        // Bound by the lift, the call returned later is a second one; bare, it
-        // is the first one's value.
-        let returned = |first| {
-            let out = recover_invoke_return_types(vec![
-                first,
-                unknown_tag_husk(false, 75, false),
-                SorobanStmt::Return(Some(bare_invoke())),
-            ]);
-            calls(&out)
+        let arm = |then_body| SorobanStmt::If {
+            condition: SorobanExpr::Param("f".into()),
+            then_body,
+            else_body: vec![],
         };
-        let bound = SorobanStmt::Let {
-            name: "var_3".into(),
+        let ret = || SorobanStmt::Return(Some(bare_invoke()));
+        // A second call: used, returned, and in an arm. A use before it is
+        // still the first one's.
+        for (rest, want) in [
+            (vec![made(), first()], 3),
+            (vec![first(), made(), ret()], 3),
+            (vec![arm(vec![first(), made(), ret()]), ret()], 4),
+            (vec![arm(vec![ret()]), first()], 1),
+        ] {
+            let out = run(rest);
+            assert_eq!(calls(&out), want, "{out:?}");
+        }
+        // The checked value put in a local, and a second call bound by one.
+        let bind = || SorobanStmt::Let {
+            name: "var_4".into(),
             mutable: false,
             value: bare_invoke(),
         };
-        assert_eq!(returned(bound), 2);
-        assert_eq!(returned(SorobanStmt::Expr(bare_invoke())), 1);
+        let read = || SorobanStmt::Return(Some(SorobanExpr::Local(4)));
+        assert_eq!(calls(&run(vec![bind(), read()])), 1);
+        assert_eq!(calls(&run(vec![first(), bind(), read()])), 2);
+        let husk = unknown_tag_husk(false, 75, false);
+        assert_eq!(calls(&run(vec![bind(), husk, read()])), 2);
+        // The last pass of a loop may have made the call a repeat is of.
+        let body = SorobanStmt::Loop {
+            body: vec![first(), made()],
+        };
+        assert_eq!(calls(&run(vec![body, first()])), 4);
     }
 
     #[test]
