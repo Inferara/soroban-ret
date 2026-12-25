@@ -239,7 +239,7 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         // check (inlined into ~27 accessors) — whose loop lifts mangled (lost
         // induction/bound, unconditional mid-loop break) — by its unique
         // `TokensNotSorted` + `DuplicatesNotAllowed` error-code pair, and lift it
-        // to the faithful `for i in 1..tokens.len() { … }`. Run pre-optimization
+        // to the faithful `for i in 0..tokens.len() - 1 { … }`. Run pre-optimization
         // while the mangled loop and the recovered error codes are both intact.
         let lists: Vec<String> = func
             .params
@@ -250,7 +250,13 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
             })
             .map(|p| p.name.clone())
             .collect();
-        func.body = recover_tokens_sorted_validation(std::mem::take(&mut func.body), &lists);
+        func.body = recover_tokens_sorted_validation(
+            std::mem::take(&mut func.body),
+            &lists,
+            &|sorted, duplicate| {
+                crate::pattern::lifter::token_check_traps_on_empty(&wasm_module, sorted, duplicate)
+            },
+        );
 
         // Tautological SDK type-tag guards: `<param>.get_tag() == Tag::<T>` where
         // the param's type uniquely fixes the tag (Address→AddressObject, …) is
@@ -1121,6 +1127,7 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         let body = crate::ir::correctness::unchecked_element_reads(body);
         let body = crate::ir::correctness::tuple_field_reads(body, &func.params);
         let body = crate::ir::correctness::hole_non_integer_length_writes(body, &func.params);
+        let body = crate::ir::correctness::void_call_results(body);
         let body = crate::ir::correctness::hole_cross_width_comparisons(body, &func.params);
         let body = crate::ir::correctness::hole_val_tag_comparisons(body);
         let body = crate::ir::correctness::hole_bool_arithmetic(body);
@@ -1177,13 +1184,15 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         let body = crate::ir::correctness::read_loop_elements_after_the_exit_test(body);
         let body = crate::ir::correctness::hole_reads_of_unfilled_vectors(body);
         let body = crate::ir::correctness::hole_collections_compared_to_numbers(body);
-        let body = crate::ir::correctness::hole_numeric_call_targets(body, &registry);
+        let body = crate::ir::correctness::type_call_results(body, func.return_type.as_ref());
+        let body = crate::ir::correctness::digests_as_bytes(body);
         let body = crate::ir::correctness::hole_lost_collection_values(body);
         let body = match &func.return_type {
             Some(ret) => crate::ir::correctness::hole_mistyped_tuple_elements(body, ret),
             None => body,
         };
         let body = crate::ir::correctness::type_vectors_compared_to_params(body, &func.params);
+        let body = crate::ir::correctness::hole_numeric_call_targets(body, &registry);
         let body = crate::ir::correctness::type_maps_read_in_place(body);
         let body = crate::ir::correctness::hole_val_conditions(body);
         let body = if returns_value {
@@ -1200,7 +1209,10 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         } else {
             body
         };
-        func.body = crate::ir::correctness::type_scoped_collections(body);
+        let body = crate::ir::correctness::type_scoped_collections(body);
+        let body = crate::ir::correctness::hole_hole_literal_comparisons(body);
+        let body = crate::ir::correctness::mark_vector_elements(body, &func.params, &registry);
+        func.body = crate::ir::correctness::mutated_bindings_are_mut(body);
     }
     // A read used only for its length takes the collection kind the
     // contract's other reads of the key were typed as.

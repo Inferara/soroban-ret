@@ -2735,6 +2735,13 @@ impl<'a> LiftContext<'a> {
             *ctr += 1;
             PROTO_BINDING_BASE + *ctr
         };
+        for (threshold, extend_to) in &getter.instance_ttl_bumps {
+            self.stmts
+                .push(SorobanStmt::Expr(SorobanExpr::ExtendInstanceAndCodeTtl {
+                    threshold: Box::new(SorobanExpr::U32Literal(*threshold)),
+                    extend_to: Box::new(SorobanExpr::U32Literal(*extend_to)),
+                }));
+        }
         OPTION_GETTER_BINDINGS.with(|b| b.borrow_mut().insert(var_idx));
         let get = SorobanExpr::StorageGet {
             storage_type: getter.storage_type,
@@ -2757,6 +2764,11 @@ impl<'a> LiftContext<'a> {
                 SorobanExpr::CastAs {
                     value: Box::new(get),
                     target_type: "u32".to_string(),
+                }
+            } else if getter.tag == TAG_ADDRESS_OBJECT as i64 {
+                SorobanExpr::CastAs {
+                    value: Box::new(get),
+                    target_type: "Address".to_string(),
                 }
             } else {
                 get
@@ -3148,6 +3160,13 @@ impl<'a> LiftContext<'a> {
             union_name,
             variants,
         };
+        for (threshold, extend_to) in &getter.instance_ttl_bumps {
+            self.stmts
+                .push(SorobanStmt::Expr(SorobanExpr::ExtendInstanceAndCodeTtl {
+                    threshold: Box::new(SorobanExpr::U32Literal(*threshold)),
+                    extend_to: Box::new(SorobanExpr::U32Literal(*extend_to)),
+                }));
+        }
         let var_idx = {
             let mut ctr = self.next_frame_id.borrow_mut();
             *ctr += 1;
@@ -4301,9 +4320,16 @@ impl<'a> LiftContext<'a> {
         args: &[StackVal],
         num_results: usize,
     ) -> Option<bool> {
-        let is_u64 = |v: &StackVal| {
+        let is_u64_read = |v: &StackVal| {
             matches!(v, StackVal::HostCallResult(e)
                 if FUNCTION_PARAMS.with(|p| is_u64_expr(e, &p.borrow())))
+        };
+        // A `u64` plus a constant too (aqua's upgrade deadline, `timestamp +
+        // DELAY`, issue #66).
+        let is_u64 = |v: &StackVal| {
+            is_u64_read(v)
+                || matches!(v, StackVal::BinOp(a, BinOper::Add, k)
+                    if is_u64_read(a) && matches!(**k, StackVal::I64(k) if k >= 0))
         };
         match (args, num_results) {
             ([StackVal::FrameSlot(id, base), v], 0)
@@ -4875,7 +4901,10 @@ impl<'a> LiftContext<'a> {
             return None;
         }
         let Some(dk_args) = dk_args else {
-            return self.try_lower_unknown_index_getter(target_idx, args, num_results);
+            if let Some(h) = self.try_lower_unknown_index_getter(target_idx, args, num_results) {
+                return Some(h);
+            }
+            return self.try_lower_keyed_getter(target_idx, args, num_results);
         };
         // A constant pointer into a gap row proven to stay zero (the
         // linker-elided all-zero `DataKey` row, issue #80) is read as zeros.
@@ -4927,6 +4956,39 @@ impl<'a> LiftContext<'a> {
             other => dk_result_to_const_key(other)?,
         };
         self.lower_fallible_getter(target_idx, &getter, key, num_results)
+    }
+
+    /// A proven getter whose key holds one of its arguments (issue #66:
+    /// aqua's `get_pools(tokens_hash)`, a stored map keyed by the hash, or an
+    /// empty one). Each argument the lift does not hold as a constant is
+    /// opaque to the proof and is read back out of the key it lands in.
+    fn try_lower_keyed_getter(
+        &mut self,
+        target_idx: u32,
+        args: &[StackVal],
+        num_results: usize,
+    ) -> Option<bool> {
+        if num_results != 1 {
+            return None;
+        }
+        let dk: Vec<DkVal> = args
+            .iter()
+            .enumerate()
+            .map(|(i, a)| match a {
+                StackVal::I32(v) => DkVal::I32(*v),
+                StackVal::I64(v) => DkVal::I64(*v),
+                _ => DkVal::Arg(i),
+            })
+            .collect();
+        let paths = proto_enumerate_seeded(self.wasm_module, target_idx, &dk, &[])?;
+        let getter = classify_fallible_getter(&paths)?;
+        let key = self.dk_result_to_key_expr(&getter.key, args)?;
+        if expr_contains_unknown(&key) {
+            return None;
+        }
+        let lowered = self.lower_fallible_getter(target_idx, &getter, key, num_results)?;
+        cov_mark::hit!(keyed_getter_recovered);
+        Some(lowered)
     }
 
     /// A getter that picks its key by an index the lift does not know
@@ -5982,7 +6044,15 @@ impl<'a> LiftContext<'a> {
         if num_results != 1 || !args.is_empty() {
             return None;
         }
-        let getter = detect_defaulting_bool_getter(self.wasm_module, self.registry, target)?;
+        let getter = detect_defaulting_bool_getter(self.wasm_module, self.registry, target)
+            .or_else(|| proto_defaulting_bool_getter(self.wasm_module, target))?;
+        for (threshold, extend_to) in &getter.instance_ttl_bumps {
+            self.stmts
+                .push(SorobanStmt::Expr(SorobanExpr::ExtendInstanceAndCodeTtl {
+                    threshold: Box::new(SorobanExpr::U32Literal(*threshold)),
+                    extend_to: Box::new(SorobanExpr::U32Literal(*extend_to)),
+                }));
+        }
         // A binding id unique across the function, from the counter the
         // joined flags use: `locals.len()` repeats in sibling branches, and
         // the id marks the binding as a flag (PR #186 review).
@@ -9835,6 +9905,7 @@ impl<'a> LiftContext<'a> {
             WasmInstr::I32LtS | WasmInstr::I64LtS => {
                 let b = self.stack.pop().unwrap_or(StackVal::Unknown);
                 let a = self.stack.pop().unwrap_or(StackVal::Unknown);
+                let (a, b) = sign_of_ordering(a, b);
                 if matches!(instr, WasmInstr::I64LtS)
                     && let Some(v) = self.read_i128_overflow_test(&a, &b, true)
                 {
@@ -9858,6 +9929,7 @@ impl<'a> LiftContext<'a> {
             WasmInstr::I32GtS | WasmInstr::I64GtS => {
                 let b = self.stack.pop().unwrap_or(StackVal::Unknown);
                 let a = self.stack.pop().unwrap_or(StackVal::Unknown);
+                let (a, b) = sign_of_ordering(a, b);
                 self.stack.push(StackVal::Compare(
                     Shared::new(a),
                     CmpOp::GtS,
@@ -9883,6 +9955,7 @@ impl<'a> LiftContext<'a> {
             WasmInstr::I32LeS | WasmInstr::I64LeS => {
                 let b = self.stack.pop().unwrap_or(StackVal::Unknown);
                 let a = self.stack.pop().unwrap_or(StackVal::Unknown);
+                let (a, b) = sign_of_ordering(a, b);
                 self.stack.push(StackVal::Compare(
                     Shared::new(a),
                     CmpOp::LeS,
@@ -9900,6 +9973,7 @@ impl<'a> LiftContext<'a> {
             WasmInstr::I32GeS | WasmInstr::I64GeS => {
                 let b = self.stack.pop().unwrap_or(StackVal::Unknown);
                 let a = self.stack.pop().unwrap_or(StackVal::Unknown);
+                let (a, b) = sign_of_ordering(a, b);
                 if matches!(instr, WasmInstr::I64GeS)
                     && let Some(v) = self.read_i128_overflow_test(&a, &b, false)
                 {
@@ -9927,6 +10001,8 @@ impl<'a> LiftContext<'a> {
                 } else if self.exact_function
                     && let Some(f) = self.fold_limb_zero_test(&a)
                 {
+                    self.stack.push(f);
+                } else if let Some(f) = fold_bool_select_compare(&a, &StackVal::I32(0), false) {
                     self.stack.push(f);
                 } else {
                     self.stack.push(StackVal::Eqz(Shared::new(a)));
@@ -13616,6 +13692,19 @@ impl<'a> LiftContext<'a> {
                             }
                         }
                     }
+                    if !then_terminates
+                        && !else_terminates
+                        && then_stmts.is_empty()
+                        && else_stmts.is_empty()
+                    {
+                        self.join_local_flags(
+                            &cond_val,
+                            &condition,
+                            &pre_locals,
+                            &mut then_ctx.locals,
+                            &mut else_ctx.locals,
+                        );
+                    }
                     if !(then_terminates && else_terminates) {
                         reconcile_branch_locals(
                             &mut self.locals,
@@ -13634,6 +13723,33 @@ impl<'a> LiftContext<'a> {
                             Some(&self.frame_slots.borrow()),
                             super::restructure::is_exact_if(block_type),
                         );
+                    }
+                    // The merge skips the parameters' locals. In a helper the
+                    // caller passed a constant to, or that reuses one for a
+                    // result of its own, the constant from before the `if` is
+                    // then a guess: a test of it folds, and the guard it
+                    // belongs to is gone (issue #66: aqua's role checks).
+                    if self.inline_depth > 0 && !(then_terminates && else_terminates) {
+                        for l in 0..(self.num_wasm_params as usize).min(pre_locals.len()) {
+                            let (t, e) = (then_ctx.locals.get(l), else_ctx.locals.get(l));
+                            if self.locals.get(l) != pre_locals.get(l)
+                                || !matches!(pre_locals[l], StackVal::I32(_) | StackVal::I64(_))
+                            {
+                                continue;
+                            }
+                            let joined = if then_terminates {
+                                e.cloned()
+                            } else if else_terminates || t == e {
+                                t.cloned()
+                            } else {
+                                None
+                            };
+                            let joined = joined.unwrap_or(StackVal::Unknown);
+                            if joined != pre_locals[l] {
+                                cov_mark::hit!(stale_param_constant_not_kept);
+                                self.locals[l] = joined;
+                            }
+                        }
                     }
                     // An `Option` niche tag: the local is `k` unless the
                     // `then` arm ran, which leaves it proven not `k` (see
@@ -14783,6 +14899,73 @@ impl<'a> LiftContext<'a> {
         } else {
             StackVal::Eqz(Shared::new(test))
         })
+    }
+
+    /// A local one arm leaves `0` and the other a test (`0` or `1`) holds
+    /// `c && t` (or `!c && t`) after the `if`: aqua's role check is `let mut
+    /// ok = 0; if stored.is_some() { ok = addr == stored }`, `ok` being the
+    /// helper's own reused parameter, which the generic merge leaves at the
+    /// value from before the `if` (issue #66).
+    ///
+    /// Both arms emitted no statement, and the condition and the test read
+    /// only parameters and settled bindings, so they read after the `if` what
+    /// they read inside it; `&&` evaluates the test only where its arm ran.
+    #[inline(never)]
+    fn join_local_flags(
+        &mut self,
+        cond_val: &StackVal,
+        condition: &SorobanExpr,
+        pre: &[StackVal],
+        then_locals: &mut [StackVal],
+        else_locals: &mut [StackVal],
+    ) {
+        if !is_settled_test(cond_val) || !crate::ir::optimizer::is_bool_typed(condition) {
+            return;
+        }
+        let n = pre.len().min(then_locals.len()).min(else_locals.len());
+        for l in 0..n {
+            let (t, e) = (&then_locals[l], &else_locals[l]);
+            let (test, on_true) = match (t, e) {
+                (t, StackVal::I32(0)) if is_test(t) => (t, true),
+                (StackVal::I32(0), e) if is_test(e) => (e, false),
+                _ => continue,
+            };
+            if !is_settled_test(test) {
+                continue;
+            }
+            let value = stack_val_to_expr(
+                test,
+                self.params,
+                self.registry,
+                Some(&self.frame_slots.borrow()),
+            );
+            if !crate::ir::optimizer::is_bool_typed(&value) {
+                continue;
+            }
+            let guard = if on_true {
+                condition.clone()
+            } else {
+                SorobanExpr::Not(Box::new(condition.clone()))
+            };
+            let var_idx = {
+                let mut ctr = self.next_frame_id.borrow_mut();
+                *ctr += 1;
+                PROTO_BINDING_BASE + *ctr
+            };
+            self.stmts.push(SorobanStmt::Let {
+                name: format!("var_{var_idx}"),
+                mutable: false,
+                value: SorobanExpr::And(Box::new(guard), Box::new(value)),
+            });
+            BOOL_JOIN_BINDINGS.with(|t| t.borrow_mut().insert(var_idx));
+            then_locals[l] = StackVal::LetBinding(var_idx);
+            else_locals[l] = StackVal::LetBinding(var_idx);
+            // The merge skips a parameter's local.
+            if let Some(slot) = self.locals.get_mut(l) {
+                *slot = StackVal::LetBinding(var_idx);
+            }
+            cov_mark::hit!(local_flag_joined);
+        }
     }
 
     /// Registers the branches in `body` that leave it (`br k` / `br_if k`
@@ -18688,6 +18871,7 @@ fn lift_function_body_once(
     // rustc's rotated `[CONST; N]` fill with the code after it in the exit
     // arm (issue #73): straight-line, so no loop model has to carry it.
     super::restructure::unroll_fill_loops(&mut structured, num_wasm_params);
+    super::restructure::unroll_flag_loops(&mut structured, num_wasm_params);
     // Layer B (issue #12): rewrite multi-level `br_if` to a `fail_with_error`
     // tail into a nested `if cond { panic_with_error!(…) }` (see
     // `recover_fail_with_error_branches`).
@@ -19520,6 +19704,10 @@ fn lift_inline_call_in(
     // critical at inline_depth > 0, where trailing safety-net Panics would
     // otherwise splice into the caller's top level and trip remove_dead_code.
     let mut structured = super::structurize::structurize(&func.body);
+    if func_type.results.len() == 1 {
+        super::restructure::return_after_the_guard(&mut structured);
+    }
+    super::restructure::unroll_flag_loops(&mut structured, num_wasm_params);
     super::cfg_analysis::classify_safety_net_unreachables(&mut structured, wasm_module);
     // Layer B (issue #12): nest multi-level `br_if` to a `fail_with_error` tail
     // as `if cond { panic_with_error!(…) }` so the contract error survives
@@ -25729,6 +25917,13 @@ fn proto_pred(nodes: &[ProtoNode], n: u32) -> Option<(ProtoPred, bool)> {
             ProtoNode::TagOf(g) if matches!(nodes.get(*g as usize)?, ProtoNode::Get { .. }) => {
                 Some((ProtoPred::TagIs(*g, *konst), *eq))
             }
+            // The tag as an `i32`: a byte, the same number.
+            ProtoNode::Wrap(t) => match nodes.get(*t as usize)? {
+                ProtoNode::TagOf(g) if matches!(nodes.get(*g as usize)?, ProtoNode::Get { .. }) => {
+                    Some((ProtoPred::TagIs(*g, *konst), *eq))
+                }
+                _ => None,
+            },
             // A comparison of an already-boolean node against 0/1.
             ProtoNode::Cmp { .. } | ProtoNode::Eqz(_) if matches!(*konst, 0 | 1) => {
                 let (p, pol) = proto_pred(nodes, *node)?;
@@ -25748,6 +25943,61 @@ fn proto_pred(nodes: &[ProtoNode], n: u32) -> Option<(ProtoPred, bool)> {
         }
         _ => None,
     }
+}
+
+/// The contract's sorted-tokens check, the one function that fails with both
+/// `sorted` and `duplicate`, traps on an empty list: it goes through
+/// `0..tokens.len() - 1`, whose `len - 1` is tested first,
+///
+/// ```text
+/// call vec_len; i64.const 32; i64.shr_u; local.tee n; i64.eqz; i32.eqz
+/// if  local.get n; i64.const 1; i64.sub; ..  end
+/// unreachable
+/// ```
+pub(crate) fn token_check_traps_on_empty(module: &WasmModule, sorted: u32, duplicate: u32) -> bool {
+    use crate::wasm::ir::WasmInstr as W;
+    let error = |code: u32| ((code as i64) << 32) | TAG_ERROR as i64;
+    let holds = |body: &[W], v: i64| body.iter().any(|i| matches!(i, W::I64Const(c) if *c == v));
+    let mut checks = (module.num_imported_functions..)
+        .map_while(|f| module.get_function(f))
+        .filter(|f| holds(&f.body, error(sorted)) && holds(&f.body, error(duplicate)));
+    let (Some(check), None) = (checks.next(), checks.next()) else {
+        return false;
+    };
+    let body = check.body.as_slice();
+    let Some(start) = body.windows(10).position(|w| {
+        matches!(w, [
+            W::Call(len),
+            W::I64Const(32),
+            W::I64ShrU,
+            W::LocalTee(n),
+            W::I64Eqz,
+            W::I32Eqz,
+            W::If { .. },
+            W::LocalGet(m),
+            W::I64Const(1),
+            W::I64Sub,
+        ] if n == m
+            && module.imports.get_by_index(*len).is_some_and(|hf| {
+                hf.module == HostModule::Vec && hf.name == "vec_len"
+            }))
+    }) else {
+        return false;
+    };
+    // What follows the `if`: its end, then a trap.
+    let mut depth = 0;
+    for (i, ins) in body.iter().enumerate().skip(start + 6) {
+        match ins {
+            W::If { .. } | W::Block { .. } | W::Loop { .. } => depth += 1,
+            W::End => depth -= 1,
+            W::Else if depth == 1 => return false,
+            _ => {}
+        }
+        if depth == 0 {
+            return matches!(body.get(i + 1), Some(W::Unreachable));
+        }
+    }
+    false
 }
 
 /// `func_idx` is the encoder of union `spec`: `(disc: i64, payload: i64) ->
@@ -26008,6 +26258,9 @@ struct ProtoOptionGetter {
     /// The value is decoded by the SDK's `u64` decoder
     /// ([`SdkHelper::U64Decode`]) rather than tag-checked: `get::<_, u64>`.
     decoded: bool,
+    /// The instance TTL bumps every path makes first (issue #66: aqua's
+    /// stored roles).
+    instance_ttl_bumps: Vec<(u32, u32)>,
 }
 
 /// How a proven `Option` getter lays its result out behind the output
@@ -26031,7 +26284,8 @@ enum OptionOutLayout {
 ///
 /// Every decision is the has-test or the tag compare of the get, the get is
 /// of the SAME key and storage type as the has, and nothing but the output
-/// pair is written (issue #69's discipline: tied by node identity).
+/// pair is written (issue #69's discipline: tied by node identity). Every
+/// path may first make the same constant instance TTL bumps.
 fn classify_option_getter_out(paths: &[ProtoPath]) -> Option<ProtoOptionGetter> {
     if paths.len() != 3 {
         return None;
@@ -26057,8 +26311,17 @@ fn classify_option_getter_out(paths: &[ProtoPath]) -> Option<ProtoOptionGetter> 
         OptionOutLayout::Object => (8, 8),
         OptionOutLayout::U32 => (4, 4),
     };
+    let mut bumps: Option<Vec<(u32, u32)>> = None;
     for p in paths {
-        let mut eff = p.effects.iter();
+        let mut eff = p.effects.iter().peekable();
+        let mut first = Vec::new();
+        while let Some(ProtoEffect::InstanceTtl(threshold, extend_to)) = eff.peek() {
+            first.push((*threshold, *extend_to));
+            eff.next();
+        }
+        if bumps.replace(first.clone()).is_some_and(|b| b != first) {
+            return None;
+        }
         let Some(ProtoEffect::Has(h)) = eff.next() else {
             return None;
         };
@@ -26168,6 +26431,7 @@ fn classify_option_getter_out(paths: &[ProtoPath]) -> Option<ProtoOptionGetter> 
         tag,
         layout,
         decoded,
+        instance_ttl_bumps: bumps?,
     })
 }
 
@@ -28004,6 +28268,7 @@ impl DkEval<'_> {
         let binary = matches!(
             ins,
             WI::I64And
+                | WI::I32And
                 | WI::I64Eq
                 | WI::I64Ne
                 | WI::I32Eq
@@ -28083,6 +28348,16 @@ impl DkEval<'_> {
         };
         let node = match ins {
             WI::I64And if konst == 0xff => ProtoNode::TagOf(sym),
+            // The tag of a value wrapped first: `wrap(v) & 255`.
+            WI::I32And if konst == 0xff => {
+                let Some(ProtoNode::Wrap(v)) = self.proto.as_ref()?.nodes.get(sym as usize) else {
+                    return Some(None);
+                };
+                let Some(DkVal::Sym(tag)) = self.proto_node(ProtoNode::TagOf(*v)) else {
+                    return Some(None);
+                };
+                ProtoNode::Wrap(tag)
+            }
             WI::I64Eq | WI::I32Eq => ProtoNode::Cmp {
                 eq: true,
                 node: sym,
@@ -28832,8 +29107,28 @@ impl DkEval<'_> {
                     }
                 }
                 WI::BrTable { targets, default } => {
-                    let idx = dk_i32(&stack.pop()?)? as u32 as usize;
-                    let d = targets.get(idx).copied().unwrap_or(*default);
+                    let d = match stack.pop()? {
+                        // Protocol mode: one decision per listed index.
+                        DkVal::Sym(node) if self.proto.is_some() => {
+                            let mut to = *default;
+                            for (k, target) in targets.iter().enumerate() {
+                                let is = self.proto_node(ProtoNode::Cmp {
+                                    eq: true,
+                                    node,
+                                    konst: k as i64,
+                                })?;
+                                if self.branch_cond(is)? {
+                                    to = *target;
+                                    break;
+                                }
+                            }
+                            to
+                        }
+                        idx => {
+                            let idx = dk_i32(&idx)? as u32 as usize;
+                            targets.get(idx).copied().unwrap_or(*default)
+                        }
+                    };
                     ip = dk_branch(&mut frames, &mut stack, d)?;
                     continue;
                 }
@@ -35339,6 +35634,134 @@ enum Int128Type {
 struct DefaultingBoolGetterInfo {
     storage_type: StorageType,
     key: SorobanExpr,
+    /// The constant instance TTL bumps made before the read.
+    instance_ttl_bumps: Vec<(u32, u32)>,
+}
+
+/// The same getter proven by execution, whatever its shape (issue #66:
+/// aqua's `get_emergency_mode` switches on the value's tag and bumps the
+/// instance's TTL first). EXACTLY these four paths, each making the same
+/// bumps, then `has(K)`, then (when present) one `get(K)`:
+///
+/// 1. key absent → returns `0`;
+/// 2. present, the value `False` (tag 0) → returns `0`;
+/// 3. present, the value `True` (tag 1) → returns `1`;
+/// 4. present, any other tag → traps.
+fn proto_defaulting_bool_getter(
+    module: &WasmModule,
+    func_idx: u32,
+) -> Option<DefaultingBoolGetterInfo> {
+    use crate::wasm::ir::WasmType;
+    let ft = module.get_func_type(func_idx)?;
+    if !ft.params.is_empty() || ft.results.as_slice() != [WasmType::I32] {
+        return None;
+    }
+    for name in ["get_contract_data", "has_contract_data"] {
+        if !function_calls_host_in_chain(
+            module,
+            func_idx,
+            HostModule::Ledger,
+            name,
+            MAX_INLINE_CALL_DEPTH,
+        ) {
+            return None;
+        }
+    }
+    classify_defaulting_bool_getter(&proto_enumerate_seeded(module, func_idx, &[], &[])?)
+}
+
+#[allow(clippy::type_complexity)]
+fn classify_defaulting_bool_getter(paths: &[ProtoPath]) -> Option<DefaultingBoolGetterInfo> {
+    if paths.len() != 4 {
+        return None;
+    }
+    // Every path agrees on the bumps, the key and the durability.
+    let mut read: Option<(Vec<(u32, u32)>, DkVal, i64)> = None;
+    // Absent, `False`, `True`, any other tag.
+    let mut seen = [false; 4];
+    for p in paths {
+        let mut bumps = Vec::new();
+        let mut effects = p.effects.as_slice();
+        while let [ProtoEffect::InstanceTtl(t, e), rest @ ..] = effects {
+            bumps.push((*t, *e));
+            effects = rest;
+        }
+        let (h, get) = match effects {
+            [ProtoEffect::Has(h)] => (*h, None),
+            [ProtoEffect::Has(h), ProtoEffect::Get(g)] => (*h, Some(*g)),
+            _ => return None,
+        };
+        let ProtoNode::Has { key, st } = p.nodes.get(h as usize)? else {
+            return None;
+        };
+        if let Some(g) = get
+            && p.nodes.get(g as usize)
+                != Some(&ProtoNode::Get {
+                    key: key.clone(),
+                    st: *st,
+                })
+        {
+            return None;
+        }
+        if !p.param_mem.is_empty()
+            || read
+                .replace((bumps.clone(), key.clone(), *st))
+                .is_some_and(|r| r != (bumps, key.clone(), *st))
+        {
+            return None;
+        }
+        let preds: Vec<(ProtoPred, bool)> = p
+            .decisions
+            .iter()
+            .map(|(n, taken)| proto_pred(&p.nodes, *n).map(|(pr, pol)| (pr, pol == *taken)))
+            .collect::<Option<_>>()?;
+        let ([(ProtoPred::Has(ph), present), tags @ ..], true) =
+            (preds.as_slice(), preds.len() <= 3)
+        else {
+            return None;
+        };
+        if *ph != h || *present != get.is_some() {
+            return None;
+        }
+        // The tags this path rules out, and the one it settles on.
+        let mut is_not = Vec::new();
+        let mut is = None;
+        for (pred, holds) in tags {
+            let ProtoPred::TagIs(g, tag) = pred else {
+                return None;
+            };
+            if Some(*g) != get || is.is_some() {
+                return None;
+            }
+            if *holds {
+                is = Some(*tag);
+            } else {
+                is_not.push(*tag);
+            }
+        }
+        is_not.sort_unstable();
+        let returns = |v: i32| p.end == Ok(Some(DkVal::I32(v)));
+        let case = match (get, is) {
+            (None, None) if returns(0) => 0,
+            (Some(_), Some(0)) if returns(0) => 1,
+            (Some(_), Some(1)) if returns(1) => 2,
+            (Some(_), None) if is_not == [0, 1] && p.end == Err(ProtoEnd::Trap) => 3,
+            _ => return None,
+        };
+        if std::mem::replace(&mut seen[case], true) {
+            return None;
+        }
+    }
+    let (instance_ttl_bumps, key, st) = read?;
+    cov_mark::hit!(defaulting_bool_getter_proven);
+    Some(DefaultingBoolGetterInfo {
+        storage_type: proto_storage_type(st)?,
+        key: match &key {
+            DkVal::StrObj(s) => SorobanExpr::StringLiteral(s.clone()),
+            other => dk_result_to_const_key(other)?,
+        },
+        instance_ttl_bumps,
+    })
 }
 
 /// Recognize a "defaulting bool getter" (issue #66): a zero-parameter
@@ -35479,7 +35902,11 @@ fn detect_defaulting_bool_getter(
     let storage_type = detect_storage_type_in_chain(module, func_idx, 3)?;
     let key = load_struct_const_key(module, registry, func)?;
     cov_mark::hit!(defaulting_bool_getter_classified);
-    Some(DefaultingBoolGetterInfo { storage_type, key })
+    Some(DefaultingBoolGetterInfo {
+        storage_type,
+        key,
+        instance_ttl_bumps: Vec::new(),
+    })
 }
 
 /// A `get(&key).unwrap_or(0)` helper for a 128-bit integer, writing the value
@@ -42510,9 +42937,23 @@ fn is_zero_one(v: &StackVal) -> bool {
     matches!(v, StackVal::Compare(..) | StackVal::Eqz(_))
 }
 
+/// [`is_zero_one`], also of a test an inlined helper returned.
+fn is_test(v: &StackVal) -> bool {
+    use SorobanExpr as E;
+    is_zero_one(v)
+        || matches!(v, StackVal::HostCallResult(e)
+            if matches!(**e, E::Eq(..) | E::Ne(..) | E::Lt(..) | E::Le(..)
+                | E::Gt(..) | E::Ge(..) | E::Not(_)))
+}
+
 /// `select(c, k, b) & m`, where `b` is a test (0 or 1) and `m` keeps its low
 /// bit: `select(c, k & m, b)`.
 fn mask_bool_select(v: &StackVal, mask: u64) -> Option<StackVal> {
+    let ordering = obj_cmp_sign_difference(v);
+    if ordering.is_some() {
+        cov_mark::hit!(obj_cmp_sign_difference_read);
+    }
+    let v = ordering.as_ref().unwrap_or(v);
     let StackVal::Select {
         cond,
         then_val,
@@ -42705,6 +43146,105 @@ fn is_pure_condition(v: &StackVal) -> bool {
         }
         _ => false,
     }
+}
+
+/// A test that reads the same after an `if` whose arms emitted nothing: a
+/// [pure condition](is_pure_condition), or one that also reads an `Option`
+/// getter's result, bound once and never assigned.
+fn is_settled_test(v: &StackVal) -> bool {
+    fn settled(e: &SorobanExpr) -> bool {
+        use SorobanExpr as E;
+        match e {
+            E::MethodCall {
+                object,
+                method,
+                args,
+            } => {
+                args.is_empty()
+                    && matches!(method.as_str(), "is_some" | "unwrap")
+                    && matches!(&**object, E::Local(id)
+                        if OPTION_GETTER_BINDINGS.with(|b| b.borrow().contains(id)))
+            }
+            E::RawHostCall { function, args, .. } if function == "obj_cmp" => {
+                args.iter().all(settled)
+            }
+            E::Eq(a, b)
+            | E::Ne(a, b)
+            | E::Lt(a, b)
+            | E::Le(a, b)
+            | E::Gt(a, b)
+            | E::Ge(a, b)
+            | E::And(a, b)
+            | E::Or(a, b) => settled(a) && settled(b),
+            E::Not(a) => settled(a),
+            _ => is_pure_condition(&StackVal::HostCallResult(Shared::new(e.clone()))),
+        }
+    }
+    match v {
+        StackVal::HostCallResult(e) => settled(e),
+        StackVal::Eqz(a) => is_settled_test(a),
+        StackVal::Compare(a, _, b) | StackVal::BinOp(a, _, b) => {
+            is_settled_test(a) && is_settled_test(b)
+        }
+        _ => is_pure_condition(v),
+    }
+}
+
+/// The operands of a signed compare of an `Ordering` byte
+/// ([`is_obj_cmp_ordering`]) with `0`: the byte has the sign of the `obj_cmp`
+/// it was made from, so that is what is compared.
+fn sign_of_ordering(a: StackVal, b: StackVal) -> (StackVal, StackVal) {
+    if to_u64(&b) == Some(0)
+        && is_obj_cmp_ordering(&a)
+        && let StackVal::Select { cond, .. } = &a
+        && let StackVal::Compare(r, ..) = &**cond
+    {
+        cov_mark::hit!(ordering_sign_compared);
+        return ((**r).clone(), StackVal::I64(0));
+    }
+    (a, b)
+}
+
+/// `(r > 0) - (r < 0)` of `r = obj_cmp(a, b)`: the `Ordering` byte as some
+/// builds of the SDK make it, the same `-1`, `0` or `1` as
+/// `select(r < 0, -1, r != 0)` (see [`is_obj_cmp_ordering`]), which is what
+/// it is given as. On the stack, or the value of an inlined helper.
+fn obj_cmp_sign_difference(v: &StackVal) -> Option<StackVal> {
+    use SorobanExpr as E;
+    let zero = |e: &E| matches!(e, E::I64Literal(0) | E::I32Literal(0));
+    let r = match v {
+        StackVal::BinOp(gt, BinOper::Sub, lt) => match (&**gt, &**lt) {
+            (StackVal::Compare(r1, CmpOp::GtS, z1), StackVal::Compare(r2, CmpOp::LtS, z2))
+                if r1 == r2 && to_u64(z1) == Some(0) && to_u64(z2) == Some(0) =>
+            {
+                (**r1).clone()
+            }
+            _ => return None,
+        },
+        StackVal::HostCallResult(e) => match &**e {
+            E::Sub(gt, lt) => match (&**gt, &**lt) {
+                (E::Gt(r1, z1), E::Lt(r2, z2)) if r1 == r2 && zero(z1) && zero(z2) => {
+                    StackVal::HostCallResult(Shared::new((**r1).clone()))
+                }
+                _ => return None,
+            },
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let sign = |op| {
+        Shared::new(StackVal::Compare(
+            Shared::new(r.clone()),
+            op,
+            Shared::new(StackVal::I64(0)),
+        ))
+    };
+    let ordering = StackVal::Select {
+        cond: sign(CmpOp::LtS),
+        then_val: Shared::new(StackVal::I32(-1)),
+        else_val: sign(CmpOp::Ne),
+    };
+    is_obj_cmp_ordering(&ordering).then_some(ordering)
 }
 
 /// `select(c, x, y)` with constant `x` and `y` — on the stack, or as the
@@ -56179,6 +56719,7 @@ mod tests {
                 tag: TAG_U32 as i64,
                 layout: OptionOutLayout::U32,
                 decoded: false,
+                instance_ttl_bumps: vec![],
             })
         );
         // Not that shape: the constant-key admin read (one parameter) and
@@ -56248,6 +56789,7 @@ mod tests {
                 tag: 0,
                 layout: OptionOutLayout::Object,
                 decoded: true,
+                instance_ttl_bumps: vec![],
             }
         );
     }

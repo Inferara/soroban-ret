@@ -1553,13 +1553,15 @@ fn collapse_trivial_loops(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
 /// strictly ascending (sorted, no duplicates). Replace the mangled statement with
 /// the behaviorally equivalent, readable
 /// ```text
-/// for i in 1..tokens.len() {
-///     if tokens.get(i - 1) > tokens.get(i) { panic_with_error!(.., TokensNotSorted) }
-///     if tokens.get(i - 1) == tokens.get(i) { panic_with_error!(.., DuplicatesNotAllowed) }
+/// for i in 0..tokens.len() - 1 {
+///     if tokens.get(i) > tokens.get(i + 1) { panic_with_error!(.., TokensNotSorted) }
+///     if tokens.get(i) == tokens.get(i + 1) { panic_with_error!(.., DuplicatesNotAllowed) }
 /// }
 /// ```
-/// (`1..len` naturally no-ops for an empty or single-element vec, so no length
-/// guard is needed). The param name and both `ContractError` exprs are taken from
+/// An empty list traps on `len() - 1`, as in the bytecode, which `traps_on_empty`
+/// must prove for the two error codes: written `1..tokens.len()`, the check
+/// let one through (issue #66: 873 cases in which aqua then reported a pool
+/// not found). The param name and both `ContractError` exprs are taken from
 /// the matched subtree, so this is not contract-specific.
 ///
 /// Tightly gated: fires only on a statement whose subtree contains BOTH panic
@@ -1575,6 +1577,7 @@ fn collapse_trivial_loops(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
 pub fn recover_tokens_sorted_validation(
     stmts: Vec<SorobanStmt>,
     lists: &[String],
+    traps_on_empty: &dyn Fn(u32, u32) -> bool,
 ) -> Vec<SorobanStmt> {
     let acts = |stmt: &SorobanStmt| {
         let mut found = false;
@@ -1608,6 +1611,17 @@ pub fn recover_tokens_sorted_validation(
             && !acts(&stmt)
             && let Some(sorted_err) = find_panic_error_expr(&stmt, "TokensNotSorted")
             && let Some(dup_err) = find_panic_error_expr(&stmt, "DuplicatesNotAllowed")
+            && let (
+                SorobanExpr::ContractError {
+                    error_code: sorted_code,
+                    ..
+                },
+                SorobanExpr::ContractError {
+                    error_code: dup_code,
+                    ..
+                },
+            ) = (&sorted_err, &dup_err)
+            && traps_on_empty(*sorted_code, *dup_code)
         {
             cov_mark::hit!(tokens_sorted_validation_recovered);
             let get = |idx: SorobanExpr| SorobanExpr::MethodCall {
@@ -1615,23 +1629,26 @@ pub fn recover_tokens_sorted_validation(
                 method: "get".to_string(),
                 args: vec![idx],
             };
-            let prev = || {
-                get(SorobanExpr::Sub(
+            let prev = || get(SorobanExpr::NamedLocal("i".to_string()));
+            let cur = || {
+                get(SorobanExpr::Add(
                     Box::new(SorobanExpr::NamedLocal("i".to_string())),
                     Box::new(SorobanExpr::U32Literal(1)),
                 ))
             };
-            let cur = || get(SorobanExpr::NamedLocal("i".to_string()));
             let panic =
                 |e: SorobanExpr| vec![SorobanStmt::Expr(SorobanExpr::PanicWithError(Box::new(e)))];
             out.push(SorobanStmt::For {
                 var: "i".to_string(),
-                start: SorobanExpr::U32Literal(1),
-                end: SorobanExpr::MethodCall {
-                    object: Box::new(SorobanExpr::Param(vec_param.clone())),
-                    method: "len".to_string(),
-                    args: vec![],
-                },
+                start: SorobanExpr::U32Literal(0),
+                end: SorobanExpr::Sub(
+                    Box::new(SorobanExpr::MethodCall {
+                        object: Box::new(SorobanExpr::Param(vec_param.clone())),
+                        method: "len".to_string(),
+                        args: vec![],
+                    }),
+                    Box::new(SorobanExpr::U32Literal(1)),
+                ),
                 step: 1,
                 body: vec![
                     SorobanStmt::If {
@@ -1648,13 +1665,17 @@ pub fn recover_tokens_sorted_validation(
             });
             continue;
         }
-        out.push(recover_tokens_sorted_in_stmt(stmt, lists));
+        out.push(recover_tokens_sorted_in_stmt(stmt, lists, traps_on_empty));
     }
     out
 }
 
 /// Recurse `recover_tokens_sorted_validation` into a statement's nested bodies.
-fn recover_tokens_sorted_in_stmt(stmt: SorobanStmt, lists: &[String]) -> SorobanStmt {
+fn recover_tokens_sorted_in_stmt(
+    stmt: SorobanStmt,
+    lists: &[String],
+    traps_on_empty: &dyn Fn(u32, u32) -> bool,
+) -> SorobanStmt {
     match stmt {
         SorobanStmt::If {
             condition,
@@ -1662,11 +1683,11 @@ fn recover_tokens_sorted_in_stmt(stmt: SorobanStmt, lists: &[String]) -> Soroban
             else_body,
         } => SorobanStmt::If {
             condition,
-            then_body: recover_tokens_sorted_validation(then_body, lists),
-            else_body: recover_tokens_sorted_validation(else_body, lists),
+            then_body: recover_tokens_sorted_validation(then_body, lists, traps_on_empty),
+            else_body: recover_tokens_sorted_validation(else_body, lists, traps_on_empty),
         },
         SorobanStmt::Loop { body } => SorobanStmt::Loop {
-            body: recover_tokens_sorted_validation(body, lists),
+            body: recover_tokens_sorted_validation(body, lists, traps_on_empty),
         },
         SorobanStmt::For {
             var,
@@ -1679,18 +1700,20 @@ fn recover_tokens_sorted_in_stmt(stmt: SorobanStmt, lists: &[String]) -> Soroban
             start,
             end,
             step,
-            body: recover_tokens_sorted_validation(body, lists),
+            body: recover_tokens_sorted_validation(body, lists, traps_on_empty),
         },
-        SorobanStmt::Block(body) => {
-            SorobanStmt::Block(recover_tokens_sorted_validation(body, lists))
-        }
+        SorobanStmt::Block(body) => SorobanStmt::Block(recover_tokens_sorted_validation(
+            body,
+            lists,
+            traps_on_empty,
+        )),
         SorobanStmt::Match { scrutinee, arms } => SorobanStmt::Match {
             scrutinee,
             arms: arms
                 .into_iter()
                 .map(|arm| MatchArm {
                     pattern: arm.pattern,
-                    body: recover_tokens_sorted_validation(arm.body, lists),
+                    body: recover_tokens_sorted_validation(arm.body, lists, traps_on_empty),
                 })
                 .collect(),
         },
@@ -8229,6 +8252,58 @@ pub fn propagate_variable_names(
     }
     collect_used_names(&stmts, &mut used_names);
 
+    // Parameters these statements read. A binding that takes such a name
+    // hides the parameter from the reads after it (aqua's role check became
+    // `admin == admin.unwrap()`, issue #66). A copy of the parameter itself
+    // may: it is dropped, and its uses collapse onto the parameter.
+    // By statement, those it and the ones after it read.
+    let mut read_from: Vec<std::collections::HashSet<String>> =
+        vec![Default::default(); stmts.len() + 1];
+    // An enum has no fields: a field read off a parameter matched as one is
+    // the lift's leftover, which a later pass drops (`a.a + a + b`, #14).
+    let enums: std::collections::HashSet<String> = stmts
+        .iter()
+        .filter_map(|s| match s {
+            SorobanStmt::Match {
+                scrutinee: SorobanExpr::Param(p),
+                arms,
+            } if arms.iter().any(|a| {
+                matches!(
+                    a.pattern,
+                    crate::ir::soroban_ir::MatchPattern::EnumVariant { .. }
+                )
+            }) =>
+            {
+                Some(p.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    fn note_params(
+        e: &SorobanExpr,
+        enums: &std::collections::HashSet<String>,
+        out: &mut std::collections::HashSet<String>,
+    ) {
+        match e {
+            SorobanExpr::FieldAccess { object, .. } if matches!(&**object, SorobanExpr::Param(p) if enums.contains(p)) =>
+            {
+                return;
+            }
+            SorobanExpr::Param(p) => {
+                out.insert(p.clone());
+            }
+            _ => {}
+        }
+        crate::ir::correctness::for_each_subexpr(e, &mut |x| note_params(x, enums, out));
+    }
+    for i in (0..stmts.len()).rev() {
+        let mut read = read_from[i + 1].clone();
+        crate::ir::correctness::for_each_expr_in_stmts(&stmts[i..=i], &mut |e| {
+            note_params(e, &enums, &mut read)
+        });
+        read_from[i] = read;
+    }
+
     // Names genuinely mutated later (an `Assign` targets them, at any nesting
     // depth — loop-accumulator assigns live inside `Loop` bodies). Used to
     // scope the mutable-self-rename guard below: a mutated binding must keep
@@ -8270,7 +8345,8 @@ pub fn propagate_variable_names(
 
     let result: Vec<SorobanStmt> = stmts
         .into_iter()
-        .map(|stmt| {
+        .enumerate()
+        .map(|(i, stmt)| {
             // Derive a name from the ORIGINAL value (before renames), so the
             // semantic meaning drives naming, not previously renamed variables.
             let new_rename = if let SorobanStmt::Let {
@@ -8285,12 +8361,42 @@ pub fn propagate_variable_names(
                         .get(name)
                         .cloned()
                         .or_else(|| derive_name_from_expr(value));
+                    // `let x = init; match p { .. x = .. }` is one `let x =
+                    // match p { .. }`: `p` is read before `x` is bound.
+                    let after = if let_match_names.contains_key(name) {
+                        i + 2
+                    } else {
+                        i + 1
+                    };
+                    let read_params = &read_from[after.min(read_from.len() - 1)];
                     derived.and_then(|new_name| {
-                        let final_name = if used_names.contains(&new_name) {
+                        let copies_param = {
+                            let mut v = value;
+                            while let SorobanExpr::ValConvert { value: inner, .. }
+                            | SorobanExpr::CastAs { value: inner, .. } = v
+                            {
+                                v = inner;
+                            }
+                            matches!(v, SorobanExpr::Param(p) if *p == new_name)
+                        };
+                        let hides_param = !copies_param && read_params.contains(&new_name);
+                        if hides_param {
+                            cov_mark::hit!(binding_name_does_not_hide_a_param);
+                        }
+                        let final_name = if used_names.contains(&new_name) || hides_param {
                             // For void enum constructs used as storage keys,
                             // use "_key" suffix instead of "_N" for readability.
                             // E.g., DataKey::Admin with param "admin" → "admin_key"
-                            let candidate = if matches!(
+                            let candidate = if hides_param
+                                && matches!(
+                                    value,
+                                    SorobanExpr::StorageGet { .. } | SorobanExpr::CastAs { .. }
+                                )
+                                && !used_names.contains(&format!("stored_{new_name}"))
+                                && !read_params.contains(&format!("stored_{new_name}"))
+                            {
+                                format!("stored_{new_name}")
+                            } else if matches!(
                                 value,
                                 SorobanExpr::EnumConstruct { fields, .. } if fields.is_empty()
                             ) {
@@ -8298,7 +8404,7 @@ pub fn propagate_variable_names(
                             } else {
                                 format!("{}_{}", new_name, name.trim_start_matches("var_"))
                             };
-                            if used_names.contains(&candidate) {
+                            if used_names.contains(&candidate) || read_params.contains(&candidate) {
                                 return None; // give up
                             }
                             candidate
@@ -10308,6 +10414,52 @@ mod tests {
         ];
         let out = format!("{:?}", remove_dead_carried_counters(read_after));
         assert!(out.contains("var_4"), "read counter must be kept:\n{out}");
+    }
+
+    /// A read of the key `Admin` compared to the parameter `admin` does not
+    /// take its name (issue #66: aqua's role checks); one the parameter is
+    /// not read after may.
+    #[test]
+    fn a_binding_does_not_hide_a_parameter_read_after_it() {
+        use SorobanExpr as E;
+        let read = SorobanStmt::Let {
+            name: "var_7".into(),
+            mutable: false,
+            value: E::StorageGet {
+                storage_type: crate::ir::soroban_ir::StorageType::Instance,
+                key: Box::new(E::SymbolLiteral("Admin".into())),
+                unwrap: true,
+                on_missing: None,
+            },
+        };
+        let compared = SorobanStmt::Expr(E::Eq(
+            Box::new(E::Param("admin".into())),
+            Box::new(E::NamedLocal("var_7".into())),
+        ));
+        let name = |stmts: Vec<SorobanStmt>| match &propagate_variable_names(stmts, &[])[0] {
+            SorobanStmt::Let { name, .. } => name.clone(),
+            s => panic!("{s:?}"),
+        };
+        {
+            cov_mark::check!(binding_name_does_not_hide_a_param);
+            assert_eq!(name(vec![read.clone(), compared]), "stored_admin");
+        }
+        assert_eq!(name(vec![read.clone()]), "admin");
+        // Nor the name of another parameter read later (PR #271 review).
+        let reads = |p: &str| SorobanStmt::Expr(E::RequireAuth(Box::new(E::Param(p.into()))));
+        let taken = name(vec![read, reads("admin"), reads("stored_admin")]);
+        assert_eq!(taken, "admin_7");
+        let key = SorobanStmt::Let {
+            name: "var_7".into(),
+            mutable: false,
+            value: E::EnumConstruct {
+                type_name: "DataKey".into(),
+                variant: "Admin".into(),
+                fields: vec![],
+            },
+        };
+        assert_eq!(name(vec![key.clone(), reads("admin")]), "admin_key");
+        assert_eq!(name(vec![key, reads("admin"), reads("admin_key")]), "var_7");
     }
 
     #[test]
@@ -12361,7 +12513,7 @@ mod tests {
 
     /// A mangled validation block carrying BOTH `TokensNotSorted` and
     /// `DuplicatesNotAllowed` over `tokens.get(..)` lifts to a clean
-    /// `for i in 1..tokens.len()` with no `todo!`.
+    /// `for i in 0..tokens.len() - 1` with no `todo!`.
     #[test]
     fn recover_tokens_sorted_validation_fires_on_both_error_codes() {
         cov_mark::check!(tokens_sorted_validation_recovered);
@@ -12391,19 +12543,34 @@ mod tests {
             ],
             else_body: vec![],
         };
-        let out = recover_tokens_sorted_validation(vec![mangled.clone()], &["tokens".into()]);
+        let out =
+            recover_tokens_sorted_validation(vec![mangled.clone()], &["tokens".into()], &|_, _| {
+                true
+            });
         assert!(
             matches!(out.first(), Some(SorobanStmt::For { var, .. }) if var == "i"),
             "expected a recovered for-loop, got {out:?}"
         );
         if let Some(SorobanStmt::For { start, end, .. }) = out.first() {
-            assert!(matches!(start, SorobanExpr::U32Literal(1)));
-            assert!(matches!(end, SorobanExpr::MethodCall { method, .. } if method == "len"));
+            assert!(matches!(start, SorobanExpr::U32Literal(0)));
+            assert!(matches!(end, SorobanExpr::Sub(len, one)
+                if matches!(&**len, SorobanExpr::MethodCall { method, .. } if method == "len")
+                    && matches!(**one, SorobanExpr::U32Literal(1))));
         }
+        // What an empty list does is not known.
+        let out = recover_tokens_sorted_validation(
+            vec![mangled.clone()],
+            &["tokens".into()],
+            &|sorted, duplicate| {
+                assert_eq!((sorted, duplicate), (2002, 315));
+                false
+            },
+        );
+        assert!(matches!(out[0], SorobanStmt::If { .. }), "{out:?}");
         // Not a list of addresses, or not all the statement does.
         let kept = |stmt: SorobanStmt, lists: &[String]| {
             let was = format!("{stmt:?}");
-            let out = recover_tokens_sorted_validation(vec![stmt], lists);
+            let out = recover_tokens_sorted_validation(vec![stmt], lists, &|_, _| true);
             assert_eq!(format!("{:?}", out[0]), was);
         };
         kept(mangled.clone(), &[]);
@@ -12441,7 +12608,11 @@ mod tests {
                 SorobanStmt::Expr(contract_err("TokensNotSorted", 2002)),
             ],
         };
-        let out = recover_tokens_sorted_validation(vec![only_sorted.clone()], &["tokens".into()]);
+        let out = recover_tokens_sorted_validation(
+            vec![only_sorted.clone()],
+            &["tokens".into()],
+            &|_, _| true,
+        );
         assert!(
             matches!(out.first(), Some(SorobanStmt::Loop { .. })),
             "must not rewrite a loop missing DuplicatesNotAllowed, got {out:?}"

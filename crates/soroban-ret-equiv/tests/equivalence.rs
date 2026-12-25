@@ -325,7 +325,11 @@ const EXECUTED_FN_FLOOR: usize = 616;
 ///
 /// 26263: aqua-amm compiles and runs for the first time (6400 cases in 63
 /// functions reach a hole, 0 divergences). Every corpus contract runs.
-const HOLE_CASE_CEILING: usize = 26263;
+///
+/// 21609: aqua-amm's admin checks and pool lookups are read whole, so 39 of
+/// its functions reach no hole any more (4054 cases). The other 600 cases are
+/// aqua-rewards' and blend-emitter's.
+const HOLE_CASE_CEILING: usize = 21609;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -404,7 +408,9 @@ const HOLE_CASE_CEILING: usize = 26263;
 /// 237: blend-backstop's 10 and the blend pools' 19 each.
 ///
 /// 300: aqua-amm's 63.
-const HOLE_FN_CEILING: usize = 300;
+///
+/// 254 (see [`HOLE_CASE_CEILING`]).
+const HOLE_FN_CEILING: usize = 254;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against

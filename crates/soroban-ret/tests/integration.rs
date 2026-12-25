@@ -1923,7 +1923,7 @@ fn aquarius_recovers_tokens_sorted_validation_loop() {
     // lifts to a structurally-mangled loop (lost induction/bound, unconditional
     // mid-loop break) leaving ~4 todo!() each. Its intent is recovered from the
     // unique TokensNotSorted + DuplicatesNotAllowed error-code pair, and lifted to a
-    // clean `for i in 1..tokens.len() { ... }`.
+    // clean `for i in 0..(tokens.len() - 1) { ... }`.
     let wasm = include_bytes!("../../../tests/fixtures/aquarius.wasm");
     let src = decompile(wasm).expect("aquarius.wasm should decompile");
 
@@ -1949,7 +1949,7 @@ fn aquarius_recovers_tokens_sorted_validation_loop() {
     }
     let body = &after[..end];
     assert!(
-        body.contains("for i in 1..tokens.len()"),
+        body.contains("for i in 0..(tokens.len() - 1)"),
         "validation should lift to a clean for-loop, got:\n{body}"
     );
     assert!(
@@ -1960,7 +1960,7 @@ fn aquarius_recovers_tokens_sorted_validation_loop() {
     // recovered validation for-loop. Extract exactly the for-loop block by brace
     // matching (a robust boundary, independent of whatever code follows it).
     let val_start = body
-        .find("for i in 1..tokens.len()")
+        .find("for i in 0..(tokens.len() - 1)")
         .expect("for-loop present");
     let val = &body[val_start..];
     let vbrace = val.find('{').expect("no { after for");
@@ -4030,8 +4030,9 @@ fn lightecho_initialize_recovers_enum_argument_and_guard() {
     let src = decompile(wasm).expect("lightecho should decompile");
     let body = body_after(&src, "pub fn initialize(");
     for needle in [
-        // A presence test: the value is never read, so it is read as `Val`.
-        ".get::<_, Val>(&String::from_str(&env, \"admin\"))",
+        // A presence test: the value is never read, but the getter traps on
+        // anything that is no `Address`.
+        ".get::<_, Address>(&String::from_str(&env, \"admin\"))",
         ".is_none()",
         ".set(&String::from_str(&env, \"admin\"), &admin)",
         ".set(&String::from_str(&env, \"base_asset\"), &base)",
@@ -6760,35 +6761,84 @@ fn a_reused_handle_local_is_cloned_into_its_keys() {
         "{src}"
     );
     assert!(
-        src.contains(".has(&EmitterDataKey::LastDistro(backstop.clone()))"),
+        src.contains(".get::<_, u64>(&EmitterDataKey::LastDistro(backstop.clone()))"),
         "{src}"
     );
+}
+
+/// aqua's admin functions compare the caller to the stored admin and refuse
+/// anyone else; the comparison was lost, and with it, for a while, the guard
+/// (issue #66). `config_global_rewards` accepts either of two roles.
+#[test]
+fn aqua_admin_functions_check_the_stored_role() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/aqua-amm-CBQDHNBF.wasm"
+    ))
+    .expect("aqua-amm should decompile");
+    for sig in ["pub fn commit_upgrade(", "pub fn set_reward_token("] {
+        let body = squashed(body_after(&src, sig));
+        assert!(
+            body.contains(
+                "if !(stored_admin.is_some() && admin == stored_admin.unwrap()) \
+                 { panic_with_error!(&env, AccessControlError::Unauthorized); }"
+            ),
+            "{body}"
+        );
+    }
+    let body = squashed(body_after(&src, "pub fn config_global_rewards("));
+    let admin = body.find("if !(admin.is_some() && user == admin.unwrap()) {");
+    let operator = body.find("if !(operator.is_some() && user == operator.unwrap()) {");
+    let refused = body.find("AccessControlError::Unauthorized");
+    assert!(
+        admin.is_some() && admin < operator && operator < refused,
+        "{body}"
+    );
+}
+
+/// The pool lookup returns from inside its own `if`: that return ends the
+/// lookup, not the function it is inlined into (issue #66). `get_pool` gives
+/// the pool's address; `claim` goes on to call it.
+#[test]
+fn aqua_functions_go_on_after_looking_up_a_pool() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/aqua-amm-CBQDHNBF.wasm"
+    ))
+    .expect("aqua-amm should decompile");
+    let missing = "if !tokens_set_pools.contains_key(pool_index.clone()) \
+                   { panic_with_error!(&env, PoolError::PoolNotFound); }";
+    let body = squashed(body_after(&src, "pub fn get_pool("));
+    assert!(!body.contains("todo!("), "{body}");
+    assert!(body.contains(missing), "{body}");
+    assert!(
+        body.contains("tokens_set_pools.get_unchecked(pool_index.clone()).address }"),
+        "{body}"
+    );
+    let body = squashed(body_after(&src, "pub fn claim("));
+    assert!(!body.contains("return "), "{body}");
+    let call = body.find("env.invoke_contract::<u128>( &address, &symbol_short!(\"claim\")");
+    assert!(body.find(missing) < call && call.is_some(), "{body}");
+    assert!(call < body.find("env.events().publish("), "{body}");
+    assert!(body.ends_with("claim }"), "{body}");
 }
 
 /// A read the lift guarded by its key's presence, with nothing on the
 /// missing path, keeps no `.unwrap()` when the guard is folded away (issue
 /// #66): the missing path goes on. reflector's `fee_config` returns
 /// `FeeConfig::None` where `"retention"` is missing, aqua's
-/// `get_emergency_mode` returns `false`; each rendered `.unwrap()`, a trap
-/// the bytecode does not have.
+/// `get_emergency_mode` returns `false` (now read whole); each rendered
+/// `.unwrap()`, a trap the bytecode does not have.
 #[test]
 fn a_presence_guarded_read_keeps_no_unwrap_it_did_not_have() {
-    for (wasm, sig) in [
-        (
-            &include_bytes!("../../../benchmark-data/mainnet/reflector-CALI2BYU.wasm")[..],
-            "pub fn fee_config(",
-        ),
-        (
-            &include_bytes!("../../../benchmark-data/mainnet/aqua-amm-CBQDHNBF.wasm")[..],
-            "pub fn get_emergency_mode(",
-        ),
-    ] {
+    let reads = |wasm: &[u8], sig: &str, value: &str| {
         let src = decompile(wasm).expect("should decompile");
         let body = body_after(&src, sig);
-        assert!(body.contains(".get::<_, Val>("), "{body}");
         assert!(!body.contains(".unwrap()"), "{body}");
-        assert!(body.contains("todo!("), "{body}");
-    }
+        assert!(body.contains(value), "{body}");
+    };
+    let reflector = include_bytes!("../../../benchmark-data/mainnet/reflector-CALI2BYU.wasm");
+    reads(reflector, "pub fn fee_config(", "todo!(");
+    let aqua = include_bytes!("../../../benchmark-data/mainnet/aqua-amm-CBQDHNBF.wasm");
+    reads(aqua, "pub fn get_emergency_mode(", ".unwrap_or(false)");
 }
 
 /// A returned value whose own shape fixes a type the declared return type
