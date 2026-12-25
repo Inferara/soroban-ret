@@ -376,12 +376,14 @@ fn reach(
     seen: &mut BTreeSet<u32>,
 ) {
     let mut todo = vec![index];
+    // Added once: a body can hold thousands of calls through it.
+    let mut table = table.iter().flatten();
     while let Some(index) = todo.pop() {
         if seen.insert(index) {
             for step in bodies.get(&index).into_iter().flatten() {
                 match step {
                     Step::Call(callee) => todo.push(*callee),
-                    Step::Indirect => todo.extend(table.iter().flatten()),
+                    Step::Indirect => todo.extend(table.by_ref()),
                     Step::Host(_) => {}
                 }
             }
@@ -473,6 +475,23 @@ pub fn two_functions(names: [&str; 2]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_call_through_the_table_reaches_what_the_table_holds() {
+        // Many such calls add the table once, not once each.
+        let mut bodies: HashMap<u32, Vec<Step>> = HashMap::new();
+        bodies.insert(0, (0..100_000).map(|_| Step::Indirect).collect());
+        bodies.insert(1, vec![Step::Call(2)]);
+        let table = Some((1..50_000).filter(|i| *i != 2).collect());
+        let mut seen = BTreeSet::new();
+        reach(0, &bodies, &table, &mut seen);
+        assert_eq!(seen.len(), 50_000);
+        assert!(seen.contains(&2));
+
+        let mut seen = BTreeSet::new();
+        reach(0, &bodies, &None, &mut seen);
+        assert_eq!(seen, BTreeSet::from([0]));
+    }
 
     #[test]
     fn helpers_that_all_call_each_other_are_given_up_on() {

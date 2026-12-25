@@ -1,6 +1,6 @@
 //! What an exported function does, read from the host calls that it reaches.
 
-use super::link::Durability;
+use super::link::{Anchor, Durability};
 use super::wat_doc::WatExport;
 use crate::docs;
 use std::collections::BTreeSet;
@@ -33,7 +33,11 @@ impl Facts {
             ..Facts::default()
         };
         let direct = export.anchors.as_ref()?.iter().map(|a| &a.anchor);
-        for anchor in direct.chain(&export.via_table) {
+        let is_auth = |a: &Anchor| matches!(&*a.call, "require_auth" | "require_auth_for_args");
+        // A call through the table may run any function in it: that is the
+        // careful side for a write, and the wrong one for an authorization.
+        let by_table = export.via_table.iter().filter(|a| !is_auth(a));
+        for anchor in direct.chain(by_table) {
             match anchor.call.as_str() {
                 "require_auth" | "require_auth_for_args" => facts.authorizes = true,
                 "put_contract_data" | "del_contract_data" => {
@@ -205,11 +209,16 @@ mod tests {
         assert!(lost.may_do_more() && !lost.changes_itself());
         assert!(!lost.phrases().contains(&"changes nothing".to_string()));
         export.indirect = false;
-        export.via_table = vec![crate::explore::link::Anchor {
-            call: "put_contract_data".into(),
-            durability: Some(Durability::Persistent),
+        let by_table = |call: &str, durability| Anchor {
+            call: call.into(),
+            durability,
             error_code: None,
-        }];
+        };
+        // It may not be the one that asks for authorization that runs.
+        export.via_table = vec![
+            by_table("put_contract_data", Some(Durability::Persistent)),
+            by_table("require_auth", None),
+        ];
         assert_eq!(
             Facts::of(&export).unwrap().phrases(),
             ["writes persistent storage"]
