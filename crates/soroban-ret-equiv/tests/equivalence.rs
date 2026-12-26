@@ -341,7 +341,43 @@ const EXECUTED_FN_FLOOR: usize = 616;
 /// 20065: a branch that lands on a trap is left to the recovery that reads it
 /// (PR #273 review), so the reflectors' `set_fee_config` and the blend pools'
 /// `set_emissions_config` keep the check they had.
-const HOLE_CASE_CEILING: usize = 20065;
+///
+/// 18010: parameter type checks joined by one `i32.or` are read (issue
+/// #240), so the bodies that sat under `if todo!() { .. }` in aqua-amm,
+/// aqua-rewards, band, blend-backstop, blend-emitter and
+/// fxdao-liquidity-locking-pool are compared.
+///
+/// 20554, up from 18010, with the two arithmetic fixtures built by
+/// soroban-sdk 30.1.0 (issue #240, PR #280 review): 2544 cases in ten of
+/// their functions. Eight are small two-parameter functions the lift cannot
+/// answer for in an optimized build (an add behind a check, a division, a
+/// saturating add) and leaves a hole, where it used to guess `a + b`; two are
+/// `sum_authed`, which keeps a hole in front of its recovered body.
+///
+/// 20794 with the two one-function stores of a checked `i128` (PR #280
+/// review, round 2): 240 cases. `guard_store`'s check is read and compared,
+/// and its stored amount is a hole (48 cases); `panic_store`'s check is not
+/// read, so its amount is not answered for (192 cases).
+///
+/// 20986 with `frozen_store` (PR #280 review, round 3): 192 cases. Its
+/// check of a stored flag is not read, so the amount stored after it is a
+/// hole. `bounded_store`, added with it, has no hole and matches in all of
+/// its cases; the four mainnet contracts whose text changed in that round
+/// reach a hole in the same cases as before.
+///
+/// 21082 with `len_store` (PR #280 review, round 4): 96 cases. Its check of
+/// a list's length is not read, so the amount stored after it is a hole.
+///
+/// 21178 with `byte_store` (round 5): 96 cases, the same for a check of a
+/// payload's first byte.
+///
+/// 21562 with `val_store` (round 6): 384 cases, the same for a type check
+/// of a parameter declared `Val`.
+///
+/// 21754 with `two_val_store` and `muxed_store` (round 7): 96 cases each,
+/// the same for the type checks of two parameters declared `Val` and for a
+/// check of a `MuxedAddress`'s id, both optimized outside the CLI.
+const HOLE_CASE_CEILING: usize = 21754;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -426,7 +462,24 @@ const HOLE_CASE_CEILING: usize = 20065;
 /// 228 (see [`HOLE_CASE_CEILING`]).
 ///
 /// 219 (see [`HOLE_CASE_CEILING`]).
-const HOLE_FN_CEILING: usize = 219;
+///
+/// 216 (see [`HOLE_CASE_CEILING`]).
+///
+/// 226: ten functions of the two soroban-sdk 30.1.0 arithmetic fixtures (see
+/// [`HOLE_CASE_CEILING`]).
+///
+/// 228: `store_positive` in `guard_store` and in `panic_store`.
+///
+/// 229: `store_unfrozen` in `frozen_store`.
+///
+/// 230: `store_for_five` in `len_store`.
+///
+/// 231: `store_versioned` in `byte_store`.
+///
+/// 232: `store_tagged` in `val_store`.
+///
+/// 234: `store_checked` in `two_val_store`, `store_plain` in `muxed_store`.
+const HOLE_FN_CEILING: usize = 234;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against

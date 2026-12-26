@@ -1,0 +1,31 @@
+# Source for the `tests/fixtures/sdk30_1/test_byte_store.wasm` fixture
+# (issue #240).
+#
+# One function: a payload whose first byte is not 5 refuses the call with a
+# plain `panic!()`, then an `i128` is stored. Size-optimized without LTO,
+# and with `wasm-opt` after it (stellar-cli 30.1 runs it by default), the
+# byte is the host's `u32` shifted down and masked with 255. A type check
+# masks a value the same way, and 5 is the number of a type tag, but what is
+# masked there is the value itself, not a shifted one. Built once and the
+# resulting wasm is committed under tests/fixtures/; see
+# tests/fixtures/README.md. Standalone (`[workspace]`) so it is not pulled
+# into the main cargo workspace.
+[package]
+name = "test_byte_store"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = "=26.0.1"
+
+[profile.release]
+opt-level = "z"
+overflow-checks = true
+panic = "abort"
+
+[workspace]

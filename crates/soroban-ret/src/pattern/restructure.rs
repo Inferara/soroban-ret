@@ -2432,6 +2432,33 @@ fn else_the_rest_in(seq: &mut Vec<StructuredBlock>, loop_body: bool, same: u32) 
             n += 1;
             break;
         }
+        // `if C { X; br k } trap`, with `X` straight-line code leaving for
+        // two places: an optimized build's check before a value's
+        // small/object encode (`br_if` to the small form, `br` out with the
+        // object). The arm never reaches the trap, so this is
+        // `if !C { trap } X; br k` with the arm's branches one label nearer.
+        if else_body.is_empty()
+            && only_traps(&seq[i + 1..])
+            && !leaves_to_the_end(then_body, same, true)
+            && is_two_exit_encode_arm(then_body)
+            && let Some(x) = unshift_branches(then_body, 0)
+        {
+            cov_mark::hit!(guard_before_an_arm_with_two_exits);
+            let trap = seq.split_off(i + 1);
+            seq.pop();
+            seq.push(StructuredBlock::Instruction(WasmInstr::I32Eqz));
+            seq.push(StructuredBlock::IfElse {
+                block_type: BlockType::Empty,
+                then_body: trap,
+                else_body: Vec::new(),
+            });
+            let from = seq.len();
+            seq.extend(x);
+            let mut tail = seq.split_off(from);
+            n += 1 + else_the_rest_in(&mut tail, false, same);
+            seq.extend(tail);
+            break;
+        }
         if !else_body.is_empty() || !leaves_to_the_end(then_body, same, only_traps(&seq[i + 1..])) {
             i += 1;
             continue;
@@ -2485,6 +2512,54 @@ fn else_the_rest_in(seq: &mut Vec<StructuredBlock>, loop_body: bool, same: u32) 
         break;
     }
     n
+}
+
+/// `arm` is straight-line code `..; br_if k; ..; call f; br k + 1`: a value's
+/// small/object encode split, the small form built after the block `k` ends
+/// and the object `f` makes carried out of the value block around it. Or
+/// the other way round, `..; br_if k; x; i64.const 8; i64.shl; i64.const t;
+/// i64.or; br k + 1`: the small form carried out, the object built after the
+/// block `k` ends. The arm always leaves. Kept this narrow because the
+/// rewrite moves the arm out of its `if`, and other arms of that outline (a
+/// call result's decode) are read off their original shape.
+fn is_two_exit_encode_arm(arm: &[StructuredBlock]) -> bool {
+    use StructuredBlock as SB;
+    let (init, out) = match arm {
+        [
+            init @ ..,
+            SB::Instruction(WasmInstr::Call(_)),
+            SB::Instruction(WasmInstr::Br(out)),
+        ] => (init, out),
+        [
+            init @ ..,
+            SB::Instruction(WasmInstr::LocalGet(_)),
+            SB::Instruction(WasmInstr::I64Const(8)),
+            SB::Instruction(WasmInstr::I64Shl),
+            SB::Instruction(WasmInstr::I64Const(0..=0x3f)),
+            SB::Instruction(WasmInstr::I64Or),
+            SB::Instruction(WasmInstr::Br(out)),
+        ] => {
+            cov_mark::hit!(two_exit_encode_arm_small_form_carried_out);
+            (init, out)
+        }
+        _ => return false,
+    };
+    let mut small = None;
+    for b in init {
+        match b {
+            SB::Instruction(WasmInstr::BrIf(k)) if small.is_none() => small = Some(*k),
+            SB::Instruction(
+                WasmInstr::Br(_)
+                | WasmInstr::BrIf(_)
+                | WasmInstr::BrTable { .. }
+                | WasmInstr::Return
+                | WasmInstr::Unreachable,
+            ) => return false,
+            SB::Instruction(_) => {}
+            _ => return false,
+        }
+    }
+    small.is_some_and(|k| k >= 1 && *out == k + 1)
 }
 
 /// `arm`, an `if` arm `pre; loop { .. } trap` that only its loop leaves, and
@@ -4681,6 +4756,106 @@ mod tests {
             let before = format!("{other:?}");
             assert_eq!(else_the_rest(&mut other), 0, "{exit}");
             assert_eq!(format!("{other:?}"), before);
+        }
+    }
+
+    /// An optimized build's check before an `i128` is encoded:
+    /// `block (result) { block { if ok { fits; br_if 1; pieces; br 2 } trap }
+    /// small }`. The passing arm leaves for two places and never reaches the
+    /// trap, so the trap becomes the guard and the arm moves out of the `if`
+    /// with its branches one label nearer.
+    #[test]
+    fn a_check_before_a_two_exit_encode_becomes_a_guard() {
+        cov_mark::check!(guard_before_an_arm_with_two_exits);
+        let arm = |small, out| {
+            vec![
+                ins(LocalGet(0)),
+                ins(BrIf(small)),
+                ins(LocalGet(1)),
+                ins(Call(7)),
+                ins(Br(out)),
+            ]
+        };
+        let encode = |inner: Vec<StructuredBlock>| {
+            vec![StructuredBlock::Block {
+                block_type: BlockType::Value(crate::wasm::ir::WasmType::I64),
+                body: vec![block(inner), ins(LocalGet(0))],
+            }]
+        };
+        let mut body = encode([vec![ins(LocalGet(2)), if_(arm(1, 2), vec![])], trap()].concat());
+        assert_eq!(else_the_rest(&mut body), 1);
+        let want = encode(
+            [
+                vec![ins(LocalGet(2)), ins(I32Eqz), if_(trap(), vec![])],
+                arm(0, 1),
+            ]
+            .concat(),
+        );
+        assert_eq!(format!("{body:?}"), format!("{want:?}"));
+        // Any other arm keeps its `if`: no `br_if`, the two exits not one
+        // label apart, no call before the `br`, or a nested construct.
+        let others: [Vec<StructuredBlock>; 4] = [
+            vec![ins(LocalGet(1)), ins(Call(7)), ins(Br(2))],
+            arm(1, 3),
+            vec![ins(LocalGet(0)), ins(BrIf(1)), ins(LocalGet(1)), ins(Br(2))],
+            [vec![block(vec![ins(Nop)])], arm(1, 2)].concat(),
+        ];
+        for other in others {
+            assert!(!is_two_exit_encode_arm(&other), "{other:?}");
+        }
+        assert!(is_two_exit_encode_arm(&arm(1, 2)));
+    }
+
+    /// The same check with the encode the other way round (PR #280 review):
+    /// `block (result) { block { if ok { fits; br_if 1; small; br 2 } trap }
+    /// pieces }`. The small form leaves by the `br`, and the object is built
+    /// after the inner block.
+    #[test]
+    fn a_check_before_a_small_form_carried_out_becomes_a_guard() {
+        cov_mark::check!(two_exit_encode_arm_small_form_carried_out);
+        let arm = |small, out, shift, tag| {
+            vec![
+                ins(LocalGet(0)),
+                ins(BrIf(small)),
+                ins(LocalGet(3)),
+                ins(I64Const(shift)),
+                ins(I64Shl),
+                ins(I64Const(tag)),
+                ins(I64Or),
+                ins(Br(out)),
+            ]
+        };
+        let encode = |inner: Vec<StructuredBlock>| {
+            vec![StructuredBlock::Block {
+                block_type: BlockType::Value(crate::wasm::ir::WasmType::I64),
+                body: vec![
+                    block(inner),
+                    ins(LocalGet(0)),
+                    ins(LocalGet(3)),
+                    ins(Call(2)),
+                ],
+            }]
+        };
+        let mut body = encode(
+            [
+                vec![ins(LocalGet(2)), if_(arm(1, 2, 8, 10), vec![])],
+                trap(),
+            ]
+            .concat(),
+        );
+        assert_eq!(else_the_rest(&mut body), 1);
+        let want = encode(
+            [
+                vec![ins(LocalGet(2)), ins(I32Eqz), if_(trap(), vec![])],
+                arm(0, 1, 8, 10),
+            ]
+            .concat(),
+        );
+        assert_eq!(format!("{body:?}"), format!("{want:?}"));
+        // Not a small form: another shift, an object's tag, exits that are
+        // not one label apart.
+        for other in [arm(1, 2, 32, 10), arm(1, 2, 8, 0x45), arm(1, 3, 8, 10)] {
+            assert!(!is_two_exit_encode_arm(&other), "{other:?}");
         }
     }
 

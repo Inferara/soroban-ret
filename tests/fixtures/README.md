@@ -62,6 +62,7 @@ run `soroban-ret --info <fixture>` to read it back.
 | `test_contracttrait_path_super.wasm` | rs-soroban-sdk | Trait referenced via `super::` path |
 | `test_workspace_contract.wasm` | rs-soroban-sdk | Multi-crate workspace contract |
 | `sdk30/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the five fixtures-src contracts rebuilt with soroban-sdk 30.0.0 (see below) |
+| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and eleven small contracts built only that way (see below) |
 
 ## Rebuilds with newer SDKs (`sdk30/`)
 
@@ -83,6 +84,121 @@ SDK 30 builds differ from 26 builds in ways the decompiler has to absorb:
   for map-format events and `#[contracttype]` struct decodes;
 - spec type names reduced by the CLI from fully qualified paths (a raw cargo
   build keeps the paths; the spec reader reduces them the same way).
+
+## Optimized builds with soroban-sdk 30.1 (`sdk30_1/`)
+
+`sdk30_1/` holds the same five contracts rebuilt with soroban-sdk **30.1.0**
+through `stellar contract build` from stellar-cli 30.1.0 (rustc 1.95.0):
+`STELLAR=<path to stellar 30.1.0> scripts/build-fixtures-sdk.sh 30.1.0`. A
+minor release writes to `sdk<major>_<minor>/`, so the 30.0.0 builds stay.
+
+stellar-cli 30.1 runs `wasm-opt` on a build by default (`--optimize`), so
+these are about half the size of the 30.0.0 builds and take shapes the
+unoptimized ones do not:
+
+- every parameter's type tag checked in one condition
+  (`tag(a) != A | tag(b) != B`, an `i32.or` of two compares);
+- an `i128` argument decoded in place: a value block the small form leaves by
+  a `br` carrying the low half, with the high half in a local, and the object
+  form read by direct `obj_to_i128_lo64` / `_hi64` calls;
+- a guard as `if ok { ..; br_if small; ..; br object } trap`, the passing arm
+  leaving by two exits;
+- an `i128` encoded across two exits of one value block (the small form by
+  falling off the end, the object by a `br`).
+
+`integration.rs` (`sdk30_1_builds_decompile_like_their_sdk30_builds`) holds
+each build to the same decompiled source as its 30.0.0 build. The
+compile-back, spec-consistency and equivalence gates sweep this directory
+with the other `sdk*/` ones.
+
+Two more contracts exist only here, for the shapes small arithmetic takes
+once optimized (`scripts/build-fixtures-sdk.sh 30.1.0 arith_shapes
+encode_shapes`):
+
+- `test_arith_shapes.wasm` (`tests/fixtures-src/arith_shapes`): adds on
+  `u64`, `i64` and `i128`, a division, an add behind a check, an add of a
+  widened `u32`, the two saturating operations, a guard before a stored
+  `u128`, four parameters' type checks in front of two calls and a sum, and
+  an `i128` checked and handed back. The decompiler reads the last three.
+  The two-parameter arithmetic it leaves as holes: it cannot answer for the
+  value in this build, and no longer guesses `a + b`
+  (`sdk30_1_arithmetic_is_read_or_left_a_hole`).
+- `test_encode_shapes.wasm` (`tests/fixtures-src/encode_shapes`): three of
+  those functions under the release profile of a `stellar contract init`
+  project (size-optimized, one codegen unit, LTO), which lays them out
+  another way. The sum is read through the two arms of its encode, the
+  stored `u128` keeps its guard, and the body behind the joined type checks
+  stays under an unknown test, because the walk has no statement for the
+  `return` it ends in (`sdk30_1_small_contract_layouts_keep_their_guards`).
+
+Two more hold one function each, an `i128` checked and then stored. Alone
+in its contract the check is a `br_if` to a block at the end of the function
+(`scripts/build-fixtures-sdk.sh 30.1.0 guard_store panic_store`,
+`sdk30_1_lone_checked_store_keeps_its_check_or_a_hole`):
+
+- `test_guard_store.wasm` (`tests/fixtures-src/guard_store`, the
+  `stellar contract init` release profile): the block calls the host's
+  `fail_with_error` itself, with no wrapper around the import. The check is
+  read as the guard it is.
+- `test_panic_store.wasm` (`tests/fixtures-src/panic_store`, size-optimized
+  without LTO): a plain `panic!()`, a bare trap. The decompiler does not read
+  the check, and so does not show the stored amount as read either.
+
+Five more, again one function each
+(`scripts/build-fixtures-sdk.sh 30.1.0 bounded_store frozen_store len_store byte_store val_store`):
+
+- `test_bounded_store.wasm` (`tests/fixtures-src/bounded_store`, the
+  `stellar contract init` release profile): an `i128` held between two
+  bounds. The upper bound is tested on the value's two halves as the
+  unsigned compare, and is written as one, `amount as u128 > 1000`
+  (`sdk30_1_upper_bound_after_a_lower_one_is_the_unsigned_compare`). The
+  function has no hole, so every gate runs it whole.
+- `test_frozen_store.wasm` (`tests/fixtures-src/frozen_store`,
+  size-optimized without LTO): a stored flag refuses the call with a plain
+  `panic!()`, tested by a `br_table` whose `true` target is a bare trap. The
+  check is not read, and the stored amount is not shown as read either
+  (`sdk30_1_store_behind_a_lost_flag_check_is_a_hole`).
+- `test_len_store.wasm` (`tests/fixtures-src/len_store`, size-optimized
+  without LTO): a list of the wrong length refuses the call with a plain
+  `panic!()`. The length is not read, so the check is an unread value
+  against 5, which is also the number of a type tag. It is a lost check all
+  the same, and the stored amount is not shown as read
+  (`sdk30_1_store_behind_a_lost_length_check_is_a_hole`).
+- `test_byte_store.wasm` (`tests/fixtures-src/byte_store`, size-optimized
+  without LTO): a payload whose first byte is not 5 refuses the call with a
+  plain `panic!()`. The byte is masked with 255 like a type tag, after a
+  shift; only the low byte of a parameter's own value is a type check, so
+  this one is a lost check too
+  (`sdk30_1_store_behind_a_lost_byte_check_is_a_hole`).
+- `test_val_store.wasm` (`tests/fixtures-src/val_store`, size-optimized
+  without LTO): a parameter declared `Val` that is not a `u32` refuses the
+  call with a plain `panic!()`. The test of its tag is the contract's own
+  check, since the declared type fixes no tag, and it is lost
+  (`sdk30_1_store_behind_a_lost_check_of_a_val_parameter_is_a_hole`).
+
+Two more are built without the CLI's own optimizer pass and then with
+binaryen `wasm-opt -O3` (version 116) run on the result, the layout of a
+contract optimized outside the CLI
+(`WASM_OPT=wasm-opt scripts/build-fixtures-sdk.sh 30.1.0 two_val_store muxed_store`):
+
+- `test_two_val_store.wasm` (`tests/fixtures-src/two_val_store`, the
+  `stellar contract init` release profile): two parameters declared `Val`
+  refuse the call with a plain `panic!()` unless one is a `u32` and the
+  other an `Address`. The tag tests head a block whose end is a trap, where
+  a parameter's tag test is read as one that always passes; these two are
+  the contract's own checks, and they are lost, so the stored amount is not
+  shown as read
+  (`sdk30_1_store_behind_a_lost_check_of_two_val_parameters_is_a_hole`).
+- `test_muxed_store.wasm` (`tests/fixtures-src/muxed_store`, the same
+  profile): a `MuxedAddress` that carries an id refuses the call with a
+  plain `panic!()`, tested by a `br_table` on its tag. The check is lost and
+  the amount is a hole; its key is read, where the two exits of the amount's
+  encode once both stayed on the stack and pushed the key out of place
+  (`sdk30_1_store_after_a_refused_join_keeps_its_key`).
+
+The ten other than `test_bounded_store` carry holes, so the compile-back
+gate skips them; the equivalence gate runs what they do read against the
+original.
 
 ## Reference sources for accuracy scoring
 

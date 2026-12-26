@@ -10937,6 +10937,18 @@ impl<'a> LiftContext<'a> {
                     (StackVal::I32(x), StackVal::I32(y)) => {
                         self.stack.push(StackVal::I32(x | y));
                     }
+                    // Two type-tag tests joined without a branch: an
+                    // optimized build checks every parameter's tag in one
+                    // condition (`tag(a) != A | tag(b) != B`). Each side is
+                    // 0 or 1, so the bitwise or is the logical one.
+                    _ if is_param_tag_test(&a) && is_param_tag_test(&b) => {
+                        cov_mark::hit!(i32_or_of_two_tests_kept);
+                        self.stack.push(StackVal::BinOp(
+                            Shared::new(a),
+                            BinOper::Or,
+                            Shared::new(b),
+                        ));
+                    }
                     _ => self.stack.push(StackVal::Unknown),
                 }
             }
@@ -11020,6 +11032,23 @@ impl<'a> LiftContext<'a> {
                     }
                     (StackVal::I64(x), StackVal::I32(y)) => {
                         self.stack.push(StackVal::I64(x >> y));
+                    }
+                    // The small form of a declared `i128` parameter, decoded in
+                    // place: `p >> 8` is its low half and `p >> 63` its high
+                    // half (the sign). The object form reads the same halves
+                    // through `obj_to_i128_lo64` / `_hi64`, so both forms
+                    // name one value and the two halves pair up again.
+                    (StackVal::Param(name), _)
+                        if matches!(to_u64(&b), Some(8 | 63))
+                            && self.params.iter().any(|p| {
+                                p.name == *name && matches!(p.type_def, ScSpecTypeDef::I128)
+                            }) =>
+                    {
+                        cov_mark::hit!(small_i128_param_half);
+                        self.stack.push(StackVal::I128Limb {
+                            value: Shared::new(a.clone()),
+                            hi: to_u64(&b) == Some(63),
+                        });
                     }
                     // Preserve Param/HostCallResult identity through shifts (e.g., >> 8 for I64Small Val-decode).
                     _ if matches!(a, StackVal::Param(_) | StackVal::HostCallResult(_)) => {
@@ -11371,12 +11400,32 @@ impl<'a> LiftContext<'a> {
             WasmInstr::End => {}
             WasmInstr::Br(_) | WasmInstr::BrIf(_) => {
                 if matches!(instr, WasmInstr::BrIf(_)) {
-                    self.stack.pop(); // condition
+                    // The condition goes unread, and the walk carries on.
+                    let cond = self.stack.pop();
+                    if !cond
+                        .as_ref()
+                        .is_some_and(|c| is_a_test_the_output_repeats(c, self.params))
+                    {
+                        UNREAD_TESTS.with(|n| n.set(n.get() + 1));
+                    }
+                    if let Some(c) = &cond {
+                        self.count_a_lost_check(instr, c);
+                    }
                 }
                 self.note_block_exit(instr);
             }
             WasmInstr::BrTable { .. } => {
                 self.stack.pop();
+                // The walk goes on down one line, as if the table had one
+                // target. A case it sends to a trap is one the contract
+                // refuses (`if frozen { panic!() }` on a stored `bool`'s
+                // tag), and a local set on one case only is read as set on
+                // all of them (`if m.id().is_some() { panic!() }`: a flag
+                // from the address's tag, read as the constant last
+                // assigned, so the `if` on it folded away). Either way a
+                // check may be lost with it.
+                cov_mark::hit!(table_branch_passed_over);
+                LOST_TRAP_BRANCHES.with(|n| n.set(n.get() + 1));
             }
 
             // Stack manipulation
@@ -12124,9 +12173,19 @@ impl<'a> LiftContext<'a> {
                 .filter(|(addr, (k, _))| *k == key && !r.seen.contains(addr))
                 .count();
             unseen > returns
-                || r.exits
-                    .get(&key)
-                    .is_some_and(|exits| exits.iter().any(|v| Some(v) != top))
+                || r.exits.get(&key).is_some_and(|exits| {
+                    // After a lost check, only the same value outright.
+                    let lost = LOST_TRAP_BRANCHES.with(|n| n.get()) > 0;
+                    exits.iter().any(|v| {
+                        !top.is_some_and(|t| {
+                            if lost {
+                                v == t
+                            } else {
+                                same_wide_value(v, t).is_some()
+                            }
+                        })
+                    })
+                })
         });
         if differs && let Some(top) = self.stack.last_mut() {
             cov_mark::hit!(value_block_exit_differs);
@@ -12444,7 +12503,7 @@ impl<'a> LiftContext<'a> {
         let mut i = 0;
         // Stack depth before a value block that has more than one exit (see
         // `settle_value_block_join`).
-        let mut pending_join: Option<usize> = None;
+        let mut pending_join: Option<PendingJoin> = None;
         while i < blocks.len() {
             self.settle_value_block_join(&mut pending_join);
             if let StructuredBlock::Block {
@@ -12453,7 +12512,11 @@ impl<'a> LiftContext<'a> {
             } = &blocks[i]
                 && value_block_has_carried_exit(body)
             {
-                pending_join = Some(self.stack.len());
+                pending_join = Some(PendingJoin {
+                    base: self.stack.len(),
+                    traps: holds_a_trap(body),
+                    stmts: self.stmts.len(),
+                });
             }
             match &blocks[i] {
                 // A `br_if` out of an `if` arm that ends in the function's
@@ -12998,6 +13061,23 @@ impl<'a> LiftContext<'a> {
 
                         // GLR Phase 2: snapshot locals before body_ctx creation
                         let pre_branch_locals = self.locals.clone();
+
+                        // A test with an unread part, or of a parameter's
+                        // tag, is read below as one that always passes: the
+                        // body is spliced with no `if`. When the branch
+                        // leads to a trap that is a check, and a lost one
+                        // unless the output makes it by other means (PR
+                        // #280 review: `u32::try_from_val(&e, &x).is_err()
+                        // || ..` on parameters declared `Val`). Counted
+                        // before the body is lifted, where the store is.
+                        if !pre_ctx.reads_guard_holed
+                            && (stack_val_contains_unknown(&cond_val)
+                                || is_tag_check_condition(&cond_val))
+                            && let StructuredBlock::Instruction(br_if) = &body[brif_pos]
+                        {
+                            cov_mark::hit!(always_passing_block_guard_checked_for_a_lost_check);
+                            self.count_a_lost_check(br_if, &cond_val);
+                        }
 
                         // Lift post-branch.
                         // If the outer block has a guard error path, increment
@@ -14073,6 +14153,24 @@ impl<'a> LiftContext<'a> {
                         &then_ctx,
                         &mut then_stmts,
                     );
+                    // The joined type checks of the parameters guard the
+                    // whole body, and fold away as always passing: the arm
+                    // then stands where the `if` was. Not when the arm ends
+                    // in the function's `return` and no statement says so:
+                    // the traps after the `if` would read as the end of
+                    // every call (PR #280 review). The test stays unknown,
+                    // as it was before the checks were read.
+                    if self.inline_depth == 0
+                        && else_body.is_empty()
+                        && matches!(&cond_val, StackVal::Eqz(v)
+                            if matches!(&**v, StackVal::BinOp(_, BinOper::Or, _))
+                                && is_param_tag_test(v))
+                        && super::restructure::arm_terminates(then_body)
+                        && !then_stmts.last().is_some_and(is_terminator_stmt)
+                    {
+                        cov_mark::hit!(joined_tag_checks_with_a_lost_exit_stay_unknown);
+                        condition = SorobanExpr::UnknownVal;
+                    }
 
                     let then_slots = DBG_SLOTJOIN.then(|| self.frame_slots.borrow().clone());
 
@@ -15623,8 +15721,30 @@ impl<'a> LiftContext<'a> {
         true
     }
 
-    fn settle_value_block_join(&mut self, pending: &mut Option<usize>) {
-        let Some(base) = pending.take() else {
+    /// Count `br_if`, a branch with the test `cond` that the walk goes past
+    /// with no statement for it, when it is a lost check: its label only
+    /// traps ([`TRAP_BOUND_BRANCHES`]), and the test is not one the output
+    /// makes by other means ([`is_a_lost_check`]) nor the type check of a
+    /// parameter decoded in place ([`is_unread_tag_test`] on a branch of
+    /// [`tag_test_branches`]), which the typed parameter makes.
+    fn count_a_lost_check(&self, br_if: &crate::wasm::ir::WasmInstr, cond: &StackVal) {
+        let at = br_if as *const crate::wasm::ir::WasmInstr as usize;
+        let decode_tag_test =
+            is_unread_tag_test(cond) && TAG_TEST_BRANCHES.with(|t| t.borrow().contains(&at));
+        if decode_tag_test {
+            cov_mark::hit!(tag_test_of_an_in_place_decode_not_counted);
+        }
+        if is_a_lost_check(cond, self.params)
+            && !decode_tag_test
+            && TRAP_BOUND_BRANCHES.with(|t| t.borrow().contains(&at))
+        {
+            cov_mark::hit!(branch_to_a_trap_passed_over);
+            LOST_TRAP_BRANCHES.with(|n| n.set(n.get() + 1));
+        }
+    }
+
+    fn settle_value_block_join(&mut self, pending: &mut Option<PendingJoin>) {
+        let Some(PendingJoin { base, traps, stmts }) = pending.take() else {
             return;
         };
         if self.stack.len() == base + 1
@@ -15633,6 +15753,75 @@ impl<'a> LiftContext<'a> {
         {
             cov_mark::hit!(value_block_join_constant_not_guessed);
             *top = StackVal::Unknown;
+        }
+        // The walk reads a `br` as a no-op, so each exit's carried value is
+        // still here, though the block leaves ONE value, whichever exit
+        // ran. When every exit names the same value (an optimized build's
+        // `i128` encode: the object by a `br`, the small form off the end)
+        // that value is the block's, and the stack is one deep again: left
+        // taller, the next call read its neighbour's argument (the storage
+        // key as the value to store).
+        //
+        // Not when the block holds a trap that came out as no statement:
+        // the check in front of it is lost, and a value read as whole
+        // would hide that (PR #280 review: `if a <= b { fail } store(a)`
+        // came out as the store alone). The block's value is then unknown,
+        // and the consumer reads a hole.
+        // A trap at the top level of what the block emitted is lost the
+        // same way: the walk passed over the branch around it.
+        let guard_lost = traps
+            && !self.stmts.get(stmts..).is_some_and(|new| {
+                let mut fails = false;
+                crate::ir::correctness::for_each_expr_in_stmts(new, &mut |e| {
+                    fails |= matches!(e, SorobanExpr::Panic | SorobanExpr::PanicWithError(_))
+                });
+                fails && !new.iter().any(is_panic_stmt)
+            });
+        let guard_lost = guard_lost || LOST_TRAP_BRANCHES.with(|n| n.get()) > 0;
+        // With one value left (the other exit's was carried out of an `if`
+        // arm, whose stack is dropped), that value is not answered for
+        // either.
+        if guard_lost
+            && self.stack.len() == base + 1
+            && let Some(top) = self.stack.last_mut()
+            && (small_wide_form_of(top).is_some() || matches!(top, StackVal::Param(_)))
+        {
+            cov_mark::hit!(value_of_a_block_with_a_lost_trap_is_unknown);
+            *top = StackVal::Unknown;
+        }
+        if self.stack.len() > base + 1 {
+            let mut joined = self.stack.get(base).cloned();
+            for v in &self.stack[base + 1..] {
+                joined = joined.and_then(|j| same_wide_value(&j, v).cloned());
+            }
+            // Still one value, so the stack is one deep either way: the
+            // values after it keep their places.
+            match joined {
+                Some(_) if guard_lost => {
+                    cov_mark::hit!(value_block_with_a_lost_trap_not_joined);
+                    self.stack.truncate(base);
+                    self.stack.push(StackVal::Unknown);
+                }
+                Some(v) => {
+                    cov_mark::hit!(value_block_exits_name_one_value);
+                    self.stack.truncate(base);
+                    self.stack.push(v);
+                }
+                // Exits that name no one value, one of them built on an
+                // unknown (the decode of the value refused for a lost check,
+                // and the small form made from it): whichever ran, the
+                // block's value is not known. Both left here pushed the next
+                // call's arguments one place along, the amount into the
+                // key's (PR #280 review).
+                None if self.stack[base..].iter().any(stack_val_contains_unknown) => {
+                    cov_mark::hit!(value_block_exits_with_an_unknown_leave_one_unknown);
+                    self.stack.truncate(base);
+                    self.stack.push(StackVal::Unknown);
+                }
+                // Exits read to the end with no value in common (the `0`
+                // and `1` of a flag) stay as they were.
+                None => {}
+            }
         }
     }
 
@@ -15950,9 +16139,12 @@ impl<'a> LiftContext<'a> {
             return Some(tv.clone());
         }
         for (conv, small) in [(tv, ev), (ev, tv)] {
+            // The converted value is whatever the small form's source
+            // renders as, and that source is pure: a parameter, or
+            // arithmetic over parameters (an optimized build encodes a sum
+            // in place, `a + b` in both arms).
             if let StackVal::HostCallResult(expr) = conv
                 && let SorobanExpr::ValConvert { value, .. } = expr.as_ref()
-                && expr_is_pure_source(value)
             {
                 let src = strip_val_encode(small.clone());
                 if stack_val_is_pure(&src)
@@ -19960,6 +20152,25 @@ fn lift_function_body_once(
         r.set(return_type.is_some() && top_block_return(&structured));
     });
     TOP_BLOCK_RETURN_VALUE.with(|v| *v.borrow_mut() = None);
+    UNREAD_TESTS.with(|n| n.set(0));
+    LOST_TRAP_BRANCHES.with(|n| n.set(0));
+    TRAP_BOUND_BRANCHES.with(|t| t.borrow_mut().clear());
+    TAG_TEST_BRANCHES.with(|t| {
+        let mut t = t.borrow_mut();
+        t.clear();
+        for body in [&structured, &unrewritten] {
+            // Each parameter of a contract function arrives as a `Val`, in
+            // the order the spec declares them.
+            let mut locals = if params.len() == num_wasm_params as usize {
+                (0..num_wasm_params)
+                    .map(|p| (p, TagLocal::Val(p)))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
+            tag_test_branches(body, &mut locals, params, &mut t);
+        }
+    });
     DECODED_INT128_FIELDS.with(|f| f.borrow_mut().clear());
     ARM_TRAP_LABELS.with(|t| {
         TRAP_BRANCH_GUARDS.with(|g| {
@@ -20228,6 +20439,12 @@ fn lift_function_body_once(
     // This pattern occurs when the SDK compiles `panic!()` as a call to a bare
     // `unreachable` trap function in the dispatch wrapper, placed after the body call.
     // If we found no meaningful host calls, try pattern detection
+    // Whether the body is one the shortcut below could not read, and which
+    // the walk's own reading must answer for.
+    let mut unguessed = false;
+    // Whether the value the walk ends with is not known to be the returned
+    // one (see [`returns_from_an_arm`]).
+    let end_value_unproven = returns_from_an_arm(&structured, false);
     if !ctx.found_host_calls
         && return_type.is_some()
         && !restructured
@@ -20248,12 +20465,19 @@ fn lift_function_body_once(
         // This handles arithmetic like `a + b` where the stack holds `(a+b << N) | tag`.
         // We only use the stripped result when it contains no Unknown sub-values; if the inner
         // arithmetic used untracked ops (e.g., i32.and for b *= 2), fall through to the fallback.
-        if let Some(top) = ctx.stack.last() {
+        // Not what a two-parameter body leaves when one of its `return`s
+        // is inside an `if` arm, or when the value hangs on a carry test:
+        // those are read below, or left a hole.
+        if let Some(top) = ctx.stack.last()
+            && !(params.len() == 2 && end_value_unproven)
+        {
             let stripped = strip_val_encode(top.clone());
             if !stack_val_contains_unknown(&stripped) {
                 let expr =
                     stack_val_to_expr(&stripped, params, registry, Some(&ctx.frame_slots.borrow()));
-                if !matches!(expr, SorobanExpr::Void | SorobanExpr::UnknownVal) {
+                if !matches!(expr, SorobanExpr::Void | SorobanExpr::UnknownVal)
+                    && !(params.len() == 2 && tests_a_carry(&expr))
+                {
                     let expr = narrow_to_bool(expr, return_type);
                     return LiftBodyResult {
                         stmts: vec![SorobanStmt::Return(Some(expr))],
@@ -20263,9 +20487,8 @@ fn lift_function_body_once(
             }
         }
         // A subtraction collapses to this fallback (the U64Small/Object encode
-        // branch defeats the strip path), where `generate_arithmetic_body` would
-        // hard-code `Add`. Restore `a.checked_sub(b).ok_or(..)` from the bytecode
-        // first.
+        // branch defeats the strip path). Restore `a.checked_sub(b).ok_or(..)`
+        // from the bytecode first.
         if let Some(tail) =
             recover_checked_arith_from_body(&func.body, params, return_type, registry)
         {
@@ -20274,12 +20497,18 @@ fn lift_function_body_once(
                 found_host_calls: false,
             };
         }
-        // Fallback for simple a + b (when stack is just a Param, strip_val_encode fails, or
-        // the stripped expression contains Unknown from untracked i32 operations)
-        return LiftBodyResult {
-            stmts: generate_arithmetic_body(params, return_type),
-            found_host_calls: false,
-        };
+        // A two-parameter body the shortcut cannot read is lifted like any
+        // other, below. This used to return `a + b` without looking: right
+        // for `add(a, b)`, and what an optimized build's
+        // `smaller(a, b) -> i128` came out as (issue #240).
+        if params.len() != 2 {
+            return LiftBodyResult {
+                stmts: Vec::new(),
+                found_host_calls: false,
+            };
+        }
+        cov_mark::hit!(two_param_arithmetic_not_guessed);
+        unguessed = true;
     }
 
     let found_host_calls = ctx.found_host_calls;
@@ -20294,6 +20523,7 @@ fn lift_function_body_once(
         && let Some(top) = exit_value.as_ref().or(ctx.stack.last())
     {
         let expr = stack_val_to_expr(top, params, registry, Some(&ctx.frame_slots.borrow()));
+        let expr = param_sum_in_declared_order(expr, params);
         let expr = narrow_to_bool(expr, return_type);
         match &expr {
             SorobanExpr::Void | SorobanExpr::UnknownVal => {}
@@ -20315,6 +20545,18 @@ fn lift_function_body_once(
                 ctx.stmts.push(SorobanStmt::Return(Some(expr)));
             }
         }
+    }
+
+    // The walk did not read the body either: an empty body would be taken
+    // for a function that hands back its first parameter, so the hole is
+    // written out (PR #280 review: an optimized `add(a, b)` came out `a`).
+    if unguessed
+        && (end_value_unproven
+            || UNREAD_TESTS.with(|n| n.get()) > 0
+            || !reads_its_returned_value(&ctx.stmts))
+    {
+        cov_mark::hit!(unread_two_param_arithmetic_is_a_hole);
+        ctx.stmts = vec![SorobanStmt::Return(Some(SorobanExpr::UnknownVal))];
     }
 
     // After the implicit return, which can return a joined flag.
@@ -24179,6 +24421,13 @@ fn arm_trap_labels(
                 SB::Instruction(_) => {}
             }
         }
+        let traps = |k: u32| enclosing.iter().rev().nth(k as usize) == Some(&LabelEnd::Traps);
+        match b {
+            SB::Instruction(ins @ WI::BrIf(k)) if traps(*k) => {
+                TRAP_BOUND_BRANCHES.with(|t| t.borrow_mut().insert(ins as *const WI as usize));
+            }
+            _ => {}
+        }
         match b {
             SB::Block { body, .. } => {
                 enclosing.push(traps_after);
@@ -25509,6 +25758,27 @@ thread_local! {
     static DECODED_INT128_FIELDS: RefCell<Vec<(SorobanExpr, &'static str)>> = const { RefCell::new(Vec::new()) };
     /// The value on the stack when the walk reached that `return`.
     static TOP_BLOCK_RETURN_VALUE: RefCell<Option<StackVal>> = const { RefCell::new(None) };
+    /// How many `br_if`s of the function being lifted the walk passed over
+    /// with a test the output does not make again (see
+    /// [`is_a_test_the_output_repeats`]).
+    static UNREAD_TESTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The `br_if`s of the function being lifted whose label only traps
+    /// (collected by [`arm_trap_labels`]), by address.
+    static TRAP_BOUND_BRANCHES: RefCell<std::collections::HashSet<usize>> =
+        RefCell::new(std::collections::HashSet::new());
+    /// The `br_if`s of the function being lifted that test a parameter's tag
+    /// against one its declared type fixes (collected by
+    /// [`tag_test_branches`]), by address.
+    static TAG_TEST_BRANCHES: RefCell<std::collections::HashSet<usize>> =
+        RefCell::new(std::collections::HashSet::new());
+    /// How many branches to a trap ([`TRAP_BOUND_BRANCHES`]) the walk passed
+    /// over with no statement, on a test the output does not repeat, and
+    /// how many `br_table`s it passed over at all: checks of the contract's
+    /// own that are lost. What a later value block's exits carry is then not read as one
+    /// value, so the consumer shows a hole (PR #280 review: `if a <= 0 {
+    /// fail } store(a)` came out as a clean store, then the failure on
+    /// every call).
+    static LOST_TRAP_BRANCHES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// For each `loop` of the function being lifted, by the address of its
     /// body: what a branch to each label around it leads to, the innermost
     /// first (see [`arm_trap_labels`]).
@@ -39102,6 +39372,82 @@ fn is_small_val_tag(tag: u64) -> bool {
     )
 }
 
+/// A test of a parameter's type tag against a constant, `p & 255 != T` (or
+/// `==`), or an `i32.or` of two such: the check an optimized build makes of
+/// several parameters at once.
+fn is_param_tag_test(v: &StackVal) -> bool {
+    match v {
+        StackVal::Compare(x, CmpOp::Ne | CmpOp::Eq, k) => {
+            to_u64(k).is_some_and(|k| k <= 0xFF)
+                && matches!(
+                    &**x,
+                    StackVal::BinOp(p, BinOper::And, m)
+                        if matches!(**p, StackVal::Param(_)) && to_u64(m) == Some(0xFF)
+                )
+        }
+        StackVal::BinOp(a, BinOper::Or, b) => is_param_tag_test(a) && is_param_tag_test(b),
+        _ => false,
+    }
+}
+
+/// A value block with more than one exit, until the instruction after it
+/// (see [`LiftContext::settle_value_block_join`]): the stack depth before
+/// it, whether it holds a trap, and how many statements there were.
+struct PendingJoin {
+    base: usize,
+    traps: bool,
+    stmts: usize,
+}
+
+/// Whether `blocks` hold an `unreachable`, at any depth.
+fn holds_a_trap(blocks: &[super::structurize::StructuredBlock]) -> bool {
+    use super::structurize::StructuredBlock as SB;
+    blocks.iter().any(|b| match b {
+        SB::Instruction(i) => matches!(i, crate::wasm::ir::WasmInstr::Unreachable),
+        SB::SafetyNetUnreachable => false,
+        SB::Block { body, .. } | SB::Loop { body, .. } => holds_a_trap(body),
+        SB::IfElse {
+            then_body,
+            else_body,
+            ..
+        } => holds_a_trap(then_body) || holds_a_trap(else_body),
+    })
+}
+
+/// `X` when `v` is the small form of a 128-bit value's low half,
+/// `(lo(X) << 8) | I128Small` (or `U128Small`).
+fn small_wide_form_of(v: &StackVal) -> Option<&StackVal> {
+    let StackVal::BinOp(shl, BinOper::Or, tag) = v else {
+        return None;
+    };
+    if !matches!(to_u64(tag), Some(TAG_I128_SMALL | TAG_U128_SMALL)) {
+        return None;
+    }
+    let StackVal::BinOp(limb, BinOper::Shl, k) = &**shl else {
+        return None;
+    };
+    match &**limb {
+        StackVal::I128Limb { value, hi: false } if to_u64(k) == Some(8) => Some(&**value),
+        _ => None,
+    }
+}
+
+/// The value two exits of one block both carry: equal values, or a 128-bit
+/// `X` on one and the small form of its low half on the other
+/// ([`small_wide_form_of`]). An optimized build encodes a returned or
+/// stored `i128` in place: `br_if` to the small form when `X` fits it, else
+/// `obj_from_i128_pieces(hi, lo)` carried out by a `br`. Either way the
+/// `Val` is `X`.
+fn same_wide_value<'v>(a: &'v StackVal, b: &'v StackVal) -> Option<&'v StackVal> {
+    if a == b {
+        return Some(a);
+    }
+    if small_wide_form_of(b) == Some(a) {
+        return Some(a);
+    }
+    (small_wide_form_of(a) == Some(b)).then_some(b)
+}
+
 /// Returns true if `tag` is an object tag (low byte in `0x40..=0x7f`): the Val
 /// carries a 32-bit object handle in its major field rather than an inline payload.
 fn is_object_tag(tag: u64) -> bool {
@@ -41150,6 +41496,16 @@ fn is_fail_with_error_tail(
                     FAIL_WRAPPER_CHAIN_DEPTH,
                 ) =>
             {
+                has_fail_with_error = true;
+            }
+            // An optimized build inlines the wrappers away and calls the
+            // import itself (PR #280 review).
+            StructuredBlock::Instruction(WasmInstr::Call(idx))
+                if module.imports.get_by_index(*idx).is_some_and(|h| {
+                    h.module == HostModule::Context && h.name == "fail_with_error"
+                }) =>
+            {
+                cov_mark::hit!(fail_with_error_tail_calls_the_import);
                 has_fail_with_error = true;
             }
             StructuredBlock::Instruction(_) => {}
@@ -45450,6 +45806,24 @@ fn stack_val_to_expr_inner(
                         _ => unreachable!(),
                     }
                 }
+                // Two type-tag tests joined by `i32.or` (see the `I32Or`
+                // arm): each is 0 or 1, so this is the logical or.
+                BinOper::Or if is_param_tag_test(a) && is_param_tag_test(b) => SorobanExpr::Or(
+                    Box::new(stack_val_to_expr_inner(
+                        a,
+                        params,
+                        registry,
+                        frame_slots,
+                        visiting,
+                    )),
+                    Box::new(stack_val_to_expr_inner(
+                        b,
+                        params,
+                        registry,
+                        frame_slots,
+                        visiting,
+                    )),
+                ),
                 // Val-encode artifacts — try strip_val_encode to recover the inner value.
                 // If that fails (Unknown), fall back to arithmetic for Shl or UnknownVal for Or.
                 BinOper::Shl | BinOper::Or => {
@@ -45609,6 +45983,14 @@ fn stack_val_to_expr_inner(
         {
             cov_mark::hit!(unsigned_range_check_folded);
             range
+        }
+        StackVal::Compare(a, op, b) if is_lone_high_half_test(a, Some(*op), b) => {
+            cov_mark::hit!(lone_high_half_test_is_unknown);
+            SorobanExpr::UnknownVal
+        }
+        StackVal::Eqz(a) if is_lone_high_half_test(a, None, &StackVal::I64(0)) => {
+            cov_mark::hit!(lone_high_half_test_is_unknown);
+            SorobanExpr::UnknownVal
         }
         StackVal::Compare(a, op, b) => {
             // A masked length against `N << 32` decodes to the u32 length
@@ -46196,7 +46578,111 @@ fn fold_select(
         cov_mark::hit!(select_wide_compare_folded);
         return Some(v);
     }
+    if let Some(v) = fold_unsigned_wide_bound(cond, then_val, else_val, params) {
+        cov_mark::hit!(select_unsigned_wide_bound_folded);
+        return Some(v);
+    }
     fold_limb_select(cond, then_val, else_val)
+}
+
+/// A test of the high half of a 128-bit value on its own (`op` is `None` for
+/// `eqz`), other than of its sign. A half that reaches the output is written
+/// as the whole value, which holds for the sign (`hi < 0` is `x < 0`) and
+/// for nothing else: `hi == 0` says `0 <= x < 2^64`, and read `x == 0` (PR
+/// #280 review).
+fn is_lone_high_half_test(a: &StackVal, op: Option<CmpOp>, b: &StackVal) -> bool {
+    let hi = |v: &StackVal| matches!(v, StackVal::I128Limb { hi: true, .. });
+    let k = |v: &StackVal| match v {
+        StackVal::I64(k) => Some(*k),
+        StackVal::I32(k) => Some(*k as i64),
+        _ => None,
+    };
+    match (hi(a), hi(b)) {
+        // `hi < 0`, `hi >= 0`, `hi > -1`, `hi <= -1`.
+        (true, false) => !matches!(
+            (op, k(b)),
+            (Some(CmpOp::LtS | CmpOp::GeS), Some(0)) | (Some(CmpOp::GtS | CmpOp::LeS), Some(-1))
+        ),
+        (false, true) => !matches!(
+            (op, k(a)),
+            (Some(CmpOp::GtS | CmpOp::LeS), Some(0)) | (Some(CmpOp::LtS | CmpOp::GeS), Some(-1))
+        ),
+        _ => false,
+    }
+}
+
+/// `hi(x) == 0 ? lo(x) >u K : hi(x) != 0` on the two halves of one 128-bit
+/// parameter is `x >u K`, the value read as unsigned: with a high half of
+/// zero the low half decides, and any other high half is above every 64-bit
+/// `K`. An optimizer writes a signed `x > K` this way once `x > 0` is known
+/// (`hi > 0` became `hi != 0`). Nothing here knows that, so an `i128` is
+/// compared as the `u128` the test reads it as, which is the same test for
+/// every `x` (PR #280 review: the halves, each written as `x`, read `if x ==
+/// 0 { x > K } else { x != 0 }`, true for every positive amount).
+fn fold_unsigned_wide_bound(
+    cond: &StackVal,
+    then_val: &StackVal,
+    else_val: &StackVal,
+    params: &[FnParam],
+) -> Option<StackVal> {
+    let zero = |v: &StackVal| matches!(v, StackVal::I64(0));
+    let hi_of = |v: &StackVal| match v {
+        StackVal::I128Limb { value, hi: true } => Some((**value).clone()),
+        _ => None,
+    };
+    let x = match cond {
+        StackVal::Eqz(h) => hi_of(h)?,
+        StackVal::Compare(h, CmpOp::Eq, z) if zero(z) => hi_of(h)?,
+        _ => return None,
+    };
+    match else_val {
+        StackVal::Compare(h, CmpOp::Ne, z) if zero(z) && hi_of(h).as_ref() == Some(&x) => {}
+        _ => return None,
+    }
+    let StackVal::Compare(lo, op @ (CmpOp::GtU | CmpOp::GeU), k) = then_val else {
+        return None;
+    };
+    let (StackVal::I128Limb { value, hi: false }, StackVal::I64(k)) = (&**lo, &**k) else {
+        return None;
+    };
+    if **value != x {
+        return None;
+    }
+    // A parameter of a declared 128-bit type, as it is or decoded.
+    let (whole, signed) = match &x {
+        StackVal::Param(name) => match &params.iter().find(|p| p.name == *name)?.type_def {
+            ScSpecTypeDef::U128 => (SorobanExpr::Param(name.clone()), false),
+            ScSpecTypeDef::I128 => (SorobanExpr::Param(name.clone()), true),
+            _ => return None,
+        },
+        StackVal::HostCallResult(e) => match &**e {
+            SorobanExpr::ValConvert { value, target_type }
+                if matches!(**value, SorobanExpr::Param(_)) =>
+            {
+                match target_type.as_str() {
+                    "u128" => ((**e).clone(), false),
+                    "i128" => ((**e).clone(), true),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let unsigned = if signed {
+        StackVal::HostCallResult(Shared::new(SorobanExpr::CastAs {
+            value: Box::new(whole),
+            target_type: "u128".to_string(),
+        }))
+    } else {
+        x.clone()
+    };
+    let bound = StackVal::HostCallResult(Shared::new(SorobanExpr::U128Literal(*k as u64 as u128)));
+    Some(StackVal::Compare(
+        Shared::new(unsigned),
+        *op,
+        Shared::new(bound),
+    ))
 }
 
 /// The value after `if c { t } else { e }` where `c` is a constant and both
@@ -46763,20 +47249,383 @@ fn has_arithmetic_pattern(body: &[crate::wasm::ir::WasmInstr]) -> bool {
     })
 }
 
-/// Generate a simple arithmetic function body.
-fn generate_arithmetic_body(
+/// Whether `stmts`, the walk's reading of a body with no host call, end in
+/// a value it can answer for: a `return` of a value with no hole in it, and
+/// no carry test that picks a value ([`carry_picks_a_value`]).
+fn reads_its_returned_value(stmts: &[SorobanStmt]) -> bool {
+    matches!(stmts.last(), Some(SorobanStmt::Return(Some(value))) if !expr_contains_unknown(value))
+        && !carry_picks_a_value(stmts)
+}
+
+/// Whether the test `cond` of a branch the walk passes over is one nothing
+/// is lost with:
+///
+/// - a constant, or a compare of two: the status of a decode the typed
+///   parameter makes itself;
+/// - a type check of a parameter: the SDK makes it before the body runs;
+/// - a carry test of an add or a subtraction, signed or not (a compare of
+///   the result with one of its own operands, at any depth): the `+` or `-`
+///   it is written as traps on the same inputs;
+/// - one with a part the walk did not read: nothing says what it tests.
+///
+/// Any other is a check the walk read in full and dropped, the contract's
+/// own (`if b < 5 { panic!() }`) or a division's.
+/// A test that is lost with a branch to a trap the walk passed over: any
+/// but one the output makes by other means ([`is_a_test_made_elsewhere`]).
+/// A test of a stored value or of host state counts like one of a
+/// parameter (PR #280 review). The one other exception is taken where the
+/// branch is counted: the type check of a value decoded in place
+/// ([`is_unread_tag_test`] on a branch of [`tag_test_branches`]).
+fn is_a_lost_check(c: &StackVal, params: &[FnParam]) -> bool {
+    !is_a_test_made_elsewhere(c, params)
+}
+
+/// `? != tag` or `? == tag`: a value the walk did not read, against the
+/// number of a type tag (an `i128`'s `? != 11`). The number alone does not
+/// make it a type check: `if v.len() != 5 { panic!() }` on a length the walk
+/// did not read is the same value (PR #280 review). The branch's own
+/// instructions say which it is ([`tag_test_branches`]).
+fn is_unread_tag_test(c: &StackVal) -> bool {
+    let tag = |v: &StackVal| {
+        let k = match v {
+            StackVal::I32(k) => *k as i64,
+            StackVal::I64(k) => *k,
+            _ => return false,
+        };
+        matches!(k, 4..=14 | 64..=78)
+    };
+    match c {
+        StackVal::Compare(a, CmpOp::Eq | CmpOp::Ne, b) => {
+            matches!(**a, StackVal::Unknown) && tag(b) || matches!(**b, StackVal::Unknown) && tag(a)
+        }
+        _ => false,
+    }
+}
+
+/// What a local of the function being lifted is known to hold, for
+/// [`tag_test_branches`].
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum TagLocal {
+    /// That parameter as it was passed, a `Val`, or a copy of it.
+    Val(u32),
+    /// The low byte of that parameter: its tag.
+    Tag(u32),
+}
+
+/// The locals `seq` assigns, at any depth.
+fn assigned_locals(
+    seq: &[super::structurize::StructuredBlock],
+    out: &mut std::collections::HashSet<u32>,
+) {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    for b in seq {
+        match b {
+            SB::Instruction(WI::LocalSet(n) | WI::LocalTee(n)) => {
+                out.insert(*n);
+            }
+            SB::Block { body, .. } | SB::Loop { body, .. } => assigned_locals(body, out),
+            SB::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                assigned_locals(then_body, out);
+                assigned_locals(else_body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What the instructions of `seq` before index `end` leave on the stack, if
+/// it is a parameter's `Val` (`local.get p`) or the tag of one: its low
+/// byte, `local.get p; i32.wrap_i64; i32.const 255; i32.and` or `local.get
+/// p; i64.const 255; i64.and`.
+///
+/// The mask alone is not a tag. A `u8` taken from a host's `u32` is masked
+/// the same way after a shift (`p.get_unchecked(0) != 5`, `v.len() as u8`),
+/// and a contract compares that with numbers of its own (PR #280 review).
+/// What is masked has to be the `Val` itself, and the only values known to
+/// be one from the instructions alone are the function's parameters.
+fn tag_local_before(
+    seq: &[super::structurize::StructuredBlock],
+    end: usize,
+    locals: &HashMap<u32, TagLocal>,
+) -> Option<TagLocal> {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    let at = |back: usize| match end.checked_sub(back).and_then(|i| seq.get(i)) {
+        Some(SB::Instruction(i)) => Some(i),
+        _ => None,
+    };
+    let held = |i: Option<&WI>| match i {
+        Some(WI::LocalGet(n) | WI::LocalTee(n)) => locals.get(n).copied(),
+        _ => None,
+    };
+    if let Some(WI::LocalGet(_)) = at(1) {
+        return held(at(1));
+    }
+    let masked = match (at(3), at(2), at(1)) {
+        (Some(WI::I32WrapI64), Some(WI::I32Const(255)), Some(WI::I32And)) => held(at(4)),
+        (_, Some(WI::I64Const(255)), Some(WI::I64And)) => held(at(3)),
+        _ => None,
+    };
+    match masked {
+        Some(TagLocal::Val(p)) => Some(TagLocal::Tag(p)),
+        _ => None,
+    }
+}
+
+/// Collect the `br_if`s that test the tag of a parameter against a constant
+/// for equality: `<tag> <const> ne|eq br_if`, with the tag made right there
+/// ([`tag_local_before`], kept in a local by `local.tee` or not) or read
+/// back from a local that holds one at that point. That is the type check
+/// of a parameter decoded in place, which the typed parameter of the output
+/// makes itself.
+///
+/// `locals` says what each local holds where the walk of `seq` stands: at
+/// the start of the function, each parameter its `Val`. An optimizer reuses
+/// a local for other values, a parameter's too, so this follows the
+/// assignments in order. Both arms of an `if` must agree. A local that a
+/// `block` or a `loop` assigns is unknown after it (a branch may leave
+/// before the assignment), and all through the `loop` (its start is reached
+/// again from its end).
+fn tag_test_branches(
+    seq: &[super::structurize::StructuredBlock],
+    locals: &mut HashMap<u32, TagLocal>,
     params: &[FnParam],
-    _return_type: &Option<ScSpecTypeDef>,
-) -> Vec<SorobanStmt> {
-    if params.len() == 2 {
-        let a = SorobanExpr::Param(params[0].name.clone());
-        let b = SorobanExpr::Param(params[1].name.clone());
-        vec![SorobanStmt::Return(Some(SorobanExpr::Add(
-            Box::new(a),
-            Box::new(b),
-        )))]
-    } else {
-        Vec::new()
+    out: &mut std::collections::HashSet<usize>,
+) {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    for (j, b) in seq.iter().enumerate() {
+        match b {
+            SB::Instruction(WI::LocalSet(n) | WI::LocalTee(n)) => {
+                match tag_local_before(seq, j, locals) {
+                    Some(held) => locals.insert(*n, held),
+                    None => locals.remove(n),
+                };
+            }
+            SB::Instruction(ins @ WI::BrIf(_)) if j >= 3 => {
+                let instr = |i: usize| match &seq[i] {
+                    SB::Instruction(i) => Some(i),
+                    _ => None,
+                };
+                let equality = matches!(
+                    instr(j - 1),
+                    Some(WI::I32Ne | WI::I32Eq | WI::I64Ne | WI::I64Eq)
+                );
+                let against = match instr(j - 2) {
+                    Some(WI::I32Const(k)) => Some(*k as i64),
+                    Some(WI::I64Const(k)) => Some(*k),
+                    _ => None,
+                };
+                let tag = match instr(j - 3) {
+                    Some(WI::LocalGet(n) | WI::LocalTee(n)) => locals.get(n).copied(),
+                    _ => tag_local_before(seq, j - 2, locals),
+                };
+                // The tag of a parameter, against one its declared type
+                // fixes: a test for any other is the contract's own.
+                if equality
+                    && let (Some(TagLocal::Tag(p)), Some(k)) = (tag, against)
+                    && params.get(p as usize).is_some_and(|q| {
+                        tags_fixed_by_declared_type(&q.type_def).contains(&(k as u64))
+                    })
+                {
+                    out.insert(ins as *const WI as usize);
+                }
+            }
+            SB::Block { body, .. } | SB::Loop { body, .. } => {
+                let mut assigned = std::collections::HashSet::new();
+                assigned_locals(body, &mut assigned);
+                if matches!(b, SB::Loop { .. }) {
+                    locals.retain(|n, _| !assigned.contains(n));
+                }
+                tag_test_branches(body, locals, params, out);
+                locals.retain(|n, _| !assigned.contains(n));
+            }
+            SB::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                let mut other = locals.clone();
+                tag_test_branches(then_body, locals, params, out);
+                tag_test_branches(else_body, &mut other, params, out);
+                locals.retain(|n, held| other.get(n) == Some(held));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_a_test_the_output_repeats(cond: &StackVal, params: &[FnParam]) -> bool {
+    stack_val_contains_unknown(cond) || is_a_test_made_elsewhere(cond, params)
+}
+
+/// The first three of those: a test the output makes by other means. One
+/// with an unread part is not known to be made at all, so a branch to a
+/// trap on it is a lost check like any other.
+fn is_a_test_made_elsewhere(cond: &StackVal, params: &[FnParam]) -> bool {
+    fn carry(v: &StackVal) -> bool {
+        let own = |x: &StackVal, y: &StackVal| matches!(x, StackVal::BinOp(p, BinOper::Add | BinOper::Sub, q) if **p == *y || **q == *y);
+        match v {
+            StackVal::Compare(a, _, b) => own(a, b) || own(b, a) || carry(a) || carry(b),
+            StackVal::Eqz(a) => carry(a),
+            StackVal::BinOp(a, _, b) => carry(a) || carry(b),
+            _ => false,
+        }
+    }
+    fn constant(v: &StackVal) -> bool {
+        match v {
+            StackVal::I32(_) | StackVal::I64(_) => true,
+            StackVal::Compare(a, _, b) => constant(a) && constant(b),
+            StackVal::Eqz(a) => constant(a),
+            _ => false,
+        }
+    }
+    constant(cond) || carry(cond) || is_type_check_of_a_param(cond, params)
+}
+
+/// The tags a parameter declared `t` arrives with, when the declaration
+/// alone fixes them and the contract has no way to tell them apart: the one
+/// tag of a `u32` or an `Address`, the small and the object form of a wider
+/// number or of a `Symbol`. A test of the parameter's tag against one of
+/// these is its type check, the one the typed parameter of the output makes.
+///
+/// Empty for a type whose tag the contract can test for itself, where the
+/// test is its own logic and nothing in the output makes it (PR #280
+/// review): a `Val` (`u32::try_from_val(&e, &x).is_err()`), a `bool` (its
+/// value is its tag), an `Option` (`None` is `Void`), a `MuxedAddress`
+/// (`m.id().is_some()` is the muxed tag), a `Result`, an `Error`.
+fn tags_fixed_by_declared_type(t: &ScSpecTypeDef) -> &'static [u64] {
+    match t {
+        ScSpecTypeDef::U32 => &[TAG_U32],
+        ScSpecTypeDef::I32 => &[TAG_I32],
+        ScSpecTypeDef::U64 => &[TAG_U64_SMALL, TAG_U64_OBJECT],
+        ScSpecTypeDef::I64 => &[TAG_I64_SMALL, TAG_I64_OBJECT],
+        ScSpecTypeDef::Timepoint => &[TAG_TIMEPOINT_SMALL, TAG_TIMEPOINT_OBJECT],
+        ScSpecTypeDef::Duration => &[TAG_DURATION_SMALL, TAG_DURATION_OBJECT],
+        ScSpecTypeDef::U128 => &[TAG_U128_SMALL, TAG_U128_OBJECT],
+        ScSpecTypeDef::I128 => &[TAG_I128_SMALL, TAG_I128_OBJECT],
+        ScSpecTypeDef::U256 => &[TAG_U256_SMALL, TAG_U256_OBJECT],
+        ScSpecTypeDef::I256 => &[TAG_I256_SMALL, TAG_I256_OBJECT],
+        ScSpecTypeDef::Symbol => &[TAG_SYMBOL_SMALL, TAG_SYMBOL_OBJECT],
+        ScSpecTypeDef::Bytes | ScSpecTypeDef::BytesN(_) => &[TAG_BYTES_OBJECT],
+        ScSpecTypeDef::String => &[TAG_STRING_OBJECT],
+        ScSpecTypeDef::Vec(_) | ScSpecTypeDef::Tuple(_) => &[TAG_VEC_OBJECT],
+        ScSpecTypeDef::Map(_) => &[TAG_MAP_OBJECT],
+        ScSpecTypeDef::Address => &[TAG_ADDRESS_OBJECT],
+        // A struct is a map or a vector, an enum a vector or a `u32`: one
+        // of them for any one type, and none the contract can ask about.
+        ScSpecTypeDef::Udt(_) => &[TAG_U32, TAG_VEC_OBJECT, TAG_MAP_OBJECT],
+        _ => &[],
+    }
+}
+
+/// [`is_param_tag_test`] where each test is the parameter's type check: the
+/// constant is a tag the parameter's declared type fixes
+/// ([`tags_fixed_by_declared_type`]).
+fn is_type_check_of_a_param(v: &StackVal, params: &[FnParam]) -> bool {
+    match v {
+        StackVal::Compare(x, CmpOp::Ne | CmpOp::Eq, k) => match &**x {
+            StackVal::BinOp(p, BinOper::And, m) if to_u64(m) == Some(0xFF) => {
+                let StackVal::Param(name) = &**p else {
+                    return false;
+                };
+                let Some(param) = params.iter().find(|q| q.name == *name) else {
+                    return false;
+                };
+                to_u64(k).is_some_and(|k| tags_fixed_by_declared_type(&param.type_def).contains(&k))
+            }
+            _ => false,
+        },
+        StackVal::BinOp(a, BinOper::Or, b) => {
+            is_type_check_of_a_param(a, params) && is_type_check_of_a_param(b, params)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `stmts` test a carry ([`tests_a_carry`]) anywhere but in a guard
+/// that only traps. wasm's add wraps, and is written as `+`, which traps on
+/// overflow: the same thing where the test's own outcome is a trap (a
+/// checked add), and not where it goes on to pick a value
+/// (`saturating_add`).
+fn carry_picks_a_value(stmts: &[SorobanStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        SorobanStmt::If {
+            then_body,
+            else_body,
+            ..
+        } if else_body.is_empty() && matches!(then_body.as_slice(), [p] if is_panic_stmt(p)) => {
+            false
+        }
+        other => {
+            let mut carry = false;
+            crate::ir::correctness::for_each_expr_in_stmts(std::slice::from_ref(other), &mut |e| {
+                carry |= tests_a_carry(e)
+            });
+            carry
+        }
+    })
+}
+
+/// Whether a `return` sits inside an `if` arm of `blocks`, at any depth. The
+/// walk lifts an arm on a stack of its own, so the value such a `return`
+/// carries is not the one left when the walk ends.
+fn returns_from_an_arm(blocks: &[super::structurize::StructuredBlock], in_arm: bool) -> bool {
+    use super::structurize::StructuredBlock as SB;
+    blocks.iter().any(|b| match b {
+        SB::Instruction(i) => in_arm && matches!(i, crate::wasm::ir::WasmInstr::Return),
+        SB::SafetyNetUnreachable => false,
+        SB::Block { body, .. } | SB::Loop { body, .. } => returns_from_an_arm(body, in_arm),
+        SB::IfElse {
+            then_body,
+            else_body,
+            ..
+        } => returns_from_an_arm(then_body, true) || returns_from_an_arm(else_body, true),
+    })
+}
+
+/// Whether `e` compares a sum or a difference with one of its own operands,
+/// at any depth: `a + b < a`, `a - b > a`. That is how a wrapped result is
+/// told from one that fits.
+fn tests_a_carry(e: &SorobanExpr) -> bool {
+    use SorobanExpr as E;
+    let own = |x: &E, y: &E| matches!(x, E::Add(p, q) | E::Sub(p, q) if **p == *y || **q == *y);
+    let here = matches!(e, E::Lt(a, b) | E::Le(a, b) | E::Gt(a, b) | E::Ge(a, b)
+        if own(a, b) || own(b, a));
+    let mut below = false;
+    crate::ir::correctness::for_each_subexpr(e, &mut |c| below |= tests_a_carry(c));
+    here || below
+}
+
+/// A returned sum of two parameters, written in the order they are declared:
+/// the compiler orders an add's operands its own way (`b + a` for
+/// `add(a, b)`), and an integer add reads the same either way round.
+fn param_sum_in_declared_order(expr: SorobanExpr, params: &[FnParam]) -> SorobanExpr {
+    // A parameter, through the conversions its decode and the result's
+    // encode leave around it (they render as the bare value).
+    fn at(e: &SorobanExpr, params: &[FnParam]) -> Option<usize> {
+        match e {
+            SorobanExpr::Param(n) => params.iter().position(|p| p.name == *n),
+            SorobanExpr::ValConvert { value, .. } => at(value, params),
+            _ => None,
+        }
+    }
+    match expr {
+        SorobanExpr::ValConvert { value, target_type } => SorobanExpr::ValConvert {
+            value: Box::new(param_sum_in_declared_order(*value, params)),
+            target_type,
+        },
+        SorobanExpr::Add(x, y) if matches!((at(&x, params), at(&y, params)), (Some(i), Some(j)) if j < i) =>
+        {
+            cov_mark::hit!(param_sum_written_in_declared_order);
+            SorobanExpr::Add(y, x)
+        }
+        other => other,
     }
 }
 
@@ -46905,7 +47754,7 @@ fn checked_arith_tail(method: &str, a: String, b: String, err: SorobanExpr) -> S
 }
 
 /// Recover `a.checked_add(b)`/`a.checked_sub(b)` `.ok_or(<err>)` from the WASM
-/// body at the arithmetic-shortcut fallback (where `generate_arithmetic_body`
+/// body at the arithmetic-shortcut fallback (where the shortcut
 /// would otherwise hard-code an overflow-unsafe `Ok(a + b)`, even for a
 /// subtraction). Gated on a `Result<int, E>` return over two params, the SDK
 /// overflow guard (unsigned-`<`), and a single Error-tagged constant.
@@ -46916,8 +47765,8 @@ fn checked_arith_tail(method: &str, a: String, b: String, err: SorobanExpr) -> S
 ///   `LocalGet(i); LocalGet(j); LtU` with the same operands/order (`a < b`). So
 ///   `b.checked_sub(a)` is recovered correctly too.
 /// - **add**: commutative, so operands are `params[0], params[1]` — the same
-///   operand assumption `generate_arithmetic_body` already makes for `Ok(a + b)`,
-///   now made overflow-safe.
+///   order a returned sum of two parameters is written in
+///   ([`param_sum_in_declared_order`]).
 fn recover_checked_arith_from_body(
     body: &[crate::wasm::ir::WasmInstr],
     params: &[FnParam],
@@ -46998,6 +47847,741 @@ mod tests {
     //! for narrow unit tests of attacker-surface helpers so future regressions
     //! land here first.
     use super::*;
+
+    /// The two exits of an optimized `i128` encode carry one value: the
+    /// whole value on the object exit, the small form of its low half on the
+    /// other. Anything else is two values.
+    #[test]
+    fn a_wide_value_and_its_small_form_are_one_value() {
+        let x = || StackVal::Param("amount".to_string());
+        let small = |of: StackVal, hi: bool, shift: i64, tag: u64| {
+            StackVal::BinOp(
+                Shared::new(StackVal::BinOp(
+                    Shared::new(StackVal::I128Limb {
+                        value: Shared::new(of),
+                        hi,
+                    }),
+                    BinOper::Shl,
+                    Shared::new(StackVal::I64(shift)),
+                )),
+                BinOper::Or,
+                Shared::new(StackVal::I64(tag as i64)),
+            )
+        };
+        let good = small(x(), false, 8, TAG_I128_SMALL);
+        assert_eq!(same_wide_value(&x(), &good), Some(&x()));
+        assert_eq!(same_wide_value(&good, &x()), Some(&x()));
+        assert_eq!(same_wide_value(&x(), &x()), Some(&x()));
+        let unsigned = small(x(), false, 8, TAG_U128_SMALL);
+        assert_eq!(same_wide_value(&x(), &unsigned), Some(&x()));
+        // Another value's half, the high half, another shift, another tag.
+        let other = small(StackVal::Param("b".to_string()), false, 8, TAG_I128_SMALL);
+        assert_eq!(same_wide_value(&x(), &other), None);
+        for bad in [
+            small(x(), true, 8, TAG_I128_SMALL),
+            small(x(), false, 32, TAG_I128_SMALL),
+            small(x(), false, 8, TAG_U32),
+        ] {
+            assert_eq!(same_wide_value(&x(), &bad), None, "{bad:?}");
+        }
+    }
+
+    /// A value block that holds a trap, with no statement for it or with a
+    /// trap on no condition, lost the check in front of the trap: its exits
+    /// are not read as one value, and neither is the one value left when
+    /// the other exit's was dropped with its `if` arm. The same after a
+    /// branch to a trap the walk passed over (PR #280 review). The block
+    /// still leaves one value, so the stack is one deep either way.
+    #[test]
+    fn a_value_block_that_lost_its_trap_is_not_joined() {
+        cov_mark::check!(value_block_with_a_lost_trap_not_joined);
+        cov_mark::check!(value_of_a_block_with_a_lost_trap_is_unknown);
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let x = || StackVal::Param("a".to_string());
+        let small = || {
+            StackVal::BinOp(
+                Shared::new(StackVal::BinOp(
+                    Shared::new(StackVal::I128Limb {
+                        value: Shared::new(x()),
+                        hi: false,
+                    }),
+                    BinOper::Shl,
+                    Shared::new(StackVal::I64(8)),
+                )),
+                BinOper::Or,
+                Shared::new(StackVal::I64(TAG_U128_SMALL as i64)),
+            )
+        };
+        let trap = || SorobanStmt::Expr(SorobanExpr::Panic);
+        let guard = || SorobanStmt::If {
+            condition: SorobanExpr::Le(
+                Box::new(SorobanExpr::Param("a".to_string())),
+                Box::new(SorobanExpr::Param("b".to_string())),
+            ),
+            then_body: vec![trap()],
+            else_body: Vec::new(),
+        };
+        // (the block holds a trap, what it emitted, branches to a trap
+        // passed over before it, the values its exits left, the value read)
+        type Case = (bool, Vec<SorobanStmt>, u32, Vec<StackVal>, StackVal);
+        let cases: [Case; 9] = [
+            (false, vec![], 0, vec![small(), x()], x()),
+            (true, vec![guard()], 0, vec![small(), x()], x()),
+            (true, vec![], 0, vec![small(), x()], StackVal::Unknown),
+            (true, vec![trap()], 0, vec![small(), x()], StackVal::Unknown),
+            (false, vec![], 1, vec![small(), x()], StackVal::Unknown),
+            // One value left.
+            (true, vec![guard()], 0, vec![small()], small()),
+            (true, vec![], 0, vec![small()], StackVal::Unknown),
+            (true, vec![], 0, vec![x()], StackVal::Unknown),
+            (false, vec![], 1, vec![x()], StackVal::Unknown),
+        ];
+        for (traps, emitted, passed_over, exits, want) in cases {
+            let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![], 0);
+            let what = format!("traps: {traps}, emitted: {emitted:?}, {passed_over}, {exits:?}");
+            // A value below the block's keeps its place.
+            ctx.stack = [vec![StackVal::I64(7)], exits].concat();
+            ctx.stmts = emitted;
+            LOST_TRAP_BRANCHES.with(|n| n.set(passed_over));
+            let mut pending = Some(PendingJoin {
+                base: 1,
+                traps,
+                stmts: 0,
+            });
+            ctx.settle_value_block_join(&mut pending);
+            LOST_TRAP_BRANCHES.with(|n| n.set(0));
+            assert_eq!(ctx.stack, vec![StackVal::I64(7), want], "{what}");
+        }
+        // Exits that do not name one value are left as they were, unless
+        // one of them is built on an unknown: the block leaves one value
+        // either way, and that value is then not known. Both left there
+        // push the next call's arguments one place along (the amount into
+        // the key's: PR #280 review).
+        cov_mark::check!(value_block_exits_with_an_unknown_leave_one_unknown);
+        let key = || StackVal::I64(7);
+        let b = || StackVal::Param("b".to_string());
+        let unknown_small = || {
+            StackVal::BinOp(
+                Shared::new(StackVal::BinOp(
+                    Shared::new(StackVal::Unknown),
+                    BinOper::Shl,
+                    Shared::new(StackVal::I64(8)),
+                )),
+                BinOper::Or,
+                Shared::new(StackVal::I64(TAG_I128_SMALL as i64)),
+            )
+        };
+        let unknown = || vec![StackVal::Unknown];
+        // (the block holds a trap, branches passed over, the exits, what is
+        // left above the key)
+        type Unjoined = (bool, u32, Vec<StackVal>, Vec<StackVal>);
+        let cases: [Unjoined; 8] = [
+            (false, 0, vec![x(), b()], vec![x(), b()]),
+            (true, 0, vec![x(), b()], vec![x(), b()]),
+            (false, 1, vec![x(), b()], vec![x(), b()]),
+            // The two values of a flag.
+            (
+                false,
+                1,
+                vec![StackVal::I64(0), StackVal::I64(1)],
+                vec![StackVal::I64(0), StackVal::I64(1)],
+            ),
+            (false, 1, vec![x(), unknown_small()], unknown()),
+            (false, 1, vec![unknown_small(), x()], unknown()),
+            (false, 0, vec![x(), StackVal::Unknown], unknown()),
+            (false, 1, vec![x(), b(), StackVal::Unknown], unknown()),
+        ];
+        for (traps, passed_over, exits, want) in cases {
+            let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![], 0);
+            let what = format!("traps: {traps}, {passed_over}, {exits:?}");
+            ctx.stack = [vec![key()], exits].concat();
+            LOST_TRAP_BRANCHES.with(|n| n.set(passed_over));
+            ctx.settle_value_block_join(&mut Some(PendingJoin {
+                base: 1,
+                traps,
+                stmts: 0,
+            }));
+            LOST_TRAP_BRANCHES.with(|n| n.set(0));
+            assert_eq!(ctx.stack, [vec![key()], want].concat(), "{what}");
+        }
+    }
+
+    /// The tests the walk may pass over, and the ones that make a
+    /// two-parameter body it read a hole (PR #280 review).
+    #[test]
+    fn a_dropped_check_of_the_contracts_own_is_told_apart() {
+        let p = |n: &str| StackVal::Param(n.to_string());
+        let k = StackVal::I64;
+        let cmp = |a: StackVal, op: CmpOp, b: StackVal| {
+            StackVal::Compare(Shared::new(a), op, Shared::new(b))
+        };
+        let sum = || StackVal::BinOp(Shared::new(p("a")), BinOper::Add, Shared::new(p("b")));
+        let param = |name: &str, type_def| FnParam {
+            name: name.to_string(),
+            type_def,
+        };
+        let params = [
+            param("a", ScSpecTypeDef::U64),
+            param("b", ScSpecTypeDef::U64),
+            param("x", ScSpecTypeDef::Val),
+            param("flag", ScSpecTypeDef::Bool),
+            param("m", ScSpecTypeDef::MuxedAddress),
+        ];
+        let is_a_test_the_output_repeats = |c: &StackVal| is_a_test_the_output_repeats(c, &params);
+        let tag_of = |name: &str, t: i64| {
+            cmp(
+                StackVal::BinOp(Shared::new(p(name)), BinOper::And, Shared::new(k(255))),
+                CmpOp::Ne,
+                k(t),
+            )
+        };
+        // A decode status, a carry test (unsigned, and the signed form
+        // nested in a compare), a parameter's type check, an unread part.
+        let tag = tag_of("a", 6);
+        for ok in [
+            cmp(k(0), CmpOp::Eq, k(1)),
+            cmp(sum(), CmpOp::LtU, p("b")),
+            cmp(
+                cmp(p("b"), CmpOp::LtS, k(0)),
+                CmpOp::Ne,
+                cmp(sum(), CmpOp::LtS, p("a")),
+            ),
+            tag,
+            cmp(StackVal::Unknown, CmpOp::LtS, k(0)),
+        ] {
+            assert!(is_a_test_the_output_repeats(&ok), "{ok:?}");
+        }
+        // The contract's own check, a division's, a sum against another
+        // value.
+        for own in [
+            cmp(p("b"), CmpOp::LtU, k(5)),
+            StackVal::Eqz(Shared::new(p("b"))),
+            cmp(sum(), CmpOp::LtU, k(100)),
+        ] {
+            assert!(!is_a_test_the_output_repeats(&own), "{own:?}");
+        }
+
+        // A branch to a trap passed over is a lost check unless the output
+        // makes the test by other means: also with a part the walk did not
+        // read, and one of a stored value or of host state. An unread value
+        // against the number of a type tag counts as well: the number does
+        // not make it a type check (`if v.len() != 5 { panic!() }`), the
+        // branch's instructions do (`a_tag_test_is_the_low_byte_of_a_parameter`).
+        let lost = |c: &StackVal| is_a_lost_check(c, &params);
+        // A parameter's tag test is its type check only against a tag its
+        // declared type fixes. For a `Val` none is, and the test is the
+        // contract's own (`u32::try_from_val(&e, &x).is_err()`); so is a
+        // `bool`'s (its value), a `MuxedAddress`'s (`m.id().is_some()`),
+        // and a `u64`'s against another type's tag.
+        assert!(!lost(&tag_of("a", 6)) && !lost(&tag_of("a", 64)));
+        assert!(lost(&tag_of("a", 4)));
+        for own in [
+            tag_of("x", 4),
+            tag_of("x", 20),
+            tag_of("flag", 1),
+            tag_of("m", 77),
+            tag_of("m", 78),
+            tag_of("unknown", 6),
+        ] {
+            assert!(lost(&own), "{own:?}");
+        }
+        // Several parameters tested at once: each has to be its own type's.
+        let both =
+            |x: StackVal, y: StackVal| StackVal::BinOp(Shared::new(x), BinOper::Or, Shared::new(y));
+        assert!(!lost(&both(tag_of("a", 6), tag_of("b", 64))));
+        assert!(lost(&both(tag_of("a", 6), tag_of("x", 4))));
+        let half_read = StackVal::Eqz(Shared::new(StackVal::Select {
+            cond: Shared::new(StackVal::Unknown),
+            then_val: Shared::new(cmp(p("a"), CmpOp::LtS, k(0))),
+            else_val: Shared::new(k(0)),
+        }));
+        assert!(is_a_test_the_output_repeats(&half_read) && lost(&half_read));
+        assert!(lost(&cmp(p("b"), CmpOp::LtU, k(5))));
+        let unread_tag = cmp(StackVal::Unknown, CmpOp::Ne, k(11));
+        assert!(lost(&unread_tag) && is_unread_tag_test(&unread_tag));
+        assert!(is_unread_tag_test(&cmp(
+            StackVal::I32(69),
+            CmpOp::Eq,
+            StackVal::Unknown
+        )));
+        // Not a tag's number, not an equality, not an unread value.
+        assert!(!is_unread_tag_test(&cmp(
+            StackVal::Unknown,
+            CmpOp::Ne,
+            k(20)
+        )));
+        assert!(!is_unread_tag_test(&cmp(
+            StackVal::Unknown,
+            CmpOp::LtU,
+            k(11)
+        )));
+        assert!(!is_unread_tag_test(&cmp(p("b"), CmpOp::Ne, k(11))));
+        // `? != 1`, a stored `bool`; a host value against a constant.
+        assert!(lost(&cmp(StackVal::Unknown, CmpOp::Ne, k(1))));
+        assert!(lost(&StackVal::Unknown));
+        assert!(lost(&cmp(
+            StackVal::HostCallResult(Shared::new(SorobanExpr::UnknownVal)),
+            CmpOp::GtU,
+            k(500)
+        )));
+        assert!(!lost(&cmp(sum(), CmpOp::LtU, p("b"))));
+        assert!(!lost(&cmp(k(0), CmpOp::Eq, k(1))));
+
+        // In the output: a carry test that picks a value is not answered
+        // for; one that only traps is the `+` itself.
+        let e = |n: &str| SorobanExpr::Param(n.to_string());
+        let add = || SorobanExpr::Add(Box::new(e("a")), Box::new(e("b")));
+        let carry = || SorobanExpr::Lt(Box::new(add()), Box::new(e("a")));
+        assert!(tests_a_carry(&carry()));
+        assert!(tests_a_carry(&SorobanExpr::Not(Box::new(carry()))));
+        assert!(!tests_a_carry(&SorobanExpr::Lt(
+            Box::new(add()),
+            Box::new(SorobanExpr::U64Literal(5))
+        )));
+        let ret = |v: SorobanExpr| SorobanStmt::Return(Some(v));
+        let checked = SorobanStmt::If {
+            condition: carry(),
+            then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+            else_body: Vec::new(),
+        };
+        let saturating = SorobanStmt::If {
+            condition: carry(),
+            then_body: vec![ret(SorobanExpr::I64Literal(-1))],
+            else_body: Vec::new(),
+        };
+        assert!(reads_its_returned_value(&[checked, ret(add())]));
+        assert!(!reads_its_returned_value(&[saturating, ret(add())]));
+        assert!(!reads_its_returned_value(&[ret(SorobanExpr::UnknownVal)]));
+        assert!(!reads_its_returned_value(&[SorobanStmt::Expr(
+            SorobanExpr::Panic
+        )]));
+        assert!(!reads_its_returned_value(&[]));
+    }
+
+    /// The high half of a 128-bit value on its own says only the value's
+    /// sign. Any other test of it is unknown, and the one two-half test with
+    /// a whole-value meaning that is not a signed order is folded first (PR
+    /// #280 review).
+    #[test]
+    fn a_lone_high_half_says_only_the_sign() {
+        cov_mark::check!(lone_high_half_test_is_unknown);
+        let reg = empty_registry();
+        let params = vec![
+            FnParam {
+                name: "a".to_string(),
+                type_def: ScSpecTypeDef::I128,
+            },
+            FnParam {
+                name: "u".to_string(),
+                type_def: ScSpecTypeDef::U128,
+            },
+            FnParam {
+                name: "n".to_string(),
+                type_def: ScSpecTypeDef::U64,
+            },
+        ];
+        let half = |n: &str, hi: bool| StackVal::I128Limb {
+            value: Shared::new(StackVal::Param(n.to_string())),
+            hi,
+        };
+        let k = StackVal::I64;
+        let cmp = |a: StackVal, op: CmpOp, b: StackVal| {
+            StackVal::Compare(Shared::new(a), op, Shared::new(b))
+        };
+        let text = |v: &StackVal| format!("{:?}", stack_val_to_expr(v, &params, &reg, None));
+        let p = |n: &str| SorobanExpr::Param(n.to_string());
+        let zero = || Box::new(SorobanExpr::I64Literal(0));
+        // The sign tests, either way round.
+        for (test, want) in [
+            (
+                cmp(half("a", true), CmpOp::LtS, k(0)),
+                SorobanExpr::Lt(Box::new(p("a")), zero()),
+            ),
+            (
+                cmp(half("a", true), CmpOp::GeS, k(0)),
+                SorobanExpr::Ge(Box::new(p("a")), zero()),
+            ),
+            (
+                cmp(k(0), CmpOp::GtS, half("a", true)),
+                SorobanExpr::Gt(zero(), Box::new(p("a"))),
+            ),
+        ] {
+            assert_eq!(text(&test), format!("{want:?}"));
+        }
+        assert!(!is_lone_high_half_test(
+            &half("a", true),
+            Some(CmpOp::GtS),
+            &k(-1)
+        ));
+        // `hi == 0`, `hi != 0`, `hi > 0`, `eqz(hi)`: not the whole value's.
+        for test in [
+            cmp(half("a", true), CmpOp::Eq, k(0)),
+            cmp(half("a", true), CmpOp::Ne, k(0)),
+            cmp(half("a", true), CmpOp::GtS, k(0)),
+            cmp(k(5), CmpOp::LtU, half("a", true)),
+            StackVal::Eqz(Shared::new(half("a", true))),
+        ] {
+            assert_eq!(
+                text(&test),
+                format!("{:?}", SorobanExpr::UnknownVal),
+                "{test:?}"
+            );
+        }
+        // The low half, and two high halves, are left as they were.
+        assert!(!is_lone_high_half_test(
+            &half("a", false),
+            Some(CmpOp::Eq),
+            &k(0)
+        ));
+        assert!(!is_lone_high_half_test(
+            &half("a", true),
+            Some(CmpOp::Eq),
+            &half("u", true)
+        ));
+
+        // `hi == 0 ? lo >u K : hi != 0` is `x >u K`, an `i128` read as the
+        // `u128` the test reads.
+        let bound = |n: &str, op: CmpOp| {
+            fold_unsigned_wide_bound(
+                &StackVal::Eqz(Shared::new(half(n, true))),
+                &cmp(half(n, false), op, k(1000)),
+                &cmp(half(n, true), CmpOp::Ne, k(0)),
+                &params,
+            )
+        };
+        let lit = || SorobanExpr::U128Literal(1000);
+        let signed = SorobanExpr::Gt(
+            Box::new(SorobanExpr::CastAs {
+                value: Box::new(p("a")),
+                target_type: "u128".to_string(),
+            }),
+            Box::new(lit()),
+        );
+        assert_eq!(
+            text(&bound("a", CmpOp::GtU).unwrap()),
+            format!("{signed:?}")
+        );
+        let unsigned = SorobanExpr::Ge(Box::new(p("u")), Box::new(lit()));
+        assert_eq!(
+            text(&bound("u", CmpOp::GeU).unwrap()),
+            format!("{unsigned:?}")
+        );
+        // Not a lower bound, not a signed low compare, not another type,
+        // and not the halves of two values.
+        assert!(bound("a", CmpOp::LtU).is_none());
+        assert!(bound("a", CmpOp::GtS).is_none());
+        assert!(bound("n", CmpOp::GtU).is_none());
+        assert!(
+            fold_unsigned_wide_bound(
+                &StackVal::Eqz(Shared::new(half("a", true))),
+                &cmp(half("u", false), CmpOp::GtU, k(1000)),
+                &cmp(half("a", true), CmpOp::Ne, k(0)),
+                &params,
+            )
+            .is_none()
+        );
+    }
+
+    /// The type check of a parameter decoded in place is told from a check
+    /// of the contract's own by its instructions, not by the constant: it
+    /// compares the low byte of the parameter's own `Val` (PR #280 review:
+    /// `if v.len() != 5 { panic!() }` read as the tag test of a `u32`, then
+    /// `if p.get_unchecked(0) != 5 { panic!() }`, a byte masked the same way
+    /// after a shift).
+    #[test]
+    fn a_tag_test_is_the_low_byte_of_a_parameter() {
+        use crate::pattern::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
+        let i = SB::Instruction;
+        // Locals 0 and 1 are the function's parameters: an `Address` and an
+        // `i128`, or what `types` says.
+        let found_for = |seq: &[SB], types: [ScSpecTypeDef; 2]| {
+            let params: Vec<FnParam> = types
+                .into_iter()
+                .enumerate()
+                .map(|(i, type_def)| FnParam {
+                    name: format!("p{i}"),
+                    type_def,
+                })
+                .collect();
+            let mut out = std::collections::HashSet::new();
+            let mut locals = (0..2).map(|p| (p, TagLocal::Val(p))).collect();
+            tag_test_branches(seq, &mut locals, &params, &mut out);
+            out.len()
+        };
+        let found = |seq: &[SB]| found_for(seq, [ScSpecTypeDef::Address, ScSpecTypeDef::I128]);
+        let if_ = |then_body: Vec<SB>| SB::IfElse {
+            block_type: BlockType::Empty,
+            then_body,
+            else_body: vec![],
+        };
+        // `tag = local as u32 & 255`, kept in local 4.
+        let mask_of = |local: u32| {
+            vec![
+                i(WI::LocalGet(local)),
+                i(WI::I32WrapI64),
+                i(WI::I32Const(255)),
+                i(WI::I32And),
+                i(WI::LocalTee(4)),
+            ]
+        };
+        let mask = || mask_of(1);
+        let test = |local: u32, k: i32| {
+            vec![
+                i(WI::LocalGet(local)),
+                i(WI::I32Const(k)),
+                i(WI::I32Ne),
+                i(WI::BrIf(2)),
+            ]
+        };
+
+        // The in-place decode of an `i128`: `tag != 69`, then `tag != 11`
+        // inside the arm, read back from the local.
+        let mut decode = mask();
+        decode.extend([i(WI::I32Const(69)), i(WI::I32Ne), if_(test(4, 11))]);
+        assert_eq!(found(&decode), 1);
+        // The same instructions on a parameter of another type: a tag its
+        // type does not fix. On one declared `Val` no tag is fixed, and the
+        // test is the contract's own (`u32::try_from_val(&e, &x).is_err()`).
+        assert_eq!(
+            found_for(&decode, [ScSpecTypeDef::Address, ScSpecTypeDef::U64]),
+            0
+        );
+        assert_eq!(
+            found_for(&decode, [ScSpecTypeDef::Address, ScSpecTypeDef::Val]),
+            0
+        );
+        let mut val_as_u32 = mask();
+        val_as_u32.extend([i(WI::I32Const(4)), i(WI::I32Ne), i(WI::BrIf(1))]);
+        assert_eq!(
+            found_for(&val_as_u32, [ScSpecTypeDef::Address, ScSpecTypeDef::Val]),
+            0
+        );
+        assert_eq!(
+            found_for(&val_as_u32, [ScSpecTypeDef::Address, ScSpecTypeDef::U32]),
+            1
+        );
+        // The mask tested where it is made, kept in a local or not.
+        let mut at_once = mask();
+        at_once.extend([i(WI::I32Const(69)), i(WI::I32Eq), i(WI::BrIf(1))]);
+        assert_eq!(found(&at_once), 1);
+        let wide = [
+            i(WI::LocalGet(0)),
+            i(WI::I64Const(255)),
+            i(WI::I64And),
+            i(WI::I64Const(77)),
+            i(WI::I64Ne),
+            i(WI::BrIf(0)),
+        ];
+        assert_eq!(found(&wide), 1);
+        // A copy of the parameter is the same `Val`.
+        let mut copied = vec![i(WI::LocalGet(1)), i(WI::LocalSet(6))];
+        copied.extend(mask_of(6));
+        copied.extend([i(WI::Drop)]);
+        copied.extend(test(4, 11));
+        assert_eq!(found(&copied), 1);
+
+        // A length against 5: the high half of the host's answer.
+        let len = [
+            i(WI::LocalGet(0)),
+            i(WI::Call(4)),
+            i(WI::I64Const(32)),
+            i(WI::I64ShrU),
+            i(WI::I32WrapI64),
+            i(WI::I32Const(5)),
+            i(WI::I32Ne),
+            i(WI::BrIf(1)),
+        ];
+        assert_eq!(found(&len), 0);
+        // A byte of it: the same mask, on a shifted value, tested at once
+        // or from a local (`p.get_unchecked(0) != 5`, `v.len() as u8`).
+        let byte = || {
+            vec![
+                i(WI::LocalGet(0)),
+                i(WI::Call(4)),
+                i(WI::I64Const(32)),
+                i(WI::I64ShrU),
+                i(WI::I32WrapI64),
+                i(WI::I32Const(255)),
+                i(WI::I32And),
+            ]
+        };
+        let mut byte_at_once = byte();
+        byte_at_once.extend([i(WI::I32Const(5)), i(WI::I32Ne), i(WI::BrIf(1))]);
+        assert_eq!(found(&byte_at_once), 0);
+        let mut byte_kept = byte();
+        byte_kept.push(i(WI::LocalSet(4)));
+        byte_kept.extend(test(4, 5));
+        assert_eq!(found(&byte_kept), 0);
+        // The low byte of a host's answer, or of a local that is not a
+        // parameter: not known to be a `Val`.
+        let call_tag = [
+            i(WI::LocalGet(0)),
+            i(WI::Call(4)),
+            i(WI::I64Const(255)),
+            i(WI::I64And),
+            i(WI::I64Const(77)),
+            i(WI::I64Ne),
+            i(WI::BrIf(0)),
+        ];
+        assert_eq!(found(&call_tag), 0);
+        let mut other_local = mask_of(7);
+        other_local.extend([i(WI::Drop)]);
+        other_local.extend(test(4, 11));
+        assert_eq!(found(&other_local), 0);
+        // A parameter's local given another value first (`n >> 8`, the
+        // decoded number, then `as u8`).
+        let mut decoded = vec![
+            i(WI::LocalGet(1)),
+            i(WI::I64Const(8)),
+            i(WI::I64ShrU),
+            i(WI::LocalSet(1)),
+        ];
+        decoded.extend(mask());
+        decoded.extend([i(WI::Drop)]);
+        decoded.extend(test(4, 6));
+        assert_eq!(found(&decoded), 0);
+        // A mask to another width is not a tag.
+        let mut other_mask = mask();
+        other_mask[2] = i(WI::I32Const(65535));
+        other_mask.extend([i(WI::Drop)]);
+        other_mask.extend(test(4, 11));
+        assert_eq!(found(&other_mask), 0);
+
+        // The tag's local is reused for another value after the mask.
+        let mut reused = mask();
+        reused.extend([i(WI::Drop), i(WI::LocalGet(0)), i(WI::LocalSet(4))]);
+        reused.extend(test(4, 11));
+        assert_eq!(found(&reused), 0);
+        // The mask is made on one arm only.
+        let mut one_arm = vec![if_(mask())];
+        one_arm.extend(test(4, 11));
+        assert_eq!(found(&one_arm), 0);
+        // A block may be left before its mask is made.
+        let mut after_block = vec![SB::Block {
+            block_type: BlockType::Empty,
+            body: mask(),
+        }];
+        after_block.extend(test(4, 11));
+        assert_eq!(found(&after_block), 0);
+        // A loop that assigns the tag's local: its start is reached again
+        // after that.
+        let mut body = test(4, 11);
+        body.extend([i(WI::LocalGet(0)), i(WI::LocalSet(4))]);
+        let mut looped = mask();
+        looped.extend([
+            i(WI::Drop),
+            SB::Loop {
+                block_type: BlockType::Empty,
+                body,
+            },
+        ]);
+        assert_eq!(found(&looped), 0);
+    }
+
+    /// A `return` inside an `if` arm, at any depth, and not one on the
+    /// function's own line.
+    #[test]
+    fn a_return_inside_an_arm_is_found() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
+        let ret = || SB::Instruction(WI::Return);
+        let block = |body: Vec<SB>| SB::Block {
+            block_type: BlockType::Empty,
+            body,
+        };
+        let if_ = |then_body: Vec<SB>| SB::IfElse {
+            block_type: BlockType::Empty,
+            then_body,
+            else_body: Vec::new(),
+        };
+        assert!(!returns_from_an_arm(&[block(vec![ret()]), ret()], false));
+        assert!(returns_from_an_arm(&[if_(vec![ret()])], false));
+        assert!(returns_from_an_arm(
+            &[block(vec![if_(vec![block(vec![ret()])])])],
+            false
+        ));
+        assert!(!returns_from_an_arm(
+            &[if_(vec![SB::Instruction(WI::Nop)]), ret()],
+            false
+        ));
+        assert!(holds_a_trap(&[block(vec![if_(vec![SB::Instruction(
+            WI::Unreachable
+        )])])]));
+        assert!(!holds_a_trap(&[block(vec![ret()])]));
+    }
+
+    /// Only a test of a parameter's own type tag, or an `or` of such tests,
+    /// is kept through `i32.or`.
+    #[test]
+    fn only_parameter_tag_tests_are_joined() {
+        let tag_of = |v: StackVal| {
+            StackVal::BinOp(
+                Shared::new(v),
+                BinOper::And,
+                Shared::new(StackVal::I64(255)),
+            )
+        };
+        let test = |v: StackVal, op: CmpOp, k: i64| {
+            StackVal::Compare(Shared::new(v), op, Shared::new(StackVal::I64(k)))
+        };
+        let p = |n: &str| StackVal::Param(n.to_string());
+        let a = test(tag_of(p("a")), CmpOp::Ne, 4);
+        let b = test(tag_of(p("b")), CmpOp::Eq, 77);
+        assert!(is_param_tag_test(&a) && is_param_tag_test(&b));
+        let both = StackVal::BinOp(Shared::new(a.clone()), BinOper::Or, Shared::new(b));
+        assert!(is_param_tag_test(&both));
+        // A compare of the parameter itself, of another value's tag, with an
+        // order, or with a constant no tag can hold.
+        for other in [
+            test(p("a"), CmpOp::Ne, 4),
+            test(tag_of(StackVal::Unknown), CmpOp::Ne, 4),
+            test(tag_of(p("a")), CmpOp::LtU, 4),
+            test(tag_of(p("a")), CmpOp::Ne, 256),
+            StackVal::BinOp(
+                Shared::new(a.clone()),
+                BinOper::Or,
+                Shared::new(test(p("a"), CmpOp::Ne, 4)),
+            ),
+        ] {
+            assert!(!is_param_tag_test(&other), "{other:?}");
+        }
+    }
+
+    /// A returned sum of two parameters reads in declared order; nothing
+    /// else is reordered.
+    #[test]
+    fn a_param_sum_reads_in_declared_order() {
+        let params: Vec<FnParam> = ["a", "b"]
+            .iter()
+            .map(|n| FnParam {
+                name: n.to_string(),
+                type_def: ScSpecTypeDef::U64,
+            })
+            .collect();
+        let p = |n: &str| SorobanExpr::Param(n.to_string());
+        let conv = |e: SorobanExpr| SorobanExpr::ValConvert {
+            value: Box::new(e),
+            target_type: "u64".to_string(),
+        };
+        let add = |x: SorobanExpr, y: SorobanExpr| SorobanExpr::Add(Box::new(x), Box::new(y));
+        let same = |x: SorobanExpr, y: SorobanExpr| {
+            format!("{:?}", param_sum_in_declared_order(x, &params)) == format!("{y:?}")
+        };
+        assert!(same(add(p("b"), p("a")), add(p("a"), p("b"))));
+        assert!(same(add(p("a"), p("b")), add(p("a"), p("b"))));
+        assert!(same(
+            conv(add(conv(p("b")), conv(p("a")))),
+            conv(add(conv(p("a")), conv(p("b"))))
+        ));
+        // A subtraction, and a sum with anything but two parameters.
+        let sub = SorobanExpr::Sub(Box::new(p("b")), Box::new(p("a")));
+        assert!(same(sub.clone(), sub));
+        let lit = add(SorobanExpr::U64Literal(1), p("a"));
+        assert!(same(lit.clone(), lit));
+    }
 
     /// A block body ending in `br 0` reaches the block's own end; one ending
     /// in a `br` past it, a `return` or an `unreachable` does not (PR #199

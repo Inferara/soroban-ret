@@ -113,6 +113,10 @@ fn test_decompile_zero() {
 
 #[test]
 fn test_decompile_add_u64() {
+    // `add` is lifted, not guessed: the sum the bytecode computes (`b + a`),
+    // written in the order the parameters are declared.
+    cov_mark::check!(two_param_arithmetic_not_guessed);
+    cov_mark::check!(param_sum_written_in_declared_order);
     let wasm = include_bytes!("../../../tests/fixtures/test_add_u64.wasm");
     let source = decompile(wasm).expect("decompilation failed");
     // Top-level order: prelude (no_std), contract attr, impl block, then add fn signature.
@@ -5722,6 +5726,407 @@ fn sdk30_builds_decompile_like_their_sdk26_builds() {
             "{name}: guard lost\n{source}"
         );
     }
+}
+
+/// The same contracts built with soroban-sdk 30.1.0 by stellar-cli 30.1.0
+/// (`scripts/build-fixtures-sdk.sh 30.1.0`), which runs `wasm-opt` on a build
+/// by default (issue #240). The optimized code checks several parameters'
+/// type tags in one `i32.or`, decodes an `i128` argument in place (the small
+/// form leaves a value block by a `br`), guards with an `if` whose passing
+/// arm has two exits, and encodes an `i128` across two exits of one block.
+/// Each build decompiles to the same source as its 30.0.0 build: before, the
+/// guards sat under `if todo!()`, `deposit` lost its check and stored a hole,
+/// and `smaller` returned `a + b`.
+#[test]
+fn sdk30_1_builds_decompile_like_their_sdk30_builds() {
+    let pairs: &[(&str, &[u8], &[u8])] = &[
+        (
+            "guard_multi",
+            include_bytes!("../../../tests/fixtures/sdk30/test_guard_multi.wasm"),
+            include_bytes!("../../../tests/fixtures/sdk30_1/test_guard_multi.wasm"),
+        ),
+        (
+            "guard_panic",
+            include_bytes!("../../../tests/fixtures/sdk30/test_guard_panic.wasm"),
+            include_bytes!("../../../tests/fixtures/sdk30_1/test_guard_panic.wasm"),
+        ),
+        (
+            "has_guard",
+            include_bytes!("../../../tests/fixtures/sdk30/test_has_guard.wasm"),
+            include_bytes!("../../../tests/fixtures/sdk30_1/test_has_guard.wasm"),
+        ),
+        (
+            "select_folds",
+            include_bytes!("../../../tests/fixtures/sdk30/test_select_folds.wasm"),
+            include_bytes!("../../../tests/fixtures/sdk30_1/test_select_folds.wasm"),
+        ),
+        (
+            "sub_u64",
+            include_bytes!("../../../tests/fixtures/sdk30/test_sub_u64.wasm"),
+            include_bytes!("../../../tests/fixtures/sdk30_1/test_sub_u64.wasm"),
+        ),
+    ];
+    cov_mark::check!(i32_or_of_two_tests_kept);
+    cov_mark::check!(small_i128_param_half);
+    cov_mark::check!(value_block_exits_name_one_value);
+    for (name, sdk30, sdk30_1) in pairs {
+        let old = decompile(sdk30).expect("sdk 30.0.0 build decompiles");
+        let new = decompile(sdk30_1).expect("sdk 30.1.0 build decompiles");
+        assert_eq!(old, new, "{name}: the 30.1.0 build decompiles differently");
+        assert!(!new.contains("todo!("), "{name}: a hole\n{new}");
+    }
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_select_folds.wasm"
+    ))
+    .unwrap();
+    let flat = squashed(&src);
+    assert!(
+        flat.contains(
+            "pub fn deposit(env: Env, amount: i128) { \
+             if amount <= 0 { panic_with_error!(&env, Error::NotPositive); } \
+             env.storage() .instance() .set(&symbol_short!(\"amount\"), &amount); }"
+        ),
+        "deposit checks the amount, then stores it:\n{src}"
+    );
+    assert!(
+        flat.contains("pub fn smaller(a: i128, b: i128) -> i128 { if b < a { b } else { a } }"),
+        "smaller picks one of its arguments:\n{src}"
+    );
+}
+
+/// The body of `name` in decompiled `src`, on one line.
+fn fn_body_squashed(src: &str, name: &str) -> String {
+    let flat = squashed(src);
+    let at = flat
+        .find(&format!("pub fn {name}("))
+        .unwrap_or_else(|| panic!("no `{name}` in:\n{src}"));
+    let rest = &flat[at..];
+    let open = rest.find('{').expect("a body");
+    match rest[open..].find(" pub fn ") {
+        Some(e) => rest[open..open + e].trim().to_string(),
+        // The last function: what follows it closes the `impl`.
+        None => rest[open..]
+            .trim()
+            .strip_suffix('}')
+            .expect("the impl's end")
+            .trim()
+            .to_string(),
+    }
+}
+
+/// Small arithmetic functions in optimized soroban-sdk 30.1.0 builds
+/// (issue #240, PR #280 review). A two-parameter function with no host call
+/// used to come out as `a + b` unread; with that guess gone, what the walk
+/// cannot answer for is a hole, never one of the parameters:
+///
+/// - no value at the function's exit (the empty body used to be taken for
+///   `a`, the first parameter);
+/// - a `return` inside an `if` arm, whose value is not the one the walk
+///   ends with (`add_checked` came out `b`);
+/// - a check of the contract's own the walk passed over (`b < 5`);
+/// - a carry test that picks a value (`saturating_add`, which read
+///   `if a + b < a { -1 } else { a + b }`: a `u64` of `-1`, and a `+` that
+///   traps where the original went on).
+///
+/// What is read is right: a guard before a stored `u128`, and an `i128`
+/// checked and handed back.
+#[test]
+fn sdk30_1_arithmetic_is_read_or_left_a_hole() {
+    cov_mark::check!(unread_two_param_arithmetic_is_a_hole);
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_arith_shapes.wasm"
+    ))
+    .unwrap();
+    for name in [
+        "add_u64",
+        "add_i64",
+        "add_i128",
+        "div_u64",
+        "add_checked",
+        "add_widened",
+        "sat_add",
+        "sat_sub",
+    ] {
+        assert_eq!(
+            fn_body_squashed(&src, name),
+            "{ todo!(\"unknown value\") }",
+            "{name} is a hole:\n{src}"
+        );
+    }
+    assert_eq!(
+        fn_body_squashed(&src, "store_larger"),
+        "{ if a <= b { panic_with_error!(&env, Error::NotLarger); } \
+         env.storage().instance().set(&symbol_short!(\"k\"), &a); }",
+        "{src}"
+    );
+    assert_eq!(
+        fn_body_squashed(&src, "positive"),
+        "{ a.require_auth(); if x > 0 { return x; } \
+         panic_with_error!(&env, Error::NotPositive) }",
+        "{src}"
+    );
+    // The guard is read, and the function does not end in a trap.
+    let sum = fn_body_squashed(&src, "sum_authed");
+    assert!(
+        sum.contains("if c > d { panic_with_error!(&env, Error::TooBig); }")
+            && sum.ends_with("let var_6 = d + c; var_6 }"),
+        "{src}"
+    );
+}
+
+/// Three of those functions under the release profile of a `stellar contract
+/// init` project, where the optimizer lays them out another way (PR #280
+/// review):
+///
+/// - `add_u64`: the sum's small and object forms are the two arms of one
+///   value `if`. They are one value, the sum, and it is read.
+/// - `store_larger`: the guard's passing arm leaves the value block with the
+///   small form, the object built after it. The guard is read, and the store
+///   is not shown without it.
+/// - `sum_authed`: the body behind the joined type checks ends in a `return`
+///   the walk has no statement for, its failures in shared blocks after the
+///   `if`. Folding the checks away would leave those blocks as the end of
+///   every call, so the test stays unknown and the output says so.
+#[test]
+fn sdk30_1_small_contract_layouts_keep_their_guards() {
+    cov_mark::check!(two_exit_encode_arm_small_form_carried_out);
+    cov_mark::check!(joined_tag_checks_with_a_lost_exit_stay_unknown);
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_encode_shapes.wasm"
+    ))
+    .unwrap();
+    assert_eq!(fn_body_squashed(&src, "add_u64"), "{ a + b }", "{src}");
+    assert_eq!(
+        fn_body_squashed(&src, "store_larger"),
+        "{ if a <= b { panic_with_error!(&env, Error::NotLarger); } \
+         env.storage().instance().set(&symbol_short!(\"k\"), &a); }",
+        "{src}"
+    );
+    let sum = fn_body_squashed(&src, "sum_authed");
+    assert!(
+        sum.starts_with("{ if todo!(\"unknown value\") { a.require_auth(); b.require_auth();"),
+        "the body stays under an unknown test:\n{src}"
+    );
+    assert!(
+        !sum.ends_with("panic_with_error!(&env, Error::TooBig) }"),
+        "the function does not end in the guard's failure:\n{src}"
+    );
+}
+
+/// One function alone in its contract, an `i128` checked and then stored,
+/// in two optimized soroban-sdk 30.1.0 builds (PR #280 review, round 2).
+/// The check is a `br_if` to a block at the end of the function, which the
+/// walk reads past unless a rule turns it into a guard:
+///
+/// - `guard_store`: the block calls the host's `fail_with_error` itself, no
+///   wrapper left around the import. It is the guard's contract error, and
+///   the guard is read.
+/// - `panic_store`: a plain `panic!()`, a bare trap. The check is lost, so
+///   the amount the encode after it would name is not answered for: the
+///   store shows a hole, where it read as a clean `set(&who, &amount)` with
+///   no check in front of it.
+#[test]
+fn sdk30_1_lone_checked_store_keeps_its_check_or_a_hole() {
+    cov_mark::check!(fail_with_error_tail_calls_the_import);
+    cov_mark::check!(branch_to_a_trap_passed_over);
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_guard_store.wasm"
+    ))
+    .unwrap();
+    let body = fn_body_squashed(&src, "store_positive");
+    assert!(
+        body.starts_with(
+            "{ who.require_auth(); if amount <= 0 { \
+             panic_with_error!(&env, Error::NotPositive); } env.storage()"
+        ),
+        "the check is read:\n{src}"
+    );
+    assert!(
+        !body.ends_with("panic_with_error!(&env, Error::NotPositive); }"),
+        "and is not the end of every call:\n{src}"
+    );
+
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_panic_store.wasm"
+    ))
+    .unwrap();
+    let body = fn_body_squashed(&src, "store_positive");
+    assert!(
+        !body.contains("&amount"),
+        "the stored amount is not shown as read:\n{src}"
+    );
+    assert!(body.contains("todo!(\"unknown value\")"), "{src}");
+}
+
+/// An `i128` held between two bounds (PR #280 review, round 3). Once
+/// `amount > 0` is known the optimizer tests the upper bound on the two
+/// halves as `hi == 0 ? lo > 1000 : hi != 0`. Each half written as the whole
+/// value read `if amount == 0 { amount > 1000 } else { amount != 0 }`, true
+/// for every positive amount. It is the unsigned compare of the whole value,
+/// and is written as one.
+#[test]
+fn sdk30_1_upper_bound_after_a_lower_one_is_the_unsigned_compare() {
+    cov_mark::check!(select_unsigned_wide_bound_folded);
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_bounded_store.wasm"
+    ))
+    .unwrap();
+    assert_eq!(
+        fn_body_squashed(&src, "store_bounded"),
+        "{ who.require_auth(); \
+         if amount <= 0 { panic_with_error!(&env, Error::NotPositive); } \
+         if amount as u128 > 1000 { panic_with_error!(&env, Error::TooBig); } \
+         env.storage().persistent().set(&who, &amount); }",
+        "{src}"
+    );
+}
+
+/// A stored flag that refuses the call with a plain `panic!()`, tested by a
+/// `br_table` on its tag whose `true` target is a bare trap (PR #280 review,
+/// round 3). The walk goes on as if that case could not happen, so the
+/// check is lost; the amount stored after it is then not shown as read.
+#[test]
+fn sdk30_1_store_behind_a_lost_flag_check_is_a_hole() {
+    cov_mark::check!(table_branch_passed_over);
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_frozen_store.wasm"
+    ))
+    .unwrap();
+    let body = fn_body_squashed(&src, "store_unfrozen");
+    assert!(
+        !body.contains("&amount"),
+        "the stored amount is not shown as read:\n{src}"
+    );
+    assert!(body.contains("todo!(\"unknown value\")"), "{src}");
+}
+
+/// A list of the wrong length refuses the call with a plain `panic!()`
+/// (PR #280 review, round 4). The length comes from a helper the walk does
+/// not read, so the check is an unread value against 5, which is also the
+/// number of a type tag. Told by the number, the branch was taken for the
+/// type check of a value decoded in place and not counted as lost, and the
+/// amount stored after it read `&amount`.
+#[test]
+fn sdk30_1_store_behind_a_lost_length_check_is_a_hole() {
+    cov_mark::check!(branch_to_a_trap_passed_over);
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_len_store.wasm"
+    ))
+    .unwrap();
+    let body = fn_body_squashed(&src, "store_for_five");
+    assert!(
+        !body.contains("&amount"),
+        "the stored amount is not shown as read:\n{src}"
+    );
+    assert!(body.contains("todo!(\"unknown value\")"), "{src}");
+}
+
+/// A payload with the wrong version byte refuses the call with a plain
+/// `panic!()` (PR #280 review, round 5). The byte is the host's `u32`
+/// shifted down and masked with 255, the mask of a type check, and 5 is the
+/// number of a type tag. What a type check masks is a parameter's own
+/// value, not a shifted one, so this is a lost check and the amount stored
+/// after it is not shown as read.
+#[test]
+fn sdk30_1_store_behind_a_lost_byte_check_is_a_hole() {
+    cov_mark::check!(branch_to_a_trap_passed_over);
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_byte_store.wasm"
+    ))
+    .unwrap();
+    let body = fn_body_squashed(&src, "store_versioned");
+    assert!(
+        !body.contains("&amount"),
+        "the stored amount is not shown as read:\n{src}"
+    );
+    assert!(body.contains("todo!(\"unknown value\")"), "{src}");
+}
+
+/// A parameter declared `Val` that is not a `u32` refuses the call with a
+/// plain `panic!()` (PR #280 review, round 6). The check is a test of the
+/// parameter's tag, the shape of a typed parameter's type check, but
+/// nothing in the output makes it: any value is a `Val`. It is the
+/// contract's own check, lost, and the amount stored after it is not shown
+/// as read.
+#[test]
+fn sdk30_1_store_behind_a_lost_check_of_a_val_parameter_is_a_hole() {
+    cov_mark::check!(branch_to_a_trap_passed_over);
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_val_store.wasm"
+    ))
+    .unwrap();
+    let body = fn_body_squashed(&src, "store_tagged");
+    assert!(
+        !body.contains("&amount"),
+        "the stored amount is not shown as read:\n{src}"
+    );
+    assert!(body.contains("todo!(\"unknown value\")"), "{src}");
+}
+
+/// Two parameters declared `Val`, refused with a plain `panic!()` unless
+/// the first is a `u32` and the second an `Address` (PR #280 review, round
+/// 7). Optimized outside the CLI, the tag tests head a block whose end is a
+/// trap, and the handler of that shape reads a parameter's tag test as one
+/// that always passes: it spliced the store with no `if`, and the check was
+/// not counted as lost. Nothing in the output makes it, so the amount
+/// stored after it is not shown as read.
+#[test]
+fn sdk30_1_store_behind_a_lost_check_of_two_val_parameters_is_a_hole() {
+    cov_mark::check!(always_passing_block_guard_checked_for_a_lost_check);
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_two_val_store.wasm"
+    ))
+    .unwrap();
+    let body = fn_body_squashed(&src, "store_checked");
+    assert!(
+        !body.contains("&amount"),
+        "the stored amount is not shown as read:\n{src}"
+    );
+    assert!(
+        body.contains("&symbol_short!(\"k\"), todo!(\"unknown value\")"),
+        "the key keeps its place:\n{src}"
+    );
+}
+
+/// A plain `panic!()` when a `MuxedAddress` parameter carries an id, then
+/// a store, optimized outside the CLI (PR #280 review, round 7). The check
+/// is a `br_table` the walk reads as one line, so it is lost and the decode
+/// of the amount refused. The two exits of the amount's encode then name no
+/// one value (its object form, and a small form built on the unknown), and
+/// both stayed on the stack: the store read the key one place along. One
+/// unknown is left for the block, and the key keeps its place.
+#[test]
+fn sdk30_1_store_after_a_refused_join_keeps_its_key() {
+    cov_mark::check!(value_block_exits_with_an_unknown_leave_one_unknown);
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_muxed_store.wasm"
+    ))
+    .unwrap();
+    let body = fn_body_squashed(&src, "store_plain");
+    assert!(
+        !body.contains("&amount"),
+        "the stored amount is not shown as read:\n{src}"
+    );
+    assert!(
+        body.contains("&symbol_short!(\"k\"), todo!(\"unknown value\")"),
+        "the key keeps its place:\n{src}"
+    );
+}
+
+/// The type check of an `i128` parameter decoded in place is still not a
+/// lost check: it compares the low byte of the parameter's own value, and
+/// the typed parameter makes it. The store behind it stays read.
+#[test]
+fn sdk30_1_tag_test_of_an_in_place_decode_is_not_a_lost_check() {
+    cov_mark::check!(tag_test_of_an_in_place_decode_not_counted);
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_bounded_store.wasm"
+    ))
+    .unwrap();
+    assert!(
+        fn_body_squashed(&src, "store_bounded").ends_with("set(&who, &amount); }"),
+        "{src}"
+    );
 }
 
 /// SDK 30 names a contract's own error enum in the spec where SDK 26 wrote the
