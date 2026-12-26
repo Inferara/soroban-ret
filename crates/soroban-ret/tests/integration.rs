@@ -7829,3 +7829,48 @@ fn a_new_pair_is_announced_with_the_new_count() {
     assert!(after.contains(read), "{after}");
     assert!(!after.contains("new_pairs_length:total_pairs,"), "{after}");
 }
+
+/// A constant given to `obj_from_u64` or `obj_from_i64` is the number itself,
+/// not a `Val`: read as one, `4` was the `u32` zero a `Val` of 4 holds, `256`
+/// was `false`, and `3` an error value. The function stores the number and
+/// returns it (issue #66).
+#[test]
+fn a_constant_plain_integer_argument_is_the_number() {
+    // `f() -> u64` or `f() -> i64`: the spec, XDR, ends in the type's code.
+    let source = |import: &str, ty: &str, n: i64| {
+        let wat = format!(
+            r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\00\00\00\00\01\00\00\00\{ty}")
+      (import "i" "{import}" (func $encode (param i64) (result i64)))
+      (import "l" "_" (func $put (param i64 i64 i64) (result i64)))
+      (memory 1)
+      (func (export "f") (result i64)
+        i64.const 12302
+        i64.const {n}
+        call $encode
+        i64.const 1
+        call $put
+        drop
+        i64.const {n}
+        call $encode))"#
+        );
+        let wasm = wat::parse_str(&wat).expect("wat assembles");
+        squashed(&decompile(&wasm).expect("decompile"))
+    };
+    // Every small tag a `Val` has, and numbers past one byte.
+    for n in [0, 1, 2, 3, 4, 5, 6, 7, 10, 14, 77, 256, 1000, 1 << 56] {
+        cov_mark::check!(plain_integer_argument_is_no_val);
+        let flat = source("_", "06", n);
+        assert!(flat.contains("-> u64"), "{flat}");
+        // With or without the type a stored literal is given.
+        let stored = [format!("&{n})"), format!("&{n}u64)")];
+        assert!(stored.iter().any(|s| flat.contains(s)), "{n}: {flat}");
+        assert!(flat.contains(&format!("; {n} }}")), "{n}: {flat}");
+    }
+    for n in [0, 4, 6, 256, -1, -252] {
+        let flat = source("1", "07", n);
+        assert!(flat.contains("-> i64"), "{flat}");
+        assert!(flat.contains(&format!("&{n})")), "{n}: {flat}");
+        assert!(flat.contains(&format!("; {n} }}")), "{n}: {flat}");
+    }
+}

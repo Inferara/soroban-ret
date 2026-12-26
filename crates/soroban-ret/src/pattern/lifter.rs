@@ -8515,15 +8515,36 @@ impl<'a> LiftContext<'a> {
                     // Try existing SorobanExpr-based path first (preserves TupleConstruct
                     // behavior for contracts that already work), then fall back to raw
                     // StackVal path which can decode Val-encoded BinOp args.
+                    // The integer a host function takes as a plain number is
+                    // not a `Val`: a constant there is that number, whatever
+                    // tag its low byte would be (issue #66: `obj_from_u64(4)`
+                    // was `0`, the `u32` a `Val` of 4 holds).
+                    let plain_number = match (host_fn.module == HostModule::Int)
+                        .then_some(host_fn.name.as_str())
+                    {
+                        Some(
+                            "obj_from_u64" | "timepoint_obj_from_u64" | "duration_obj_from_u64",
+                        ) => Some(false),
+                        Some("obj_from_i64") => Some(true),
+                        _ => None,
+                    };
                     let args: Vec<SorobanExpr> = raw_args
                         .iter()
-                        .map(|sv| {
-                            stack_val_to_expr(
+                        .map(|sv| match (sv, plain_number) {
+                            (StackVal::I64(n), Some(signed)) => {
+                                cov_mark::hit!(plain_integer_argument_is_no_val);
+                                if signed {
+                                    SorobanExpr::I64Literal(*n)
+                                } else {
+                                    SorobanExpr::U64Literal(*n as u64)
+                                }
+                            }
+                            _ => stack_val_to_expr(
                                 sv,
                                 self.params,
                                 self.registry,
                                 Some(&self.frame_slots.borrow()),
-                            )
+                            ),
                         })
                         .collect();
                     let (expr, is_struct_construct) = if let Some(e) =
