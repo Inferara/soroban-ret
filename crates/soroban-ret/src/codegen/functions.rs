@@ -628,6 +628,7 @@ fn generate_expr_base(expr: &SorobanExpr) -> TokenStream {
             function,
             args,
             return_type,
+            site: _,
         } => {
             // A `!`-rooted address/function renders bare (`&todo!()` is `&!`,
             // which does not coerce to `&Address`/`&Symbol` — E0308).
@@ -659,6 +660,7 @@ fn generate_expr_base(expr: &SorobanExpr) -> TokenStream {
             function,
             args,
             return_type,
+            site: _,
         } => {
             // Same `&!` rule as `InvokeContract` above.
             let addr = ref_arg(address);
@@ -3458,6 +3460,7 @@ mod generate_expr_tests {
             function: boxed(SorobanExpr::SymbolLiteral("add".into())),
             args: vec![SorobanExpr::Param("x".into())],
             return_type: Some("u64".into()),
+            site: crate::ir::CallSite::NONE,
         };
         let out = collapse(&s(generate_expr(&e)));
         assert!(out.contains("env . invoke_contract :: < u64 >"));
@@ -3475,6 +3478,7 @@ mod generate_expr_tests {
             function: boxed(SorobanExpr::SymbolLiteral("f".into())),
             args: vec![SorobanExpr::UnknownVal, SorobanExpr::Param("x".into())],
             return_type: None,
+            site: crate::ir::CallSite::NONE,
         };
         let out = collapse(&s(generate_expr(&e)));
         assert_eq!(
@@ -3502,6 +3506,7 @@ mod generate_expr_tests {
                 args: vec![],
             }],
             return_type: None,
+            site: crate::ir::CallSite::NONE,
         };
         let out = collapse(&s(generate_expr(&e)));
         assert_eq!(
@@ -3519,6 +3524,7 @@ mod generate_expr_tests {
             function: boxed(SorobanExpr::SymbolLiteral("f".into())),
             args: vec![],
             return_type: None,
+            site: crate::ir::CallSite::NONE,
         };
         let out = collapse(&s(generate_expr(&e)));
         assert!(out.contains("env . invoke_contract :: < soroban_sdk :: Val >"));
@@ -3570,6 +3576,7 @@ mod generate_expr_tests {
             function: boxed(SorobanExpr::SymbolLiteral("f".into())),
             args: vec![],
             return_type: Some("i32".into()),
+            site: crate::ir::CallSite::NONE,
         };
         let out = collapse(&s(generate_expr(&e)));
         // v26: two generic params; the bare call, with no fabricated mapping
@@ -4018,6 +4025,7 @@ mod generate_expr_tests {
             function: boxed(SorobanExpr::SymbolLiteral("deposit".into())),
             args: vec![],
             return_type: None,
+            site: crate::ir::CallSite::NONE,
         };
         let out = collapse(&s(generate_expr(&invoke)));
         assert!(out.contains("(todo ! (\"unknown value\") , & symbol_short ! (\"deposit\")"));
@@ -5024,6 +5032,7 @@ mod generate_stmt_tests {
                 SorobanExpr::Param("y".into()),
             ],
             return_type: Some("u64".into()),
+            site: crate::ir::CallSite::NONE,
         };
         let out = collapse(&s(generate_expr(&e)));
         // Both args go through .into_val(&env).

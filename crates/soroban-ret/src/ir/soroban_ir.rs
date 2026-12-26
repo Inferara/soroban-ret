@@ -1,3 +1,42 @@
+/// Which call instruction a contract call is: the lift numbers each one it
+/// makes, and every copy of the call's expression keeps the number, so a
+/// copy can be told from a second call with the same arguments. `0` is a
+/// call the lift did not number.
+///
+/// It is not part of the expression's value: two calls compare equal
+/// whatever their sites, and it prints as nothing, so only a pass that asks
+/// for it (`CallSite::number`) sees it.
+#[derive(Clone, Copy, Default)]
+pub struct CallSite(pub u32);
+
+impl CallSite {
+    /// The call the lift did not number.
+    pub const NONE: CallSite = CallSite(0);
+
+    /// The site's number; `None` for an unnumbered call.
+    pub fn number(self) -> Option<u32> {
+        (self.0 != 0).then_some(self.0)
+    }
+}
+
+impl PartialEq for CallSite {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for CallSite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The number only on request (`DBG_SITES`): printed forms of an
+        // expression are compared too.
+        if std::env::var_os("DBG_SITES").is_some() {
+            write!(f, "#{}", self.0)
+        } else {
+            f.write_str("_")
+        }
+    }
+}
+
 /// A Soroban-aware expression
 #[derive(Debug, Clone, PartialEq)]
 pub enum SorobanExpr {
@@ -126,6 +165,8 @@ pub enum SorobanExpr {
         /// Inferred return type for the generic parameter (e.g., "u64").
         /// When `None`, codegen emits `soroban_sdk::Val`.
         return_type: Option<String>,
+        /// The call instruction this is (see [`CallSite`]).
+        site: CallSite,
     },
     TryInvokeContract {
         address: Box<SorobanExpr>,
@@ -133,6 +174,8 @@ pub enum SorobanExpr {
         args: Vec<SorobanExpr>,
         /// Inferred return type for the generic parameter.
         return_type: Option<String>,
+        /// The call instruction this is (see [`CallSite`]).
+        site: CallSite,
     },
 
     // Type construction

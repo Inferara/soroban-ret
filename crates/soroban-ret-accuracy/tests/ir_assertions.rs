@@ -242,12 +242,14 @@ fn one_of_each_expr() -> Vec<SorobanExpr> {
             function: bx(leaf()),
             args: vec![leaf()],
             return_type: Option::Some("u64".to_string()),
+            site: soroban_ret::ir::CallSite::NONE,
         },
         TryInvokeContract {
             address: bx(leaf()),
             function: bx(leaf()),
             args: vec![leaf()],
             return_type: Option::None,
+            site: soroban_ret::ir::CallSite::NONE,
         },
         StructConstruct {
             type_name: "S".to_string(),

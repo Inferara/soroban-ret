@@ -748,6 +748,7 @@ mod tests {
             function: Box::new(SorobanExpr::SymbolLiteral("f".into())),
             args: vec![SorobanExpr::Param("x".into())],
             return_type: Some("u64".into()),
+            site: crate::ir::CallSite::NONE,
         }));
         module.functions.push(f);
         let out = collapse(&compute_imports(&module, &empty_registry()).to_string());
@@ -1022,6 +1023,7 @@ mod tests {
             function: boxed(SorobanExpr::SymbolLiteral("f".into())),
             args: vec![SorobanExpr::SymbolLiteral("arg".into())],
             return_type: Some("u64".into()),
+            site: crate::ir::CallSite::NONE,
         });
         // Both function (short symbol) and the arg (short symbol) must hit symbol_short.
         assert!(out.contains("symbol_short"), "got: {out}");

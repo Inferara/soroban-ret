@@ -72,6 +72,8 @@ use super::dispatch::{resolve_exports, resolve_exports_generic};
 struct MemoryStore {
     offset: u32,
     value: StackVal,
+    /// The frame word the store wrote, where the lift resolved its address.
+    at: Option<(u32, i32)>,
 }
 
 /// Map a WASM value type to the closest ScSpecTypeDef placeholder.
@@ -886,6 +888,14 @@ struct LiftContext<'a> {
     /// these locals because the phi-merge already captured per-arm values.
     /// Set by `try_recognize_match` after phi-merge fires, cleared by `lift_structured`.
     phi_protected_locals: Vec<u32>,
+    /// Locals this context bound under their own name (`let var_N`): where
+    /// the name was bound before this context, the new `let` is the name's
+    /// value only to the end of this context's block.
+    rebound_bindings: Vec<u32>,
+    /// Locals left unknown after an `if` of this context whose arm bound
+    /// them again: unknown after an enclosing `if` too, with no variable
+    /// merged for them.
+    lost_bindings: Vec<u32>,
     /// Locals recovered as loop-carried by the loop dataflow analysis. While
     /// lifting a loop body, `LocalSet`/`LocalTee` to one of these emits an
     /// `Assign { target: var_idx, value }` statement (the loop mutates a real
@@ -1105,6 +1115,8 @@ impl<'a> LiftContext<'a> {
             enum_match_scrutinee: None,
             enum_match_counter: Rc::new(RefCell::new(HashMap::new())),
             phi_protected_locals: Vec::new(),
+            rebound_bindings: Vec::new(),
+            lost_bindings: Vec::new(),
             loop_carried_locals: Vec::new(),
             promoted_slots: HashMap::new(),
             dynamic_slots: Rc::new(RefCell::new(HashMap::new())),
@@ -1166,6 +1178,8 @@ impl<'a> LiftContext<'a> {
             enum_match_scrutinee: self.enum_match_scrutinee.clone(),
             enum_match_counter: Rc::clone(&self.enum_match_counter),
             phi_protected_locals: Vec::new(),
+            rebound_bindings: Vec::new(),
+            lost_bindings: Vec::new(),
             loop_carried_locals: self.loop_carried_locals.clone(),
             promoted_slots: self.promoted_slots.clone(),
             dynamic_slots: Rc::clone(&self.dynamic_slots),
@@ -7196,6 +7210,7 @@ impl<'a> LiftContext<'a> {
             function,
             args,
             return_type: None,
+            site,
         } = &**call
         else {
             return None;
@@ -7217,6 +7232,7 @@ impl<'a> LiftContext<'a> {
             function: function.clone(),
             args: args.clone(),
             return_type: Some(class.target().to_string()),
+            site: *site,
         };
         *self.stmts.last_mut()? = SorobanStmt::Let {
             name: format!("var_{var_idx}"),
@@ -7469,6 +7485,7 @@ impl<'a> LiftContext<'a> {
             function,
             args,
             return_type: None,
+            site,
         } = &**call
         else {
             return None;
@@ -7489,6 +7506,7 @@ impl<'a> LiftContext<'a> {
                 function: function.clone(),
                 args: args.clone(),
                 return_type: Some("()".to_string()),
+                site: *site,
             },
         };
         let bound = StackVal::LetBinding(var_idx);
@@ -8339,6 +8357,13 @@ impl<'a> LiftContext<'a> {
                         self.stmts.push(let_stmt);
                     }
                     if let Some(local) = self.locals.get_mut(*idx as usize) {
+                        // Whatever the local held: it may have been set
+                        // to a constant, or left unknown, since its
+                        // binding from before this context. The join
+                        // checks what it held then (PR #275 review).
+                        if binding == *idx {
+                            self.rebound_bindings.push(*idx);
+                        }
                         *local = StackVal::LetBinding(binding);
                     }
                     return;
@@ -8557,6 +8582,8 @@ impl<'a> LiftContext<'a> {
                     } else {
                         (super::host_calls::lift_host_call(host_fn, args), false)
                     };
+                    let mut expr = expr;
+                    number_call_site(&mut expr);
 
                     // Push result(s) onto stack
                     for _ in 0..num_results {
@@ -8807,38 +8834,41 @@ impl<'a> LiftContext<'a> {
                             // share; the frame holds each where it was put
                             // (issue #66: aqua's `get_protocol_fees`).
                             let tuple = count.and_then(|c| {
-                                self.try_lift_tuple_construct_with_count(c).or_else(|| {
-                                    // A helper's one-element list would be
-                                    // handed back as its element.
-                                    if self.inline_depth > 0 {
-                                        return None;
-                                    }
-                                    // A slot only one path wrote is unknown
-                                    // to a load, and so here (PR #273 review).
-                                    let (id, base) =
-                                        extract_frame_slot_from_stack_val(args.first()?)?;
-                                    if (0..c as i32)
-                                        .any(|i| self.slot_join_tainted(id, base + i * 8))
-                                    {
-                                        cov_mark::hit!(one_path_slot_is_no_element);
-                                        return None;
-                                    }
-                                    let values =
-                                        self.extract_vals_from_frame_slots(args.first()?, c)?;
-                                    let whole = !values.is_empty()
-                                        && !values.iter().any(|v| {
-                                            matches!(
-                                                v,
-                                                SorobanExpr::Void
-                                                    | SorobanExpr::BoolLiteral(false)
-                                                    | SorobanExpr::UnknownVal
-                                            )
-                                        });
-                                    whole.then(|| {
-                                        cov_mark::hit!(vector_read_off_the_frame);
-                                        SorobanExpr::VecConstruct(values)
+                                let buffer =
+                                    args.first().and_then(extract_frame_slot_from_stack_val);
+                                self.try_lift_tuple_construct_with_count(c, buffer)
+                                    .or_else(|| {
+                                        // A helper's one-element list would be
+                                        // handed back as its element.
+                                        if self.inline_depth > 0 {
+                                            return None;
+                                        }
+                                        // A slot only one path wrote is unknown
+                                        // to a load, and so here (PR #273 review).
+                                        let (id, base) =
+                                            extract_frame_slot_from_stack_val(args.first()?)?;
+                                        if (0..c as i32)
+                                            .any(|i| self.slot_join_tainted(id, base + i * 8))
+                                        {
+                                            cov_mark::hit!(one_path_slot_is_no_element);
+                                            return None;
+                                        }
+                                        let values =
+                                            self.extract_vals_from_frame_slots(args.first()?, c)?;
+                                        let whole = !values.is_empty()
+                                            && !values.iter().any(|v| {
+                                                matches!(
+                                                    v,
+                                                    SorobanExpr::Void
+                                                        | SorobanExpr::BoolLiteral(false)
+                                                        | SorobanExpr::UnknownVal
+                                                )
+                                            });
+                                        whole.then(|| {
+                                            cov_mark::hit!(vector_read_off_the_frame);
+                                            SorobanExpr::VecConstruct(values)
+                                        })
                                     })
-                                })
                             });
                             if let Some(tuple_expr) = tuple {
                                 if num_results > 0 {
@@ -11179,9 +11209,16 @@ impl<'a> LiftContext<'a> {
                 let value = self.stack.pop().unwrap_or(StackVal::Unknown);
                 let addr = self.stack.pop().unwrap_or(StackVal::Unknown);
                 self.relay_invalidate_on_store(&addr, *offset);
+                let at = match &addr {
+                    StackVal::FrameSlot(id, slot) if slot.term.is_none() => {
+                        frame_slot_key(slot.base, *offset).map(|word| (*id, word))
+                    }
+                    _ => None,
+                };
                 self.memory_stores.push(MemoryStore {
                     offset: *offset,
                     value: value.clone(),
+                    at,
                 });
                 if let StackVal::FrameSlot(id, slot_off) = addr
                     && let Some(base) = frame_slot_key(slot_off.base, *offset)
@@ -13764,6 +13801,7 @@ impl<'a> LiftContext<'a> {
                             let words: Vec<MemoryStore> = (0..copy_info.limit)
                                 .step_by(copy_info.step as usize)
                                 .map(|o| MemoryStore {
+                                    at: Some((fid, copy_info.dest_base + o as i32)),
                                     offset: (copy_info.dest_base + o as i32) as u32,
                                     value: frame_slots
                                         .get(&(fid, copy_info.dest_base + o as i32))
@@ -14260,6 +14298,39 @@ impl<'a> LiftContext<'a> {
                             true,
                         );
                     }
+                    // A local an arm left unknown after an `if` of its own
+                    // that bound it again is unknown here too. The merge is
+                    // not shown it: it would declare a variable for the
+                    // hole, and a later write to the local would go to that
+                    // variable (PR #275 review).
+                    let mut lost: Vec<(usize, Option<StackVal>, Option<StackVal>)> = Vec::new();
+                    for (terminates, arm_lost, locals) in [
+                        (then_terminates, &then_ctx.lost_bindings, &then_ctx.locals),
+                        (else_terminates, &else_ctx.lost_bindings, &else_ctx.locals),
+                    ] {
+                        if terminates {
+                            continue;
+                        }
+                        for &idx in arm_lost {
+                            let i = idx as usize;
+                            if locals.get(i) == Some(&StackVal::Unknown)
+                                && i < pre_locals.len()
+                                && lost.iter().all(|(l, _, _)| *l != i)
+                            {
+                                lost.push((i, None, None));
+                            }
+                        }
+                    }
+                    for (i, then_was, else_was) in &mut lost {
+                        for (locals, was) in [
+                            (&mut then_ctx.locals, then_was),
+                            (&mut else_ctx.locals, else_was),
+                        ] {
+                            if let Some(v) = locals.get_mut(*i) {
+                                *was = Some(std::mem::replace(v, pre_locals[*i].clone()));
+                            }
+                        }
+                    }
                     if !(then_terminates && else_terminates) {
                         reconcile_branch_locals(
                             &mut self.locals,
@@ -14278,6 +14349,93 @@ impl<'a> LiftContext<'a> {
                             Some(&self.frame_slots.borrow()),
                             super::restructure::is_exact_if(block_type),
                         );
+                    }
+                    // A variable the merge declared for a local is a `let`
+                    // of this context under the local's name too: an
+                    // enclosing `if` must see that this context bound it
+                    // (PR #275 review: a constant, then a call in an `if`
+                    // of the arm).
+                    for (i, pre) in pre_locals.iter().enumerate() {
+                        let binding = StackVal::LetBinding(i as u32);
+                        if *pre != binding && self.locals.get(i) == Some(&binding) {
+                            cov_mark::hit!(merged_variable_is_a_bind_of_this_context);
+                            self.rebound_bindings.push(i as u32);
+                        }
+                    }
+                    for (i, then_was, else_was) in lost {
+                        cov_mark::hit!(local_lost_in_a_nested_if_stays_unknown);
+                        for (locals, was) in [
+                            (&mut then_ctx.locals, then_was),
+                            (&mut else_ctx.locals, else_was),
+                        ] {
+                            if let (Some(v), Some(was)) = (locals.get_mut(i), was) {
+                                *v = was;
+                            }
+                        }
+                        if let Some(v) = self.locals.get_mut(i) {
+                            *v = StackVal::Unknown;
+                        }
+                        self.lost_bindings.push(i as u32);
+                    }
+                    // A local an arm bound again under its own name: the new
+                    // `let var_N` ends with the arm, and both paths then
+                    // hold "the binding `var_N`", so the merge saw nothing
+                    // and the local read its value from before the `if` on
+                    // every path (issue #66). Which value it has is not
+                    // known after the `if`.
+                    //
+                    // Not where the other arm never falls through and the
+                    // new `let` stays in scope for what follows the `if`
+                    // (PR #275 review):
+                    // - the rest of this block is lifted into the live arm
+                    //   (below). The local keeps its binding for it, and is
+                    //   unknown once the arm ends, since what follows the
+                    //   block is written after the `if`;
+                    // - the live arm's statements are put at this level
+                    //   (below). To an enclosing `if` it is then this
+                    //   context that bound the local again.
+                    let rest_lifted_into_the_live_arm = (then_void_exit && !else_terminates)
+                        || (else_void_exit && !then_terminates);
+                    let rest_in_the_live_arms_scope = rest_lifted_into_the_live_arm
+                        || (super::restructure::is_exact_if(block_type)
+                            && then_terminates != else_terminates);
+                    let mut bound_in_the_live_arm: Vec<u32> = Vec::new();
+                    for (terminates, rebound, locals) in [
+                        (
+                            then_terminates,
+                            &then_ctx.rebound_bindings,
+                            &then_ctx.locals,
+                        ),
+                        (
+                            else_terminates,
+                            &else_ctx.rebound_bindings,
+                            &else_ctx.locals,
+                        ),
+                    ] {
+                        if terminates {
+                            continue;
+                        }
+                        for &idx in rebound {
+                            let binding = StackVal::LetBinding(idx);
+                            let i = idx as usize;
+                            if pre_locals.get(i) != Some(&binding)
+                                || locals.get(i) != Some(&binding)
+                                || self.locals.get(i) != Some(&binding)
+                            {
+                                continue;
+                            }
+                            if rest_lifted_into_the_live_arm {
+                                cov_mark::hit!(local_rebound_in_the_live_arm_keeps_its_binding);
+                                bound_in_the_live_arm.push(idx);
+                            } else if rest_in_the_live_arms_scope {
+                                cov_mark::hit!(local_rebound_in_a_spliced_arm_keeps_its_binding);
+                                self.rebound_bindings.push(idx);
+                            } else {
+                                cov_mark::hit!(local_rebound_in_an_arm_is_unknown_after_it);
+                                self.locals[i] = StackVal::Unknown;
+                                self.lost_bindings.push(idx);
+                            }
+                        }
                     }
                     // The merge skips the parameters' locals. In a helper the
                     // caller passed a constant to, or that reuses one for a
@@ -14515,6 +14673,23 @@ impl<'a> LiftContext<'a> {
                         // The block ends on the staying path.
                         self.stack = rest.stack;
                         self.locals = rest.locals;
+                        // The arm ends here, and with it the `let`s that
+                        // bound a local again in it. A plain `block` is
+                        // lifted by its parent's context, so what follows
+                        // this block is written after the `if`, where such
+                        // a local's name is the binding from before it
+                        // (PR #275 review).
+                        bound_in_the_live_arm.extend(rest.rebound_bindings);
+                        for idx in bound_in_the_live_arm {
+                            if let Some(v) = self.locals.get_mut(idx as usize)
+                                && *v == StackVal::LetBinding(idx)
+                            {
+                                cov_mark::hit!(local_rebound_in_the_live_arm_is_unknown_after_it);
+                                *v = StackVal::Unknown;
+                                self.lost_bindings.push(idx);
+                            }
+                        }
+                        self.lost_bindings.extend(rest.lost_bindings);
                         self.memory_stores = rest.memory_stores;
                         break;
                     }
@@ -16772,6 +16947,9 @@ impl<'a> LiftContext<'a> {
 
         let _pre_match_locals = self.locals.clone();
         let mut _arm_locals_data: Vec<(u32, Vec<usize>, Vec<StackVal>, bool)> = Vec::new();
+        // The call numbers of each arm that is a copy of another's body, by
+        // its discriminant.
+        let mut copied_arms: HashMap<usize, CopiedArm> = HashMap::new();
         // Discriminants that branch past the switch while a default arm exists.
         let mut escape_discriminants: Vec<usize> = Vec::new();
 
@@ -16832,6 +17010,7 @@ impl<'a> LiftContext<'a> {
             // body from values inherited from the parent context (the child starts with a
             // clone of self.stack, so inherited values are NOT the case's own return value).
             let parent_stack_len = self.stack.len();
+            let calls_before = LAST_CALL_SITE.with(|c| c.get());
             let mut case_ctx = self.child_context();
             case_ctx.lift_structured(blocks[target_idx]);
 
@@ -16922,11 +17101,21 @@ impl<'a> LiftContext<'a> {
             ));
             let case_stmts = case_ctx.stmts;
 
-            // Create pattern for each discriminant
-            for &disc in discriminants {
+            // Create pattern for each discriminant. The arms of a body
+            // several discriminants share are that many places in the
+            // output, and each makes the body's calls itself.
+            for (k, &disc) in discriminants.iter().enumerate() {
+                let body = if k == 0 {
+                    case_stmts.clone()
+                } else {
+                    let copy = CopiedArm::after(calls_before);
+                    let body = copy.stmts(&case_stmts);
+                    copied_arms.insert(disc, copy);
+                    body
+                };
                 arms.push(MatchArm {
                     pattern: make_pattern(disc),
-                    body: case_stmts.clone(),
+                    body,
                 });
             }
         }
@@ -17208,9 +17397,15 @@ impl<'a> LiftContext<'a> {
                             };
                             if matches_disc {
                                 arm.body.retain(|s| !matches!(s, SorobanStmt::Return(_)));
+                                // The value the arm leaves is the arm's own:
+                                // in a copied arm, of the copy's calls.
+                                let value = match copied_arms.get(&disc) {
+                                    Some(copy) => copy.expr(val_expr.clone()),
+                                    None => val_expr.clone(),
+                                };
                                 arm.body.push(SorobanStmt::Assign {
                                     target: format!("var_{}", phi_idx),
-                                    value: val_expr.clone(),
+                                    value,
                                 });
                             }
                         }
@@ -18430,7 +18625,7 @@ impl<'a> LiftContext<'a> {
                     };
                     if vname.as_deref() == Some(&field_names[0]) {
                         let values = self
-                            .extract_recent_stores(count)
+                            .extract_recent_stores(count, None)
                             .or_else(|| self.extract_vals_from_frame_slots(&raw_args[1], count))?;
                         return Some(SorobanExpr::EnumConstruct {
                             type_name: union_name.clone(),
@@ -18451,7 +18646,7 @@ impl<'a> LiftContext<'a> {
         // Reject all-UnknownVal results from extract_recent_stores — those are stale
         // initialization values; the real values may be in frame_slots.
         let values = self
-            .extract_recent_stores(count)
+            .extract_recent_stores(count, None)
             .filter(|v| !v.iter().all(|e| matches!(e, SorobanExpr::UnknownVal)))
             .or_else(|| self.extract_vals_from_frame_slots(&raw_args[1], count))?;
         let fields: Vec<(String, SorobanExpr)> = field_names.into_iter().zip(values).collect();
@@ -18526,7 +18721,7 @@ impl<'a> LiftContext<'a> {
         // Reject if all values are UnknownVal — this indicates stale initialization
         // values (from frame setup loops) that were replaced by the stale-init filter.
         // In this case, the real values may be in frame_slots (from a prior inlined call).
-        let values = self.extract_recent_stores(count)?;
+        let values = self.extract_recent_stores(count, None)?;
         if values.iter().all(|v| matches!(v, SorobanExpr::UnknownVal)) {
             return None;
         }
@@ -18792,18 +18987,24 @@ impl<'a> LiftContext<'a> {
             return None;
         }
         let count = extract_u32_from_expr(&args[1])?;
-        self.try_lift_tuple_construct_with_count(count)
+        self.try_lift_tuple_construct_with_count(count, None)
     }
 
     /// Lift tuple/struct construction from memory stores given a known element count.
     /// Shared by both the host-call path and the wrapper-interception path.
-    fn try_lift_tuple_construct_with_count(&mut self, count: u32) -> Option<SorobanExpr> {
+    /// `buffer` is the frame word the elements start at, where the caller
+    /// has the pointer.
+    fn try_lift_tuple_construct_with_count(
+        &mut self,
+        count: u32,
+        buffer: Option<(u32, i32)>,
+    ) -> Option<SorobanExpr> {
         if count == 0 {
             return None;
         }
 
         // Extract recent memory stores as values
-        let values = self.extract_recent_stores(count)?;
+        let values = self.extract_recent_stores(count, buffer)?;
 
         // Replace stale init placeholders with UnknownVal. The SDK initializes
         // tuple memory with Void (tag 0x02) before calling vec_unpack, but the
@@ -18978,6 +19179,41 @@ impl<'a> LiftContext<'a> {
         None
     }
 
+    /// The stores that wrote the `count` words of the buffer at `(id, base)`,
+    /// in address order: for each word the last store resolved to it, where
+    /// the frame still holds that store's value (nothing else wrote the word
+    /// since), every path here made that store, and every store after the oldest of them is resolved too (an
+    /// unresolved one may have written any word).
+    fn element_stores(&self, id: u32, base: i32, count: usize) -> Option<Vec<usize>> {
+        let slots = self.frame_slots.borrow();
+        let mut found = Vec::with_capacity(count);
+        for k in 0..count {
+            let word = (
+                id,
+                base.checked_add(i32::try_from(k).ok()?.checked_mul(8)?)?,
+            );
+            let i = self
+                .memory_stores
+                .iter()
+                .rposition(|s| s.at == Some(word))?;
+            // A value one path or one loop iteration left is not the element
+            // (PR #276 review: a loop that writes an element again).
+            if slots.get(&word) != Some(&self.memory_stores[i].value) {
+                return None;
+            }
+            if self.slot_join_tainted(word.0, word.1) {
+                cov_mark::hit!(one_iteration_store_is_no_element);
+                return None;
+            }
+            found.push(i);
+        }
+        let oldest = *found.iter().min()?;
+        self.memory_stores[oldest..]
+            .iter()
+            .all(|s| s.at.is_some())
+            .then_some(found)
+    }
+
     /// Take the last `count` memory stores with distinct offsets, sort by offset,
     /// and convert to expressions. Returns None if there are fewer than `count`
     /// distinct offsets available.
@@ -18987,10 +19223,42 @@ impl<'a> LiftContext<'a> {
     /// a loop. The copy loop produces I64Store instructions at the same static
     /// offset (0), duplicating earlier stores. Walking backwards and skipping
     /// duplicate offsets recovers the original distinct elements.
-    fn extract_recent_stores(&mut self, count: u32) -> Option<Vec<SorobanExpr>> {
+    ///
+    /// With the buffer's address (`buffer`), the elements are first looked
+    /// for by the word each store wrote ([`Self::element_stores`]): two
+    /// elements stored through two pointers share the instruction's offset,
+    /// and by offset one of them is a duplicate of the other (issue #66:
+    /// aqua-rewards's `swap` built its pair from the second element and a
+    /// limb of an unrelated `i128`).
+    fn extract_recent_stores(
+        &mut self,
+        count: u32,
+        buffer: Option<(u32, i32)>,
+    ) -> Option<Vec<SorobanExpr>> {
         let count = count as usize;
         if self.memory_stores.len() < count {
             return None;
+        }
+        if let Some((id, base)) = buffer
+            && let Some(mut found) = self.element_stores(id, base, count)
+        {
+            cov_mark::hit!(elements_by_the_word_stored);
+            let values: Vec<SorobanExpr> = found
+                .iter()
+                .map(|i| {
+                    stack_val_to_expr(
+                        &self.memory_stores[*i].value,
+                        self.params,
+                        self.registry,
+                        Some(&self.frame_slots.borrow()),
+                    )
+                })
+                .collect();
+            found.sort_unstable();
+            for i in found.into_iter().rev() {
+                self.memory_stores.remove(i);
+            }
+            return Some(values);
         }
 
         // Walk backwards to find `count` stores with distinct static offsets.
@@ -19009,6 +19277,22 @@ impl<'a> LiftContext<'a> {
 
         if indices.len() < count {
             return None;
+        }
+        // Where the lift resolved the stores the offsets picked, they must be
+        // able to be this list's elements (PR #276 review: with the read by
+        // word refused, the list was again its second element and an
+        // unrelated store).
+        if let Some(buffer) = buffer {
+            let mut by_offset = indices.clone();
+            by_offset.sort_by_key(|i| self.memory_stores[*i].offset);
+            let at: Vec<Option<(u32, i32)>> = by_offset
+                .iter()
+                .map(|i| self.memory_stores[*i].at)
+                .collect();
+            if !words_can_be_the_elements(&at, buffer) {
+                cov_mark::hit!(store_to_another_word_is_no_element);
+                return None;
+            }
         }
         // Remove selected stores from memory_stores (in reverse index order
         // so that earlier indices remain valid after each removal).
@@ -19032,6 +19316,99 @@ impl<'a> LiftContext<'a> {
             .collect();
 
         Some(exprs)
+    }
+}
+
+/// Whether stores to the words `at` (where resolved), taken in element order,
+/// can be the elements of the list at `buffer`. The SDK builds some lists in
+/// one array and copies it to the buffer, so the words need not be the
+/// buffer's; but a store to another word of the buffer itself is not that
+/// element, and stores all resolved are one array's only as one run of words.
+fn words_can_be_the_elements(at: &[Option<(u32, i32)>], buffer: (u32, i32)) -> bool {
+    let word = |from: i32, k: usize| {
+        i32::try_from(k)
+            .ok()
+            .and_then(|k| k.checked_mul(8))
+            .and_then(|k| from.checked_add(k))
+    };
+    let (id, base) = buffer;
+    let end = word(base, at.len());
+    let in_place = at.iter().enumerate().all(|(k, at)| match at {
+        Some((i, w)) if *i == id && *w >= base && end.is_none_or(|end| *w < end) => {
+            Some(*w) == word(base, k)
+        }
+        _ => true,
+    });
+    let one_run = match at.iter().copied().collect::<Option<Vec<_>>>() {
+        Some(all) => all.first().is_none_or(|(i, first)| {
+            all.iter()
+                .enumerate()
+                .all(|(k, w)| word(*first, k).is_some_and(|word| *w == (*i, word)))
+        }),
+        None => true,
+    };
+    in_place && one_run
+}
+
+thread_local! {
+    /// The number of the last contract call the lift numbered
+    /// ([`crate::ir::CallSite`]): one for each call instruction it reads, in
+    /// every inlined helper too, so no two calls of a function share one.
+    static LAST_CALL_SITE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Number `expr` if it is a contract call: this call instruction, and no
+/// other, has that number.
+fn number_call_site(expr: &mut SorobanExpr) {
+    if let SorobanExpr::InvokeContract { site, .. } | SorobanExpr::TryInvokeContract { site, .. } =
+        expr
+    {
+        *site = crate::ir::CallSite(LAST_CALL_SITE.with(|c| {
+            c.set(c.get() + 1);
+            c.get()
+        }));
+    }
+}
+
+/// The call numbers of a copy of some statements, for a second place in the
+/// output: each contract call numbered after `floor` (the calls those
+/// statements make) has a number of its own in the copy, the same wherever
+/// the copy writes it. A call made before them keeps its number: the copy
+/// reads the same value.
+struct CopiedArm {
+    floor: u32,
+    own: std::cell::RefCell<HashMap<u32, u32>>,
+}
+
+impl CopiedArm {
+    fn after(floor: u32) -> Self {
+        CopiedArm {
+            floor,
+            own: Default::default(),
+        }
+    }
+
+    /// `e` as the copy writes it.
+    fn expr(&self, e: SorobanExpr) -> SorobanExpr {
+        let mut e = crate::ir::correctness::map_subexprs(e, &|x| self.expr(x));
+        if let SorobanExpr::InvokeContract { site, .. }
+        | SorobanExpr::TryInvokeContract { site, .. } = &mut e
+            && let Some(n) = site.number().filter(|n| *n > self.floor)
+        {
+            cov_mark::hit!(shared_arm_call_numbered_again);
+            let n = *self.own.borrow_mut().entry(n).or_insert_with(|| {
+                LAST_CALL_SITE.with(|c| {
+                    c.set(c.get() + 1);
+                    c.get()
+                })
+            });
+            *site = crate::ir::CallSite(n);
+        }
+        e
+    }
+
+    fn stmts(&self, stmts: &[SorobanStmt]) -> Vec<SorobanStmt> {
+        crate::ir::correctness::map_exprs_in_stmts(stmts.to_vec(), &|e| self.expr(e))
     }
 }
 
@@ -30952,22 +31329,26 @@ fn force_i128_type(expr: SorobanExpr) -> SorobanExpr {
             function,
             args,
             return_type: None,
+            site,
         } => SorobanExpr::InvokeContract {
             address,
             function,
             args,
             return_type: Some("i128".to_string()),
+            site,
         },
         SorobanExpr::TryInvokeContract {
             address,
             function,
             args,
             return_type: None,
+            site,
         } => SorobanExpr::TryInvokeContract {
             address,
             function,
             args,
             return_type: Some("i128".to_string()),
+            site,
         },
         other => other,
     }
@@ -32999,6 +33380,7 @@ fn place_struct_invoke_bindings(
                         address,
                         function,
                         args,
+                        site,
                         ..
                     },
                     var,
@@ -33013,6 +33395,7 @@ fn place_struct_invoke_bindings(
                         function: function.clone(),
                         args: args.clone(),
                         return_type: Some(ty.clone()),
+                        site: *site,
                     },
                 };
                 cov_mark::hit!(struct_invoke_result_bound);
@@ -43250,7 +43633,8 @@ fn own_call_statement(
     value: &SorobanExpr,
     is_symbol: bool,
 ) -> Option<usize> {
-    if matches!(stmts.last(), Some(SorobanStmt::Expr(e)) if e == value) {
+    if matches!(stmts.last(), Some(SorobanStmt::Expr(e)) if e == value && !other_call_sites(e, value))
+    {
         return Some(stmts.len() - 1);
     }
     if is_symbol {
@@ -43292,13 +43676,31 @@ fn is_statement_of_value(stmt: &SorobanExpr, value: &SorobanExpr) -> bool {
     any_sub(value, stmt)
 }
 
+/// Equal expressions `a` and `b` hold contract calls the lift numbered
+/// differently ([`crate::ir::CallSite`]): two calls with the same arguments,
+/// not one call and its copy.
+fn other_call_sites(a: &SorobanExpr, b: &SorobanExpr) -> bool {
+    fn sites(e: &SorobanExpr, out: &mut Vec<u32>) {
+        if let SorobanExpr::InvokeContract { site, .. }
+        | SorobanExpr::TryInvokeContract { site, .. } = e
+        {
+            out.push(site.0);
+        }
+        crate::ir::correctness::for_each_subexpr(e, &mut |x| sites(x, out));
+    }
+    let (mut x, mut y) = (Vec::new(), Vec::new());
+    sites(a, &mut x);
+    sites(b, &mut y);
+    x.iter().zip(&y).any(|(p, q)| *p != 0 && *q != 0 && p != q)
+}
+
 /// `b` is `a` with some of its call operands lost to holes since.
 fn same_call_refined(a: &SorobanExpr, b: &SorobanExpr) -> bool {
     fn all(a: &[SorobanExpr], b: &[SorobanExpr]) -> bool {
         a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_call_refined(x, y))
     }
     match (a, b) {
-        _ if a == b => true,
+        _ if a == b => !other_call_sites(a, b),
         (_, SorobanExpr::UnknownVal) => true,
         (
             SorobanExpr::MethodCall {
@@ -46663,6 +47065,7 @@ mod tests {
             function: Box::new(SorobanExpr::SymbolLiteral("pool_data".into())),
             args: vec![],
             return_type: None,
+            site: crate::ir::CallSite::NONE,
         }
     }
 
@@ -46703,6 +47106,7 @@ mod tests {
                         function: Box::new(SorobanExpr::SymbolLiteral("pool_data".into())),
                         args: vec![],
                         return_type: Some("PoolDataResult".into()),
+                        site: crate::ir::CallSite::NONE,
                     },
                 }
             )
@@ -47029,6 +47433,33 @@ mod tests {
     }
 
     // ----- frame_slot_key (Phase 4.1) ----------------------------------
+
+    /// The stores the offsets pick for a list at words `16, 24` of frame 0.
+    #[test]
+    fn picked_stores_must_be_able_to_be_the_elements() {
+        let list = (0, 16);
+        let at = |words: &[i32]| words.iter().map(|w| Some((0, *w))).collect::<Vec<_>>();
+        // The list's own words, or an array apart from it that is copied in.
+        assert!(words_can_be_the_elements(&at(&[16, 24]), list));
+        assert!(words_can_be_the_elements(&at(&[0, 8]), list));
+        assert!(words_can_be_the_elements(
+            &[Some((3, 16)), Some((3, 24))],
+            list
+        ));
+        // A store whose address is not known may be any element.
+        assert!(words_can_be_the_elements(&[None, Some((0, 24))], list));
+        assert!(words_can_be_the_elements(&[Some((0, 40)), None], list));
+        // The second element's store taken for the first.
+        assert!(!words_can_be_the_elements(&at(&[24, 32]), list));
+        assert!(!words_can_be_the_elements(&[Some((0, 24)), None], list));
+        // Two stores that are no one array.
+        assert!(!words_can_be_the_elements(&at(&[16, 32]), list));
+        assert!(!words_can_be_the_elements(&at(&[48, 40]), list));
+        assert!(!words_can_be_the_elements(
+            &[Some((3, 0)), Some((4, 8))],
+            list
+        ));
+    }
 
     #[test]
     fn frame_slot_key_handles_zero_offset() {
@@ -49186,6 +49617,7 @@ mod tests {
             function: Box::new(SorobanExpr::SymbolLiteral("estimate_swap".to_string())),
             args: vec![],
             return_type: None,
+            site: crate::ir::CallSite::NONE,
         };
         ctx.frame_slots.borrow_mut().insert(
             (0, 8),
@@ -49543,6 +49975,7 @@ mod tests {
             function: Box::new(SorobanExpr::SymbolLiteral("foo".to_string())),
             args: vec![],
             return_type: None,
+            site: crate::ir::CallSite::NONE,
         };
         assert!(expr_contains_invoke_contract(&invoke));
         let wrapped = SorobanExpr::ValConvert {
@@ -49904,6 +50337,49 @@ mod tests {
             Shared::new(StackVal::I64(0xFF)),
         );
         assert_eq!(extract_u32_from_stack_val(&not_construct), None);
+    }
+
+    /// The copy of a shared arm numbers the calls the arm makes again, each
+    /// the same at its copies there; a call from before the arm keeps its
+    /// number.
+    #[test]
+    fn a_copied_arm_makes_its_own_calls() {
+        let call = |site: u32| SorobanExpr::InvokeContract {
+            address: Box::new(SorobanExpr::Param("pool".into())),
+            function: Box::new(SorobanExpr::SymbolLiteral("pop".into())),
+            args: vec![],
+            return_type: None,
+            site: crate::ir::CallSite(site),
+        };
+        let numbers = |stmts: &[SorobanStmt]| {
+            let mut out = Vec::new();
+            crate::ir::correctness::for_each_expr_in_stmts(stmts, &mut |e| {
+                if let SorobanExpr::InvokeContract { site, .. } = e {
+                    out.push(site.number());
+                }
+            });
+            out
+        };
+        LAST_CALL_SITE.with(|c| c.set(7));
+        let arm = vec![
+            SorobanStmt::Expr(call(3)),
+            SorobanStmt::Expr(call(6)),
+            SorobanStmt::If {
+                condition: call(6),
+                then_body: vec![SorobanStmt::Expr(call(7))],
+                else_body: vec![],
+            },
+        ];
+        let copied = CopiedArm::after(5);
+        let copy = {
+            cov_mark::check!(shared_arm_call_numbered_again);
+            copied.stmts(&arm)
+        };
+        assert_eq!(numbers(&arm), [Some(3), Some(6), Some(6), Some(7)]);
+        assert_eq!(numbers(&copy), [Some(3), Some(8), Some(8), Some(9)]);
+        // A value the arm leaves for the code after it reads the copy's call.
+        let left = [SorobanStmt::Expr(copied.expr(call(7)))];
+        assert_eq!(numbers(&left), [Some(9)]);
     }
 
     /// A choice by what a helper gives for the index, `helper(index) == 5`
@@ -50272,6 +50748,7 @@ mod tests {
             function: Box::new(SorobanExpr::SymbolLiteral("transfer".to_string())),
             args: Vec::new(),
             return_type: None,
+            site: crate::ir::CallSite::NONE,
         }
     }
 
@@ -50437,6 +50914,7 @@ mod tests {
             function: Box::new(SorobanExpr::SymbolLiteral("balance".into())),
             args: vec![arg],
             return_type: None,
+            site: crate::ir::CallSite::NONE,
         };
         let me = || call(SorobanExpr::CurrentContractAddress);
         let positive = |e: SorobanExpr| SorobanStmt::If {
@@ -57401,6 +57879,7 @@ mod tests {
             function: Box::new(SorobanExpr::SymbolLiteral("balance".into())),
             args: vec![],
             return_type: Some("i128".into()),
+            site: crate::ir::CallSite::NONE,
         };
         assert_eq!(ty(&invoke), Some("i128"));
         let read = SorobanExpr::StorageGet {
