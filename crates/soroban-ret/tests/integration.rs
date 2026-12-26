@@ -2285,6 +2285,46 @@ fn typed_invoke_decode_traps_fold_into_the_call() {
     assert!(src.contains("if gulp_emissions >= 10000000 {"));
 }
 
+/// Issue #66: library arithmetic that goes through 256-bit host integers
+/// (`soroban-fixed-point-math`'s `fixed_mul_floor` / `fixed_mul_ceil` with
+/// the 256-bit retry, the SDK's `I256::to_i128`) is known by its exact
+/// compiled code, and a call leaves its result unknown. Inlined, each call
+/// was a run of holes around `while !todo!(..)` byte-copy loops: 277 of
+/// them in a Blend pool, 28 in comet.
+///
+/// - a mul-div fails by itself for a product or a quotient out of range,
+///   so its call stays a check: `if todo!(..) { panic!() }`;
+/// - `gulp`'s `balance` call is made although nothing reads the amount
+///   computed from it (an unread value leaves the calls inside it);
+/// - `get_reserve` returns a `Reserve`, not the timestamp its accrual
+///   reads last.
+#[test]
+fn fixed_point_helper_calls_are_holes_not_loops() {
+    let pool = include_bytes!("../../../benchmark-data/mainnet/blend-fixed-pool-CAJJZSGM.wasm");
+    let src = {
+        cov_mark::check!(math_helper_result_unknown);
+        decompile(pool).expect("blend-fixed-pool should decompile")
+    };
+    let loops = src.matches("while !todo!(").count();
+    assert!(loops <= 9, "{loops} loops over a hole");
+    assert_in_fn(
+        &src,
+        "pub fn gulp",
+        &[
+            "env.invoke_contract::<i128>(\n            &asset,\n            &symbol_short!(\"balance\"),",
+            "        if todo!(\"unknown value\") {\n            panic!();\n        }\n        env.storage().persistent().set::<_, soroban_sdk::Val>(",
+        ],
+    );
+    assert_in_fn(
+        &src,
+        "pub fn get_reserve(",
+        &["        env.ledger().timestamp();\n        todo!(\"decompiled return value\")\n"],
+    );
+    let comet = include_bytes!("../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm");
+    let src = decompile(comet).expect("comet should decompile");
+    assert!(!src.contains("while !todo!("), "a loop over a hole:\n{src}");
+}
+
 /// Issue #73: xycloans's `i128` reads default to `0` and its `Result`
 /// exits come from a table of `Val`s indexed by a code each path writes. The
 /// reads were `get::<_, Val>(..).unwrap()` (a trap where the contract reads

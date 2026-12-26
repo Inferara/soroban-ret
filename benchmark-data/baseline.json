@@ -17,12 +17,12 @@
     {
       "file": "aqua-rewards-CCY2PXGM.wasm",
       "entity": "Aqua Rewards",
-      "restoration_pct": 91.4,
+      "restoration_pct": 91.8,
       "spec_functions": 76,
       "fn_clean": 39,
       "fn_partial": 36,
       "fn_logic_lost": 1,
-      "artifacts_total": 3184,
+      "artifacts_total": 2614,
       "wasm_size": 54833,
       "error": null
     },
@@ -77,12 +77,12 @@
     {
       "file": "blend-fixed-pool-CAJJZSGM.wasm",
       "entity": "Blend Fixed Pool",
-      "restoration_pct": 76.2,
+      "restoration_pct": 76.6,
       "spec_functions": 27,
       "fn_clean": 6,
       "fn_partial": 18,
       "fn_logic_lost": 3,
-      "artifacts_total": 3336,
+      "artifacts_total": 1500,
       "wasm_size": 57328,
       "error": null
     },
@@ -101,24 +101,24 @@
     {
       "file": "blend-yieldblox-pool-CCCCIQSD.wasm",
       "entity": "Blend Yieldblox Pool",
-      "restoration_pct": 76.2,
+      "restoration_pct": 76.6,
       "spec_functions": 27,
       "fn_clean": 6,
       "fn_partial": 18,
       "fn_logic_lost": 3,
-      "artifacts_total": 3336,
+      "artifacts_total": 1500,
       "wasm_size": 57328,
       "error": null
     },
     {
       "file": "comet-blnd-usdc-amm-CAS3FL6T.wasm",
       "entity": "Comet BLND-USDC AMM",
-      "restoration_pct": 88.7,
+      "restoration_pct": 89.3,
       "spec_functions": 30,
       "fn_clean": 9,
       "fn_partial": 21,
       "fn_logic_lost": 0,
-      "artifacts_total": 645,
+      "artifacts_total": 451,
       "wasm_size": 29046,
       "error": null
     },
