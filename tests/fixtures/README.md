@@ -62,7 +62,7 @@ run `soroban-ret --info <fixture>` to read it back.
 | `test_contracttrait_path_super.wasm` | rs-soroban-sdk | Trait referenced via `super::` path |
 | `test_workspace_contract.wasm` | rs-soroban-sdk | Multi-crate workspace contract |
 | `sdk30/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the five fixtures-src contracts rebuilt with soroban-sdk 30.0.0 (see below) |
-| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and eight small contracts built only that way (see below) |
+| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and nine small contracts built only that way (see below) |
 
 ## Rebuilds with newer SDKs (`sdk30/`)
 
@@ -144,8 +144,8 @@ in its contract the check is a `br_if` to a block at the end of the function
   without LTO): a plain `panic!()`, a bare trap. The decompiler does not read
   the check, and so does not show the stored amount as read either.
 
-Four more, again one function each
-(`scripts/build-fixtures-sdk.sh 30.1.0 bounded_store frozen_store len_store byte_store`):
+Five more, again one function each
+(`scripts/build-fixtures-sdk.sh 30.1.0 bounded_store frozen_store len_store byte_store val_store`):
 
 - `test_bounded_store.wasm` (`tests/fixtures-src/bounded_store`, the
   `stellar contract init` release profile): an `i128` held between two
@@ -170,8 +170,13 @@ Four more, again one function each
   shift; only the low byte of a parameter's own value is a type check, so
   this one is a lost check too
   (`sdk30_1_store_behind_a_lost_byte_check_is_a_hole`).
+- `test_val_store.wasm` (`tests/fixtures-src/val_store`, size-optimized
+  without LTO): a parameter declared `Val` that is not a `u32` refuses the
+  call with a plain `panic!()`. The test of its tag is the contract's own
+  check, since the declared type fixes no tag, and it is lost
+  (`sdk30_1_store_behind_a_lost_check_of_a_val_parameter_is_a_hole`).
 
-The seven other than `test_bounded_store` carry holes, so the compile-back
+The eight other than `test_bounded_store` carry holes, so the compile-back
 gate skips them; the equivalence gate runs what they do read against the
 original.
 

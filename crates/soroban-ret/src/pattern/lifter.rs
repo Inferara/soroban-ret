@@ -11402,7 +11402,10 @@ impl<'a> LiftContext<'a> {
                 if matches!(instr, WasmInstr::BrIf(_)) {
                     // The condition goes unread, and the walk carries on.
                     let cond = self.stack.pop();
-                    if !cond.as_ref().is_some_and(is_a_test_the_output_repeats) {
+                    if !cond
+                        .as_ref()
+                        .is_some_and(|c| is_a_test_the_output_repeats(c, self.params))
+                    {
                         UNREAD_TESTS.with(|n| n.set(n.get() + 1));
                     }
                     let at = instr as *const WasmInstr as usize;
@@ -11413,7 +11416,9 @@ impl<'a> LiftContext<'a> {
                     if decode_tag_test {
                         cov_mark::hit!(tag_test_of_an_in_place_decode_not_counted);
                     }
-                    if cond.as_ref().is_some_and(is_a_lost_check)
+                    if cond
+                        .as_ref()
+                        .is_some_and(|c| is_a_lost_check(c, self.params))
                         && !decode_tag_test
                         && TRAP_BOUND_BRANCHES.with(|t| t.borrow().contains(&at))
                     {
@@ -11425,15 +11430,16 @@ impl<'a> LiftContext<'a> {
             }
             WasmInstr::BrTable { .. } => {
                 self.stack.pop();
-                // A listed target that only traps is a case the contract
+                // The walk goes on down one line, as if the table had one
+                // target. A case it sends to a trap is one the contract
                 // refuses (`if frozen { panic!() }` on a stored `bool`'s
-                // tag), and the walk goes on as if it could not happen.
-                if TRAP_BOUND_BRANCHES
-                    .with(|t| t.borrow().contains(&(instr as *const WasmInstr as usize)))
-                {
-                    cov_mark::hit!(table_branch_to_a_trap_passed_over);
-                    LOST_TRAP_BRANCHES.with(|n| n.set(n.get() + 1));
-                }
+                // tag), and a local set on one case only is read as set on
+                // all of them (`if m.id().is_some() { panic!() }`: a flag
+                // from the address's tag, read as the constant last
+                // assigned, so the `if` on it folded away). Either way a
+                // check may be lost with it.
+                cov_mark::hit!(table_branch_passed_over);
+                LOST_TRAP_BRANCHES.with(|n| n.set(n.get() + 1));
             }
 
             // Stack manipulation
@@ -20112,9 +20118,16 @@ fn lift_function_body_once(
         let mut t = t.borrow_mut();
         t.clear();
         for body in [&structured, &unrewritten] {
-            // Each parameter of a contract function arrives as a `Val`.
-            let mut locals = (0..num_wasm_params).map(|p| (p, TagLocal::Val)).collect();
-            tag_test_branches(body, &mut locals, &mut t);
+            // Each parameter of a contract function arrives as a `Val`, in
+            // the order the spec declares them.
+            let mut locals = if params.len() == num_wasm_params as usize {
+                (0..num_wasm_params)
+                    .map(|p| (p, TagLocal::Val(p)))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
+            tag_test_branches(body, &mut locals, params, &mut t);
         }
     });
     DECODED_INT128_FIELDS.with(|f| f.borrow_mut().clear());
@@ -24372,13 +24385,6 @@ fn arm_trap_labels(
             SB::Instruction(ins @ WI::BrIf(k)) if traps(*k) => {
                 TRAP_BOUND_BRANCHES.with(|t| t.borrow_mut().insert(ins as *const WI as usize));
             }
-            // Not the default alone: that is where an index out of range
-            // goes, a value of the wrong type.
-            SB::Instruction(ins @ WI::BrTable { targets, .. })
-                if targets.iter().any(|k| traps(*k)) =>
-            {
-                TRAP_BOUND_BRANCHES.with(|t| t.borrow_mut().insert(ins as *const WI as usize));
-            }
             _ => {}
         }
         match b {
@@ -25719,13 +25725,15 @@ thread_local! {
     /// (collected by [`arm_trap_labels`]), by address.
     static TRAP_BOUND_BRANCHES: RefCell<std::collections::HashSet<usize>> =
         RefCell::new(std::collections::HashSet::new());
-    /// The `br_if`s of the function being lifted that test a tag against a
-    /// constant (collected by [`tag_test_branches`]), by address.
+    /// The `br_if`s of the function being lifted that test a parameter's tag
+    /// against one its declared type fixes (collected by
+    /// [`tag_test_branches`]), by address.
     static TAG_TEST_BRANCHES: RefCell<std::collections::HashSet<usize>> =
         RefCell::new(std::collections::HashSet::new());
-    /// How many of them the walk passed over with no statement, on a test
-    /// the output does not repeat: checks of the contract's own that are
-    /// lost. What a later value block's exits carry is then not read as one
+    /// How many branches to a trap ([`TRAP_BOUND_BRANCHES`]) the walk passed
+    /// over with no statement, on a test the output does not repeat, and
+    /// how many `br_table`s it passed over at all: checks of the contract's
+    /// own that are lost. What a later value block's exits carry is then not read as one
     /// value, so the consumer shows a hole (PR #280 review: `if a <= 0 {
     /// fail } store(a)` came out as a clean store, then the failure on
     /// every call).
@@ -47227,8 +47235,8 @@ fn reads_its_returned_value(stmts: &[SorobanStmt]) -> bool {
 /// parameter (PR #280 review). The one other exception is taken where the
 /// branch is counted: the type check of a value decoded in place
 /// ([`is_unread_tag_test`] on a branch of [`tag_test_branches`]).
-fn is_a_lost_check(c: &StackVal) -> bool {
-    !is_a_test_made_elsewhere(c)
+fn is_a_lost_check(c: &StackVal, params: &[FnParam]) -> bool {
+    !is_a_test_made_elsewhere(c, params)
 }
 
 /// `? != tag` or `? == tag`: a value the walk did not read, against the
@@ -47257,10 +47265,10 @@ fn is_unread_tag_test(c: &StackVal) -> bool {
 /// [`tag_test_branches`].
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum TagLocal {
-    /// A parameter as it was passed, a `Val`, or a copy of one.
-    Val,
-    /// The low byte of one: its tag.
-    Tag,
+    /// That parameter as it was passed, a `Val`, or a copy of it.
+    Val(u32),
+    /// The low byte of that parameter: its tag.
+    Tag(u32),
 }
 
 /// The locals `seq` assigns, at any depth.
@@ -47322,7 +47330,10 @@ fn tag_local_before(
         (_, Some(WI::I64Const(255)), Some(WI::I64And)) => held(at(3)),
         _ => None,
     };
-    (masked == Some(TagLocal::Val)).then_some(TagLocal::Tag)
+    match masked {
+        Some(TagLocal::Val(p)) => Some(TagLocal::Tag(p)),
+        _ => None,
+    }
 }
 
 /// Collect the `br_if`s that test the tag of a parameter against a constant
@@ -47342,6 +47353,7 @@ fn tag_local_before(
 fn tag_test_branches(
     seq: &[super::structurize::StructuredBlock],
     locals: &mut HashMap<u32, TagLocal>,
+    params: &[FnParam],
     out: &mut std::collections::HashSet<usize>,
 ) {
     use super::structurize::StructuredBlock as SB;
@@ -47359,15 +47371,27 @@ fn tag_test_branches(
                     SB::Instruction(i) => Some(i),
                     _ => None,
                 };
-                let compares = matches!(
+                let equality = matches!(
                     instr(j - 1),
                     Some(WI::I32Ne | WI::I32Eq | WI::I64Ne | WI::I64Eq)
-                ) && matches!(instr(j - 2), Some(WI::I32Const(_) | WI::I64Const(_)));
+                );
+                let against = match instr(j - 2) {
+                    Some(WI::I32Const(k)) => Some(*k as i64),
+                    Some(WI::I64Const(k)) => Some(*k),
+                    _ => None,
+                };
                 let tag = match instr(j - 3) {
                     Some(WI::LocalGet(n) | WI::LocalTee(n)) => locals.get(n).copied(),
                     _ => tag_local_before(seq, j - 2, locals),
                 };
-                if compares && tag == Some(TagLocal::Tag) {
+                // The tag of a parameter, against one its declared type
+                // fixes: a test for any other is the contract's own.
+                if equality
+                    && let (Some(TagLocal::Tag(p)), Some(k)) = (tag, against)
+                    && params.get(p as usize).is_some_and(|q| {
+                        tags_fixed_by_declared_type(&q.type_def).contains(&(k as u64))
+                    })
+                {
                     out.insert(ins as *const WI as usize);
                 }
             }
@@ -47377,7 +47401,7 @@ fn tag_test_branches(
                 if matches!(b, SB::Loop { .. }) {
                     locals.retain(|n, _| !assigned.contains(n));
                 }
-                tag_test_branches(body, locals, out);
+                tag_test_branches(body, locals, params, out);
                 locals.retain(|n, _| !assigned.contains(n));
             }
             SB::IfElse {
@@ -47386,8 +47410,8 @@ fn tag_test_branches(
                 ..
             } => {
                 let mut other = locals.clone();
-                tag_test_branches(then_body, locals, out);
-                tag_test_branches(else_body, &mut other, out);
+                tag_test_branches(then_body, locals, params, out);
+                tag_test_branches(else_body, &mut other, params, out);
                 locals.retain(|n, held| other.get(n) == Some(held));
             }
             _ => {}
@@ -47395,14 +47419,14 @@ fn tag_test_branches(
     }
 }
 
-fn is_a_test_the_output_repeats(cond: &StackVal) -> bool {
-    stack_val_contains_unknown(cond) || is_a_test_made_elsewhere(cond)
+fn is_a_test_the_output_repeats(cond: &StackVal, params: &[FnParam]) -> bool {
+    stack_val_contains_unknown(cond) || is_a_test_made_elsewhere(cond, params)
 }
 
 /// The first three of those: a test the output makes by other means. One
 /// with an unread part is not known to be made at all, so a branch to a
 /// trap on it is a lost check like any other.
-fn is_a_test_made_elsewhere(cond: &StackVal) -> bool {
+fn is_a_test_made_elsewhere(cond: &StackVal, params: &[FnParam]) -> bool {
     fn carry(v: &StackVal) -> bool {
         let own = |x: &StackVal, y: &StackVal| matches!(x, StackVal::BinOp(p, BinOper::Add | BinOper::Sub, q) if **p == *y || **q == *y);
         match v {
@@ -47420,7 +47444,67 @@ fn is_a_test_made_elsewhere(cond: &StackVal) -> bool {
             _ => false,
         }
     }
-    constant(cond) || carry(cond) || is_param_tag_test(cond)
+    constant(cond) || carry(cond) || is_type_check_of_a_param(cond, params)
+}
+
+/// The tags a parameter declared `t` arrives with, when the declaration
+/// alone fixes them and the contract has no way to tell them apart: the one
+/// tag of a `u32` or an `Address`, the small and the object form of a wider
+/// number or of a `Symbol`. A test of the parameter's tag against one of
+/// these is its type check, the one the typed parameter of the output makes.
+///
+/// Empty for a type whose tag the contract can test for itself, where the
+/// test is its own logic and nothing in the output makes it (PR #280
+/// review): a `Val` (`u32::try_from_val(&e, &x).is_err()`), a `bool` (its
+/// value is its tag), an `Option` (`None` is `Void`), a `MuxedAddress`
+/// (`m.id().is_some()` is the muxed tag), a `Result`, an `Error`.
+fn tags_fixed_by_declared_type(t: &ScSpecTypeDef) -> &'static [u64] {
+    match t {
+        ScSpecTypeDef::U32 => &[TAG_U32],
+        ScSpecTypeDef::I32 => &[TAG_I32],
+        ScSpecTypeDef::U64 => &[TAG_U64_SMALL, TAG_U64_OBJECT],
+        ScSpecTypeDef::I64 => &[TAG_I64_SMALL, TAG_I64_OBJECT],
+        ScSpecTypeDef::Timepoint => &[TAG_TIMEPOINT_SMALL, TAG_TIMEPOINT_OBJECT],
+        ScSpecTypeDef::Duration => &[TAG_DURATION_SMALL, TAG_DURATION_OBJECT],
+        ScSpecTypeDef::U128 => &[TAG_U128_SMALL, TAG_U128_OBJECT],
+        ScSpecTypeDef::I128 => &[TAG_I128_SMALL, TAG_I128_OBJECT],
+        ScSpecTypeDef::U256 => &[TAG_U256_SMALL, TAG_U256_OBJECT],
+        ScSpecTypeDef::I256 => &[TAG_I256_SMALL, TAG_I256_OBJECT],
+        ScSpecTypeDef::Symbol => &[TAG_SYMBOL_SMALL, TAG_SYMBOL_OBJECT],
+        ScSpecTypeDef::Bytes | ScSpecTypeDef::BytesN(_) => &[TAG_BYTES_OBJECT],
+        ScSpecTypeDef::String => &[TAG_STRING_OBJECT],
+        ScSpecTypeDef::Vec(_) | ScSpecTypeDef::Tuple(_) => &[TAG_VEC_OBJECT],
+        ScSpecTypeDef::Map(_) => &[TAG_MAP_OBJECT],
+        ScSpecTypeDef::Address => &[TAG_ADDRESS_OBJECT],
+        // A struct is a map or a vector, an enum a vector or a `u32`: one
+        // of them for any one type, and none the contract can ask about.
+        ScSpecTypeDef::Udt(_) => &[TAG_U32, TAG_VEC_OBJECT, TAG_MAP_OBJECT],
+        _ => &[],
+    }
+}
+
+/// [`is_param_tag_test`] where each test is the parameter's type check: the
+/// constant is a tag the parameter's declared type fixes
+/// ([`tags_fixed_by_declared_type`]).
+fn is_type_check_of_a_param(v: &StackVal, params: &[FnParam]) -> bool {
+    match v {
+        StackVal::Compare(x, CmpOp::Ne | CmpOp::Eq, k) => match &**x {
+            StackVal::BinOp(p, BinOper::And, m) if to_u64(m) == Some(0xFF) => {
+                let StackVal::Param(name) = &**p else {
+                    return false;
+                };
+                let Some(param) = params.iter().find(|q| q.name == *name) else {
+                    return false;
+                };
+                to_u64(k).is_some_and(|k| tags_fixed_by_declared_type(&param.type_def).contains(&k))
+            }
+            _ => false,
+        },
+        StackVal::BinOp(a, BinOper::Or, b) => {
+            is_type_check_of_a_param(a, params) && is_type_check_of_a_param(b, params)
+        }
+        _ => false,
+    }
 }
 
 /// Whether `stmts` test a carry ([`tests_a_carry`]) anywhere but in a guard
@@ -47851,13 +47935,28 @@ mod tests {
             StackVal::Compare(Shared::new(a), op, Shared::new(b))
         };
         let sum = || StackVal::BinOp(Shared::new(p("a")), BinOper::Add, Shared::new(p("b")));
+        let param = |name: &str, type_def| FnParam {
+            name: name.to_string(),
+            type_def,
+        };
+        let params = [
+            param("a", ScSpecTypeDef::U64),
+            param("b", ScSpecTypeDef::U64),
+            param("x", ScSpecTypeDef::Val),
+            param("flag", ScSpecTypeDef::Bool),
+            param("m", ScSpecTypeDef::MuxedAddress),
+        ];
+        let is_a_test_the_output_repeats = |c: &StackVal| is_a_test_the_output_repeats(c, &params);
+        let tag_of = |name: &str, t: i64| {
+            cmp(
+                StackVal::BinOp(Shared::new(p(name)), BinOper::And, Shared::new(k(255))),
+                CmpOp::Ne,
+                k(t),
+            )
+        };
         // A decode status, a carry test (unsigned, and the signed form
         // nested in a compare), a parameter's type check, an unread part.
-        let tag = cmp(
-            StackVal::BinOp(Shared::new(p("a")), BinOper::And, Shared::new(k(255))),
-            CmpOp::Ne,
-            k(6),
-        );
+        let tag = tag_of("a", 6);
         for ok in [
             cmp(k(0), CmpOp::Eq, k(1)),
             cmp(sum(), CmpOp::LtU, p("b")),
@@ -47887,7 +47986,29 @@ mod tests {
         // against the number of a type tag counts as well: the number does
         // not make it a type check (`if v.len() != 5 { panic!() }`), the
         // branch's instructions do (`a_tag_test_is_the_low_byte_of_a_parameter`).
-        let lost = is_a_lost_check;
+        let lost = |c: &StackVal| is_a_lost_check(c, &params);
+        // A parameter's tag test is its type check only against a tag its
+        // declared type fixes. For a `Val` none is, and the test is the
+        // contract's own (`u32::try_from_val(&e, &x).is_err()`); so is a
+        // `bool`'s (its value), a `MuxedAddress`'s (`m.id().is_some()`),
+        // and a `u64`'s against another type's tag.
+        assert!(!lost(&tag_of("a", 6)) && !lost(&tag_of("a", 64)));
+        assert!(lost(&tag_of("a", 4)));
+        for own in [
+            tag_of("x", 4),
+            tag_of("x", 20),
+            tag_of("flag", 1),
+            tag_of("m", 77),
+            tag_of("m", 78),
+            tag_of("unknown", 6),
+        ] {
+            assert!(lost(&own), "{own:?}");
+        }
+        // Several parameters tested at once: each has to be its own type's.
+        let both =
+            |x: StackVal, y: StackVal| StackVal::BinOp(Shared::new(x), BinOper::Or, Shared::new(y));
+        assert!(!lost(&both(tag_of("a", 6), tag_of("b", 64))));
+        assert!(lost(&both(tag_of("a", 6), tag_of("x", 4))));
         let half_read = StackVal::Eqz(Shared::new(StackVal::Select {
             cond: Shared::new(StackVal::Unknown),
             then_val: Shared::new(cmp(p("a"), CmpOp::LtS, k(0))),
@@ -48091,13 +48212,23 @@ mod tests {
         use crate::pattern::structurize::StructuredBlock as SB;
         use crate::wasm::ir::{BlockType, WasmInstr as WI};
         let i = SB::Instruction;
-        // Locals 0 and 1 are the function's parameters.
-        let found = |seq: &[SB]| {
+        // Locals 0 and 1 are the function's parameters: an `Address` and an
+        // `i128`, or what `types` says.
+        let found_for = |seq: &[SB], types: [ScSpecTypeDef; 2]| {
+            let params: Vec<FnParam> = types
+                .into_iter()
+                .enumerate()
+                .map(|(i, type_def)| FnParam {
+                    name: format!("p{i}"),
+                    type_def,
+                })
+                .collect();
             let mut out = std::collections::HashSet::new();
-            let mut locals = (0..2).map(|p| (p, TagLocal::Val)).collect();
-            tag_test_branches(seq, &mut locals, &mut out);
+            let mut locals = (0..2).map(|p| (p, TagLocal::Val(p))).collect();
+            tag_test_branches(seq, &mut locals, &params, &mut out);
             out.len()
         };
+        let found = |seq: &[SB]| found_for(seq, [ScSpecTypeDef::Address, ScSpecTypeDef::I128]);
         let if_ = |then_body: Vec<SB>| SB::IfElse {
             block_type: BlockType::Empty,
             then_body,
@@ -48128,6 +48259,27 @@ mod tests {
         let mut decode = mask();
         decode.extend([i(WI::I32Const(69)), i(WI::I32Ne), if_(test(4, 11))]);
         assert_eq!(found(&decode), 1);
+        // The same instructions on a parameter of another type: a tag its
+        // type does not fix. On one declared `Val` no tag is fixed, and the
+        // test is the contract's own (`u32::try_from_val(&e, &x).is_err()`).
+        assert_eq!(
+            found_for(&decode, [ScSpecTypeDef::Address, ScSpecTypeDef::U64]),
+            0
+        );
+        assert_eq!(
+            found_for(&decode, [ScSpecTypeDef::Address, ScSpecTypeDef::Val]),
+            0
+        );
+        let mut val_as_u32 = mask();
+        val_as_u32.extend([i(WI::I32Const(4)), i(WI::I32Ne), i(WI::BrIf(1))]);
+        assert_eq!(
+            found_for(&val_as_u32, [ScSpecTypeDef::Address, ScSpecTypeDef::Val]),
+            0
+        );
+        assert_eq!(
+            found_for(&val_as_u32, [ScSpecTypeDef::Address, ScSpecTypeDef::U32]),
+            1
+        );
         // The mask tested where it is made, kept in a local or not.
         let mut at_once = mask();
         at_once.extend([i(WI::I32Const(69)), i(WI::I32Eq), i(WI::BrIf(1))]);
@@ -48136,7 +48288,7 @@ mod tests {
             i(WI::LocalGet(0)),
             i(WI::I64Const(255)),
             i(WI::I64And),
-            i(WI::I64Const(75)),
+            i(WI::I64Const(77)),
             i(WI::I64Ne),
             i(WI::BrIf(0)),
         ];
@@ -48187,7 +48339,7 @@ mod tests {
             i(WI::Call(4)),
             i(WI::I64Const(255)),
             i(WI::I64And),
-            i(WI::I64Const(75)),
+            i(WI::I64Const(77)),
             i(WI::I64Ne),
             i(WI::BrIf(0)),
         ];

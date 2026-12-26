@@ -87,15 +87,23 @@ guard:
 - a join that is refused leaves one unknown value, so the values after it on
   the stack keep their places;
 - such a branch counts whatever it tests (a parameter, a stored value, the
-  ledger), and so does a `br_table` with a listed target that only traps
-  (`if frozen { panic!() }` on a stored `bool`'s tag). Only a test the
+  ledger), and so does every `br_table` passed over: a case it sends to a
+  trap is one the contract refuses (`if frozen { panic!() }` on a stored
+  `bool`'s tag), and a flag set on one case only is read as set on all of
+  them (`if m.id().is_some() { panic!() }`). Only a test the
   output makes by other means does not: a parameter's type check, a carry,
   a constant, the type tag of a value decoded in place;
 - that last one is told by its instructions, and not by the constant: the
   low byte (`x & 255`) of a parameter's own value against a constant. An
   unread length against 5, which is also a tag's number, is a lost check
   (`if items.len() != 5 { panic!() }`), and so is a byte masked the same
-  way after a shift (`if payload.get_unchecked(0) != 5 { panic!() }`).
+  way after a shift (`if payload.get_unchecked(0) != 5 { panic!() }`);
+- and it is a type check only against a tag the parameter's declared type
+  fixes: the one tag of a `u32` or an `Address`, the two forms of a wider
+  number. For a parameter declared `Val` no tag is fixed, so
+  `if u32::try_from_val(&e, &x).is_err() { panic!() }` is the contract's
+  own check; so is a test of a `bool`'s, an `Option`'s or a
+  `MuxedAddress`'s tag.
 
 The high half of a 128-bit value says only the value's sign, and was
 written as the whole value in every test:
@@ -113,21 +121,22 @@ written as the whole value in every test:
 Two contracts built only with soroban-sdk 30.1.0 hold these shapes:
 `test_arith_shapes` (eleven small functions) and `test_encode_shapes` (three
 of them under the release profile of a `stellar contract init` project,
-which the optimizer lays out another way). Six more hold one store each:
+which the optimizer lays out another way). Seven more hold one store each:
 `test_guard_store` and `test_panic_store` (a lone checked store),
 `test_bounded_store` (an amount between two bounds), `test_frozen_store`
 (a store behind a check of a stored flag), `test_len_store` (one behind a
-check of a list's length) and `test_byte_store` (one behind a check of a
-payload's first byte).
+check of a list's length), `test_byte_store` (one behind a check of a
+payload's first byte) and `test_val_store` (one behind a type check of a
+parameter declared `Val`).
 
 Measured against soroban-sdk 30.1.0: corpus soundness 0 errors, 24 of 24
 contracts compile; equivalence 0 divergences; restoration 86.7, as before.
 Two contracts improve; the two blend pools go from 76.6 to 76.5, for the
 tests of a lone high half that are now whole holes. Cases reaching a hole
 on the contracts measured before: 20065 → 18010, in 219 → 216 functions
-(the un-nested bodies are now compared, and match). The eight new
-contracts add 3168 in fifteen functions, the arithmetic and the stored
-amounts left as holes, so the ceilings are 21178 and 231;
+(the un-nested bodies are now compared, and match). The nine new
+contracts add 3552 in sixteen functions, the arithmetic and the stored
+amounts left as holes, so the ceilings are 21562 and 232;
 `test_bounded_store` has no hole and matches in all of its 192 cases.
 
 ### Fixed — code the passes cut at a stray trap leaves a hole (issue #80)

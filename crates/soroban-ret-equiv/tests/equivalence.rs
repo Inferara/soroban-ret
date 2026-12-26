@@ -370,7 +370,10 @@ const EXECUTED_FN_FLOOR: usize = 616;
 ///
 /// 21178 with `byte_store` (round 5): 96 cases, the same for a check of a
 /// payload's first byte.
-const HOLE_CASE_CEILING: usize = 21178;
+///
+/// 21562 with `val_store` (round 6): 384 cases, the same for a type check
+/// of a parameter declared `Val`.
+const HOLE_CASE_CEILING: usize = 21562;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -468,7 +471,9 @@ const HOLE_CASE_CEILING: usize = 21178;
 /// 230: `store_for_five` in `len_store`.
 ///
 /// 231: `store_versioned` in `byte_store`.
-const HOLE_FN_CEILING: usize = 231;
+///
+/// 232: `store_tagged` in `val_store`.
+const HOLE_FN_CEILING: usize = 232;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against

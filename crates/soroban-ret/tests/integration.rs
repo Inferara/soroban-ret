@@ -5987,7 +5987,7 @@ fn sdk30_1_upper_bound_after_a_lower_one_is_the_unsigned_compare() {
 /// check is lost; the amount stored after it is then not shown as read.
 #[test]
 fn sdk30_1_store_behind_a_lost_flag_check_is_a_hole() {
-    cov_mark::check!(table_branch_to_a_trap_passed_over);
+    cov_mark::check!(table_branch_passed_over);
     let src = decompile(include_bytes!(
         "../../../tests/fixtures/sdk30_1/test_frozen_store.wasm"
     ))
@@ -6035,6 +6035,27 @@ fn sdk30_1_store_behind_a_lost_byte_check_is_a_hole() {
     ))
     .unwrap();
     let body = fn_body_squashed(&src, "store_versioned");
+    assert!(
+        !body.contains("&amount"),
+        "the stored amount is not shown as read:\n{src}"
+    );
+    assert!(body.contains("todo!(\"unknown value\")"), "{src}");
+}
+
+/// A parameter declared `Val` that is not a `u32` refuses the call with a
+/// plain `panic!()` (PR #280 review, round 6). The check is a test of the
+/// parameter's tag, the shape of a typed parameter's type check, but
+/// nothing in the output makes it: any value is a `Val`. It is the
+/// contract's own check, lost, and the amount stored after it is not shown
+/// as read.
+#[test]
+fn sdk30_1_store_behind_a_lost_check_of_a_val_parameter_is_a_hole() {
+    cov_mark::check!(branch_to_a_trap_passed_over);
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_val_store.wasm"
+    ))
+    .unwrap();
+    let body = fn_body_squashed(&src, "store_tagged");
     assert!(
         !body.contains("&amount"),
         "the stored amount is not shown as read:\n{src}"
