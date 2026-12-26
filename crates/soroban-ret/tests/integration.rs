@@ -4707,7 +4707,7 @@ fn a_list_element_one_iteration_stored_is_not_the_element() {
         end";
     let flat = squashed(&two_pointer_list(counted));
     assert!(
-        flat.contains("&(4 + 3)") && flat.contains("&(11)"),
+        flat.contains("&(4 + 3)") && flat.contains("&(11u64)"),
         "{flat}"
     );
 
