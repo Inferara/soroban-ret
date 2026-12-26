@@ -8544,25 +8544,30 @@ impl<'a> LiftContext<'a> {
                     // not a `Val`: a constant there is that number, whatever
                     // tag its low byte would be (issue #66: `obj_from_u64(4)`
                     // was `0`, the `u32` a `Val` of 4 holds).
-                    let plain_number = match (host_fn.module == HostModule::Int)
-                        .then_some(host_fn.name.as_str())
-                    {
-                        Some(
-                            "obj_from_u64" | "timepoint_obj_from_u64" | "duration_obj_from_u64",
-                        ) => Some(false),
-                        Some("obj_from_i64") => Some(true),
-                        _ => None,
-                    };
+                    let plain = plain_integer_params(host_fn);
                     let args: Vec<SorobanExpr> = raw_args
                         .iter()
-                        .map(|sv| match (sv, plain_number) {
+                        .enumerate()
+                        .map(|(i, sv)| match (sv, plain.map(|signed| signed.get(i))) {
                             (StackVal::I64(n), Some(signed)) => {
                                 cov_mark::hit!(plain_integer_argument_is_no_val);
-                                if signed {
+                                if signed == Some(&true) {
                                     SorobanExpr::I64Literal(*n)
                                 } else {
                                     SorobanExpr::U64Literal(*n as u64)
                                 }
+                            }
+                            // Every argument of any other host function is
+                            // a `Val`.
+                            (StackVal::I64(n), None) => {
+                                small_wide_integer(*n).unwrap_or_else(|| {
+                                    stack_val_to_expr(
+                                        sv,
+                                        self.params,
+                                        self.registry,
+                                        Some(&self.frame_slots.borrow()),
+                                    )
+                                })
                             }
                             _ => stack_val_to_expr(
                                 sv,
@@ -18681,7 +18686,7 @@ impl<'a> LiftContext<'a> {
             ) {
                 return None;
             }
-            let expr = stack_val_to_expr(val, self.params, self.registry, Some(&frame_slots));
+            let expr = val_word_to_expr(val, self.params, self.registry, Some(&frame_slots));
             values.push(expr);
         }
         Some(values)
@@ -19246,7 +19251,7 @@ impl<'a> LiftContext<'a> {
             let values: Vec<SorobanExpr> = found
                 .iter()
                 .map(|i| {
-                    stack_val_to_expr(
+                    val_word_to_expr(
                         &self.memory_stores[*i].value,
                         self.params,
                         self.registry,
@@ -19306,7 +19311,7 @@ impl<'a> LiftContext<'a> {
         let exprs: Vec<SorobanExpr> = stores
             .iter()
             .map(|s| {
-                stack_val_to_expr(
+                val_word_to_expr(
                     &s.value,
                     self.params,
                     self.registry,
@@ -46437,9 +46442,8 @@ fn try_decode_val(v: i64, registry: &TypeRegistry) -> SorobanExpr {
             SorobanExpr::U64Literal(value)
         }
         TAG_I64_SMALL => {
-            // I64Small
-            let value = (val >> 8) as i64;
-            SorobanExpr::I64Literal(value)
+            // I64Small: the 56 bits above the tag, signed.
+            SorobanExpr::I64Literal(v >> 8)
         }
         TAG_SYMBOL_SMALL => {
             // SymbolSmall
@@ -46458,6 +46462,60 @@ fn try_decode_val(v: i64, registry: &TypeRegistry) -> SorobanExpr {
             SorobanExpr::I64Literal(v)
         }
     }
+}
+
+/// The host functions that take plain 64-bit numbers, not `Val`s, and whether
+/// each of those parameters is signed: every one the host interface declares
+/// with a `u64` or `i64` parameter (`env.json` of `soroban-env-common`). All
+/// their parameters are plain, and every parameter of any other host function
+/// is a `Val`, or one of the small enums `StorageType` and
+/// `ContractTtlExtension`.
+fn plain_integer_params(host_fn: &crate::wasm::imports::HostFunction) -> Option<&'static [bool]> {
+    match (&host_fn.module, host_fn.name.as_str()) {
+        (HostModule::Int, "obj_from_u64" | "timepoint_obj_from_u64" | "duration_obj_from_u64") => {
+            Some(&[false])
+        }
+        (HostModule::Int, "obj_from_i64") => Some(&[true]),
+        (HostModule::Int, "obj_from_u128_pieces") => Some(&[false, false]),
+        (HostModule::Int, "obj_from_i128_pieces") => Some(&[true, false]),
+        (HostModule::Int, "obj_from_u256_pieces") => Some(&[false, false, false, false]),
+        (HostModule::Int, "obj_from_i256_pieces") => Some(&[true, false, false, false]),
+        (HostModule::Prng, "prng_u64_in_inclusive_range") => Some(&[false, false]),
+        _ => None,
+    }
+}
+
+/// The number a constant `Val` holds where its tag is `U128Small` or
+/// `I128Small`: the 56 bits above the tag. Only for a constant known to be a
+/// `Val`: [`try_decode_val`] reads constants that may be plain numbers too,
+/// and leaves these tags to them (`10` is more often ten).
+fn small_wide_integer(v: i64) -> Option<SorobanExpr> {
+    match (v as u64) & 0xff {
+        TAG_U128_SMALL => {
+            cov_mark::hit!(small_128_bit_constant_decoded);
+            Some(SorobanExpr::U128Literal(((v as u64) >> 8) as u128))
+        }
+        TAG_I128_SMALL => {
+            cov_mark::hit!(small_128_bit_constant_decoded);
+            Some(SorobanExpr::I128Literal((v >> 8) as i128))
+        }
+        _ => None,
+    }
+}
+
+/// The expression of a word of a `Val` buffer (a list's element, a struct's
+/// field): [`stack_val_to_expr`], and a constant there is a `Val` for sure.
+fn val_word_to_expr(
+    val: &StackVal,
+    params: &[FnParam],
+    registry: &TypeRegistry,
+    frame_slots: Option<&FrameSlotMap>,
+) -> SorobanExpr {
+    match val {
+        StackVal::I64(n) => small_wide_integer(*n),
+        _ => None,
+    }
+    .unwrap_or_else(|| stack_val_to_expr(val, params, registry, frame_slots))
 }
 
 /// Extract a U32 value from a raw StackVal before SorobanExpr conversion.
