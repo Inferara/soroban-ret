@@ -113,6 +113,10 @@ fn test_decompile_zero() {
 
 #[test]
 fn test_decompile_add_u64() {
+    // `add` is lifted, not guessed: the sum the bytecode computes (`b + a`),
+    // written in the order the parameters are declared.
+    cov_mark::check!(two_param_arithmetic_not_guessed);
+    cov_mark::check!(param_sum_written_in_declared_order);
     let wasm = include_bytes!("../../../tests/fixtures/test_add_u64.wasm");
     let source = decompile(wasm).expect("decompilation failed");
     // Top-level order: prelude (no_std), contract attr, impl block, then add fn signature.
@@ -5682,6 +5686,72 @@ fn sdk30_builds_decompile_like_their_sdk26_builds() {
             "{name}: guard lost\n{source}"
         );
     }
+}
+
+/// The same contracts built with soroban-sdk 30.1.0 by stellar-cli 30.1.0
+/// (`scripts/build-fixtures-sdk.sh 30.1.0`), which runs `wasm-opt` on a build
+/// by default (issue #240). The optimized code checks several parameters'
+/// type tags in one `i32.or`, decodes an `i128` argument in place (the small
+/// form leaves a value block by a `br`), guards with an `if` whose passing
+/// arm has two exits, and encodes an `i128` across two exits of one block.
+/// Each build decompiles to the same source as its 30.0.0 build: before, the
+/// guards sat under `if todo!()`, `deposit` lost its check and stored a hole,
+/// and `smaller` returned `a + b`.
+#[test]
+fn sdk30_1_builds_decompile_like_their_sdk30_builds() {
+    let pairs: &[(&str, &[u8], &[u8])] = &[
+        (
+            "guard_multi",
+            include_bytes!("../../../tests/fixtures/sdk30/test_guard_multi.wasm"),
+            include_bytes!("../../../tests/fixtures/sdk30_1/test_guard_multi.wasm"),
+        ),
+        (
+            "guard_panic",
+            include_bytes!("../../../tests/fixtures/sdk30/test_guard_panic.wasm"),
+            include_bytes!("../../../tests/fixtures/sdk30_1/test_guard_panic.wasm"),
+        ),
+        (
+            "has_guard",
+            include_bytes!("../../../tests/fixtures/sdk30/test_has_guard.wasm"),
+            include_bytes!("../../../tests/fixtures/sdk30_1/test_has_guard.wasm"),
+        ),
+        (
+            "select_folds",
+            include_bytes!("../../../tests/fixtures/sdk30/test_select_folds.wasm"),
+            include_bytes!("../../../tests/fixtures/sdk30_1/test_select_folds.wasm"),
+        ),
+        (
+            "sub_u64",
+            include_bytes!("../../../tests/fixtures/sdk30/test_sub_u64.wasm"),
+            include_bytes!("../../../tests/fixtures/sdk30_1/test_sub_u64.wasm"),
+        ),
+    ];
+    cov_mark::check!(i32_or_of_two_tests_kept);
+    cov_mark::check!(small_i128_param_half);
+    cov_mark::check!(value_block_exits_name_one_value);
+    for (name, sdk30, sdk30_1) in pairs {
+        let old = decompile(sdk30).expect("sdk 30.0.0 build decompiles");
+        let new = decompile(sdk30_1).expect("sdk 30.1.0 build decompiles");
+        assert_eq!(old, new, "{name}: the 30.1.0 build decompiles differently");
+        assert!(!new.contains("todo!("), "{name}: a hole\n{new}");
+    }
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_select_folds.wasm"
+    ))
+    .unwrap();
+    let flat = squashed(&src);
+    assert!(
+        flat.contains(
+            "pub fn deposit(env: Env, amount: i128) { \
+             if amount <= 0 { panic_with_error!(&env, Error::NotPositive); } \
+             env.storage() .instance() .set(&symbol_short!(\"amount\"), &amount); }"
+        ),
+        "deposit checks the amount, then stores it:\n{src}"
+    );
+    assert!(
+        flat.contains("pub fn smaller(a: i128, b: i128) -> i128 { if b < a { b } else { a } }"),
+        "smaller picks one of its arguments:\n{src}"
+    );
 }
 
 /// SDK 30 names a contract's own error enum in the spec where SDK 26 wrote the

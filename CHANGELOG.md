@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed — soroban-rs 30.1.0, and the optimized builds its CLI makes (issue #240)
+
+The spec and meta parsers are soroban-spec / soroban-meta 30.1.0, and the
+compile-back, corpus-soundness and equivalence gates build the generated
+source against soroban-sdk 30.1.0 (`VERIFY_SDK`). stellar-xdr 30.0.0 and
+soroban-env-host 30.0.1 are still the latest.
+
+stellar-cli 30.1 runs `wasm-opt` on a build by default. The five
+`tests/fixtures-src` contracts rebuilt that way are in
+`tests/fixtures/sdk30_1/` (`scripts/build-fixtures-sdk.sh 30.1.0`; a minor
+release now writes to `sdk<major>_<minor>/`). Before this change four of them
+decompiled wrong: `select_folds`'s `smaller(a, b)` returned `a + b`, its
+`deposit` lost the `amount <= 0` check and stored a hole, and the guards of
+`guard_multi`, `guard_panic` and `has_guard` sat under `if todo!()`. All five
+now decompile to the same source as their 30.0.0 builds:
+
+- several parameters' type tags checked in one condition
+  (`tag(a) != A | tag(b) != B`) is the logical or of the checks, which the
+  redundant-check fold then removes. Six mainnet contracts had this shape
+  too: their function bodies come out from under `if todo!() { .. }`
+  (aqua-amm's three `init_*_pool` and `set_privileged_addrs`, aqua-rewards
+  `claim_protocol_fees` and `set_privileged_addrs`, band `init` and
+  `update_ttl_config`, blend-backstop `donate`, blend-emitter `initialize`,
+  fxdao-liquidity-locking-pool `withdraw`), with no effect lost or gained;
+- `p >> 8` and `p >> 63` of a declared `i128` parameter are its low and high
+  halves (the small form decoded in place), so they pair with the halves the
+  object form reads;
+- `if ok { ..; br_if small; ..; call; br object } trap` is the guard
+  `if !ok { trap }` followed by the arm;
+- the values a value block's exits leave on the stack are one value when
+  they name the same number (the whole value, and the small form of its low
+  half). Left two deep, the next call read its neighbour's argument: the
+  storage key as the value to store.
+
+The shortcut for a host-call-free function no longer returns `a + b` for
+every two-parameter function it cannot read. `add(a, b)` was being guessed;
+it is now lifted (the bytecode computes `b + a`), and a returned sum of two
+parameters is written in the order they are declared. No mainnet contract
+depended on the guess.
+
+Measured against soroban-sdk 30.1.0: corpus soundness 0 errors, 24 of 24
+contracts compile; equivalence 0 divergences, cases reaching a hole 20065 →
+18010 in 219 → 216 functions (the un-nested bodies are now compared, and
+match); restoration 86.6 → 86.7.
+
 ### Fixed — code the passes cut at a stray trap leaves a hole (issue #80)
 
 Stage 4r strips a function's trailing bare `panic!()`, the lift's artifact of

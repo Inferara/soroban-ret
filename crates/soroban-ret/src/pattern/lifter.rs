@@ -10882,6 +10882,18 @@ impl<'a> LiftContext<'a> {
                     (StackVal::I32(x), StackVal::I32(y)) => {
                         self.stack.push(StackVal::I32(x | y));
                     }
+                    // Two type-tag tests joined without a branch: an
+                    // optimized build checks every parameter's tag in one
+                    // condition (`tag(a) != A | tag(b) != B`). Each side is
+                    // 0 or 1, so the bitwise or is the logical one.
+                    _ if is_param_tag_test(&a) && is_param_tag_test(&b) => {
+                        cov_mark::hit!(i32_or_of_two_tests_kept);
+                        self.stack.push(StackVal::BinOp(
+                            Shared::new(a),
+                            BinOper::Or,
+                            Shared::new(b),
+                        ));
+                    }
                     _ => self.stack.push(StackVal::Unknown),
                 }
             }
@@ -10965,6 +10977,23 @@ impl<'a> LiftContext<'a> {
                     }
                     (StackVal::I64(x), StackVal::I32(y)) => {
                         self.stack.push(StackVal::I64(x >> y));
+                    }
+                    // The small form of a declared `i128` parameter, decoded in
+                    // place: `p >> 8` is its low half and `p >> 63` its high
+                    // half (the sign). The object form reads the same halves
+                    // through `obj_to_i128_lo64` / `_hi64`, so both forms
+                    // name one value and the two halves pair up again.
+                    (StackVal::Param(name), _)
+                        if matches!(to_u64(&b), Some(8 | 63))
+                            && self.params.iter().any(|p| {
+                                p.name == *name && matches!(p.type_def, ScSpecTypeDef::I128)
+                            }) =>
+                    {
+                        cov_mark::hit!(small_i128_param_half);
+                        self.stack.push(StackVal::I128Limb {
+                            value: Shared::new(a.clone()),
+                            hi: to_u64(&b) == Some(63),
+                        });
                     }
                     // Preserve Param/HostCallResult identity through shifts (e.g., >> 8 for I64Small Val-decode).
                     _ if matches!(a, StackVal::Param(_) | StackVal::HostCallResult(_)) => {
@@ -12069,9 +12098,11 @@ impl<'a> LiftContext<'a> {
                 .filter(|(addr, (k, _))| *k == key && !r.seen.contains(addr))
                 .count();
             unseen > returns
-                || r.exits
-                    .get(&key)
-                    .is_some_and(|exits| exits.iter().any(|v| Some(v) != top))
+                || r.exits.get(&key).is_some_and(|exits| {
+                    exits
+                        .iter()
+                        .any(|v| !top.is_some_and(|t| same_wide_value(v, t).is_some()))
+                })
         });
         if differs && let Some(top) = self.stack.last_mut() {
             cov_mark::hit!(value_block_exit_differs);
@@ -15578,6 +15609,24 @@ impl<'a> LiftContext<'a> {
         {
             cov_mark::hit!(value_block_join_constant_not_guessed);
             *top = StackVal::Unknown;
+        }
+        // The walk reads a `br` as a no-op, so each exit's carried value is
+        // still here, though the block leaves ONE value, whichever exit
+        // ran. When every exit names the same value (an optimized build's
+        // `i128` encode: the object by a `br`, the small form off the end)
+        // that value is the block's, and the stack is one deep again: left
+        // taller, the next call read its neighbour's argument (the storage
+        // key as the value to store).
+        if self.stack.len() > base + 1 {
+            let mut joined = self.stack.get(base).cloned();
+            for v in &self.stack[base + 1..] {
+                joined = joined.and_then(|j| same_wide_value(&j, v).cloned());
+            }
+            if let Some(v) = joined {
+                cov_mark::hit!(value_block_exits_name_one_value);
+                self.stack.truncate(base);
+                self.stack.push(v);
+            }
         }
     }
 
@@ -20208,9 +20257,8 @@ fn lift_function_body_once(
             }
         }
         // A subtraction collapses to this fallback (the U64Small/Object encode
-        // branch defeats the strip path), where `generate_arithmetic_body` would
-        // hard-code `Add`. Restore `a.checked_sub(b).ok_or(..)` from the bytecode
-        // first.
+        // branch defeats the strip path). Restore `a.checked_sub(b).ok_or(..)`
+        // from the bytecode first.
         if let Some(tail) =
             recover_checked_arith_from_body(&func.body, params, return_type, registry)
         {
@@ -20219,12 +20267,17 @@ fn lift_function_body_once(
                 found_host_calls: false,
             };
         }
-        // Fallback for simple a + b (when stack is just a Param, strip_val_encode fails, or
-        // the stripped expression contains Unknown from untracked i32 operations)
-        return LiftBodyResult {
-            stmts: generate_arithmetic_body(params, return_type),
-            found_host_calls: false,
-        };
+        // A two-parameter body the shortcut cannot read is lifted like any
+        // other, below. This used to return `a + b` without looking: right
+        // for `add(a, b)`, and what an optimized build's
+        // `smaller(a, b) -> i128` came out as (issue #240).
+        if params.len() != 2 {
+            return LiftBodyResult {
+                stmts: Vec::new(),
+                found_host_calls: false,
+            };
+        }
+        cov_mark::hit!(two_param_arithmetic_not_guessed);
     }
 
     let found_host_calls = ctx.found_host_calls;
@@ -20239,6 +20292,7 @@ fn lift_function_body_once(
         && let Some(top) = exit_value.as_ref().or(ctx.stack.last())
     {
         let expr = stack_val_to_expr(top, params, registry, Some(&ctx.frame_slots.borrow()));
+        let expr = param_sum_in_declared_order(expr, params);
         let expr = narrow_to_bool(expr, return_type);
         match &expr {
             SorobanExpr::Void | SorobanExpr::UnknownVal => {}
@@ -38948,6 +39002,58 @@ fn is_small_val_tag(tag: u64) -> bool {
     )
 }
 
+/// A test of a parameter's type tag against a constant, `p & 255 != T` (or
+/// `==`), or an `i32.or` of two such: the check an optimized build makes of
+/// several parameters at once.
+fn is_param_tag_test(v: &StackVal) -> bool {
+    match v {
+        StackVal::Compare(x, CmpOp::Ne | CmpOp::Eq, k) => {
+            to_u64(k).is_some_and(|k| k <= 0xFF)
+                && matches!(
+                    &**x,
+                    StackVal::BinOp(p, BinOper::And, m)
+                        if matches!(**p, StackVal::Param(_)) && to_u64(m) == Some(0xFF)
+                )
+        }
+        StackVal::BinOp(a, BinOper::Or, b) => is_param_tag_test(a) && is_param_tag_test(b),
+        _ => false,
+    }
+}
+
+/// `X` when `v` is the small form of a 128-bit value's low half,
+/// `(lo(X) << 8) | I128Small` (or `U128Small`).
+fn small_wide_form_of(v: &StackVal) -> Option<&StackVal> {
+    let StackVal::BinOp(shl, BinOper::Or, tag) = v else {
+        return None;
+    };
+    if !matches!(to_u64(tag), Some(TAG_I128_SMALL | TAG_U128_SMALL)) {
+        return None;
+    }
+    let StackVal::BinOp(limb, BinOper::Shl, k) = &**shl else {
+        return None;
+    };
+    match &**limb {
+        StackVal::I128Limb { value, hi: false } if to_u64(k) == Some(8) => Some(&**value),
+        _ => None,
+    }
+}
+
+/// The value two exits of one block both carry: equal values, or a 128-bit
+/// `X` on one and the small form of its low half on the other
+/// ([`small_wide_form_of`]). An optimized build encodes a returned or
+/// stored `i128` in place: `br_if` to the small form when `X` fits it, else
+/// `obj_from_i128_pieces(hi, lo)` carried out by a `br`. Either way the
+/// `Val` is `X`.
+fn same_wide_value<'v>(a: &'v StackVal, b: &'v StackVal) -> Option<&'v StackVal> {
+    if a == b {
+        return Some(a);
+    }
+    if small_wide_form_of(b) == Some(a) {
+        return Some(a);
+    }
+    (small_wide_form_of(a) == Some(b)).then_some(b)
+}
+
 /// Returns true if `tag` is an object tag (low byte in `0x40..=0x7f`): the Val
 /// carries a 32-bit object handle in its major field rather than an inline payload.
 fn is_object_tag(tag: u64) -> bool {
@@ -45296,6 +45402,24 @@ fn stack_val_to_expr_inner(
                         _ => unreachable!(),
                     }
                 }
+                // Two type-tag tests joined by `i32.or` (see the `I32Or`
+                // arm): each is 0 or 1, so this is the logical or.
+                BinOper::Or if is_param_tag_test(a) && is_param_tag_test(b) => SorobanExpr::Or(
+                    Box::new(stack_val_to_expr_inner(
+                        a,
+                        params,
+                        registry,
+                        frame_slots,
+                        visiting,
+                    )),
+                    Box::new(stack_val_to_expr_inner(
+                        b,
+                        params,
+                        registry,
+                        frame_slots,
+                        visiting,
+                    )),
+                ),
                 // Val-encode artifacts — try strip_val_encode to recover the inner value.
                 // If that fails (Unknown), fall back to arithmetic for Shl or UnknownVal for Or.
                 BinOper::Shl | BinOper::Or => {
@@ -46609,20 +46733,30 @@ fn has_arithmetic_pattern(body: &[crate::wasm::ir::WasmInstr]) -> bool {
     })
 }
 
-/// Generate a simple arithmetic function body.
-fn generate_arithmetic_body(
-    params: &[FnParam],
-    _return_type: &Option<ScSpecTypeDef>,
-) -> Vec<SorobanStmt> {
-    if params.len() == 2 {
-        let a = SorobanExpr::Param(params[0].name.clone());
-        let b = SorobanExpr::Param(params[1].name.clone());
-        vec![SorobanStmt::Return(Some(SorobanExpr::Add(
-            Box::new(a),
-            Box::new(b),
-        )))]
-    } else {
-        Vec::new()
+/// A returned sum of two parameters, written in the order they are declared:
+/// the compiler orders an add's operands its own way (`b + a` for
+/// `add(a, b)`), and an integer add reads the same either way round.
+fn param_sum_in_declared_order(expr: SorobanExpr, params: &[FnParam]) -> SorobanExpr {
+    // A parameter, through the conversions its decode and the result's
+    // encode leave around it (they render as the bare value).
+    fn at(e: &SorobanExpr, params: &[FnParam]) -> Option<usize> {
+        match e {
+            SorobanExpr::Param(n) => params.iter().position(|p| p.name == *n),
+            SorobanExpr::ValConvert { value, .. } => at(value, params),
+            _ => None,
+        }
+    }
+    match expr {
+        SorobanExpr::ValConvert { value, target_type } => SorobanExpr::ValConvert {
+            value: Box::new(param_sum_in_declared_order(*value, params)),
+            target_type,
+        },
+        SorobanExpr::Add(x, y) if matches!((at(&x, params), at(&y, params)), (Some(i), Some(j)) if j < i) =>
+        {
+            cov_mark::hit!(param_sum_written_in_declared_order);
+            SorobanExpr::Add(y, x)
+        }
+        other => other,
     }
 }
 
@@ -46751,7 +46885,7 @@ fn checked_arith_tail(method: &str, a: String, b: String, err: SorobanExpr) -> S
 }
 
 /// Recover `a.checked_add(b)`/`a.checked_sub(b)` `.ok_or(<err>)` from the WASM
-/// body at the arithmetic-shortcut fallback (where `generate_arithmetic_body`
+/// body at the arithmetic-shortcut fallback (where the shortcut
 /// would otherwise hard-code an overflow-unsafe `Ok(a + b)`, even for a
 /// subtraction). Gated on a `Result<int, E>` return over two params, the SDK
 /// overflow guard (unsigned-`<`), and a single Error-tagged constant.
@@ -46762,8 +46896,8 @@ fn checked_arith_tail(method: &str, a: String, b: String, err: SorobanExpr) -> S
 ///   `LocalGet(i); LocalGet(j); LtU` with the same operands/order (`a < b`). So
 ///   `b.checked_sub(a)` is recovered correctly too.
 /// - **add**: commutative, so operands are `params[0], params[1]` — the same
-///   operand assumption `generate_arithmetic_body` already makes for `Ok(a + b)`,
-///   now made overflow-safe.
+///   order a returned sum of two parameters is written in
+///   ([`param_sum_in_declared_order`]).
 fn recover_checked_arith_from_body(
     body: &[crate::wasm::ir::WasmInstr],
     params: &[FnParam],
@@ -46844,6 +46978,114 @@ mod tests {
     //! for narrow unit tests of attacker-surface helpers so future regressions
     //! land here first.
     use super::*;
+
+    /// The two exits of an optimized `i128` encode carry one value: the
+    /// whole value on the object exit, the small form of its low half on the
+    /// other. Anything else is two values.
+    #[test]
+    fn a_wide_value_and_its_small_form_are_one_value() {
+        let x = || StackVal::Param("amount".to_string());
+        let small = |of: StackVal, hi: bool, shift: i64, tag: u64| {
+            StackVal::BinOp(
+                Shared::new(StackVal::BinOp(
+                    Shared::new(StackVal::I128Limb {
+                        value: Shared::new(of),
+                        hi,
+                    }),
+                    BinOper::Shl,
+                    Shared::new(StackVal::I64(shift)),
+                )),
+                BinOper::Or,
+                Shared::new(StackVal::I64(tag as i64)),
+            )
+        };
+        let good = small(x(), false, 8, TAG_I128_SMALL);
+        assert_eq!(same_wide_value(&x(), &good), Some(&x()));
+        assert_eq!(same_wide_value(&good, &x()), Some(&x()));
+        assert_eq!(same_wide_value(&x(), &x()), Some(&x()));
+        let unsigned = small(x(), false, 8, TAG_U128_SMALL);
+        assert_eq!(same_wide_value(&x(), &unsigned), Some(&x()));
+        // Another value's half, the high half, another shift, another tag.
+        let other = small(StackVal::Param("b".to_string()), false, 8, TAG_I128_SMALL);
+        assert_eq!(same_wide_value(&x(), &other), None);
+        for bad in [
+            small(x(), true, 8, TAG_I128_SMALL),
+            small(x(), false, 32, TAG_I128_SMALL),
+            small(x(), false, 8, TAG_U32),
+        ] {
+            assert_eq!(same_wide_value(&x(), &bad), None, "{bad:?}");
+        }
+    }
+
+    /// Only a test of a parameter's own type tag, or an `or` of such tests,
+    /// is kept through `i32.or`.
+    #[test]
+    fn only_parameter_tag_tests_are_joined() {
+        let tag_of = |v: StackVal| {
+            StackVal::BinOp(
+                Shared::new(v),
+                BinOper::And,
+                Shared::new(StackVal::I64(255)),
+            )
+        };
+        let test = |v: StackVal, op: CmpOp, k: i64| {
+            StackVal::Compare(Shared::new(v), op, Shared::new(StackVal::I64(k)))
+        };
+        let p = |n: &str| StackVal::Param(n.to_string());
+        let a = test(tag_of(p("a")), CmpOp::Ne, 4);
+        let b = test(tag_of(p("b")), CmpOp::Eq, 77);
+        assert!(is_param_tag_test(&a) && is_param_tag_test(&b));
+        let both = StackVal::BinOp(Shared::new(a.clone()), BinOper::Or, Shared::new(b));
+        assert!(is_param_tag_test(&both));
+        // A compare of the parameter itself, of another value's tag, with an
+        // order, or with a constant no tag can hold.
+        for other in [
+            test(p("a"), CmpOp::Ne, 4),
+            test(tag_of(StackVal::Unknown), CmpOp::Ne, 4),
+            test(tag_of(p("a")), CmpOp::LtU, 4),
+            test(tag_of(p("a")), CmpOp::Ne, 256),
+            StackVal::BinOp(
+                Shared::new(a.clone()),
+                BinOper::Or,
+                Shared::new(test(p("a"), CmpOp::Ne, 4)),
+            ),
+        ] {
+            assert!(!is_param_tag_test(&other), "{other:?}");
+        }
+    }
+
+    /// A returned sum of two parameters reads in declared order; nothing
+    /// else is reordered.
+    #[test]
+    fn a_param_sum_reads_in_declared_order() {
+        let params: Vec<FnParam> = ["a", "b"]
+            .iter()
+            .map(|n| FnParam {
+                name: n.to_string(),
+                type_def: ScSpecTypeDef::U64,
+            })
+            .collect();
+        let p = |n: &str| SorobanExpr::Param(n.to_string());
+        let conv = |e: SorobanExpr| SorobanExpr::ValConvert {
+            value: Box::new(e),
+            target_type: "u64".to_string(),
+        };
+        let add = |x: SorobanExpr, y: SorobanExpr| SorobanExpr::Add(Box::new(x), Box::new(y));
+        let same = |x: SorobanExpr, y: SorobanExpr| {
+            format!("{:?}", param_sum_in_declared_order(x, &params)) == format!("{y:?}")
+        };
+        assert!(same(add(p("b"), p("a")), add(p("a"), p("b"))));
+        assert!(same(add(p("a"), p("b")), add(p("a"), p("b"))));
+        assert!(same(
+            conv(add(conv(p("b")), conv(p("a")))),
+            conv(add(conv(p("a")), conv(p("b"))))
+        ));
+        // A subtraction, and a sum with anything but two parameters.
+        let sub = SorobanExpr::Sub(Box::new(p("b")), Box::new(p("a")));
+        assert!(same(sub.clone(), sub));
+        let lit = add(SorobanExpr::U64Literal(1), p("a"));
+        assert!(same(lit.clone(), lit));
+    }
 
     /// A block body ending in `br 0` reaches the block's own end; one ending
     /// in a `br` past it, a `return` or an `unreachable` does not (PR #199

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
 # Rebuild the `tests/fixtures-src` contracts with another soroban-sdk and write
-# the wasm under `tests/fixtures/sdk<major>/`, next to the committed builds
+# the wasm under `tests/fixtures/sdk<major>/` (`sdk<major>_<minor>/` for a
+# minor release, e.g. `sdk30_1/` for 30.1.0), next to the committed builds
 # (which stay as regression inputs for the SDK they were built with).
 #
 # Each crate is copied to a scratch directory, its `soroban-sdk` pin rewritten
@@ -12,7 +13,8 @@
 # user would deploy. `STELLAR` names the CLI binary (default: `stellar`).
 #
 # Usage: scripts/build-fixtures-sdk.sh <sdk-version> [fixture ...]
-#   e.g. scripts/build-fixtures-sdk.sh 30.0.0
+#   e.g. scripts/build-fixtures-sdk.sh 30.0.0   -> tests/fixtures/sdk30/
+#        scripts/build-fixtures-sdk.sh 30.1.0   -> tests/fixtures/sdk30_1/
 set -euo pipefail
 
 SDK="${1:?usage: $0 <sdk-version> [fixture ...]}"
@@ -20,10 +22,19 @@ shift
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 STELLAR="${STELLAR:-stellar}"
 MAJOR="${SDK%%.*}"
-OUT="$REPO_DIR/tests/fixtures/sdk$MAJOR"
+REST="${SDK#*.}"
+MINOR="${REST%%.*}"
+# A minor release gets its own directory, so its builds do not replace the
+# `<major>.0` ones.
+if [ "$MINOR" = "0" ] || [ "$MINOR" = "$SDK" ]; then
+    DIR="sdk$MAJOR"
+else
+    DIR="sdk${MAJOR}_$MINOR"
+fi
+OUT="$REPO_DIR/tests/fixtures/$DIR"
 # A fresh private directory, so nothing another user put under a shared /tmp
 # decides where the crates are copied or what `rm -rf` removes.
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/soroban-ret-fixtures-sdk$MAJOR.XXXXXX")"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/soroban-ret-fixtures-$DIR.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
 if [ "$#" -gt 0 ]; then

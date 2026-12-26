@@ -341,7 +341,12 @@ const EXECUTED_FN_FLOOR: usize = 616;
 /// 20065: a branch that lands on a trap is left to the recovery that reads it
 /// (PR #273 review), so the reflectors' `set_fee_config` and the blend pools'
 /// `set_emissions_config` keep the check they had.
-const HOLE_CASE_CEILING: usize = 20065;
+///
+/// 18010: parameter type checks joined by one `i32.or` are read (issue
+/// #240), so the bodies that sat under `if todo!() { .. }` in aqua-amm,
+/// aqua-rewards, band, blend-backstop, blend-emitter and
+/// fxdao-liquidity-locking-pool are compared.
+const HOLE_CASE_CEILING: usize = 18010;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -426,7 +431,9 @@ const HOLE_CASE_CEILING: usize = 20065;
 /// 228 (see [`HOLE_CASE_CEILING`]).
 ///
 /// 219 (see [`HOLE_CASE_CEILING`]).
-const HOLE_FN_CEILING: usize = 219;
+///
+/// 216 (see [`HOLE_CASE_CEILING`]).
+const HOLE_FN_CEILING: usize = 216;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against

@@ -62,6 +62,7 @@ run `soroban-ret --info <fixture>` to read it back.
 | `test_contracttrait_path_super.wasm` | rs-soroban-sdk | Trait referenced via `super::` path |
 | `test_workspace_contract.wasm` | rs-soroban-sdk | Multi-crate workspace contract |
 | `sdk30/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the five fixtures-src contracts rebuilt with soroban-sdk 30.0.0 (see below) |
+| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt` (see below) |
 
 ## Rebuilds with newer SDKs (`sdk30/`)
 
@@ -83,6 +84,32 @@ SDK 30 builds differ from 26 builds in ways the decompiler has to absorb:
   for map-format events and `#[contracttype]` struct decodes;
 - spec type names reduced by the CLI from fully qualified paths (a raw cargo
   build keeps the paths; the spec reader reduces them the same way).
+
+## Optimized builds with soroban-sdk 30.1 (`sdk30_1/`)
+
+`sdk30_1/` holds the same five contracts rebuilt with soroban-sdk **30.1.0**
+through `stellar contract build` from stellar-cli 30.1.0 (rustc 1.95.0):
+`STELLAR=<path to stellar 30.1.0> scripts/build-fixtures-sdk.sh 30.1.0`. A
+minor release writes to `sdk<major>_<minor>/`, so the 30.0.0 builds stay.
+
+stellar-cli 30.1 runs `wasm-opt` on a build by default (`--optimize`), so
+these are about half the size of the 30.0.0 builds and take shapes the
+unoptimized ones do not:
+
+- every parameter's type tag checked in one condition
+  (`tag(a) != A | tag(b) != B`, an `i32.or` of two compares);
+- an `i128` argument decoded in place: a value block the small form leaves by
+  a `br` carrying the low half, with the high half in a local, and the object
+  form read by direct `obj_to_i128_lo64` / `_hi64` calls;
+- a guard as `if ok { ..; br_if small; ..; br object } trap`, the passing arm
+  leaving by two exits;
+- an `i128` encoded across two exits of one value block (the small form by
+  falling off the end, the object by a `br`).
+
+`integration.rs` (`sdk30_1_builds_decompile_like_their_sdk30_builds`) holds
+each build to the same decompiled source as its 30.0.0 build. The
+compile-back, spec-consistency and equivalence gates sweep this directory
+with the other `sdk*/` ones.
 
 ## Reference sources for accuracy scoring
 
