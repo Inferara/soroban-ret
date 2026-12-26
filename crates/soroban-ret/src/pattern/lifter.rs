@@ -72,6 +72,8 @@ use super::dispatch::{resolve_exports, resolve_exports_generic};
 struct MemoryStore {
     offset: u32,
     value: StackVal,
+    /// The frame word the store wrote, where the lift resolved its address.
+    at: Option<(u32, i32)>,
 }
 
 /// Map a WASM value type to the closest ScSpecTypeDef placeholder.
@@ -8811,38 +8813,41 @@ impl<'a> LiftContext<'a> {
                             // share; the frame holds each where it was put
                             // (issue #66: aqua's `get_protocol_fees`).
                             let tuple = count.and_then(|c| {
-                                self.try_lift_tuple_construct_with_count(c).or_else(|| {
-                                    // A helper's one-element list would be
-                                    // handed back as its element.
-                                    if self.inline_depth > 0 {
-                                        return None;
-                                    }
-                                    // A slot only one path wrote is unknown
-                                    // to a load, and so here (PR #273 review).
-                                    let (id, base) =
-                                        extract_frame_slot_from_stack_val(args.first()?)?;
-                                    if (0..c as i32)
-                                        .any(|i| self.slot_join_tainted(id, base + i * 8))
-                                    {
-                                        cov_mark::hit!(one_path_slot_is_no_element);
-                                        return None;
-                                    }
-                                    let values =
-                                        self.extract_vals_from_frame_slots(args.first()?, c)?;
-                                    let whole = !values.is_empty()
-                                        && !values.iter().any(|v| {
-                                            matches!(
-                                                v,
-                                                SorobanExpr::Void
-                                                    | SorobanExpr::BoolLiteral(false)
-                                                    | SorobanExpr::UnknownVal
-                                            )
-                                        });
-                                    whole.then(|| {
-                                        cov_mark::hit!(vector_read_off_the_frame);
-                                        SorobanExpr::VecConstruct(values)
+                                let buffer =
+                                    args.first().and_then(extract_frame_slot_from_stack_val);
+                                self.try_lift_tuple_construct_with_count(c, buffer)
+                                    .or_else(|| {
+                                        // A helper's one-element list would be
+                                        // handed back as its element.
+                                        if self.inline_depth > 0 {
+                                            return None;
+                                        }
+                                        // A slot only one path wrote is unknown
+                                        // to a load, and so here (PR #273 review).
+                                        let (id, base) =
+                                            extract_frame_slot_from_stack_val(args.first()?)?;
+                                        if (0..c as i32)
+                                            .any(|i| self.slot_join_tainted(id, base + i * 8))
+                                        {
+                                            cov_mark::hit!(one_path_slot_is_no_element);
+                                            return None;
+                                        }
+                                        let values =
+                                            self.extract_vals_from_frame_slots(args.first()?, c)?;
+                                        let whole = !values.is_empty()
+                                            && !values.iter().any(|v| {
+                                                matches!(
+                                                    v,
+                                                    SorobanExpr::Void
+                                                        | SorobanExpr::BoolLiteral(false)
+                                                        | SorobanExpr::UnknownVal
+                                                )
+                                            });
+                                        whole.then(|| {
+                                            cov_mark::hit!(vector_read_off_the_frame);
+                                            SorobanExpr::VecConstruct(values)
+                                        })
                                     })
-                                })
                             });
                             if let Some(tuple_expr) = tuple {
                                 if num_results > 0 {
@@ -11183,9 +11188,16 @@ impl<'a> LiftContext<'a> {
                 let value = self.stack.pop().unwrap_or(StackVal::Unknown);
                 let addr = self.stack.pop().unwrap_or(StackVal::Unknown);
                 self.relay_invalidate_on_store(&addr, *offset);
+                let at = match &addr {
+                    StackVal::FrameSlot(id, slot) if slot.term.is_none() => {
+                        frame_slot_key(slot.base, *offset).map(|word| (*id, word))
+                    }
+                    _ => None,
+                };
                 self.memory_stores.push(MemoryStore {
                     offset: *offset,
                     value: value.clone(),
+                    at,
                 });
                 if let StackVal::FrameSlot(id, slot_off) = addr
                     && let Some(base) = frame_slot_key(slot_off.base, *offset)
@@ -13768,6 +13780,7 @@ impl<'a> LiftContext<'a> {
                             let words: Vec<MemoryStore> = (0..copy_info.limit)
                                 .step_by(copy_info.step as usize)
                                 .map(|o| MemoryStore {
+                                    at: Some((fid, copy_info.dest_base + o as i32)),
                                     offset: (copy_info.dest_base + o as i32) as u32,
                                     value: frame_slots
                                         .get(&(fid, copy_info.dest_base + o as i32))
@@ -18591,7 +18604,7 @@ impl<'a> LiftContext<'a> {
                     };
                     if vname.as_deref() == Some(&field_names[0]) {
                         let values = self
-                            .extract_recent_stores(count)
+                            .extract_recent_stores(count, None)
                             .or_else(|| self.extract_vals_from_frame_slots(&raw_args[1], count))?;
                         return Some(SorobanExpr::EnumConstruct {
                             type_name: union_name.clone(),
@@ -18612,7 +18625,7 @@ impl<'a> LiftContext<'a> {
         // Reject all-UnknownVal results from extract_recent_stores — those are stale
         // initialization values; the real values may be in frame_slots.
         let values = self
-            .extract_recent_stores(count)
+            .extract_recent_stores(count, None)
             .filter(|v| !v.iter().all(|e| matches!(e, SorobanExpr::UnknownVal)))
             .or_else(|| self.extract_vals_from_frame_slots(&raw_args[1], count))?;
         let fields: Vec<(String, SorobanExpr)> = field_names.into_iter().zip(values).collect();
@@ -18687,7 +18700,7 @@ impl<'a> LiftContext<'a> {
         // Reject if all values are UnknownVal — this indicates stale initialization
         // values (from frame setup loops) that were replaced by the stale-init filter.
         // In this case, the real values may be in frame_slots (from a prior inlined call).
-        let values = self.extract_recent_stores(count)?;
+        let values = self.extract_recent_stores(count, None)?;
         if values.iter().all(|v| matches!(v, SorobanExpr::UnknownVal)) {
             return None;
         }
@@ -18953,18 +18966,24 @@ impl<'a> LiftContext<'a> {
             return None;
         }
         let count = extract_u32_from_expr(&args[1])?;
-        self.try_lift_tuple_construct_with_count(count)
+        self.try_lift_tuple_construct_with_count(count, None)
     }
 
     /// Lift tuple/struct construction from memory stores given a known element count.
     /// Shared by both the host-call path and the wrapper-interception path.
-    fn try_lift_tuple_construct_with_count(&mut self, count: u32) -> Option<SorobanExpr> {
+    /// `buffer` is the frame word the elements start at, where the caller
+    /// has the pointer.
+    fn try_lift_tuple_construct_with_count(
+        &mut self,
+        count: u32,
+        buffer: Option<(u32, i32)>,
+    ) -> Option<SorobanExpr> {
         if count == 0 {
             return None;
         }
 
         // Extract recent memory stores as values
-        let values = self.extract_recent_stores(count)?;
+        let values = self.extract_recent_stores(count, buffer)?;
 
         // Replace stale init placeholders with UnknownVal. The SDK initializes
         // tuple memory with Void (tag 0x02) before calling vec_unpack, but the
@@ -19139,6 +19158,41 @@ impl<'a> LiftContext<'a> {
         None
     }
 
+    /// The stores that wrote the `count` words of the buffer at `(id, base)`,
+    /// in address order: for each word the last store resolved to it, where
+    /// the frame still holds that store's value (nothing else wrote the word
+    /// since), every path here made that store, and every store after the oldest of them is resolved too (an
+    /// unresolved one may have written any word).
+    fn element_stores(&self, id: u32, base: i32, count: usize) -> Option<Vec<usize>> {
+        let slots = self.frame_slots.borrow();
+        let mut found = Vec::with_capacity(count);
+        for k in 0..count {
+            let word = (
+                id,
+                base.checked_add(i32::try_from(k).ok()?.checked_mul(8)?)?,
+            );
+            let i = self
+                .memory_stores
+                .iter()
+                .rposition(|s| s.at == Some(word))?;
+            // A value one path or one loop iteration left is not the element
+            // (PR #276 review: a loop that writes an element again).
+            if slots.get(&word) != Some(&self.memory_stores[i].value) {
+                return None;
+            }
+            if self.slot_join_tainted(word.0, word.1) {
+                cov_mark::hit!(one_iteration_store_is_no_element);
+                return None;
+            }
+            found.push(i);
+        }
+        let oldest = *found.iter().min()?;
+        self.memory_stores[oldest..]
+            .iter()
+            .all(|s| s.at.is_some())
+            .then_some(found)
+    }
+
     /// Take the last `count` memory stores with distinct offsets, sort by offset,
     /// and convert to expressions. Returns None if there are fewer than `count`
     /// distinct offsets available.
@@ -19148,10 +19202,42 @@ impl<'a> LiftContext<'a> {
     /// a loop. The copy loop produces I64Store instructions at the same static
     /// offset (0), duplicating earlier stores. Walking backwards and skipping
     /// duplicate offsets recovers the original distinct elements.
-    fn extract_recent_stores(&mut self, count: u32) -> Option<Vec<SorobanExpr>> {
+    ///
+    /// With the buffer's address (`buffer`), the elements are first looked
+    /// for by the word each store wrote ([`Self::element_stores`]): two
+    /// elements stored through two pointers share the instruction's offset,
+    /// and by offset one of them is a duplicate of the other (issue #66:
+    /// aqua-rewards's `swap` built its pair from the second element and a
+    /// limb of an unrelated `i128`).
+    fn extract_recent_stores(
+        &mut self,
+        count: u32,
+        buffer: Option<(u32, i32)>,
+    ) -> Option<Vec<SorobanExpr>> {
         let count = count as usize;
         if self.memory_stores.len() < count {
             return None;
+        }
+        if let Some((id, base)) = buffer
+            && let Some(mut found) = self.element_stores(id, base, count)
+        {
+            cov_mark::hit!(elements_by_the_word_stored);
+            let values: Vec<SorobanExpr> = found
+                .iter()
+                .map(|i| {
+                    stack_val_to_expr(
+                        &self.memory_stores[*i].value,
+                        self.params,
+                        self.registry,
+                        Some(&self.frame_slots.borrow()),
+                    )
+                })
+                .collect();
+            found.sort_unstable();
+            for i in found.into_iter().rev() {
+                self.memory_stores.remove(i);
+            }
+            return Some(values);
         }
 
         // Walk backwards to find `count` stores with distinct static offsets.
@@ -19170,6 +19256,22 @@ impl<'a> LiftContext<'a> {
 
         if indices.len() < count {
             return None;
+        }
+        // Where the lift resolved the stores the offsets picked, they must be
+        // able to be this list's elements (PR #276 review: with the read by
+        // word refused, the list was again its second element and an
+        // unrelated store).
+        if let Some(buffer) = buffer {
+            let mut by_offset = indices.clone();
+            by_offset.sort_by_key(|i| self.memory_stores[*i].offset);
+            let at: Vec<Option<(u32, i32)>> = by_offset
+                .iter()
+                .map(|i| self.memory_stores[*i].at)
+                .collect();
+            if !words_can_be_the_elements(&at, buffer) {
+                cov_mark::hit!(store_to_another_word_is_no_element);
+                return None;
+            }
         }
         // Remove selected stores from memory_stores (in reverse index order
         // so that earlier indices remain valid after each removal).
@@ -19194,6 +19296,37 @@ impl<'a> LiftContext<'a> {
 
         Some(exprs)
     }
+}
+
+/// Whether stores to the words `at` (where resolved), taken in element order,
+/// can be the elements of the list at `buffer`. The SDK builds some lists in
+/// one array and copies it to the buffer, so the words need not be the
+/// buffer's; but a store to another word of the buffer itself is not that
+/// element, and stores all resolved are one array's only as one run of words.
+fn words_can_be_the_elements(at: &[Option<(u32, i32)>], buffer: (u32, i32)) -> bool {
+    let word = |from: i32, k: usize| {
+        i32::try_from(k)
+            .ok()
+            .and_then(|k| k.checked_mul(8))
+            .and_then(|k| from.checked_add(k))
+    };
+    let (id, base) = buffer;
+    let end = word(base, at.len());
+    let in_place = at.iter().enumerate().all(|(k, at)| match at {
+        Some((i, w)) if *i == id && *w >= base && end.is_none_or(|end| *w < end) => {
+            Some(*w) == word(base, k)
+        }
+        _ => true,
+    });
+    let one_run = match at.iter().copied().collect::<Option<Vec<_>>>() {
+        Some(all) => all.first().is_none_or(|(i, first)| {
+            all.iter()
+                .enumerate()
+                .all(|(k, w)| word(*first, k).is_some_and(|word| *w == (*i, word)))
+        }),
+        None => true,
+    };
+    in_place && one_run
 }
 
 thread_local! {
@@ -47279,6 +47412,33 @@ mod tests {
     }
 
     // ----- frame_slot_key (Phase 4.1) ----------------------------------
+
+    /// The stores the offsets pick for a list at words `16, 24` of frame 0.
+    #[test]
+    fn picked_stores_must_be_able_to_be_the_elements() {
+        let list = (0, 16);
+        let at = |words: &[i32]| words.iter().map(|w| Some((0, *w))).collect::<Vec<_>>();
+        // The list's own words, or an array apart from it that is copied in.
+        assert!(words_can_be_the_elements(&at(&[16, 24]), list));
+        assert!(words_can_be_the_elements(&at(&[0, 8]), list));
+        assert!(words_can_be_the_elements(
+            &[Some((3, 16)), Some((3, 24))],
+            list
+        ));
+        // A store whose address is not known may be any element.
+        assert!(words_can_be_the_elements(&[None, Some((0, 24))], list));
+        assert!(words_can_be_the_elements(&[Some((0, 40)), None], list));
+        // The second element's store taken for the first.
+        assert!(!words_can_be_the_elements(&at(&[24, 32]), list));
+        assert!(!words_can_be_the_elements(&[Some((0, 24)), None], list));
+        // Two stores that are no one array.
+        assert!(!words_can_be_the_elements(&at(&[16, 32]), list));
+        assert!(!words_can_be_the_elements(&at(&[48, 40]), list));
+        assert!(!words_can_be_the_elements(
+            &[Some((3, 0)), Some((4, 8))],
+            list
+        ));
+    }
 
     #[test]
     fn frame_slot_key_handles_zero_offset() {
