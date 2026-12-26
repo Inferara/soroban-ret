@@ -5913,6 +5913,51 @@ fn sdk30_1_small_contract_layouts_keep_their_guards() {
     );
 }
 
+/// One function alone in its contract, an `i128` checked and then stored,
+/// in two optimized soroban-sdk 30.1.0 builds (PR #280 review, round 2).
+/// The check is a `br_if` to a block at the end of the function, which the
+/// walk reads past unless a rule turns it into a guard:
+///
+/// - `guard_store`: the block calls the host's `fail_with_error` itself, no
+///   wrapper left around the import. It is the guard's contract error, and
+///   the guard is read.
+/// - `panic_store`: a plain `panic!()`, a bare trap. The check is lost, so
+///   the amount the encode after it would name is not answered for: the
+///   store shows a hole, where it read as a clean `set(&who, &amount)` with
+///   no check in front of it.
+#[test]
+fn sdk30_1_lone_checked_store_keeps_its_check_or_a_hole() {
+    cov_mark::check!(fail_with_error_tail_calls_the_import);
+    cov_mark::check!(branch_to_a_trap_passed_over);
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_guard_store.wasm"
+    ))
+    .unwrap();
+    let body = fn_body_squashed(&src, "store_positive");
+    assert!(
+        body.starts_with(
+            "{ who.require_auth(); if amount <= 0 { \
+             panic_with_error!(&env, Error::NotPositive); } env.storage()"
+        ),
+        "the check is read:\n{src}"
+    );
+    assert!(
+        !body.ends_with("panic_with_error!(&env, Error::NotPositive); }"),
+        "and is not the end of every call:\n{src}"
+    );
+
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_panic_store.wasm"
+    ))
+    .unwrap();
+    let body = fn_body_squashed(&src, "store_positive");
+    assert!(
+        !body.contains("&amount"),
+        "the stored amount is not shown as read:\n{src}"
+    );
+    assert!(body.contains("todo!(\"unknown value\")"), "{src}");
+}
+
 /// SDK 30 names a contract's own error enum in the spec where SDK 26 wrote the
 /// built-in `Error`, so the SDK 30 build of `sub_u64` recovers the variant.
 #[test]

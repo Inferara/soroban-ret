@@ -353,7 +353,12 @@ const EXECUTED_FN_FLOOR: usize = 616;
 /// answer for in an optimized build (an add behind a check, a division, a
 /// saturating add) and leaves a hole, where it used to guess `a + b`; two are
 /// `sum_authed`, which keeps a hole in front of its recovered body.
-const HOLE_CASE_CEILING: usize = 20554;
+///
+/// 20794 with the two one-function stores of a checked `i128` (PR #280
+/// review, round 2): 240 cases. `guard_store`'s check is read and compared,
+/// and its stored amount is a hole (48 cases); `panic_store`'s check is not
+/// read, so its amount is not answered for (192 cases).
+const HOLE_CASE_CEILING: usize = 20794;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -443,7 +448,9 @@ const HOLE_CASE_CEILING: usize = 20554;
 ///
 /// 226: ten functions of the two soroban-sdk 30.1.0 arithmetic fixtures (see
 /// [`HOLE_CASE_CEILING`]).
-const HOLE_FN_CEILING: usize = 226;
+///
+/// 228: `store_positive` in `guard_store` and in `panic_store`.
+const HOLE_FN_CEILING: usize = 228;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against

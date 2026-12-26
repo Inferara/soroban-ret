@@ -62,7 +62,7 @@ run `soroban-ret --info <fixture>` to read it back.
 | `test_contracttrait_path_super.wasm` | rs-soroban-sdk | Trait referenced via `super::` path |
 | `test_workspace_contract.wasm` | rs-soroban-sdk | Multi-crate workspace contract |
 | `sdk30/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the five fixtures-src contracts rebuilt with soroban-sdk 30.0.0 (see below) |
-| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and two arithmetic contracts built only that way (see below) |
+| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and four small contracts built only that way (see below) |
 
 ## Rebuilds with newer SDKs (`sdk30/`)
 
@@ -131,8 +131,21 @@ encode_shapes`):
   stays under an unknown test, because the walk has no statement for the
   `return` it ends in (`sdk30_1_small_contract_layouts_keep_their_guards`).
 
-Both carry holes, so the compile-back gate skips them; the equivalence gate
-runs what they do read against the original.
+Two more hold one function each, an `i128` checked and then stored. Alone
+in its contract the check is a `br_if` to a block at the end of the function
+(`scripts/build-fixtures-sdk.sh 30.1.0 guard_store panic_store`,
+`sdk30_1_lone_checked_store_keeps_its_check_or_a_hole`):
+
+- `test_guard_store.wasm` (`tests/fixtures-src/guard_store`, the
+  `stellar contract init` release profile): the block calls the host's
+  `fail_with_error` itself, with no wrapper around the import. The check is
+  read as the guard it is.
+- `test_panic_store.wasm` (`tests/fixtures-src/panic_store`, size-optimized
+  without LTO): a plain `panic!()`, a bare trap. The decompiler does not read
+  the check, and so does not show the stored amount as read either.
+
+All four carry holes, so the compile-back gate skips them; the equivalence
+gate runs what they do read against the original.
 
 ## Reference sources for accuracy scoring
 

@@ -71,17 +71,35 @@ Two cases stay visibly incomplete where a clean body would be wrong:
   in a `return` the walk has no statement for. Folded away, the failures
   placed after the `if` read as the end of every call.
 
+A check that is a `br_if` to a block at the end of the function (a lone
+function's layout) is read past by the walk unless a rule turns it into a
+guard:
+
+- a block that calls the host's `fail_with_error` itself, with no wrapper
+  left around the import, is the guard's contract error, as the wrapped
+  call already was. The check is read: `if amount <= 0 {
+  panic_with_error!(..) }` where the output ended in the error on every
+  call;
+- after any other such branch that tests a parameter, a value block's exits
+  are not read as one value, and a block whose trap came out as no statement
+  does not hand on a parameter whole. The store behind a lost `panic!()`
+  check shows a hole, not a clean `set(&who, &amount)`;
+- a join that is refused leaves one unknown value, so the values after it on
+  the stack keep their places.
+
 Two contracts built only with soroban-sdk 30.1.0 hold these shapes:
 `test_arith_shapes` (eleven small functions) and `test_encode_shapes` (three
 of them under the release profile of a `stellar contract init` project,
-which the optimizer lays out another way).
+which the optimizer lays out another way). Two more hold the lone checked
+store: `test_guard_store` and `test_panic_store`.
 
 Measured against soroban-sdk 30.1.0: corpus soundness 0 errors, 24 of 24
-contracts compile; equivalence 0 divergences; restoration 86.6 → 86.7. Cases
-reaching a hole on the contracts measured before: 20065 → 18010, in 219 →
-216 functions (the un-nested bodies are now compared, and match). The two
-new contracts add 2544 in ten functions, the arithmetic left as holes, so
-the ceilings are 20554 and 226.
+contracts compile; equivalence 0 divergences; restoration 86.7, as before
+(two contracts improve, none is reduced). Cases reaching a hole on the
+contracts measured before: 20065 → 18010, in 219 → 216 functions (the
+un-nested bodies are now compared, and match). The four new contracts add
+2784 in twelve functions, the arithmetic and the stored amounts left as
+holes, so the ceilings are 20794 and 228.
 
 ### Fixed — code the passes cut at a stray trap leaves a hole (issue #80)
 

@@ -11405,6 +11405,15 @@ impl<'a> LiftContext<'a> {
                     if !cond.as_ref().is_some_and(is_a_test_the_output_repeats) {
                         UNREAD_TESTS.with(|n| n.set(n.get() + 1));
                     }
+                    if cond
+                        .as_ref()
+                        .is_some_and(|c| !is_a_test_made_elsewhere(c) && reads_a_param(c))
+                        && TRAP_BOUND_BRANCHES
+                            .with(|t| t.borrow().contains(&(instr as *const WasmInstr as usize)))
+                    {
+                        cov_mark::hit!(branch_to_a_trap_passed_over);
+                        LOST_TRAP_BRANCHES.with(|n| n.set(n.get() + 1));
+                    }
                 }
                 self.note_block_exit(instr);
             }
@@ -12158,9 +12167,17 @@ impl<'a> LiftContext<'a> {
                 .count();
             unseen > returns
                 || r.exits.get(&key).is_some_and(|exits| {
-                    exits
-                        .iter()
-                        .any(|v| !top.is_some_and(|t| same_wide_value(v, t).is_some()))
+                    // After a lost check, only the same value outright.
+                    let lost = LOST_TRAP_BRANCHES.with(|n| n.get()) > 0;
+                    exits.iter().any(|v| {
+                        !top.is_some_and(|t| {
+                            if lost {
+                                v == t
+                            } else {
+                                same_wide_value(v, t).is_some()
+                            }
+                        })
+                    })
                 })
         });
         if differs && let Some(top) = self.stack.last_mut() {
@@ -15702,8 +15719,8 @@ impl<'a> LiftContext<'a> {
         // Not when the block holds a trap that came out as no statement:
         // the check in front of it is lost, and a value read as whole
         // would hide that (PR #280 review: `if a <= b { fail } store(a)`
-        // came out as the store alone). The stack is left as it was, and
-        // the consumer reads a hole.
+        // came out as the store alone). The block's value is then unknown,
+        // and the consumer reads a hole.
         // A trap at the top level of what the block emitted is lost the
         // same way: the walk passed over the branch around it.
         let guard_lost = traps
@@ -15714,18 +15731,34 @@ impl<'a> LiftContext<'a> {
                 });
                 fails && !new.iter().any(is_panic_stmt)
             });
-        if guard_lost && self.stack.len() > base + 1 {
-            cov_mark::hit!(value_block_with_a_lost_trap_not_joined);
+        let guard_lost = guard_lost || LOST_TRAP_BRANCHES.with(|n| n.get()) > 0;
+        // With one value left (the other exit's was carried out of an `if`
+        // arm, whose stack is dropped), that value is not answered for
+        // either.
+        if guard_lost
+            && self.stack.len() == base + 1
+            && let Some(top) = self.stack.last_mut()
+            && (small_wide_form_of(top).is_some() || matches!(top, StackVal::Param(_)))
+        {
+            cov_mark::hit!(value_of_a_block_with_a_lost_trap_is_unknown);
+            *top = StackVal::Unknown;
         }
-        if self.stack.len() > base + 1 && !guard_lost {
+        if self.stack.len() > base + 1 {
             let mut joined = self.stack.get(base).cloned();
             for v in &self.stack[base + 1..] {
                 joined = joined.and_then(|j| same_wide_value(&j, v).cloned());
             }
             if let Some(v) = joined {
-                cov_mark::hit!(value_block_exits_name_one_value);
                 self.stack.truncate(base);
-                self.stack.push(v);
+                // Still one value, so the stack is one deep either way: the
+                // values after it keep their places.
+                if guard_lost {
+                    cov_mark::hit!(value_block_with_a_lost_trap_not_joined);
+                    self.stack.push(StackVal::Unknown);
+                } else {
+                    cov_mark::hit!(value_block_exits_name_one_value);
+                    self.stack.push(v);
+                }
             }
         }
     }
@@ -20058,6 +20091,8 @@ fn lift_function_body_once(
     });
     TOP_BLOCK_RETURN_VALUE.with(|v| *v.borrow_mut() = None);
     UNREAD_TESTS.with(|n| n.set(0));
+    LOST_TRAP_BRANCHES.with(|n| n.set(0));
+    TRAP_BOUND_BRANCHES.with(|t| t.borrow_mut().clear());
     DECODED_INT128_FIELDS.with(|f| f.borrow_mut().clear());
     ARM_TRAP_LABELS.with(|t| {
         TRAP_BRANCH_GUARDS.with(|g| {
@@ -24308,6 +24343,11 @@ fn arm_trap_labels(
                 SB::Instruction(_) => {}
             }
         }
+        if let SB::Instruction(ins @ WI::BrIf(k)) = b
+            && enclosing.iter().rev().nth(*k as usize) == Some(&LabelEnd::Traps)
+        {
+            TRAP_BOUND_BRANCHES.with(|t| t.borrow_mut().insert(ins as *const WI as usize));
+        }
         match b {
             SB::Block { body, .. } => {
                 enclosing.push(traps_after);
@@ -25642,6 +25682,17 @@ thread_local! {
     /// with a test the output does not make again (see
     /// [`is_a_test_the_output_repeats`]).
     static UNREAD_TESTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The `br_if`s of the function being lifted whose label only traps
+    /// (collected by [`arm_trap_labels`]), by address.
+    static TRAP_BOUND_BRANCHES: RefCell<std::collections::HashSet<usize>> =
+        RefCell::new(std::collections::HashSet::new());
+    /// How many of them the walk passed over with no statement, on a test
+    /// the output does not repeat: checks of the contract's own that are
+    /// lost. What a later value block's exits carry is then not read as one
+    /// value, so the consumer shows a hole (PR #280 review: `if a <= 0 {
+    /// fail } store(a)` came out as a clean store, then the failure on
+    /// every call).
+    static LOST_TRAP_BRANCHES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// For each `loop` of the function being lifted, by the address of its
     /// body: what a branch to each label around it leads to, the innermost
     /// first (see [`arm_trap_labels`]).
@@ -41361,6 +41412,16 @@ fn is_fail_with_error_tail(
             {
                 has_fail_with_error = true;
             }
+            // An optimized build inlines the wrappers away and calls the
+            // import itself (PR #280 review).
+            StructuredBlock::Instruction(WasmInstr::Call(idx))
+                if module.imports.get_by_index(*idx).is_some_and(|h| {
+                    h.module == HostModule::Context && h.name == "fail_with_error"
+                }) =>
+            {
+                cov_mark::hit!(fail_with_error_tail_calls_the_import);
+                has_fail_with_error = true;
+            }
             StructuredBlock::Instruction(_) => {}
             _ => return false,
         }
@@ -47011,7 +47072,34 @@ fn reads_its_returned_value(stmts: &[SorobanStmt]) -> bool {
 ///
 /// Any other is a check the walk read in full and dropped, the contract's
 /// own (`if b < 5 { panic!() }`) or a division's.
+/// Whether `v` is computed from a parameter. A test of one is the
+/// contract's own; a test of nothing the walk read (`? != 11`, the tag of
+/// an `i128` decoded in place) is not known to be.
+fn reads_a_param(v: &StackVal) -> bool {
+    match v {
+        StackVal::Param(_) => true,
+        StackVal::Compare(a, _, b) | StackVal::BinOp(a, _, b) => {
+            reads_a_param(a) || reads_a_param(b)
+        }
+        StackVal::Eqz(a) => reads_a_param(a),
+        StackVal::I128Limb { value, .. } => reads_a_param(value),
+        StackVal::Select {
+            cond,
+            then_val,
+            else_val,
+        } => reads_a_param(cond) || reads_a_param(then_val) || reads_a_param(else_val),
+        _ => false,
+    }
+}
+
 fn is_a_test_the_output_repeats(cond: &StackVal) -> bool {
+    stack_val_contains_unknown(cond) || is_a_test_made_elsewhere(cond)
+}
+
+/// The first three of those: a test the output makes by other means. One
+/// with an unread part is not known to be made at all, so a branch to a
+/// trap on it is a lost check like any other.
+fn is_a_test_made_elsewhere(cond: &StackVal) -> bool {
     fn carry(v: &StackVal) -> bool {
         let own = |x: &StackVal, y: &StackVal| matches!(x, StackVal::BinOp(p, BinOper::Add | BinOper::Sub, q) if **p == *y || **q == *y);
         match v {
@@ -47029,7 +47117,7 @@ fn is_a_test_the_output_repeats(cond: &StackVal) -> bool {
             _ => false,
         }
     }
-    constant(cond) || stack_val_contains_unknown(cond) || carry(cond) || is_param_tag_test(cond)
+    constant(cond) || carry(cond) || is_param_tag_test(cond)
 }
 
 /// Whether `stmts` test a carry ([`tests_a_carry`]) anywhere but in a guard
@@ -47372,10 +47460,14 @@ mod tests {
 
     /// A value block that holds a trap, with no statement for it or with a
     /// trap on no condition, lost the check in front of the trap: its exits
-    /// are not read as one value (PR #280 review).
+    /// are not read as one value, and neither is the one value left when
+    /// the other exit's was dropped with its `if` arm. The same after a
+    /// branch to a trap the walk passed over (PR #280 review). The block
+    /// still leaves one value, so the stack is one deep either way.
     #[test]
     fn a_value_block_that_lost_its_trap_is_not_joined() {
         cov_mark::check!(value_block_with_a_lost_trap_not_joined);
+        cov_mark::check!(value_of_a_block_with_a_lost_trap_is_unknown);
         let wasm = empty_lift_module();
         let reg = empty_registry();
         let rt = None;
@@ -47403,26 +47495,47 @@ mod tests {
             then_body: vec![trap()],
             else_body: Vec::new(),
         };
-        let cases: [(bool, Vec<SorobanStmt>, bool); 4] = [
-            (false, vec![], true),
-            (true, vec![guard()], true),
-            (true, vec![], false),
-            (true, vec![trap()], false),
+        // (the block holds a trap, what it emitted, branches to a trap
+        // passed over before it, the values its exits left, the value read)
+        type Case = (bool, Vec<SorobanStmt>, u32, Vec<StackVal>, StackVal);
+        let cases: [Case; 9] = [
+            (false, vec![], 0, vec![small(), x()], x()),
+            (true, vec![guard()], 0, vec![small(), x()], x()),
+            (true, vec![], 0, vec![small(), x()], StackVal::Unknown),
+            (true, vec![trap()], 0, vec![small(), x()], StackVal::Unknown),
+            (false, vec![], 1, vec![small(), x()], StackVal::Unknown),
+            // One value left.
+            (true, vec![guard()], 0, vec![small()], small()),
+            (true, vec![], 0, vec![small()], StackVal::Unknown),
+            (true, vec![], 0, vec![x()], StackVal::Unknown),
+            (false, vec![], 1, vec![x()], StackVal::Unknown),
         ];
-        for (traps, emitted, joined) in cases {
+        for (traps, emitted, passed_over, exits, want) in cases {
             let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![], 0);
-            ctx.stack = vec![small(), x()];
-            let what = format!("traps: {traps}, emitted: {emitted:?}");
+            let what = format!("traps: {traps}, emitted: {emitted:?}, {passed_over}, {exits:?}");
+            // A value below the block's keeps its place.
+            ctx.stack = [vec![StackVal::I64(7)], exits].concat();
             ctx.stmts = emitted;
+            LOST_TRAP_BRANCHES.with(|n| n.set(passed_over));
             let mut pending = Some(PendingJoin {
-                base: 0,
+                base: 1,
                 traps,
                 stmts: 0,
             });
             ctx.settle_value_block_join(&mut pending);
-            assert_eq!(ctx.stack == vec![x()], joined, "{what}");
-            assert_eq!(ctx.stack.len() == 2, !joined, "{what}");
+            LOST_TRAP_BRANCHES.with(|n| n.set(0));
+            assert_eq!(ctx.stack, vec![StackVal::I64(7), want], "{what}");
         }
+        // Values that do not name one value are left as they were.
+        let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![], 0);
+        let two = vec![x(), StackVal::Param("b".to_string())];
+        ctx.stack = two.clone();
+        ctx.settle_value_block_join(&mut Some(PendingJoin {
+            base: 0,
+            traps: true,
+            stmts: 0,
+        }));
+        assert_eq!(ctx.stack, two);
     }
 
     /// The tests the walk may pass over, and the ones that make a
@@ -47464,6 +47577,21 @@ mod tests {
         ] {
             assert!(!is_a_test_the_output_repeats(&own), "{own:?}");
         }
+
+        // A branch to a trap passed over is a lost check when it tests a
+        // parameter by other than its type or a carry: also with a part the
+        // walk did not read, and not when it read none of it.
+        let lost = |c: &StackVal| !is_a_test_made_elsewhere(c) && reads_a_param(c);
+        let half_read = StackVal::Eqz(Shared::new(StackVal::Select {
+            cond: Shared::new(StackVal::Unknown),
+            then_val: Shared::new(cmp(p("a"), CmpOp::LtS, k(0))),
+            else_val: Shared::new(k(0)),
+        }));
+        assert!(is_a_test_the_output_repeats(&half_read) && lost(&half_read));
+        assert!(lost(&cmp(p("b"), CmpOp::LtU, k(5))));
+        assert!(!lost(&cmp(StackVal::Unknown, CmpOp::Ne, k(11))));
+        assert!(!lost(&cmp(sum(), CmpOp::LtU, p("b"))));
+        assert!(!lost(&cmp(k(0), CmpOp::Eq, k(1))));
 
         // In the output: a carry test that picks a value is not answered
         // for; one that only traps is the `+` itself.
