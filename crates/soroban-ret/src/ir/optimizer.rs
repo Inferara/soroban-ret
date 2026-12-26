@@ -6780,7 +6780,12 @@ fn remove_redundant_lets(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
             // Uses after a redefinition refer to the later binding, not this one.
             let redef_limit = find_next_redef(&stmts[i + 1..], name);
             let (uses, in_loop) = count_local_uses(&stmts[i + 1..i + 1 + redef_limit], idx);
-            let side_effect = expr_has_side_effects(value);
+            // A call or a change made inside the value (`<call> - x`, once
+            // a call's binding was inlined into its one reader) is not the
+            // value's own kind, and it still runs: where, and how often,
+            // matters as it does for a value that is one.
+            let own_effect = expr_has_side_effects(value);
+            let side_effect = own_effect || makes_a_call_or_change(value);
 
             // Dead store: never used and no side effects → drop it.
             if uses == 0 && !side_effect {
@@ -6807,14 +6812,30 @@ fn remove_redundant_lets(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
 
             // Dead store with side effects: never used but the expression
             // might have side effects → keep the expression, drop the binding.
-            if uses == 0 && side_effect && !*mutable {
-                let redef_at = i + 1 + redef_limit;
-                let SorobanStmt::Let { value, .. } = stmts.remove(i) else {
+            // A mutable one whose value is itself the effect stays as it is.
+            if uses == 0 && side_effect && (!*mutable || !own_effect) {
+                if !own_effect {
+                    cov_mark::hit!(dead_let_with_a_call_inside_kept);
+                }
+                let SorobanStmt::Let {
+                    name,
+                    mutable,
+                    value,
+                } = stmts.remove(i)
+                else {
                     unreachable!()
                 };
-                stmts.insert(i, SorobanStmt::Expr(value));
+                if mutable {
+                    // Top-level statements stay where they are: the
+                    // redefinition's place is unchanged.
+                    remove_dead_assigns(&mut stmts[i..], &name);
+                }
+                let kept = remains_of_unread_value(value);
+                let redef_at = i + kept.len() + redef_limit;
+                let next = i + kept.len();
+                stmts.splice(i..i, kept);
                 replace_redefining_let_read(&mut stmts, redef_at, idx, None);
-                i += 1;
+                i = next;
                 continue;
             }
 
@@ -6907,6 +6928,7 @@ fn remove_redundant_lets(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
         } = &stmts[i]
             && let Some(idx) = let_name_to_local_idx(name)
             && !expr_has_side_effects(value)
+            && !makes_a_call_or_change(value)
         {
             // Check if we've seen an identical value before
             let seen = (value.clone(), idx, name.clone());
@@ -6923,6 +6945,98 @@ fn remove_redundant_lets(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
     }
 
     stmts
+}
+
+/// Whether `e` is itself a contract call or a change the host records: a
+/// storage write, an authorization, an event, a random draw, a log line.
+/// Reads are not counted, and neither is a host function of the modules
+/// that only compute values (integers, buffers, vectors, maps, hashes).
+fn is_call_or_change(e: &SorobanExpr) -> bool {
+    if let SorobanExpr::RawHostCall { module, .. } = e {
+        return !["Int", "Buf", "Vec", "Map", "Crypto"].contains(&module.as_str());
+    }
+    matches!(
+        e,
+        SorobanExpr::InvokeContract { .. }
+            | SorobanExpr::TryInvokeContract { .. }
+            | SorobanExpr::StorageSet { .. }
+            | SorobanExpr::StorageRemove { .. }
+            | SorobanExpr::StorageExtendTtl { .. }
+            | SorobanExpr::ExtendInstanceAndCodeTtl { .. }
+            | SorobanExpr::RequireAuth(_)
+            | SorobanExpr::RequireAuthForArgs { .. }
+            | SorobanExpr::AuthorizeAsCurrContract(_)
+            | SorobanExpr::PublishEvent { .. }
+            | SorobanExpr::PrngReseed(_)
+            | SorobanExpr::PrngBytesNew(_)
+            | SorobanExpr::PrngU64InRange { .. }
+            | SorobanExpr::PrngVecShuffle(_)
+            | SorobanExpr::Log(_)
+    )
+}
+
+/// Whether `value` makes a call or a change ([`is_call_or_change`]) at any
+/// depth.
+fn makes_a_call_or_change(value: &SorobanExpr) -> bool {
+    contains_expr(value, &is_call_or_change)
+}
+
+/// Whether `test` holds for `e` or for an expression inside it.
+fn contains_expr(e: &SorobanExpr, test: &dyn Fn(&SorobanExpr) -> bool) -> bool {
+    if test(e) {
+        return true;
+    }
+    let mut found = false;
+    crate::ir::correctness::for_each_subexpr(e, &mut |child| {
+        found = found || contains_expr(child, test);
+    });
+    found
+}
+
+/// What is left of a value nobody reads, as statements: nothing when it
+/// does nothing; itself when it is an effect; otherwise the effects inside
+/// it, in the order it makes them, when arithmetic, comparisons and
+/// conversions are all that stands around them (`<call> - x` leaves
+/// `<call>;`). An effect anywhere else (a choice's arm, an argument) may not
+/// run every time, and the value is kept whole.
+fn remains_of_unread_value(value: SorobanExpr) -> Vec<SorobanStmt> {
+    fn always_made(e: &SorobanExpr, out: &mut Vec<SorobanExpr>) -> bool {
+        if expr_has_side_effects(e) {
+            out.push(e.clone());
+            return true;
+        }
+        match e {
+            SorobanExpr::Add(a, b)
+            | SorobanExpr::Sub(a, b)
+            | SorobanExpr::Mul(a, b)
+            | SorobanExpr::Shl(a, b)
+            | SorobanExpr::Div(a, b)
+            | SorobanExpr::Rem(a, b)
+            | SorobanExpr::Eq(a, b)
+            | SorobanExpr::Ne(a, b)
+            | SorobanExpr::Lt(a, b)
+            | SorobanExpr::Le(a, b)
+            | SorobanExpr::Gt(a, b)
+            | SorobanExpr::Ge(a, b) => always_made(a, out) && always_made(b, out),
+            SorobanExpr::Not(a)
+            | SorobanExpr::ValConvert { value: a, .. }
+            | SorobanExpr::CastAs { value: a, .. } => always_made(a, out),
+            _ => !contains_expr(e, &expr_has_side_effects),
+        }
+    }
+    if expr_has_side_effects(&value) {
+        return vec![SorobanStmt::Expr(value)];
+    }
+    if !makes_a_call_or_change(&value) {
+        return Vec::new();
+    }
+    let mut effects = Vec::new();
+    if always_made(&value, &mut effects) {
+        cov_mark::hit!(unread_value_left_its_effects);
+        effects.into_iter().map(SorobanStmt::Expr).collect()
+    } else {
+        vec![SorobanStmt::Expr(value)]
+    }
 }
 
 /// The storage keys `value` reads, at any depth.
@@ -7302,19 +7416,17 @@ fn remove_dead_assigns_stmt(stmt: &mut SorobanStmt, name: &str) {
 }
 
 fn remove_dead_assigns_from_body(body: &mut Vec<SorobanStmt>, name: &str) {
-    body.retain_mut(|stmt| {
-        if let SorobanStmt::Assign { target, value } = stmt
-            && target == name
-        {
-            if expr_has_side_effects(value) {
-                *stmt = SorobanStmt::Expr(std::mem::replace(value, SorobanExpr::Void));
-                return true;
+    for mut stmt in std::mem::take(body) {
+        match stmt {
+            SorobanStmt::Assign { target, value } if target == name => {
+                body.extend(remains_of_unread_value(value));
             }
-            return false;
+            _ => {
+                remove_dead_assigns_stmt(&mut stmt, name);
+                body.push(stmt);
+            }
         }
-        remove_dead_assigns_stmt(stmt, name);
-        true
-    });
+    }
 }
 
 /// Count how many times `Local(idx)` appears in `stmts`.
@@ -15028,5 +15140,165 @@ mod typed_call_dedup_tests {
             SorobanStmt::Return(Some(untyped)),
         ]);
         assert_eq!(out.len(), 1);
+    }
+
+    /// A contract call bound to a variable that only a dead variable reads
+    /// is still made (issue #66: the Blend pools' `gulp` lost its `balance`
+    /// call). The binding is inlined into its one reader first, so the call
+    /// sits inside a value whose own kind is arithmetic; what is left of
+    /// that value is the call.
+    #[test]
+    fn dead_binding_keeps_the_call_inside_its_value() {
+        let b = Box::new;
+        let call = SorobanExpr::InvokeContract {
+            address: b(SorobanExpr::Param("asset".into())),
+            function: b(SorobanExpr::SymbolLiteral("balance".into())),
+            args: vec![SorobanExpr::UnknownVal],
+            return_type: Some("i128".into()),
+            site: crate::ir::CallSite::NONE,
+        };
+        let balance = || SorobanExpr::ValConvert {
+            value: b(SorobanExpr::Local(1048624)),
+            target_type: "i128".into(),
+        };
+        let store = SorobanStmt::Expr(SorobanExpr::StorageSet {
+            storage_type: StorageType::Persistent,
+            key: b(SorobanExpr::SymbolLiteral("K".into())),
+            value: b(SorobanExpr::UnknownVal),
+        });
+        let text = |stmts: &[SorobanStmt]| format!("{stmts:?}");
+        let expected = text(&[SorobanStmt::Expr(call.clone()), store.clone()]);
+        for mutable in [false, true] {
+            let mut stmts = vec![
+                SorobanStmt::Let {
+                    name: "var_1048624".into(),
+                    mutable: false,
+                    value: call.clone(),
+                },
+                SorobanStmt::Let {
+                    name: "var_3".into(),
+                    mutable,
+                    value: SorobanExpr::Sub(b(balance()), b(SorobanExpr::UnknownVal)),
+                },
+            ];
+            if mutable {
+                // A dead variable's later assignment goes with it.
+                stmts.push(SorobanStmt::If {
+                    condition: SorobanExpr::Param("flag".into()),
+                    then_body: vec![SorobanStmt::Assign {
+                        target: "var_3".into(),
+                        value: SorobanExpr::I64Literal(0),
+                    }],
+                    else_body: vec![],
+                });
+            }
+            stmts.push(store.clone());
+            cov_mark::check!(dead_let_with_a_call_inside_kept);
+            cov_mark::check!(unread_value_left_its_effects);
+            assert_eq!(text(&optimize_stmts(stmts)), expected, "mutable={mutable}");
+        }
+        // A dead value with nothing but reads and arithmetic in it goes.
+        let stmts = vec![
+            SorobanStmt::Let {
+                name: "var_3".into(),
+                mutable: false,
+                value: SorobanExpr::Sub(
+                    b(SorobanExpr::Param("a".into())),
+                    b(SorobanExpr::UnknownVal),
+                ),
+            },
+            store.clone(),
+        ];
+        assert_eq!(
+            text(&optimize_stmts(stmts)),
+            text(std::slice::from_ref(&store))
+        );
+    }
+
+    /// What an unread value leaves behind: its calls, in order, when they
+    /// always run; all of it when one sits in a choice's arm.
+    #[test]
+    fn unread_value_leaves_the_calls_it_always_makes() {
+        let b = Box::new;
+        let call = |name: &str| SorobanExpr::InvokeContract {
+            address: b(SorobanExpr::Param("asset".into())),
+            function: b(SorobanExpr::SymbolLiteral(name.into())),
+            args: vec![],
+            return_type: Some("i128".into()),
+            site: crate::ir::CallSite::NONE,
+        };
+        let text = |stmts: &[SorobanStmt]| format!("{stmts:?}");
+        let value = SorobanExpr::Lt(
+            b(SorobanExpr::Sub(
+                b(call("first")),
+                b(SorobanExpr::UnknownVal),
+            )),
+            b(SorobanExpr::CastAs {
+                value: b(call("second")),
+                target_type: "i128".into(),
+            }),
+        );
+        assert_eq!(
+            text(&remains_of_unread_value(value)),
+            text(&[
+                SorobanStmt::Expr(call("first")),
+                SorobanStmt::Expr(call("second"))
+            ])
+        );
+        let choice = SorobanExpr::Select {
+            cond: b(SorobanExpr::Param("flag".into())),
+            then_val: b(call("first")),
+            else_val: b(SorobanExpr::I64Literal(0)),
+        };
+        assert_eq!(
+            text(&remains_of_unread_value(choice.clone())),
+            text(&[SorobanStmt::Expr(choice)])
+        );
+        // A call that is the value stays as it is; arithmetic goes.
+        assert_eq!(
+            text(&remains_of_unread_value(call("first"))),
+            text(&[SorobanStmt::Expr(call("first"))])
+        );
+        let sum = SorobanExpr::Add(
+            b(SorobanExpr::Param("a".into())),
+            b(SorobanExpr::UnknownVal),
+        );
+        assert!(remains_of_unread_value(sum).is_empty());
+    }
+
+    /// Two bindings of one value with a call inside are two calls.
+    #[test]
+    fn bindings_of_a_value_with_a_call_inside_are_not_merged() {
+        let b = Box::new;
+        let value = || {
+            SorobanExpr::Sub(
+                b(SorobanExpr::InvokeContract {
+                    address: b(SorobanExpr::Param("asset".into())),
+                    function: b(SorobanExpr::SymbolLiteral("balance".into())),
+                    args: vec![],
+                    return_type: Some("i128".into()),
+                    site: crate::ir::CallSite::NONE,
+                }),
+                b(SorobanExpr::Param("a".into())),
+            )
+        };
+        let stmts = vec![
+            SorobanStmt::Let {
+                name: "var_5".into(),
+                mutable: false,
+                value: value(),
+            },
+            SorobanStmt::Let {
+                name: "var_6".into(),
+                mutable: false,
+                value: value(),
+            },
+            SorobanStmt::Return(Some(SorobanExpr::Add(
+                b(SorobanExpr::Local(5)),
+                b(SorobanExpr::Local(6)),
+            ))),
+        ];
+        let out = format!("{:?}", remove_redundant_lets(stmts));
+        assert_eq!(out.matches("balance").count(), 2, "{out}");
     }
 }
