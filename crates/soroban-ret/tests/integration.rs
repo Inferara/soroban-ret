@@ -8257,3 +8257,113 @@ fn a_constant_plain_integer_argument_is_the_number() {
         assert!(flat.contains(&format!("; {n} }}")), "{n}: {flat}");
     }
 }
+
+/// `f(pool: Address)` that stores the constant `Val` `c`, passes it to a call
+/// of `pop` on `pool`, and publishes it as the data of an event `pop`.
+fn with_a_constant_val(c: u64) -> String {
+    let wat = format!(
+        r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\01\00\00\00\00\00\00\00\04pool\00\00\00\13\00\00\00\00")
+      (import "d" "_" (func $call (param i64 i64 i64) (result i64)))
+      (import "v" "g" (func $vec_new (param i64 i64) (result i64)))
+      (import "l" "_" (func $put (param i64 i64 i64) (result i64)))
+      (import "x" "1" (func $event (param i64 i64) (result i64)))
+      (memory 1)
+      (global $sp (mut i32) (i32.const 65536))
+      (func (export "f") (param $pool i64) (result i64) (local $fp i32)
+        global.get $sp
+        i32.const 32
+        i32.sub
+        local.tee $fp
+        global.set $sp
+        i64.const 12302
+        i64.const {c}
+        i64.const 1
+        call $put
+        drop
+        local.get $fp
+        i64.const {c}
+        i64.store
+        local.get $pool
+        i64.const 56440078
+        local.get $fp
+        i64.extend_i32_u
+        i64.const 32
+        i64.shl
+        i64.const 4
+        i64.or
+        i64.const 4294967300
+        call $vec_new
+        call $call
+        drop
+        local.get $fp
+        i64.const 56440078
+        i64.store offset=8
+        local.get $fp
+        i32.const 8
+        i32.add
+        i64.extend_i32_u
+        i64.const 32
+        i64.shl
+        i64.const 4
+        i64.or
+        i64.const 4294967300
+        call $vec_new
+        i64.const {c}
+        call $event
+        drop
+        local.get $fp
+        i32.const 32
+        i32.add
+        global.set $sp
+        i64.const 2))"#
+    );
+    let wasm = wat::parse_str(&wat).expect("wat assembles");
+    squashed(&decompile(&wasm).expect("decompile"))
+}
+
+/// A constant integer `Val` keeps its number and its type where nothing else
+/// types it: stored, given to a contract call, and as an event's data. Bare,
+/// `5u64` was converted as the `i32` a `5` is; a small `i128` was not read at
+/// all and printed as the `Val`'s own bits (`1291` for `5`); and a negative
+/// small `i64` was read without its sign (issue #66).
+#[test]
+fn a_constant_integer_val_keeps_its_type() {
+    let small = |n: i64, tag: u64| ((n as u64) << 8) | tag;
+    let wide = |n: i32, tag: u64| ((n as u32 as u64) << 32) | tag;
+    for (c, literal) in [
+        (wide(5, 4), "5u32"),
+        (small(5, 6), "5u64"),
+        (small(5, 10), "5u128"),
+        (small(5, 11), "5i128"),
+        (small(-5, 11), "-5i128"),
+    ] {
+        let flat = with_a_constant_val(c);
+        assert!(flat.contains(&format!(", &{literal});")), "{flat}");
+        assert!(
+            flat.contains(&format!("vec![&env, ({literal}).into_val(&env)]")),
+            "{flat}"
+        );
+        assert!(flat.contains(&format!(",), {literal});")), "{flat}");
+    }
+    // An `i32` is what a bare literal is. An `i64` is bare too: its literal
+    // is also every plain number of a type the lift does not know, so it has
+    // no type to give. A method is called on the negative number, not on its
+    // digits.
+    for (c, literal, receiver) in [
+        (wide(5, 5), "5", "5"),
+        (wide(-5, 5), "-5", "(-5)"),
+        (small(5, 7), "5", "5"),
+        (small(-5, 7), "-5", "(-5)"),
+    ] {
+        let flat = with_a_constant_val(c);
+        assert!(flat.contains(&format!(", &{literal});")), "{flat}");
+        assert!(
+            flat.contains(&format!("vec![&env, {receiver}.into_val(&env)]")),
+            "{flat}"
+        );
+        assert!(flat.contains(&format!(",), {literal});")), "{flat}");
+    }
+    cov_mark::check!(small_128_bit_constant_decoded);
+    with_a_constant_val(small(5, 11));
+}

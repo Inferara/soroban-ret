@@ -8564,6 +8564,18 @@ impl<'a> LiftContext<'a> {
                                     SorobanExpr::U64Literal(*n as u64)
                                 }
                             }
+                            // Every other argument of a host function
+                            // is a `Val`.
+                            (StackVal::I64(n), None) => {
+                                small_wide_integer(*n).unwrap_or_else(|| {
+                                    stack_val_to_expr(
+                                        sv,
+                                        self.params,
+                                        self.registry,
+                                        Some(&self.frame_slots.borrow()),
+                                    )
+                                })
+                            }
                             _ => stack_val_to_expr(
                                 sv,
                                 self.params,
@@ -18681,7 +18693,7 @@ impl<'a> LiftContext<'a> {
             ) {
                 return None;
             }
-            let expr = stack_val_to_expr(val, self.params, self.registry, Some(&frame_slots));
+            let expr = val_word_to_expr(val, self.params, self.registry, Some(&frame_slots));
             values.push(expr);
         }
         Some(values)
@@ -19246,7 +19258,7 @@ impl<'a> LiftContext<'a> {
             let values: Vec<SorobanExpr> = found
                 .iter()
                 .map(|i| {
-                    stack_val_to_expr(
+                    val_word_to_expr(
                         &self.memory_stores[*i].value,
                         self.params,
                         self.registry,
@@ -19306,7 +19318,7 @@ impl<'a> LiftContext<'a> {
         let exprs: Vec<SorobanExpr> = stores
             .iter()
             .map(|s| {
-                stack_val_to_expr(
+                val_word_to_expr(
                     &s.value,
                     self.params,
                     self.registry,
@@ -46437,9 +46449,8 @@ fn try_decode_val(v: i64, registry: &TypeRegistry) -> SorobanExpr {
             SorobanExpr::U64Literal(value)
         }
         TAG_I64_SMALL => {
-            // I64Small
-            let value = (val >> 8) as i64;
-            SorobanExpr::I64Literal(value)
+            // I64Small: the 56 bits above the tag, signed.
+            SorobanExpr::I64Literal(v >> 8)
         }
         TAG_SYMBOL_SMALL => {
             // SymbolSmall
@@ -46458,6 +46469,39 @@ fn try_decode_val(v: i64, registry: &TypeRegistry) -> SorobanExpr {
             SorobanExpr::I64Literal(v)
         }
     }
+}
+
+/// The number a constant `Val` holds where its tag is `U128Small` or
+/// `I128Small`: the 56 bits above the tag. Only for a constant known to be a
+/// `Val`: [`try_decode_val`] reads constants that may be plain numbers too,
+/// and leaves these tags to them (`10` is more often ten).
+fn small_wide_integer(v: i64) -> Option<SorobanExpr> {
+    match (v as u64) & 0xff {
+        TAG_U128_SMALL => {
+            cov_mark::hit!(small_128_bit_constant_decoded);
+            Some(SorobanExpr::U128Literal(((v as u64) >> 8) as u128))
+        }
+        TAG_I128_SMALL => {
+            cov_mark::hit!(small_128_bit_constant_decoded);
+            Some(SorobanExpr::I128Literal((v >> 8) as i128))
+        }
+        _ => None,
+    }
+}
+
+/// The expression of a word of a `Val` buffer (a list's element, a struct's
+/// field): [`stack_val_to_expr`], and a constant there is a `Val` for sure.
+fn val_word_to_expr(
+    val: &StackVal,
+    params: &[FnParam],
+    registry: &TypeRegistry,
+    frame_slots: Option<&FrameSlotMap>,
+) -> SorobanExpr {
+    match val {
+        StackVal::I64(n) => small_wide_integer(*n),
+        _ => None,
+    }
+    .unwrap_or_else(|| stack_val_to_expr(val, params, registry, frame_slots))
 }
 
 /// Extract a U32 value from a raw StackVal before SorobanExpr conversion.
