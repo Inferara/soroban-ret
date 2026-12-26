@@ -62,7 +62,7 @@ run `soroban-ret --info <fixture>` to read it back.
 | `test_contracttrait_path_super.wasm` | rs-soroban-sdk | Trait referenced via `super::` path |
 | `test_workspace_contract.wasm` | rs-soroban-sdk | Multi-crate workspace contract |
 | `sdk30/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the five fixtures-src contracts rebuilt with soroban-sdk 30.0.0 (see below) |
-| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and eleven small contracts built only that way (see below) |
+| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and thirteen small contracts built only that way (see below) |
 
 ## Rebuilds with newer SDKs (`sdk30/`)
 
@@ -176,10 +176,10 @@ Five more, again one function each
   check, since the declared type fixes no tag, and it is lost
   (`sdk30_1_store_behind_a_lost_check_of_a_val_parameter_is_a_hole`).
 
-Two more are built without the CLI's own optimizer pass and then with
+Three more are built without the CLI's own optimizer pass and then with
 binaryen `wasm-opt -O3` (version 116) run on the result, the layout of a
 contract optimized outside the CLI
-(`WASM_OPT=wasm-opt scripts/build-fixtures-sdk.sh 30.1.0 two_val_store muxed_store`):
+(`WASM_OPT=wasm-opt scripts/build-fixtures-sdk.sh 30.1.0 two_val_store muxed_store flag_store`):
 
 - `test_two_val_store.wasm` (`tests/fixtures-src/two_val_store`, the
   `stellar contract init` release profile): two parameters declared `Val`
@@ -195,8 +195,24 @@ contract optimized outside the CLI
   the amount is a hole; its key is read, where the two exits of the amount's
   encode once both stayed on the stack and pushed the key out of place
   (`sdk30_1_store_after_a_refused_join_keeps_its_key`).
+- `test_flag_store.wasm` (`tests/fixtures-src/flag_store`, the same
+  profile): a `bool` that is not set refuses the call with a plain
+  `panic!()`, then a `u64` is stored. The `u64` is decoded and encoded again
+  by a value `if` whose two arms are one value; after the lost check it is
+  not shown as read. A second function stores the same way with no check,
+  and is read (`sdk30_1_u64_store_behind_a_lost_flag_check_is_a_hole`).
 
-The ten other than `test_bounded_store` carry holes, so the compile-back
+One more with the default build (`scripts/build-fixtures-sdk.sh 30.1.0 tag_store`):
+
+- `test_tag_store.wasm` (`tests/fixtures-src/tag_store`, the
+  `stellar contract init` release profile): a parameter declared `Val` that
+  is not a `u32` refuses the call with a plain `panic!()`, then a `u128` is
+  stored. Here the check is an `if` on the parameter's tag, which read as
+  the SDK's own decode check and was dropped. The declared type makes no
+  such check: the `if` stays with its test a hole, and the store is read
+  (`sdk30_1_tag_test_of_a_val_parameter_stays_as_a_hole`).
+
+The twelve other than `test_bounded_store` carry holes, so the compile-back
 gate skips them; the equivalence gate runs what they do read against the
 original.
 

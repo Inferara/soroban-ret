@@ -377,7 +377,13 @@ const EXECUTED_FN_FLOOR: usize = 616;
 /// 21754 with `two_val_store` and `muxed_store` (round 7): 96 cases each,
 /// the same for the type checks of two parameters declared `Val` and for a
 /// check of a `MuxedAddress`'s id, both optimized outside the CLI.
-const HOLE_CASE_CEILING: usize = 21754;
+///
+/// 21946 with `flag_store` and `tag_store` (round 8): 96 cases each, a
+/// `u64` stored behind a lost check of a `bool`, and a `u128` stored behind
+/// a tag test of a parameter declared `Val` (its `if` is kept, the test a
+/// hole). `flag_store`'s second function has no check and matches in all
+/// of its 48 cases.
+const HOLE_CASE_CEILING: usize = 21946;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -479,7 +485,9 @@ const HOLE_CASE_CEILING: usize = 21754;
 /// 232: `store_tagged` in `val_store`.
 ///
 /// 234: `store_checked` in `two_val_store`, `store_plain` in `muxed_store`.
-const HOLE_FN_CEILING: usize = 234;
+///
+/// 236: `store_enabled` in `flag_store`, `store_for_u32` in `tag_store`.
+const HOLE_FN_CEILING: usize = 236;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against

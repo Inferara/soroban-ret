@@ -6113,6 +6113,60 @@ fn sdk30_1_store_after_a_refused_join_keeps_its_key() {
     );
 }
 
+/// A plain `panic!()` unless a `bool` parameter is set, then a `u64`
+/// stored, optimized outside the CLI (PR #280 review, round 8). The check
+/// is a branch to a bare trap the walk passes over. The `u64` is decoded
+/// from its parameter and encoded again by a value `if` whose two arms are
+/// one value; joined, it read `&amount` with nothing marking the check. It
+/// is not joined after a lost check. The same store with no check in front
+/// of it is read.
+#[test]
+fn sdk30_1_u64_store_behind_a_lost_flag_check_is_a_hole() {
+    cov_mark::check!(value_if_with_a_lost_trap_not_joined);
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_flag_store.wasm"
+    ))
+    .unwrap();
+    let checked = fn_body_squashed(&src, "store_enabled");
+    assert!(
+        !checked.contains("&amount"),
+        "the stored amount is not shown as read:\n{src}"
+    );
+    assert!(
+        checked.contains("&symbol_short!(\"k\"), todo!(\"unknown value\")"),
+        "the key keeps its place:\n{src}"
+    );
+    let plain = fn_body_squashed(&src, "store_any");
+    assert!(
+        plain.contains(".set(&symbol_short!(\"k\"), &amount)"),
+        "the store with no check is read:\n{src}"
+    );
+}
+
+/// A parameter declared `Val`, refused with a plain `panic!()` unless it is
+/// a `u32`, before a stored `u128` (found by a sweep after PR #280 review,
+/// round 8). The check is an `if` on the parameter's tag with a trap in it.
+/// Written as a tag test it read as the SDK's decode check and the
+/// optimizer dropped it, leaving the store alone. The declared type makes
+/// no such check, so the test is a hole and the `if` stays.
+#[test]
+fn sdk30_1_tag_test_of_a_val_parameter_stays_as_a_hole() {
+    cov_mark::check!(contracts_own_tag_test_is_a_hole);
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_tag_store.wasm"
+    ))
+    .unwrap();
+    let body = fn_body_squashed(&src, "store_for_u32");
+    assert!(
+        body.contains("if todo!(\"unknown value\") { panic!(); }"),
+        "the check is marked as not read:\n{src}"
+    );
+    assert!(
+        body.contains(".set(&symbol_short!(\"k\"), &amount)"),
+        "the store is read:\n{src}"
+    );
+}
+
 /// The type check of an `i128` parameter decoded in place is still not a
 /// lost check: it compares the low byte of the parameter's own value, and
 /// the typed parameter makes it. The store behind it stays read.

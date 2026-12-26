@@ -1,0 +1,39 @@
+# Source for the `tests/fixtures/sdk30_1/test_two_val_store.wasm` fixture
+# (issue #240).
+#
+# One function: a parameter declared `Val` refuses the call with a plain
+# `panic!()` unless it is a `u32`, then a `u128` is stored. Built with the
+# release profile `stellar contract init` writes
+# (`scripts/build-fixtures-sdk.sh 30.1.0 tag_store`).
+#
+# In that layout the check is an `if` on the parameter's tag with a trap in
+# it. Written as a tag test it reads as the SDK's own decode check, which
+# the decompiler drops; the declared type makes no such check, so the test
+# is the contract's. Built once and the resulting wasm is committed under
+# tests/fixtures/; see tests/fixtures/README.md. Standalone (`[workspace]`)
+# so it is not pulled into the main cargo workspace.
+[package]
+name = "test_tag_store"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = "=26.0.1"
+
+# The release profile of a `stellar contract init` project.
+[profile.release]
+opt-level = "z"
+overflow-checks = true
+debug = 0
+strip = "symbols"
+debug-assertions = false
+panic = "abort"
+codegen-units = 1
+lto = true
+
+[workspace]

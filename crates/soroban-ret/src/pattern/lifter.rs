@@ -14125,6 +14125,17 @@ impl<'a> LiftContext<'a> {
                         self.registry,
                         Some(&self.frame_slots.borrow()),
                     );
+                    // A test of a parameter's tag that its declared type
+                    // does not make is the contract's own (`if
+                    // u32::try_from_val(&e, &x).is_err() { panic!() }` on a
+                    // parameter declared `Val`). Written as a tag test it
+                    // reads as the SDK's decode check, which the optimizer
+                    // drops, and `get_tag()` does not compile either: the
+                    // test is a hole, and the `if` stays (PR #280 review).
+                    if is_a_tag_test_of_the_contracts_own(&cond_val, self.params) {
+                        cov_mark::hit!(contracts_own_tag_test_is_a_hole);
+                        condition = SorobanExpr::UnknownVal;
+                    }
 
                     let pre_locals = self.locals.clone();
 
@@ -16155,6 +16166,18 @@ impl<'a> LiftContext<'a> {
                         Some(&self.frame_slots.borrow()),
                     ) == **value
                 {
+                    // Not after a lost check, for a source that is itself
+                    // a conversion (a `u64` parameter decoded, then encoded
+                    // for the store): the two arms are still one value, but
+                    // a value read as whole would hide the check, as in
+                    // `settle_value_block_join` (PR #280 review: `if !b {
+                    // panic!() }` before a stored `u64` came out as the
+                    // store alone). A bare parameter or constant is joined
+                    // as before.
+                    if !expr_is_pure_source(value) && LOST_TRAP_BRANCHES.with(|n| n.get()) > 0 {
+                        cov_mark::hit!(value_if_with_a_lost_trap_not_joined);
+                        return Some(StackVal::Unknown);
+                    }
                     return Some(conv.clone());
                 }
             }
@@ -47548,6 +47571,18 @@ fn is_type_check_of_a_param(v: &StackVal, params: &[FnParam]) -> bool {
     }
 }
 
+/// A test of a parameter's tag ([`is_param_tag_test`], under any number of
+/// `eqz`) that is not the parameter's type check
+/// ([`is_type_check_of_a_param`]): the contract asks for itself what kind
+/// of value it was handed.
+fn is_a_tag_test_of_the_contracts_own(v: &StackVal, params: &[FnParam]) -> bool {
+    let mut v = v;
+    while let StackVal::Eqz(inner) = v {
+        v = inner;
+    }
+    is_param_tag_test(v) && !is_type_check_of_a_param(v, params)
+}
+
 /// Whether `stmts` test a carry ([`tests_a_carry`]) anywhere but in a guard
 /// that only traps. wasm's add wraps, and is written as `+`, which traps on
 /// overflow: the same thing where the test's own outcome is a trap (a
@@ -51495,6 +51530,101 @@ mod tests {
         assert_eq!(ctx.join_if_result_values(&conv, &small), Some(conv.clone()));
         // Identical pure arms join to themselves.
         assert_eq!(ctx.join_if_result_values(&p(), &p()), Some(p()));
+    }
+
+    /// A parameter's tag test is the contract's own when the declared type
+    /// does not make it, under an `eqz` or not.
+    #[test]
+    fn a_tag_test_the_declared_type_does_not_make_is_the_contracts_own() {
+        let param = |name: &str, type_def| FnParam {
+            name: name.to_string(),
+            type_def,
+        };
+        let params = [
+            param("n", ScSpecTypeDef::U32),
+            param("x", ScSpecTypeDef::Val),
+        ];
+        let test = |name: &str, op, tag: u64| {
+            StackVal::Compare(
+                Shared::new(StackVal::BinOp(
+                    Shared::new(StackVal::Param(name.to_string())),
+                    BinOper::And,
+                    Shared::new(StackVal::I64(0xFF)),
+                )),
+                op,
+                Shared::new(StackVal::I64(tag as i64)),
+            )
+        };
+        let eqz = |v| StackVal::Eqz(Shared::new(v));
+        let own = |v: &StackVal| is_a_tag_test_of_the_contracts_own(v, &params);
+        // The typed parameter's check.
+        assert!(!own(&test("n", CmpOp::Ne, TAG_U32)));
+        assert!(!own(&eqz(test("n", CmpOp::Eq, TAG_U32))));
+        // The same test of a parameter declared `Val`, and a `u32` asked
+        // for another type's tag.
+        assert!(own(&test("x", CmpOp::Ne, TAG_U32)));
+        assert!(own(&eqz(test("x", CmpOp::Eq, TAG_U32))));
+        assert!(own(&eqz(eqz(test("x", CmpOp::Ne, TAG_U32)))));
+        assert!(own(&test("n", CmpOp::Ne, TAG_ADDRESS_OBJECT)));
+        // Not a tag test at all.
+        assert!(!own(&StackVal::Compare(
+            Shared::new(StackVal::Param("x".to_string())),
+            CmpOp::Ne,
+            Shared::new(StackVal::I64(4)),
+        )));
+        assert!(!own(&StackVal::Unknown));
+    }
+
+    /// The same split of a `u64` parameter that was decoded first joins
+    /// too, but not after a lost check: read as whole, the stored value
+    /// would hide that the check in front of it is gone (PR #280 review).
+    /// A bare parameter joins either way, as it did before.
+    #[test]
+    fn if_result_join_of_a_decoded_source_not_after_a_lost_check() {
+        cov_mark::check!(value_if_with_a_lost_trap_not_joined);
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![], 0);
+        let small_of = |src: StackVal| {
+            StackVal::BinOp(
+                Shared::new(StackVal::BinOp(
+                    Shared::new(src),
+                    BinOper::Shl,
+                    Shared::new(StackVal::I64(8)),
+                )),
+                BinOper::Or,
+                Shared::new(StackVal::I64(6)),
+            )
+        };
+        let decoded = || SorobanExpr::ValConvert {
+            value: Box::new(SorobanExpr::Param("amount".to_string())),
+            target_type: "u64".to_string(),
+        };
+        let small = small_of(StackVal::HostCallResult(Shared::new(decoded())));
+        let conv = StackVal::HostCallResult(Shared::new(SorobanExpr::ValConvert {
+            value: Box::new(decoded()),
+            target_type: "u64".to_string(),
+        }));
+        let bare_small = small_of(StackVal::Param("amount".to_string()));
+        let bare_conv = StackVal::HostCallResult(Shared::new(decoded()));
+
+        assert_eq!(ctx.join_if_result_values(&small, &conv), Some(conv.clone()));
+        LOST_TRAP_BRANCHES.with(|n| n.set(1));
+        let after_a_lost_check = (
+            ctx.join_if_result_values(&small, &conv),
+            ctx.join_if_result_values(&conv, &small),
+            ctx.join_if_result_values(&bare_small, &bare_conv),
+        );
+        LOST_TRAP_BRANCHES.with(|n| n.set(0));
+        assert_eq!(
+            after_a_lost_check,
+            (
+                Some(StackVal::Unknown),
+                Some(StackVal::Unknown),
+                Some(bare_conv)
+            )
+        );
     }
 
     #[test]
