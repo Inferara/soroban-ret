@@ -62,7 +62,7 @@ run `soroban-ret --info <fixture>` to read it back.
 | `test_contracttrait_path_super.wasm` | rs-soroban-sdk | Trait referenced via `super::` path |
 | `test_workspace_contract.wasm` | rs-soroban-sdk | Multi-crate workspace contract |
 | `sdk30/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the five fixtures-src contracts rebuilt with soroban-sdk 30.0.0 (see below) |
-| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and four small contracts built only that way (see below) |
+| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and six small contracts built only that way (see below) |
 
 ## Rebuilds with newer SDKs (`sdk30/`)
 
@@ -144,8 +144,24 @@ in its contract the check is a `br_if` to a block at the end of the function
   without LTO): a plain `panic!()`, a bare trap. The decompiler does not read
   the check, and so does not show the stored amount as read either.
 
-All four carry holes, so the compile-back gate skips them; the equivalence
-gate runs what they do read against the original.
+Two more, again one function each
+(`scripts/build-fixtures-sdk.sh 30.1.0 bounded_store frozen_store`):
+
+- `test_bounded_store.wasm` (`tests/fixtures-src/bounded_store`, the
+  `stellar contract init` release profile): an `i128` held between two
+  bounds. The upper bound is tested on the value's two halves as the
+  unsigned compare, and is written as one, `amount as u128 > 1000`
+  (`sdk30_1_upper_bound_after_a_lower_one_is_the_unsigned_compare`). The
+  function has no hole, so every gate runs it whole.
+- `test_frozen_store.wasm` (`tests/fixtures-src/frozen_store`,
+  size-optimized without LTO): a stored flag refuses the call with a plain
+  `panic!()`, tested by a `br_table` whose `true` target is a bare trap. The
+  check is not read, and the stored amount is not shown as read either
+  (`sdk30_1_store_behind_a_lost_flag_check_is_a_hole`).
+
+The five other than `test_bounded_store` carry holes, so the compile-back
+gate skips them; the equivalence gate runs what they do read against the
+original.
 
 ## Reference sources for accuracy scoring
 

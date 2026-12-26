@@ -11405,9 +11405,7 @@ impl<'a> LiftContext<'a> {
                     if !cond.as_ref().is_some_and(is_a_test_the_output_repeats) {
                         UNREAD_TESTS.with(|n| n.set(n.get() + 1));
                     }
-                    if cond
-                        .as_ref()
-                        .is_some_and(|c| !is_a_test_made_elsewhere(c) && reads_a_param(c))
+                    if cond.as_ref().is_some_and(is_a_lost_check)
                         && TRAP_BOUND_BRANCHES
                             .with(|t| t.borrow().contains(&(instr as *const WasmInstr as usize)))
                     {
@@ -11419,6 +11417,15 @@ impl<'a> LiftContext<'a> {
             }
             WasmInstr::BrTable { .. } => {
                 self.stack.pop();
+                // A listed target that only traps is a case the contract
+                // refuses (`if frozen { panic!() }` on a stored `bool`'s
+                // tag), and the walk goes on as if it could not happen.
+                if TRAP_BOUND_BRANCHES
+                    .with(|t| t.borrow().contains(&(instr as *const WasmInstr as usize)))
+                {
+                    cov_mark::hit!(table_branch_to_a_trap_passed_over);
+                    LOST_TRAP_BRANCHES.with(|n| n.set(n.get() + 1));
+                }
             }
 
             // Stack manipulation
@@ -24343,10 +24350,19 @@ fn arm_trap_labels(
                 SB::Instruction(_) => {}
             }
         }
-        if let SB::Instruction(ins @ WI::BrIf(k)) = b
-            && enclosing.iter().rev().nth(*k as usize) == Some(&LabelEnd::Traps)
-        {
-            TRAP_BOUND_BRANCHES.with(|t| t.borrow_mut().insert(ins as *const WI as usize));
+        let traps = |k: u32| enclosing.iter().rev().nth(k as usize) == Some(&LabelEnd::Traps);
+        match b {
+            SB::Instruction(ins @ WI::BrIf(k)) if traps(*k) => {
+                TRAP_BOUND_BRANCHES.with(|t| t.borrow_mut().insert(ins as *const WI as usize));
+            }
+            // Not the default alone: that is where an index out of range
+            // goes, a value of the wrong type.
+            SB::Instruction(ins @ WI::BrTable { targets, .. })
+                if targets.iter().any(|k| traps(*k)) =>
+            {
+                TRAP_BOUND_BRANCHES.with(|t| t.borrow_mut().insert(ins as *const WI as usize));
+            }
+            _ => {}
         }
         match b {
             SB::Block { body, .. } => {
@@ -45898,6 +45914,14 @@ fn stack_val_to_expr_inner(
             cov_mark::hit!(unsigned_range_check_folded);
             range
         }
+        StackVal::Compare(a, op, b) if is_lone_high_half_test(a, Some(*op), b) => {
+            cov_mark::hit!(lone_high_half_test_is_unknown);
+            SorobanExpr::UnknownVal
+        }
+        StackVal::Eqz(a) if is_lone_high_half_test(a, None, &StackVal::I64(0)) => {
+            cov_mark::hit!(lone_high_half_test_is_unknown);
+            SorobanExpr::UnknownVal
+        }
         StackVal::Compare(a, op, b) => {
             // A masked length against `N << 32` decodes to the u32 length
             // domain at RENDER time only: the abstract value keeps its raw
@@ -46484,7 +46508,111 @@ fn fold_select(
         cov_mark::hit!(select_wide_compare_folded);
         return Some(v);
     }
+    if let Some(v) = fold_unsigned_wide_bound(cond, then_val, else_val, params) {
+        cov_mark::hit!(select_unsigned_wide_bound_folded);
+        return Some(v);
+    }
     fold_limb_select(cond, then_val, else_val)
+}
+
+/// A test of the high half of a 128-bit value on its own (`op` is `None` for
+/// `eqz`), other than of its sign. A half that reaches the output is written
+/// as the whole value, which holds for the sign (`hi < 0` is `x < 0`) and
+/// for nothing else: `hi == 0` says `0 <= x < 2^64`, and read `x == 0` (PR
+/// #280 review).
+fn is_lone_high_half_test(a: &StackVal, op: Option<CmpOp>, b: &StackVal) -> bool {
+    let hi = |v: &StackVal| matches!(v, StackVal::I128Limb { hi: true, .. });
+    let k = |v: &StackVal| match v {
+        StackVal::I64(k) => Some(*k),
+        StackVal::I32(k) => Some(*k as i64),
+        _ => None,
+    };
+    match (hi(a), hi(b)) {
+        // `hi < 0`, `hi >= 0`, `hi > -1`, `hi <= -1`.
+        (true, false) => !matches!(
+            (op, k(b)),
+            (Some(CmpOp::LtS | CmpOp::GeS), Some(0)) | (Some(CmpOp::GtS | CmpOp::LeS), Some(-1))
+        ),
+        (false, true) => !matches!(
+            (op, k(a)),
+            (Some(CmpOp::GtS | CmpOp::LeS), Some(0)) | (Some(CmpOp::LtS | CmpOp::GeS), Some(-1))
+        ),
+        _ => false,
+    }
+}
+
+/// `hi(x) == 0 ? lo(x) >u K : hi(x) != 0` on the two halves of one 128-bit
+/// parameter is `x >u K`, the value read as unsigned: with a high half of
+/// zero the low half decides, and any other high half is above every 64-bit
+/// `K`. An optimizer writes a signed `x > K` this way once `x > 0` is known
+/// (`hi > 0` became `hi != 0`). Nothing here knows that, so an `i128` is
+/// compared as the `u128` the test reads it as, which is the same test for
+/// every `x` (PR #280 review: the halves, each written as `x`, read `if x ==
+/// 0 { x > K } else { x != 0 }`, true for every positive amount).
+fn fold_unsigned_wide_bound(
+    cond: &StackVal,
+    then_val: &StackVal,
+    else_val: &StackVal,
+    params: &[FnParam],
+) -> Option<StackVal> {
+    let zero = |v: &StackVal| matches!(v, StackVal::I64(0));
+    let hi_of = |v: &StackVal| match v {
+        StackVal::I128Limb { value, hi: true } => Some((**value).clone()),
+        _ => None,
+    };
+    let x = match cond {
+        StackVal::Eqz(h) => hi_of(h)?,
+        StackVal::Compare(h, CmpOp::Eq, z) if zero(z) => hi_of(h)?,
+        _ => return None,
+    };
+    match else_val {
+        StackVal::Compare(h, CmpOp::Ne, z) if zero(z) && hi_of(h).as_ref() == Some(&x) => {}
+        _ => return None,
+    }
+    let StackVal::Compare(lo, op @ (CmpOp::GtU | CmpOp::GeU), k) = then_val else {
+        return None;
+    };
+    let (StackVal::I128Limb { value, hi: false }, StackVal::I64(k)) = (&**lo, &**k) else {
+        return None;
+    };
+    if **value != x {
+        return None;
+    }
+    // A parameter of a declared 128-bit type, as it is or decoded.
+    let (whole, signed) = match &x {
+        StackVal::Param(name) => match &params.iter().find(|p| p.name == *name)?.type_def {
+            ScSpecTypeDef::U128 => (SorobanExpr::Param(name.clone()), false),
+            ScSpecTypeDef::I128 => (SorobanExpr::Param(name.clone()), true),
+            _ => return None,
+        },
+        StackVal::HostCallResult(e) => match &**e {
+            SorobanExpr::ValConvert { value, target_type }
+                if matches!(**value, SorobanExpr::Param(_)) =>
+            {
+                match target_type.as_str() {
+                    "u128" => ((**e).clone(), false),
+                    "i128" => ((**e).clone(), true),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let unsigned = if signed {
+        StackVal::HostCallResult(Shared::new(SorobanExpr::CastAs {
+            value: Box::new(whole),
+            target_type: "u128".to_string(),
+        }))
+    } else {
+        x.clone()
+    };
+    let bound = StackVal::HostCallResult(Shared::new(SorobanExpr::U128Literal(*k as u64 as u128)));
+    Some(StackVal::Compare(
+        Shared::new(unsigned),
+        *op,
+        Shared::new(bound),
+    ))
 }
 
 /// The value after `if c { t } else { e }` where `c` is a constant and both
@@ -47072,24 +47200,28 @@ fn reads_its_returned_value(stmts: &[SorobanStmt]) -> bool {
 ///
 /// Any other is a check the walk read in full and dropped, the contract's
 /// own (`if b < 5 { panic!() }`) or a division's.
-/// Whether `v` is computed from a parameter. A test of one is the
-/// contract's own; a test of nothing the walk read (`? != 11`, the tag of
-/// an `i128` decoded in place) is not known to be.
-fn reads_a_param(v: &StackVal) -> bool {
-    match v {
-        StackVal::Param(_) => true,
-        StackVal::Compare(a, _, b) | StackVal::BinOp(a, _, b) => {
-            reads_a_param(a) || reads_a_param(b)
+/// A test that is lost with a branch to a trap the walk passed over: any
+/// but one the output makes by other means ([`is_a_test_made_elsewhere`])
+/// and the type check of a value decoded in place, `? != tag` or `? == tag`
+/// on a value the walk did not read (an `i128`'s `? != 11`), which the typed
+/// parameter makes itself. A test of a stored value or of host state counts
+/// like one of a parameter (PR #280 review).
+fn is_a_lost_check(c: &StackVal) -> bool {
+    let tag = |v: &StackVal| {
+        let k = match v {
+            StackVal::I32(k) => *k as i64,
+            StackVal::I64(k) => *k,
+            _ => return false,
+        };
+        matches!(k, 4..=14 | 64..=78)
+    };
+    let unread_tag_test = match c {
+        StackVal::Compare(a, CmpOp::Eq | CmpOp::Ne, b) => {
+            matches!(**a, StackVal::Unknown) && tag(b) || matches!(**b, StackVal::Unknown) && tag(a)
         }
-        StackVal::Eqz(a) => reads_a_param(a),
-        StackVal::I128Limb { value, .. } => reads_a_param(value),
-        StackVal::Select {
-            cond,
-            then_val,
-            else_val,
-        } => reads_a_param(cond) || reads_a_param(then_val) || reads_a_param(else_val),
         _ => false,
-    }
+    };
+    !is_a_test_made_elsewhere(c) && !unread_tag_test
 }
 
 fn is_a_test_the_output_repeats(cond: &StackVal) -> bool {
@@ -47578,10 +47710,11 @@ mod tests {
             assert!(!is_a_test_the_output_repeats(&own), "{own:?}");
         }
 
-        // A branch to a trap passed over is a lost check when it tests a
-        // parameter by other than its type or a carry: also with a part the
-        // walk did not read, and not when it read none of it.
-        let lost = |c: &StackVal| !is_a_test_made_elsewhere(c) && reads_a_param(c);
+        // A branch to a trap passed over is a lost check unless the output
+        // makes the test by other means: also with a part the walk did not
+        // read, and one of a stored value or of host state. The type check
+        // of a value decoded in place (`? != 11`) is the typed parameter's.
+        let lost = is_a_lost_check;
         let half_read = StackVal::Eqz(Shared::new(StackVal::Select {
             cond: Shared::new(StackVal::Unknown),
             then_val: Shared::new(cmp(p("a"), CmpOp::LtS, k(0))),
@@ -47590,6 +47723,15 @@ mod tests {
         assert!(is_a_test_the_output_repeats(&half_read) && lost(&half_read));
         assert!(lost(&cmp(p("b"), CmpOp::LtU, k(5))));
         assert!(!lost(&cmp(StackVal::Unknown, CmpOp::Ne, k(11))));
+        assert!(!lost(&cmp(StackVal::I32(69), CmpOp::Eq, StackVal::Unknown)));
+        // `? != 1`, a stored `bool`; a host value against a constant.
+        assert!(lost(&cmp(StackVal::Unknown, CmpOp::Ne, k(1))));
+        assert!(lost(&StackVal::Unknown));
+        assert!(lost(&cmp(
+            StackVal::HostCallResult(Shared::new(SorobanExpr::UnknownVal)),
+            CmpOp::GtU,
+            k(500)
+        )));
         assert!(!lost(&cmp(sum(), CmpOp::LtU, p("b"))));
         assert!(!lost(&cmp(k(0), CmpOp::Eq, k(1))));
 
@@ -47622,6 +47764,130 @@ mod tests {
             SorobanExpr::Panic
         )]));
         assert!(!reads_its_returned_value(&[]));
+    }
+
+    /// The high half of a 128-bit value on its own says only the value's
+    /// sign. Any other test of it is unknown, and the one two-half test with
+    /// a whole-value meaning that is not a signed order is folded first (PR
+    /// #280 review).
+    #[test]
+    fn a_lone_high_half_says_only_the_sign() {
+        cov_mark::check!(lone_high_half_test_is_unknown);
+        let reg = empty_registry();
+        let params = vec![
+            FnParam {
+                name: "a".to_string(),
+                type_def: ScSpecTypeDef::I128,
+            },
+            FnParam {
+                name: "u".to_string(),
+                type_def: ScSpecTypeDef::U128,
+            },
+            FnParam {
+                name: "n".to_string(),
+                type_def: ScSpecTypeDef::U64,
+            },
+        ];
+        let half = |n: &str, hi: bool| StackVal::I128Limb {
+            value: Shared::new(StackVal::Param(n.to_string())),
+            hi,
+        };
+        let k = StackVal::I64;
+        let cmp = |a: StackVal, op: CmpOp, b: StackVal| {
+            StackVal::Compare(Shared::new(a), op, Shared::new(b))
+        };
+        let text = |v: &StackVal| format!("{:?}", stack_val_to_expr(v, &params, &reg, None));
+        let p = |n: &str| SorobanExpr::Param(n.to_string());
+        let zero = || Box::new(SorobanExpr::I64Literal(0));
+        // The sign tests, either way round.
+        for (test, want) in [
+            (
+                cmp(half("a", true), CmpOp::LtS, k(0)),
+                SorobanExpr::Lt(Box::new(p("a")), zero()),
+            ),
+            (
+                cmp(half("a", true), CmpOp::GeS, k(0)),
+                SorobanExpr::Ge(Box::new(p("a")), zero()),
+            ),
+            (
+                cmp(k(0), CmpOp::GtS, half("a", true)),
+                SorobanExpr::Gt(zero(), Box::new(p("a"))),
+            ),
+        ] {
+            assert_eq!(text(&test), format!("{want:?}"));
+        }
+        assert!(!is_lone_high_half_test(
+            &half("a", true),
+            Some(CmpOp::GtS),
+            &k(-1)
+        ));
+        // `hi == 0`, `hi != 0`, `hi > 0`, `eqz(hi)`: not the whole value's.
+        for test in [
+            cmp(half("a", true), CmpOp::Eq, k(0)),
+            cmp(half("a", true), CmpOp::Ne, k(0)),
+            cmp(half("a", true), CmpOp::GtS, k(0)),
+            cmp(k(5), CmpOp::LtU, half("a", true)),
+            StackVal::Eqz(Shared::new(half("a", true))),
+        ] {
+            assert_eq!(
+                text(&test),
+                format!("{:?}", SorobanExpr::UnknownVal),
+                "{test:?}"
+            );
+        }
+        // The low half, and two high halves, are left as they were.
+        assert!(!is_lone_high_half_test(
+            &half("a", false),
+            Some(CmpOp::Eq),
+            &k(0)
+        ));
+        assert!(!is_lone_high_half_test(
+            &half("a", true),
+            Some(CmpOp::Eq),
+            &half("u", true)
+        ));
+
+        // `hi == 0 ? lo >u K : hi != 0` is `x >u K`, an `i128` read as the
+        // `u128` the test reads.
+        let bound = |n: &str, op: CmpOp| {
+            fold_unsigned_wide_bound(
+                &StackVal::Eqz(Shared::new(half(n, true))),
+                &cmp(half(n, false), op, k(1000)),
+                &cmp(half(n, true), CmpOp::Ne, k(0)),
+                &params,
+            )
+        };
+        let lit = || SorobanExpr::U128Literal(1000);
+        let signed = SorobanExpr::Gt(
+            Box::new(SorobanExpr::CastAs {
+                value: Box::new(p("a")),
+                target_type: "u128".to_string(),
+            }),
+            Box::new(lit()),
+        );
+        assert_eq!(
+            text(&bound("a", CmpOp::GtU).unwrap()),
+            format!("{signed:?}")
+        );
+        let unsigned = SorobanExpr::Ge(Box::new(p("u")), Box::new(lit()));
+        assert_eq!(
+            text(&bound("u", CmpOp::GeU).unwrap()),
+            format!("{unsigned:?}")
+        );
+        // Not a lower bound, not a signed low compare, not another type,
+        // and not the halves of two values.
+        assert!(bound("a", CmpOp::LtU).is_none());
+        assert!(bound("a", CmpOp::GtS).is_none());
+        assert!(bound("n", CmpOp::GtU).is_none());
+        assert!(
+            fold_unsigned_wide_bound(
+                &StackVal::Eqz(Shared::new(half("a", true))),
+                &cmp(half("u", false), CmpOp::GtU, k(1000)),
+                &cmp(half("a", true), CmpOp::Ne, k(0)),
+                &params,
+            )
+            .is_none()
+        );
     }
 
     /// A `return` inside an `if` arm, at any depth, and not one on the

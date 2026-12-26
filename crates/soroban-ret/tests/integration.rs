@@ -5958,6 +5958,48 @@ fn sdk30_1_lone_checked_store_keeps_its_check_or_a_hole() {
     assert!(body.contains("todo!(\"unknown value\")"), "{src}");
 }
 
+/// An `i128` held between two bounds (PR #280 review, round 3). Once
+/// `amount > 0` is known the optimizer tests the upper bound on the two
+/// halves as `hi == 0 ? lo > 1000 : hi != 0`. Each half written as the whole
+/// value read `if amount == 0 { amount > 1000 } else { amount != 0 }`, true
+/// for every positive amount. It is the unsigned compare of the whole value,
+/// and is written as one.
+#[test]
+fn sdk30_1_upper_bound_after_a_lower_one_is_the_unsigned_compare() {
+    cov_mark::check!(select_unsigned_wide_bound_folded);
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_bounded_store.wasm"
+    ))
+    .unwrap();
+    assert_eq!(
+        fn_body_squashed(&src, "store_bounded"),
+        "{ who.require_auth(); \
+         if amount <= 0 { panic_with_error!(&env, Error::NotPositive); } \
+         if amount as u128 > 1000 { panic_with_error!(&env, Error::TooBig); } \
+         env.storage().persistent().set(&who, &amount); }",
+        "{src}"
+    );
+}
+
+/// A stored flag that refuses the call with a plain `panic!()`, tested by a
+/// `br_table` on its tag whose `true` target is a bare trap (PR #280 review,
+/// round 3). The walk goes on as if that case could not happen, so the
+/// check is lost; the amount stored after it is then not shown as read.
+#[test]
+fn sdk30_1_store_behind_a_lost_flag_check_is_a_hole() {
+    cov_mark::check!(table_branch_to_a_trap_passed_over);
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_frozen_store.wasm"
+    ))
+    .unwrap();
+    let body = fn_body_squashed(&src, "store_unfrozen");
+    assert!(
+        !body.contains("&amount"),
+        "the stored amount is not shown as read:\n{src}"
+    );
+    assert!(body.contains("todo!(\"unknown value\")"), "{src}");
+}
+
 /// SDK 30 names a contract's own error enum in the spec where SDK 26 wrote the
 /// built-in `Error`, so the SDK 30 build of `sub_u64` recovers the variant.
 #[test]

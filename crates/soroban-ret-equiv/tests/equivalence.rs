@@ -358,7 +358,13 @@ const EXECUTED_FN_FLOOR: usize = 616;
 /// review, round 2): 240 cases. `guard_store`'s check is read and compared,
 /// and its stored amount is a hole (48 cases); `panic_store`'s check is not
 /// read, so its amount is not answered for (192 cases).
-const HOLE_CASE_CEILING: usize = 20794;
+///
+/// 20986 with `frozen_store` (PR #280 review, round 3): 192 cases. Its
+/// check of a stored flag is not read, so the amount stored after it is a
+/// hole. `bounded_store`, added with it, has no hole and matches in all of
+/// its cases; the four mainnet contracts whose text changed in that round
+/// reach a hole in the same cases as before.
+const HOLE_CASE_CEILING: usize = 20986;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -450,7 +456,9 @@ const HOLE_CASE_CEILING: usize = 20794;
 /// [`HOLE_CASE_CEILING`]).
 ///
 /// 228: `store_positive` in `guard_store` and in `panic_store`.
-const HOLE_FN_CEILING: usize = 228;
+///
+/// 229: `store_unfrozen` in `frozen_store`.
+const HOLE_FN_CEILING: usize = 229;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against
