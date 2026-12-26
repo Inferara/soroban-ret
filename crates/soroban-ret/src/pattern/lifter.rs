@@ -11405,9 +11405,17 @@ impl<'a> LiftContext<'a> {
                     if !cond.as_ref().is_some_and(is_a_test_the_output_repeats) {
                         UNREAD_TESTS.with(|n| n.set(n.get() + 1));
                     }
+                    let at = instr as *const WasmInstr as usize;
+                    // The type check of a value decoded in place: the typed
+                    // parameter makes it.
+                    let decode_tag_test = cond.as_ref().is_some_and(is_unread_tag_test)
+                        && TAG_TEST_BRANCHES.with(|t| t.borrow().contains(&at));
+                    if decode_tag_test {
+                        cov_mark::hit!(tag_test_of_an_in_place_decode_not_counted);
+                    }
                     if cond.as_ref().is_some_and(is_a_lost_check)
-                        && TRAP_BOUND_BRANCHES
-                            .with(|t| t.borrow().contains(&(instr as *const WasmInstr as usize)))
+                        && !decode_tag_test
+                        && TRAP_BOUND_BRANCHES.with(|t| t.borrow().contains(&at))
                     {
                         cov_mark::hit!(branch_to_a_trap_passed_over);
                         LOST_TRAP_BRANCHES.with(|n| n.set(n.get() + 1));
@@ -20100,6 +20108,13 @@ fn lift_function_body_once(
     UNREAD_TESTS.with(|n| n.set(0));
     LOST_TRAP_BRANCHES.with(|n| n.set(0));
     TRAP_BOUND_BRANCHES.with(|t| t.borrow_mut().clear());
+    TAG_TEST_BRANCHES.with(|t| {
+        let mut t = t.borrow_mut();
+        t.clear();
+        for body in [&structured, &unrewritten] {
+            tag_test_branches(body, &mut HashMap::new(), &mut t);
+        }
+    });
     DECODED_INT128_FIELDS.with(|f| f.borrow_mut().clear());
     ARM_TRAP_LABELS.with(|t| {
         TRAP_BRANCH_GUARDS.with(|g| {
@@ -25701,6 +25716,10 @@ thread_local! {
     /// The `br_if`s of the function being lifted whose label only traps
     /// (collected by [`arm_trap_labels`]), by address.
     static TRAP_BOUND_BRANCHES: RefCell<std::collections::HashSet<usize>> =
+        RefCell::new(std::collections::HashSet::new());
+    /// The `br_if`s of the function being lifted that test a tag against a
+    /// constant (collected by [`tag_test_branches`]), by address.
+    static TAG_TEST_BRANCHES: RefCell<std::collections::HashSet<usize>> =
         RefCell::new(std::collections::HashSet::new());
     /// How many of them the walk passed over with no statement, on a test
     /// the output does not repeat: checks of the contract's own that are
@@ -47201,12 +47220,21 @@ fn reads_its_returned_value(stmts: &[SorobanStmt]) -> bool {
 /// Any other is a check the walk read in full and dropped, the contract's
 /// own (`if b < 5 { panic!() }`) or a division's.
 /// A test that is lost with a branch to a trap the walk passed over: any
-/// but one the output makes by other means ([`is_a_test_made_elsewhere`])
-/// and the type check of a value decoded in place, `? != tag` or `? == tag`
-/// on a value the walk did not read (an `i128`'s `? != 11`), which the typed
-/// parameter makes itself. A test of a stored value or of host state counts
-/// like one of a parameter (PR #280 review).
+/// but one the output makes by other means ([`is_a_test_made_elsewhere`]).
+/// A test of a stored value or of host state counts like one of a
+/// parameter (PR #280 review). The one other exception is taken where the
+/// branch is counted: the type check of a value decoded in place
+/// ([`is_unread_tag_test`] on a branch of [`tag_test_branches`]).
 fn is_a_lost_check(c: &StackVal) -> bool {
+    !is_a_test_made_elsewhere(c)
+}
+
+/// `? != tag` or `? == tag`: a value the walk did not read, against the
+/// number of a type tag (an `i128`'s `? != 11`). The number alone does not
+/// make it a type check: `if v.len() != 5 { panic!() }` on a length the walk
+/// did not read is the same value (PR #280 review). The branch's own
+/// instructions say which it is ([`tag_test_branches`]).
+fn is_unread_tag_test(c: &StackVal) -> bool {
     let tag = |v: &StackVal| {
         let k = match v {
             StackVal::I32(k) => *k as i64,
@@ -47215,13 +47243,134 @@ fn is_a_lost_check(c: &StackVal) -> bool {
         };
         matches!(k, 4..=14 | 64..=78)
     };
-    let unread_tag_test = match c {
+    match c {
         StackVal::Compare(a, CmpOp::Eq | CmpOp::Ne, b) => {
             matches!(**a, StackVal::Unknown) && tag(b) || matches!(**b, StackVal::Unknown) && tag(a)
         }
         _ => false,
+    }
+}
+
+/// For each local assigned in `seq`, at any depth, whether every assignment
+/// there leaves it the low byte of a 64-bit value ([`is_tag_mask_before`]):
+/// its tag, when the value is a `Val`.
+fn tag_locals(seq: &[super::structurize::StructuredBlock], out: &mut HashMap<u32, bool>) {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    for (j, b) in seq.iter().enumerate() {
+        match b {
+            SB::Instruction(WI::LocalSet(n) | WI::LocalTee(n)) => {
+                let masked = is_tag_mask_before(seq, j);
+                let e = out.entry(*n).or_insert(true);
+                *e = *e && masked;
+            }
+            SB::Block { body, .. } | SB::Loop { body, .. } => tag_locals(body, out),
+            SB::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                tag_locals(then_body, out);
+                tag_locals(else_body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether the instructions of `seq` before index `end` leave the low byte
+/// of a 64-bit value: `i32.wrap_i64; i32.const 255; i32.and`, or
+/// `i64.const 255; i64.and`.
+fn is_tag_mask_before(seq: &[super::structurize::StructuredBlock], end: usize) -> bool {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    let at = |back: usize| match end.checked_sub(back).and_then(|i| seq.get(i)) {
+        Some(SB::Instruction(i)) => Some(i),
+        _ => None,
     };
-    !is_a_test_made_elsewhere(c) && !unread_tag_test
+    matches!(
+        (at(3), at(2), at(1)),
+        (
+            Some(WI::I32WrapI64),
+            Some(WI::I32Const(255)),
+            Some(WI::I32And)
+        )
+    ) || matches!((at(2), at(1)), (Some(WI::I64Const(255)), Some(WI::I64And)))
+}
+
+/// Collect the `br_if`s that test a tag against a constant for equality:
+/// `<tag> <const> ne|eq br_if`, with the tag a mask made right there
+/// ([`is_tag_mask_before`], kept in a local by `local.tee` or not) or read
+/// back from a local that holds one at that point. That is the shape of a
+/// type check; a length, a counter or an amount is not masked to its low
+/// byte.
+///
+/// `holds_tag` says, for each local, whether it holds such a mask where the
+/// walk of `seq` stands. An optimizer reuses a local for other values, so
+/// this follows the assignments in order: both arms of an `if` must agree,
+/// and what a `block` or a `loop` assigns counts after it only when the
+/// local held a tag before it too (a branch may leave before the
+/// assignment), and inside a `loop` only when every assignment in it is one
+/// (its start is reached again from its end).
+fn tag_test_branches(
+    seq: &[super::structurize::StructuredBlock],
+    holds_tag: &mut HashMap<u32, bool>,
+    out: &mut std::collections::HashSet<usize>,
+) {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    for (j, b) in seq.iter().enumerate() {
+        match b {
+            SB::Instruction(WI::LocalSet(n) | WI::LocalTee(n)) => {
+                holds_tag.insert(*n, is_tag_mask_before(seq, j));
+            }
+            SB::Instruction(ins @ WI::BrIf(_)) if j >= 3 => {
+                let instr = |i: usize| match &seq[i] {
+                    SB::Instruction(i) => Some(i),
+                    _ => None,
+                };
+                let compares = matches!(
+                    instr(j - 1),
+                    Some(WI::I32Ne | WI::I32Eq | WI::I64Ne | WI::I64Eq)
+                ) && matches!(instr(j - 2), Some(WI::I32Const(_) | WI::I64Const(_)));
+                let tag = match instr(j - 3) {
+                    Some(WI::LocalGet(n) | WI::LocalTee(n)) => holds_tag.get(n) == Some(&true),
+                    Some(WI::I32And | WI::I64And) => is_tag_mask_before(seq, j - 2),
+                    _ => false,
+                };
+                if compares && tag {
+                    out.insert(ins as *const WI as usize);
+                }
+            }
+            SB::Block { body, .. } | SB::Loop { body, .. } => {
+                let mut assigned = HashMap::new();
+                tag_locals(body, &mut assigned);
+                let before = holds_tag.clone();
+                if matches!(b, SB::Loop { .. }) {
+                    for (n, all) in &assigned {
+                        if !all {
+                            holds_tag.insert(*n, false);
+                        }
+                    }
+                }
+                tag_test_branches(body, holds_tag, out);
+                for (n, all) in assigned {
+                    holds_tag.insert(n, all && before.get(&n) == Some(&true));
+                }
+            }
+            SB::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                let mut other = holds_tag.clone();
+                tag_test_branches(then_body, holds_tag, out);
+                tag_test_branches(else_body, &mut other, out);
+                holds_tag.retain(|n, held| *held && other.get(n) == Some(&true));
+            }
+            _ => {}
+        }
+    }
 }
 
 fn is_a_test_the_output_repeats(cond: &StackVal) -> bool {
@@ -47712,8 +47861,10 @@ mod tests {
 
         // A branch to a trap passed over is a lost check unless the output
         // makes the test by other means: also with a part the walk did not
-        // read, and one of a stored value or of host state. The type check
-        // of a value decoded in place (`? != 11`) is the typed parameter's.
+        // read, and one of a stored value or of host state. An unread value
+        // against the number of a type tag counts as well: the number does
+        // not make it a type check (`if v.len() != 5 { panic!() }`), the
+        // branch's instructions do (`a_tag_test_is_known_by_its_mask`).
         let lost = is_a_lost_check;
         let half_read = StackVal::Eqz(Shared::new(StackVal::Select {
             cond: Shared::new(StackVal::Unknown),
@@ -47722,8 +47873,25 @@ mod tests {
         }));
         assert!(is_a_test_the_output_repeats(&half_read) && lost(&half_read));
         assert!(lost(&cmp(p("b"), CmpOp::LtU, k(5))));
-        assert!(!lost(&cmp(StackVal::Unknown, CmpOp::Ne, k(11))));
-        assert!(!lost(&cmp(StackVal::I32(69), CmpOp::Eq, StackVal::Unknown)));
+        let unread_tag = cmp(StackVal::Unknown, CmpOp::Ne, k(11));
+        assert!(lost(&unread_tag) && is_unread_tag_test(&unread_tag));
+        assert!(is_unread_tag_test(&cmp(
+            StackVal::I32(69),
+            CmpOp::Eq,
+            StackVal::Unknown
+        )));
+        // Not a tag's number, not an equality, not an unread value.
+        assert!(!is_unread_tag_test(&cmp(
+            StackVal::Unknown,
+            CmpOp::Ne,
+            k(20)
+        )));
+        assert!(!is_unread_tag_test(&cmp(
+            StackVal::Unknown,
+            CmpOp::LtU,
+            k(11)
+        )));
+        assert!(!is_unread_tag_test(&cmp(p("b"), CmpOp::Ne, k(11))));
         // `? != 1`, a stored `bool`; a host value against a constant.
         assert!(lost(&cmp(StackVal::Unknown, CmpOp::Ne, k(1))));
         assert!(lost(&StackVal::Unknown));
@@ -47888,6 +48056,117 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    /// The type check of a value decoded in place is told from a check of
+    /// the contract's own by its instructions, not by the constant: it
+    /// compares the low byte of a 64-bit value (PR #280 review, `if v.len()
+    /// != 5 { panic!() }` read as the tag test of a `u32`).
+    #[test]
+    fn a_tag_test_is_known_by_its_mask() {
+        use crate::pattern::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::WasmInstr as WI;
+        let i = SB::Instruction;
+        let found = |seq: &[SB]| {
+            let mut out = std::collections::HashSet::new();
+            tag_test_branches(seq, &mut HashMap::new(), &mut out);
+            out.len()
+        };
+        let if_ = |then_body: Vec<SB>| SB::IfElse {
+            block_type: crate::wasm::ir::BlockType::Empty,
+            then_body,
+            else_body: vec![],
+        };
+        // `tag = x as u32 & 255`, kept in local 4.
+        let mask = || {
+            vec![
+                i(WI::LocalGet(1)),
+                i(WI::I32WrapI64),
+                i(WI::I32Const(255)),
+                i(WI::I32And),
+                i(WI::LocalTee(4)),
+            ]
+        };
+        let test = |local: u32, k: i32| {
+            vec![
+                i(WI::LocalGet(local)),
+                i(WI::I32Const(k)),
+                i(WI::I32Ne),
+                i(WI::BrIf(2)),
+            ]
+        };
+
+        // The in-place decode of an `i128`: `tag != 69`, then `tag != 11`
+        // inside the arm, read back from the local.
+        let mut decode = mask();
+        decode.extend([i(WI::I32Const(69)), i(WI::I32Ne), if_(test(4, 11))]);
+        assert_eq!(found(&decode), 1);
+        // The mask tested where it is made, kept in a local or not.
+        let mut at_once = mask();
+        at_once.extend([i(WI::I32Const(69)), i(WI::I32Eq), i(WI::BrIf(1))]);
+        assert_eq!(found(&at_once), 1);
+        let wide = [
+            i(WI::LocalGet(0)),
+            i(WI::I64Const(255)),
+            i(WI::I64And),
+            i(WI::I64Const(75)),
+            i(WI::I64Ne),
+            i(WI::BrIf(0)),
+        ];
+        assert_eq!(found(&wide), 1);
+
+        // A length against 5: the high half of the host's answer, not its
+        // low byte.
+        let len = [
+            i(WI::LocalGet(0)),
+            i(WI::Call(4)),
+            i(WI::I64Const(32)),
+            i(WI::I64ShrU),
+            i(WI::I32WrapI64),
+            i(WI::I32Const(5)),
+            i(WI::I32Ne),
+            i(WI::BrIf(1)),
+        ];
+        assert_eq!(found(&len), 0);
+        // A counter kept in a local and compared with a tag's number.
+        let mut counter = vec![i(WI::LocalGet(1)), i(WI::I32WrapI64), i(WI::LocalSet(4))];
+        counter.extend(test(4, 11));
+        assert_eq!(found(&counter), 0);
+        // A mask to another width is not a tag.
+        let mut other_mask = mask();
+        other_mask[2] = i(WI::I32Const(65535));
+        other_mask.extend(test(4, 11));
+        assert_eq!(found(&other_mask), 0);
+
+        // The local is reused for another value after the mask.
+        let mut reused = mask();
+        reused.extend([i(WI::Drop), i(WI::LocalGet(0)), i(WI::LocalSet(4))]);
+        reused.extend(test(4, 11));
+        assert_eq!(found(&reused), 0);
+        // The mask is made on one arm only.
+        let mut one_arm = vec![if_(mask())];
+        one_arm.extend(test(4, 11));
+        assert_eq!(found(&one_arm), 0);
+        // A block may be left before its mask is made.
+        let mut after_block = vec![SB::Block {
+            block_type: crate::wasm::ir::BlockType::Empty,
+            body: mask(),
+        }];
+        after_block.extend(test(4, 11));
+        assert_eq!(found(&after_block), 0);
+        // A loop that also assigns the local another value: its start is
+        // reached again after that.
+        let mut body = test(4, 11);
+        body.extend([i(WI::LocalGet(0)), i(WI::LocalSet(4))]);
+        let mut looped = mask();
+        looped.extend([
+            i(WI::Drop),
+            SB::Loop {
+                block_type: crate::wasm::ir::BlockType::Empty,
+                body,
+            },
+        ]);
+        assert_eq!(found(&looped), 0);
     }
 
     /// A `return` inside an `if` arm, at any depth, and not one on the

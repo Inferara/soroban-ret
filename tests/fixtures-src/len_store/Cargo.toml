@@ -1,0 +1,31 @@
+# Source for the `tests/fixtures/sdk30_1/test_len_store.wasm` fixture
+# (issue #240).
+#
+# One function: a list of the wrong length refuses the call with a plain
+# `panic!()`, then an `i128` is stored. Size-optimized without LTO, and with
+# `wasm-opt` after it (stellar-cli 30.1 runs it by default), the length
+# comes from a helper the decompiler does not read, so the check is an
+# unread value against 5. That is also the number of a type tag, and the
+# branch was taken for the type check of a value decoded in place. Built
+# once and the resulting wasm is committed under tests/fixtures/; see
+# tests/fixtures/README.md. Standalone (`[workspace]`) so it is not pulled
+# into the main cargo workspace.
+[package]
+name = "test_len_store"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = "=26.0.1"
+
+[profile.release]
+opt-level = "z"
+overflow-checks = true
+panic = "abort"
+
+[workspace]

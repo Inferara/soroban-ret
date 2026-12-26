@@ -62,7 +62,7 @@ run `soroban-ret --info <fixture>` to read it back.
 | `test_contracttrait_path_super.wasm` | rs-soroban-sdk | Trait referenced via `super::` path |
 | `test_workspace_contract.wasm` | rs-soroban-sdk | Multi-crate workspace contract |
 | `sdk30/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the five fixtures-src contracts rebuilt with soroban-sdk 30.0.0 (see below) |
-| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and six small contracts built only that way (see below) |
+| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and seven small contracts built only that way (see below) |
 
 ## Rebuilds with newer SDKs (`sdk30/`)
 
@@ -144,8 +144,8 @@ in its contract the check is a `br_if` to a block at the end of the function
   without LTO): a plain `panic!()`, a bare trap. The decompiler does not read
   the check, and so does not show the stored amount as read either.
 
-Two more, again one function each
-(`scripts/build-fixtures-sdk.sh 30.1.0 bounded_store frozen_store`):
+Three more, again one function each
+(`scripts/build-fixtures-sdk.sh 30.1.0 bounded_store frozen_store len_store`):
 
 - `test_bounded_store.wasm` (`tests/fixtures-src/bounded_store`, the
   `stellar contract init` release profile): an `i128` held between two
@@ -158,8 +158,14 @@ Two more, again one function each
   `panic!()`, tested by a `br_table` whose `true` target is a bare trap. The
   check is not read, and the stored amount is not shown as read either
   (`sdk30_1_store_behind_a_lost_flag_check_is_a_hole`).
+- `test_len_store.wasm` (`tests/fixtures-src/len_store`, size-optimized
+  without LTO): a list of the wrong length refuses the call with a plain
+  `panic!()`. The length is not read, so the check is an unread value
+  against 5, which is also the number of a type tag. It is a lost check all
+  the same, and the stored amount is not shown as read
+  (`sdk30_1_store_behind_a_lost_length_check_is_a_hole`).
 
-The five other than `test_bounded_store` carry holes, so the compile-back
+The six other than `test_bounded_store` carry holes, so the compile-back
 gate skips them; the equivalence gate runs what they do read against the
 original.
 

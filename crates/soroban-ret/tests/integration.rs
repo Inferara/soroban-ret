@@ -6000,6 +6000,43 @@ fn sdk30_1_store_behind_a_lost_flag_check_is_a_hole() {
     assert!(body.contains("todo!(\"unknown value\")"), "{src}");
 }
 
+/// A list of the wrong length refuses the call with a plain `panic!()`
+/// (PR #280 review, round 4). The length comes from a helper the walk does
+/// not read, so the check is an unread value against 5, which is also the
+/// number of a type tag. Told by the number, the branch was taken for the
+/// type check of a value decoded in place and not counted as lost, and the
+/// amount stored after it read `&amount`.
+#[test]
+fn sdk30_1_store_behind_a_lost_length_check_is_a_hole() {
+    cov_mark::check!(branch_to_a_trap_passed_over);
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_len_store.wasm"
+    ))
+    .unwrap();
+    let body = fn_body_squashed(&src, "store_for_five");
+    assert!(
+        !body.contains("&amount"),
+        "the stored amount is not shown as read:\n{src}"
+    );
+    assert!(body.contains("todo!(\"unknown value\")"), "{src}");
+}
+
+/// The type check of an `i128` decoded in place is still not a lost check:
+/// it compares the value's low byte, and the typed parameter makes it. The
+/// store behind it stays read.
+#[test]
+fn sdk30_1_tag_test_of_an_in_place_decode_is_not_a_lost_check() {
+    cov_mark::check!(tag_test_of_an_in_place_decode_not_counted);
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_bounded_store.wasm"
+    ))
+    .unwrap();
+    assert!(
+        fn_body_squashed(&src, "store_bounded").ends_with("set(&who, &amount); }"),
+        "{src}"
+    );
+}
+
 /// SDK 30 names a contract's own error enum in the spec where SDK 26 wrote the
 /// built-in `Error`, so the SDK 30 build of `sub_u64` recovers the variant.
 #[test]
