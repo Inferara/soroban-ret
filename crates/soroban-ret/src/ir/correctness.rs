@@ -5078,9 +5078,19 @@ pub fn clone_reused_move_params(stmts: Vec<SorobanStmt>, params: &[FnParam]) -> 
     for_each_expr_in_stmts(&stmts, &mut |e| {
         count_enum_field_params(e, &eligible, &mut counts)
     });
+    // Moved into a key once and published after it (issue #66: the asset of
+    // blend's `cancel_set_reserve`).
+    let mut moved: HashMap<String, u32> = HashMap::new();
+    let mut published: HashSet<String> = HashSet::new();
+    for_each_expr_in_stmts(&stmts, &mut |e| {
+        if let SorobanExpr::PublishEvent { .. } = e {
+            published.extend(moved.keys().filter(|n| expr_reads_name(e, n)).cloned());
+        }
+        count_enum_field_params(e, &eligible, &mut moved);
+    });
     let to_clone: HashSet<String> = eligible
         .into_iter()
-        .filter(|n| counts.get(n).copied().unwrap_or(0) >= 2)
+        .filter(|n| counts.get(n).copied().unwrap_or(0) >= 2 || published.contains(n))
         .collect();
     if to_clone.is_empty() {
         return stmts;

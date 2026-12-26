@@ -7501,6 +7501,21 @@ fn expr_has_side_effects(expr: &SorobanExpr) -> bool {
     {
         return true;
     }
+    // A choice with an arm that fails is a check, whether or not its value
+    // is read: the number of a name, failing for an unknown one (issue #66:
+    // aqua's roles; PR #273 review).
+    fn fails(e: &SorobanExpr) -> bool {
+        match e {
+            SorobanExpr::Panic | SorobanExpr::PanicWithError(_) => true,
+            SorobanExpr::Select {
+                then_val, else_val, ..
+            } => fails(then_val) || fails(else_val),
+            _ => false,
+        }
+    }
+    if matches!(expr, SorobanExpr::Select { .. }) && fails(expr) {
+        return true;
+    }
     matches!(
         expr,
         SorobanExpr::StorageGet { .. }
@@ -8577,6 +8592,21 @@ fn derive_name_from_expr(expr: &SorobanExpr) -> Option<String> {
         // ValConvert / CastAs — derive name from inner value
         SorobanExpr::ValConvert { value, .. } | SorobanExpr::CastAs { value, .. } => {
             derive_name_from_expr(value)
+        }
+
+        // A number picked by a name (`if role_name == "Admin" { 0 } ..`).
+        SorobanExpr::Select { cond, then_val, .. }
+            if matches!(**then_val, SorobanExpr::I32Literal(_))
+                && matches!(&**cond, SorobanExpr::Eq(_, s)
+                    if matches!(**s, SorobanExpr::SymbolLiteral(_))) =>
+        {
+            match &**cond {
+                SorobanExpr::Eq(name, _) => match &**name {
+                    SorobanExpr::Param(p) => Some(format!("{p}_index")),
+                    _ => None,
+                },
+                _ => None,
+            }
         }
 
         // Method call → derive from method name for specific patterns
@@ -13097,6 +13127,50 @@ mod tests {
             format!("{:?}", ret(SorobanExpr::Local(4)))
         );
         assert_eq!(format!("{:?}", out[5]), format!("{:?}", ret(fresh)));
+    }
+
+    /// The number of a name, failing for an unknown one, is a check even
+    /// when nothing reads the number (PR #273 review).
+    #[test]
+    fn an_unread_choice_that_can_fail_is_kept() {
+        let choice = |last: SorobanExpr| SorobanExpr::Select {
+            cond: Box::new(SorobanExpr::Eq(
+                Box::new(SorobanExpr::Param("name".into())),
+                Box::new(SorobanExpr::SymbolLiteral("Admin".into())),
+            )),
+            then_val: Box::new(SorobanExpr::I32Literal(0)),
+            else_val: Box::new(SorobanExpr::Select {
+                cond: Box::new(SorobanExpr::Eq(
+                    Box::new(SorobanExpr::Param("name".into())),
+                    Box::new(SorobanExpr::SymbolLiteral("Other".into())),
+                )),
+                then_val: Box::new(SorobanExpr::I32Literal(1)),
+                else_val: Box::new(last),
+            }),
+        };
+        let failing = choice(SorobanExpr::PanicWithError(Box::new(
+            SorobanExpr::I32Literal(3),
+        )));
+        assert!(expr_has_side_effects(&failing));
+        assert!(!expr_has_side_effects(&choice(SorobanExpr::I32Literal(2))));
+        let run = |value| {
+            optimize_stmts(vec![
+                SorobanStmt::Let {
+                    name: "var_9".into(),
+                    mutable: false,
+                    value,
+                },
+                SorobanStmt::Expr(SorobanExpr::StorageSet {
+                    storage_type: StorageType::Instance,
+                    key: Box::new(SorobanExpr::SymbolLiteral("k".into())),
+                    value: Box::new(SorobanExpr::U32Literal(1)),
+                }),
+            ])
+        };
+        let kept = format!("{:?}", run(failing));
+        assert!(kept.contains("PanicWithError"), "{kept}");
+        let dropped = run(choice(SorobanExpr::I32Literal(2)));
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
     }
 
     #[test]

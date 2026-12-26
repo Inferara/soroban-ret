@@ -196,12 +196,19 @@ fn unroll_fill_loops_in(
             },
         };
         if let Some((c0, c)) = counter
-            && let StructuredBlock::Loop {
-                block_type: BlockType::Empty,
-                body,
-            } = &seq[i]
-            && let Some(flat) =
-                unroll_fill(body, c0, c).or_else(|| unroll_fill_if_else(body, c0, c))
+            && let StructuredBlock::Loop { block_type, body } = &seq[i]
+            // A loop that leaves a value holds the rest of the function. After
+            // a block with ways out of its own that code would read as run
+            // whichever was taken (aqua's `apply_upgrade` ends in
+            // `NoActionActive` before it).
+            && (matches!(block_type, BlockType::Empty)
+                || seq[..i]
+                    .iter()
+                    .all(|b| matches!(b, StructuredBlock::Instruction(_))))
+            && let Some(flat) = (matches!(block_type, BlockType::Empty))
+                .then(|| unroll_fill(body, c0, c))
+                .flatten()
+                .or_else(|| unroll_fill_if_else(block_type, body, c0, c))
         {
             cov_mark::hit!(fill_loop_unrolled);
             n += 1;
@@ -287,12 +294,36 @@ impl Constants {
 /// The passes are run on the constants known before the loop (a local
 /// nothing has written is `0`), and the loop becomes its body once per pass.
 /// Refused when a pass's test is not known, or after [`MAX_FLAG_PASSES`].
-/// Returns how many it unrolled.
-pub fn unroll_flag_loops(seq: &mut Vec<StructuredBlock>, params: u32) -> usize {
-    unroll_flag_loops_in(seq, params, &mut Constants::default())
+///
+/// Also a counted loop that stores what a call gives on each pass, up to
+/// [`MAX_FLAG_PASSES`] of them: the encode of a short list of numbers (aqua's
+/// `get_protocol_fees`),
+///
+/// ```text
+/// i32.const 0; local.set c
+/// loop
+///   local.get c; i32.const 16; i32.ne
+///   if  .. call encode; i64.store ..; local.get c; i32.const 8; i32.add; local.set c; br 1  end
+/// end
+/// ```
+///
+/// A copy loop has no call, and is known by its shape elsewhere.
+/// `call_arity` gives a call's operands and results. Returns how many it
+/// unrolled.
+pub fn unroll_flag_loops(
+    seq: &mut Vec<StructuredBlock>,
+    params: u32,
+    call_arity: &dyn Fn(u32) -> Option<(u32, u32)>,
+) -> usize {
+    unroll_flag_loops_in(seq, params, &mut Constants::default(), call_arity)
 }
 
-fn unroll_flag_loops_in(seq: &mut Vec<StructuredBlock>, params: u32, at: &mut Constants) -> usize {
+fn unroll_flag_loops_in(
+    seq: &mut Vec<StructuredBlock>,
+    params: u32,
+    at: &mut Constants,
+    call_arity: &dyn Fn(u32) -> Option<(u32, u32)>,
+) -> usize {
     use StructuredBlock as SB;
     let mut n = 0;
     let mut i = 0;
@@ -302,6 +333,7 @@ fn unroll_flag_loops_in(seq: &mut Vec<StructuredBlock>, params: u32, at: &mut Co
             body,
         } = &seq[i]
             && let Some(flat) = flag_loop_passes(body, params, at)
+                .or_else(|| counted_call_passes(body, params, at, call_arity))
         {
             cov_mark::hit!(flag_loop_unrolled);
             n += 1;
@@ -318,20 +350,20 @@ fn unroll_flag_loops_in(seq: &mut Vec<StructuredBlock>, params: u32, at: &mut Co
                 at.set(*l, constant)
             }
             SB::Block { body, .. } => {
-                n += unroll_flag_loops_in(body, params, &mut at.clone());
+                n += unroll_flag_loops_in(body, params, &mut at.clone(), call_arity);
                 at.forget_writes_of(body);
             }
             SB::Loop { body, .. } => {
                 at.forget_writes_of(body);
-                n += unroll_flag_loops_in(body, params, &mut at.clone());
+                n += unroll_flag_loops_in(body, params, &mut at.clone(), call_arity);
             }
             SB::IfElse {
                 then_body,
                 else_body,
                 ..
             } => {
-                n += unroll_flag_loops_in(then_body, params, &mut at.clone());
-                n += unroll_flag_loops_in(else_body, params, &mut at.clone());
+                n += unroll_flag_loops_in(then_body, params, &mut at.clone(), call_arity);
+                n += unroll_flag_loops_in(else_body, params, &mut at.clone(), call_arity);
                 at.forget_writes_of(then_body);
                 at.forget_writes_of(else_body);
             }
@@ -340,6 +372,119 @@ fn unroll_flag_loops_in(seq: &mut Vec<StructuredBlock>, params: u32, at: &mut Co
         i += 1;
     }
     n
+}
+
+/// Longest body [`counted_call_passes`] writes out again on each pass.
+const MAX_COUNTED_BODY: usize = 32;
+
+/// The passes of a counted loop with a call in it (see
+/// [`unroll_flag_loops`]). The constants are followed through each pass; what
+/// a call or a load gives is not one.
+fn counted_call_passes(
+    body: &[StructuredBlock],
+    params: u32,
+    before: &Constants,
+    call_arity: &dyn Fn(u32) -> Option<(u32, u32)>,
+) -> Option<Vec<StructuredBlock>> {
+    use StructuredBlock as SB;
+    let [
+        test @ ..,
+        SB::IfElse {
+            block_type: BlockType::Empty,
+            then_body,
+            else_body,
+        },
+    ] = body
+    else {
+        return None;
+    };
+    let [pass @ .., SB::Instruction(WasmInstr::Br(1))] = then_body.as_slice() else {
+        return None;
+    };
+    let straight = |part: &[SB]| {
+        part.iter().all(|b| {
+            matches!(b, SB::Instruction(w)
+                if !matches!(w, WasmInstr::Br(_) | WasmInstr::BrIf(_)
+                    | WasmInstr::BrTable { .. } | WasmInstr::Return | WasmInstr::Unreachable))
+        })
+    };
+    // Each pass stores what its one call gives: an encode.
+    let calls = pass
+        .iter()
+        .filter(|b| matches!(b, SB::Instruction(WasmInstr::Call(_))))
+        .count()
+        == 1
+        && pass.windows(2).any(|w| {
+            matches!(
+                w,
+                [
+                    SB::Instruction(WasmInstr::Call(_)),
+                    SB::Instruction(WasmInstr::I64Store(_))
+                ]
+            )
+        });
+    if !else_body.is_empty()
+        || !calls
+        || pass.len() > MAX_COUNTED_BODY
+        || !straight(test)
+        || !straight(pass)
+    {
+        return None;
+    }
+    let mut at = before.clone();
+    let mut run = |part: &[SB]| -> Option<Vec<Option<i64>>> {
+        let mut stack: Vec<Option<i64>> = Vec::new();
+        for b in part {
+            let SB::Instruction(w) = b else {
+                return None;
+            };
+            match w {
+                WasmInstr::LocalGet(l) => stack.push(at.get(*l, params)),
+                WasmInstr::LocalSet(l) => {
+                    let v = stack.pop()?;
+                    at.set(*l, v);
+                }
+                WasmInstr::LocalTee(l) => {
+                    let v = *stack.last()?;
+                    at.set(*l, v);
+                }
+                WasmInstr::I32Const(v) => stack.push(Some(*v as i64)),
+                WasmInstr::I32Add | WasmInstr::I32Eq | WasmInstr::I32Ne => {
+                    let (b, a) = (stack.pop()?, stack.pop()?);
+                    stack.push(a.zip(b).map(|(a, b)| match w {
+                        WasmInstr::I32Add => (a as i32).wrapping_add(b as i32) as i64,
+                        WasmInstr::I32Eq => (a as i32 == b as i32) as i64,
+                        _ => (a as i32 != b as i32) as i64,
+                    }));
+                }
+                w => {
+                    let (pops, pushes) = stack_effect(w, call_arity)?;
+                    let left = stack.len().checked_sub(pops as usize)?;
+                    stack.truncate(left);
+                    stack.extend((0..pushes).map(|_| None));
+                }
+            }
+        }
+        Some(stack)
+    };
+    // The test is run before each pass and once more to leave: what it
+    // writes (a `local.tee`, a store, a call) is kept, its result dropped.
+    let mut out = Vec::new();
+    for passes in 0..=MAX_FLAG_PASSES {
+        let [Some(again)] = run(test)?[..] else {
+            return None;
+        };
+        out.extend(test.iter().cloned());
+        out.push(SB::Instruction(WasmInstr::Drop));
+        if again == 0 {
+            return (passes > 0).then_some(out);
+        }
+        if !run(pass)?.is_empty() {
+            return None;
+        }
+        out.extend(pass.iter().cloned());
+    }
+    None
 }
 
 /// The passes of one loop (see [`unroll_flag_loops`]), its test dropped.
@@ -604,10 +749,17 @@ fn fill_step(fill: &[StructuredBlock], c: u32) -> Option<(u32, i32, i64, u32, i3
 /// branches back), so it becomes a block: the stores, `c = L`, then
 /// `block { REST }`, with REST's branches to the `if` kept on that block and
 /// its branches past the loop moved in by one. Refused when REST branches to
-/// the loop head, or when the trip count is not exact. The loop models lift
+/// the loop head, or when the trip count is not exact. A loop that leaves a
+/// value (the encoded vector, issue #66: aqua's `get_protocol_fees`) is REST
+/// itself where nothing branches to its end. The loop models lift
 /// the body once with the counter's entry value, which folds the exit test
 /// to the fill arm and loses REST.
-fn unroll_fill_if_else(body: &[StructuredBlock], c0: i64, c: u32) -> Option<Vec<StructuredBlock>> {
+fn unroll_fill_if_else(
+    loop_type: &BlockType,
+    body: &[StructuredBlock],
+    c0: i64,
+    c: u32,
+) -> Option<Vec<StructuredBlock>> {
     use StructuredBlock::Instruction as I;
     use WasmInstr as W;
     let [
@@ -623,7 +775,12 @@ fn unroll_fill_if_else(body: &[StructuredBlock], c0: i64, c: u32) -> Option<Vec<
     else {
         return None;
     };
-    if *g != c || !matches!(block_type, BlockType::Empty) {
+    let same = match (loop_type, block_type) {
+        (BlockType::Empty, BlockType::Empty) => true,
+        (BlockType::Value(a), BlockType::Value(b)) => a == b,
+        _ => false,
+    };
+    if *g != c || !same {
         return None;
     }
     let [fill @ .., I(W::Br(1))] = else_body.as_slice() else {
@@ -695,14 +852,17 @@ fn unroll_fill_if_else(body: &[StructuredBlock], c0: i64, c: u32) -> Option<Vec<
         ]);
         j += step;
     }
-    flat.extend([
-        I(W::I32Const(limit as i32)),
-        I(W::LocalSet(c)),
-        StructuredBlock::Block {
-            block_type: BlockType::Empty,
+    flat.extend([I(W::I32Const(limit as i32)), I(W::LocalSet(c))]);
+    match unshift_branches(&rest, 0) {
+        Some(rest) if matches!(loop_type, BlockType::Value(_)) => {
+            cov_mark::hit!(value_fill_loop_unrolled);
+            flat.extend(rest);
+        }
+        _ => flat.push(StructuredBlock::Block {
+            block_type: loop_type.clone(),
             body: rest,
-        },
-    ]);
+        }),
+    }
     Some(flat)
 }
 
@@ -2727,6 +2887,128 @@ pub fn return_after_the_guard(seq: &mut Vec<StructuredBlock>) -> bool {
     true
 }
 
+/// `A  c  br_if k  T`, `k` past the block it is in, where every path of `T`
+/// ends in a trap or at that same label, is
+///
+/// ```text
+/// A  if !c { T }  br k
+/// ```
+///
+/// The walk passes over a branch out of more than one block, so `T` ran
+/// whatever `c` was (issue #66: aqua's `apply_transfer_ownership` fails with
+/// `ActionNotReadyYet` only for a role that has an address). `T` is
+/// straight-line code ending in one `if` or in its own way out. Returns how
+/// many it rewrote.
+pub fn guard_the_rest_of_a_block(seq: &mut Vec<StructuredBlock>) -> usize {
+    guard_the_rest_in(seq, &mut Vec::new(), false)
+}
+
+/// [`guard_the_rest_of_a_block`] for `seq` inside `labels`, innermost last:
+/// whether a branch to each lands on a trap. `falls`: whether the end of
+/// `seq` does.
+///
+/// A branch that lands on a trap is left as it is: the walk reads `c  br_if k`
+/// to a trap as `if c { panic }`, and would pass over the `br k` this writes,
+/// so the trap was lost and the function carried on (PR #273 review).
+fn guard_the_rest_in(seq: &mut Vec<StructuredBlock>, labels: &mut Vec<bool>, falls: bool) -> usize {
+    use StructuredBlock as SB;
+    // `part`, `depth` labels inside the branch, ends at label `k` or traps.
+    fn leaves(part: &[SB], k: u32) -> bool {
+        let Some((last, before)) = part.split_last() else {
+            return false;
+        };
+        // A guard on the way (`if c { fail }`) falls through or traps.
+        let straight = before.iter().all(|b| match b {
+            SB::Instruction(w) => !matches!(
+                w,
+                WasmInstr::Br(_)
+                    | WasmInstr::BrIf(_)
+                    | WasmInstr::BrTable { .. }
+                    | WasmInstr::Return
+                    | WasmInstr::Unreachable
+            ),
+            SB::IfElse {
+                block_type: BlockType::Empty,
+                then_body,
+                else_body,
+            } => only_traps(then_body) && else_body.is_empty(),
+            _ => false,
+        });
+        straight
+            && match last {
+                SB::Instruction(WasmInstr::Br(t)) => *t == k,
+                SB::Instruction(WasmInstr::Unreachable) => true,
+                SB::IfElse {
+                    block_type: BlockType::Empty,
+                    then_body,
+                    else_body,
+                } => leaves(then_body, k + 1) && leaves(else_body, k + 1),
+                _ => false,
+            }
+    }
+    let mut n = 0;
+    for j in 0..seq.len() {
+        // Where the code after `seq[j]` leads.
+        let after = &seq[j + 1..];
+        let lands = if after.is_empty() {
+            falls
+        } else {
+            lands_on_a_trap(after)
+        };
+        let mut inside = |body: &mut Vec<SB>, label: bool| {
+            labels.push(label);
+            let n = guard_the_rest_in(body, labels, lands);
+            labels.pop();
+            n
+        };
+        match &mut seq[j] {
+            SB::Block { body, .. } => n += inside(body, lands),
+            // A branch to a loop goes round again.
+            SB::Loop { body, .. } => n += inside(body, false),
+            SB::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                n += inside(then_body, lands);
+                n += inside(else_body, lands);
+            }
+            _ => {}
+        }
+    }
+    // From the last: the rest of an earlier branch then ends in the later one.
+    for i in (0..seq.len()).rev() {
+        let SB::Instruction(WasmInstr::BrIf(k)) = seq[i] else {
+            continue;
+        };
+        let to_a_trap = labels
+            .len()
+            .checked_sub(1 + k as usize)
+            .is_some_and(|at| labels[at]);
+        if to_a_trap {
+            cov_mark::hit!(branch_to_a_trap_is_left);
+            continue;
+        }
+        if k == 0 || !leaves(&seq[i + 1..], k) {
+            continue;
+        }
+        let Some(rest) = shift_free_branches(&seq[i + 1..], 0) else {
+            continue;
+        };
+        cov_mark::hit!(rest_of_block_guarded);
+        seq.truncate(i);
+        seq.push(SB::Instruction(WasmInstr::I32Eqz));
+        seq.push(SB::IfElse {
+            block_type: BlockType::Empty,
+            then_body: rest,
+            else_body: Vec::new(),
+        });
+        seq.push(SB::Instruction(WasmInstr::Br(k)));
+        n += 1;
+    }
+    n
+}
+
 /// A helper that is one block with several ways out,
 ///
 /// ```text
@@ -3080,6 +3362,24 @@ fn only_traps(seq: &[StructuredBlock]) -> bool {
                 | WasmInstr::GlobalSet(_)
         ),
         _ => false,
+    })
+}
+
+/// `seq`, where a branch lands, is straight-line code that ends in a trap:
+/// a contract error, a `panic!("msg")`, a bare `unreachable`, or the one the
+/// compiler puts after a call that does not return.
+fn lands_on_a_trap(seq: &[StructuredBlock]) -> bool {
+    use StructuredBlock as SB;
+    let Some((last, before)) = seq.split_last() else {
+        return false;
+    };
+    matches!(
+        last,
+        SB::Instruction(WasmInstr::Unreachable) | SB::SafetyNetUnreachable
+    ) && before.iter().all(|b| {
+        matches!(b, SB::Instruction(w)
+            if !matches!(w, WasmInstr::Br(_) | WasmInstr::BrIf(_)
+                | WasmInstr::BrTable { .. } | WasmInstr::Return))
     })
 }
 
@@ -4651,7 +4951,7 @@ mod tests {
         let mut seq = code([fill(4), vec![End]].concat());
         {
             cov_mark::check!(flag_loop_unrolled);
-            assert_eq!(unroll_flag_loops(&mut seq, 3), 1);
+            assert_eq!(unroll_flag_loops(&mut seq, 3, &|_| None), 1);
         }
         let sets = seq
             .iter()
@@ -4660,19 +4960,23 @@ mod tests {
         assert_eq!(sets, 2);
         // A parameter.
         assert_eq!(
-            unroll_flag_loops(&mut code([fill(2), vec![End]].concat()), 3),
+            unroll_flag_loops(&mut code([fill(2), vec![End]].concat()), 3, &|_| None),
             0
         );
         // Set to something unknown before.
         let set = vec![LocalGet(0), LocalSet(4)];
         assert_eq!(
-            unroll_flag_loops(&mut code([set, fill(4), vec![End]].concat()), 3),
+            unroll_flag_loops(&mut code([set, fill(4), vec![End]].concat()), 3, &|_| None),
             0
         );
         // The second fill of a function sets the flag back first.
         let again = vec![I32Const(0), LocalSet(4)];
         assert_eq!(
-            unroll_flag_loops(&mut code([fill(4), again, fill(4), vec![End]].concat()), 3),
+            unroll_flag_loops(
+                &mut code([fill(4), again, fill(4), vec![End]].concat()),
+                3,
+                &|_| None
+            ),
             2
         );
     }
@@ -4794,5 +5098,205 @@ mod tests {
         // One way out is read as it stands.
         let mut one = code([vec![blk()], check(1), vec![Call(9), End, End]].concat());
         assert!(!nest_block_exits(&mut one));
+    }
+
+    /// `br_if 1; T` where `T` fails or ends at the same label: `if !c { T }`.
+    #[test]
+    fn a_branch_out_of_two_blocks_guards_what_follows() {
+        let body = |after: Vec<WasmInstr>| {
+            code(
+                [
+                    vec![blk(), blk(), LocalGet(0), BrIf(1), LocalGet(1), BrIf(1)],
+                    after,
+                    vec![End, Unreachable, End, Call(3), End],
+                ]
+                .concat(),
+            )
+        };
+        let mut seq = body(vec![I64Const(7), Call(9), Unreachable]);
+        cov_mark::check!(rest_of_block_guarded);
+        assert_eq!(guard_the_rest_of_a_block(&mut seq), 2);
+        let StructuredBlock::Block { body: outer, .. } = &seq[0] else {
+            panic!("{seq:?}")
+        };
+        let StructuredBlock::Block { body: inner, .. } = &outer[0] else {
+            panic!("{seq:?}")
+        };
+        let i = StructuredBlock::Instruction;
+        let unless = |then_body| StructuredBlock::IfElse {
+            block_type: BlockType::Empty,
+            then_body,
+            else_body: vec![],
+        };
+        let want = vec![
+            i(LocalGet(0)),
+            i(I32Eqz),
+            unless(vec![
+                i(LocalGet(1)),
+                i(I32Eqz),
+                unless(vec![i(I64Const(7)), i(Call(9)), i(Unreachable)]),
+                i(Br(2)),
+            ]),
+            i(Br(1)),
+        ];
+        assert_eq!(format!("{inner:?}"), format!("{want:?}"));
+        // What follows goes on past the inner block, or leaves elsewhere.
+        for after in [vec![Call(9)], vec![Call(9), Br(0)], vec![Call(9), Return]] {
+            assert_eq!(guard_the_rest_of_a_block(&mut body(after)), 0);
+        }
+    }
+
+    /// A branch that lands on a trap is the walk's `if c { panic }`: written
+    /// as a `br` after a guard, the walk would pass over it and the function
+    /// carry on (PR #273 review). `block block c0 br_if 0  c1 br_if 1  fail
+    /// end  set  return end  panic`.
+    #[test]
+    fn a_branch_to_a_trap_is_left_to_the_walk() {
+        let body = |landing: Vec<WasmInstr>| {
+            code(
+                [
+                    vec![blk(), blk(), LocalGet(0), BrIf(0), LocalGet(1), BrIf(1)],
+                    vec![I64Const(7), Call(9), Unreachable],
+                    vec![End, Call(3), Return, End],
+                    landing,
+                    vec![End],
+                ]
+                .concat(),
+            )
+        };
+        let mut seq = body(vec![Call(4), Unreachable]);
+        let before = format!("{seq:?}");
+        cov_mark::check!(branch_to_a_trap_is_left);
+        assert_eq!(guard_the_rest_of_a_block(&mut seq), 0);
+        assert_eq!(format!("{seq:?}"), before);
+        // The trap the compiler puts after a call that does not return.
+        let mut seq = body(vec![Call(4), Unreachable]);
+        *seq.last_mut().unwrap() = StructuredBlock::SafetyNetUnreachable;
+        assert_eq!(guard_the_rest_of_a_block(&mut seq), 0);
+        // The same landing on code that goes on is guarded.
+        assert_eq!(guard_the_rest_of_a_block(&mut body(vec![Call(4)])), 1);
+        // The trap may be further out: the end of the block it lands on.
+        let mut nested = code(
+            [
+                vec![blk(), blk(), blk(), LocalGet(1), BrIf(1)],
+                vec![I64Const(7), Call(9), Unreachable],
+                vec![End, Call(3), Return, End, End, Call(4), Unreachable, End],
+            ]
+            .concat(),
+        );
+        assert_eq!(guard_the_rest_of_a_block(&mut nested), 0);
+    }
+
+    /// A counted loop that stores what an encode gives is its passes; one
+    /// whose count is not known, or that has no call, is left.
+    #[test]
+    fn a_counted_encode_is_its_passes() {
+        let encode = |start: Vec<WasmInstr>, work: WasmInstr| {
+            let mut seq = code(
+                [
+                    start,
+                    vec![
+                        Loop {
+                            block_type: BlockType::Empty,
+                        },
+                        LocalGet(4),
+                        I32Const(16),
+                        I32Ne,
+                        If {
+                            block_type: BlockType::Empty,
+                        },
+                        LocalGet(5),
+                        LocalGet(6),
+                        work,
+                        I64Store(0),
+                        LocalGet(4),
+                        I32Const(8),
+                        I32Add,
+                        LocalSet(4),
+                        Br(1),
+                        End,
+                        End,
+                        End,
+                    ],
+                ]
+                .concat(),
+            );
+            let n = unroll_flag_loops(&mut seq, 3, &|_| Some((1, 1)));
+            let stores = seq
+                .iter()
+                .filter(|b| matches!(b, StructuredBlock::Instruction(I64Store(0))))
+                .count();
+            (n, stores)
+        };
+        let zero = || vec![I32Const(0), LocalSet(4)];
+        assert_eq!(encode(zero(), Call(9)), (1, 2));
+        assert_eq!(encode(zero(), I64Load(0)), (0, 0));
+        assert_eq!(encode(vec![LocalGet(0), LocalSet(4)], Call(9)), (0, 0));
+    }
+
+    /// What the test of a counted loop writes is kept: it is run before each
+    /// pass and once more to leave, its result dropped (PR #273 review: a
+    /// test that copies the counter to the local the pass indexes by).
+    #[test]
+    fn a_counted_loops_test_keeps_its_writes() {
+        let mut seq = code(vec![
+            I32Const(0),
+            LocalSet(4),
+            Loop {
+                block_type: BlockType::Empty,
+            },
+            LocalGet(4),
+            LocalTee(7),
+            I32Const(16),
+            I32Ne,
+            If {
+                block_type: BlockType::Empty,
+            },
+            LocalGet(5),
+            LocalGet(7),
+            Call(9),
+            I64Store(0),
+            LocalGet(4),
+            I32Const(8),
+            I32Add,
+            LocalSet(4),
+            Br(1),
+            End,
+            End,
+            End,
+        ]);
+        assert_eq!(unroll_flag_loops(&mut seq, 3, &|_| Some((1, 1))), 1);
+        let i = StructuredBlock::Instruction;
+        let test = || {
+            vec![
+                i(LocalGet(4)),
+                i(LocalTee(7)),
+                i(I32Const(16)),
+                i(I32Ne),
+                i(Drop),
+            ]
+        };
+        let pass = || {
+            vec![
+                i(LocalGet(5)),
+                i(LocalGet(7)),
+                i(Call(9)),
+                i(I64Store(0)),
+                i(LocalGet(4)),
+                i(I32Const(8)),
+                i(I32Add),
+                i(LocalSet(4)),
+            ]
+        };
+        let want = [
+            vec![i(I32Const(0)), i(LocalSet(4))],
+            test(),
+            pass(),
+            test(),
+            pass(),
+            test(),
+        ]
+        .concat();
+        assert_eq!(format!("{seq:?}"), format!("{want:?}"));
     }
 }

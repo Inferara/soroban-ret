@@ -2405,19 +2405,30 @@ fn xycloans_borrow_returns_loan_not_repaid() {
             body.contains("let transfer_from = env.try_invoke_contract::<(), soroban_sdk::Error>("),
             "{body}"
         );
-        // The updates run only after a repayment; a failed one returns the error
-        // and publishes nothing.
-        let ok = body
-            .find("if transfer_from == Result::Ok(Result::Ok(())) {")
-            .expect(body);
-        let fail = body
-            .find("if transfer_from != Result::Ok(Result::Ok(())) {\n")
-            .expect(body);
-        let err = body.find("return Err(Error::LoanNotRepaid);").expect(body);
+        // The updates and the event run only after a repayment; a failed one
+        // returns the error and publishes nothing.
+        let repaid = "if transfer_from == Result::Ok(Result::Ok(())) {";
+        let failed = "if transfer_from != Result::Ok(Result::Ok(())) {";
+        let ok = body.find(repaid).expect(body);
         let event = body.find("symbol_short!(\"borrow\")").expect(body);
-        assert!(ok < fail && fail < err && err < event, "{body}");
+        let err = body.find("return Err(Error::LoanNotRepaid);").expect(body);
+        // `if failed { error } else { event }`, or the other way round.
+        let publish = match body.find(failed) {
+            Some(at) => {
+                assert!(at < err && err < event, "{body}");
+                assert!(body[err..event].contains("} else {"), "{body}");
+                at
+            }
+            None => {
+                let at = body.rfind(repaid).expect(body);
+                assert!(at < event && event < err, "{body}");
+                assert!(body[event..err].contains("} else {"), "{body}");
+                at
+            }
+        };
+        assert!(ok < publish, "{body}");
         assert!(
-            body[ok..fail].contains("DataKey::FeePerShareUniversal"),
+            body[ok..publish].contains("DataKey::FeePerShareUniversal"),
             "{body}"
         );
     }
@@ -4432,9 +4443,11 @@ fn the_ledger_timestamp_helper_is_one_value() {
         .find("ifenv.ledger().timestamp()<")
         .unwrap_or_else(|| panic!("no deadline check\n{body}"));
     let arm = &body[guard..];
-    let arm = &arm[..arm.find('}').unwrap_or(arm.len())];
+    let read = arm.find(".unwrap_or(0)").unwrap_or(0);
     assert!(
-        arm.contains("panic_with_error!(&env,AccessControlError::ActionNotReadyYet)"),
+        arm[read..].starts_with(
+            ".unwrap_or(0){panic_with_error!(&env,AccessControlError::ActionNotReadyYet);}"
+        ),
         "{arm}"
     );
 }
@@ -4544,6 +4557,145 @@ fn a_second_call_is_not_the_first_ones_value() {
         let k = flat.find("&symbol_short!(\"k\")").expect(&src);
         assert!(k < second, "{src}");
     }
+}
+
+/// `block block has(i) != 1; br_if 0; has(p) == 1; br_if 1; fail(1) end; set;
+/// return end; panic`: with both keys present the contract traps. The branch
+/// to the trap was rewritten into a `br` the walk passes over, and the output
+/// went on to write storage (PR #273 review).
+#[test]
+fn a_branch_to_a_panic_is_not_passed_over() {
+    // The spec of `f(pool: Address)`, XDR.
+    let wat = r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\01\00\00\00\00\00\00\00\04pool\00\00\00\13\00\00\00\00")
+      (import "l" "0" (func $has (param i64 i64) (result i64)))
+      (import "l" "_" (func $put (param i64 i64 i64) (result i64)))
+      (import "x" "5" (func $fail (param i64) (result i64)))
+      (func $panic unreachable)
+      (func (export "f") (param $pool i64) (result i64)
+        block
+          block
+            i64.const 11790
+            i64.const 1
+            call $has
+            i64.const 1
+            i64.ne
+            br_if 0
+            i64.const 13582
+            i64.const 1
+            call $has
+            i64.const 1
+            i64.eq
+            br_if 1
+            i64.const 4294967299
+            call $fail
+            drop
+            unreachable
+          end
+          i64.const 12302
+          i64.const 12302
+          i64.const 1
+          call $put
+          drop
+          i64.const 2
+          return
+        end
+        call $panic
+        unreachable))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    let flat = squashed(&src);
+    let trap = flat.find("panic!()").expect(&src);
+    let write = flat.find(".set(&symbol_short!(\"k\")").expect(&src);
+    assert!(trap < write, "{src}");
+    assert!(flat.contains("has(&symbol_short!(\"p\"))"), "{src}");
+}
+
+/// A list encoded by a counted loop, `3, 11`, its first element written again
+/// only where a key exists: the frame holds that later value, which is the
+/// element on one path only. Read off the frame, the list was the same two
+/// values whether or not the key exists (PR #273 review).
+#[test]
+fn a_list_element_one_path_wrote_is_not_read_off_the_frame() {
+    // The spec of `f() -> Vec<u64>`, XDR.
+    let wat = r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\00\00\00\00\01\00\00\03\ea\00\00\00\06")
+      (import "v" "g" (func $vec_new (param i64 i64) (result i64)))
+      (import "l" "0" (func $has (param i64 i64) (result i64)))
+      (import "i" "_" (func $encode (param i64) (result i64)))
+      (memory 1)
+      (global $sp (mut i32) (i32.const 65536))
+      (func $vec (param i32 i32) (result i64)
+        local.get 0
+        i64.extend_i32_u
+        i64.const 32
+        i64.shl
+        i64.const 4
+        i64.or
+        local.get 1
+        i64.extend_i32_u
+        i64.const 32
+        i64.shl
+        i64.const 4
+        i64.or
+        call $vec_new)
+      (func (export "f") (result i64)
+        (local $fp i32) (local $i i32) (local $out i64)
+        global.get $sp
+        i32.const 32
+        i32.sub
+        local.tee $fp
+        global.set $sp
+        i32.const 0
+        local.set $i
+        loop
+          local.get $i
+          i32.const 16
+          i32.ne
+          if
+            local.get $fp
+            local.get $i
+            i32.add
+            local.get $i
+            i64.extend_i32_u
+            i64.const 3
+            i64.add
+            call $encode
+            i64.store
+            local.get $i
+            i32.const 8
+            i32.add
+            local.set $i
+            br 1
+          end
+        end
+        i64.const 12302
+        i64.const 1
+        call $has
+        i64.const 1
+        i64.eq
+        if
+          local.get $fp
+          i64.const 5
+          call $encode
+          i64.store
+        end
+        local.get $fp
+        i32.const 2
+        call $vec
+        local.set $out
+        local.get $fp
+        i32.const 32
+        i32.add
+        global.set $sp
+        local.get $out))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    cov_mark::check!(one_path_slot_is_no_element);
+    let src = decompile(&wasm).expect("decompile");
+    let flat = squashed(&src);
+    // Not a list of values the function may not return.
+    assert!(!flat.contains("vec!["), "{src}");
+    assert!(flat.contains("has(&symbol_short!(\"k\"))"), "{src}");
 }
 
 /// A checked result put in two locals is one call, whichever of them are used
@@ -4973,7 +5125,7 @@ fn a_message_panic_when_the_key_is_missing_is_kept() {
         flat.contains(
             "pub fn require_count(env: Env) { \
              if !env.storage().instance().has(&symbol_short!(\"count\")) { panic!(); } \
-             env.storage().instance().set(&symbol_short!(\"count\"), &1); }"
+             env.storage().instance().set(&symbol_short!(\"count\"), &1u32); }"
         ),
         "require_count refuses a missing count:\n{src}"
     );
@@ -7402,27 +7554,55 @@ fn a_missing_key_gives_the_contracts_own_default() {
     }
 }
 
-/// aqua keeps one deadline key per role. Not knowing the role, the lift took
-/// the constructor's last key and had an ownership transfer read and clear
-/// `EmergencyMode` (issue #66). The key is a hole, and the read is the
-/// getter's `u64` with its default.
+/// aqua keeps one deadline, one pending address and one address per role, and
+/// picks each by the role's name (issue #66). Not knowing the role, the lift
+/// took the constructor's last key and had an ownership transfer read and
+/// clear `EmergencyMode`. The name's number is bound, and each key is chosen by
+/// it; a transfer is not ready only for a role that has an address.
 #[test]
-fn a_key_of_an_unknown_role_is_a_hole() {
+fn a_role_picks_its_own_keys() {
     let src = decompile(include_bytes!(
         "../../../benchmark-data/mainnet/aqua-amm-CBQDHNBF.wasm"
     ))
     .expect("aqua-amm should decompile");
     let body = |name: &str| -> String { body_after(&src, name).split_whitespace().collect() };
+    let deadline = "ifrole_name_index==0{vec![&env,Symbol::new(&env,\"TransferOwnershipDeadline\")]}\
+                    else{vec![&env,Symbol::new(&env,\"EmAdminTransferOwnershipDeadline\")]}";
+    for name in [
+        "pub fn commit_transfer_ownership(",
+        "pub fn apply_transfer_ownership(",
+        "pub fn revert_transfer_ownership(",
+    ] {
+        let body = body(name);
+        assert!(!body.contains("EmergencyMode"), "{body}");
+        assert!(!body.contains("todo!("), "{body}");
+        assert!(
+            body.contains(
+                "letrole_name_index=ifrole_name==symbol_short!(\"Admin\"){0}\
+                 elseifrole_name==Symbol::new(&env,\"EmergencyAdmin\"){1}"
+            ),
+            "{body}"
+        );
+        assert!(
+            body.contains(
+                "ifrole_name_index>=2{panic_with_error!(&env,AccessControlError::BadRoleUsage);}"
+            ),
+            "{body}"
+        );
+        assert!(body.contains(deadline), "{body}");
+    }
     let apply = body("pub fn apply_transfer_ownership(");
-    assert!(!apply.contains("EmergencyMode"), "{apply}");
-    assert!(
-        apply.contains(
-            "ifenv.ledger().timestamp()<env.storage().instance()\
-             .get::<soroban_sdk::Val,u64>(todo!(\"unknownvalue\")).unwrap_or(0)\
-             {panic_with_error!(&env,AccessControlError::ActionNotReadyYet);}"
-        ),
-        "{apply}"
+    let at = |needle: &str| {
+        apply
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle}\n{apply}"))
+    };
+    let has = at(
+        "ifenv.storage().instance().has(&ifrole_name_index==0{vec![&env,symbol_short!(\"Admin\")]}",
     );
+    let early = at("ifenv.ledger().timestamp()<env.storage().instance().get::<_,u64>(");
+    let refused = at("{panic_with_error!(&env,AccessControlError::ActionNotReadyYet);}}");
+    assert!(has < early && early < refused, "{apply}");
     let commit = body("pub fn commit_upgrade(");
     assert!(
         commit.contains(
@@ -7431,6 +7611,43 @@ fn a_key_of_an_unknown_role_is_a_hole() {
         ),
         "{commit}"
     );
+}
+
+/// A branch out of two blocks at once guards what comes after it (issue #66).
+/// Passed over, arb-bot traded at a loss: it traps unless the balance grew by
+/// `min_profit`.
+#[test]
+fn arb_bot_traps_without_its_profit() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/arb-bot-contract-CCBVCCNP.wasm"
+    ))
+    .expect("arb-bot should decompile");
+    let flat = squashed(&src);
+    let guard = flat
+        .find("- balance < min_profit { panic!(); }")
+        .unwrap_or_else(|| panic!("{src}"));
+    assert!(
+        flat[guard..].contains("&symbol_short!(\"transfer\")"),
+        "{src}"
+    );
+}
+
+/// aqua's `get_protocol_fees` returns both stored fees, each `0` where none is
+/// stored: the loop that encodes the list is its two passes.
+#[test]
+fn a_short_list_of_numbers_is_returned_whole() {
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm"
+    ))
+    .expect("aqua-rewards should decompile");
+    let body = squashed(body_after(&src, "pub fn get_protocol_fees("));
+    assert!(!body.contains("todo!("), "{body}");
+    for fee in ["ProtocolFeeA", "ProtocolFeeB"] {
+        assert!(
+            body.contains(&format!(".get::<_, u128>(&DataKey::{fee}) .unwrap_or(0)")),
+            "{body}"
+        );
+    }
 }
 
 /// blend-backstop reads `RzEmis(pool)` as a struct with a default (issue
