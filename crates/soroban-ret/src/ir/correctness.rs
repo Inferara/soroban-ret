@@ -4469,6 +4469,7 @@ pub(crate) fn for_each_subexpr(expr: &SorobanExpr, f: &mut dyn FnMut(&SorobanExp
         E::Add(a, b)
         | E::Sub(a, b)
         | E::Mul(a, b)
+        | E::Shl(a, b)
         | E::Div(a, b)
         | E::Rem(a, b)
         | E::Eq(a, b)
@@ -4482,7 +4483,7 @@ pub(crate) fn for_each_subexpr(expr: &SorobanExpr, f: &mut dyn FnMut(&SorobanExp
             f(a);
             f(b);
         }
-        E::Not(a) | E::Some(a) => f(a),
+        E::Not(a) | E::Some(a) | E::Try(a) => f(a),
         E::StorageGet { key, .. } | E::StorageHas { key, .. } | E::StorageRemove { key, .. } => {
             f(key)
         }

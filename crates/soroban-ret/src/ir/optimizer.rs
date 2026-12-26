@@ -6955,6 +6955,20 @@ fn is_call_or_change(e: &SorobanExpr) -> bool {
     if let SorobanExpr::RawHostCall { module, .. } = e {
         return !["Int", "Buf", "Vec", "Map", "Crypto"].contains(&module.as_str());
     }
+    // A deployment or an upgrade, which the host-call lift writes as a
+    // method of `env.deployer()` (`pattern/host_calls.rs`).
+    if let SorobanExpr::MethodCall { object, method, .. } = e
+        && matches!(
+            method.as_str(),
+            "deploy" | "deploy_v2" | "update_current_contract_wasm"
+        )
+        && matches!(
+            object.as_ref(),
+            SorobanExpr::MethodCall { method, .. } if method == "deployer" || method == "with_address"
+        )
+    {
+        return true;
+    }
     matches!(
         e,
         SorobanExpr::InvokeContract { .. }
@@ -15264,6 +15278,119 @@ mod typed_call_dedup_tests {
             b(SorobanExpr::UnknownVal),
         );
         assert!(remains_of_unread_value(sum).is_empty());
+    }
+
+    /// A call under a shift or a `?`, and a deployment or an upgrade, are
+    /// kept like any other call when nothing reads the value around them
+    /// (PR #279 review). The binding is inlined into its one reader first.
+    #[test]
+    fn unread_value_keeps_a_call_under_a_shift_and_a_deployment() {
+        let b = Box::new;
+        let call = SorobanExpr::InvokeContract {
+            address: b(SorobanExpr::Param("asset".into())),
+            function: b(SorobanExpr::SymbolLiteral("balance".into())),
+            args: vec![],
+            return_type: Some("i128".into()),
+            site: crate::ir::CallSite::NONE,
+        };
+        let deployer = || SorobanExpr::MethodCall {
+            object: b(SorobanExpr::Env),
+            method: "deployer".into(),
+            args: vec![],
+        };
+        let with_address = SorobanExpr::MethodCall {
+            object: b(deployer()),
+            method: "with_address".into(),
+            args: vec![
+                SorobanExpr::Param("owner".into()),
+                SorobanExpr::Param("salt".into()),
+            ],
+        };
+        let deploy = SorobanExpr::MethodCall {
+            object: b(with_address.clone()),
+            method: "deploy".into(),
+            args: vec![SorobanExpr::Param("hash".into())],
+        };
+        let deploy_v2 = SorobanExpr::MethodCall {
+            object: b(with_address),
+            method: "deploy_v2".into(),
+            args: vec![
+                SorobanExpr::Param("hash".into()),
+                SorobanExpr::Param("args".into()),
+            ],
+        };
+        let upgrade = SorobanExpr::MethodCall {
+            object: b(deployer()),
+            method: "update_current_contract_wasm".into(),
+            args: vec![SorobanExpr::Param("hash".into())],
+        };
+        let text = |stmts: &[SorobanStmt]| format!("{stmts:?}");
+        let local = || b(SorobanExpr::Local(5));
+        type Around = fn(Box<SorobanExpr>) -> SorobanExpr;
+        let shifted: Around = |v| SorobanExpr::Shl(v, Box::new(SorobanExpr::U32Literal(2)));
+        let compared: Around = |v| SorobanExpr::Eq(v, Box::new(SorobanExpr::Param("x".into())));
+        for (effect, around) in [
+            (call.clone(), shifted),
+            (deploy.clone(), compared),
+            (deploy_v2, compared),
+            (upgrade, compared),
+        ] {
+            assert!(is_call_or_change(&effect), "{effect:?}");
+            assert!(makes_a_call_or_change(&around(b(effect.clone()))));
+            let stmts = vec![
+                SorobanStmt::Let {
+                    name: "var_5".into(),
+                    mutable: false,
+                    value: effect.clone(),
+                },
+                SorobanStmt::Let {
+                    name: "var_6".into(),
+                    mutable: false,
+                    value: around(local()),
+                },
+            ];
+            assert_eq!(
+                text(&optimize_stmts(stmts)),
+                text(&[SorobanStmt::Expr(effect.clone())]),
+                "{effect:?}"
+            );
+        }
+        // Under a `?` the value is kept whole: the `?` may leave early.
+        let tried = SorobanExpr::Sub(
+            b(SorobanExpr::Try(b(call.clone()))),
+            b(SorobanExpr::Param("a".into())),
+        );
+        assert!(makes_a_call_or_change(&tried));
+        assert_eq!(
+            text(&remains_of_unread_value(tried.clone())),
+            text(&[SorobanStmt::Expr(tried)])
+        );
+        // Two bindings of one deployment are two deployments.
+        let stmts = vec![
+            SorobanStmt::Let {
+                name: "var_5".into(),
+                mutable: false,
+                value: compared(b(deploy.clone())),
+            },
+            SorobanStmt::Let {
+                name: "var_6".into(),
+                mutable: false,
+                value: compared(b(deploy)),
+            },
+            SorobanStmt::Return(Some(SorobanExpr::And(
+                b(SorobanExpr::Local(5)),
+                b(SorobanExpr::Local(6)),
+            ))),
+        ];
+        let out = format!("{:?}", remove_redundant_lets(stmts));
+        assert_eq!(out.matches("\"deploy\"").count(), 2, "{out}");
+        // Another method of that name on another object is no deployment.
+        let other = SorobanExpr::MethodCall {
+            object: b(SorobanExpr::Param("v".into())),
+            method: "deploy".into(),
+            args: vec![],
+        };
+        assert!(!is_call_or_change(&other));
     }
 
     /// Two bindings of one value with a call inside are two calls.
