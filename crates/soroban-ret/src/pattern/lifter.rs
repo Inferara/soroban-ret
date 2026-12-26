@@ -15738,7 +15738,7 @@ impl<'a> LiftContext<'a> {
     /// makes by other means ([`is_a_lost_check`]) nor the type check of a
     /// parameter decoded in place ([`is_unread_tag_test`] on a branch of
     /// [`tag_test_branches`]), which the typed parameter makes.
-    fn count_a_lost_check(&self, br_if: &crate::wasm::ir::WasmInstr, cond: &StackVal) {
+    fn count_a_lost_check(&mut self, br_if: &crate::wasm::ir::WasmInstr, cond: &StackVal) {
         let at = br_if as *const crate::wasm::ir::WasmInstr as usize;
         let decode_tag_test =
             is_unread_tag_test(cond) && TAG_TEST_BRANCHES.with(|t| t.borrow().contains(&at));
@@ -15749,6 +15749,28 @@ impl<'a> LiftContext<'a> {
             && !decode_tag_test
             && TRAP_BOUND_BRANCHES.with(|t| t.borrow().contains(&at))
         {
+            // A test of the parameters alone, to a bare trap: the check
+            // is read, and written where it stands (issue #66: `if !enabled
+            // { panic!() }` in front of a store came out as the store
+            // alone).
+            if self.inline_depth == 0
+                && BARE_TRAP_BRANCHES.with(|t| t.borrow().contains(&at))
+                && is_a_test_of_parameters(cond, self.params)
+            {
+                cov_mark::hit!(branch_to_a_bare_trap_written_as_its_guard);
+                let condition = crate::ir::optimizer::fold_expr_standalone(stack_val_to_expr(
+                    cond,
+                    self.params,
+                    self.registry,
+                    Some(&self.frame_slots.borrow()),
+                ));
+                self.stmts.push(SorobanStmt::If {
+                    condition,
+                    then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+                    else_body: Vec::new(),
+                });
+                return;
+            }
             cov_mark::hit!(branch_to_a_trap_passed_over);
             LOST_TRAP_BRANCHES.with(|n| n.set(n.get() + 1));
         }
@@ -20194,6 +20216,15 @@ fn lift_function_body_once(
             tag_test_branches(body, &mut locals, params, &mut t);
         }
     });
+    BARE_TRAP_BRANCHES.with(|t| {
+        let mut t = t.borrow_mut();
+        t.clear();
+        let plain = |f: u32| is_plain_panic(wasm_module, f);
+        for body in [&structured, &unrewritten] {
+            // The function's own label returns.
+            bare_trap_branches(body, &mut vec![false], &plain, &mut t);
+        }
+    });
     DECODED_INT128_FIELDS.with(|f| f.borrow_mut().clear());
     ARM_TRAP_LABELS.with(|t| {
         TRAP_BRANCH_GUARDS.with(|g| {
@@ -24509,6 +24540,157 @@ fn arm_trap_labels(
     }
 }
 
+/// The function at `idx` is a plain panic: it cannot return
+/// ([`never_returns`]) and neither it nor anything it calls reaches the
+/// host, so calling it is `panic!()` and nothing else (no contract error,
+/// no event, no log).
+fn is_plain_panic(module: &WasmModule, idx: u32) -> bool {
+    fn calls_no_import(module: &WasmModule, idx: u32, fuel: u32) -> bool {
+        use crate::wasm::ir::WasmInstr;
+        let Some(func) = module.get_function(idx) else {
+            return false;
+        };
+        func.body.iter().all(|i| match i {
+            WasmInstr::Call(g) => fuel > 0 && calls_no_import(module, *g, fuel - 1),
+            WasmInstr::CallIndirect(_) => false,
+            _ => true,
+        })
+    }
+    never_returns(module, idx, FAIL_WRAPPER_CHAIN_DEPTH)
+        && calls_no_import(module, idx, FAIL_WRAPPER_CHAIN_DEPTH)
+}
+
+/// Record the `br_if`s of `seq` whose label is a bare trap: the code after
+/// the labelled block runs straight to `unreachable`, calling nothing but
+/// plain panics (`plain`) on the way, or runs off the end of its sequence
+/// into a label that is one. `enclosing` says so for each label around
+/// `seq`, innermost last. A stricter [`arm_trap_labels`]: there a trap may
+/// follow a call that fails with a contract error, which is not
+/// `panic!()`.
+fn bare_trap_branches(
+    seq: &[super::structurize::StructuredBlock],
+    enclosing: &mut Vec<bool>,
+    plain: &dyn Fn(u32) -> bool,
+    out: &mut std::collections::HashSet<usize>,
+) {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    for (j, b) in seq.iter().enumerate() {
+        let mut bare = None;
+        for next in &seq[j + 1..] {
+            match next {
+                SB::Instruction(WI::Unreachable) | SB::SafetyNetUnreachable => {
+                    bare = Some(true);
+                    break;
+                }
+                SB::Instruction(WI::Call(f)) if plain(*f) => {}
+                SB::Instruction(
+                    WI::Call(_)
+                    | WI::CallIndirect(_)
+                    | WI::Br(_)
+                    | WI::BrIf(_)
+                    | WI::BrTable { .. }
+                    | WI::Return
+                    | WI::Block { .. }
+                    | WI::Loop { .. }
+                    | WI::If { .. },
+                )
+                | SB::Block { .. }
+                | SB::Loop { .. }
+                | SB::IfElse { .. } => {
+                    bare = Some(false);
+                    break;
+                }
+                SB::Instruction(_) => {}
+            }
+        }
+        // Off the end of `seq`: the label around it.
+        let bare = bare.unwrap_or_else(|| enclosing.last().copied().unwrap_or(false));
+        match b {
+            SB::Instruction(ins @ WI::BrIf(k))
+                if enclosing.iter().rev().nth(*k as usize) == Some(&true) =>
+            {
+                out.insert(ins as *const WI as usize);
+            }
+            SB::Block { body, .. } => {
+                enclosing.push(bare);
+                bare_trap_branches(body, enclosing, plain, out);
+                enclosing.pop();
+            }
+            SB::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                enclosing.push(bare);
+                bare_trap_branches(then_body, enclosing, plain, out);
+                bare_trap_branches(else_body, enclosing, plain, out);
+                enclosing.pop();
+            }
+            SB::Loop { body, .. } => {
+                // A loop's label is its start.
+                enclosing.push(false);
+                bare_trap_branches(body, enclosing, plain, out);
+                enclosing.pop();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A test of a parameter that reads the same wherever it stands, in one of
+/// the two forms whose reading is exact:
+///
+/// - a `bool` parameter that is `false` (`eqz` of its `Val`, which is `0`
+///   or `1`). Not the parameter that is not `0`: after `true` is told
+///   apart, that is its type check (neither `0` nor `1`), and read as
+///   `if b { panic!() }` it stood under `if !b`;
+/// - the length of a `Vec` parameter against a constant, for equality. The
+///   host hands the length back as a `u32` `Val`, the number in the high
+///   half over the tag `4`: two such are equal exactly when the numbers
+///   are, with the tag masked off both or left on both.
+///
+/// Not a parameter of another type as it arrives (a `u32`'s `Val` is not
+/// its number: `raw < 0` there is the overflow check of `n * 2`), and not
+/// arithmetic over parameters, which is how an overflow check reads.
+fn is_a_test_of_parameters(v: &StackVal, params: &[FnParam]) -> bool {
+    let declared = |name: &str| params.iter().find(|p| p.name == name).map(|p| &p.type_def);
+    let len_of_a_vec_param = |v: &StackVal| match v {
+        StackVal::HostCallResult(e) => match e.as_ref() {
+            SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            } if method == "len" && args.is_empty() => matches!(
+                object.as_ref(),
+                SorobanExpr::Param(name) if matches!(declared(name), Some(ScSpecTypeDef::Vec(_)))
+            ),
+            _ => false,
+        },
+        _ => false,
+    };
+    match v {
+        StackVal::Eqz(inner) => matches!(
+            &**inner,
+            StackVal::Param(name) if matches!(declared(name), Some(ScSpecTypeDef::Bool))
+        ),
+        StackVal::Compare(x, CmpOp::Eq | CmpOp::Ne, k) => {
+            let Some(k) = to_u64(k) else {
+                return false;
+            };
+            match &**x {
+                StackVal::BinOp(len, BinOper::And, m)
+                    if to_u64(m) == Some(0xFFFF_FFFF_0000_0000) =>
+                {
+                    len_of_a_vec_param(len) && k & 0xFFFF_FFFF == 0
+                }
+                len => len_of_a_vec_param(len) && k & 0xFFFF_FFFF == TAG_U32,
+            }
+        }
+        _ => false,
+    }
+}
+
 /// The `br_if`s in `seq`, code at nesting `depth` inside an `if` arm whose
 /// labels are `ends`, that leave the arm for a label that traps (see
 /// [`TRAP_BRANCH_GUARDS`]).
@@ -25788,6 +25970,11 @@ thread_local! {
     /// The `br_if`s of the function being lifted whose label only traps
     /// (collected by [`arm_trap_labels`]), by address.
     static TRAP_BOUND_BRANCHES: RefCell<std::collections::HashSet<usize>> =
+        RefCell::new(std::collections::HashSet::new());
+    /// The `br_if`s of the function being lifted whose label is a bare
+    /// trap (collected by [`bare_trap_branches`]), by address: taken, the
+    /// call ends in `panic!()` and nothing else.
+    static BARE_TRAP_BRANCHES: RefCell<std::collections::HashSet<usize>> =
         RefCell::new(std::collections::HashSet::new());
     /// The `br_if`s of the function being lifted that test a parameter's tag
     /// against one its declared type fixes (collected by
@@ -51530,6 +51717,111 @@ mod tests {
         assert_eq!(ctx.join_if_result_values(&conv, &small), Some(conv.clone()));
         // Identical pure arms join to themselves.
         assert_eq!(ctx.join_if_result_values(&p(), &p()), Some(p()));
+    }
+
+    /// The two tests of a parameter that are written as a guard, and the
+    /// ones next to them that are not.
+    #[test]
+    fn a_test_of_parameters_is_a_false_bool_or_a_length_compared_for_equality() {
+        let param = |name: &str, type_def| FnParam {
+            name: name.to_string(),
+            type_def,
+        };
+        let params = [
+            param("b", ScSpecTypeDef::Bool),
+            param("n", ScSpecTypeDef::U32),
+            param(
+                "items",
+                ScSpecTypeDef::Vec(Box::new(stellar_xdr::ScSpecTypeVec {
+                    element_type: Box::new(ScSpecTypeDef::U32),
+                })),
+            ),
+            param("name", ScSpecTypeDef::Symbol),
+        ];
+        let p = |name: &str| StackVal::Param(name.to_string());
+        let eqz = |v| StackVal::Eqz(Shared::new(v));
+        let len = |of: &str| {
+            StackVal::HostCallResult(Shared::new(SorobanExpr::MethodCall {
+                object: Box::new(SorobanExpr::Param(of.to_string())),
+                method: "len".to_string(),
+                args: Vec::new(),
+            }))
+        };
+        let cmp = |x, op, k: u64| {
+            StackVal::Compare(Shared::new(x), op, Shared::new(StackVal::I64(k as i64)))
+        };
+        let high = |v| {
+            StackVal::BinOp(
+                Shared::new(v),
+                BinOper::And,
+                Shared::new(StackVal::I64(0xFFFF_FFFF_0000_0000_u64 as i64)),
+            )
+        };
+        let yes = |v: &StackVal| is_a_test_of_parameters(v, &params);
+
+        // `!b`.
+        assert!(yes(&eqz(p("b"))));
+        // `b` not `0` is also what its type check asks once `true` is told
+        // apart, and so is that twice negated.
+        assert!(!yes(&p("b")));
+        assert!(!yes(&eqz(eqz(p("b")))));
+        // A `u32` as it arrives is not its number.
+        assert!(!yes(&eqz(p("n"))));
+        assert!(!yes(&cmp(p("n"), CmpOp::LtS, 0)));
+
+        // The length, as the `u32` `Val` the host hands back: with its
+        // tag, or with the tag masked off both sides.
+        assert!(yes(&cmp(len("items"), CmpOp::Ne, (5 << 32) | TAG_U32)));
+        assert!(yes(&cmp(high(len("items")), CmpOp::Eq, 5 << 32)));
+        // Not against a constant of another shape, not for order, and not
+        // the length of a parameter that is no list.
+        assert!(!yes(&cmp(len("items"), CmpOp::Ne, 5 << 32)));
+        assert!(!yes(&cmp(
+            high(len("items")),
+            CmpOp::Ne,
+            (5 << 32) | TAG_U32
+        )));
+        assert!(!yes(&cmp(len("items"), CmpOp::LtU, (5 << 32) | TAG_U32)));
+        assert!(!yes(&cmp(len("name"), CmpOp::Ne, (5 << 32) | TAG_U32)));
+        assert!(!yes(&StackVal::Unknown));
+    }
+
+    /// A `br_if` is to a bare trap when the code after its block runs
+    /// straight to `unreachable`, past nothing but plain panics.
+    #[test]
+    fn a_branch_is_to_a_bare_trap_only_past_plain_panics() {
+        use crate::pattern::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
+        let i = SB::Instruction;
+        let block = |body| SB::Block {
+            block_type: BlockType::Empty,
+            body,
+        };
+        // Function 7 is a plain panic; 3 is not (a contract error).
+        let plain = |f: u32| f == 7;
+        let bare = |after: Vec<SB>, k: u32| {
+            let seq = [
+                vec![block(vec![block(vec![i(WI::I32Const(1)), i(WI::BrIf(k))])])],
+                after,
+            ]
+            .concat();
+            let mut out = std::collections::HashSet::new();
+            bare_trap_branches(&seq, &mut vec![false], &plain, &mut out);
+            !out.is_empty()
+        };
+        // The inner block's end runs off into the outer one's.
+        assert!(bare(vec![i(WI::Unreachable)], 0));
+        assert!(bare(vec![i(WI::Unreachable)], 1));
+        assert!(bare(vec![i(WI::Call(7)), i(WI::Unreachable)], 1));
+        // A contract error on the way, code that runs on, the function's
+        // own end.
+        assert!(!bare(
+            vec![i(WI::I64Const(3)), i(WI::Call(3)), i(WI::Unreachable)],
+            1
+        ));
+        assert!(!bare(vec![i(WI::Return), i(WI::Unreachable)], 1));
+        assert!(!bare(vec![], 1));
+        assert!(!bare(vec![i(WI::Unreachable)], 2));
     }
 
     /// A parameter's tag test is the contract's own when the declared type

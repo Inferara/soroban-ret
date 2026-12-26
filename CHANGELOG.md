@@ -160,6 +160,38 @@ contracts add 3936 in twenty functions, the arithmetic and the stored
 amounts left as holes, so the ceilings are 21946 and 236;
 `test_bounded_store` has no hole and matches in all of its 192 cases.
 
+### Fixed — a check of a parameter in front of a plain panic is read (issue #66)
+
+`if !enabled { panic!() }` in front of a store came out as the store alone,
+on every call, and so did `if items.len() != 5 { panic!() }`: the check is
+a branch out of a block to a bare trap, and the decompiler's walk passes
+over a branch it has no statement for. Such a branch is now written where
+it stands, as `if <test> { panic!(); }`, when both of these hold:
+
+- its label is a bare trap: the code after the block runs straight to
+  `unreachable`, calling nothing on the way but functions that cannot
+  return and never reach the host. A trap behind a call that fails with a
+  contract error is not `panic!()`, and is left as it was;
+- it tests a parameter alone, in a form whose reading is exact: a `bool`
+  parameter that is `false`, or the length of a `Vec` parameter compared
+  with a constant for equality. A `bool` that is merely not `0` is also
+  what its type check asks, and a `u32` as it arrives is not its number
+  (`raw < 0` there is the overflow check of `n * 2`), so those stay
+  unwritten.
+
+Measured on 640 one-function contracts built with soroban-sdk 30.1.0 (four
+checks in front of a store of ten types, in four profiles, each built four
+ways): 181 came out as the store alone with the check gone; 129 do now. In
+78 the check is read, in each of them as the source has it. Mainnet output
+is unchanged, and so is every fixture but `test_flag_store`, whose checked
+store is now read whole.
+
+Two contracts hold the two forms, `test_checked_flag` and
+`test_checked_len`. Both decompile with no hole, and the equivalence gate
+runs them against the original: every case matches, the refused calls
+included. Cases reaching a hole come down by 96, in one function fewer, so
+the ceilings are 21850 and 235.
+
 ### Fixed — code the passes cut at a stray trap leaves a hole (issue #80)
 
 Stage 4r strips a function's trailing bare `panic!()`, the lift's artifact of

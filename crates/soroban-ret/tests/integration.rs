@@ -6114,32 +6114,58 @@ fn sdk30_1_store_after_a_refused_join_keeps_its_key() {
 }
 
 /// A plain `panic!()` unless a `bool` parameter is set, then a `u64`
-/// stored, optimized outside the CLI (PR #280 review, round 8). The check
-/// is a branch to a bare trap the walk passes over. The `u64` is decoded
-/// from its parameter and encoded again by a value `if` whose two arms are
-/// one value; joined, it read `&amount` with nothing marking the check. It
-/// is not joined after a lost check. The same store with no check in front
-/// of it is read.
+/// stored, optimized outside the CLI (PR #280 review, round 8; issue #66).
+/// The check is a branch to a bare trap the walk passes over. It tests the
+/// parameter alone, so it is written where it stands, and with no check
+/// lost the stored `u64` is read: the two arms of its encode are one
+/// value. (With the check lost the store showed a hole; a unit test holds
+/// that.) The same store with no check in front of it is read too.
 #[test]
-fn sdk30_1_u64_store_behind_a_lost_flag_check_is_a_hole() {
-    cov_mark::check!(value_if_with_a_lost_trap_not_joined);
+fn sdk30_1_flag_check_before_a_u64_store_is_read() {
     let src = decompile(include_bytes!(
         "../../../tests/fixtures/sdk30_1/test_flag_store.wasm"
     ))
     .unwrap();
     let checked = fn_body_squashed(&src, "store_enabled");
     assert!(
-        !checked.contains("&amount"),
-        "the stored amount is not shown as read:\n{src}"
-    );
-    assert!(
-        checked.contains("&symbol_short!(\"k\"), todo!(\"unknown value\")"),
-        "the key keeps its place:\n{src}"
+        checked.contains(
+            "if !enabled { panic!(); } env.storage().persistent().set(&symbol_short!(\"k\"), &amount);"
+        ),
+        "the check and the store are read:\n{src}"
     );
     let plain = fn_body_squashed(&src, "store_any");
     assert!(
-        plain.contains(".set(&symbol_short!(\"k\"), &amount)"),
+        plain.contains(".set(&symbol_short!(\"k\"), &amount)") && !plain.contains("panic!"),
         "the store with no check is read:\n{src}"
+    );
+}
+
+/// A branch to a bare trap that the walk passes over, on a test of the
+/// parameters alone, is written as its guard where it stands (issue #66).
+/// Both contracts came out as the store alone, on every call: a `bool`
+/// that must be set, and a list that must hold five items.
+#[test]
+fn sdk30_1_param_check_to_a_bare_trap_is_written_as_its_guard() {
+    cov_mark::check!(branch_to_a_bare_trap_written_as_its_guard);
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_checked_flag.wasm"
+    ))
+    .unwrap();
+    assert!(
+        fn_body_squashed(&src, "store_named").contains(
+            "if !enabled { panic!(); } env.storage().persistent().set(&symbol_short!(\"k\"), &name);"
+        ),
+        "the flag check is read:\n{src}"
+    );
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_checked_len.wasm"
+    ))
+    .unwrap();
+    assert!(
+        fn_body_squashed(&src, "store_for_five").contains(
+            "if items.len() != 5 { panic!(); } env.storage().persistent().set(&symbol_short!(\"k\"), &name);"
+        ),
+        "the length check is read:\n{src}"
     );
 }
 
