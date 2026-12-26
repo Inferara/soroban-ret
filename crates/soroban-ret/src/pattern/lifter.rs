@@ -19161,7 +19161,7 @@ impl<'a> LiftContext<'a> {
     /// The stores that wrote the `count` words of the buffer at `(id, base)`,
     /// in address order: for each word the last store resolved to it, where
     /// the frame still holds that store's value (nothing else wrote the word
-    /// since) and every store after the oldest of them is resolved too (an
+    /// since), every path here made that store, and every store after the oldest of them is resolved too (an
     /// unresolved one may have written any word).
     fn element_stores(&self, id: u32, base: i32, count: usize) -> Option<Vec<usize>> {
         let slots = self.frame_slots.borrow();
@@ -19175,7 +19175,13 @@ impl<'a> LiftContext<'a> {
                 .memory_stores
                 .iter()
                 .rposition(|s| s.at == Some(word))?;
+            // A value one path or one loop iteration left is not the element
+            // (PR #276 review: a loop that writes an element again).
             if slots.get(&word) != Some(&self.memory_stores[i].value) {
+                return None;
+            }
+            if self.slot_join_tainted(word.0, word.1) {
+                cov_mark::hit!(one_iteration_store_is_no_element);
                 return None;
             }
             found.push(i);
@@ -19251,6 +19257,22 @@ impl<'a> LiftContext<'a> {
         if indices.len() < count {
             return None;
         }
+        // Where the lift resolved the stores the offsets picked, they must be
+        // able to be this list's elements (PR #276 review: with the read by
+        // word refused, the list was again its second element and an
+        // unrelated store).
+        if let Some(buffer) = buffer {
+            let mut by_offset = indices.clone();
+            by_offset.sort_by_key(|i| self.memory_stores[*i].offset);
+            let at: Vec<Option<(u32, i32)>> = by_offset
+                .iter()
+                .map(|i| self.memory_stores[*i].at)
+                .collect();
+            if !words_can_be_the_elements(&at, buffer) {
+                cov_mark::hit!(store_to_another_word_is_no_element);
+                return None;
+            }
+        }
         // Remove selected stores from memory_stores (in reverse index order
         // so that earlier indices remain valid after each removal).
         indices.sort();
@@ -19274,6 +19296,37 @@ impl<'a> LiftContext<'a> {
 
         Some(exprs)
     }
+}
+
+/// Whether stores to the words `at` (where resolved), taken in element order,
+/// can be the elements of the list at `buffer`. The SDK builds some lists in
+/// one array and copies it to the buffer, so the words need not be the
+/// buffer's; but a store to another word of the buffer itself is not that
+/// element, and stores all resolved are one array's only as one run of words.
+fn words_can_be_the_elements(at: &[Option<(u32, i32)>], buffer: (u32, i32)) -> bool {
+    let word = |from: i32, k: usize| {
+        i32::try_from(k)
+            .ok()
+            .and_then(|k| k.checked_mul(8))
+            .and_then(|k| from.checked_add(k))
+    };
+    let (id, base) = buffer;
+    let end = word(base, at.len());
+    let in_place = at.iter().enumerate().all(|(k, at)| match at {
+        Some((i, w)) if *i == id && *w >= base && end.is_none_or(|end| *w < end) => {
+            Some(*w) == word(base, k)
+        }
+        _ => true,
+    });
+    let one_run = match at.iter().copied().collect::<Option<Vec<_>>>() {
+        Some(all) => all.first().is_none_or(|(i, first)| {
+            all.iter()
+                .enumerate()
+                .all(|(k, w)| word(*first, k).is_some_and(|word| *w == (*i, word)))
+        }),
+        None => true,
+    };
+    in_place && one_run
 }
 
 thread_local! {
@@ -47359,6 +47412,33 @@ mod tests {
     }
 
     // ----- frame_slot_key (Phase 4.1) ----------------------------------
+
+    /// The stores the offsets pick for a list at words `16, 24` of frame 0.
+    #[test]
+    fn picked_stores_must_be_able_to_be_the_elements() {
+        let list = (0, 16);
+        let at = |words: &[i32]| words.iter().map(|w| Some((0, *w))).collect::<Vec<_>>();
+        // The list's own words, or an array apart from it that is copied in.
+        assert!(words_can_be_the_elements(&at(&[16, 24]), list));
+        assert!(words_can_be_the_elements(&at(&[0, 8]), list));
+        assert!(words_can_be_the_elements(
+            &[Some((3, 16)), Some((3, 24))],
+            list
+        ));
+        // A store whose address is not known may be any element.
+        assert!(words_can_be_the_elements(&[None, Some((0, 24))], list));
+        assert!(words_can_be_the_elements(&[Some((0, 40)), None], list));
+        // The second element's store taken for the first.
+        assert!(!words_can_be_the_elements(&at(&[24, 32]), list));
+        assert!(!words_can_be_the_elements(&[Some((0, 24)), None], list));
+        // Two stores that are no one array.
+        assert!(!words_can_be_the_elements(&at(&[16, 32]), list));
+        assert!(!words_can_be_the_elements(&at(&[48, 40]), list));
+        assert!(!words_can_be_the_elements(
+            &[Some((3, 0)), Some((4, 8))],
+            list
+        ));
+    }
 
     #[test]
     fn frame_slot_key_handles_zero_offset() {
