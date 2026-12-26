@@ -20112,7 +20112,9 @@ fn lift_function_body_once(
         let mut t = t.borrow_mut();
         t.clear();
         for body in [&structured, &unrewritten] {
-            tag_test_branches(body, &mut HashMap::new(), &mut t);
+            // Each parameter of a contract function arrives as a `Val`.
+            let mut locals = (0..num_wasm_params).map(|p| (p, TagLocal::Val)).collect();
+            tag_test_branches(body, &mut locals, &mut t);
         }
     });
     DECODED_INT128_FIELDS.with(|f| f.borrow_mut().clear());
@@ -47251,70 +47253,95 @@ fn is_unread_tag_test(c: &StackVal) -> bool {
     }
 }
 
-/// For each local assigned in `seq`, at any depth, whether every assignment
-/// there leaves it the low byte of a 64-bit value ([`is_tag_mask_before`]):
-/// its tag, when the value is a `Val`.
-fn tag_locals(seq: &[super::structurize::StructuredBlock], out: &mut HashMap<u32, bool>) {
+/// What a local of the function being lifted is known to hold, for
+/// [`tag_test_branches`].
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum TagLocal {
+    /// A parameter as it was passed, a `Val`, or a copy of one.
+    Val,
+    /// The low byte of one: its tag.
+    Tag,
+}
+
+/// The locals `seq` assigns, at any depth.
+fn assigned_locals(
+    seq: &[super::structurize::StructuredBlock],
+    out: &mut std::collections::HashSet<u32>,
+) {
     use super::structurize::StructuredBlock as SB;
     use crate::wasm::ir::WasmInstr as WI;
-    for (j, b) in seq.iter().enumerate() {
+    for b in seq {
         match b {
             SB::Instruction(WI::LocalSet(n) | WI::LocalTee(n)) => {
-                let masked = is_tag_mask_before(seq, j);
-                let e = out.entry(*n).or_insert(true);
-                *e = *e && masked;
+                out.insert(*n);
             }
-            SB::Block { body, .. } | SB::Loop { body, .. } => tag_locals(body, out),
+            SB::Block { body, .. } | SB::Loop { body, .. } => assigned_locals(body, out),
             SB::IfElse {
                 then_body,
                 else_body,
                 ..
             } => {
-                tag_locals(then_body, out);
-                tag_locals(else_body, out);
+                assigned_locals(then_body, out);
+                assigned_locals(else_body, out);
             }
             _ => {}
         }
     }
 }
 
-/// Whether the instructions of `seq` before index `end` leave the low byte
-/// of a 64-bit value: `i32.wrap_i64; i32.const 255; i32.and`, or
-/// `i64.const 255; i64.and`.
-fn is_tag_mask_before(seq: &[super::structurize::StructuredBlock], end: usize) -> bool {
+/// What the instructions of `seq` before index `end` leave on the stack, if
+/// it is a parameter's `Val` (`local.get p`) or the tag of one: its low
+/// byte, `local.get p; i32.wrap_i64; i32.const 255; i32.and` or `local.get
+/// p; i64.const 255; i64.and`.
+///
+/// The mask alone is not a tag. A `u8` taken from a host's `u32` is masked
+/// the same way after a shift (`p.get_unchecked(0) != 5`, `v.len() as u8`),
+/// and a contract compares that with numbers of its own (PR #280 review).
+/// What is masked has to be the `Val` itself, and the only values known to
+/// be one from the instructions alone are the function's parameters.
+fn tag_local_before(
+    seq: &[super::structurize::StructuredBlock],
+    end: usize,
+    locals: &HashMap<u32, TagLocal>,
+) -> Option<TagLocal> {
     use super::structurize::StructuredBlock as SB;
     use crate::wasm::ir::WasmInstr as WI;
     let at = |back: usize| match end.checked_sub(back).and_then(|i| seq.get(i)) {
         Some(SB::Instruction(i)) => Some(i),
         _ => None,
     };
-    matches!(
-        (at(3), at(2), at(1)),
-        (
-            Some(WI::I32WrapI64),
-            Some(WI::I32Const(255)),
-            Some(WI::I32And)
-        )
-    ) || matches!((at(2), at(1)), (Some(WI::I64Const(255)), Some(WI::I64And)))
+    let held = |i: Option<&WI>| match i {
+        Some(WI::LocalGet(n) | WI::LocalTee(n)) => locals.get(n).copied(),
+        _ => None,
+    };
+    if let Some(WI::LocalGet(_)) = at(1) {
+        return held(at(1));
+    }
+    let masked = match (at(3), at(2), at(1)) {
+        (Some(WI::I32WrapI64), Some(WI::I32Const(255)), Some(WI::I32And)) => held(at(4)),
+        (_, Some(WI::I64Const(255)), Some(WI::I64And)) => held(at(3)),
+        _ => None,
+    };
+    (masked == Some(TagLocal::Val)).then_some(TagLocal::Tag)
 }
 
-/// Collect the `br_if`s that test a tag against a constant for equality:
-/// `<tag> <const> ne|eq br_if`, with the tag a mask made right there
-/// ([`is_tag_mask_before`], kept in a local by `local.tee` or not) or read
-/// back from a local that holds one at that point. That is the shape of a
-/// type check; a length, a counter or an amount is not masked to its low
-/// byte.
+/// Collect the `br_if`s that test the tag of a parameter against a constant
+/// for equality: `<tag> <const> ne|eq br_if`, with the tag made right there
+/// ([`tag_local_before`], kept in a local by `local.tee` or not) or read
+/// back from a local that holds one at that point. That is the type check
+/// of a parameter decoded in place, which the typed parameter of the output
+/// makes itself.
 ///
-/// `holds_tag` says, for each local, whether it holds such a mask where the
-/// walk of `seq` stands. An optimizer reuses a local for other values, so
-/// this follows the assignments in order: both arms of an `if` must agree,
-/// and what a `block` or a `loop` assigns counts after it only when the
-/// local held a tag before it too (a branch may leave before the
-/// assignment), and inside a `loop` only when every assignment in it is one
-/// (its start is reached again from its end).
+/// `locals` says what each local holds where the walk of `seq` stands: at
+/// the start of the function, each parameter its `Val`. An optimizer reuses
+/// a local for other values, a parameter's too, so this follows the
+/// assignments in order. Both arms of an `if` must agree. A local that a
+/// `block` or a `loop` assigns is unknown after it (a branch may leave
+/// before the assignment), and all through the `loop` (its start is reached
+/// again from its end).
 fn tag_test_branches(
     seq: &[super::structurize::StructuredBlock],
-    holds_tag: &mut HashMap<u32, bool>,
+    locals: &mut HashMap<u32, TagLocal>,
     out: &mut std::collections::HashSet<usize>,
 ) {
     use super::structurize::StructuredBlock as SB;
@@ -47322,7 +47349,10 @@ fn tag_test_branches(
     for (j, b) in seq.iter().enumerate() {
         match b {
             SB::Instruction(WI::LocalSet(n) | WI::LocalTee(n)) => {
-                holds_tag.insert(*n, is_tag_mask_before(seq, j));
+                match tag_local_before(seq, j, locals) {
+                    Some(held) => locals.insert(*n, held),
+                    None => locals.remove(n),
+                };
             }
             SB::Instruction(ins @ WI::BrIf(_)) if j >= 3 => {
                 let instr = |i: usize| match &seq[i] {
@@ -47334,39 +47364,31 @@ fn tag_test_branches(
                     Some(WI::I32Ne | WI::I32Eq | WI::I64Ne | WI::I64Eq)
                 ) && matches!(instr(j - 2), Some(WI::I32Const(_) | WI::I64Const(_)));
                 let tag = match instr(j - 3) {
-                    Some(WI::LocalGet(n) | WI::LocalTee(n)) => holds_tag.get(n) == Some(&true),
-                    Some(WI::I32And | WI::I64And) => is_tag_mask_before(seq, j - 2),
-                    _ => false,
+                    Some(WI::LocalGet(n) | WI::LocalTee(n)) => locals.get(n).copied(),
+                    _ => tag_local_before(seq, j - 2, locals),
                 };
-                if compares && tag {
+                if compares && tag == Some(TagLocal::Tag) {
                     out.insert(ins as *const WI as usize);
                 }
             }
             SB::Block { body, .. } | SB::Loop { body, .. } => {
-                let mut assigned = HashMap::new();
-                tag_locals(body, &mut assigned);
-                let before = holds_tag.clone();
+                let mut assigned = std::collections::HashSet::new();
+                assigned_locals(body, &mut assigned);
                 if matches!(b, SB::Loop { .. }) {
-                    for (n, all) in &assigned {
-                        if !all {
-                            holds_tag.insert(*n, false);
-                        }
-                    }
+                    locals.retain(|n, _| !assigned.contains(n));
                 }
-                tag_test_branches(body, holds_tag, out);
-                for (n, all) in assigned {
-                    holds_tag.insert(n, all && before.get(&n) == Some(&true));
-                }
+                tag_test_branches(body, locals, out);
+                locals.retain(|n, _| !assigned.contains(n));
             }
             SB::IfElse {
                 then_body,
                 else_body,
                 ..
             } => {
-                let mut other = holds_tag.clone();
-                tag_test_branches(then_body, holds_tag, out);
+                let mut other = locals.clone();
+                tag_test_branches(then_body, locals, out);
                 tag_test_branches(else_body, &mut other, out);
-                holds_tag.retain(|n, held| *held && other.get(n) == Some(&true));
+                locals.retain(|n, held| other.get(n) == Some(held));
             }
             _ => {}
         }
@@ -47864,7 +47886,7 @@ mod tests {
         // read, and one of a stored value or of host state. An unread value
         // against the number of a type tag counts as well: the number does
         // not make it a type check (`if v.len() != 5 { panic!() }`), the
-        // branch's instructions do (`a_tag_test_is_known_by_its_mask`).
+        // branch's instructions do (`a_tag_test_is_the_low_byte_of_a_parameter`).
         let lost = is_a_lost_check;
         let half_read = StackVal::Eqz(Shared::new(StackVal::Select {
             cond: Shared::new(StackVal::Unknown),
@@ -48058,35 +48080,40 @@ mod tests {
         );
     }
 
-    /// The type check of a value decoded in place is told from a check of
-    /// the contract's own by its instructions, not by the constant: it
-    /// compares the low byte of a 64-bit value (PR #280 review, `if v.len()
-    /// != 5 { panic!() }` read as the tag test of a `u32`).
+    /// The type check of a parameter decoded in place is told from a check
+    /// of the contract's own by its instructions, not by the constant: it
+    /// compares the low byte of the parameter's own `Val` (PR #280 review:
+    /// `if v.len() != 5 { panic!() }` read as the tag test of a `u32`, then
+    /// `if p.get_unchecked(0) != 5 { panic!() }`, a byte masked the same way
+    /// after a shift).
     #[test]
-    fn a_tag_test_is_known_by_its_mask() {
+    fn a_tag_test_is_the_low_byte_of_a_parameter() {
         use crate::pattern::structurize::StructuredBlock as SB;
-        use crate::wasm::ir::WasmInstr as WI;
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
         let i = SB::Instruction;
+        // Locals 0 and 1 are the function's parameters.
         let found = |seq: &[SB]| {
             let mut out = std::collections::HashSet::new();
-            tag_test_branches(seq, &mut HashMap::new(), &mut out);
+            let mut locals = (0..2).map(|p| (p, TagLocal::Val)).collect();
+            tag_test_branches(seq, &mut locals, &mut out);
             out.len()
         };
         let if_ = |then_body: Vec<SB>| SB::IfElse {
-            block_type: crate::wasm::ir::BlockType::Empty,
+            block_type: BlockType::Empty,
             then_body,
             else_body: vec![],
         };
-        // `tag = x as u32 & 255`, kept in local 4.
-        let mask = || {
+        // `tag = local as u32 & 255`, kept in local 4.
+        let mask_of = |local: u32| {
             vec![
-                i(WI::LocalGet(1)),
+                i(WI::LocalGet(local)),
                 i(WI::I32WrapI64),
                 i(WI::I32Const(255)),
                 i(WI::I32And),
                 i(WI::LocalTee(4)),
             ]
         };
+        let mask = || mask_of(1);
         let test = |local: u32, k: i32| {
             vec![
                 i(WI::LocalGet(local)),
@@ -48114,9 +48141,14 @@ mod tests {
             i(WI::BrIf(0)),
         ];
         assert_eq!(found(&wide), 1);
+        // A copy of the parameter is the same `Val`.
+        let mut copied = vec![i(WI::LocalGet(1)), i(WI::LocalSet(6))];
+        copied.extend(mask_of(6));
+        copied.extend([i(WI::Drop)]);
+        copied.extend(test(4, 11));
+        assert_eq!(found(&copied), 1);
 
-        // A length against 5: the high half of the host's answer, not its
-        // low byte.
+        // A length against 5: the high half of the host's answer.
         let len = [
             i(WI::LocalGet(0)),
             i(WI::Call(4)),
@@ -48128,17 +48160,62 @@ mod tests {
             i(WI::BrIf(1)),
         ];
         assert_eq!(found(&len), 0);
-        // A counter kept in a local and compared with a tag's number.
-        let mut counter = vec![i(WI::LocalGet(1)), i(WI::I32WrapI64), i(WI::LocalSet(4))];
-        counter.extend(test(4, 11));
-        assert_eq!(found(&counter), 0);
+        // A byte of it: the same mask, on a shifted value, tested at once
+        // or from a local (`p.get_unchecked(0) != 5`, `v.len() as u8`).
+        let byte = || {
+            vec![
+                i(WI::LocalGet(0)),
+                i(WI::Call(4)),
+                i(WI::I64Const(32)),
+                i(WI::I64ShrU),
+                i(WI::I32WrapI64),
+                i(WI::I32Const(255)),
+                i(WI::I32And),
+            ]
+        };
+        let mut byte_at_once = byte();
+        byte_at_once.extend([i(WI::I32Const(5)), i(WI::I32Ne), i(WI::BrIf(1))]);
+        assert_eq!(found(&byte_at_once), 0);
+        let mut byte_kept = byte();
+        byte_kept.push(i(WI::LocalSet(4)));
+        byte_kept.extend(test(4, 5));
+        assert_eq!(found(&byte_kept), 0);
+        // The low byte of a host's answer, or of a local that is not a
+        // parameter: not known to be a `Val`.
+        let call_tag = [
+            i(WI::LocalGet(0)),
+            i(WI::Call(4)),
+            i(WI::I64Const(255)),
+            i(WI::I64And),
+            i(WI::I64Const(75)),
+            i(WI::I64Ne),
+            i(WI::BrIf(0)),
+        ];
+        assert_eq!(found(&call_tag), 0);
+        let mut other_local = mask_of(7);
+        other_local.extend([i(WI::Drop)]);
+        other_local.extend(test(4, 11));
+        assert_eq!(found(&other_local), 0);
+        // A parameter's local given another value first (`n >> 8`, the
+        // decoded number, then `as u8`).
+        let mut decoded = vec![
+            i(WI::LocalGet(1)),
+            i(WI::I64Const(8)),
+            i(WI::I64ShrU),
+            i(WI::LocalSet(1)),
+        ];
+        decoded.extend(mask());
+        decoded.extend([i(WI::Drop)]);
+        decoded.extend(test(4, 6));
+        assert_eq!(found(&decoded), 0);
         // A mask to another width is not a tag.
         let mut other_mask = mask();
         other_mask[2] = i(WI::I32Const(65535));
+        other_mask.extend([i(WI::Drop)]);
         other_mask.extend(test(4, 11));
         assert_eq!(found(&other_mask), 0);
 
-        // The local is reused for another value after the mask.
+        // The tag's local is reused for another value after the mask.
         let mut reused = mask();
         reused.extend([i(WI::Drop), i(WI::LocalGet(0)), i(WI::LocalSet(4))]);
         reused.extend(test(4, 11));
@@ -48149,20 +48226,20 @@ mod tests {
         assert_eq!(found(&one_arm), 0);
         // A block may be left before its mask is made.
         let mut after_block = vec![SB::Block {
-            block_type: crate::wasm::ir::BlockType::Empty,
+            block_type: BlockType::Empty,
             body: mask(),
         }];
         after_block.extend(test(4, 11));
         assert_eq!(found(&after_block), 0);
-        // A loop that also assigns the local another value: its start is
-        // reached again after that.
+        // A loop that assigns the tag's local: its start is reached again
+        // after that.
         let mut body = test(4, 11);
         body.extend([i(WI::LocalGet(0)), i(WI::LocalSet(4))]);
         let mut looped = mask();
         looped.extend([
             i(WI::Drop),
             SB::Loop {
-                block_type: crate::wasm::ir::BlockType::Empty,
+                block_type: BlockType::Empty,
                 body,
             },
         ]);

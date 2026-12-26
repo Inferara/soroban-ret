@@ -367,7 +367,10 @@ const EXECUTED_FN_FLOOR: usize = 616;
 ///
 /// 21082 with `len_store` (PR #280 review, round 4): 96 cases. Its check of
 /// a list's length is not read, so the amount stored after it is a hole.
-const HOLE_CASE_CEILING: usize = 21082;
+///
+/// 21178 with `byte_store` (round 5): 96 cases, the same for a check of a
+/// payload's first byte.
+const HOLE_CASE_CEILING: usize = 21178;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -463,7 +466,9 @@ const HOLE_CASE_CEILING: usize = 21082;
 /// 229: `store_unfrozen` in `frozen_store`.
 ///
 /// 230: `store_for_five` in `len_store`.
-const HOLE_FN_CEILING: usize = 230;
+///
+/// 231: `store_versioned` in `byte_store`.
+const HOLE_FN_CEILING: usize = 231;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against

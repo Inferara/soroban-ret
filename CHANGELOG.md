@@ -91,10 +91,11 @@ guard:
   (`if frozen { panic!() }` on a stored `bool`'s tag). Only a test the
   output makes by other means does not: a parameter's type check, a carry,
   a constant, the type tag of a value decoded in place;
-- that last one is told by its instructions, the value's low byte
-  (`x & 255`) against a constant, and not by the constant. An unread length
-  against 5, which is also a tag's number, is a lost check
-  (`if items.len() != 5 { panic!() }`).
+- that last one is told by its instructions, and not by the constant: the
+  low byte (`x & 255`) of a parameter's own value against a constant. An
+  unread length against 5, which is also a tag's number, is a lost check
+  (`if items.len() != 5 { panic!() }`), and so is a byte masked the same
+  way after a shift (`if payload.get_unchecked(0) != 5 { panic!() }`).
 
 The high half of a 128-bit value says only the value's sign, and was
 written as the whole value in every test:
@@ -112,20 +113,21 @@ written as the whole value in every test:
 Two contracts built only with soroban-sdk 30.1.0 hold these shapes:
 `test_arith_shapes` (eleven small functions) and `test_encode_shapes` (three
 of them under the release profile of a `stellar contract init` project,
-which the optimizer lays out another way). Five more hold one store each:
+which the optimizer lays out another way). Six more hold one store each:
 `test_guard_store` and `test_panic_store` (a lone checked store),
 `test_bounded_store` (an amount between two bounds), `test_frozen_store`
-(a store behind a check of a stored flag) and `test_len_store` (one behind
-a check of a list's length).
+(a store behind a check of a stored flag), `test_len_store` (one behind a
+check of a list's length) and `test_byte_store` (one behind a check of a
+payload's first byte).
 
 Measured against soroban-sdk 30.1.0: corpus soundness 0 errors, 24 of 24
 contracts compile; equivalence 0 divergences; restoration 86.7, as before.
 Two contracts improve; the two blend pools go from 76.6 to 76.5, for the
 tests of a lone high half that are now whole holes. Cases reaching a hole
 on the contracts measured before: 20065 → 18010, in 219 → 216 functions
-(the un-nested bodies are now compared, and match). The seven new
-contracts add 3072 in fourteen functions, the arithmetic and the stored
-amounts left as holes, so the ceilings are 21082 and 230;
+(the un-nested bodies are now compared, and match). The eight new
+contracts add 3168 in fifteen functions, the arithmetic and the stored
+amounts left as holes, so the ceilings are 21178 and 231;
 `test_bounded_store` has no hole and matches in all of its 192 cases.
 
 ### Fixed — code the passes cut at a stray trap leaves a hole (issue #80)

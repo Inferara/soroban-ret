@@ -6021,9 +6021,30 @@ fn sdk30_1_store_behind_a_lost_length_check_is_a_hole() {
     assert!(body.contains("todo!(\"unknown value\")"), "{src}");
 }
 
-/// The type check of an `i128` decoded in place is still not a lost check:
-/// it compares the value's low byte, and the typed parameter makes it. The
-/// store behind it stays read.
+/// A payload with the wrong version byte refuses the call with a plain
+/// `panic!()` (PR #280 review, round 5). The byte is the host's `u32`
+/// shifted down and masked with 255, the mask of a type check, and 5 is the
+/// number of a type tag. What a type check masks is a parameter's own
+/// value, not a shifted one, so this is a lost check and the amount stored
+/// after it is not shown as read.
+#[test]
+fn sdk30_1_store_behind_a_lost_byte_check_is_a_hole() {
+    cov_mark::check!(branch_to_a_trap_passed_over);
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_byte_store.wasm"
+    ))
+    .unwrap();
+    let body = fn_body_squashed(&src, "store_versioned");
+    assert!(
+        !body.contains("&amount"),
+        "the stored amount is not shown as read:\n{src}"
+    );
+    assert!(body.contains("todo!(\"unknown value\")"), "{src}");
+}
+
+/// The type check of an `i128` parameter decoded in place is still not a
+/// lost check: it compares the low byte of the parameter's own value, and
+/// the typed parameter makes it. The store behind it stays read.
 #[test]
 fn sdk30_1_tag_test_of_an_in_place_decode_is_not_a_lost_check() {
     cov_mark::check!(tag_test_of_an_in_place_decode_not_counted);
