@@ -4816,6 +4816,151 @@ fn a_call_only_compared_is_still_made() {
     }
 }
 
+/// A local set from a call, and set again from a second call in one arm of an
+/// `if`: what is stored after the `if` is not the first call's value on every
+/// path (issue #66).
+#[test]
+fn a_local_set_again_in_an_arm_is_not_read_as_the_first_call() {
+    let body = format!(
+        "{call} local.set $a
+         call $sequence i64.const 32 i64.shr_u i64.const 4 i64.ne
+         if
+           {call} local.set $a
+         end {}",
+        stored(12302, "a"),
+        call = call_unchecked(POP),
+    );
+    let src = {
+        cov_mark::check!(local_rebound_in_an_arm_is_unknown_after_it);
+        with_checked_calls(&body)
+    };
+    let flat = squashed(&src);
+    assert_eq!(flat.matches("&symbol_short!(\"pop\")").count(), 2, "{src}");
+    // Which call's value is stored depends on the path: a hole, and neither
+    // call's value.
+    assert!(
+        flat.contains("(&symbol_short!(\"k\"), todo!(\"unknown value\"))"),
+        "{src}"
+    );
+    // Set again in both arms, or in an arm that returns: no hole needed in
+    // the second case, where only the other path reaches the store.
+    let returning = format!(
+        "{call} local.set $a
+         call $sequence i64.const 32 i64.shr_u i64.const 4 i64.ne
+         if
+           {call} local.set $a
+           i64.const 2 return
+         end {}",
+        stored(12302, "a"),
+        call = call_unchecked(POP),
+    );
+    let src = with_checked_calls(&returning);
+    let flat = squashed(&src);
+    assert_eq!(flat.matches("&symbol_short!(\"pop\")").count(), 2, "{src}");
+    assert!(flat.contains("(&symbol_short!(\"k\"), &pop)"), "{src}");
+}
+
+/// The local set again in the only arm that goes on (the other returns):
+/// what follows reads the second call's value (PR #275 review).
+#[test]
+fn a_local_set_again_in_the_only_live_arm_keeps_its_value() {
+    let test = "call $sequence i64.const 32 i64.shr_u i64.const 4 i64.ne";
+    let call = call_unchecked(POP);
+    let body = format!(
+        "{call} local.set $a
+         {test} if i64.const 2 return else {call} local.set $a end {}",
+        stored(12302, "a"),
+    );
+    let src = {
+        cov_mark::check!(local_rebound_in_the_live_arm_keeps_its_binding);
+        with_checked_calls(&body)
+    };
+    let flat = squashed(&src);
+    assert_eq!(flat.matches("&symbol_short!(\"pop\")").count(), 2, "{src}");
+    assert!(!flat.contains("todo!("), "{src}");
+    // The same `if` in a `block`, the store after the block: the arm's `let`
+    // has ended there, and the store is a hole, never the first call's
+    // value. Either arm may be the one that returns.
+    for arms in [
+        format!("if {call} local.set $a else i64.const 2 return end"),
+        format!("if i64.const 2 return else {call} local.set $a end"),
+    ] {
+        let body = format!(
+            "{call} local.set $a
+             block {test} {arms} end {}",
+            stored(12302, "a"),
+        );
+        let src = {
+            cov_mark::check!(local_rebound_in_the_live_arm_is_unknown_after_it);
+            with_checked_calls(&body)
+        };
+        let flat = squashed(&src);
+        assert_eq!(flat.matches("&symbol_short!(\"pop\")").count(), 2, "{src}");
+        assert!(
+            flat.contains("(&symbol_short!(\"k\"), todo!(\"unknown value\"))"),
+            "{src}"
+        );
+    }
+    // Set from a second call in the arm after the local stopped reading its
+    // binding there (an `if` of the arm left it unknown, or it was set to a
+    // constant): still a hole after the `if`.
+    let poke = call_unchecked(POKE);
+    for arm in [
+        format!(
+            "block {test} if {call} local.set $a else i64.const 2 return end end
+             {poke} local.set $a"
+        ),
+        format!("{test} if {call} local.set $a end {poke} local.set $a"),
+        format!("i64.const 5 local.set $a {poke} local.set $a"),
+        format!("i64.const 5 local.set $a {test} if {poke} local.set $a end"),
+    ] {
+        let body = format!(
+            "{call} local.set $a {test} if {arm} end {}",
+            stored(12302, "a"),
+        );
+        let src = with_checked_calls(&body);
+        let flat = squashed(&src);
+        assert_eq!(flat.matches("&symbol_short!(\"poke\")").count(), 1, "{src}");
+        assert!(
+            flat.contains("(&symbol_short!(\"k\"), todo!(\"unknown value\"))"),
+            "{src}"
+        );
+    }
+    // Set again two `if`s deep, then set from the parameter after them: the
+    // last store is the parameter's, and no variable is declared for the
+    // hole.
+    let nested = format!(
+        "{call} local.set $a {}
+         {test} if {test} if {call} local.set $a {} end end
+         local.get $pool local.set $a {}",
+        stored(12302, "a"),
+        stored(12046, "a"),
+        stored(12558, "a"),
+    );
+    let src = {
+        cov_mark::check!(local_lost_in_a_nested_if_stays_unknown);
+        with_checked_calls(&nested)
+    };
+    let flat = squashed(&src);
+    assert_eq!(flat.matches("&symbol_short!(\"pop\")").count(), 2, "{src}");
+    assert!(flat.contains("(&symbol_short!(\"l\"), &pool)"), "{src}");
+    assert!(!flat.contains("todo!("), "{src}");
+    // The same without the last write: a hole after both `if`s.
+    let read = format!(
+        "{call} local.set $a
+         {test} if {test} if {call} local.set $a end end {}",
+        stored(12558, "a"),
+    );
+    let src = with_checked_calls(&read);
+    let flat = squashed(&src);
+    assert_eq!(flat.matches("&symbol_short!(\"pop\")").count(), 2, "{src}");
+    assert!(
+        flat.contains("(&symbol_short!(\"l\"), todo!(\"unknown value\"))"),
+        "{src}"
+    );
+    assert_eq!(flat.matches("todo!(").count(), 1, "{src}");
+}
+
 /// A checked result in two locals, one of them then set from a second call:
 /// two calls (PR #270 review).
 #[test]
