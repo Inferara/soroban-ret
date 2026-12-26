@@ -12,6 +12,11 @@
 # shortens its type names, so a plain cargo build does not produce the wasm a
 # user would deploy. `STELLAR` names the CLI binary (default: `stellar`).
 #
+# stellar-cli 30.1 runs its own `wasm-opt` pass on a build. With `WASM_OPT`
+# set to a binaryen `wasm-opt` binary, the CLI builds without that pass and
+# the binary is run on the result with `WASM_OPT_LEVEL` (default `-O3`): the
+# layout of a contract optimized outside the CLI.
+#
 # Usage: scripts/build-fixtures-sdk.sh <sdk-version> [fixture ...]
 #   e.g. scripts/build-fixtures-sdk.sh 30.0.0   -> tests/fixtures/sdk30/
 #        scripts/build-fixtures-sdk.sh 30.1.0   -> tests/fixtures/sdk30_1/
@@ -61,7 +66,12 @@ for name in "${FIXTURES[@]}"; do
         exit 1
     }
     crate="$(sed -nE 's/^name = "([^"]+)"/\1/p' "$dst/Cargo.toml" | head -n1)"
-    (cd "$dst" && "$STELLAR" contract build --out-dir "$dst/out")
-    cp "$dst/out/$crate.wasm" "$OUT/$crate.wasm"
+    if [ -n "${WASM_OPT:-}" ]; then
+        (cd "$dst" && "$STELLAR" contract build --out-dir "$dst/out" --optimize=false)
+        "$WASM_OPT" "${WASM_OPT_LEVEL:--O3}" "$dst/out/$crate.wasm" -o "$OUT/$crate.wasm"
+    else
+        (cd "$dst" && "$STELLAR" contract build --out-dir "$dst/out")
+        cp "$dst/out/$crate.wasm" "$OUT/$crate.wasm"
+    fi
     echo "built $OUT/$crate.wasm"
 done

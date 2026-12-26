@@ -6063,6 +6063,56 @@ fn sdk30_1_store_behind_a_lost_check_of_a_val_parameter_is_a_hole() {
     assert!(body.contains("todo!(\"unknown value\")"), "{src}");
 }
 
+/// Two parameters declared `Val`, refused with a plain `panic!()` unless
+/// the first is a `u32` and the second an `Address` (PR #280 review, round
+/// 7). Optimized outside the CLI, the tag tests head a block whose end is a
+/// trap, and the handler of that shape reads a parameter's tag test as one
+/// that always passes: it spliced the store with no `if`, and the check was
+/// not counted as lost. Nothing in the output makes it, so the amount
+/// stored after it is not shown as read.
+#[test]
+fn sdk30_1_store_behind_a_lost_check_of_two_val_parameters_is_a_hole() {
+    cov_mark::check!(always_passing_block_guard_checked_for_a_lost_check);
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_two_val_store.wasm"
+    ))
+    .unwrap();
+    let body = fn_body_squashed(&src, "store_checked");
+    assert!(
+        !body.contains("&amount"),
+        "the stored amount is not shown as read:\n{src}"
+    );
+    assert!(
+        body.contains("&symbol_short!(\"k\"), todo!(\"unknown value\")"),
+        "the key keeps its place:\n{src}"
+    );
+}
+
+/// A plain `panic!()` when a `MuxedAddress` parameter carries an id, then
+/// a store, optimized outside the CLI (PR #280 review, round 7). The check
+/// is a `br_table` the walk reads as one line, so it is lost and the decode
+/// of the amount refused. The two exits of the amount's encode then name no
+/// one value (its object form, and a small form built on the unknown), and
+/// both stayed on the stack: the store read the key one place along. One
+/// unknown is left for the block, and the key keeps its place.
+#[test]
+fn sdk30_1_store_after_a_refused_join_keeps_its_key() {
+    cov_mark::check!(value_block_exits_with_an_unknown_leave_one_unknown);
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_muxed_store.wasm"
+    ))
+    .unwrap();
+    let body = fn_body_squashed(&src, "store_plain");
+    assert!(
+        !body.contains("&amount"),
+        "the stored amount is not shown as read:\n{src}"
+    );
+    assert!(
+        body.contains("&symbol_short!(\"k\"), todo!(\"unknown value\")"),
+        "the key keeps its place:\n{src}"
+    );
+}
+
 /// The type check of an `i128` parameter decoded in place is still not a
 /// lost check: it compares the low byte of the parameter's own value, and
 /// the typed parameter makes it. The store behind it stays read.

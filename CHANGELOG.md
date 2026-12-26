@@ -85,7 +85,10 @@ guard:
   does not hand on a parameter whole. The store behind a lost `panic!()`
   check shows a hole, not a clean `set(&who, &amount)`;
 - a join that is refused leaves one unknown value, so the values after it on
-  the stack keep their places;
+  the stack keep their places. So do exits that name no one value when one
+  of them is built on an unknown (the amount's decode refused, and its small
+  form made from that): both stayed, and the store read its key one place
+  along;
 - such a branch counts whatever it tests (a parameter, a stored value, the
   ledger), and so does every `br_table` passed over: a case it sends to a
   trap is one the contract refuses (`if frozen { panic!() }` on a stored
@@ -103,7 +106,11 @@ guard:
   number. For a parameter declared `Val` no tag is fixed, so
   `if u32::try_from_val(&e, &x).is_err() { panic!() }` is the contract's
   own check; so is a test of a `bool`'s, an `Option`'s or a
-  `MuxedAddress`'s tag.
+  `MuxedAddress`'s tag;
+- the same count is kept at the head of a block whose end is a trap, where
+  a parameter's tag test is read as one that always passes and the body is
+  written with no `if`: two parameters declared `Val`, refused unless one is
+  a `u32` and the other an `Address`, left a clean store.
 
 The high half of a 128-bit value says only the value's sign, and was
 written as the whole value in every test:
@@ -127,16 +134,20 @@ which the optimizer lays out another way). Seven more hold one store each:
 (a store behind a check of a stored flag), `test_len_store` (one behind a
 check of a list's length), `test_byte_store` (one behind a check of a
 payload's first byte) and `test_val_store` (one behind a type check of a
-parameter declared `Val`).
+parameter declared `Val`). Two are optimized by `wasm-opt -O3` run outside
+the CLI (`WASM_OPT` in `scripts/build-fixtures-sdk.sh`):
+`test_two_val_store` (a store behind the type checks of two parameters
+declared `Val`) and `test_muxed_store` (one behind a check of a
+`MuxedAddress`'s id).
 
 Measured against soroban-sdk 30.1.0: corpus soundness 0 errors, 24 of 24
 contracts compile; equivalence 0 divergences; restoration 86.7, as before.
 Two contracts improve; the two blend pools go from 76.6 to 76.5, for the
 tests of a lone high half that are now whole holes. Cases reaching a hole
 on the contracts measured before: 20065 → 18010, in 219 → 216 functions
-(the un-nested bodies are now compared, and match). The nine new
-contracts add 3552 in sixteen functions, the arithmetic and the stored
-amounts left as holes, so the ceilings are 21562 and 232;
+(the un-nested bodies are now compared, and match). The eleven new
+contracts add 3744 in eighteen functions, the arithmetic and the stored
+amounts left as holes, so the ceilings are 21754 and 234;
 `test_bounded_store` has no hole and matches in all of its 192 cases.
 
 ### Fixed — code the passes cut at a stray trap leaves a hole (issue #80)

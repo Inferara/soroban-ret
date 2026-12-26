@@ -11408,22 +11408,8 @@ impl<'a> LiftContext<'a> {
                     {
                         UNREAD_TESTS.with(|n| n.set(n.get() + 1));
                     }
-                    let at = instr as *const WasmInstr as usize;
-                    // The type check of a value decoded in place: the typed
-                    // parameter makes it.
-                    let decode_tag_test = cond.as_ref().is_some_and(is_unread_tag_test)
-                        && TAG_TEST_BRANCHES.with(|t| t.borrow().contains(&at));
-                    if decode_tag_test {
-                        cov_mark::hit!(tag_test_of_an_in_place_decode_not_counted);
-                    }
-                    if cond
-                        .as_ref()
-                        .is_some_and(|c| is_a_lost_check(c, self.params))
-                        && !decode_tag_test
-                        && TRAP_BOUND_BRANCHES.with(|t| t.borrow().contains(&at))
-                    {
-                        cov_mark::hit!(branch_to_a_trap_passed_over);
-                        LOST_TRAP_BRANCHES.with(|n| n.set(n.get() + 1));
+                    if let Some(c) = &cond {
+                        self.count_a_lost_check(instr, c);
                     }
                 }
                 self.note_block_exit(instr);
@@ -13075,6 +13061,23 @@ impl<'a> LiftContext<'a> {
 
                         // GLR Phase 2: snapshot locals before body_ctx creation
                         let pre_branch_locals = self.locals.clone();
+
+                        // A test with an unread part, or of a parameter's
+                        // tag, is read below as one that always passes: the
+                        // body is spliced with no `if`. When the branch
+                        // leads to a trap that is a check, and a lost one
+                        // unless the output makes it by other means (PR
+                        // #280 review: `u32::try_from_val(&e, &x).is_err()
+                        // || ..` on parameters declared `Val`). Counted
+                        // before the body is lifted, where the store is.
+                        if !pre_ctx.reads_guard_holed
+                            && (stack_val_contains_unknown(&cond_val)
+                                || is_tag_check_condition(&cond_val))
+                            && let StructuredBlock::Instruction(br_if) = &body[brif_pos]
+                        {
+                            cov_mark::hit!(always_passing_block_guard_checked_for_a_lost_check);
+                            self.count_a_lost_check(br_if, &cond_val);
+                        }
 
                         // Lift post-branch.
                         // If the outer block has a guard error path, increment
@@ -15718,6 +15721,28 @@ impl<'a> LiftContext<'a> {
         true
     }
 
+    /// Count `br_if`, a branch with the test `cond` that the walk goes past
+    /// with no statement for it, when it is a lost check: its label only
+    /// traps ([`TRAP_BOUND_BRANCHES`]), and the test is not one the output
+    /// makes by other means ([`is_a_lost_check`]) nor the type check of a
+    /// parameter decoded in place ([`is_unread_tag_test`] on a branch of
+    /// [`tag_test_branches`]), which the typed parameter makes.
+    fn count_a_lost_check(&self, br_if: &crate::wasm::ir::WasmInstr, cond: &StackVal) {
+        let at = br_if as *const crate::wasm::ir::WasmInstr as usize;
+        let decode_tag_test =
+            is_unread_tag_test(cond) && TAG_TEST_BRANCHES.with(|t| t.borrow().contains(&at));
+        if decode_tag_test {
+            cov_mark::hit!(tag_test_of_an_in_place_decode_not_counted);
+        }
+        if is_a_lost_check(cond, self.params)
+            && !decode_tag_test
+            && TRAP_BOUND_BRANCHES.with(|t| t.borrow().contains(&at))
+        {
+            cov_mark::hit!(branch_to_a_trap_passed_over);
+            LOST_TRAP_BRANCHES.with(|n| n.set(n.get() + 1));
+        }
+    }
+
     fn settle_value_block_join(&mut self, pending: &mut Option<PendingJoin>) {
         let Some(PendingJoin { base, traps, stmts }) = pending.take() else {
             return;
@@ -15769,17 +15794,33 @@ impl<'a> LiftContext<'a> {
             for v in &self.stack[base + 1..] {
                 joined = joined.and_then(|j| same_wide_value(&j, v).cloned());
             }
-            if let Some(v) = joined {
-                self.stack.truncate(base);
-                // Still one value, so the stack is one deep either way: the
-                // values after it keep their places.
-                if guard_lost {
+            // Still one value, so the stack is one deep either way: the
+            // values after it keep their places.
+            match joined {
+                Some(_) if guard_lost => {
                     cov_mark::hit!(value_block_with_a_lost_trap_not_joined);
+                    self.stack.truncate(base);
                     self.stack.push(StackVal::Unknown);
-                } else {
+                }
+                Some(v) => {
                     cov_mark::hit!(value_block_exits_name_one_value);
+                    self.stack.truncate(base);
                     self.stack.push(v);
                 }
+                // Exits that name no one value, one of them built on an
+                // unknown (the decode of the value refused for a lost check,
+                // and the small form made from it): whichever ran, the
+                // block's value is not known. Both left here pushed the next
+                // call's arguments one place along, the amount into the
+                // key's (PR #280 review).
+                None if self.stack[base..].iter().any(stack_val_contains_unknown) => {
+                    cov_mark::hit!(value_block_exits_with_an_unknown_leave_one_unknown);
+                    self.stack.truncate(base);
+                    self.stack.push(StackVal::Unknown);
+                }
+                // Exits read to the end with no value in common (the `0`
+                // and `1` of a flag) stay as they were.
+                None => {}
             }
         }
     }
@@ -47913,16 +47954,58 @@ mod tests {
             LOST_TRAP_BRANCHES.with(|n| n.set(0));
             assert_eq!(ctx.stack, vec![StackVal::I64(7), want], "{what}");
         }
-        // Values that do not name one value are left as they were.
-        let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![], 0);
-        let two = vec![x(), StackVal::Param("b".to_string())];
-        ctx.stack = two.clone();
-        ctx.settle_value_block_join(&mut Some(PendingJoin {
-            base: 0,
-            traps: true,
-            stmts: 0,
-        }));
-        assert_eq!(ctx.stack, two);
+        // Exits that do not name one value are left as they were, unless
+        // one of them is built on an unknown: the block leaves one value
+        // either way, and that value is then not known. Both left there
+        // push the next call's arguments one place along (the amount into
+        // the key's: PR #280 review).
+        cov_mark::check!(value_block_exits_with_an_unknown_leave_one_unknown);
+        let key = || StackVal::I64(7);
+        let b = || StackVal::Param("b".to_string());
+        let unknown_small = || {
+            StackVal::BinOp(
+                Shared::new(StackVal::BinOp(
+                    Shared::new(StackVal::Unknown),
+                    BinOper::Shl,
+                    Shared::new(StackVal::I64(8)),
+                )),
+                BinOper::Or,
+                Shared::new(StackVal::I64(TAG_I128_SMALL as i64)),
+            )
+        };
+        let unknown = || vec![StackVal::Unknown];
+        // (the block holds a trap, branches passed over, the exits, what is
+        // left above the key)
+        type Unjoined = (bool, u32, Vec<StackVal>, Vec<StackVal>);
+        let cases: [Unjoined; 8] = [
+            (false, 0, vec![x(), b()], vec![x(), b()]),
+            (true, 0, vec![x(), b()], vec![x(), b()]),
+            (false, 1, vec![x(), b()], vec![x(), b()]),
+            // The two values of a flag.
+            (
+                false,
+                1,
+                vec![StackVal::I64(0), StackVal::I64(1)],
+                vec![StackVal::I64(0), StackVal::I64(1)],
+            ),
+            (false, 1, vec![x(), unknown_small()], unknown()),
+            (false, 1, vec![unknown_small(), x()], unknown()),
+            (false, 0, vec![x(), StackVal::Unknown], unknown()),
+            (false, 1, vec![x(), b(), StackVal::Unknown], unknown()),
+        ];
+        for (traps, passed_over, exits, want) in cases {
+            let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![], 0);
+            let what = format!("traps: {traps}, {passed_over}, {exits:?}");
+            ctx.stack = [vec![key()], exits].concat();
+            LOST_TRAP_BRANCHES.with(|n| n.set(passed_over));
+            ctx.settle_value_block_join(&mut Some(PendingJoin {
+                base: 1,
+                traps,
+                stmts: 0,
+            }));
+            LOST_TRAP_BRANCHES.with(|n| n.set(0));
+            assert_eq!(ctx.stack, [vec![key()], want].concat(), "{what}");
+        }
     }
 
     /// The tests the walk may pass over, and the ones that make a

@@ -62,7 +62,7 @@ run `soroban-ret --info <fixture>` to read it back.
 | `test_contracttrait_path_super.wasm` | rs-soroban-sdk | Trait referenced via `super::` path |
 | `test_workspace_contract.wasm` | rs-soroban-sdk | Multi-crate workspace contract |
 | `sdk30/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the five fixtures-src contracts rebuilt with soroban-sdk 30.0.0 (see below) |
-| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and nine small contracts built only that way (see below) |
+| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and eleven small contracts built only that way (see below) |
 
 ## Rebuilds with newer SDKs (`sdk30/`)
 
@@ -176,7 +176,27 @@ Five more, again one function each
   check, since the declared type fixes no tag, and it is lost
   (`sdk30_1_store_behind_a_lost_check_of_a_val_parameter_is_a_hole`).
 
-The eight other than `test_bounded_store` carry holes, so the compile-back
+Two more are built without the CLI's own optimizer pass and then with
+binaryen `wasm-opt -O3` (version 116) run on the result, the layout of a
+contract optimized outside the CLI
+(`WASM_OPT=wasm-opt scripts/build-fixtures-sdk.sh 30.1.0 two_val_store muxed_store`):
+
+- `test_two_val_store.wasm` (`tests/fixtures-src/two_val_store`, the
+  `stellar contract init` release profile): two parameters declared `Val`
+  refuse the call with a plain `panic!()` unless one is a `u32` and the
+  other an `Address`. The tag tests head a block whose end is a trap, where
+  a parameter's tag test is read as one that always passes; these two are
+  the contract's own checks, and they are lost, so the stored amount is not
+  shown as read
+  (`sdk30_1_store_behind_a_lost_check_of_two_val_parameters_is_a_hole`).
+- `test_muxed_store.wasm` (`tests/fixtures-src/muxed_store`, the same
+  profile): a `MuxedAddress` that carries an id refuses the call with a
+  plain `panic!()`, tested by a `br_table` on its tag. The check is lost and
+  the amount is a hole; its key is read, where the two exits of the amount's
+  encode once both stayed on the stack and pushed the key out of place
+  (`sdk30_1_store_after_a_refused_join_keeps_its_key`).
+
+The ten other than `test_bounded_store` carry holes, so the compile-back
 gate skips them; the equivalence gate runs what they do read against the
 original.
 
