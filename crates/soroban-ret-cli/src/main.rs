@@ -1,4 +1,14 @@
-use clap::Parser;
+mod cache;
+mod config;
+mod docs;
+mod explore;
+mod input;
+mod mcp;
+mod portal;
+mod rex;
+
+use clap::{CommandFactory, Parser, Subcommand};
+use input::InputArgs;
 use std::fs;
 use std::path::PathBuf;
 
@@ -6,9 +16,13 @@ use std::path::PathBuf;
 #[command(name = "soroban-ret")]
 #[command(about = "Stellar Soroban Smart Contracts Reverse Engineering Tool")]
 #[command(version)]
+#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
 struct Cli {
-    /// Path to the input WASM file
-    input: PathBuf,
+    #[command(subcommand)]
+    command: Option<Command>,
+
+    #[command(flatten)]
+    input: InputArgs,
 
     /// Path to write the output Rust file (defaults to stdout)
     #[arg(short, long)]
@@ -48,6 +62,34 @@ struct Cli {
     /// Enable verbose logging
     #[arg(short, long)]
     verbose: bool,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Explore a contract in the terminal: decompiled Rust and bytecode side by
+    /// side, each following the other
+    Tui {
+        #[command(flatten)]
+        input: InputArgs,
+
+        /// After an error, wait for Enter: a terminal opened for this command
+        /// closes when it ends
+        #[arg(long, hide = true)]
+        pause: bool,
+    },
+    /// Serve contracts to a coding agent over the Model Context Protocol (stdio)
+    Mcp {
+        /// A contract that the explorer has decompiled already
+        #[arg(long, hide = true)]
+        known: Option<PathBuf>,
+    },
+    /// Save your Stellar Security Portal API key, asked for or read from stdin
+    PortalKey,
+    /// Add an action to the Rex terminal that picks a contract and opens it here
+    RexSetup,
+    /// List contracts to choose from as JSON, for that action
+    #[command(hide = true)]
+    Contracts { folder: Option<PathBuf> },
 }
 
 /// Render the per-contract recovery signals as a JSON document.
@@ -134,16 +176,59 @@ fn render_report(wasm: &[u8], result: &soroban_ret::DecompileResult) -> Option<S
 fn main() {
     let cli = Cli::parse();
 
+    // No logger for these: its lines would be written over the screen, or fill
+    // the client's log.
+    let done = match &cli.command {
+        Some(Command::Tui { input, .. }) if input.is_given() => {
+            let another = |source, say: input::Say| input.with(source).open_saying(say);
+            Some(
+                input
+                    .open()
+                    .and_then(|contract| explore::run(contract, another)),
+            )
+        }
+        Some(Command::Tui { input, .. }) => Some(
+            rex::pick()
+                .and_then(|source| input.with(source).open())
+                .and_then(|contract| {
+                    explore::run(contract, |source, say: input::Say| {
+                        input.with(source).open_saying(say)
+                    })
+                }),
+        ),
+        Some(Command::PortalKey) => Some(config::save_portal_key()),
+        Some(Command::RexSetup) => Some(rex::set_up()),
+        Some(Command::Contracts { folder }) => Some(rex::list(folder.as_deref())),
+        Some(Command::Mcp { known }) => Some(mcp::run(known.as_deref())),
+        None => None,
+    };
+    if let Some(result) = done {
+        if let Err(e) = result {
+            eprintln!("{e}");
+            if matches!(&cli.command, Some(Command::Tui { pause: true, .. })) {
+                eprintln!("\nPress Enter to close.");
+                let _ = std::io::stdin().read_line(&mut String::new());
+            }
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if cli.verbose {
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("debug")).init();
     } else {
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     }
 
-    let wasm = match fs::read(&cli.input) {
-        Ok(bytes) => bytes,
+    if !cli.input.is_given() {
+        let _ = Cli::command().print_help();
+        std::process::exit(2);
+    }
+
+    let wasm = match cli.input.load() {
+        Ok(contract) => contract.wasm,
         Err(e) => {
-            eprintln!("Error reading {}: {}", cli.input.display(), e);
+            eprintln!("{e}");
             std::process::exit(1);
         }
     };

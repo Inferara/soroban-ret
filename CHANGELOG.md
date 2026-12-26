@@ -7,6 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — a terminal explorer, and contracts by address
+
+`soroban-ret tui` shows the decompiled Rust and the bytecode side by side, each
+following the other, with per-function recovery status, search and a jump to
+the next hole. The two are matched by the order of their host calls, and a call
+that could be in several places is marked as such. The view is kept as
+you go: the explorer opens again with the same panes, at the same place in the
+contract. `gd` goes to the definition of a name in the Rust or the bytecode,
+`gr` lists its uses, and `Ctrl+O` goes back. The colors suit a dark or a light terminal, and `:colors` changes
+them. `o` sums the contract up: its code hash and SDK, and for each function
+whether it requires authorization, which storage it writes, and whether it
+publishes events, calls other contracts or can replace the contract's code.
+`s` lists every storage entry with its kind and where it is read and written.
+`K` on a line of bytecode says in plain words what the line does.
+`:load` opens another contract in place of the one shown, by file, address or
+link, or from a list of those built here and opened before.
+Storage entries are named as a reader knows them (`Admin`, `Balance(..)`,
+`"config"`), a key held in a variable is named by what the variable holds, and
+the overview says how far it can be trusted, what its words mean, and which
+writes the bytecode has that the recovered Rust lacks.
+Without a contract named, `soroban-ret tui` offers those built in the project
+and those opened before. Every command also takes a contract address, or a
+link to the contract on a block explorer; without `--network`, mainnet is tried
+first and then testnet. The download is checked against the hash the contract
+points to, and kept in `~/.soroban-ret` until the contract is upgraded.
+
+### Added — an MCP server for coding agents
+
+`soroban-ret mcp` serves the explorer's view of a contract to Claude Code,
+Codex and other MCP clients: an overview, Rust and bytecode with the lines each
+was matched to, and the holes.
+
+### Added — research and AI in the explorer
+
+`K` explains the host function on the current line, `a` opens a chat with Claude
+Code or Codex beside the code, with the MCP server attached, and `p` searches
+audit findings on the Stellar Security Portal, with an API key saved by
+`soroban-ret portal-key`. The chat lists what the agent reads, and the lines and
+functions that an answer names open in the code. The MCP server gains `explain_host_function`.
+
+### Added — opening the explorer from Rex
+
+`soroban-ret rex-setup` adds "Explore Soroban Contract" to the command palette
+of the Rex terminal. It offers recent contracts and those built in the current
+repository, or takes an address, and opens the explorer in a new window.
+
 ### Fixed — code the passes cut at a stray trap leaves a hole (issue #80)
 
 Stage 4r strips a function's trailing bare `panic!()`, the lift's artifact of

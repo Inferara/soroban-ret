@@ -89,6 +89,17 @@ soroban-ret path/to/contract.wasm --info
 
 # Force generic WASM mode (no Soroban assumptions)
 soroban-ret path/to/contract.wasm --generic
+
+# Decompile a deployed contract by its address, or by a link to it
+soroban-ret CCQXWMZV...
+soroban-ret https://stellar.expert/explorer/public/contract/CCQXWMZV...
+
+# Explore a file or a deployed contract in the terminal
+soroban-ret tui path/to/contract.wasm
+soroban-ret tui CCQXWMZV...
+
+# Or pick from the contracts built in this project and those opened before
+soroban-ret tui
 ```
 
 Flags:
@@ -101,10 +112,194 @@ Flags:
 | `--info` | Print contract metadata (SDK version, functions, types, events) and exit |
 | `--report` | Emit per-contract recovery signals as JSON and exit (see [below](#per-contract-recovery-signals)); incompatible with `--spec-only` |
 | `--generic` | Force generic WASM mode (no Soroban assumptions) |
+| `-n, --network <NETWORK>` | Network to download a contract address from: `mainnet` or `testnet`. Without it, mainnet is tried first and then testnet |
+| `--rpc-url <URL>` | Stellar RPC server to use instead of the network's default one |
 | `-v, --verbose` | Enable debug logging |
 
 `--info` short-circuits before decompilation, so it cannot be combined with
 `--spec-only`, `--generic` or `--report`.
+
+A downloaded contract is kept in `~/.soroban-ret`, by the hash of its code. The
+next time, only a small request asks whether the contract was upgraded, and new
+code is downloaded only then. The explorer does not even wait for that: it opens
+the saved copy at once, and the title says so if the contract has newer code or
+if that could not be checked. The folder can be deleted at any time.
+
+### Terminal explorer
+
+`soroban-ret tui` shows the decompiled Rust and the bytecode side by side, with
+a list of functions and how much of each was recovered. Moving in one side
+scrolls the other to the matching code. Press `?` for the keys, or `:` for a
+command line in the style of vim (`:fn transfer`, `:w contract.rs`, `:q`, `:wq`).
+
+To look at another contract without leaving, type `:load` and a `.wasm` file,
+a contract address or a link to it on stellar.expert (`:load C... testnet`
+names the network). `:load` alone lists the contracts built in the project and
+those opened before.
+
+Press `o` for what the contract is: its code hash, to compare with a block
+explorer, its SDK version, and what each function does as far as its host calls
+show: whether it requires authorization, which kind of storage it writes,
+whether it publishes events, calls other contracts or can replace the
+contract's code. Functions that change the contract's data or code without
+requiring authorization are listed apart, and so are those that only call other
+contracts. Press `s` for the contract's storage: each entry, whether it is
+instance, persistent or temporary, and every place in the Rust that reads,
+writes or deletes it. Enter goes to that place.
+
+How far to trust the two: what each function does is read from the bytecode, so
+it does not depend on how much Rust was recovered. Checked against the published
+source of five mainnet contracts (Soroswap factory, Phoenix multihop, Blend
+emitter and pool factory, XycLoans pool; 45 functions), every authorization,
+write, call and deployment matched. It cannot show what another contract
+requires when it is called, and it says so where a function is chosen while
+running. The storage list is read from the recovered Rust, so it is only as
+complete as that: an entry is listed as "a key that was not recovered" where
+the Rust has a gap, and the overview names the writes that the bytecode has and
+the list lacks. The overview ends with this, and with what the words mean.
+
+The decompiler does not record which instructions a Rust line came from, so the
+explorer matches the two by the order of their host calls (storage, auth,
+events, errors). `●` marks a call with only one possible place, `○` one of
+several. A line with no host call has no match, and the explorer says so. Treat
+the marks as a reading aid, not as proof.
+
+Names in the Rust and the bytecode can be followed: types, fields, functions,
+variables and, in the bytecode, functions, locals, globals and block labels. The
+name that the keys act on is underlined, and the status line says what it is
+once you choose it with `Left` and `Right` or a click.
+
+| Key | Command | Does |
+|---|---|---|
+| `gd`, `F12` | `:def NAME` | Goes to the definition. A second click on a name does too |
+| `gr`, `Shift+F12` | `:refs NAME` | Lists everywhere the name is used |
+| `K` | | Shows what the name is, with the code that defines it |
+| `Ctrl+O`, `Backspace` | `:back` | Goes back to where you jumped from |
+
+A name whose meaning is not certain, such as a method of an unknown type, is
+left out.
+
+The colors are chosen for contrast, for a dark or a light terminal, which the
+explorer tells by asking the terminal for its background. `:colors dark` and
+`:colors light` choose for yourself, and `:colors terminal` uses the terminal's
+own colors, as the explorer also does when `NO_COLOR` is set or the terminal
+shows fewer than 256 colors.
+
+The explorer remembers which panes are shown, whether lines wrap, and where you
+were in each contract, and opens the same way next time, even if you closed the
+terminal's window without quitting.
+
+Bodies are decompiled in the background. A large contract can take a while, and
+its bytecode and signatures can be read meanwhile.
+
+#### Research and AI
+
+| Key | Command | Does |
+|---|---|---|
+| `K` | `:doc NAME` | Explains the host function on the line, and the chosen name. In the bytecode it first says in plain words what the line does to the stack, to memory or to where the code goes next, and what a number stands for as a Soroban value. Works offline |
+| `a` | `:ask QUESTION` | Opens a chat with Claude Code or Codex beside the code |
+| | `:claude QUESTION`, `:codex QUESTION` | Asks the one you name |
+| | `:new`, `:full` | Starts a new conversation, or goes on with it in the agent's full interface |
+| `p` | `:portal WORDS` | Searches audit findings on the [Stellar Security Portal](https://stellarsecurityportal.com) |
+
+The chat runs the Claude Code or Codex installed on your computer, with your
+own account. The agent is told which contract you are reading and where you are
+in it, and reads the rest with the tools of `soroban-ret mcp`. Press `Esc` to
+stop an answer, or to go back to the code. The conversation is kept with the
+contract, on your computer.
+
+The chat uses the login, model and effort that Claude Code or Codex are set up
+with. Its border shows them, such as "Max subscription" or "API key", and each
+answer keeps them below it. With `ANTHROPIC_API_KEY` set, Claude Code uses that
+key here even if you are signed in with a subscription, and so does Codex with
+`CODEX_API_KEY`. What an agent does not tell, such as the effort in some versions
+of Codex, is left out.
+
+While the agent works, the chat lists what it reads. Lines and functions that an
+answer names are underlined: click one to see it in the code, or step through
+them from the keyboard.
+
+| Key in the chat | Does |
+|---|---|
+| `Ctrl+N`, `Ctrl+P` | Shows the next or previous place that an answer names |
+| `Up`, `Down` | Goes through your earlier questions, and suggested ones |
+| `Enter` | Asks. While an answer comes in, the question waits until it is there |
+| `Alt+Enter` | Starts a new line |
+| `PgUp`, `PgDn` | Scrolls the conversation |
+| `Ctrl+O` | Shows or hides every step that led to an answer |
+| `Ctrl+Y`, `:copy` | Copies the last answer, if the terminal allows programs to |
+| `Ctrl+F`, `:only chat` | Gives the chat the whole window |
+
+Nobody can approve an action from the chat, so an agent is refused what it would
+have to ask for. Claude Code may use the contract, portal and Raven tools and
+what your own settings allow; Codex runs in its read-only sandbox. Agents work in a folder of the explorer's own, so
+settings and tools of the project you are in do not apply. `:full` asks you to
+trust that folder the first time.
+
+The portal needs an API key, which you create on the API keys tab of your
+profile there. Save it once, or set `SOROBAN_RET_PORTAL_KEY`:
+
+```bash
+soroban-ret portal-key
+```
+
+A search sends only the words you type. With a key saved, the agent in the chat
+also gets the portal's own MCP server.
+
+[Raven](https://raven.stellar.org), Stellar's assistant, signs in through the
+browser, so add it to your agent once and the chat has it too:
+
+```bash
+claude mcp add --scope user --transport http raven https://raven.stellar.org/mcp
+codex mcp add raven --url https://raven.stellar.org/mcp
+```
+
+#### From Rex
+
+In the [Rex](https://www.superlogical.com/rex) terminal, the explorer can open
+from the command palette:
+
+```bash
+soroban-ret rex-setup
+rex config check && rex config reload
+```
+
+"Explore Soroban Contract" then lists the contracts you opened before and the
+`.wasm` files built in the focused pane's repository. Pick one, or type an
+address or a file, and the explorer opens in a new window. To give it a key, add
+a line to Rex's `init.lua`:
+
+```lua
+rex.bind("shift+cmd+e", "explore_contract")
+```
+
+`rex do -s SESSION explore_contract contract=CCQXWMZV... network=mainnet` does
+the same from a script. `rex-setup` writes `soroban-ret.lua` beside `init.lua`
+and adds one line there that loads it. Run it again if you move `soroban-ret`;
+to undo it, delete that line and the file.
+
+### For coding agents (MCP)
+
+`soroban-ret mcp` gives Claude Code, Codex and other MCP clients the same view
+of a contract as the explorer. Add it once:
+
+```bash
+claude mcp add soroban-ret -- soroban-ret mcp
+codex mcp add soroban-ret -- soroban-ret mcp
+```
+
+| Tool | Returns |
+|---|---|
+| `contract_overview` | SDK version, standard interfaces, and each function's recovery status |
+| `read_rust` | Decompiled Rust with line numbers and the bytecode lines it was matched to |
+| `read_bytecode` | One function's bytecode, helpers included, and the Rust lines it was matched to |
+| `list_holes` | What could not be recovered, by function |
+| `explain_host_function` | What a host function does, by name |
+
+The others take the path of a `.wasm` file, or a contract address with its network.
+The server only reads. A call waits up to 20 seconds for a large contract, then
+says that it is still decompiling. The server runs the binary it was started
+with, so reconnect it after rebuilding `soroban-ret`.
 
 ## Library usage
 

@@ -247,3 +247,109 @@ fn report_conflicts_with_spec_only() {
         .assert()
         .failure();
 }
+
+#[test]
+fn without_a_contract_the_commands_say_what_to_name() {
+    bin()
+        .assert()
+        .code(2)
+        .stdout(predicate::str::contains("Usage:"));
+    // Nobody is there to pick one from a list.
+    bin()
+        .arg("tui")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("link to it on stellar.expert"));
+}
+
+#[test]
+fn tui_refuses_to_run_without_a_terminal() {
+    bin()
+        .arg("tui")
+        .arg(fixture("test_add_u64.wasm"))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("interactive terminal"));
+}
+
+#[test]
+fn mcp_answers_a_client_over_stdio() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let mut server = Command::new(env!("CARGO_BIN_EXE_soroban-ret"))
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("server should start");
+    let mut input = server.stdin.take().unwrap();
+    let mut output = BufReader::new(server.stdout.take().unwrap()).lines();
+    let mut ask = |message: serde_json::Value| -> serde_json::Value {
+        writeln!(input, "{message}").unwrap();
+        if message.get("id").is_none() {
+            return serde_json::Value::Null;
+        }
+        serde_json::from_str(&output.next().unwrap().unwrap()).unwrap()
+    };
+
+    let hello = ask(serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "test", "version": "0" },
+        },
+    }));
+    assert_eq!(hello["result"]["serverInfo"]["name"], "soroban-ret");
+    ask(serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+
+    let tools = ask(serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }));
+    let mut names: Vec<_> = (tools["result"]["tools"].as_array().unwrap().iter())
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "contract_overview",
+            "explain_host_function",
+            "list_holes",
+            "read_bytecode",
+            "read_rust"
+        ]
+    );
+
+    let mut call = |id: u32, contract: PathBuf| {
+        ask(serde_json::json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": "contract_overview", "arguments": { "contract": contract } },
+        }))
+    };
+    let overview = call(3, fixture("test_auth.wasm"));
+    let text = overview["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("fn1: recovered"), "{text}");
+    // A mistake is an answer the agent can read, and the server lives on.
+    let missing = call(4, fixture("no_such_file.wasm"));
+    assert_eq!(missing["result"]["isError"], true, "{missing}");
+
+    // Closing its input ends the server.
+    drop(input);
+    assert!(server.wait().unwrap().success());
+}
+
+#[cfg(unix)]
+#[test]
+fn rex_setup_writes_where_rex_reads() {
+    let folder = tempfile::tempdir().expect("tempdir");
+    bin()
+        .arg("rex-setup")
+        .env_remove("REX_CONFIG")
+        .env("XDG_CONFIG_HOME", folder.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("rex config reload"));
+    let read = |name| std::fs::read_to_string(folder.path().join("rex").join(name)).unwrap();
+    assert_eq!(read("init.lua"), "require(\"soroban-ret\")\n");
+    assert!(read("soroban-ret.lua").contains("explore_contract"));
+}
