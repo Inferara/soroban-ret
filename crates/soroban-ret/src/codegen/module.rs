@@ -377,10 +377,16 @@ pub(crate) fn needs_todo_value_tail_for(
 /// declared return type: then it is not the returned value, which was lost
 /// (issue #66: aqua-rewards' `get_reserves() -> Vec<u128>` lost the vector it
 /// builds, and its last read, a `u128` reserve, was left as the tail).
+/// So is a read of the ledger, whose type is fixed (the Blend pools'
+/// `get_reserve() -> Reserve` ended in the timestamp its interest accrual
+/// reads).
 /// `Option` and `Result` returns are left alone: a bare read can be their value.
 fn tail_has_another_scalar_type(rt: &ScSpecTypeDef, stmt: &SorobanStmt) -> bool {
-    let SorobanStmt::Expr(SorobanExpr::CastAs { target_type, .. }) = stmt else {
-        return false;
+    let target_type = match stmt {
+        SorobanStmt::Expr(SorobanExpr::CastAs { target_type, .. }) => target_type.as_str(),
+        SorobanStmt::Expr(SorobanExpr::LedgerTimestamp) => "u64",
+        SorobanStmt::Expr(SorobanExpr::LedgerSequence) => "u32",
+        _ => return false,
     };
     let scalar = |t: &ScSpecTypeDef| match t {
         ScSpecTypeDef::U32 => Some("u32"),
@@ -396,10 +402,10 @@ fn tail_has_another_scalar_type(rt: &ScSpecTypeDef, stmt: &SorobanStmt) -> bool 
     let is_scalar_name = [
         "u32", "i32", "u64", "i64", "u128", "i128", "bool", "Address",
     ]
-    .contains(&target_type.as_str());
+    .contains(&target_type);
     is_scalar_name
         && !matches!(rt, ScSpecTypeDef::Option(_) | ScSpecTypeDef::Result(_))
-        && scalar(rt) != Some(target_type.as_str())
+        && scalar(rt) != Some(target_type)
 }
 
 /// Whether a statement in function-tail position evaluates to a non-diverging
@@ -1501,6 +1507,32 @@ mod tests {
             !out.contains("todo!"),
             "an Option return is left alone: {out}"
         );
+        // A read of the ledger left last (the Blend pools' `get_reserve`):
+        // not a struct, a vector or a number of another width; the value
+        // of a function returning its own type.
+        let udt = ScSpecTypeDef::Udt(stellar_xdr::ScSpecTypeUdt {
+            name: "Reserve".try_into().unwrap(),
+        });
+        for (tail, own, other) in [
+            (
+                SorobanExpr::LedgerTimestamp,
+                ScSpecTypeDef::U64,
+                ScSpecTypeDef::U32,
+            ),
+            (
+                SorobanExpr::LedgerSequence,
+                ScSpecTypeDef::U32,
+                ScSpecTypeDef::U64,
+            ),
+        ] {
+            let body = || vec![SorobanStmt::Expr(tail.clone())];
+            for lost in [udt.clone(), other] {
+                let out = render_fn(fn_with(Some(lost), body()));
+                assert!(out.contains("todo!"), "missing todo!() tail: {out}");
+            }
+            let out = render_fn(fn_with(Some(own), body()));
+            assert!(!out.contains("todo!"), "the read is the value: {out}");
+        }
     }
 
     #[test]

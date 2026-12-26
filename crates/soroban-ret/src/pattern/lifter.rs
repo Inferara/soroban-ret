@@ -4327,6 +4327,55 @@ impl<'a> LiftContext<'a> {
         Some(true)
     }
 
+    /// A call of a helper [`result_unknown_helper`] knows by its exact
+    /// shape leaves the words it writes at its out pointer unknown, and,
+    /// for a helper that fails by itself, a failure under a condition
+    /// nobody knows: the call is a check whatever is made of its result.
+    ///
+    /// These helpers are library arithmetic that goes through 256-bit host
+    /// integers: big-endian byte buffers, a byte-copy loop, comparisons of
+    /// host objects. Inlined, none of it lifted to a value: every call
+    /// site was the same run of holes and loops over holes (277 such loops
+    /// in each Blend pool). The helpers only compute: every host function
+    /// in their closures is a pure one of the `Int`, `Buf` and `Context`
+    /// modules, so nothing but the result is left out.
+    #[inline(never)]
+    fn try_hole_math_helper(
+        &mut self,
+        target_idx: u32,
+        args: &[StackVal],
+        num_results: usize,
+    ) -> Option<bool> {
+        if num_results != 0 {
+            return None;
+        }
+        let (words, fails) = result_unknown_helper(self.wasm_module, target_idx)?;
+        let StackVal::FrameSlot(id, base) = args.first()? else {
+            return None;
+        };
+        if !base.is_static() {
+            return None;
+        }
+        let (id, base) = (*id, base.base);
+        cov_mark::hit!(math_helper_result_unknown);
+        for off in words {
+            self.store_frame_slot(id, base + off, StackVal::Unknown, 8);
+            self.note_slot_written((id, base + off));
+        }
+        if fails {
+            self.stmts.push(SorobanStmt::If {
+                condition: SorobanExpr::UnknownVal,
+                then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+                else_body: Vec::new(),
+            });
+        }
+        // The helper calls the host, as its inlined body showed: a caller
+        // that is itself inlined keeps its statements (its own checks, and
+        // the failure above) as it did then.
+        self.found_host_calls = true;
+        Some(true)
+    }
+
     /// The SDK's `i128` `TryIntoVal` to an out pointer
     /// ([`SdkHelper::I128EncodeOut`], known by exact shape) writes `Ok` and
     /// the value its `(lo, hi)` limbs make up. Lowered only when both limbs
@@ -9813,6 +9862,12 @@ impl<'a> LiftContext<'a> {
                             // frame slot that already holds a reconstructed i128
                             // (from a checked-arith composite): return that value
                             // directly instead of inlining the deep unwrap chain.
+                            handled
+                        } else if let Some(handled) =
+                            self.try_hole_math_helper(*target_idx, &args, num_results)
+                        {
+                            // A 256-bit mul-div or narrowing the SDK compiled
+                            // in: its result unknown (issue #66).
                             handled
                         } else if let Some(handled) =
                             self.try_hole_fixed_mul_floor(*target_idx, &args, num_results)
@@ -25088,6 +25143,105 @@ fn is_fixed_mul_floor_i128(module: &WasmModule, func_idx: u32) -> bool {
     // P1 on PR #210). The signature above is rare, so this runs seldom.
     sdk_helper_shape(module, func_idx)
         .is_some_and(|sh| sh == FIXED_MUL_FLOOR_I128_SHAPE.replace('\r', ""))
+}
+
+/// Library arithmetic on 256-bit host integers, by exact compiled closure
+/// (see [`sdk_helper_shape`]), with the number of `i64` parameters after
+/// the out pointer, the words written there, and whether the helper
+/// fails by itself. What each computes is not used: a call leaves those
+/// words unknown (`LiftContext::try_hole_math_helper`).
+///
+/// - `soroban-fixed-point-math`'s `i128` `fixed_mul_floor` and
+///   `fixed_mul_ceil` with the 256-bit retry on overflow, as the Blend
+///   pools' build compiles them, and the `u128` `fixed_mul_ceil` of
+///   aqua's rewards build: `(out, x, y, d)` in word pairs, the result at
+///   `[out]` / `[out + 8]`. The result has no "none": a product or a
+///   quotient out of range, or a zero divisor, traps inside;
+/// - the SDK's `I256::to_i128` (the Blend pools' build and comet's) and
+///   `U256::to_u128` (aqua's rewards build): `(out, value)`, an `Option`
+///   at `out`. A value out of range is `None`, which the caller tests.
+const RESULT_UNKNOWN_HELPERS: [(&str, usize, &[i32], bool); 6] = [
+    (
+        include_str!("known_shapes/soroban_fixed_point_math_i128_fixed_mul_floor_wide.txt"),
+        6,
+        &[0, 8],
+        true,
+    ),
+    (
+        include_str!("known_shapes/soroban_fixed_point_math_i128_fixed_mul_ceil_wide.txt"),
+        6,
+        &[0, 8],
+        true,
+    ),
+    (
+        include_str!("known_shapes/soroban_fixed_point_math_u128_fixed_mul_ceil_wide.txt"),
+        6,
+        &[0, 8],
+        true,
+    ),
+    (
+        include_str!("known_shapes/soroban_sdk_i256_to_i128.txt"),
+        1,
+        &[0, 8, 16],
+        false,
+    ),
+    (
+        include_str!("known_shapes/soroban_sdk_i256_to_i128_b.txt"),
+        1,
+        &[0, 8, 16],
+        false,
+    ),
+    (
+        include_str!("known_shapes/soroban_sdk_u256_to_u128.txt"),
+        1,
+        &[0, 8, 16, 24],
+        false,
+    ),
+];
+
+/// The instruction count of each [`RESULT_UNKNOWN_HELPERS`] shape's own
+/// function (a fact about the stored text, not about any module).
+static RESULT_UNKNOWN_ROOT_LENS: std::sync::LazyLock<[usize; 6]> = std::sync::LazyLock::new(|| {
+    RESULT_UNKNOWN_HELPERS.map(|(shape, _, _, _)| {
+        shape
+            .lines()
+            .skip(1)
+            .take_while(|l| !l.starts_with("fn #"))
+            .count()
+    })
+});
+
+/// The out-pointer words `func_idx` writes, and whether it fails by
+/// itself, when it is one of [`RESULT_UNKNOWN_HELPERS`] by its exact
+/// compiled closure.
+fn result_unknown_helper(module: &WasmModule, func_idx: u32) -> Option<(&'static [i32], bool)> {
+    use crate::wasm::ir::WasmType as WT;
+    if func_idx < module.num_imported_functions {
+        return None;
+    }
+    let ft = module.get_func_type(func_idx)?;
+    let [WT::I32, words @ ..] = ft.params.as_slice() else {
+        return None;
+    };
+    if !ft.results.is_empty() || words.iter().any(|w| *w != WT::I64) {
+        return None;
+    }
+    // Cheap rejections first: `(i32, i64)` is a common signature, and a
+    // closure's text is long. Not cached: a cache would outlive the module.
+    let len = module.get_function(func_idx)?.body.len();
+    let candidates: Vec<usize> = (0..RESULT_UNKNOWN_HELPERS.len())
+        .filter(|&k| {
+            RESULT_UNKNOWN_HELPERS[k].1 == words.len() && RESULT_UNKNOWN_ROOT_LENS[k] == len
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    let shape = sdk_helper_shape(module, func_idx)?;
+    candidates
+        .into_iter()
+        .find(|&k| shape == RESULT_UNKNOWN_HELPERS[k].0.replace('\r', ""))
+        .map(|k| (RESULT_UNKNOWN_HELPERS[k].2, RESULT_UNKNOWN_HELPERS[k].3))
 }
 
 /// Which SDK value conversion `func_idx` is, by its exact compiled shape
@@ -58029,6 +58183,57 @@ mod tests {
         // `u64`'s encoder (func 25) and the asset index read are not.
         assert_eq!(sdk_helper_kind(&m, 25), None);
         assert_eq!(sdk_helper_kind(&m, 47), None);
+    }
+
+    /// The 256-bit mul-divs and narrowings whose result the lift leaves
+    /// unknown are known by exact shape, in each build that carries them.
+    #[test]
+    fn math_helpers_left_unknown_are_known_by_shape() {
+        let parse = |b: &[u8]| WasmModule::parse(b).expect("parses");
+        for pool in [
+            parse(include_bytes!(
+                "../../../../benchmark-data/mainnet/blend-fixed-pool-CAJJZSGM.wasm"
+            )),
+            parse(include_bytes!(
+                "../../../../benchmark-data/mainnet/blend-yieldblox-pool-CCCCIQSD.wasm"
+            )),
+        ] {
+            // `fixed_mul_floor`, `fixed_mul_ceil`, `I256::to_i128`.
+            assert_eq!(result_unknown_helper(&pool, 90), Some((&[0, 8][..], true)));
+            assert_eq!(result_unknown_helper(&pool, 105), Some((&[0, 8][..], true)));
+            assert_eq!(
+                result_unknown_helper(&pool, 223),
+                Some((&[0, 8, 16][..], false))
+            );
+            // `I256::from_i128` returns its value; a checked remainder of
+            // the same build has the signature and is not listed.
+            assert_eq!(result_unknown_helper(&pool, 220), None);
+            assert_eq!(result_unknown_helper(&pool, 218), None);
+        }
+        let comet = parse(include_bytes!(
+            "../../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm"
+        ));
+        assert_eq!(
+            result_unknown_helper(&comet, 62),
+            Some((&[0, 8, 16][..], false))
+        );
+        // Its `fixed_mul_floor` is the older one, with its own rule.
+        assert_eq!(result_unknown_helper(&comet, 141), None);
+        assert!(is_fixed_mul_floor_i128(&comet, 141));
+        let rewards = parse(include_bytes!(
+            "../../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm"
+        ));
+        assert_eq!(
+            result_unknown_helper(&rewards, 116),
+            Some((&[0, 8][..], true))
+        );
+        assert_eq!(
+            result_unknown_helper(&rewards, 194),
+            Some((&[0, 8, 16, 24][..], false))
+        );
+        assert_eq!(result_unknown_helper(&rewards, 109), None);
+        // A host import is no helper.
+        assert_eq!(result_unknown_helper(&rewards, 0), None);
     }
 
     /// The paths of lightecho's price read (func 50) for variant 0.
