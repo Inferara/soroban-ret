@@ -11345,7 +11345,11 @@ impl<'a> LiftContext<'a> {
             WasmInstr::End => {}
             WasmInstr::Br(_) | WasmInstr::BrIf(_) => {
                 if matches!(instr, WasmInstr::BrIf(_)) {
-                    self.stack.pop(); // condition
+                    // The condition goes unread, and the walk carries on.
+                    let cond = self.stack.pop();
+                    if !cond.as_ref().is_some_and(is_a_test_the_output_repeats) {
+                        UNREAD_TESTS.with(|n| n.set(n.get() + 1));
+                    }
                 }
                 self.note_block_exit(instr);
             }
@@ -12420,7 +12424,7 @@ impl<'a> LiftContext<'a> {
         let mut i = 0;
         // Stack depth before a value block that has more than one exit (see
         // `settle_value_block_join`).
-        let mut pending_join: Option<usize> = None;
+        let mut pending_join: Option<PendingJoin> = None;
         while i < blocks.len() {
             self.settle_value_block_join(&mut pending_join);
             if let StructuredBlock::Block {
@@ -12429,7 +12433,11 @@ impl<'a> LiftContext<'a> {
             } = &blocks[i]
                 && value_block_has_carried_exit(body)
             {
-                pending_join = Some(self.stack.len());
+                pending_join = Some(PendingJoin {
+                    base: self.stack.len(),
+                    traps: holds_a_trap(body),
+                    stmts: self.stmts.len(),
+                });
             }
             match &blocks[i] {
                 // A `br_if` out of an `if` arm that ends in the function's
@@ -14049,6 +14057,24 @@ impl<'a> LiftContext<'a> {
                         &then_ctx,
                         &mut then_stmts,
                     );
+                    // The joined type checks of the parameters guard the
+                    // whole body, and fold away as always passing: the arm
+                    // then stands where the `if` was. Not when the arm ends
+                    // in the function's `return` and no statement says so:
+                    // the traps after the `if` would read as the end of
+                    // every call (PR #280 review). The test stays unknown,
+                    // as it was before the checks were read.
+                    if self.inline_depth == 0
+                        && else_body.is_empty()
+                        && matches!(&cond_val, StackVal::Eqz(v)
+                            if matches!(&**v, StackVal::BinOp(_, BinOper::Or, _))
+                                && is_param_tag_test(v))
+                        && super::restructure::arm_terminates(then_body)
+                        && !then_stmts.last().is_some_and(is_terminator_stmt)
+                    {
+                        cov_mark::hit!(joined_tag_checks_with_a_lost_exit_stay_unknown);
+                        condition = SorobanExpr::UnknownVal;
+                    }
 
                     let then_slots = DBG_SLOTJOIN.then(|| self.frame_slots.borrow().clone());
 
@@ -15599,8 +15625,8 @@ impl<'a> LiftContext<'a> {
         true
     }
 
-    fn settle_value_block_join(&mut self, pending: &mut Option<usize>) {
-        let Some(base) = pending.take() else {
+    fn settle_value_block_join(&mut self, pending: &mut Option<PendingJoin>) {
+        let Some(PendingJoin { base, traps, stmts }) = pending.take() else {
             return;
         };
         if self.stack.len() == base + 1
@@ -15617,7 +15643,26 @@ impl<'a> LiftContext<'a> {
         // that value is the block's, and the stack is one deep again: left
         // taller, the next call read its neighbour's argument (the storage
         // key as the value to store).
-        if self.stack.len() > base + 1 {
+        //
+        // Not when the block holds a trap that came out as no statement:
+        // the check in front of it is lost, and a value read as whole
+        // would hide that (PR #280 review: `if a <= b { fail } store(a)`
+        // came out as the store alone). The stack is left as it was, and
+        // the consumer reads a hole.
+        // A trap at the top level of what the block emitted is lost the
+        // same way: the walk passed over the branch around it.
+        let guard_lost = traps
+            && !self.stmts.get(stmts..).is_some_and(|new| {
+                let mut fails = false;
+                crate::ir::correctness::for_each_expr_in_stmts(new, &mut |e| {
+                    fails |= matches!(e, SorobanExpr::Panic | SorobanExpr::PanicWithError(_))
+                });
+                fails && !new.iter().any(is_panic_stmt)
+            });
+        if guard_lost && self.stack.len() > base + 1 {
+            cov_mark::hit!(value_block_with_a_lost_trap_not_joined);
+        }
+        if self.stack.len() > base + 1 && !guard_lost {
             let mut joined = self.stack.get(base).cloned();
             for v in &self.stack[base + 1..] {
                 joined = joined.and_then(|j| same_wide_value(&j, v).cloned());
@@ -15944,9 +15989,12 @@ impl<'a> LiftContext<'a> {
             return Some(tv.clone());
         }
         for (conv, small) in [(tv, ev), (ev, tv)] {
+            // The converted value is whatever the small form's source
+            // renders as, and that source is pure: a parameter, or
+            // arithmetic over parameters (an optimized build encodes a sum
+            // in place, `a + b` in both arms).
             if let StackVal::HostCallResult(expr) = conv
                 && let SorobanExpr::ValConvert { value, .. } = expr.as_ref()
-                && expr_is_pure_source(value)
             {
                 let src = strip_val_encode(small.clone());
                 if stack_val_is_pure(&src)
@@ -19954,6 +20002,7 @@ fn lift_function_body_once(
         r.set(return_type.is_some() && top_block_return(&structured));
     });
     TOP_BLOCK_RETURN_VALUE.with(|v| *v.borrow_mut() = None);
+    UNREAD_TESTS.with(|n| n.set(0));
     DECODED_INT128_FIELDS.with(|f| f.borrow_mut().clear());
     ARM_TRAP_LABELS.with(|t| {
         TRAP_BRANCH_GUARDS.with(|g| {
@@ -20222,6 +20271,12 @@ fn lift_function_body_once(
     // This pattern occurs when the SDK compiles `panic!()` as a call to a bare
     // `unreachable` trap function in the dispatch wrapper, placed after the body call.
     // If we found no meaningful host calls, try pattern detection
+    // Whether the body is one the shortcut below could not read, and which
+    // the walk's own reading must answer for.
+    let mut unguessed = false;
+    // Whether the value the walk ends with is not known to be the returned
+    // one (see [`returns_from_an_arm`]).
+    let end_value_unproven = returns_from_an_arm(&structured, false);
     if !ctx.found_host_calls
         && return_type.is_some()
         && !restructured
@@ -20242,12 +20297,19 @@ fn lift_function_body_once(
         // This handles arithmetic like `a + b` where the stack holds `(a+b << N) | tag`.
         // We only use the stripped result when it contains no Unknown sub-values; if the inner
         // arithmetic used untracked ops (e.g., i32.and for b *= 2), fall through to the fallback.
-        if let Some(top) = ctx.stack.last() {
+        // Not what a two-parameter body leaves when one of its `return`s
+        // is inside an `if` arm, or when the value hangs on a carry test:
+        // those are read below, or left a hole.
+        if let Some(top) = ctx.stack.last()
+            && !(params.len() == 2 && end_value_unproven)
+        {
             let stripped = strip_val_encode(top.clone());
             if !stack_val_contains_unknown(&stripped) {
                 let expr =
                     stack_val_to_expr(&stripped, params, registry, Some(&ctx.frame_slots.borrow()));
-                if !matches!(expr, SorobanExpr::Void | SorobanExpr::UnknownVal) {
+                if !matches!(expr, SorobanExpr::Void | SorobanExpr::UnknownVal)
+                    && !(params.len() == 2 && tests_a_carry(&expr))
+                {
                     let expr = narrow_to_bool(expr, return_type);
                     return LiftBodyResult {
                         stmts: vec![SorobanStmt::Return(Some(expr))],
@@ -20278,6 +20340,7 @@ fn lift_function_body_once(
             };
         }
         cov_mark::hit!(two_param_arithmetic_not_guessed);
+        unguessed = true;
     }
 
     let found_host_calls = ctx.found_host_calls;
@@ -20314,6 +20377,18 @@ fn lift_function_body_once(
                 ctx.stmts.push(SorobanStmt::Return(Some(expr)));
             }
         }
+    }
+
+    // The walk did not read the body either: an empty body would be taken
+    // for a function that hands back its first parameter, so the hole is
+    // written out (PR #280 review: an optimized `add(a, b)` came out `a`).
+    if unguessed
+        && (end_value_unproven
+            || UNREAD_TESTS.with(|n| n.get()) > 0
+            || !reads_its_returned_value(&ctx.stmts))
+    {
+        cov_mark::hit!(unread_two_param_arithmetic_is_a_hole);
+        ctx.stmts = vec![SorobanStmt::Return(Some(SorobanExpr::UnknownVal))];
     }
 
     // After the implicit return, which can return a joined flag.
@@ -25409,6 +25484,10 @@ thread_local! {
     static DECODED_INT128_FIELDS: RefCell<Vec<(SorobanExpr, &'static str)>> = const { RefCell::new(Vec::new()) };
     /// The value on the stack when the walk reached that `return`.
     static TOP_BLOCK_RETURN_VALUE: RefCell<Option<StackVal>> = const { RefCell::new(None) };
+    /// How many `br_if`s of the function being lifted the walk passed over
+    /// with a test the output does not make again (see
+    /// [`is_a_test_the_output_repeats`]).
+    static UNREAD_TESTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// For each `loop` of the function being lifted, by the address of its
     /// body: what a branch to each label around it leads to, the innermost
     /// first (see [`arm_trap_labels`]).
@@ -39020,6 +39099,30 @@ fn is_param_tag_test(v: &StackVal) -> bool {
     }
 }
 
+/// A value block with more than one exit, until the instruction after it
+/// (see [`LiftContext::settle_value_block_join`]): the stack depth before
+/// it, whether it holds a trap, and how many statements there were.
+struct PendingJoin {
+    base: usize,
+    traps: bool,
+    stmts: usize,
+}
+
+/// Whether `blocks` hold an `unreachable`, at any depth.
+fn holds_a_trap(blocks: &[super::structurize::StructuredBlock]) -> bool {
+    use super::structurize::StructuredBlock as SB;
+    blocks.iter().any(|b| match b {
+        SB::Instruction(i) => matches!(i, crate::wasm::ir::WasmInstr::Unreachable),
+        SB::SafetyNetUnreachable => false,
+        SB::Block { body, .. } | SB::Loop { body, .. } => holds_a_trap(body),
+        SB::IfElse {
+            then_body,
+            else_body,
+            ..
+        } => holds_a_trap(then_body) || holds_a_trap(else_body),
+    })
+}
+
 /// `X` when `v` is the small form of a 128-bit value's low half,
 /// `(lo(X) << 8) | I128Small` (or `U128Small`).
 fn small_wide_form_of(v: &StackVal) -> Option<&StackVal> {
@@ -46733,6 +46836,102 @@ fn has_arithmetic_pattern(body: &[crate::wasm::ir::WasmInstr]) -> bool {
     })
 }
 
+/// Whether `stmts`, the walk's reading of a body with no host call, end in
+/// a value it can answer for: a `return` of a value with no hole in it, and
+/// no carry test that picks a value ([`carry_picks_a_value`]).
+fn reads_its_returned_value(stmts: &[SorobanStmt]) -> bool {
+    matches!(stmts.last(), Some(SorobanStmt::Return(Some(value))) if !expr_contains_unknown(value))
+        && !carry_picks_a_value(stmts)
+}
+
+/// Whether the test `cond` of a branch the walk passes over is one nothing
+/// is lost with:
+///
+/// - a constant, or a compare of two: the status of a decode the typed
+///   parameter makes itself;
+/// - a type check of a parameter: the SDK makes it before the body runs;
+/// - a carry test of an add or a subtraction, signed or not (a compare of
+///   the result with one of its own operands, at any depth): the `+` or `-`
+///   it is written as traps on the same inputs;
+/// - one with a part the walk did not read: nothing says what it tests.
+///
+/// Any other is a check the walk read in full and dropped, the contract's
+/// own (`if b < 5 { panic!() }`) or a division's.
+fn is_a_test_the_output_repeats(cond: &StackVal) -> bool {
+    fn carry(v: &StackVal) -> bool {
+        let own = |x: &StackVal, y: &StackVal| matches!(x, StackVal::BinOp(p, BinOper::Add | BinOper::Sub, q) if **p == *y || **q == *y);
+        match v {
+            StackVal::Compare(a, _, b) => own(a, b) || own(b, a) || carry(a) || carry(b),
+            StackVal::Eqz(a) => carry(a),
+            StackVal::BinOp(a, _, b) => carry(a) || carry(b),
+            _ => false,
+        }
+    }
+    fn constant(v: &StackVal) -> bool {
+        match v {
+            StackVal::I32(_) | StackVal::I64(_) => true,
+            StackVal::Compare(a, _, b) => constant(a) && constant(b),
+            StackVal::Eqz(a) => constant(a),
+            _ => false,
+        }
+    }
+    constant(cond) || stack_val_contains_unknown(cond) || carry(cond) || is_param_tag_test(cond)
+}
+
+/// Whether `stmts` test a carry ([`tests_a_carry`]) anywhere but in a guard
+/// that only traps. wasm's add wraps, and is written as `+`, which traps on
+/// overflow: the same thing where the test's own outcome is a trap (a
+/// checked add), and not where it goes on to pick a value
+/// (`saturating_add`).
+fn carry_picks_a_value(stmts: &[SorobanStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        SorobanStmt::If {
+            then_body,
+            else_body,
+            ..
+        } if else_body.is_empty() && matches!(then_body.as_slice(), [p] if is_panic_stmt(p)) => {
+            false
+        }
+        other => {
+            let mut carry = false;
+            crate::ir::correctness::for_each_expr_in_stmts(std::slice::from_ref(other), &mut |e| {
+                carry |= tests_a_carry(e)
+            });
+            carry
+        }
+    })
+}
+
+/// Whether a `return` sits inside an `if` arm of `blocks`, at any depth. The
+/// walk lifts an arm on a stack of its own, so the value such a `return`
+/// carries is not the one left when the walk ends.
+fn returns_from_an_arm(blocks: &[super::structurize::StructuredBlock], in_arm: bool) -> bool {
+    use super::structurize::StructuredBlock as SB;
+    blocks.iter().any(|b| match b {
+        SB::Instruction(i) => in_arm && matches!(i, crate::wasm::ir::WasmInstr::Return),
+        SB::SafetyNetUnreachable => false,
+        SB::Block { body, .. } | SB::Loop { body, .. } => returns_from_an_arm(body, in_arm),
+        SB::IfElse {
+            then_body,
+            else_body,
+            ..
+        } => returns_from_an_arm(then_body, true) || returns_from_an_arm(else_body, true),
+    })
+}
+
+/// Whether `e` compares a sum or a difference with one of its own operands,
+/// at any depth: `a + b < a`, `a - b > a`. That is how a wrapped result is
+/// told from one that fits.
+fn tests_a_carry(e: &SorobanExpr) -> bool {
+    use SorobanExpr as E;
+    let own = |x: &E, y: &E| matches!(x, E::Add(p, q) | E::Sub(p, q) if **p == *y || **q == *y);
+    let here = matches!(e, E::Lt(a, b) | E::Le(a, b) | E::Gt(a, b) | E::Ge(a, b)
+        if own(a, b) || own(b, a));
+    let mut below = false;
+    crate::ir::correctness::for_each_subexpr(e, &mut |c| below |= tests_a_carry(c));
+    here || below
+}
+
 /// A returned sum of two parameters, written in the order they are declared:
 /// the compiler orders an add's operands its own way (`b + a` for
 /// `add(a, b)`), and an integer add reads the same either way round.
@@ -47015,6 +47214,164 @@ mod tests {
         ] {
             assert_eq!(same_wide_value(&x(), &bad), None, "{bad:?}");
         }
+    }
+
+    /// A value block that holds a trap, with no statement for it or with a
+    /// trap on no condition, lost the check in front of the trap: its exits
+    /// are not read as one value (PR #280 review).
+    #[test]
+    fn a_value_block_that_lost_its_trap_is_not_joined() {
+        cov_mark::check!(value_block_with_a_lost_trap_not_joined);
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let x = || StackVal::Param("a".to_string());
+        let small = || {
+            StackVal::BinOp(
+                Shared::new(StackVal::BinOp(
+                    Shared::new(StackVal::I128Limb {
+                        value: Shared::new(x()),
+                        hi: false,
+                    }),
+                    BinOper::Shl,
+                    Shared::new(StackVal::I64(8)),
+                )),
+                BinOper::Or,
+                Shared::new(StackVal::I64(TAG_U128_SMALL as i64)),
+            )
+        };
+        let trap = || SorobanStmt::Expr(SorobanExpr::Panic);
+        let guard = || SorobanStmt::If {
+            condition: SorobanExpr::Le(
+                Box::new(SorobanExpr::Param("a".to_string())),
+                Box::new(SorobanExpr::Param("b".to_string())),
+            ),
+            then_body: vec![trap()],
+            else_body: Vec::new(),
+        };
+        let cases: [(bool, Vec<SorobanStmt>, bool); 4] = [
+            (false, vec![], true),
+            (true, vec![guard()], true),
+            (true, vec![], false),
+            (true, vec![trap()], false),
+        ];
+        for (traps, emitted, joined) in cases {
+            let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![], 0);
+            ctx.stack = vec![small(), x()];
+            let what = format!("traps: {traps}, emitted: {emitted:?}");
+            ctx.stmts = emitted;
+            let mut pending = Some(PendingJoin {
+                base: 0,
+                traps,
+                stmts: 0,
+            });
+            ctx.settle_value_block_join(&mut pending);
+            assert_eq!(ctx.stack == vec![x()], joined, "{what}");
+            assert_eq!(ctx.stack.len() == 2, !joined, "{what}");
+        }
+    }
+
+    /// The tests the walk may pass over, and the ones that make a
+    /// two-parameter body it read a hole (PR #280 review).
+    #[test]
+    fn a_dropped_check_of_the_contracts_own_is_told_apart() {
+        let p = |n: &str| StackVal::Param(n.to_string());
+        let k = StackVal::I64;
+        let cmp = |a: StackVal, op: CmpOp, b: StackVal| {
+            StackVal::Compare(Shared::new(a), op, Shared::new(b))
+        };
+        let sum = || StackVal::BinOp(Shared::new(p("a")), BinOper::Add, Shared::new(p("b")));
+        // A decode status, a carry test (unsigned, and the signed form
+        // nested in a compare), a parameter's type check, an unread part.
+        let tag = cmp(
+            StackVal::BinOp(Shared::new(p("a")), BinOper::And, Shared::new(k(255))),
+            CmpOp::Ne,
+            k(6),
+        );
+        for ok in [
+            cmp(k(0), CmpOp::Eq, k(1)),
+            cmp(sum(), CmpOp::LtU, p("b")),
+            cmp(
+                cmp(p("b"), CmpOp::LtS, k(0)),
+                CmpOp::Ne,
+                cmp(sum(), CmpOp::LtS, p("a")),
+            ),
+            tag,
+            cmp(StackVal::Unknown, CmpOp::LtS, k(0)),
+        ] {
+            assert!(is_a_test_the_output_repeats(&ok), "{ok:?}");
+        }
+        // The contract's own check, a division's, a sum against another
+        // value.
+        for own in [
+            cmp(p("b"), CmpOp::LtU, k(5)),
+            StackVal::Eqz(Shared::new(p("b"))),
+            cmp(sum(), CmpOp::LtU, k(100)),
+        ] {
+            assert!(!is_a_test_the_output_repeats(&own), "{own:?}");
+        }
+
+        // In the output: a carry test that picks a value is not answered
+        // for; one that only traps is the `+` itself.
+        let e = |n: &str| SorobanExpr::Param(n.to_string());
+        let add = || SorobanExpr::Add(Box::new(e("a")), Box::new(e("b")));
+        let carry = || SorobanExpr::Lt(Box::new(add()), Box::new(e("a")));
+        assert!(tests_a_carry(&carry()));
+        assert!(tests_a_carry(&SorobanExpr::Not(Box::new(carry()))));
+        assert!(!tests_a_carry(&SorobanExpr::Lt(
+            Box::new(add()),
+            Box::new(SorobanExpr::U64Literal(5))
+        )));
+        let ret = |v: SorobanExpr| SorobanStmt::Return(Some(v));
+        let checked = SorobanStmt::If {
+            condition: carry(),
+            then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+            else_body: Vec::new(),
+        };
+        let saturating = SorobanStmt::If {
+            condition: carry(),
+            then_body: vec![ret(SorobanExpr::I64Literal(-1))],
+            else_body: Vec::new(),
+        };
+        assert!(reads_its_returned_value(&[checked, ret(add())]));
+        assert!(!reads_its_returned_value(&[saturating, ret(add())]));
+        assert!(!reads_its_returned_value(&[ret(SorobanExpr::UnknownVal)]));
+        assert!(!reads_its_returned_value(&[SorobanStmt::Expr(
+            SorobanExpr::Panic
+        )]));
+        assert!(!reads_its_returned_value(&[]));
+    }
+
+    /// A `return` inside an `if` arm, at any depth, and not one on the
+    /// function's own line.
+    #[test]
+    fn a_return_inside_an_arm_is_found() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
+        let ret = || SB::Instruction(WI::Return);
+        let block = |body: Vec<SB>| SB::Block {
+            block_type: BlockType::Empty,
+            body,
+        };
+        let if_ = |then_body: Vec<SB>| SB::IfElse {
+            block_type: BlockType::Empty,
+            then_body,
+            else_body: Vec::new(),
+        };
+        assert!(!returns_from_an_arm(&[block(vec![ret()]), ret()], false));
+        assert!(returns_from_an_arm(&[if_(vec![ret()])], false));
+        assert!(returns_from_an_arm(
+            &[block(vec![if_(vec![block(vec![ret()])])])],
+            false
+        ));
+        assert!(!returns_from_an_arm(
+            &[if_(vec![SB::Instruction(WI::Nop)]), ret()],
+            false
+        ));
+        assert!(holds_a_trap(&[block(vec![if_(vec![SB::Instruction(
+            WI::Unreachable
+        )])])]));
+        assert!(!holds_a_trap(&[block(vec![ret()])]));
     }
 
     /// Only a test of a parameter's own type tag, or an `or` of such tests,

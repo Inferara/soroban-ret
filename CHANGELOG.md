@@ -39,18 +39,49 @@ now decompile to the same source as their 30.0.0 builds:
 - the values a value block's exits leave on the stack are one value when
   they name the same number (the whole value, and the small form of its low
   half). Left two deep, the next call read its neighbour's argument: the
-  storage key as the value to store.
+  storage key as the value to store;
+- the same guard with the encode the other way round (the small form
+  carried out by the `br`, the object built after the block) is read too.
 
 The shortcut for a host-call-free function no longer returns `a + b` for
 every two-parameter function it cannot read. `add(a, b)` was being guessed;
-it is now lifted (the bytecode computes `b + a`), and a returned sum of two
-parameters is written in the order they are declared. No mainnet contract
-depended on the guess.
+it is now lifted (the bytecode computes `b + a`, and a returned sum of two
+parameters is written in the order they are declared), through the two arms
+of an optimized encode as well. What the walk cannot answer for is a hole,
+never one of the parameters:
+
+- no value at the function's exit (an empty body used to be taken for a
+  function that hands back its first parameter);
+- a `return` inside an `if` arm, whose value is not the one the walk ends
+  with;
+- a check of the contract's own the walk passed over
+  (`if b < 5 { panic!() }`), or a division's;
+- a carry test that picks a value: `saturating_add` read
+  `if a + b < a { -1 } else { a + b }`, a `u64` of `-1` and a `+` that traps
+  where the original went on.
+
+No mainnet contract depended on the guess.
+
+Two cases stay visibly incomplete where a clean body would be wrong:
+
+- a value block's exits are not read as one value when the block holds a
+  trap that came out as no statement, or on no condition: the check in front
+  of it is lost, and the consumer reads a hole;
+- the joined type checks stay an unknown test when the body they guard ends
+  in a `return` the walk has no statement for. Folded away, the failures
+  placed after the `if` read as the end of every call.
+
+Two contracts built only with soroban-sdk 30.1.0 hold these shapes:
+`test_arith_shapes` (eleven small functions) and `test_encode_shapes` (three
+of them under the release profile of a `stellar contract init` project,
+which the optimizer lays out another way).
 
 Measured against soroban-sdk 30.1.0: corpus soundness 0 errors, 24 of 24
-contracts compile; equivalence 0 divergences, cases reaching a hole 20065 →
-18010 in 219 → 216 functions (the un-nested bodies are now compared, and
-match); restoration 86.6 → 86.7.
+contracts compile; equivalence 0 divergences; restoration 86.6 → 86.7. Cases
+reaching a hole on the contracts measured before: 20065 → 18010, in 219 →
+216 functions (the un-nested bodies are now compared, and match). The two
+new contracts add 2544 in ten functions, the arithmetic left as holes, so
+the ceilings are 20554 and 226.
 
 ### Fixed — code the passes cut at a stray trap leaves a hole (issue #80)
 

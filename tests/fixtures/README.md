@@ -62,7 +62,7 @@ run `soroban-ret --info <fixture>` to read it back.
 | `test_contracttrait_path_super.wasm` | rs-soroban-sdk | Trait referenced via `super::` path |
 | `test_workspace_contract.wasm` | rs-soroban-sdk | Multi-crate workspace contract |
 | `sdk30/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the five fixtures-src contracts rebuilt with soroban-sdk 30.0.0 (see below) |
-| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt` (see below) |
+| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and two arithmetic contracts built only that way (see below) |
 
 ## Rebuilds with newer SDKs (`sdk30/`)
 
@@ -110,6 +110,29 @@ unoptimized ones do not:
 each build to the same decompiled source as its 30.0.0 build. The
 compile-back, spec-consistency and equivalence gates sweep this directory
 with the other `sdk*/` ones.
+
+Two more contracts exist only here, for the shapes small arithmetic takes
+once optimized (`scripts/build-fixtures-sdk.sh 30.1.0 arith_shapes
+encode_shapes`):
+
+- `test_arith_shapes.wasm` (`tests/fixtures-src/arith_shapes`): adds on
+  `u64`, `i64` and `i128`, a division, an add behind a check, an add of a
+  widened `u32`, the two saturating operations, a guard before a stored
+  `u128`, four parameters' type checks in front of two calls and a sum, and
+  an `i128` checked and handed back. The decompiler reads the last three.
+  The two-parameter arithmetic it leaves as holes: it cannot answer for the
+  value in this build, and no longer guesses `a + b`
+  (`sdk30_1_arithmetic_is_read_or_left_a_hole`).
+- `test_encode_shapes.wasm` (`tests/fixtures-src/encode_shapes`): three of
+  those functions under the release profile of a `stellar contract init`
+  project (size-optimized, one codegen unit, LTO), which lays them out
+  another way. The sum is read through the two arms of its encode, the
+  stored `u128` keeps its guard, and the body behind the joined type checks
+  stays under an unknown test, because the walk has no statement for the
+  `return` it ends in (`sdk30_1_small_contract_layouts_keep_their_guards`).
+
+Both carry holes, so the compile-back gate skips them; the equivalence gate
+runs what they do read against the original.
 
 ## Reference sources for accuracy scoring
 

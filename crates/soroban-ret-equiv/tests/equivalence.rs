@@ -346,7 +346,14 @@ const EXECUTED_FN_FLOOR: usize = 616;
 /// #240), so the bodies that sat under `if todo!() { .. }` in aqua-amm,
 /// aqua-rewards, band, blend-backstop, blend-emitter and
 /// fxdao-liquidity-locking-pool are compared.
-const HOLE_CASE_CEILING: usize = 18010;
+///
+/// 20554, up from 18010, with the two arithmetic fixtures built by
+/// soroban-sdk 30.1.0 (issue #240, PR #280 review): 2544 cases in ten of
+/// their functions. Eight are small two-parameter functions the lift cannot
+/// answer for in an optimized build (an add behind a check, a division, a
+/// saturating add) and leaves a hole, where it used to guess `a + b`; two are
+/// `sum_authed`, which keeps a hole in front of its recovered body.
+const HOLE_CASE_CEILING: usize = 20554;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -433,7 +440,10 @@ const HOLE_CASE_CEILING: usize = 18010;
 /// 219 (see [`HOLE_CASE_CEILING`]).
 ///
 /// 216 (see [`HOLE_CASE_CEILING`]).
-const HOLE_FN_CEILING: usize = 216;
+///
+/// 226: ten functions of the two soroban-sdk 30.1.0 arithmetic fixtures (see
+/// [`HOLE_CASE_CEILING`]).
+const HOLE_FN_CEILING: usize = 226;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against

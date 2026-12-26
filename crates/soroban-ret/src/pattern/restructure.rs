@@ -2516,19 +2516,33 @@ fn else_the_rest_in(seq: &mut Vec<StructuredBlock>, loop_body: bool, same: u32) 
 
 /// `arm` is straight-line code `..; br_if k; ..; call f; br k + 1`: a value's
 /// small/object encode split, the small form built after the block `k` ends
-/// and the object `f` makes carried out of the value block around it. The
-/// arm always leaves. Kept this narrow because the rewrite moves the arm out
-/// of its `if`, and other arms of that outline (a call result's decode) are
-/// read off their original shape.
+/// and the object `f` makes carried out of the value block around it. Or
+/// the other way round, `..; br_if k; x; i64.const 8; i64.shl; i64.const t;
+/// i64.or; br k + 1`: the small form carried out, the object built after the
+/// block `k` ends. The arm always leaves. Kept this narrow because the
+/// rewrite moves the arm out of its `if`, and other arms of that outline (a
+/// call result's decode) are read off their original shape.
 fn is_two_exit_encode_arm(arm: &[StructuredBlock]) -> bool {
     use StructuredBlock as SB;
-    let [
-        init @ ..,
-        SB::Instruction(WasmInstr::Call(_)),
-        SB::Instruction(WasmInstr::Br(out)),
-    ] = arm
-    else {
-        return false;
+    let (init, out) = match arm {
+        [
+            init @ ..,
+            SB::Instruction(WasmInstr::Call(_)),
+            SB::Instruction(WasmInstr::Br(out)),
+        ] => (init, out),
+        [
+            init @ ..,
+            SB::Instruction(WasmInstr::LocalGet(_)),
+            SB::Instruction(WasmInstr::I64Const(8)),
+            SB::Instruction(WasmInstr::I64Shl),
+            SB::Instruction(WasmInstr::I64Const(0..=0x3f)),
+            SB::Instruction(WasmInstr::I64Or),
+            SB::Instruction(WasmInstr::Br(out)),
+        ] => {
+            cov_mark::hit!(two_exit_encode_arm_small_form_carried_out);
+            (init, out)
+        }
+        _ => return false,
     };
     let mut small = None;
     for b in init {
@@ -4790,6 +4804,59 @@ mod tests {
             assert!(!is_two_exit_encode_arm(&other), "{other:?}");
         }
         assert!(is_two_exit_encode_arm(&arm(1, 2)));
+    }
+
+    /// The same check with the encode the other way round (PR #280 review):
+    /// `block (result) { block { if ok { fits; br_if 1; small; br 2 } trap }
+    /// pieces }`. The small form leaves by the `br`, and the object is built
+    /// after the inner block.
+    #[test]
+    fn a_check_before_a_small_form_carried_out_becomes_a_guard() {
+        cov_mark::check!(two_exit_encode_arm_small_form_carried_out);
+        let arm = |small, out, shift, tag| {
+            vec![
+                ins(LocalGet(0)),
+                ins(BrIf(small)),
+                ins(LocalGet(3)),
+                ins(I64Const(shift)),
+                ins(I64Shl),
+                ins(I64Const(tag)),
+                ins(I64Or),
+                ins(Br(out)),
+            ]
+        };
+        let encode = |inner: Vec<StructuredBlock>| {
+            vec![StructuredBlock::Block {
+                block_type: BlockType::Value(crate::wasm::ir::WasmType::I64),
+                body: vec![
+                    block(inner),
+                    ins(LocalGet(0)),
+                    ins(LocalGet(3)),
+                    ins(Call(2)),
+                ],
+            }]
+        };
+        let mut body = encode(
+            [
+                vec![ins(LocalGet(2)), if_(arm(1, 2, 8, 10), vec![])],
+                trap(),
+            ]
+            .concat(),
+        );
+        assert_eq!(else_the_rest(&mut body), 1);
+        let want = encode(
+            [
+                vec![ins(LocalGet(2)), ins(I32Eqz), if_(trap(), vec![])],
+                arm(0, 1, 8, 10),
+            ]
+            .concat(),
+        );
+        assert_eq!(format!("{body:?}"), format!("{want:?}"));
+        // Not a small form: another shift, an object's tag, exits that are
+        // not one label apart.
+        for other in [arm(1, 2, 32, 10), arm(1, 2, 8, 0x45), arm(1, 3, 8, 10)] {
+            assert!(!is_two_exit_encode_arm(&other), "{other:?}");
+        }
     }
 
     /// A branch to a further label is the same exit when nothing runs

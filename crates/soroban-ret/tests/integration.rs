@@ -5754,6 +5754,125 @@ fn sdk30_1_builds_decompile_like_their_sdk30_builds() {
     );
 }
 
+/// The body of `name` in decompiled `src`, on one line.
+fn fn_body_squashed(src: &str, name: &str) -> String {
+    let flat = squashed(src);
+    let at = flat
+        .find(&format!("pub fn {name}("))
+        .unwrap_or_else(|| panic!("no `{name}` in:\n{src}"));
+    let rest = &flat[at..];
+    let open = rest.find('{').expect("a body");
+    match rest[open..].find(" pub fn ") {
+        Some(e) => rest[open..open + e].trim().to_string(),
+        // The last function: what follows it closes the `impl`.
+        None => rest[open..]
+            .trim()
+            .strip_suffix('}')
+            .expect("the impl's end")
+            .trim()
+            .to_string(),
+    }
+}
+
+/// Small arithmetic functions in optimized soroban-sdk 30.1.0 builds
+/// (issue #240, PR #280 review). A two-parameter function with no host call
+/// used to come out as `a + b` unread; with that guess gone, what the walk
+/// cannot answer for is a hole, never one of the parameters:
+///
+/// - no value at the function's exit (the empty body used to be taken for
+///   `a`, the first parameter);
+/// - a `return` inside an `if` arm, whose value is not the one the walk
+///   ends with (`add_checked` came out `b`);
+/// - a check of the contract's own the walk passed over (`b < 5`);
+/// - a carry test that picks a value (`saturating_add`, which read
+///   `if a + b < a { -1 } else { a + b }`: a `u64` of `-1`, and a `+` that
+///   traps where the original went on).
+///
+/// What is read is right: a guard before a stored `u128`, and an `i128`
+/// checked and handed back.
+#[test]
+fn sdk30_1_arithmetic_is_read_or_left_a_hole() {
+    cov_mark::check!(unread_two_param_arithmetic_is_a_hole);
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_arith_shapes.wasm"
+    ))
+    .unwrap();
+    for name in [
+        "add_u64",
+        "add_i64",
+        "add_i128",
+        "div_u64",
+        "add_checked",
+        "add_widened",
+        "sat_add",
+        "sat_sub",
+    ] {
+        assert_eq!(
+            fn_body_squashed(&src, name),
+            "{ todo!(\"unknown value\") }",
+            "{name} is a hole:\n{src}"
+        );
+    }
+    assert_eq!(
+        fn_body_squashed(&src, "store_larger"),
+        "{ if a <= b { panic_with_error!(&env, Error::NotLarger); } \
+         env.storage().instance().set(&symbol_short!(\"k\"), &a); }",
+        "{src}"
+    );
+    assert_eq!(
+        fn_body_squashed(&src, "positive"),
+        "{ a.require_auth(); if x > 0 { return x; } \
+         panic_with_error!(&env, Error::NotPositive) }",
+        "{src}"
+    );
+    // The guard is read, and the function does not end in a trap.
+    let sum = fn_body_squashed(&src, "sum_authed");
+    assert!(
+        sum.contains("if c > d { panic_with_error!(&env, Error::TooBig); }")
+            && sum.ends_with("let var_6 = d + c; var_6 }"),
+        "{src}"
+    );
+}
+
+/// Three of those functions under the release profile of a `stellar contract
+/// init` project, where the optimizer lays them out another way (PR #280
+/// review):
+///
+/// - `add_u64`: the sum's small and object forms are the two arms of one
+///   value `if`. They are one value, the sum, and it is read.
+/// - `store_larger`: the guard's passing arm leaves the value block with the
+///   small form, the object built after it. The guard is read, and the store
+///   is not shown without it.
+/// - `sum_authed`: the body behind the joined type checks ends in a `return`
+///   the walk has no statement for, its failures in shared blocks after the
+///   `if`. Folding the checks away would leave those blocks as the end of
+///   every call, so the test stays unknown and the output says so.
+#[test]
+fn sdk30_1_small_contract_layouts_keep_their_guards() {
+    cov_mark::check!(two_exit_encode_arm_small_form_carried_out);
+    cov_mark::check!(joined_tag_checks_with_a_lost_exit_stay_unknown);
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_encode_shapes.wasm"
+    ))
+    .unwrap();
+    assert_eq!(fn_body_squashed(&src, "add_u64"), "{ a + b }", "{src}");
+    assert_eq!(
+        fn_body_squashed(&src, "store_larger"),
+        "{ if a <= b { panic_with_error!(&env, Error::NotLarger); } \
+         env.storage().instance().set(&symbol_short!(\"k\"), &a); }",
+        "{src}"
+    );
+    let sum = fn_body_squashed(&src, "sum_authed");
+    assert!(
+        sum.starts_with("{ if todo!(\"unknown value\") { a.require_auth(); b.require_auth();"),
+        "the body stays under an unknown test:\n{src}"
+    );
+    assert!(
+        !sum.ends_with("panic_with_error!(&env, Error::TooBig) }"),
+        "the function does not end in the guard's failure:\n{src}"
+    );
+}
+
 /// SDK 30 names a contract's own error enum in the spec where SDK 26 wrote the
 /// built-in `Error`, so the SDK 30 build of `sub_u64` recovers the variant.
 #[test]
