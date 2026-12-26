@@ -563,7 +563,7 @@ fn generate_expr_base(expr: &SorobanExpr) -> TokenStream {
                 quote! { #data_expr.publish(&env) }
             } else {
                 let never_data = is_never_rooted(data.as_ref());
-                let data = generate_expr(data);
+                let data = typed_scalar(data).unwrap_or_else(|| generate_expr(data));
                 // Flatten: if topics is a single TupleConstruct, use its inner
                 // fields. A single one-symbol VecConstruct too: the host takes
                 // the topics as a vector, so that vector is the topic list (a
@@ -581,7 +581,10 @@ fn generate_expr_base(expr: &SorobanExpr) -> TokenStream {
                 } else {
                     topics.iter().collect()
                 };
-                let topic_exprs: Vec<_> = topic_list.iter().map(|t| generate_expr(t)).collect();
+                let topic_exprs: Vec<_> = topic_list
+                    .iter()
+                    .map(|t| typed_scalar(t).unwrap_or_else(|| generate_expr(t)))
+                    .collect();
                 // The host takes the topics as a `Vec`, so a lone symbol
                 // there is its one element (the lift folds a one-element
                 // topics vector to that element: aqua's `kill_claim`).
@@ -647,7 +650,7 @@ fn generate_expr_base(expr: &SorobanExpr) -> TokenStream {
                     if is_never_rooted(a) {
                         e
                     } else {
-                        let e = receiver(a);
+                        let e = typed_scalar(a).unwrap_or_else(|| receiver(a));
                         quote! { #e.into_val(&env) }
                     }
                 })
@@ -678,7 +681,7 @@ fn generate_expr_base(expr: &SorobanExpr) -> TokenStream {
                     if is_never_rooted(a) {
                         e
                     } else {
-                        let e = receiver(a);
+                        let e = typed_scalar(a).unwrap_or_else(|| receiver(a));
                         quote! { #e.into_val(&env) }
                     }
                 })
@@ -1405,6 +1408,38 @@ fn generate_val_elem(e: &SorobanExpr) -> TokenStream {
     }
     let inner = generate_suffixed_scalar(e);
     quote! { IntoVal::<_, Val>::into_val(&(#inner), &env) }
+}
+
+/// An integer constant where only the constant says what type the value has
+/// (a contract call's argument, an event's topic or data): with its type, so
+/// `5u64` is not converted as the `i32` a bare `5` is (issue #66). In
+/// parentheses, so a method called on it is called on a negative number too.
+///
+/// An `i32` is what a bare literal already is. An `I64Literal` stays bare as
+/// well: it is an `i64` constant, and also every plain number whose type the
+/// lift does not know (the half of an `i128` a wrapper takes), so it names no
+/// type to claim. Both are `None` unless negative.
+fn typed_scalar(e: &SorobanExpr) -> Option<TokenStream> {
+    use SorobanExpr as E;
+    let e = match e {
+        E::ValConvert { value, .. } => value.as_ref(),
+        e => e,
+    };
+    match e {
+        E::I32Literal(v) if *v < 0 => {
+            let l = generate_expr(e);
+            Some(quote! { (#l) })
+        }
+        E::I64Literal(v) if *v < 0 => {
+            let l = generate_expr(e);
+            Some(quote! { (#l) })
+        }
+        E::U32Literal(_) | E::U64Literal(_) | E::U128Literal(_) | E::I128Literal(_) => {
+            let l = generate_suffixed_scalar(e);
+            Some(quote! { (#l) })
+        }
+        _ => None,
+    }
 }
 
 fn generate_suffixed_scalar(e: &SorobanExpr) -> TokenStream {
