@@ -8367,3 +8367,59 @@ fn a_constant_integer_val_keeps_its_type() {
     cov_mark::check!(small_128_bit_constant_decoded);
     with_a_constant_val(small(5, 11));
 }
+
+/// The bounds of `prng_u64_in_inclusive_range` and the pieces of the `u128`
+/// and `i128` constructors are plain 64-bit numbers, not `Val`s. Read as a
+/// `Val`, a bound of `10` was the zero a small `u128` of those bits holds, so
+/// `gen_range(10..=100)` was `gen_range(0..=100)`, and a bound of `1` was
+/// `true` (PR #278 review).
+#[test]
+fn constant_plain_bounds_and_pieces_are_the_numbers() {
+    // Low bytes that are `Val` tags: bool, void, error, the 32-bit and small
+    // 64-bit and 128-bit integers.
+    for (lo, hi) in [(10, 100), (1, 1035), (0, 256), (3, 11), (4, 6), (2, 7)] {
+        let wat = format!(
+            r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\00\00\00\00\01\00\00\00\06")
+      (import "i" "_" (func $encode (param i64) (result i64)))
+      (import "p" "1" (func $range (param i64 i64) (result i64)))
+      (memory 1)
+      (func (export "f") (result i64)
+        i64.const {lo}
+        i64.const {hi}
+        call $range
+        call $encode))"#
+        );
+        let wasm = wat::parse_str(&wat).expect("wat assembles");
+        cov_mark::check!(plain_integer_argument_is_no_val);
+        let flat = squashed(&decompile(&wasm).expect("decompile"));
+        assert!(
+            flat.contains(&format!("env.prng().gen_range({lo}..={hi})")),
+            "{flat}"
+        );
+    }
+    // `f() -> u128` and `f() -> i128` from the constants `(hi, lo)`.
+    for (import, ty, hi, lo, whole) in [
+        ("3", "0a", 0i64, 10i64, 10i128),
+        ("3", "0a", 0, 1035, 1035),
+        ("3", "0a", 1, 0, 1 << 64),
+        ("3", "0a", 3, 4, (3 << 64) + 4),
+        ("6", "0b", 0, 11, 11),
+        ("6", "0b", -1, -5, -5),
+        ("6", "0b", 1, 256, (1 << 64) + 256),
+    ] {
+        let wat = format!(
+            r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\00\00\00\00\01\00\00\00\{ty}")
+      (import "i" "{import}" (func $pieces (param i64 i64) (result i64)))
+      (memory 1)
+      (func (export "f") (result i64)
+        i64.const {hi}
+        i64.const {lo}
+        call $pieces))"#
+        );
+        let wasm = wat::parse_str(&wat).expect("wat assembles");
+        let flat = squashed(&decompile(&wasm).expect("decompile"));
+        assert!(flat.contains(&format!("{{ {whole} }}")), "{flat}");
+    }
+}

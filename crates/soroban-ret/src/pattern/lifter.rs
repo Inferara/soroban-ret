@@ -8544,28 +8544,21 @@ impl<'a> LiftContext<'a> {
                     // not a `Val`: a constant there is that number, whatever
                     // tag its low byte would be (issue #66: `obj_from_u64(4)`
                     // was `0`, the `u32` a `Val` of 4 holds).
-                    let plain_number = match (host_fn.module == HostModule::Int)
-                        .then_some(host_fn.name.as_str())
-                    {
-                        Some(
-                            "obj_from_u64" | "timepoint_obj_from_u64" | "duration_obj_from_u64",
-                        ) => Some(false),
-                        Some("obj_from_i64") => Some(true),
-                        _ => None,
-                    };
+                    let plain = plain_integer_params(host_fn);
                     let args: Vec<SorobanExpr> = raw_args
                         .iter()
-                        .map(|sv| match (sv, plain_number) {
+                        .enumerate()
+                        .map(|(i, sv)| match (sv, plain.map(|signed| signed.get(i))) {
                             (StackVal::I64(n), Some(signed)) => {
                                 cov_mark::hit!(plain_integer_argument_is_no_val);
-                                if signed {
+                                if signed == Some(&true) {
                                     SorobanExpr::I64Literal(*n)
                                 } else {
                                     SorobanExpr::U64Literal(*n as u64)
                                 }
                             }
-                            // Every other argument of a host function
-                            // is a `Val`.
+                            // Every argument of any other host function is
+                            // a `Val`.
                             (StackVal::I64(n), None) => {
                                 small_wide_integer(*n).unwrap_or_else(|| {
                                     stack_val_to_expr(
@@ -46468,6 +46461,27 @@ fn try_decode_val(v: i64, registry: &TypeRegistry) -> SorobanExpr {
             // If it looks like a raw small value with no special tag, return as-is
             SorobanExpr::I64Literal(v)
         }
+    }
+}
+
+/// The host functions that take plain 64-bit numbers, not `Val`s, and whether
+/// each of those parameters is signed: every one the host interface declares
+/// with a `u64` or `i64` parameter (`env.json` of `soroban-env-common`). All
+/// their parameters are plain, and every parameter of any other host function
+/// is a `Val`, or one of the small enums `StorageType` and
+/// `ContractTtlExtension`.
+fn plain_integer_params(host_fn: &crate::wasm::imports::HostFunction) -> Option<&'static [bool]> {
+    match (&host_fn.module, host_fn.name.as_str()) {
+        (HostModule::Int, "obj_from_u64" | "timepoint_obj_from_u64" | "duration_obj_from_u64") => {
+            Some(&[false])
+        }
+        (HostModule::Int, "obj_from_i64") => Some(&[true]),
+        (HostModule::Int, "obj_from_u128_pieces") => Some(&[false, false]),
+        (HostModule::Int, "obj_from_i128_pieces") => Some(&[true, false]),
+        (HostModule::Int, "obj_from_u256_pieces") => Some(&[false, false, false, false]),
+        (HostModule::Int, "obj_from_i256_pieces") => Some(&[true, false, false, false]),
+        (HostModule::Prng, "prng_u64_in_inclusive_range") => Some(&[false, false]),
+        _ => None,
     }
 }
 
