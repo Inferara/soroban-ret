@@ -10,7 +10,7 @@
       "fn_clean": 41,
       "fn_partial": 33,
       "fn_logic_lost": 1,
-      "artifacts_total": 468,
+      "artifacts_total": 470,
       "wasm_size": 44514,
       "error": null
     },
@@ -29,12 +29,12 @@
     {
       "file": "arb-bot-contract-CCBVCCNP.wasm",
       "entity": "ARB Bot Contract",
-      "restoration_pct": 95.7,
+      "restoration_pct": 95.8,
       "spec_functions": 5,
       "fn_clean": 4,
       "fn_partial": 1,
       "fn_logic_lost": 0,
-      "artifacts_total": 22,
+      "artifacts_total": 21,
       "wasm_size": 7083,
       "error": null
     },
@@ -118,7 +118,7 @@
       "fn_clean": 9,
       "fn_partial": 21,
       "fn_logic_lost": 0,
-      "artifacts_total": 451,
+      "artifacts_total": 449,
       "wasm_size": 29046,
       "error": null
     },
@@ -245,12 +245,12 @@
     {
       "file": "soroswap-CAG5LRYQ.wasm",
       "entity": "Soroswap",
-      "restoration_pct": 51.9,
+      "restoration_pct": 51.4,
       "spec_functions": 20,
       "fn_clean": 0,
       "fn_partial": 10,
       "fn_logic_lost": 10,
-      "artifacts_total": 233,
+      "artifacts_total": 239,
       "wasm_size": 34253,
       "error": null
     },

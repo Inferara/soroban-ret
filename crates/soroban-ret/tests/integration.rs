@@ -6381,6 +6381,52 @@ fn sdk30_1_length_a_compare_read_is_not_written_into_a_lost_test() {
     );
 }
 
+/// `if a.len() != b.len() { panic!() }` at `opt-level = 3`: the two raw
+/// lengths are tested as `(a ^ b) < 2^32`. The `xor` was not read, and the
+/// second length was written into its place: `if b.len() >= 1 { panic!();
+/// }`. It reads as the contract's test.
+#[test]
+fn sdk30_1_two_lengths_compared_through_xor_read_as_unequal() {
+    cov_mark::check!(two_lengths_compared_through_xor);
+    let rust = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_two_lens.wasm"
+    ))
+    .unwrap();
+    assert_eq!(
+        fn_body_squashed(&rust, "store_matched"),
+        "{ if a.len() != b.len() { panic!(); } \
+         env.storage().persistent().set(&symbol_short!(\"k\"), &name); }",
+        "{rust}"
+    );
+}
+
+/// `for i in 0..path.len() - 1 { path.get(i); path.get(i + 1); .. }`: the
+/// bounds checks compare the counter with the length. The loop's body is
+/// read once, with the counter at its start, so they printed as `if
+/// path.len() <= 0` and `if path.len() <= 1`, the first pass's tests on
+/// every pass. They are holes; the test before the loop, of the count of
+/// pairs, is read.
+#[test]
+fn sdk30_1_length_test_against_a_loop_counter_is_not_its_first_pass() {
+    cov_mark::check!(length_compared_with_a_stale_loop_local_is_unknown);
+    let rust = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_len_walk.wasm"
+    ))
+    .unwrap();
+    let body = fn_body_squashed(&rust, "store_distinct");
+    assert!(
+        !body.contains("path.len() <= 0") && !body.contains("path.len() <= 1"),
+        "a bounds check is not the first pass's:\n{rust}"
+    );
+    assert!(
+        body.starts_with(
+            "{ if path.len() >= 2 { if path.len() == 0 { panic!(); } \
+             if path.len() - 1 != 0 { loop { if todo!(\"unknown value\") { panic!(); }"
+        ),
+        "{rust}"
+    );
+}
+
 /// `get(..).unwrap_or(4)`, in a build not passed through `wasm-opt`: the
 /// default is set, then a block the read is in is skipped when the key is
 /// missing. The stored value was the default on both paths, `&4u32`. It is
@@ -6598,8 +6644,10 @@ fn sdk30_vec_first_returned_as_option_is_recovered() {
 /// out of a type-check `if`. The host's `Bool` is `1` exactly when the key
 /// is present, so the guard keeps that test rather than a hole, and it stays
 /// a refusal, not `get(ADMIN).unwrap()` (issue #80). `yeet` reads its call
-/// tuples' fields as fields, and the loop length the lift wrote a `Val`
-/// field into is a hole (issue #73).
+/// tuples' fields as fields (issue #73). Its loop's counter starts at the
+/// calls' length and is later given a `Val` field: it was a variable
+/// declared with the length and assigned a hole, read nowhere, and is not
+/// declared now that such a local reads as unknown in the loop (issue #66).
 #[test]
 fn arb_bot_init_refuses_a_second_call() {
     cov_mark::check!(trap_branch_has_test_kept);
@@ -6615,8 +6663,8 @@ fn arb_bot_init_refuses_a_second_call() {
         "init refuses a second call:\n{src}"
     );
     assert!(
-        flat.contains(".0 .2;") && flat.contains("len = todo!(\"unknown value\");"),
-        "yeet reads tuple fields, and holes the conflated length:\n{src}"
+        flat.contains(".0 .2;") && !flat.contains("= calls.len();"),
+        "yeet reads tuple fields, and declares nothing with the conflated length:\n{src}"
     );
 }
 

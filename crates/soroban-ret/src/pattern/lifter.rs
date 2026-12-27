@@ -8433,6 +8433,10 @@ impl<'a> LiftContext<'a> {
     /// which read `if b.len() >= 1`: the `xor` was unknown, and the last
     /// length statement was guessed into its place). Lifts the compare
     /// and returns `true`.
+    ///
+    /// A parameter's length taken through its shift is the same value
+    /// here ([`strip_val_encode`]). Two such numbers' `xor` is below
+    /// `2^32` always, a test a compiler folds away and does not emit.
     fn two_lengths_compared_through_xor(&mut self, instr: &crate::wasm::ir::WasmInstr) -> bool {
         use crate::ir::optimizer::discarded_pure_len;
         use crate::wasm::ir::WasmInstr as W;

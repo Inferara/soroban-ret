@@ -404,7 +404,13 @@ const EXECUTED_FN_FLOOR: usize = 616;
 /// reach. aqua-amm's `swap_chained` declared a variable that holds an
 /// address with `swaps_chain.len()`; declared with a hole, the 108 of its
 /// cases that matched reach it at the function's start.
-const HOLE_CASE_CEILING: usize = 22534;
+///
+/// 22526 with `len_walk` and `two_lens` (issue #66), and with a
+/// parameter's length read through its shift. `len_walk`'s one function
+/// reaches a hole in its loop in 24 of its 72 cases; `two_lens` has none.
+/// comet's `init` reads its two tests of one list's length against
+/// another's, and 32 cases that stopped at them match.
+const HOLE_CASE_CEILING: usize = 22526;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -516,7 +522,9 @@ const HOLE_CASE_CEILING: usize = 22534;
 /// 237: `copy_below_two` in `skip_default`.
 ///
 /// 238: `store_past_one` in `joined_len`.
-const HOLE_FN_CEILING: usize = 238;
+///
+/// 239: `store_distinct` in `len_walk`.
+const HOLE_FN_CEILING: usize = 239;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against
