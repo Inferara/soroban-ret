@@ -160,6 +160,62 @@ contracts add 3936 in twenty functions, the arithmetic and the stored
 amounts left as holes, so the ceilings are 21946 and 236;
 `test_bounded_store` has no hole and matches in all of its 192 cases.
 
+### Fixed — a check under an `if` is kept in a build not passed through `wasm-opt` (issue #66)
+
+`stellar contract build --optimize=false` at the default `opt-level =
+"z"` compiles
+
+```rust
+if n > 1 {
+    if items.len() != 3 { panic!() }
+}
+```
+
+to a block whose first branch skips the check:
+
+```text
+block  n < 2  br_if 0  items.len() != 3  br_if <trap>  end
+```
+
+The walk passed over both branches, so the output was the store alone,
+with nothing marking the loss, and accepted calls the contract refuses.
+This is on `main`, whatever the `if` tests.
+
+Such a block is rewritten to `block  if n >= 2 { .. br_if <trap> }  end`
+before it is read (`nest_checks_behind_a_skip`). It is taken only when:
+
+- the code before the skip is straight-line and leaves the condition and
+  nothing else on the stack, so the rest starts from an empty one as an
+  `if` arm does;
+- the rest is straight-line code whose every branch is a `br_if` to a
+  label that lands on a trap, and it ends in one.
+
+The check is then written in the arm where the `if`'s own test is read
+exactly, by the three entries below: a `u32` or `i32` parameter, a `bool`
+parameter, the length of a `Vec` parameter.
+
+Measured on 2176 one-function contracts built with soroban-sdk 30.1.0: 24
+change, each the unoptimized build of its contract at the default level.
+Before, the equivalence gate found 22 of them behaving differently from
+the original; the other 2 lost the same check where the gate has no case
+(they test `n == 3` and `n == -2`). Now every case of each of the 24
+matches. Mainnet output is unchanged.
+
+One earlier fixture changes, to an equal and shorter form:
+`test_liquidity_pool`'s two signed-divide overflow guards were `if x !=
+MIN { } else { if y == -1 { panic!(); } }` and are `if x == MIN { if y ==
+-1 { panic!(); } }`. All 299 of its gate cases match, as before.
+
+Two contracts hold it, both built at the default level and not optimized:
+`test_skip_u32` (`n > 1` over a length check, 384 of 384 cases) and
+`test_skip_flag` (`items.len() > 1` over a `bool` check, 144 of 144).
+Each decompiles with no hole. The hole ceilings are unchanged.
+
+Not fixed here: the same contracts at `opt-level = 3` without link-time
+optimization and not optimized. There the list's length is read through
+a function of the contract's own, not the host's, and the check is still
+lost (as on `main`).
+
 ### Fixed — a check under an `if` on a list's length stays under it (issue #66)
 
 ```rust
@@ -231,10 +287,12 @@ Not fixed here, both as on `main`:
 - a build not passed through `wasm-opt` (`stellar contract build
   --optimize=false`): the `if` is a block with a branch to its own end,
   and the check under it is lost, on a `u32` parameter as on a length.
-  16 of the builds made for this entry;
+  16 of the builds made for this entry; the 8 at the default level are
+  read by the entry above;
 - a check under a test joined from two (`if items.len() > 1 { if
   !enabled { panic!() } }` is compiled to one test of both): lost in 6 of
-  10 builds, and in the other 4 printed as `if items.len() == 0 {
+  10 builds (one of them read by the entry above, where it is two
+  tests), and in the other 4 printed as `if items.len() == 0 {
   panic!(); }`, a wrong test. That comes from an older pass that puts a
   discarded length in the place of a lone unknown value; ten mainnet
   contracts read through it today.
