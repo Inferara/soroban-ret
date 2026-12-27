@@ -62,7 +62,7 @@ run `soroban-ret --info <fixture>` to read it back.
 | `test_contracttrait_path_super.wasm` | rs-soroban-sdk | Trait referenced via `super::` path |
 | `test_workspace_contract.wasm` | rs-soroban-sdk | Multi-crate workspace contract |
 | `sdk30/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the five fixtures-src contracts rebuilt with soroban-sdk 30.0.0 (see below) |
-| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and twenty-three small contracts built only that way (see below) |
+| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and twenty-six small contracts built only that way (see below) |
 
 ## Rebuilds with newer SDKs (`sdk30/`)
 
@@ -288,16 +288,35 @@ scripts/build-fixtures-sdk.sh 30.1.0 i32_pick`):
   is `&if i == 1 { 2u32 } else { 3u32 }`, the numbers with their type
   (`sdk30_1_value_chosen_by_an_i32_equality_is_read_in_an_inlined_helper`).
 
+Three more for an `if` on a list's length
+(`scripts/build-fixtures-sdk.sh 30.1.0 arm_len len_above len_at`):
+
+- `test_arm_len.wasm` (`tests/fixtures-src/arm_len`), built with the
+  profile `stellar contract init` writes: `test_arm_u32` with
+  `other.len() > 1` on a second list for its `if`. The compare of the
+  length as the host returned it was not among the tests read exactly,
+  so the check stayed lost
+  (`sdk30_1_check_in_the_arm_of_an_if_on_a_length_is_written_there`).
+- `test_len_above.wasm` (`tests/fixtures-src/len_above`) and
+  `test_len_at.wasm` (`tests/fixtures-src/len_at`), built with
+  `opt-level = 3` and no link-time optimization: `other.len() > 1` and
+  `other.len() == 3`. The `if` is a branch out of two blocks around the
+  check, and the check was printed on every call. The region is rewritten
+  to nested `if`s
+  (`sdk30_1_check_under_an_if_on_a_length_stays_under_it`).
+
 The constants are ones the equivalence gate calls with (it calls a `u32`
 with 0, 1, 2, the maximum and one random value, an `i32` with the minimum,
--1, 0, 1, the maximum and one random value), so its cases take both sides
-of each `if`.
+-1, 0, 1, the maximum and one random value, a list with none, one and
+three items), so its cases take both sides of each `if`. The inner check
+of the three length fixtures is on three items, so its cases pass it
+and fail it.
 
-Twelve of the twenty-three carry holes, so the compile-back gate skips them
+Twelve of the twenty-six carry holes, so the compile-back gate skips them
 (not `test_bounded_store`, `test_flag_store`, `test_checked_flag`,
 `test_checked_len`, `test_u32_above`, `test_u32_at`, `test_u32_error`,
-`test_arm_u32`, `test_arm_i32`, `test_i32_at` or `test_i32_pick`); the
-equivalence gate
+`test_arm_u32`, `test_arm_i32`, `test_i32_at`, `test_i32_pick`,
+`test_arm_len`, `test_len_above` or `test_len_at`); the equivalence gate
 runs what they do read against the original.
 
 ## Reference sources for accuracy scoring

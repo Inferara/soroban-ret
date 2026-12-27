@@ -160,6 +160,69 @@ contracts add 3936 in twenty functions, the arithmetic and the stored
 amounts left as holes, so the ceilings are 21946 and 236;
 `test_bounded_store` has no hole and matches in all of its 192 cases.
 
+### Fixed — a check under an `if` on a list's length stays under it (issue #66)
+
+```rust
+if other.len() > 1 {
+    if items.len() != 3 { panic!() }
+}
+```
+
+on two `Vec` parameters lost the check at the default `opt-level = "z"`
+(the store alone, nothing marking the loss) and, at `opt-level = 3`
+without link-time optimization, printed it on every call: one other item
+with two items succeeds in the contract and panicked in the output. Both
+are on `main`.
+
+The `if` is a compare of the length as the host returned it, a `U32Val`,
+with a constant: `len >=u 2 << 32` here, `len <=u (2 << 32) | 0xFFFF_FFFF`
+for `other.len() < 3`. The two entries below read such a compare exactly
+only for a `u32` parameter, so a check in the arm of this `if` stayed
+lost, and a branch on it did not admit its region to the rewrite.
+
+- The result of `vec_len`, compared with a constant right as it came
+  back, is known to be the raw `Val` (the two instructions before the
+  compare say so, as for a parameter's local) in the four directions its
+  high half decides: `<u` and `>=u` against `N << 32`, `>u` and `<=u`
+  against `(N << 32) | 0xFFFF_FFFF`. A `u32` parameter's local is taken
+  in the second pair too.
+- That second pair decodes to `> N` and `<= N` for any `N`. It was read
+  only for `N` up to 1000, by a rule that takes the constant's shape for
+  a threshold.
+- A region that branches on the length of a `Vec` parameter, by order or
+  for equality, is rewritten to nested `if`s, in a function made only of
+  tests read exactly (the same list as for a `u32` parameter, with these
+  compares added).
+
+A length counts as an exact test only when it is a parameter's, as in
+the entry below.
+
+Measured on 2176 one-function contracts built with soroban-sdk 30.1.0: 56
+change, all of them contracts with an `if` on a second list's length.
+Before, the equivalence gate found every one of the 56 behaving
+differently from the original, in 48 to 288 of its 384 cases. Now every
+case of each matches. Mainnet output is unchanged, and so is every
+earlier fixture.
+
+Three contracts hold it: `test_arm_len` (`other.len() > 1`) at the
+default level, `test_len_above` (the same) and `test_len_at`
+(`other.len() == 3`) at `opt-level = 3` with no link-time optimization.
+Each decompiles with no hole and matches the original in all 384 of its
+cases. The hole ceilings are unchanged.
+
+Not fixed here, both as on `main`:
+
+- a build not passed through `wasm-opt` (`stellar contract build
+  --optimize=false`): the `if` is a block with a branch to its own end,
+  and the check under it is lost, on a `u32` parameter as on a length.
+  16 of the builds made for this entry;
+- a check under a test joined from two (`if items.len() > 1 { if
+  !enabled { panic!() } }` is compiled to one test of both): lost in 6 of
+  10 builds, and in the other 4 printed as `if items.len() == 0 {
+  panic!(); }`, a wrong test. That comes from an older pass that puts a
+  discarded length in the place of a lone unknown value; ten mainnet
+  contracts read through it today.
+
 ### Fixed — a check in the arm of an `if` on a parameter is written there (issue #66)
 
 At the default `opt-level = "z"`, `if n > 3 { if items.len() != 5 {
