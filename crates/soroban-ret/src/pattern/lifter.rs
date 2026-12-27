@@ -40541,6 +40541,15 @@ fn strip_val_encode(val: StackVal) -> StackVal {
             cov_mark::hit!(strip_val_encode_u32_host_result);
             val
         }
+        // A collection's length is a `U32Val` as well. Only a declared
+        // parameter's: what a local holds is less surely a collection.
+        StackVal::HostCallResult(ref inner)
+            if matches!(**inner, SorobanExpr::MethodCall { ref object, ref method, ref args }
+                if method == "len" && args.is_empty() && matches!(**object, SorobanExpr::Param(_))) =>
+        {
+            cov_mark::hit!(strip_val_encode_len_result);
+            val
+        }
         _ => StackVal::Unknown,
     }
 }
