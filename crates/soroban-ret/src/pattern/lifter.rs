@@ -12387,6 +12387,17 @@ impl<'a> LiftContext<'a> {
     /// local that the function never writes. Only the directions
     /// [`decode_val_order_compare`] decodes are reported, and only in the
     /// function's own body.
+    ///
+    /// Two more, both with the value on the left of a constant (issue #66):
+    ///
+    /// - `v >u K` and `v <=u K` with the low half of `K` all ones. The high
+    ///   half decides those too: they are `v >> 32 > N` and `<= N` for
+    ///   `K = (N << 32) | 0xFFFF_FFFF`, whatever the tag;
+    /// - the result of the host's `vec_len`, in the call right before the
+    ///   constant: a length as the host returned it, a `U32Val`, in any of
+    ///   the four directions the high half decides. A length's value says
+    ///   as little as a parameter's whether it is still the raw `Val`
+    ///   (`len >> 32` decodes back to the same call).
     fn raw_param_operand(
         &self,
         blocks: &[super::structurize::StructuredBlock],
@@ -12395,17 +12406,38 @@ impl<'a> LiftContext<'a> {
     ) -> Option<RawSide> {
         use super::structurize::StructuredBlock::Instruction as I;
         use crate::wasm::ir::WasmInstr as WI;
-        if self.inline_depth != 0 || i < 2 || self.raw_u32_param_locals.is_empty() {
+        if self.inline_depth != 0 || i < 2 {
             return None;
         }
         let (I(x), I(y)) = (&blocks[i - 2], &blocks[i - 1]) else {
             return None;
         };
-        let (side, local) = match (instr, x, y) {
-            (WI::I64GeU | WI::I64LtU, WI::LocalGet(l), WI::I64Const(_)) => (RawSide::Left, *l),
-            (WI::I64LeU | WI::I64GtU, WI::I64Const(_), WI::LocalGet(l)) => (RawSide::Right, *l),
-            _ => return None,
+        let high_only = |k: i64| k as u64 & 0xFFFF_FFFF == 0;
+        let low_ones = |k: i64| k as u64 & 0xFFFF_FFFF == 0xFFFF_FFFF;
+        // The compare is decided by the high half of the value on the left.
+        let by_the_high_half = match (instr, y) {
+            (WI::I64GeU | WI::I64LtU, WI::I64Const(k)) => high_only(*k),
+            (WI::I64GtU | WI::I64LeU, WI::I64Const(k)) => low_ones(*k),
+            _ => false,
         };
+        let (side, local) =
+            match (instr, x, y) {
+                (WI::I64GeU | WI::I64LtU, WI::LocalGet(l), WI::I64Const(_)) => (RawSide::Left, *l),
+                (WI::I64LeU | WI::I64GtU, WI::I64Const(_), WI::LocalGet(l)) => (RawSide::Right, *l),
+                (WI::I64GtU | WI::I64LeU, WI::LocalGet(l), WI::I64Const(_)) if by_the_high_half => {
+                    (RawSide::Left, *l)
+                }
+                // The host's answer to `vec_len`, compared as it came back.
+                (_, WI::Call(f), WI::I64Const(_))
+                    if by_the_high_half
+                        && self.wasm_module.imports.get_by_index(*f).is_some_and(|hf| {
+                            hf.module == HostModule::Vec && hf.name == "vec_len"
+                        }) =>
+                {
+                    return Some(RawSide::Left);
+                }
+                _ => return None,
+            };
         self.raw_u32_param_locals.contains(&local).then_some(side)
     }
 
@@ -12506,13 +12538,16 @@ impl<'a> LiftContext<'a> {
     fn pop_order_operands(&mut self) -> (StackVal, StackVal) {
         let b = self.stack.pop().unwrap_or(StackVal::Unknown);
         let a = self.stack.pop().unwrap_or(StackVal::Unknown);
-        let mark = |v: StackVal| match v {
-            StackVal::Param(_) => StackVal::BinOp(
-                Shared::new(v),
-                BinOper::And,
-                Shared::new(StackVal::I64(LEN_VAL_MASK as i64)),
-            ),
-            other => other,
+        let mark = |v: StackVal| {
+            if matches!(v, StackVal::Param(_)) || is_len_call(&v) {
+                StackVal::BinOp(
+                    Shared::new(v),
+                    BinOper::And,
+                    Shared::new(StackVal::I64(LEN_VAL_MASK as i64)),
+                )
+            } else {
+                v
+            }
         };
         match self.raw_param_compare.take() {
             Some(RawSide::Left) => (mark(a), b),
@@ -20254,6 +20289,9 @@ fn lift_function_body_once(
                         i32_locals: &unwritten_param_locals(func, params, num_wasm_params, |t| {
                             matches!(t, ScSpecTypeDef::I32)
                         }),
+                        vec_locals: &unwritten_param_locals(func, params, num_wasm_params, |t| {
+                            matches!(t, ScSpecTypeDef::Vec(_))
+                        }),
                         len_call: &|f| {
                             wasm_module.imports.get_by_index(f).is_some_and(|hf| {
                                 hf.module == HostModule::Vec && hf.name == "vec_len"
@@ -23600,6 +23638,12 @@ fn decoded_i128_param_locals(
 /// `v >> 32 == N` the tag bits decide them. A signed compare is not decoded
 /// either: a payload at or above `2^31` makes the raw `Val` negative.
 ///
+/// The other two directions are decided by the high half against a constant
+/// whose low half is all ones, `T = (N << 32) | 0xFFFF_FFFF` (issue #66):
+/// `v >u T` and `v <=u T` are `v >> 32 > N` / `<= N` (also `T <u v` and
+/// `T >=u v`). `if other.len() < 3` is compiled to `len <=u (2 << 32) |
+/// 0xFFFF_FFFF`.
+///
 /// The operand must carry the payload mask ([`is_masked_u32_operand`] under
 /// `& LEN_VAL_MASK`): the `I64And` arm marks a real mask, and
 /// [`LiftContext::pop_order_operands`] marks a `u32` parameter read straight
@@ -23625,11 +23669,21 @@ fn decode_val_order_compare(
         let k = to_u64(k)?;
         (k & 0xFFFF_FFFF == 0).then_some(StackVal::I64((k >> 32) as i64))
     }
+    // `(N << 32) | 0xFFFF_FFFF`: nothing with a high half of `N` is above it.
+    fn top(k: &StackVal) -> Option<StackVal> {
+        let k = to_u64(k)?;
+        (k & 0xFFFF_FFFF == 0xFFFF_FFFF).then_some(StackVal::I64((k >> 32) as i64))
+    }
+    let pair = |x: Option<StackVal>, y: Option<StackVal>| Some((x?, y?));
     match op {
-        // `v >= K`, `v < K`.
-        CmpOp::GeU | CmpOp::LtU => Some((payload(a, params)?, high(b)?)),
-        // `K <= v`, `K > v`.
-        CmpOp::LeU | CmpOp::GtU => Some((high(a)?, payload(b, params)?)),
+        // `v >= K`, `v < K`; `T >= v`, `T < v`.
+        CmpOp::GeU | CmpOp::LtU => {
+            pair(payload(a, params), high(b)).or_else(|| pair(top(a), payload(b, params)))
+        }
+        // `K <= v`, `K > v`; `v <= T`, `v > T`.
+        CmpOp::LeU | CmpOp::GtU => {
+            pair(high(a), payload(b, params)).or_else(|| pair(payload(a, params), top(b)))
+        }
         _ => None,
     }
 }
@@ -52274,6 +52328,113 @@ mod tests {
         );
     }
 
+    /// The host's answer to `vec_len`, compared with a constant right as
+    /// it came back, is marked as a raw `Val` in the four directions its
+    /// high half decides, and in no other (issue #66).
+    #[test]
+    fn a_length_compared_as_the_host_returned_it_is_marked() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::WasmInstr as WI;
+        let m = WasmModule::parse(include_bytes!(
+            "../../../../tests/fixtures/sdk30_1/test_u32_error.wasm"
+        ))
+        .expect("module parses");
+        let imported = |name: &str| {
+            (0..m.imports.len() as u32)
+                .find(|&f| m.imports.get_by_index(f).is_some_and(|hf| hf.name == name))
+                .unwrap_or_else(|| panic!("{name} is imported"))
+        };
+        let (len, put) = (imported("vec_len"), imported("put_contract_data"));
+        let reg = empty_registry();
+        let rt = None;
+        let params = [FnParam {
+            name: "items".to_string(),
+            type_def: ScSpecTypeDef::Vec(Box::new(stellar_xdr::ScSpecTypeVec {
+                element_type: Box::new(ScSpecTypeDef::U32),
+            })),
+        }];
+        let locals = vec![StackVal::Param("items".to_string())];
+        let mut ctx = LiftContext::new(&m, &reg, &params, &rt, locals, 1);
+        let seq = |call: u32, k: i64, op: WI| {
+            vec![
+                SB::Instruction(WI::LocalGet(0)),
+                SB::Instruction(WI::Call(call)),
+                SB::Instruction(WI::I64Const(k)),
+                SB::Instruction(op),
+            ]
+        };
+        let (low, top) = (2_i64 << 32, (2_i64 << 32) | 0xFFFF_FFFF);
+        for (k, op, decided) in [
+            (low, WI::I64LtU, true),
+            (low, WI::I64GeU, true),
+            (top, WI::I64GtU, true),
+            (top, WI::I64LeU, true),
+            // At the same length the tag decides these.
+            (low, WI::I64GtU, false),
+            (low, WI::I64LeU, false),
+            (top, WI::I64LtU, false),
+            (top, WI::I64GeU, false),
+            (low | 4, WI::I64LtU, false),
+            // A signed compare.
+            (low, WI::I64LtS, false),
+        ] {
+            assert_eq!(
+                ctx.raw_param_operand(&seq(len, k, op.clone()), 3, &op),
+                decided.then_some(RawSide::Left),
+                "{k:#x} {op:?}"
+            );
+        }
+        // Another host function's result.
+        assert_eq!(
+            ctx.raw_param_operand(&seq(put, low, WI::I64LtU), 3, &WI::I64LtU),
+            None
+        );
+        // Not in an inlined helper.
+        ctx.inline_depth = 1;
+        assert_eq!(
+            ctx.raw_param_operand(&seq(len, low, WI::I64LtU), 3, &WI::I64LtU),
+            None
+        );
+        ctx.inline_depth = 0;
+
+        // The mark is the payload mask, and the compare then reads in the
+        // `u32` domain, as an exact test when the list is a parameter.
+        let call = |object: SorobanExpr| {
+            StackVal::HostCallResult(Shared::new(SorobanExpr::MethodCall {
+                object: Box::new(object),
+                method: "len".to_string(),
+                args: Vec::new(),
+            }))
+        };
+        let items = || SorobanExpr::Param("items".to_string());
+        ctx.stack = vec![call(items()), StackVal::I64(top)];
+        ctx.raw_param_compare = Some(RawSide::Left);
+        let (a, b) = ctx.pop_order_operands();
+        let test = StackVal::Compare(Shared::new(a), CmpOp::GtU, Shared::new(b));
+        assert_eq!(
+            stack_val_to_expr(&test, &params, &reg, None),
+            SorobanExpr::Gt(
+                Box::new(SorobanExpr::MethodCall {
+                    object: Box::new(items()),
+                    method: "len".to_string(),
+                    args: Vec::new(),
+                }),
+                Box::new(SorobanExpr::I64Literal(2))
+            )
+        );
+        assert!(is_an_exact_test(&test, &params));
+        // The length of anything else reads as a number too, but is not a
+        // test that reads the same wherever it is printed.
+        ctx.stack = vec![
+            call(SorobanExpr::NamedLocal("q".to_string())),
+            StackVal::I64(top),
+        ];
+        ctx.raw_param_compare = Some(RawSide::Left);
+        let (a, b) = ctx.pop_order_operands();
+        let test = StackVal::Compare(Shared::new(a), CmpOp::GtU, Shared::new(b));
+        assert!(!is_an_exact_test(&test, &params));
+    }
+
     /// The test an `if` stands on is read exactly in the listed forms
     /// only: a check in its arm is written there for those.
     #[test]
@@ -59724,7 +59885,7 @@ mod tests {
     /// constant with low bits set stay raw.
     #[test]
     fn unsigned_order_compare_of_raw_u32_val_decodes_to_the_payload() {
-        cov_mark::check_count!(val_order_compare_decoded, 5);
+        cov_mark::check_count!(val_order_compare_decoded, 9);
         let params = vec![
             FnParam {
                 name: "new_fraction".to_string(),
@@ -59782,6 +59943,40 @@ mod tests {
             ),
             SorobanExpr::Ge(fraction(), lit(u32::MAX as i64))
         );
+
+        // The other two directions, against a constant whose low half is
+        // all ones (issue #66): the high half decides those.
+        let t = || StackVal::I64((10000 << 32) | 0xFFFF_FFFF);
+        assert_eq!(
+            render(masked("new_fraction"), CmpOp::GtU, t()),
+            SorobanExpr::Gt(fraction(), lit(10000))
+        );
+        assert_eq!(
+            render(masked("new_fraction"), CmpOp::LeU, t()),
+            SorobanExpr::Le(fraction(), lit(10000))
+        );
+        assert_eq!(
+            render(t(), CmpOp::LtU, masked("new_fraction")),
+            SorobanExpr::Lt(lit(10000), fraction())
+        );
+        assert_eq!(
+            render(t(), CmpOp::GeU, masked("new_fraction")),
+            SorobanExpr::Ge(lit(10000), fraction())
+        );
+        // At the same payload the tag decides the other pairings.
+        for (a, op, b) in [
+            (masked("new_fraction"), CmpOp::GeU, t()),
+            (masked("new_fraction"), CmpOp::LtU, t()),
+            (t(), CmpOp::GtU, masked("new_fraction")),
+            (t(), CmpOp::LeU, masked("new_fraction")),
+            (raw("new_fraction"), CmpOp::GtU, t()),
+        ] {
+            assert_eq!(
+                decode_val_order_compare(&a, op, &b, &params),
+                None,
+                "{a:?} {op:?} {b:?}"
+            );
+        }
 
         for (a, op, b) in [
             (masked("new_fraction"), CmpOp::GtU, k()),
@@ -59970,6 +60165,19 @@ mod tests {
         // `>u` with the parameter on the left is decided by the tag bits.
         let gt = seq(WI::LocalGet(1), WI::I64Const(k), WI::I64GtU);
         assert_eq!(ctx.raw_param_operand(&gt, 2, &WI::I64GtU), None);
+        // Not against a constant whose low half is all ones: nothing with
+        // the same payload is above it (issue #66).
+        let top = (10000_i64 << 32) | 0xFFFF_FFFF;
+        for op in [WI::I64GtU, WI::I64LeU] {
+            let above = seq(WI::LocalGet(1), WI::I64Const(top), op.clone());
+            assert_eq!(
+                ctx.raw_param_operand(&above, 2, &op),
+                Some(RawSide::Left),
+                "{op:?}"
+            );
+            let written = seq(WI::LocalGet(2), WI::I64Const(top), op.clone());
+            assert_eq!(ctx.raw_param_operand(&written, 2, &op), None, "{op:?}");
+        }
         // A written parameter local, or a non-parameter local.
         let written = seq(WI::LocalGet(2), WI::I64Const(k), WI::I64GeU);
         assert_eq!(ctx.raw_param_operand(&written, 2, &WI::I64GeU), None);
