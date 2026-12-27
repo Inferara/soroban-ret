@@ -1,0 +1,40 @@
+# Source for the `tests/fixtures/sdk30_1/test_arm_i32.wasm` fixture
+# (issue #66).
+#
+# One function: under `if i == 1` on an `i32` parameter, a plain `panic!()`
+# unless a list holds five items; then a `Symbol` is stored. Built with the
+# profile `stellar contract init` writes
+# (`scripts/build-fixtures-sdk.sh 30.1.0 arm_i32`).
+#
+# `test_arm_u32` with an equality on an `i32`: the parameter's payload is
+# masked and compared with `1 << 32`. Read without the mask the constant
+# is the raw one (`-8589934592` for `-2`, which does not compile), hidden
+# as long as the `if` was dropped. It is read as `i == 1`. Built once and
+# the resulting wasm is committed under tests/fixtures/; see
+# tests/fixtures/README.md. Standalone (see the last section) so it is not
+# pulled into the main cargo workspace.
+[package]
+name = "test_arm_i32"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = "=26.0.1"
+
+# The release profile of a `stellar contract init` project.
+[profile.release]
+opt-level = "z"
+overflow-checks = true
+debug = 0
+strip = "symbols"
+debug-assertions = false
+panic = "abort"
+codegen-units = 1
+lto = true
+
+[workspace]
