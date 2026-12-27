@@ -15749,12 +15749,14 @@ impl<'a> LiftContext<'a> {
             && !decode_tag_test
             && TRAP_BOUND_BRANCHES.with(|t| t.borrow().contains(&at))
         {
-            // A test of the parameters alone, to a bare trap: the check
-            // is read, and written where it stands (issue #66: `if !enabled
-            // { panic!() }` in front of a store came out as the store
-            // alone).
+            // A test of the parameters alone, to a bare trap, that every
+            // call reaches: the check is read, and written where it stands
+            // (issue #66: `if !enabled { panic!() }` in front of a store
+            // came out as the store alone). One that only some calls reach
+            // has no condition to stand under here, and stays counted.
             if self.inline_depth == 0
                 && BARE_TRAP_BRANCHES.with(|t| t.borrow().contains(&at))
+                && ALWAYS_REACHED_BRANCHES.with(|t| t.borrow().contains(&at))
                 && is_a_test_of_parameters(cond, self.params)
             {
                 cov_mark::hit!(branch_to_a_bare_trap_written_as_its_guard);
@@ -20237,6 +20239,14 @@ fn lift_function_body_once(
             arm_trap_labels(&unrewritten, &mut vec![LabelEnd::Returns], &mut t, &mut g);
         })
     });
+    // After `arm_trap_labels`, which says which branches lead to a trap.
+    ALWAYS_REACHED_BRANCHES.with(|t| {
+        let mut t = t.borrow_mut();
+        t.clear();
+        for body in [&structured, &unrewritten] {
+            branches_every_call_reaches(body, &mut t);
+        }
+    });
     ERROR_EPILOGUE_BRANCHES.with(|m| {
         let mut m = m.borrow_mut();
         m.clear();
@@ -24638,6 +24648,76 @@ fn bare_trap_branches(
     }
 }
 
+/// How far a branch in `seq` can leave it without trapping: `Some(0)` to
+/// the end of the block `seq` is the body of, `Some(k)` to the end of the
+/// `k`th block around that, `None` when nothing leaves it. A `return` or a
+/// `br_table` leaves everything. A `br_if` to a label that traps
+/// ([`TRAP_BOUND_BRANCHES`]) leaves nothing: taken, the call is over.
+fn farthest_exit(seq: &[super::structurize::StructuredBlock]) -> Option<u32> {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    // A label counted from inside a nested body, seen from around it.
+    let out_of = |inner: Option<u32>| inner.and_then(|k| k.checked_sub(1));
+    seq.iter()
+        .filter_map(|b| match b {
+            SB::Instruction(ins @ WI::BrIf(k)) => {
+                let traps =
+                    TRAP_BOUND_BRANCHES.with(|t| t.borrow().contains(&(ins as *const WI as usize)));
+                (!traps).then_some(*k)
+            }
+            SB::Instruction(WI::Br(k)) => Some(*k),
+            SB::Instruction(WI::Return | WI::BrTable { .. }) => Some(u32::MAX),
+            SB::Block { body, .. } | SB::Loop { body, .. } => out_of(farthest_exit(body)),
+            SB::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => out_of(farthest_exit(then_body).max(farthest_exit(else_body))),
+            _ => None,
+        })
+        .max()
+}
+
+/// Record the `br_if`s of `seq` to a label that traps which every call
+/// reaches, unless it trapped before: the ones on the function's own line
+/// of blocks, with no way around them. A branch that goes on (to the end
+/// of a block, or a `return`) makes the code up to its label reached on
+/// some calls only, and so does an `if` arm or a loop body; a test written
+/// there with no condition around it would refuse calls the contract
+/// accepts (PR #281 review: `if n == 3 { .. } else { if !enabled {
+/// panic!() } }` read as the check on every call). Returns how far the
+/// calls that left `seq` early went ([`farthest_exit`]).
+fn branches_every_call_reaches(
+    seq: &[super::structurize::StructuredBlock],
+    out: &mut std::collections::HashSet<usize>,
+) -> Option<u32> {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    for (j, b) in seq.iter().enumerate() {
+        let left = match b {
+            SB::Instruction(ins @ WI::BrIf(_))
+                if TRAP_BOUND_BRANCHES
+                    .with(|t| t.borrow().contains(&(ins as *const WI as usize))) =>
+            {
+                out.insert(ins as *const WI as usize);
+                None
+            }
+            // A block on the line: what leaves it for its own end has
+            // joined the rest again after it.
+            SB::Block { body, .. } => {
+                branches_every_call_reaches(body, out).and_then(|k| k.checked_sub(1))
+            }
+            other => farthest_exit(std::slice::from_ref(other)),
+        };
+        if let Some(k) = left {
+            // The rest of `seq` runs on some calls only, and may leave
+            // farther still.
+            return Some(k).max(farthest_exit(&seq[j + 1..]));
+        }
+    }
+    None
+}
+
 /// A test of a parameter that reads the same wherever it stands, in one of
 /// the two forms whose reading is exact:
 ///
@@ -25975,6 +26055,11 @@ thread_local! {
     /// trap (collected by [`bare_trap_branches`]), by address: taken, the
     /// call ends in `panic!()` and nothing else.
     static BARE_TRAP_BRANCHES: RefCell<std::collections::HashSet<usize>> =
+        RefCell::new(std::collections::HashSet::new());
+    /// The `br_if`s of the function being lifted, to a label that traps,
+    /// that every call reaches unless it trapped first (collected by
+    /// [`branches_every_call_reaches`]), by address.
+    static ALWAYS_REACHED_BRANCHES: RefCell<std::collections::HashSet<usize>> =
         RefCell::new(std::collections::HashSet::new());
     /// The `br_if`s of the function being lifted that test a parameter's tag
     /// against one its declared type fixes (collected by
@@ -51822,6 +51907,108 @@ mod tests {
         assert!(!bare(vec![i(WI::Return), i(WI::Unreachable)], 1));
         assert!(!bare(vec![], 1));
         assert!(!bare(vec![i(WI::Unreachable)], 2));
+    }
+
+    /// The checks every call reaches are the ones on the function's own
+    /// line of blocks, up to the first branch that goes on.
+    #[test]
+    fn a_check_every_call_reaches_has_no_branch_around_it() {
+        use crate::pattern::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
+        let i = SB::Instruction;
+        let block = |body| SB::Block {
+            block_type: BlockType::Empty,
+            body,
+        };
+        let if_else = |then_body, else_body| SB::IfElse {
+            block_type: BlockType::Empty,
+            then_body,
+            else_body,
+        };
+        // Every `br_if 9` is a check: its label traps. Which of them, in
+        // order, every call reaches.
+        fn checks<'a>(seq: &'a [SB], out: &mut Vec<&'a WI>) {
+            for b in seq {
+                match b {
+                    SB::Instruction(ins @ WI::BrIf(9)) => out.push(ins),
+                    SB::Block { body, .. } | SB::Loop { body, .. } => checks(body, out),
+                    SB::IfElse {
+                        then_body,
+                        else_body,
+                        ..
+                    } => {
+                        checks(then_body, out);
+                        checks(else_body, out);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let reached = |seq: Vec<SB>| {
+            let mut all = Vec::new();
+            checks(&seq, &mut all);
+            TRAP_BOUND_BRANCHES.with(|t| {
+                *t.borrow_mut() = all.iter().map(|c| *c as *const WI as usize).collect();
+            });
+            let mut out = std::collections::HashSet::new();
+            branches_every_call_reaches(&seq, &mut out);
+            TRAP_BOUND_BRANCHES.with(|t| t.borrow_mut().clear());
+            all.iter()
+                .map(|c| out.contains(&(*c as *const WI as usize)))
+                .collect::<Vec<_>>()
+        };
+        let check = || i(WI::BrIf(9));
+
+        // On the line, in a block on the line, and after another check.
+        assert_eq!(
+            reached(vec![check(), block(vec![check()]), check()]),
+            [true, true, true]
+        );
+        // A branch to the end of its own block: the rest of that block is
+        // for some calls, what follows the block for all of them again.
+        assert_eq!(
+            reached(vec![block(vec![i(WI::BrIf(0)), check()]), check()]),
+            [false, true]
+        );
+        // A branch that goes on farther, and a `return`: nothing after it
+        // up to its label.
+        assert_eq!(
+            reached(vec![
+                block(vec![block(vec![i(WI::BrIf(1)), check()]), check()]),
+                check()
+            ]),
+            [false, false, true]
+        );
+        assert_eq!(
+            reached(vec![block(vec![i(WI::BrIf(0)), i(WI::Return)]), check()]),
+            [false]
+        );
+        // An arm of an `if`, on either side, and what follows the `if`:
+        // after it when both arms come to its end, not when one leaves by
+        // a branch (PR #281 review: a check in the `else` arm read as one
+        // on every call).
+        assert_eq!(
+            reached(vec![if_else(vec![check()], vec![check()]), check()]),
+            [false, false, true]
+        );
+        assert_eq!(
+            reached(vec![block(vec![
+                if_else(vec![i(WI::Br(1))], vec![]),
+                check()
+            ])]),
+            [false]
+        );
+        // A loop's body is not the line.
+        assert_eq!(
+            reached(vec![
+                SB::Loop {
+                    block_type: BlockType::Empty,
+                    body: vec![check(), i(WI::BrIf(0))],
+                },
+                check()
+            ]),
+            [false, true]
+        );
     }
 
     /// A parameter's tag test is the contract's own when the declared type

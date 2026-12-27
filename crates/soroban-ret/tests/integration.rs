@@ -6169,6 +6169,29 @@ fn sdk30_1_param_check_to_a_bare_trap_is_written_as_its_guard() {
     );
 }
 
+/// The same check in the `else` arm of an `if` (PR #281 review). The
+/// `then` arm leaves by a branch and the rest is walked as one line, so a
+/// guard written there stood after the `if` with no condition: `n == 3`
+/// with the flag not set succeeds in the contract and panicked in the
+/// output. Only some calls reach the check, so it is not written; it is
+/// counted as lost, and the `u64` store after it shows a hole.
+#[test]
+fn sdk30_1_param_check_only_some_calls_reach_is_not_written() {
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_arm_check.wasm"
+    ))
+    .unwrap();
+    let body = fn_body_squashed(&src, "store_checked");
+    assert!(
+        body.contains("if n == 3 {") && !body.contains("if !enabled"),
+        "the check is not written on every call's path:\n{src}"
+    );
+    assert!(
+        !body.contains("&symbol_short!(\"k\"), &amount") && body.contains("todo!("),
+        "the store behind the lost check is not shown as read:\n{src}"
+    );
+}
+
 /// A parameter declared `Val`, refused with a plain `panic!()` unless it is
 /// a `u32`, before a stored `u128` (found by a sweep after PR #280 review,
 /// round 8). The check is an `if` on the parameter's tag with a trap in it.

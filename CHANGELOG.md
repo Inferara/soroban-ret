@@ -166,12 +166,19 @@ amounts left as holes, so the ceilings are 21946 and 236;
 on every call, and so did `if items.len() != 5 { panic!() }`: the check is
 a branch out of a block to a bare trap, and the decompiler's walk passes
 over a branch it has no statement for. Such a branch is now written where
-it stands, as `if <test> { panic!(); }`, when both of these hold:
+it stands, as `if <test> { panic!(); }`, when all of these hold:
 
 - its label is a bare trap: the code after the block runs straight to
   `unreachable`, calling nothing on the way but functions that cannot
   return and never reach the host. A trap behind a call that fails with a
   contract error is not `panic!()`, and is left as it was;
+- every call reaches it: it is on the function's own line of blocks, with
+  no branch that goes on before it, and not in an arm of an `if` or in a
+  loop. The walk reads some of those layouts as one line, and a check
+  written there with no condition around it refuses calls the contract
+  accepts (`if n == 3 { .. } else { if !enabled { panic!() } }` read as the
+  check on every call). Such a check stays counted as lost, so a store
+  after it that is decoded and encoded again shows a hole;
 - it tests a parameter alone, in a form whose reading is exact: a `bool`
   parameter that is `false`, or the length of a `Vec` parameter compared
   with a constant for equality. A `bool` that is merely not `0` is also
@@ -189,8 +196,14 @@ store is now read whole.
 Two contracts hold the two forms, `test_checked_flag` and
 `test_checked_len`. Both decompile with no hole, and the equivalence gate
 runs them against the original: every case matches, the refused calls
-included. Cases reaching a hole come down by 96, in one function fewer, so
-the ceilings are 21850 and 235.
+included. A third, `test_arm_check`, has the check in an `else` arm: it is
+not written, and the `u64` store after it is a hole (all 384 of its cases).
+With `test_flag_store` read whole (96 cases fewer, one function fewer), the
+ceilings are 22234 cases in 236 functions.
+
+Not fixed here, and the same before this change: in `test_arm_check` the
+hole stands in the value's place and the amount in the key's, because the
+two exits of the block that encodes the value are both left on the stack.
 
 ### Fixed — code the passes cut at a stray trap leaves a hole (issue #80)
 

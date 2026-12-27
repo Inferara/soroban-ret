@@ -387,7 +387,11 @@ const EXECUTED_FN_FLOOR: usize = 616;
 /// 21850 once a `bool` parameter's check in front of a plain panic is read
 /// (issue #66): `flag_store`'s `store_enabled` has no hole left, and
 /// matches in all of its 96 cases.
-const HOLE_CASE_CEILING: usize = 21850;
+///
+/// 22234 with `arm_check` (PR #281 review): its one function has the check
+/// in an `else` arm, where it is counted as lost, and all 384 of its cases
+/// reach the hole in the store after it.
+const HOLE_CASE_CEILING: usize = 22234;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -493,7 +497,9 @@ const HOLE_CASE_CEILING: usize = 21850;
 /// 236: `store_enabled` in `flag_store`, `store_for_u32` in `tag_store`.
 ///
 /// 235: `store_enabled` is read whole (issue #66).
-const HOLE_FN_CEILING: usize = 235;
+///
+/// 236: `store_checked` in `arm_check`.
+const HOLE_FN_CEILING: usize = 236;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against

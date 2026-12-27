@@ -62,7 +62,7 @@ run `soroban-ret --info <fixture>` to read it back.
 | `test_contracttrait_path_super.wasm` | rs-soroban-sdk | Trait referenced via `super::` path |
 | `test_workspace_contract.wasm` | rs-soroban-sdk | Multi-crate workspace contract |
 | `sdk30/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the five fixtures-src contracts rebuilt with soroban-sdk 30.0.0 (see below) |
-| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and fifteen small contracts built only that way (see below) |
+| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and sixteen small contracts built only that way (see below) |
 
 ## Rebuilds with newer SDKs (`sdk30/`)
 
@@ -213,8 +213,8 @@ One more with the default build (`scripts/build-fixtures-sdk.sh 30.1.0 tag_store
   such check: the `if` stays with its test a hole, and the store is read
   (`sdk30_1_tag_test_of_a_val_parameter_stays_as_a_hole`).
 
-Two for issue #66, with the default build
-(`scripts/build-fixtures-sdk.sh 30.1.0 checked_flag checked_len`):
+Three for issue #66, with the default build
+(`scripts/build-fixtures-sdk.sh 30.1.0 checked_flag checked_len arm_check`):
 
 - `test_checked_flag.wasm` (`tests/fixtures-src/checked_flag`) and
   `test_checked_len.wasm` (`tests/fixtures-src/checked_len`): a plain
@@ -225,7 +225,17 @@ Two for issue #66, with the default build
   `if items.len() != 5 { panic!(); }`, and both functions have no hole
   (`sdk30_1_param_check_to_a_bare_trap_is_written_as_its_guard`).
 
-Eleven of the fifteen carry holes, so the compile-back gate skips them (not
+- `test_arm_check.wasm` (`tests/fixtures-src/arm_check`): the `bool` check
+  in the `else` arm of an `if` whose other arm removes an entry, then a
+  `u64` is stored. Only some calls reach the check and the walk reads the
+  rest as one line, so it is not written (with no condition around it, it
+  refused calls the contract accepts); it is counted as lost and the store
+  shows a hole (`sdk30_1_param_check_only_some_calls_reach_is_not_written`).
+  The hole stands in the value's place and the amount in the key's: the two
+  exits of the block that encodes the value are both left on the stack.
+  That is not fixed.
+
+Twelve of the sixteen carry holes, so the compile-back gate skips them (not
 `test_bounded_store`, `test_flag_store`, `test_checked_flag` or
 `test_checked_len`); the equivalence gate runs what they do read against the
 original.
