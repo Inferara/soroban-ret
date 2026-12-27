@@ -6356,6 +6356,31 @@ fn sdk30_1_test_of_a_u32_parameter_is_read_before_its_local_is_reused() {
     );
 }
 
+/// `if items.len() > 1 { if !enabled { panic!() } }` at `opt-level = 3`: one
+/// test of both, `flag | (len < 2)`, which the decompiler does not read.
+/// The length, already read by its compare, was written into the lost
+/// test's place: `if items.len() == 0 { panic!(); }`, a check that never
+/// fires where the contract's does. The test is a hole.
+#[test]
+fn sdk30_1_length_a_compare_read_is_not_written_into_a_lost_test() {
+    cov_mark::check!(statement_of_a_compared_len_dropped);
+    let rust = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_joined_len.wasm"
+    ))
+    .unwrap();
+    let body = fn_body_squashed(&rust, "store_past_one");
+    assert!(
+        !body.contains("items.len()"),
+        "the lost test is not the length:\n{rust}"
+    );
+    assert_eq!(
+        body,
+        "{ if todo!(\"unknown value\") { panic!(); } \
+         env.storage().persistent().set(&symbol_short!(\"k\"), &name); }",
+        "{rust}"
+    );
+}
+
 /// `get(..).unwrap_or(4)`, in a build not passed through `wasm-opt`: the
 /// default is set, then a block the read is in is skipped when the key is
 /// missing. The stored value was the default on both paths, `&4u32`. It is
