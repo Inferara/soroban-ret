@@ -13424,6 +13424,13 @@ impl<'a> LiftContext<'a> {
                                 &body_ctx.locals,
                                 post,
                             );
+                            if !body_terminates && !is_static_condition(&cond_val) {
+                                self.forget_constants_the_body_replaced(
+                                    &pre_branch_locals,
+                                    &body_ctx.locals,
+                                    post,
+                                );
+                            }
                             // An inlined helper's result code: preset to one
                             // constant, set to another by the guarded body, then
                             // returned (xycloans's repayment check, issue #73:
@@ -16233,6 +16240,40 @@ impl<'a> LiftContext<'a> {
                 cov_mark::hit!(guarded_constant_left_by_another_exit);
                 *cur = StackVal::Unknown;
                 self.guard_holed_locals.borrow_mut().insert(l);
+            }
+        }
+    }
+
+    /// After `block { c; br_if 0; body }` whose `body` runs to the block's
+    /// end, a constant a local held before it and `body` replaced with a
+    /// value that is not one is either of the two: unknown (issue #66: `let
+    /// mut c = 0; if n > 1 { c = token.balance(..) }` returned `0`, the
+    /// value of the path that skips the body, on both).
+    #[inline(never)]
+    fn forget_constants_the_body_replaced(
+        &mut self,
+        pre: &[StackVal],
+        after: &[StackVal],
+        body: &[super::structurize::StructuredBlock],
+    ) {
+        use crate::wasm::ir::WasmInstr;
+        let constant = |v: &StackVal| matches!(v, StackVal::I32(_) | StackVal::I64(_));
+        let mut instrs: Vec<&WasmInstr> = Vec::new();
+        collect_instrs(body, &mut instrs);
+        for w in instrs {
+            let (WasmInstr::LocalSet(l) | WasmInstr::LocalTee(l)) = w else {
+                continue;
+            };
+            let i = *l as usize;
+            if let (Some(was), Some(now), Some(cur)) =
+                (pre.get(i), after.get(i), self.locals.get_mut(i))
+                && constant(was)
+                && !constant(now)
+                && cur == was
+            {
+                cov_mark::hit!(guarded_constant_replaced_by_the_body);
+                *cur = StackVal::Unknown;
+                self.guard_holed_locals.borrow_mut().insert(*l);
             }
         }
     }
@@ -20219,7 +20260,10 @@ fn lift_function_body_once(
     ctx.func_index = Some(func_index);
 
     let raw_u32_param_locals = Rc::new(unwritten_u32_param_locals(func, params, num_wasm_params));
-    ctx.raw_u32_param_locals = Rc::clone(&raw_u32_param_locals);
+    // For the compares the walk reads; the rewrites below go by the locals
+    // never written.
+    let compared_raw = Rc::new(u32_param_locals_compared_raw(func, params, num_wasm_params));
+    ctx.raw_u32_param_locals = Rc::clone(&compared_raw);
     let bool_param_locals = Rc::new(decoded_bool_param_locals(func, params, num_wasm_params));
     ctx.bool_param_locals = Rc::clone(&bool_param_locals);
 
@@ -20455,7 +20499,7 @@ fn lift_function_body_once(
             fresh_locals,
             num_wasm_params,
         );
-        plain.raw_u32_param_locals = Rc::clone(&raw_u32_param_locals);
+        plain.raw_u32_param_locals = Rc::clone(&compared_raw);
         plain.bool_param_locals = Rc::clone(&bool_param_locals);
         plain.func_index = Some(func_index);
         plain.at_body_top = true;
@@ -23169,6 +23213,59 @@ fn unwritten_u32_param_locals(
     unwritten_param_locals(func, params, num_wasm_params, |t| {
         matches!(t, ScSpecTypeDef::U32)
     })
+}
+
+/// The WASM locals of declared `u32` parameters that hold the incoming raw
+/// `Val` wherever `func` compares one, unsigned, with a constant: those it
+/// never writes, and those it writes only after every such compare.
+///
+/// A build not passed through `wasm-opt` reuses a parameter's local for a
+/// value it reads later (issue #66: `if n > 1 { let x = storage.get(..) }`
+/// keeps `x` in `n`'s local, and the test of `n` before it printed as `n >=
+/// 8589934592`). A write that comes later in the body has not run when an
+/// earlier instruction does, unless a branch goes back: so not for a local
+/// written inside a `loop`.
+fn u32_param_locals_compared_raw(
+    func: &crate::wasm::ir::WasmFunction,
+    params: &[FnParam],
+    num_wasm_params: u32,
+) -> Vec<u32> {
+    use crate::wasm::ir::WasmInstr as WI;
+    let body = &func.body;
+    let compare = |w: &WI| matches!(w, WI::I64LtU | WI::I64GtU | WI::I64LeU | WI::I64GeU);
+    (0..num_wasm_params.min(params.len() as u32))
+        .filter(|&l| matches!(params[l as usize].type_def, ScSpecTypeDef::U32))
+        .filter(|&l| {
+            let writes = |w: &WI| matches!(w, WI::LocalSet(x) | WI::LocalTee(x) if *x == l);
+            let Some(first) = body.iter().position(writes) else {
+                return true;
+            };
+            // Whether each open construct is a `loop`.
+            let mut open: Vec<bool> = Vec::new();
+            for w in body {
+                match w {
+                    WI::Loop { .. } => open.push(true),
+                    WI::Block { .. } | WI::If { .. } => open.push(false),
+                    WI::End => {
+                        open.pop();
+                    }
+                    w if writes(w) && open.contains(&true) => return false,
+                    _ => {}
+                }
+            }
+            let reads = |w: &WI| matches!(w, WI::LocalGet(x) if *x == l);
+            let compared_after = body.windows(3).enumerate().any(|(at, w)| {
+                at + 1 > first
+                    && compare(&w[2])
+                    && ((reads(&w[0]) && matches!(w[1], WI::I64Const(_)))
+                        || (matches!(w[0], WI::I64Const(_)) && reads(&w[1])))
+            });
+            if !compared_after {
+                cov_mark::hit!(u32_param_local_written_after_its_compares);
+            }
+            !compared_after
+        })
+        .collect()
 }
 
 /// The WASM locals of the parameters declared one of `types` that `func`
@@ -60134,6 +60231,161 @@ mod tests {
             let e = run(&mut ctx, l, h, kk, &[WI::I64Eqz]);
             assert!(hole(&e), "{e:?}");
         }
+    }
+
+    /// A `u32` parameter's local written later in the body still holds the
+    /// raw `Val` at a compare before the write (issue #66: an unoptimized
+    /// build keeps a value read under `if n > 1` in `n`'s local). Not when
+    /// a compare of it follows the write, in either operand order, or when
+    /// the write is in a loop, which a branch back can run first.
+    #[test]
+    fn a_u32_param_local_written_after_its_compares_is_read_raw() {
+        use crate::wasm::ir::{BlockType, WasmFunction, WasmInstr as WI};
+        let params = vec![
+            FnParam {
+                name: "n".to_string(),
+                type_def: ScSpecTypeDef::U32,
+            },
+            FnParam {
+                name: "m".to_string(),
+                type_def: ScSpecTypeDef::U32,
+            },
+            FnParam {
+                name: "name".to_string(),
+                type_def: ScSpecTypeDef::Symbol,
+            },
+        ];
+        let raw = |body: Vec<WI>| {
+            let func = WasmFunction {
+                index: 0,
+                type_index: 0,
+                locals: Vec::new(),
+                body,
+            };
+            u32_param_locals_compared_raw(&func, &params, 3)
+        };
+        let k = 2_i64 << 32;
+        let compare = |l: u32| vec![WI::LocalGet(l), WI::I64Const(k), WI::I64LtU, WI::Drop];
+        let write = |l: u32| vec![WI::I64Const(7), WI::LocalSet(l)];
+        let empty = || BlockType::Empty;
+
+        // Never written: both. A symbol parameter is not one.
+        assert_eq!(raw([compare(0), compare(1), compare(2)].concat()), [0, 1]);
+        // `n` is written after its compare; `m` never.
+        {
+            cov_mark::check!(u32_param_local_written_after_its_compares);
+            assert_eq!(raw([compare(0), write(0)].concat()), [0, 1]);
+        }
+        // Written, and never compared: nothing reads it as raw.
+        assert_eq!(raw(write(0)), [0, 1]);
+        // A compare after the write reads what was written.
+        assert_eq!(raw([compare(0), write(0), compare(0)].concat()), [1]);
+        assert_eq!(raw([write(0), compare(0)].concat()), [1]);
+        let reversed = vec![WI::I64Const(k), WI::LocalGet(0), WI::I64GtU, WI::Drop];
+        assert_eq!(raw([write(0), reversed].concat()), [1]);
+        // `local.tee` writes too.
+        let tee = vec![WI::I64Const(7), WI::LocalTee(0), WI::Drop];
+        assert_eq!(raw([tee, compare(0)].concat()), [1]);
+        // The write is in a loop the compare is in: a later turn reads it.
+        let looped = [
+            vec![WI::Loop {
+                block_type: empty(),
+            }],
+            compare(0),
+            write(0),
+            vec![WI::End],
+        ]
+        .concat();
+        assert_eq!(raw(looped), [1]);
+        // In a block it is not: nothing goes back.
+        let blocked = [
+            compare(0),
+            vec![WI::Block {
+                block_type: empty(),
+            }],
+            write(0),
+            vec![WI::End],
+        ]
+        .concat();
+        assert_eq!(raw(blocked), [0, 1]);
+        // After a loop that has ended, a write is in no loop.
+        let after = [
+            compare(0),
+            vec![
+                WI::Loop {
+                    block_type: empty(),
+                },
+                WI::End,
+            ],
+            write(0),
+        ]
+        .concat();
+        assert_eq!(raw(after), [0, 1]);
+    }
+
+    /// After `block { c; br_if 0; body }`, a constant a local held and the
+    /// body replaced with a value that is not one is unknown (issue #66: it
+    /// stayed the constant, the skipping path's value, on both paths). A
+    /// local the body did not write, one it set to another constant, one
+    /// that held no constant, and one the join already gave the body's
+    /// value are left.
+    #[test]
+    fn a_constant_replaced_under_a_skipped_block_is_unknown() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::WasmInstr as WI;
+        let params = vec![FnParam {
+            name: "n".to_string(),
+            type_def: ScSpecTypeDef::U32,
+        }];
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let n = || StackVal::Param("n".to_string());
+        let pre = vec![
+            n(),
+            StackVal::I64(0),
+            StackVal::I64(5),
+            StackVal::I32(9),
+            StackVal::I64(3),
+            StackVal::I64(4),
+        ];
+        let after = vec![
+            StackVal::Unknown,
+            StackVal::Unknown,
+            StackVal::I64(6),
+            StackVal::Unknown,
+            StackVal::Unknown,
+            n(),
+        ];
+        let mut ctx = LiftContext::new(&wasm, &reg, &params, &rt, pre.clone(), 1);
+        // The join took the body's value for local 5.
+        ctx.locals[5] = n();
+        // The body writes every local but 4.
+        let body: Vec<SB> = [
+            WI::LocalSet(0),
+            WI::LocalTee(1),
+            WI::LocalSet(2),
+            WI::LocalSet(3),
+            WI::LocalSet(5),
+        ]
+        .into_iter()
+        .map(SB::Instruction)
+        .collect();
+        cov_mark::check_count!(guarded_constant_replaced_by_the_body, 2);
+        ctx.forget_constants_the_body_replaced(&pre, &after, &body);
+        assert_eq!(
+            ctx.locals,
+            vec![
+                n(),
+                StackVal::Unknown,
+                StackVal::I64(5),
+                StackVal::Unknown,
+                StackVal::I64(3),
+                n(),
+            ]
+        );
+        let holed = ctx.guard_holed_locals.borrow();
+        assert!(holed.contains(&1) && holed.contains(&3) && holed.len() == 2);
     }
 
     /// The raw-`Val` mark comes from the bytecode, not from the operand's

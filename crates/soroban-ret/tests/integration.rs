@@ -6338,6 +6338,49 @@ fn sdk30_1_check_under_an_if_on_a_length_stays_under_it() {
     );
 }
 
+/// A build not passed through `wasm-opt` keeps a value read under `if n >
+/// 1` in the local `n` arrived in. The test of `n` comes before that write,
+/// so it is of the parameter as it arrived; it printed as `n >=
+/// 8589934592`, which does not compile.
+#[test]
+fn sdk30_1_test_of_a_u32_parameter_is_read_before_its_local_is_reused() {
+    cov_mark::check!(u32_param_local_written_after_its_compares);
+    let rust = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_skip_read.wasm"
+    ))
+    .unwrap();
+    assert_eq!(
+        fn_body_squashed(&rust, "copy_past_one"),
+        "{ if n >= 2 { env.storage().temporary().set( &symbol_short!(\"t\"), &env.storage() .persistent() .get::<_, Val>(&symbol_short!(\"x\")) .unwrap(), ); } env.storage().persistent().set(&symbol_short!(\"k\"), &name); }",
+        "the test reads `n`:\n{rust}"
+    );
+}
+
+/// `get(..).unwrap_or(4)`, in a build not passed through `wasm-opt`: the
+/// default is set, then a block the read is in is skipped when the key is
+/// missing. The stored value was the default on both paths, `&4u32`. It is
+/// neither alone: a hole.
+#[test]
+fn sdk30_1_default_replaced_under_a_skipped_block_is_not_the_value() {
+    cov_mark::check!(guarded_constant_replaced_by_the_body);
+    let rust = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_skip_default.wasm"
+    ))
+    .unwrap();
+    let body = fn_body_squashed(&rust, "copy_below_two");
+    assert!(
+        !body.contains("4u32"),
+        "the default is not the value:\n{rust}"
+    );
+    assert!(
+        body.contains(
+            ".set::<_, soroban_sdk::Val>(&symbol_short!(\"t\"), todo!(\"unknown value\"));"
+        ),
+        "the stored value is a hole:\n{rust}"
+    );
+    assert!(body.starts_with("{ if n <= 1 {"), "{rust}");
+}
+
 /// A check under an `if`, in a build not passed through `wasm-opt`: the
 /// `if` is a block whose first branch skips the check, `block  test  br_if
 /// 0  check  br_if <trap>  end`. Both branches were passed over and the
