@@ -200,11 +200,14 @@ body's was better known. A constant the body replaced with a value that
 is not a constant is neither of the two alone: it is now unknown
 (`forget_constants_the_body_replaced`), and the output has a hole there.
 Where the body ends in a `return` or a trap, the code after the block
-sees only what the body wrote before a second branch out of the block:
-with no such branch it is the first branch's path alone and the local is
-what it was, and a write after the last one is not seen (PR #286
-review, twice: first the constant was lost past a body that returns,
-then kept past one that leaves by a second branch after the write).
+sees only what the body wrote on the way to a branch of its own to the
+block's end: with no such branch it is the first branch's path alone and
+the local is what it was, and a write after the last one is not seen. A
+local written on the way to such a branch, in a nested block or an `if`
+arm too, is unknown whatever it holds at the body's end (PR #286 review,
+three rounds: the constant was lost past a body that returns, then kept
+past a second branch after the write, then kept when the write and the
+branch sat together in a nested block).
 Not wider: taking any replaced value for unknown turned nine fixtures'
 correct `a + b` and stored arguments into holes.
 

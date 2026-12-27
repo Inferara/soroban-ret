@@ -13426,20 +13426,19 @@ impl<'a> LiftContext<'a> {
                             );
                             // A body that never reaches the block's end
                             // (it ends in a `return`, a trap or a branch
-                            // past the block) leaves it only by a branch:
-                            // the code after sees what it wrote before
-                            // one, and nothing it wrote after the last.
-                            // With no such branch that code is the first
-                            // branch's path alone, with the locals as
-                            // they were.
+                            // past the block) leaves it only by a branch.
+                            // With no branch to the block's end in it,
+                            // the code after is the first branch's path
+                            // alone, with the locals as they were. With
+                            // one, however deep, that code sees what the
+                            // body wrote on the way to it.
                             if !is_static_condition(&cond_val) {
-                                let seen = (body_terminates || never_falls_through(post))
-                                    .then(|| written_before_another_exit(post));
+                                let runs_on = !(body_terminates || never_falls_through(post));
                                 self.forget_constants_the_body_replaced(
                                     &pre_branch_locals,
                                     &body_ctx.locals,
                                     post,
-                                    seen.as_deref(),
+                                    runs_on,
                                 );
                             }
                             // An inlined helper's result code: preset to one
@@ -16261,19 +16260,23 @@ impl<'a> LiftContext<'a> {
     /// token.balance(..) }` returned `0`, the value of the path that skips
     /// the body, on both).
     ///
-    /// `seen`: the locals whose write the code after the block can see,
-    /// when not every write (a body that leaves only by a branch: see
-    /// [`written_before_another_exit`]).
+    /// Two ways a write reaches the code after the block. `runs_on`: the
+    /// body reaches the block's end, with the values `after`. And a branch
+    /// of the body's own to the block's end, at any depth, carries what
+    /// was written on the way to it ([`written_on_the_way_out`]); `after`
+    /// does not tell those values, so such a local is in doubt whatever it
+    /// holds at the body's end.
     #[inline(never)]
     fn forget_constants_the_body_replaced(
         &mut self,
         pre: &[StackVal],
         after: &[StackVal],
         body: &[super::structurize::StructuredBlock],
-        seen: Option<&[u32]>,
+        runs_on: bool,
     ) {
         use crate::wasm::ir::WasmInstr;
         let constant = |v: &StackVal| matches!(v, StackVal::I32(_) | StackVal::I64(_));
+        let carried = written_on_the_way_out(body);
         let mut instrs: Vec<&WasmInstr> = Vec::new();
         collect_instrs(body, &mut instrs);
         for w in instrs {
@@ -16281,16 +16284,16 @@ impl<'a> LiftContext<'a> {
                 continue;
             };
             let i = *l as usize;
-            if seen.is_some_and(|seen| !seen.contains(l)) {
-                cov_mark::hit!(write_after_the_last_exit_is_not_seen);
-                continue;
-            }
+            let by_a_branch = carried.contains(l);
             if let (Some(was), Some(now), Some(cur)) =
                 (pre.get(i), after.get(i), self.locals.get_mut(i))
                 && constant(was)
-                && !constant(now)
+                && (by_a_branch || (runs_on && !constant(now)))
                 && cur == was
             {
+                if by_a_branch && (!runs_on || constant(now)) {
+                    cov_mark::hit!(guarded_constant_carried_out_by_a_branch);
+                }
                 cov_mark::hit!(guarded_constant_replaced_by_the_body);
                 *cur = StackVal::Unknown;
                 self.guard_holed_locals.borrow_mut().insert(*l);
@@ -43066,6 +43069,50 @@ fn written_before_another_exit(body: &[super::structurize::StructuredBlock]) -> 
     out
 }
 
+/// The locals `body`, the rest of a block, writes on the way to a branch
+/// that leaves the block, at any depth: the code after the block may see
+/// what it wrote. [`written_before_another_exit`] stops at the last node
+/// that holds such a branch; this goes into it, so a write that sits with
+/// the branch in a nested block or an `if` arm counts (PR #286 review).
+fn written_on_the_way_out(body: &[super::structurize::StructuredBlock]) -> Vec<u32> {
+    use super::structurize::StructuredBlock as B;
+    use crate::wasm::ir::WasmInstr;
+    fn walk<'a>(seq: &'a [B], depth: u32, out: &mut Vec<&'a WasmInstr>) {
+        let Some(last) = seq
+            .iter()
+            .rposition(|b| branch_targets_depth(std::slice::from_ref(b), depth))
+        else {
+            return;
+        };
+        collect_instrs(&seq[..last], out);
+        match &seq[last] {
+            B::Block { body, .. } => walk(body, depth + 1, out),
+            // A loop can come back to the branch after any write in it.
+            B::Loop { body, .. } => collect_instrs(body, out),
+            B::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                walk(then_body, depth + 1, out);
+                walk(else_body, depth + 1, out);
+            }
+            _ => {}
+        }
+    }
+    let mut instrs: Vec<&WasmInstr> = Vec::new();
+    walk(body, 0, &mut instrs);
+    let mut out: Vec<u32> = Vec::new();
+    for i in instrs {
+        if let WasmInstr::LocalSet(l) | WasmInstr::LocalTee(l) = i
+            && !out.contains(l)
+        {
+            out.push(*l);
+        }
+    }
+    out
+}
+
 /// Can control fall off the end of `blocks`? False only when the last node
 /// provably diverges: `return`, `unreachable` (raw or the issue-#11 safety-net
 /// reclassification), or a nested block that itself diverges at its end with
@@ -60347,10 +60394,13 @@ mod tests {
     /// the block is reached only by the branch, with `v` still `5`. The
     /// body's write does not make it unknown (PR #286 review: a `return`
     /// at the top level has emitted no statement, so the body did not look
-    /// like one that ends). A body that runs on to the block's end does,
-    /// and so does one that leaves by a second branch after the write: the
-    /// code after sees either value. A write after the last such branch is
-    /// not seen.
+    /// like one that ends). The same for a body that ends in a trap.
+    ///
+    /// A body that runs on to the block's end does make it unknown, and so
+    /// does one that leaves by a branch of its own, flat or nested, with
+    /// the write before it: the code after sees either value (PR #286
+    /// review, twice: the constant was kept, and stored). A write after
+    /// the last such branch is not seen.
     #[test]
     fn a_constant_is_kept_past_a_skipped_block_that_returns() {
         use super::super::structurize::StructuredBlock as SB;
@@ -60362,29 +60412,27 @@ mod tests {
         let wasm = empty_lift_module();
         let reg = empty_registry();
         let rt = None;
+        let flat = |i: Vec<WI>| i.into_iter().map(SB::Instruction).collect::<Vec<SB>>();
+        let block = |body: Vec<SB>| SB::Block {
+            block_type: BlockType::Empty,
+            body,
+        };
         // Locals 1 and 2 after `1 = 5; 2 = 5; block { n > 7; br_if 0; rest }`.
-        let after = |rest: Vec<WI>| {
+        let after = |rest: Vec<SB>| {
             let locals = vec![
                 StackVal::Param("n".to_string()),
                 StackVal::I64(0),
                 StackVal::I64(0),
             ];
             let mut ctx = LiftContext::new(&wasm, &reg, &params, &rt, locals, 1);
-            let body: Vec<WI> = [
-                vec![WI::LocalGet(0), WI::I64Const(7), WI::I64GtS, WI::BrIf(0)],
-                rest,
-            ]
-            .concat();
-            let blocks = [
-                SB::Instruction(WI::I64Const(5)),
-                SB::Instruction(WI::LocalSet(1)),
-                SB::Instruction(WI::I64Const(5)),
-                SB::Instruction(WI::LocalSet(2)),
-                SB::Block {
-                    block_type: BlockType::Empty,
-                    body: body.into_iter().map(SB::Instruction).collect(),
-                },
-            ];
+            let test = vec![WI::LocalGet(0), WI::I64Const(7), WI::I64GtS, WI::BrIf(0)];
+            let mut blocks = flat(vec![
+                WI::I64Const(5),
+                WI::LocalSet(1),
+                WI::I64Const(5),
+                WI::LocalSet(2),
+            ]);
+            blocks.push(block([flat(test), rest].concat()));
             ctx.lift_structured(&blocks);
             (ctx.locals[1].clone(), ctx.locals[2].clone())
         };
@@ -60396,31 +60444,51 @@ mod tests {
                 WI::LocalSet(l),
             ]
         };
-        let leave = || vec![WI::LocalGet(0), WI::I64Const(100), WI::I64LtS, WI::BrIf(0)];
-        let five = StackVal::I64(5);
-        let (kept, forgotten) = ((five.clone(), five.clone()), (StackVal::Unknown, five));
+        // `n < 100; br_if k`.
+        let leave = |k: u32| vec![WI::LocalGet(0), WI::I64Const(100), WI::I64LtS, WI::BrIf(k)];
+        let ends = || [vec![WI::Unreachable], vec![WI::LocalGet(1), WI::Return]];
+        let five = || StackVal::I64(5);
+        let kept = (five(), five());
         {
             cov_mark::check_count!(guarded_constant_replaced_by_the_body, 0);
-            let returns = [write(1), vec![WI::LocalGet(1), WI::Return]].concat();
-            assert_eq!(after(returns), kept);
-            assert_eq!(after([write(1), vec![WI::Unreachable]].concat()), kept);
-            // Written after the last branch out: that path never ends the
-            // block.
-            let late = [leave(), write(1), vec![WI::Unreachable]].concat();
-            assert_eq!(after(late), kept);
+            for end in ends() {
+                assert_eq!(after(flat([write(1), end].concat())), kept);
+            }
         }
         // The body runs on to the block's end.
-        assert_eq!(after(write(1)), forgotten);
-        // It leaves by a second branch after the write, then traps or
-        // returns (PR #286 review: the constant was kept, and stored).
-        for end in [vec![WI::Unreachable], vec![WI::LocalGet(1), WI::Return]] {
-            let twice = [write(1), leave(), end.clone()].concat();
-            assert_eq!(after(twice), forgotten, "{end:?}");
-            // Only the write before that branch is seen.
-            cov_mark::check!(write_after_the_last_exit_is_not_seen);
-            let both = [write(1), leave(), write(2), end].concat();
-            assert_eq!(after(both), forgotten);
+        assert_eq!(after(flat(write(1))), (StackVal::Unknown, five()));
+        for end in ends() {
+            // A second branch out after the write.
+            let twice = [write(1), leave(0), end.clone()].concat();
+            assert_eq!(after(flat(twice)), (StackVal::Unknown, five()), "{end:?}");
+            // The write and the branch in a nested block.
+            let nested = vec![block(flat([write(1), leave(1)].concat()))];
+            let nested = [nested, flat(end.clone())].concat();
+            assert_eq!(after(nested), (StackVal::Unknown, five()), "{end:?}");
+            // In a nested block that is itself skipped, left by `br`.
+            let skipped = [leave(0), write(1), vec![WI::Br(1)]].concat();
+            let skipped = [vec![block(flat(skipped))], flat(end.clone())].concat();
+            assert_eq!(after(skipped), (StackVal::Unknown, five()), "{end:?}");
+            // In an `if` arm that leaves by `br`.
+            let arm = SB::IfElse {
+                block_type: BlockType::Empty,
+                then_body: flat([write(1), vec![WI::Br(1)]].concat()),
+                else_body: vec![],
+            };
+            let test = flat(vec![WI::LocalGet(0), WI::I64Const(3), WI::I64GtS]);
+            let in_arm = [test, vec![arm], flat(end.clone())].concat();
+            assert_eq!(after(in_arm), (StackVal::Unknown, five()), "{end:?}");
+            // Only the write before the last branch out is seen.
+            let both = [write(1), leave(0), write(2), end].concat();
+            assert_eq!(after(flat(both)), (StackVal::Unknown, five()));
         }
+        // The nested, skipped block in a body that runs on.
+        cov_mark::check!(guarded_constant_carried_out_by_a_branch);
+        let skipped = [leave(0), write(1), vec![WI::Br(1)]].concat();
+        assert_eq!(
+            after(vec![block(flat(skipped))]),
+            (StackVal::Unknown, five())
+        );
     }
 
     /// After `block { c; br_if 0; body }`, a constant a local held and the
@@ -60472,7 +60540,7 @@ mod tests {
         .map(SB::Instruction)
         .collect();
         cov_mark::check_count!(guarded_constant_replaced_by_the_body, 2);
-        ctx.forget_constants_the_body_replaced(&pre, &after, &body, None);
+        ctx.forget_constants_the_body_replaced(&pre, &after, &body, true);
         assert_eq!(
             ctx.locals,
             vec![
