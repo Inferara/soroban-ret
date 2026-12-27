@@ -210,6 +210,13 @@ returned `5`. One returned `0` and one stored `4u32`; both are holes
 now. None diverges. Mainnet output and every earlier fixture's are
 unchanged.
 
+Before, the four with the raw test did not compile, so the equivalence
+gate did not run them. It ran the other two and found no divergence: it
+has no case that reaches either wrong value (the call of another
+contract fails in its environment, and it stores nothing under the key
+the default stands in for). So for `4u32` the gate's count gets worse:
+120 of 120 cases matched, and now 72 match and 48 reach the hole.
+
 Two contracts hold it: `test_skip_read` (no hole, 120 of 120 cases match)
 and `test_skip_default` (a hole for the stored value; 72 of 120 cases
 match and 48 reach it). The hole count of the SDK 30.1 contracts goes
