@@ -43083,9 +43083,9 @@ fn written_before_another_exit(body: &[super::structurize::StructuredBlock]) -> 
 fn written_on_the_way_out(body: &[super::structurize::StructuredBlock]) -> Vec<u32> {
     use super::structurize::StructuredBlock as B;
     use crate::wasm::ir::WasmInstr;
-    // What `seq`, the nodes before a branch at `depth`, writes on a path
-    // that goes on to it.
-    fn reaching<'a>(seq: &'a [B], depth: u32, out: &mut Vec<&'a WasmInstr>) {
+    // What `seq`, nodes before a branch, writes on a path that goes on to
+    // it. `hi`: the depth of the block's end, seen from `seq`.
+    fn reaching<'a>(seq: &'a [B], hi: u32, out: &mut Vec<&'a WasmInstr>) {
         for b in seq {
             let bodies: [&[B]; 2] = match b {
                 B::Block { body, .. } => [body, &[]],
@@ -43103,23 +43103,27 @@ fn written_on_the_way_out(body: &[super::structurize::StructuredBlock]) -> Vec<u
                 if diverges_at_end(body) {
                     // It goes on only by a branch of its own, to its own
                     // end or to an enclosing one up to the block's.
-                    (0..=depth + 1).for_each(|k| walk(body, k, out));
+                    walk(body, 0, hi + 1, out);
                 } else {
                     collect_instrs(body, out);
                 }
             }
         }
     }
-    fn walk<'a>(seq: &'a [B], depth: u32, out: &mut Vec<&'a WasmInstr>) {
+    // What `seq` writes on the way to a branch to a depth in `lo..=hi`.
+    // One walk for the whole range: a walk per depth, each walking the
+    // nested bodies per depth again, is exponential in the nesting (PR
+    // #286 review: a 1.7 KB module ran the decompiler out of memory).
+    fn walk<'a>(seq: &'a [B], lo: u32, hi: u32, out: &mut Vec<&'a WasmInstr>) {
         let Some(last) = seq
             .iter()
-            .rposition(|b| branch_targets_depth(std::slice::from_ref(b), depth))
+            .rposition(|b| (lo..=hi).any(|k| branch_targets_depth(std::slice::from_ref(b), k)))
         else {
             return;
         };
-        reaching(&seq[..last], depth, out);
+        reaching(&seq[..last], hi, out);
         match &seq[last] {
-            B::Block { body, .. } => walk(body, depth + 1, out),
+            B::Block { body, .. } => walk(body, lo + 1, hi + 1, out),
             // A loop can come back to the branch after any write in it.
             B::Loop { body, .. } => collect_instrs(body, out),
             B::IfElse {
@@ -43127,14 +43131,14 @@ fn written_on_the_way_out(body: &[super::structurize::StructuredBlock]) -> Vec<u
                 else_body,
                 ..
             } => {
-                walk(then_body, depth + 1, out);
-                walk(else_body, depth + 1, out);
+                walk(then_body, lo + 1, hi + 1, out);
+                walk(else_body, lo + 1, hi + 1, out);
             }
             _ => {}
         }
     }
     let mut instrs: Vec<&WasmInstr> = Vec::new();
-    walk(body, 0, &mut instrs);
+    walk(body, 0, 0, &mut instrs);
     let mut out: Vec<u32> = Vec::new();
     for i in instrs {
         if let WasmInstr::LocalSet(l) | WasmInstr::LocalTee(l) = i
@@ -60421,6 +60425,48 @@ mod tests {
         ]
         .concat();
         assert_eq!(raw(after), [0, 1]);
+    }
+
+    /// Nested blocks that each trap and branch to every enclosing block are
+    /// walked once, not once per depth at every level (PR #286 review: that
+    /// was exponential, and ran out of memory at fourteen levels).
+    #[test]
+    fn written_on_the_way_out_walks_deep_nesting_once() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
+        let flat = |i: Vec<WI>| i.into_iter().map(SB::Instruction).collect::<Vec<SB>>();
+        let levels = 40u32;
+        // `L_i = block { L_(i-1); local i = ..; br_if to each enclosing
+        // block, outermost first; unreachable }`.
+        let mut inner: Vec<SB> = Vec::new();
+        for i in 1..=levels {
+            let mut body = std::mem::take(&mut inner);
+            body.extend(flat(vec![WI::I64Const(1), WI::LocalSet(i)]));
+            for k in (0..=levels - i + 1).rev() {
+                body.extend(flat(vec![WI::LocalGet(0), WI::I64Eqz, WI::BrIf(k)]));
+            }
+            body.push(SB::Instruction(WI::Unreachable));
+            inner = vec![SB::Block {
+                block_type: BlockType::Empty,
+                body,
+            }];
+        }
+        // Then a write, a branch to the block's end, a write, a return.
+        let mut post = inner;
+        post.extend(flat(vec![
+            WI::I64Const(1),
+            WI::LocalSet(levels + 1),
+            WI::LocalGet(0),
+            WI::I64Eqz,
+            WI::BrIf(0),
+            WI::I64Const(1),
+            WI::LocalSet(levels + 2),
+            WI::Return,
+        ]));
+        let mut written = written_on_the_way_out(&post);
+        written.sort_unstable();
+        // Every level's write is before a branch out; the last is not.
+        assert_eq!(written, (1..=levels + 1).collect::<Vec<u32>>());
     }
 
     /// `v = 5; block { n > K; br_if 0; v = n; return v }`: the code after
