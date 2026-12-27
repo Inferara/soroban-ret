@@ -178,38 +178,64 @@ none:
 - the check is still a test of the parameters alone to a plain panic (a
   `bool` that is false, a `Vec`'s length for equality);
 - the `if`'s own test is one read exactly: one of those, a `u32`
-  parameter or a length by order or equality in the forms already
-  decoded, or an `i32` parameter for equality. Under any other test the
-  check stays lost, as before. `i == -1` on an `i32` is compiled to an
-  unsigned order compare and would have printed `i >= -4294967296`.
+  parameter or the length of a `Vec` parameter by order or equality in
+  the forms already decoded, or an `i32` parameter for equality. Under
+  any other test the check stays lost, as before. `i == -1` on an `i32`
+  is compiled to an unsigned order compare and would have printed `i >=
+  -4294967296`. A length counts only when it is a parameter's: the
+  length of a list read from storage is read again where the test is
+  printed, after a write that came between, and one a call returned is a
+  `Val` there, with no `len` (PR #283 review).
 
 An `i32` parameter's payload masked and compared with `N << 32` for
 equality is now read as `i == N`. Without the mask it printed the raw
 constant (`i == -8589934592` for `-2`), which does not compile; one
 contract in the measurement below did so before this change. A region
 branching on such a test is admitted to the rewrite of the next entry as
-a `u32`'s is, for equality only.
+a `u32`'s is, for equality only. It is read in a helper the decompiler
+inlines as well, where a value chosen by it is passed to an outlined
+`set`: a helper is lifted with no parameters of its own, and the payload,
+read by the declared type of `i`, came out there as a hole (PR #283
+review).
 
-Measured on 2016 one-function contracts built with soroban-sdk 30.1.0: 62
-change. Before, the equivalence gate found 52 of them behaving
-differently from the original and 1 not compiling; the other 9 lost the
-same check where the gate has no case (it calls a `u32` with 0, 1, 2, the
-maximum and one random value, an `i32` with the minimum, -1, 0, 1, the
-maximum and one random value, and they test `n == 3` or `n == -2`). Now
-all 62 compile and every case of each matches. Mainnet output is
-unchanged, and so is every earlier fixture.
+Typed integer constants chosen by a test and stored keep their type
+(`&if i == 1 { 2u32 } else { 3u32 }`). Nothing else types the stored
+value, and bare the two were stored as an `i32`, on a `u32` parameter's
+test too.
 
-Three contracts hold it: `test_arm_u32` (`n > 1`) and `test_arm_i32`
+Measured on 2096 one-function contracts built with soroban-sdk 30.1.0: 91
+change.
+
+- 62 for the check in an arm. Before, the equivalence gate found 52 of
+  them behaving differently from the original and 1 not compiling; the
+  other 9 lost the same check where the gate has no case (it calls a
+  `u32` with 0, 1, 2, the maximum and one random value, an `i32` with the
+  minimum, -1, 0, 1, the maximum and one random value, and they test `n
+  == 3` or `n == -2`). Now all 62 compile and every case of each matches.
+- 29 for a stored value chosen by a test on a parameter. Before, the 20
+  on an `i32` did not compile (`if i == 4294967296 { 2 } else { 3 }`) and
+  the 9 on a `u32` differed from the original in every case, the numbers
+  stored as `i32`s. Now all 29 compile and every case of each matches.
+
+Mainnet output is unchanged, and so is every earlier fixture.
+
+Four contracts hold it: `test_arm_u32` (`n > 1`) and `test_arm_i32`
 (`i == 1`) at the default level, `test_i32_at` (`i == 1`) at `opt-level =
-3` with no link-time optimization. Each decompiles with no hole and
-matches the original in all 384 of its cases. The hole ceilings are
+3` with no link-time optimization, each matching the original in all 384
+of its cases; and `test_i32_pick` (one of two `u32`s chosen by `i == 1`
+and stored, at `opt-level = 3`, optimized outside the CLI at `-O1`), in
+all 48 of its cases. Each decompiles with no hole. The hole ceilings are
 unchanged.
 
 Not fixed here: a check under an `i32` compared by order or with `-1`,
 under a second `if` on a `bool` that is true, or one of two checks under
 an `if` and its `else if`. Of 80 more builds made for these forms, 8 are
 among the 62; of the other 72, 56 still behave differently from the
-original and 2 do not compile.
+original and 2 do not compile. Nor a check under an `if` on the length
+of anything but a `Vec` parameter (the 40 builds made for it decompile
+as on the base), or a value chosen by a test on a `u32` parameter where
+the test itself is lost in an inlined helper (1 build; a hole, as on the
+base).
 
 ### Fixed — code under an `if` on a `u32` parameter stays under it (issue #66)
 

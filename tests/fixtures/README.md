@@ -62,7 +62,7 @@ run `soroban-ret --info <fixture>` to read it back.
 | `test_contracttrait_path_super.wasm` | rs-soroban-sdk | Trait referenced via `super::` path |
 | `test_workspace_contract.wasm` | rs-soroban-sdk | Multi-crate workspace contract |
 | `sdk30/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the five fixtures-src contracts rebuilt with soroban-sdk 30.0.0 (see below) |
-| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and twenty-two small contracts built only that way (see below) |
+| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and twenty-three small contracts built only that way (see below) |
 
 ## Rebuilds with newer SDKs (`sdk30/`)
 
@@ -276,15 +276,28 @@ arm_i32 i32_at`):
   (`i == 1`). The region is rewritten to nested `if`s as a `u32`'s is
   (`sdk30_1_check_under_an_if_on_an_i32_parameter_stays_under_it`).
 
+One more from that PR's review (`WASM_OPT=wasm-opt WASM_OPT_LEVEL=-O1
+scripts/build-fixtures-sdk.sh 30.1.0 i32_pick`):
+
+- `test_i32_pick.wasm` (`tests/fixtures-src/i32_pick`), built with
+  `opt-level = 3` and no link-time optimization, optimized outside the
+  CLI at `-O1`: one of two `u32` numbers, chosen by `i == 1` on an `i32`
+  parameter, is stored. In this build the store is a helper the
+  decompiler inlines, lifted with no parameters of its own; the payload
+  of `i` was not read there and the stored value came out as a hole. It
+  is `&if i == 1 { 2u32 } else { 3u32 }`, the numbers with their type
+  (`sdk30_1_value_chosen_by_an_i32_equality_is_read_in_an_inlined_helper`).
+
 The constants are ones the equivalence gate calls with (it calls a `u32`
 with 0, 1, 2, the maximum and one random value, an `i32` with the minimum,
 -1, 0, 1, the maximum and one random value), so its cases take both sides
 of each `if`.
 
-Twelve of the twenty-two carry holes, so the compile-back gate skips them
+Twelve of the twenty-three carry holes, so the compile-back gate skips them
 (not `test_bounded_store`, `test_flag_store`, `test_checked_flag`,
 `test_checked_len`, `test_u32_above`, `test_u32_at`, `test_u32_error`,
-`test_arm_u32`, `test_arm_i32` or `test_i32_at`); the equivalence gate
+`test_arm_u32`, `test_arm_i32`, `test_i32_at` or `test_i32_pick`); the
+equivalence gate
 runs what they do read against the original.
 
 ## Reference sources for accuracy scoring
