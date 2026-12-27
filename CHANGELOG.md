@@ -199,6 +199,9 @@ body }` the walk kept the value a local had before the block unless the
 body's was better known. A constant the body replaced with a value that
 is not a constant is neither of the two alone: it is now unknown
 (`forget_constants_the_body_replaced`), and the output has a hole there.
+Only where the body runs on to the block's end: past a body that ends in
+a `return` or a trap, the code after the block is the branch's path
+alone and the local is what it was (PR #286 review).
 Not wider: taking any replaced value for unknown turned nine fixtures'
 correct `a + b` and stored arguments into holes.
 
@@ -219,8 +222,9 @@ the default stands in for). So for `4u32` the gate's count gets worse:
 
 Two contracts hold it: `test_skip_read` (no hole, 120 of 120 cases match)
 and `test_skip_default` (a hole for the stored value; 72 of 120 cases
-match and 48 reach it). The hole count of the SDK 30.1 contracts goes
-from 4224 cases in 20 functions to 4272 in 21, under the ceilings.
+match and 48 reach it). Those 48 cases and that one function are added
+to the equivalence gate's hole ceilings: 22282 cases in 237 functions,
+from 22234 in 236.
 
 Still wrong in these builds, as on `main`: a contract call or a storage
 read under an `if` on an `Option` or on a `u32` can lose its `if` and run

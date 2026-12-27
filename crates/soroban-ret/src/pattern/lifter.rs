@@ -13424,7 +13424,13 @@ impl<'a> LiftContext<'a> {
                                 &body_ctx.locals,
                                 post,
                             );
-                            if !body_terminates && !is_static_condition(&cond_val) {
+                            // Not past a body that never reaches the
+                            // block's end: the code after is the branch's
+                            // path alone, with the local as it was.
+                            if !body_terminates
+                                && !never_falls_through(post)
+                                && !is_static_condition(&cond_val)
+                            {
                                 self.forget_constants_the_body_replaced(
                                     &pre_branch_locals,
                                     &body_ctx.locals,
@@ -60321,6 +60327,59 @@ mod tests {
         ]
         .concat();
         assert_eq!(raw(after), [0, 1]);
+    }
+
+    /// `v = 5; block { n > K; br_if 0; v = n; return v }`: the code after
+    /// the block is reached only by the branch, with `v` still `5`. The
+    /// body's write does not make it unknown (PR #286 review: a `return`
+    /// at the top level has emitted no statement, so the body did not look
+    /// like one that ends). A body that runs on to the block's end does.
+    #[test]
+    fn a_constant_is_kept_past_a_skipped_block_that_returns() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
+        let params = vec![FnParam {
+            name: "n".to_string(),
+            type_def: ScSpecTypeDef::U32,
+        }];
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let after = |end: Vec<WI>| {
+            let locals = vec![StackVal::Param("n".to_string()), StackVal::I64(0)];
+            let mut ctx = LiftContext::new(&wasm, &reg, &params, &rt, locals, 1);
+            let body: Vec<WI> = [
+                vec![
+                    WI::LocalGet(0),
+                    WI::I64Const(7),
+                    WI::I64GtS,
+                    WI::BrIf(0),
+                    WI::LocalGet(0),
+                    WI::I64Const(1),
+                    WI::I64Add,
+                    WI::LocalSet(1),
+                ],
+                end,
+            ]
+            .concat();
+            let blocks = [
+                SB::Instruction(WI::I64Const(5)),
+                SB::Instruction(WI::LocalSet(1)),
+                SB::Block {
+                    block_type: BlockType::Empty,
+                    body: body.into_iter().map(SB::Instruction).collect(),
+                },
+            ];
+            ctx.lift_structured(&blocks);
+            ctx.locals[1].clone()
+        };
+        {
+            cov_mark::check_count!(guarded_constant_replaced_by_the_body, 0);
+            assert_eq!(after(vec![WI::LocalGet(1), WI::Return]), StackVal::I64(5));
+            assert_eq!(after(vec![WI::Unreachable]), StackVal::I64(5));
+        }
+        cov_mark::check!(guarded_constant_replaced_by_the_body);
+        assert_eq!(after(vec![]), StackVal::Unknown);
     }
 
     /// After `block { c; br_if 0; body }`, a constant a local held and the
