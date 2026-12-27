@@ -194,10 +194,10 @@ taken: its tests come out against the raw constant.
 Measured on 1792 one-function contracts built with soroban-sdk 30.1.0:
 33 change, all of them from a wrong reading (the check on every call, or
 gone) to one the equivalence gate finds no divergence in, 31 of them with
-every case matching. Of the 96 that test a `u32` parameter by each of the
-six comparisons, 20 behaved differently from the original before and none
-of those do now. Mainnet output is unchanged, and so is every earlier
-fixture.
+every case matching. Of the 96 with a check under an `if` on a `u32`
+parameter, by each of the six comparisons, 50 behaved differently from
+the original before; 20 of those are fixed and 30 remain. Mainnet output
+is unchanged, and so is every earlier fixture.
 
 Two contracts hold the two forms, `test_u32_above` and `test_u32_at`. Both
 decompile with no hole and match the original in all 384 of their cases.
