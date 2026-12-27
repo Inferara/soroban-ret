@@ -8309,6 +8309,10 @@ impl<'a> LiftContext<'a> {
         };
         self.loop_entry_store_hole(instr);
         self.drop_the_statement_of_a_len_a_compare_reads(instr);
+        if self.two_lengths_compared_through_xor(instr) {
+            self.note_local_get(instr);
+            return;
+        }
         let depth = self.stack.len();
         self.stale_reads.retain(|at| *at < depth);
         let stale_against_a_len = self.compares_a_length_with_a_stale_loop_local(instr);
@@ -8420,6 +8424,57 @@ impl<'a> LiftContext<'a> {
             }
             self.stmts.truncate(start);
         }
+    }
+
+    /// `(a.len() ^ b.len()) <u 2^32`, or `>=u`: are the two lengths equal?
+    /// Each is a `U32Val`, the length in its high half over one tag, so
+    /// the low half of their `xor` is zero and the high half is zero when
+    /// the lengths are equal (`if a.len() != b.len()` at `opt-level = 3`,
+    /// which read `if b.len() >= 1`: the `xor` was unknown, and the last
+    /// length statement was guessed into its place). Lifts the compare
+    /// and returns `true`.
+    fn two_lengths_compared_through_xor(&mut self, instr: &crate::wasm::ir::WasmInstr) -> bool {
+        use crate::ir::optimizer::discarded_pure_len;
+        use crate::wasm::ir::WasmInstr as W;
+        let op = match instr {
+            W::I64LtU => CmpOp::Eq,
+            W::I64GeU => CmpOp::Ne,
+            _ => return false,
+        };
+        let n = self.stack.len();
+        if n < 2 || to_u64(&self.stack[n - 1]) != Some(1 << 32) {
+            return false;
+        }
+        let StackVal::BinOp(a, BinOper::Xor, b) = &self.stack[n - 2] else {
+            return false;
+        };
+        if !(is_len_call(a) && is_len_call(b)) {
+            return false;
+        }
+        let (a, b) = ((**a).clone(), (**b).clone());
+        // The statements of the lengths it read go with the compare.
+        let run = self
+            .stmts
+            .iter()
+            .rev()
+            .take_while(|s| discarded_pure_len(s).is_some())
+            .count();
+        let start = self.stmts.len() - run;
+        let reads = |s: &SorobanStmt| {
+            discarded_pure_len(s).is_some_and(|len| {
+                [&a, &b]
+                    .iter()
+                    .any(|v| matches!(v, StackVal::HostCallResult(e) if **e == *len))
+            })
+        };
+        if self.stmts[start..].iter().any(reads) {
+            self.stmts.truncate(start);
+        }
+        cov_mark::hit!(two_lengths_compared_through_xor);
+        self.stack.truncate(n - 2);
+        self.stack
+            .push(StackVal::Compare(Shared::new(a), op, Shared::new(b)));
+        true
     }
 
     /// Does `val` hold a parameter's length: the call, a binding of it, or
@@ -11214,6 +11269,16 @@ impl<'a> LiftContext<'a> {
                     | (StackVal::I64(_), StackVal::I128Limb { .. })
                         if self.exact_function =>
                     {
+                        self.stack.push(StackVal::BinOp(
+                            Shared::new(a),
+                            BinOper::Xor,
+                            Shared::new(b),
+                        ));
+                    }
+                    // Two lengths, for their compare through it
+                    // ([`Self::two_lengths_compared_through_xor`]). It
+                    // reads as unknown everywhere else.
+                    _ if is_len_call(&a) && is_len_call(&b) => {
                         self.stack.push(StackVal::BinOp(
                             Shared::new(a),
                             BinOper::Xor,

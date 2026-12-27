@@ -5590,10 +5590,18 @@ pub fn integer_flag_conditions(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
         // A collection's `len()` is a `u32`: as a branch condition the
         // WASM tests it nonzero (issue #66: blend's `new_auction` rendered
         // `if positions.len() { panic_with_error!(InvalidBid) }`, E0308).
-        let is_len = |e: &SorobanExpr| {
-            matches!(e, SorobanExpr::MethodCall { method, args, .. }
-                if method == "len" && args.is_empty())
-        };
+        // So is a number made from one (`if path.len() - 1 { loop { .. } }`
+        // for `0..path.len() - 1`).
+        fn is_len(e: &SorobanExpr) -> bool {
+            match e {
+                SorobanExpr::MethodCall { method, args, .. } => method == "len" && args.is_empty(),
+                SorobanExpr::Add(a, b) | SorobanExpr::Sub(a, b) | SorobanExpr::Mul(a, b) => {
+                    (is_len(a) && (is_len(b) || is_int_literal(b)))
+                        || (is_int_literal(a) && is_len(b))
+                }
+                _ => false,
+            }
+        }
         let is_flag =
             |e: &SorobanExpr| is_len(e) || name_of(e).is_some_and(|n| flags.get(&n) == Some(&true));
         stmts
