@@ -463,6 +463,13 @@ fn generate_expr_base(expr: &SorobanExpr) -> TokenStream {
                     let literal = generate_suffixed_scalar(value);
                     quote! { &#literal }
                 }
+                // Nor one of several literals chosen by a test: bare, `if
+                // n == 1 { 2 } else { 3 }` over two `u32`s is stored as an
+                // `i32`.
+                SorobanExpr::Select { .. } if !v_never => match typed_choice(value) {
+                    Some(choice) => quote! { &(#choice) },
+                    None => ref_arg(value),
+                },
                 _ => ref_arg(value),
             };
             match (k_never, v_never) {
@@ -1440,6 +1447,54 @@ fn typed_scalar(e: &SorobanExpr) -> Option<TokenStream> {
         }
         _ => None,
     }
+}
+
+/// A value chosen by a test (a wasm `select`, or a chain of them) with a
+/// typed integer constant among the values to choose from: as
+/// [`generate_expr`] writes it, with those constants carrying their type.
+/// `None` where no arm is such a constant, and the choice is typed by
+/// what its arms are.
+fn typed_choice(e: &SorobanExpr) -> Option<TokenStream> {
+    use SorobanExpr as E;
+    fn typed(e: &SorobanExpr) -> bool {
+        match e {
+            E::U32Literal(_) | E::U64Literal(_) | E::U128Literal(_) | E::I128Literal(_) => true,
+            E::Select {
+                then_val, else_val, ..
+            } => typed(then_val) || typed(else_val),
+            _ => false,
+        }
+    }
+    fn arm(e: &SorobanExpr) -> TokenStream {
+        match e {
+            E::U32Literal(_) | E::U64Literal(_) | E::U128Literal(_) | E::I128Literal(_) => {
+                generate_suffixed_scalar(e)
+            }
+            E::Select { .. } if typed(e) && !is_never_rooted(e) => choice(e),
+            _ => generate_expr_prec(e, 0, false),
+        }
+    }
+    fn choice(e: &SorobanExpr) -> TokenStream {
+        let E::Select {
+            cond,
+            then_val,
+            else_val,
+        } = e
+        else {
+            return generate_expr_prec(e, 0, false);
+        };
+        let c = generate_expr_prec(cond, 0, false);
+        let a = arm(then_val);
+        let b = arm(else_val);
+        // A choice among several reads as one chain, as `generate_expr`
+        // writes it.
+        if matches!(else_val.as_ref(), E::Select { .. }) && !is_never_rooted(else_val) {
+            quote! { if #c { #a } else #b }
+        } else {
+            quote! { if #c { #a } else { #b } }
+        }
+    }
+    (matches!(e, E::Select { .. }) && typed(e) && !is_never_rooted(e)).then(|| choice(e))
 }
 
 fn generate_suffixed_scalar(e: &SorobanExpr) -> TokenStream {
@@ -5177,6 +5232,81 @@ mod generate_stmt_tests {
         assert_eq!(
             generate_expr(&sel(SorobanExpr::UnknownVal)).to_string(),
             "todo ! (\"unknown value\")"
+        );
+    }
+
+    /// Typed integer constants chosen by a test and stored keep their
+    /// type: nothing else types the stored value, and bare they are stored
+    /// as an `i32` (PR #283 review's contract, on a `u32` and an `i32`
+    /// parameter alike).
+    #[test]
+    fn stored_constants_chosen_by_a_test_keep_their_type() {
+        let sel = |cond: SorobanExpr, a: SorobanExpr, b: SorobanExpr| SorobanExpr::Select {
+            cond: Box::new(cond),
+            then_val: Box::new(a),
+            else_val: Box::new(b),
+        };
+        let flag = || SorobanExpr::Param("flag".into());
+        let other = || SorobanExpr::Param("other".into());
+        let set = |value: SorobanExpr| {
+            generate_expr(&SorobanExpr::StorageSet {
+                storage_type: StorageType::Persistent,
+                key: Box::new(SorobanExpr::SymbolLiteral("k".into())),
+                value: Box::new(value),
+            })
+            .to_string()
+        };
+        let two = sel(
+            flag(),
+            SorobanExpr::U32Literal(2),
+            SorobanExpr::U32Literal(3),
+        );
+        assert!(
+            set(two.clone()).ends_with(", & (if flag { 2u32 } else { 3u32 }))"),
+            "got: {}",
+            set(two)
+        );
+        // A chain of choices reads as one, every constant typed; an arm
+        // that is no constant is written as it is.
+        let chain = sel(
+            flag(),
+            SorobanExpr::U64Literal(2),
+            sel(
+                other(),
+                SorobanExpr::U64Literal(3),
+                SorobanExpr::Param("n".into()),
+            ),
+        );
+        assert!(
+            set(chain.clone())
+                .ends_with(", & (if flag { 2u64 } else if other { 3u64 } else { n }))"),
+            "got: {}",
+            set(chain)
+        );
+        // No typed constant among the arms: the choice is typed by them.
+        let plain = sel(
+            flag(),
+            SorobanExpr::I32Literal(8),
+            SorobanExpr::Param("i".into()),
+        );
+        assert_eq!(typed_choice(&plain).map(|t| t.to_string()), None);
+        assert!(
+            set(plain.clone()).ends_with(", & (if flag { 8 } else { i }))"),
+            "got: {}",
+            set(plain)
+        );
+        // A lost test is still one hole, and the store says so.
+        let lost = sel(
+            SorobanExpr::UnknownVal,
+            SorobanExpr::U32Literal(2),
+            SorobanExpr::U32Literal(3),
+        );
+        assert_eq!(typed_choice(&lost).map(|t| t.to_string()), None);
+        assert!(
+            set(lost.clone()).contains("set :: < _ , soroban_sdk :: Val >")
+                && set(lost.clone()).ends_with("todo ! (\"unknown value\"))"),
+            "got: {}",
+            set(lost)
         );
     }
 }

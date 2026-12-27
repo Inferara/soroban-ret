@@ -6192,6 +6192,126 @@ fn sdk30_1_param_check_only_some_calls_reach_is_not_written() {
     );
 }
 
+/// A check under an `if` on a `u32` parameter, at `opt-level = 3` (issue
+/// #66). The `if` is a branch out of two blocks around the check; the walk
+/// passed over it and read the check as made on every call, so `n` of 1
+/// with three items succeeded in the contract and panicked in the output.
+/// The region is rewritten to nested `if`s before it is read: by order
+/// (`n > 3`, the parameter compared as it arrived) and by equality (`n ==
+/// 2`, its payload masked). Both constants are ones the equivalence gate
+/// calls with.
+#[test]
+fn sdk30_1_check_under_an_if_on_a_u32_parameter_stays_under_it() {
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_u32_above.wasm"
+    ))
+    .unwrap();
+    assert!(
+        fn_body_squashed(&src, "store_above").contains(
+            "if n < 4 { } else { if items.len() != 5 { panic!(); } } env.storage().persistent().set(&symbol_short!(\"k\"), &name);"
+        ),
+        "the check is under the order test:\n{src}"
+    );
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_u32_at.wasm"
+    ))
+    .unwrap();
+    assert!(
+        fn_body_squashed(&src, "store_at").contains(
+            "if n != 2 { } else { if items.len() != 5 { panic!(); } } env.storage().persistent().set(&symbol_short!(\"k\"), &name);"
+        ),
+        "the check is under the equality test:\n{src}"
+    );
+}
+
+/// The same `if` with a contract error under it in place of the plain
+/// panic (PR #282 review). The call that fails with the error runs on into
+/// the trap the argument checks branch to, and with the region rewritten
+/// the check of the `Symbol` argument came out as `if todo!() { panic!();
+/// }` in front of everything: a hole every call hit. The function is not
+/// taken, and comes out as before: the store, with the check and its error
+/// lost (issue #66, still open).
+#[test]
+fn sdk30_1_contract_error_under_an_if_on_a_u32_parameter_adds_no_hole() {
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_u32_error.wasm"
+    ))
+    .unwrap();
+    assert_eq!(
+        fn_body_squashed(&src, "store_or_fail"),
+        "{ env.storage().persistent().set(&symbol_short!(\"k\"), &name); }",
+        "the store alone, as before:\n{src}"
+    );
+}
+
+/// `if n > 1 { if items.len() != 5 { panic!() } }` at the default
+/// `opt-level = "z"`: a WASM `if` with the check alone in its arm, a branch
+/// to the trap. The walk passed over the branch, the arm came out empty and
+/// the `if` was dropped, so the output was the store alone and accepted
+/// calls the contract refuses. The check is written in the arm, under the
+/// `if`: its test is one read exactly. The same on an `i32` compared for
+/// equality, whose payload is masked and compared with `1 << 32`.
+#[test]
+fn sdk30_1_check_in_the_arm_of_an_if_on_a_parameter_is_written_there() {
+    cov_mark::check!(branch_to_a_bare_trap_written_as_its_guard);
+    cov_mark::check!(masked_i32_param_compare_decoded);
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_arm_u32.wasm"
+    ))
+    .unwrap();
+    assert_eq!(
+        fn_body_squashed(&src, "store_past_one"),
+        "{ if n >= 2 { if items.len() != 5 { panic!(); } } env.storage().persistent().set(&symbol_short!(\"k\"), &name); }",
+        "the check is in the arm:\n{src}"
+    );
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_arm_i32.wasm"
+    ))
+    .unwrap();
+    assert_eq!(
+        fn_body_squashed(&src, "store_at_one"),
+        "{ if i == 1 { if items.len() != 5 { panic!(); } } env.storage().persistent().set(&symbol_short!(\"k\"), &name); }",
+        "the check is in the arm, the test in the `i32` domain:\n{src}"
+    );
+}
+
+/// The `i32` equality at `opt-level = 3` with no link-time optimization:
+/// a branch out of two blocks around the check, as for a `u32`
+/// (`test_u32_at`). The region is rewritten to nested `if`s before it is
+/// read, an `i32` parameter being taken for its masked equality.
+#[test]
+fn sdk30_1_check_under_an_if_on_an_i32_parameter_stays_under_it() {
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_i32_at.wasm"
+    ))
+    .unwrap();
+    assert_eq!(
+        fn_body_squashed(&src, "store_at_one"),
+        "{ if i != 1 { } else { if items.len() != 5 { panic!(); } } env.storage().persistent().set(&symbol_short!(\"k\"), &name); }",
+        "the check is under the equality test:\n{src}"
+    );
+}
+
+/// One of two `u32` numbers chosen by `i == 1` on an `i32` parameter,
+/// stored through a helper the decompiler inlines: a `select` on the
+/// parameter's masked payload, read in a context lifted with no parameters
+/// of its own. The payload was not read there and the stored value came
+/// out as a hole (PR #283 review). The numbers keep their type: bare, they
+/// are stored as an `i32`.
+#[test]
+fn sdk30_1_value_chosen_by_an_i32_equality_is_read_in_an_inlined_helper() {
+    cov_mark::check!(masked_i32_param_compare_decoded);
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_i32_pick.wasm"
+    ))
+    .unwrap();
+    assert!(
+        squashed(&src).contains(".set(&symbol_short!(\"i\"), &if i == 1 { 2u32 } else { 3u32 });"),
+        "the test is in the `i32` domain and the numbers are `u32`:\n{src}"
+    );
+    assert!(!src.contains("todo!"), "no hole:\n{src}");
+}
+
 /// A parameter declared `Val`, refused with a plain `panic!()` unless it is
 /// a `u32`, before a stored `u128` (found by a sweep after PR #280 review,
 /// round 8). The check is an `if` on the parameter's tag with a trap in it.

@@ -1,0 +1,40 @@
+# Source for the `tests/fixtures/sdk30_1/test_arm_u32.wasm` fixture
+# (issue #66).
+#
+# One function: under `if n > 1` on a `u32` parameter, a plain `panic!()`
+# unless a list holds five items; then a `Symbol` is stored. Built with the
+# profile `stellar contract init` writes
+# (`scripts/build-fixtures-sdk.sh 30.1.0 arm_u32`).
+#
+# At this level the `if` is a WASM `if` with the check alone in its arm, a
+# branch to the trap. The decompiler passed over the branch, the arm came
+# out empty and the `if` was dropped: the store alone, the check lost with
+# nothing marking it. The check is now written in the arm. Built once and
+# the resulting wasm is committed under tests/fixtures/; see
+# tests/fixtures/README.md. Standalone (see the last section) so it is not
+# pulled into the main cargo workspace.
+[package]
+name = "test_arm_u32"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = "=26.0.1"
+
+# The release profile of a `stellar contract init` project.
+[profile.release]
+opt-level = "z"
+overflow-checks = true
+debug = 0
+strip = "symbols"
+debug-assertions = false
+panic = "abort"
+codegen-units = 1
+lto = true
+
+[workspace]

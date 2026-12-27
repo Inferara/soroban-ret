@@ -160,6 +160,150 @@ contracts add 3936 in twenty functions, the arithmetic and the stored
 amounts left as holes, so the ceilings are 21946 and 236;
 `test_bounded_store` has no hole and matches in all of its 192 cases.
 
+### Fixed — a check in the arm of an `if` on a parameter is written there (issue #66)
+
+At the default `opt-level = "z"`, `if n > 3 { if items.len() != 5 {
+panic!() } }` is a WASM `if` with the check alone in its arm, a branch to
+the trap. The walk passed over the branch, the arm came out empty and the
+`if` was dropped. The output was the store alone, with nothing marking
+the loss, and accepted calls the contract refuses.
+
+A check passed over is written as its guard only where no branch goes
+around it (the entry below). An arm of an `if` on the function's own line
+now counts: every call that takes the arm reaches the check, and what is
+written for it stands in the arm, under the `if`. Two conditions keep
+that from bringing a wrong `if` into the output where before there was
+none:
+
+- the check is still a test of the parameters alone to a plain panic (a
+  `bool` that is false, a `Vec`'s length for equality);
+- the `if`'s own test is one read exactly: one of those, a `u32`
+  parameter or the length of a `Vec` parameter by order or equality in
+  the forms already decoded, or an `i32` parameter for equality. Under
+  any other test the check stays lost, as before. `i == -1` on an `i32`
+  is compiled to an unsigned order compare and would have printed `i >=
+  -4294967296`. A length counts only when it is a parameter's: the
+  length of a list read from storage is read again where the test is
+  printed, after a write that came between, and one a call returned is a
+  `Val` there, with no `len` (PR #283 review).
+
+An `i32` parameter's payload masked and compared with `N << 32` for
+equality is now read as `i == N`. Without the mask it printed the raw
+constant (`i == -8589934592` for `-2`), which does not compile; one
+contract in the measurement below did so before this change. A region
+branching on such a test is admitted to the rewrite of the next entry as
+a `u32`'s is, for equality only. It is read in a helper the decompiler
+inlines as well, where a value chosen by it is passed to an outlined
+`set`: a helper is lifted with no parameters of its own, and the payload,
+read by the declared type of `i`, came out there as a hole (PR #283
+review).
+
+Typed integer constants chosen by a test and stored keep their type
+(`&if i == 1 { 2u32 } else { 3u32 }`). Nothing else types the stored
+value, and bare the two were stored as an `i32`, on a `u32` parameter's
+test too.
+
+Measured on 2096 one-function contracts built with soroban-sdk 30.1.0: 91
+change.
+
+- 62 for the check in an arm. Before, the equivalence gate found 52 of
+  them behaving differently from the original and 1 not compiling; the
+  other 9 lost the same check where the gate has no case (it calls a
+  `u32` with 0, 1, 2, the maximum and one random value, an `i32` with the
+  minimum, -1, 0, 1, the maximum and one random value, and they test `n
+  == 3` or `n == -2`). Now all 62 compile and every case of each matches.
+- 29 for a stored value chosen by a test on a parameter. Before, the 20
+  on an `i32` did not compile (`if i == 4294967296 { 2 } else { 3 }`) and
+  the 9 on a `u32` differed from the original in every case, the numbers
+  stored as `i32`s. Now all 29 compile and every case of each matches.
+
+Mainnet output is unchanged, and so is every earlier fixture.
+
+Four contracts hold it: `test_arm_u32` (`n > 1`) and `test_arm_i32`
+(`i == 1`) at the default level, `test_i32_at` (`i == 1`) at `opt-level =
+3` with no link-time optimization, each matching the original in all 384
+of its cases; and `test_i32_pick` (one of two `u32`s chosen by `i == 1`
+and stored, at `opt-level = 3`, optimized outside the CLI at `-O1`), in
+all 48 of its cases. Each decompiles with no hole. The hole ceilings are
+unchanged.
+
+Not fixed here: a check under an `i32` compared by order or with `-1`,
+under a second `if` on a `bool` that is true, or one of two checks under
+an `if` and its `else if`. Of 80 more builds made for these forms, 8 are
+among the 62; of the other 72, 56 still behave differently from the
+original and 2 do not compile. Nor a check under an `if` on the length
+of anything but a `Vec` parameter (the 40 builds made for it decompile
+as on the base), or a value chosen by a test on a `u32` parameter where
+the test itself is lost in an inlined helper (1 build; a hole, as on the
+base).
+
+### Fixed — code under an `if` on a `u32` parameter stays under it (issue #66)
+
+At `opt-level = 3` without link-time optimization,
+
+```rust
+if n > 3 {
+    if items.len() != 5 { panic!() }
+}
+```
+
+came out as `if items.len() != 5 { panic!(); }` on every call: `n` of 1
+with three items succeeds in the contract and panicked in the output. The
+`if` on `n` is a branch out of two blocks, around the check, and the walk
+passes over a branch it has no statement for.
+
+A region with such a branch is now rewritten to nested `if`s before it is
+read, by the pass that already does so for regions on a `bool` or an
+`i128` parameter (issue #74). A region is taken when it branches on a
+`u32` parameter, read from the local it arrived in, compared with a
+constant in one of the forms the lifter decodes exactly:
+
+- `v <u N << 32` (`n < N`) and `v >u (N << 32) - 1` (`n >= N`), the
+  parameter as it arrived;
+- `(v & 0xFFFF_FFFF_0000_0000) == N << 32` and `!=`, its payload masked.
+
+Rewriting a region lifts its whole function exactly, which brings every
+other test in the function into the output, and most are not read exactly.
+A list length against a parameter is a `xor` of two `Val`s and came out as
+a wrong length test; an equality on an `i32` parameter or a list element
+came out against the raw constant; a length narrowed to a byte lost its
+mask; an overflow check printed `u == -1`; a `u64` store read before came
+out behind a hole. So the function has to be made only of what is read
+exactly. The 64-bit operations it may hold are the two forms above (the
+second also on the result of `vec_len`), tag checks, constants and stores
+to the frame; besides those, locals, the 32-bit operations of a tag check
+and of the frame pointer, branches, and calls of host functions that
+return and of functions that only panic. Anything else (a load, a shift,
+any arithmetic, a call of the contract's own code) leaves the function as
+it was. An `i32` parameter is not taken.
+
+The host's `fail_with_error` does not return, and is not on the list.
+`panic_with_error!` under the `if` runs on into the trap the argument
+checks branch to, and the check of a `Symbol` argument then came out as
+`if todo!() { panic!(); }` in front of everything: a hole every call hit.
+As a second guard, a function that comes out of such a rewrite with a
+hole in its output is lifted again without it.
+
+Measured on 1936 one-function contracts built with soroban-sdk 30.1.0: 22
+change, and the equivalence gate finds every case of all 22 matching the
+original; 19 of them behaved differently before. Of the 96 with a check
+under an `if` on a `u32` parameter, by each of the six comparisons, 50
+behaved differently from the original before; 15 of those are fixed and 35
+remain. Mainnet output is unchanged, and so is every earlier fixture.
+
+Two contracts hold the two forms, `test_u32_above` (`n > 3`) and
+`test_u32_at` (`n == 2`; the equivalence gate calls a `u32` with 0, 1, 2,
+the maximum and one random value). Both decompile with no hole and match
+the original in all 384 of their cases.
+A third, `test_u32_error`, holds the contract error under the `if`: its
+output is unchanged from before this change (the store alone, the check
+lost). The hole ceilings are unchanged.
+
+Not fixed here: the same `if` at the default `opt-level = "z"`, where the
+check is still lost with nothing marking it; on an `i32` parameter; with a
+contract error under it; and in a function that does anything else outside
+the list above.
+
 ### Fixed — a check of a parameter in front of a plain panic is read (issue #66)
 
 `if !enabled { panic!() }` in front of a store came out as the store alone,

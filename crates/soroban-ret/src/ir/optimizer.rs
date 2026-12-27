@@ -2147,7 +2147,7 @@ fn remove_spurious_get(stmts: Vec<SorobanStmt>, nested: bool) -> Vec<SorobanStmt
 /// Remove match statements where all arms have empty bodies and if/else
 /// where both branches are empty.  These are SDK validation artifacts left
 /// behind after spurious `.get()`/`.len()` removal clears arm bodies.
-fn remove_empty_matches(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+pub(crate) fn remove_empty_matches(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
     let mut result = Vec::new();
     for stmt in stmts {
         match stmt {

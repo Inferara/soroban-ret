@@ -62,7 +62,7 @@ run `soroban-ret --info <fixture>` to read it back.
 | `test_contracttrait_path_super.wasm` | rs-soroban-sdk | Trait referenced via `super::` path |
 | `test_workspace_contract.wasm` | rs-soroban-sdk | Multi-crate workspace contract |
 | `sdk30/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the five fixtures-src contracts rebuilt with soroban-sdk 30.0.0 (see below) |
-| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and sixteen small contracts built only that way (see below) |
+| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and twenty-three small contracts built only that way (see below) |
 
 ## Rebuilds with newer SDKs (`sdk30/`)
 
@@ -235,10 +235,70 @@ Three for issue #66, with the default build
   exits of the block that encodes the value are both left on the stack.
   That is not fixed.
 
-Twelve of the sixteen carry holes, so the compile-back gate skips them (not
-`test_bounded_store`, `test_flag_store`, `test_checked_flag` or
-`test_checked_len`); the equivalence gate runs what they do read against the
-original.
+Three more for issue #66, built with `opt-level = 3` and no link-time
+optimization (their own `Cargo.toml` sets it;
+`scripts/build-fixtures-sdk.sh 30.1.0 u32_above u32_at`):
+
+- `test_u32_above.wasm` (`tests/fixtures-src/u32_above`) and
+  `test_u32_at.wasm` (`tests/fixtures-src/u32_at`): a check under an `if` on
+  a `u32` parameter (`n > 3`, `n == 2`), then a `Symbol` is stored. At this
+  level the `if` is a branch out of two blocks around the check, which the
+  walk passed over, so the check read as made on every call. The region is
+  rewritten to nested `if`s before it is read, and both functions have no
+  hole (`sdk30_1_check_under_an_if_on_a_u32_parameter_stays_under_it`).
+
+- `test_u32_error.wasm` (`tests/fixtures-src/u32_error`;
+  `scripts/build-fixtures-sdk.sh 30.1.0 u32_error`): `test_u32_at` with
+  `panic_with_error!` in place of `panic!()`. The call that fails with the
+  error runs on into the trap the argument checks branch to; with the
+  region rewritten, the check of the `Symbol` argument came out as
+  `if todo!() { panic!(); }` in front of everything. A function that calls
+  `fail_with_error` is not taken, and one that comes out of the rewrite
+  with a hole is lifted again as before
+  (`sdk30_1_contract_error_under_an_if_on_a_u32_parameter_adds_no_hole`).
+  The output is the store alone: the check and its error are lost with
+  nothing marking them, as on `main`. The equivalence gate does not see it,
+  because none of its cases calls with `n == 3`. That is not fixed.
+
+Three more for issue #66 (`scripts/build-fixtures-sdk.sh 30.1.0 arm_u32
+arm_i32 i32_at`):
+
+- `test_arm_u32.wasm` (`tests/fixtures-src/arm_u32`) and
+  `test_arm_i32.wasm` (`tests/fixtures-src/arm_i32`), built with the
+  profile `stellar contract init` writes: a check under an `if` on a
+  parameter (`n > 1` on a `u32`, `i == 1` on an `i32`), then a `Symbol` is
+  stored. At this level the `if` is a WASM `if` with the check alone in
+  its arm. The walk passed over the check, the arm came out empty and the
+  `if` was dropped: the store alone. The check is written in the arm
+  (`sdk30_1_check_in_the_arm_of_an_if_on_a_parameter_is_written_there`).
+- `test_i32_at.wasm` (`tests/fixtures-src/i32_at`), built with `opt-level
+  = 3` and no link-time optimization: `test_u32_at` on an `i32`
+  (`i == 1`). The region is rewritten to nested `if`s as a `u32`'s is
+  (`sdk30_1_check_under_an_if_on_an_i32_parameter_stays_under_it`).
+
+One more from that PR's review (`WASM_OPT=wasm-opt WASM_OPT_LEVEL=-O1
+scripts/build-fixtures-sdk.sh 30.1.0 i32_pick`):
+
+- `test_i32_pick.wasm` (`tests/fixtures-src/i32_pick`), built with
+  `opt-level = 3` and no link-time optimization, optimized outside the
+  CLI at `-O1`: one of two `u32` numbers, chosen by `i == 1` on an `i32`
+  parameter, is stored. In this build the store is a helper the
+  decompiler inlines, lifted with no parameters of its own; the payload
+  of `i` was not read there and the stored value came out as a hole. It
+  is `&if i == 1 { 2u32 } else { 3u32 }`, the numbers with their type
+  (`sdk30_1_value_chosen_by_an_i32_equality_is_read_in_an_inlined_helper`).
+
+The constants are ones the equivalence gate calls with (it calls a `u32`
+with 0, 1, 2, the maximum and one random value, an `i32` with the minimum,
+-1, 0, 1, the maximum and one random value), so its cases take both sides
+of each `if`.
+
+Twelve of the twenty-three carry holes, so the compile-back gate skips them
+(not `test_bounded_store`, `test_flag_store`, `test_checked_flag`,
+`test_checked_len`, `test_u32_above`, `test_u32_at`, `test_u32_error`,
+`test_arm_u32`, `test_arm_i32`, `test_i32_at` or `test_i32_pick`); the
+equivalence gate
+runs what they do read against the original.
 
 ## Reference sources for accuracy scoring
 
