@@ -20173,7 +20173,19 @@ fn lift_function_body_once(
             &super::restructure::ParamLocals {
                 bools: &bool_locals,
                 i128s: &i128_locals,
-                u32s: &raw_u32_param_locals,
+                u32s: Some(super::restructure::U32Tests {
+                    locals: &raw_u32_param_locals,
+                    len_call: &|f| {
+                        wasm_module
+                            .imports
+                            .get_by_index(f)
+                            .is_some_and(|hf| hf.module == HostModule::Vec && hf.name == "vec_len")
+                    },
+                    plain_call: &|f| {
+                        wasm_module.imports.get_by_index(f).is_some()
+                            || is_plain_panic(wasm_module, f)
+                    },
+                }),
             },
             &|f| LOOP_REGIONS.with(|c| c.get()) && reads_contract_storage(wasm_module, f),
         );

@@ -185,26 +185,35 @@ constant in one of the forms the lifter decodes exactly:
   parameter as it arrived;
 - `(v & 0xFFFF_FFFF_0000_0000) == N << 32` and `!=`, its payload masked.
 
-It is left as it was when the parameter is tested any other way anywhere
-in it: against a constant of another shape, by a signed compare, or under
-another mask (`n as u8 != 4` masks one byte, and read with the mask dropped
-it came out as the parameter against `4 << 32`). An `i32` parameter is not
-taken: its tests come out against the raw constant.
+Rewriting a region lifts its whole function exactly, which brings every
+other test in the function into the output, and most are not read exactly.
+A list length against a parameter is a `xor` of two `Val`s and came out as
+a wrong length test; an equality on an `i32` parameter or a list element
+came out against the raw constant; a length narrowed to a byte lost its
+mask; an overflow check printed `u == -1`; a `u64` store read before came
+out behind a hole. So the function has to be made only of what is read
+exactly. The 64-bit operations it may hold are the two forms above (the
+second also on the result of `vec_len`), tag checks, constants and stores
+to the frame; besides those, locals, the 32-bit operations of a tag check
+and of the frame pointer, branches, and calls of host functions and of
+functions that only panic. Anything else (a load, a shift, any
+arithmetic, a call of the contract's own code) leaves the function as it
+was. An `i32` parameter is not taken.
 
-Measured on 1792 one-function contracts built with soroban-sdk 30.1.0:
-33 change, all of them from a wrong reading (the check on every call, or
-gone) to one the equivalence gate finds no divergence in, 31 of them with
-every case matching. Of the 96 with a check under an `if` on a `u32`
-parameter, by each of the six comparisons, 50 behaved differently from
-the original before; 20 of those are fixed and 30 remain. Mainnet output
-is unchanged, and so is every earlier fixture.
+Measured on 1856 one-function contracts built with soroban-sdk 30.1.0: 22
+change, and the equivalence gate finds every case of all 22 matching the
+original; 19 of them behaved differently before. Of the 96 with a check
+under an `if` on a `u32` parameter, by each of the six comparisons, 50
+behaved differently from the original before; 15 of those are fixed and 35
+remain. Mainnet output is unchanged, and so is every earlier fixture.
 
 Two contracts hold the two forms, `test_u32_above` and `test_u32_at`. Both
 decompile with no hole and match the original in all 384 of their cases.
 The hole ceilings are unchanged.
 
 Not fixed here: the same `if` at the default `opt-level = "z"`, where the
-check is still lost with nothing marking it, and on an `i32` parameter.
+check is still lost with nothing marking it; on an `i32` parameter; and in
+a function that does anything outside the list above.
 
 ### Fixed — a check of a parameter in front of a plain panic is read (issue #66)
 
