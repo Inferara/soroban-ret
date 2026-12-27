@@ -160,6 +160,57 @@ contracts add 3936 in twenty functions, the arithmetic and the stored
 amounts left as holes, so the ceilings are 21946 and 236;
 `test_bounded_store` has no hole and matches in all of its 192 cases.
 
+### Fixed — a check in the arm of an `if` on a parameter is written there (issue #66)
+
+At the default `opt-level = "z"`, `if n > 3 { if items.len() != 5 {
+panic!() } }` is a WASM `if` with the check alone in its arm, a branch to
+the trap. The walk passed over the branch, the arm came out empty and the
+`if` was dropped. The output was the store alone, with nothing marking
+the loss, and accepted calls the contract refuses.
+
+A check passed over is written as its guard only where no branch goes
+around it (the entry below). An arm of an `if` on the function's own line
+now counts: every call that takes the arm reaches the check, and what is
+written for it stands in the arm, under the `if`. Two conditions keep
+that from bringing a wrong `if` into the output where before there was
+none:
+
+- the check is still a test of the parameters alone to a plain panic (a
+  `bool` that is false, a `Vec`'s length for equality);
+- the `if`'s own test is one read exactly: one of those, a `u32`
+  parameter or a length by order or equality in the forms already
+  decoded, or an `i32` parameter for equality. Under any other test the
+  check stays lost, as before. `i == -1` on an `i32` is compiled to an
+  unsigned order compare and would have printed `i >= -4294967296`.
+
+An `i32` parameter's payload masked and compared with `N << 32` for
+equality is now read as `i == N`. Without the mask it printed the raw
+constant (`i == -8589934592` for `-2`), which does not compile; one
+contract in the measurement below did so before this change. A region
+branching on such a test is admitted to the rewrite of the next entry as
+a `u32`'s is, for equality only.
+
+Measured on 2016 one-function contracts built with soroban-sdk 30.1.0: 62
+change. Before, the equivalence gate found 52 of them behaving
+differently from the original and 1 not compiling; the other 9 lost the
+same check where the gate has no case (it calls a `u32` with 0, 1, 2, the
+maximum and one random value, an `i32` with the minimum, -1, 0, 1, the
+maximum and one random value, and they test `n == 3` or `n == -2`). Now
+all 62 compile and every case of each matches. Mainnet output is
+unchanged, and so is every earlier fixture.
+
+Three contracts hold it: `test_arm_u32` (`n > 1`) and `test_arm_i32`
+(`i == 1`) at the default level, `test_i32_at` (`i == 1`) at `opt-level =
+3` with no link-time optimization. Each decompiles with no hole and
+matches the original in all 384 of its cases. The hole ceilings are
+unchanged.
+
+Not fixed here: a check under an `i32` compared by order or with `-1`,
+under a second `if` on a `bool` that is true, or one of two checks under
+an `if` and its `else if`. Of 80 more builds made for these forms, 8 are
+among the 62; of the other 72, 56 still behave differently from the
+original and 2 do not compile.
+
 ### Fixed — code under an `if` on a `u32` parameter stays under it (issue #66)
 
 At `opt-level = 3` without link-time optimization,
