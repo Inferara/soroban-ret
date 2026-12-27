@@ -1,0 +1,30 @@
+# Source for the `tests/fixtures/sdk30_1/test_panic_store.wasm` fixture
+# (issue #240).
+#
+# One function: an `i128` checked with a plain `panic!()`, then stored.
+# Size-optimized without LTO, and with `wasm-opt` after it (stellar-cli 30.1
+# runs it by default), the check is a `br_if` to a bare trap at the end of
+# the function, and the amount's encode is a value block whose object exit
+# leaves from inside an `if` arm. The decompiler does not read the check; the
+# fixture holds it to saying so. Built once and the resulting wasm is
+# committed under tests/fixtures/; see tests/fixtures/README.md. Standalone
+# (`[workspace]`) so it is not pulled into the main cargo workspace.
+[package]
+name = "test_panic_store"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = "=26.0.1"
+
+[profile.release]
+opt-level = "z"
+overflow-checks = true
+panic = "abort"
+
+[workspace]

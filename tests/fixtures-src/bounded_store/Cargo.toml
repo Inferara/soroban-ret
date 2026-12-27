@@ -1,0 +1,36 @@
+# Source for the `tests/fixtures/sdk30_1/test_bounded_store.wasm` fixture
+# (issue #240).
+#
+# One function: an `i128` held between two bounds, then stored. Built with
+# the release profile `stellar contract init` writes and with `wasm-opt`
+# after it (stellar-cli 30.1 runs it by default). Once `amount > 0` is
+# known, the optimizer writes the upper bound on the two halves as
+# `hi == 0 ? lo > 1000 : hi != 0`, the unsigned compare. Built once and the
+# resulting wasm is committed under tests/fixtures/; see
+# tests/fixtures/README.md. Standalone (`[workspace]`) so it is not pulled
+# into the main cargo workspace.
+[package]
+name = "test_bounded_store"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = "=26.0.1"
+
+# The release profile of a `stellar contract init` project.
+[profile.release]
+opt-level = "z"
+overflow-checks = true
+debug = 0
+strip = "symbols"
+debug-assertions = false
+panic = "abort"
+codegen-units = 1
+lto = true
+
+[workspace]

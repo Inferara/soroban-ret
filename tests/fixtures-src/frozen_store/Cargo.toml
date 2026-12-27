@@ -1,0 +1,30 @@
+# Source for the `tests/fixtures/sdk30_1/test_frozen_store.wasm` fixture
+# (issue #240).
+#
+# One function: a stored flag refuses the call with a plain `panic!()`, then
+# an `i128` is stored. Size-optimized without LTO, and with `wasm-opt` after
+# it (stellar-cli 30.1 runs it by default), the flag is tested by a
+# `br_table` on its tag whose `true` target is a bare trap. The decompiler
+# does not read the check; the fixture holds it to saying so. Built once and
+# the resulting wasm is committed under tests/fixtures/; see
+# tests/fixtures/README.md. Standalone (`[workspace]`) so it is not pulled
+# into the main cargo workspace.
+[package]
+name = "test_frozen_store"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = "=26.0.1"
+
+[profile.release]
+opt-level = "z"
+overflow-checks = true
+panic = "abort"
+
+[workspace]

@@ -1,0 +1,36 @@
+# Source for the `tests/fixtures/sdk30_1/test_guard_store.wasm` fixture
+# (issue #240).
+#
+# One function: an `i128` checked, then stored. Alone in its contract, under
+# the release profile `stellar contract init` writes and with `wasm-opt`
+# after it (stellar-cli 30.1 runs it by default), the check is a `br_if` to a
+# block at the end of the function that calls the host's `fail_with_error`
+# itself, with no wrapper left around the import. Built once and the
+# resulting wasm is committed under tests/fixtures/; see
+# tests/fixtures/README.md. Standalone (`[workspace]`) so it is not pulled
+# into the main cargo workspace.
+[package]
+name = "test_guard_store"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = "=26.0.1"
+
+# The release profile of a `stellar contract init` project.
+[profile.release]
+opt-level = "z"
+overflow-checks = true
+debug = 0
+strip = "symbols"
+debug-assertions = false
+panic = "abort"
+codegen-units = 1
+lto = true
+
+[workspace]

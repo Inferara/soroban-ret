@@ -1,0 +1,31 @@
+# Source for the `tests/fixtures/sdk30_1/test_val_store.wasm` fixture
+# (issue #240).
+#
+# One function: a parameter declared `Val` that is not a `u32` refuses the
+# call with a plain `panic!()`, then an `i128` is stored. Size-optimized
+# without LTO, and with `wasm-opt` after it (stellar-cli 30.1 runs it by
+# default). The check is a test of the parameter's tag, like the type check
+# of a typed parameter, but nothing in the output makes it: the parameter
+# is declared `Val`, which any value is. Built once and the resulting wasm
+# is committed under tests/fixtures/; see tests/fixtures/README.md.
+# Standalone (`[workspace]`) so it is not pulled into the main cargo
+# workspace.
+[package]
+name = "test_val_store"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = "=26.0.1"
+
+[profile.release]
+opt-level = "z"
+overflow-checks = true
+panic = "abort"
+
+[workspace]

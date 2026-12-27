@@ -19,7 +19,7 @@ set -u
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 # The soroban-sdk the generated code targets. The verify directory is named
 # after it, so a checkout on another pin never rewrites this one's Cargo.toml.
-VERIFY_SDK="30.0.0"
+VERIFY_SDK="30.1.0"
 VERIFY_DIR="$HOME/.cache/soroban-ret-verify-sdk${VERIFY_SDK%%.*}"
 # soroban-sdk 30's build script refuses a wasm build that `stellar contract
 # build` did not start, which it reads from STELLAR_CLI_VERSION. The CLI's part

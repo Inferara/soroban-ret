@@ -491,7 +491,7 @@ fn cache_dir() -> PathBuf {
 
 /// The `soroban-sdk` the decompiled source is recompiled against: the version
 /// the generated code targets, and the one this crate's host comes from.
-pub const VERIFY_SDK: &str = "30.0.0";
+pub const VERIFY_SDK: &str = "30.1.0";
 
 /// How many states beyond the freshly registered one are built per contract.
 const MAX_STATES: usize = 3;

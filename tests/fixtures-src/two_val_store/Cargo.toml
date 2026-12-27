@@ -1,0 +1,41 @@
+# Source for the `tests/fixtures/sdk30_1/test_two_val_store.wasm` fixture
+# (issue #240).
+#
+# One function: two parameters declared `Val`, refused with a plain
+# `panic!()` unless the first is a `u32` and the second an `Address`, then
+# an `i128` is stored. Built with the release profile `stellar contract
+# init` writes, without the CLI's own optimizer pass, and then with binaryen
+# `wasm-opt -O3` (version 116) run on the result:
+#
+#   WASM_OPT=wasm-opt scripts/build-fixtures-sdk.sh 30.1.0 two_val_store
+#
+# In that layout the two tag tests sit at the head of a block whose end is a
+# trap, where the decompiler reads a parameter's tag test as one that always
+# passes. Built once and the resulting wasm is committed under
+# tests/fixtures/; see tests/fixtures/README.md. Standalone (`[workspace]`)
+# so it is not pulled into the main cargo workspace.
+[package]
+name = "test_two_val_store"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = "=26.0.1"
+
+# The release profile of a `stellar contract init` project.
+[profile.release]
+opt-level = "z"
+overflow-checks = true
+debug = 0
+strip = "symbols"
+debug-assertions = false
+panic = "abort"
+codegen-units = 1
+lto = true
+
+[workspace]

@@ -42,12 +42,31 @@ fn spec_consistency_within_floor() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../");
 
     let mut fixtures = collect(&root.join("tests/fixtures"), "test_", ".wasm");
-    // The tests/fixtures-src contracts rebuilt with soroban-sdk 30.
-    fixtures.extend(
-        collect(&root.join("tests/fixtures/sdk30"), "test_", ".wasm")
-            .into_iter()
-            .map(|(name, path)| (format!("sdk30/{name}"), path)),
+    // The rebuilds with newer SDKs: every `tests/fixtures/sdk*` directory
+    // (`sdk30`, `sdk30_1`, ..).
+    let mut sdk_dirs: Vec<PathBuf> = std::fs::read_dir(root.join("tests/fixtures"))
+        .expect("read tests/fixtures")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("sdk"))
+        })
+        .collect();
+    sdk_dirs.sort();
+    assert!(
+        sdk_dirs.iter().any(|d| d.ends_with("sdk30")),
+        "tests/fixtures/sdk30 not found"
     );
+    for dir in &sdk_dirs {
+        let label = dir.file_name().unwrap().to_string_lossy().into_owned();
+        fixtures.extend(
+            collect(dir, "test_", ".wasm")
+                .into_iter()
+                .map(|(name, path)| (format!("{label}/{name}"), path)),
+        );
+    }
     let corpus = collect(&root.join("benchmark-data/mainnet"), "", ".wasm");
     assert!(!fixtures.is_empty(), "no fixtures found");
     assert!(!corpus.is_empty(), "no corpus contracts found");
