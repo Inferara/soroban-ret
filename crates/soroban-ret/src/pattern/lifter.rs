@@ -43121,9 +43121,42 @@ fn written_before_another_exit(body: &[super::structurize::StructuredBlock]) -> 
 /// what it wrote. [`written_before_another_exit`] stops at the last node
 /// that holds such a branch; this goes into it, so a write that sits with
 /// the branch in a nested block or an `if` arm counts (PR #286 review).
+///
+/// A nested block or arm before that node which ends in a `return` or a
+/// trap is not on the way as a whole: only what it writes before a branch
+/// of its own out of it is (PR #286 review: `if n < 4 { v = ..; return v
+/// }` before the branch made `v` unknown, where the code after the block
+/// is reached only with the value `v` had).
 fn written_on_the_way_out(body: &[super::structurize::StructuredBlock]) -> Vec<u32> {
     use super::structurize::StructuredBlock as B;
     use crate::wasm::ir::WasmInstr;
+    // What `seq`, the nodes before a branch at `depth`, writes on a path
+    // that goes on to it.
+    fn reaching<'a>(seq: &'a [B], depth: u32, out: &mut Vec<&'a WasmInstr>) {
+        for b in seq {
+            let bodies: [&[B]; 2] = match b {
+                B::Block { body, .. } => [body, &[]],
+                B::IfElse {
+                    then_body,
+                    else_body,
+                    ..
+                } => [then_body, else_body],
+                _ => {
+                    collect_instrs(std::slice::from_ref(b), out);
+                    continue;
+                }
+            };
+            for body in bodies {
+                if diverges_at_end(body) {
+                    // It goes on only by a branch of its own, to its own
+                    // end or to an enclosing one up to the block's.
+                    (0..=depth + 1).for_each(|k| walk(body, k, out));
+                } else {
+                    collect_instrs(body, out);
+                }
+            }
+        }
+    }
     fn walk<'a>(seq: &'a [B], depth: u32, out: &mut Vec<&'a WasmInstr>) {
         let Some(last) = seq
             .iter()
@@ -43131,7 +43164,7 @@ fn written_on_the_way_out(body: &[super::structurize::StructuredBlock]) -> Vec<u
         else {
             return;
         };
-        collect_instrs(&seq[..last], out);
+        reaching(&seq[..last], depth, out);
         match &seq[last] {
             B::Block { body, .. } => walk(body, depth + 1, out),
             // A loop can come back to the branch after any write in it.
@@ -60581,6 +60614,33 @@ mod tests {
             let test = flat(vec![WI::LocalGet(0), WI::I64Const(3), WI::I64GtS]);
             let in_arm = [test, vec![arm], flat(end.clone())].concat();
             assert_eq!(after(in_arm), (StackVal::Unknown, five()), "{end:?}");
+            // An `if` arm that writes and then returns or traps is not on
+            // the way to a later branch: the code after the block is
+            // reached with the value the local had.
+            let arm = SB::IfElse {
+                block_type: BlockType::Empty,
+                then_body: flat([write(1), end.clone()].concat()),
+                else_body: vec![],
+            };
+            let test = flat(vec![WI::LocalGet(0), WI::I64Const(3), WI::I64GtS]);
+            let dead_end = [test, vec![arm], flat(leave(0))].concat();
+            assert_eq!(after([dead_end.clone(), flat(end.clone())].concat()), kept);
+            // With the body running on, where the walk's own `if` leaves
+            // the local alone: in this bare setting it does not after an
+            // arm that ends in `return`, with no skipped block around it
+            // either.
+            if matches!(end[..], [WI::Unreachable]) {
+                assert_eq!(after(dead_end), kept);
+            }
+            // The same arm, left by a branch of its own after the write.
+            let arm = SB::IfElse {
+                block_type: BlockType::Empty,
+                then_body: flat([write(1), leave(0), end.clone()].concat()),
+                else_body: vec![],
+            };
+            let test = flat(vec![WI::LocalGet(0), WI::I64Const(3), WI::I64GtS]);
+            let goes_on = [test, vec![arm], flat(leave(0)), flat(end.clone())].concat();
+            assert_eq!(after(goes_on), (StackVal::Unknown, five()), "{end:?}");
             // Only the write before the last branch out is seen.
             let both = [write(1), leave(0), write(2), end].concat();
             assert_eq!(after(flat(both)), (StackVal::Unknown, five()));
