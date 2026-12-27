@@ -20159,6 +20159,13 @@ fn lift_function_body_once(
     TYPED_DECODE_CALLS.with(|t| t.borrow_mut().clear());
     OPTION_DECODE_READS.with(|t| t.borrow_mut().clear());
     BOOL_JOIN_BINDINGS.with(|t| t.borrow_mut().clear());
+    ENTRY_I32_PARAMS.with(|t| {
+        *t.borrow_mut() = params
+            .iter()
+            .filter(|p| matches!(p.type_def, ScSpecTypeDef::I32))
+            .map(|p| p.name.clone())
+            .collect();
+    });
     // Initialize locals: WASM params first, then declared locals
     let mut locals: Vec<StackVal> = Vec::new();
     for i in 0..num_wasm_params {
@@ -23027,10 +23034,19 @@ fn is_u32_param(v: &StackVal, params: &[FnParam]) -> bool {
 /// high half over the tag, like a `u32`'s, so `x & LEN_VAL_MASK` against
 /// `N << 32` for equality is `x == N as i32`. Not for order: the masked
 /// payloads compare unsigned, the numbers signed.
+///
+/// An inlined helper is lifted with no parameters of its own, and a
+/// parameter's value in it is the lifted function's
+/// ([`ENTRY_I32_PARAMS`]): a test passed into one as part of an argument
+/// (`set(&k, &if i == 6 { 2 } else { 3 })` through an outlined `set`) is
+/// read there as it is in the function itself.
 fn is_i32_param(v: &StackVal, params: &[FnParam]) -> bool {
     let StackVal::Param(name) = v else {
         return false;
     };
+    if params.is_empty() {
+        return ENTRY_I32_PARAMS.with(|t| t.borrow().contains(name));
+    }
     params
         .iter()
         .any(|p| p.name == *name && matches!(p.type_def, ScSpecTypeDef::I32))
@@ -24882,12 +24898,18 @@ fn branches_on_the_line(
 /// written there: one whose reading is exact.
 ///
 /// - [`is_a_test_of_parameters`], or its negation;
-/// - a `u32` parameter or a length against a constant by order, in the
-///   forms [`decode_val_order_compare`] reads in the `u32` domain;
+/// - a `u32` parameter, or the length of a `Vec` parameter
+///   ([`is_len_of_a_vec_param`]), against a constant by order, in the forms
+///   [`decode_val_order_compare`] reads in the `u32` domain;
 /// - a `u32` parameter as it arrived, `v <=u (N << 32) | 0xFFFF_FFFF`: the
 ///   high half decides, whatever the tag, so it is `n <= N`;
-/// - a `u32` or `i32` parameter, or a length, with its payload masked,
-///   against `N << 32` for equality ([`decode_masked_len_compare`]).
+/// - a `u32` or `i32` parameter, or the length of a `Vec` parameter, with
+///   its payload masked, against `N << 32` for equality
+///   ([`decode_masked_len_compare`]).
+///
+/// Always of a parameter: the length of a list read from storage or
+/// returned by a call is read again, or has no type, where the test is
+/// printed (PR #283 review).
 ///
 /// Not an `i32` parameter by order, nor anything else: the `if` then stays
 /// as it was, empty where the check was all it held.
@@ -24895,13 +24917,22 @@ fn is_an_exact_test(v: &StackVal, params: &[FnParam]) -> bool {
     if is_a_test_of_parameters(v, params) {
         return true;
     }
+    // The payload of a parameter, or of a parameter's length: the decoders
+    // below take the length of anything.
+    let payload_of_a_param = |m: &StackVal, for_equality: bool| {
+        matches!(m, StackVal::BinOp(x, BinOper::And, mask)
+            if to_u64(mask) == Some(LEN_VAL_MASK)
+                && (is_u32_param(x, params)
+                    || is_len_of_a_vec_param(x, params)
+                    || (for_equality && is_i32_param(x, params))))
+    };
     match v {
         StackVal::Eqz(inner) => {
             matches!(&**inner, StackVal::Compare(..)) && is_an_exact_test(inner, params)
         }
         StackVal::Compare(a, CmpOp::Eq | CmpOp::Ne, b) => {
             let (da, db) = decode_masked_len_compare((**a).clone(), (**b).clone(), params);
-            da != **a || db != **b
+            (da != **a || db != **b) && (payload_of_a_param(a, true) || payload_of_a_param(b, true))
         }
         StackVal::Compare(a, CmpOp::LeU, b)
             if is_u32_param(a, params)
@@ -24909,7 +24940,34 @@ fn is_an_exact_test(v: &StackVal, params: &[FnParam]) -> bool {
         {
             true
         }
-        StackVal::Compare(a, op, b) => decode_val_order_compare(a, *op, b, params).is_some(),
+        StackVal::Compare(a, op, b) => {
+            decode_val_order_compare(a, *op, b, params).is_some()
+                && (payload_of_a_param(a, false) || payload_of_a_param(b, false))
+        }
+        _ => false,
+    }
+}
+
+/// The length of a parameter declared `Vec`: the host's answer for a
+/// handle the function was called with, the same wherever it is asked. Not
+/// the length of anything else. A list read from storage is read again
+/// where the test is printed, after a write in between; one a call
+/// returned is a `Val` in the output, with no `len`.
+fn is_len_of_a_vec_param(v: &StackVal, params: &[FnParam]) -> bool {
+    let StackVal::HostCallResult(e) = v else {
+        return false;
+    };
+    match e.as_ref() {
+        SorobanExpr::MethodCall {
+            object,
+            method,
+            args,
+        } if method == "len" && args.is_empty() => matches!(
+            object.as_ref(),
+            SorobanExpr::Param(name) if params.iter().any(|p| {
+                p.name == *name && matches!(p.type_def, ScSpecTypeDef::Vec(_))
+            })
+        ),
         _ => false,
     }
 }
@@ -24931,20 +24989,7 @@ fn is_an_exact_test(v: &StackVal, params: &[FnParam]) -> bool {
 /// arithmetic over parameters, which is how an overflow check reads.
 fn is_a_test_of_parameters(v: &StackVal, params: &[FnParam]) -> bool {
     let declared = |name: &str| params.iter().find(|p| p.name == name).map(|p| &p.type_def);
-    let len_of_a_vec_param = |v: &StackVal| match v {
-        StackVal::HostCallResult(e) => match e.as_ref() {
-            SorobanExpr::MethodCall {
-                object,
-                method,
-                args,
-            } if method == "len" && args.is_empty() => matches!(
-                object.as_ref(),
-                SorobanExpr::Param(name) if matches!(declared(name), Some(ScSpecTypeDef::Vec(_)))
-            ),
-            _ => false,
-        },
-        _ => false,
-    };
+    let len_of_a_vec_param = |v: &StackVal| is_len_of_a_vec_param(v, params);
     match v {
         StackVal::Eqz(inner) => matches!(
             &**inner,
@@ -26156,6 +26201,12 @@ thread_local! {
     /// function whose body reads the decoded parts other than through the
     /// proven re-encode (see [`lift_function_body`]).
     static ENUM_ARG_DECODE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// The names of the `i32` parameters of the function being lifted
+    /// ([`lift_function_body_once`]), for the contexts lifted with no
+    /// parameters of their own: an inlined helper's, where a parameter's
+    /// value is still this function's (see [`is_i32_param`]).
+    static ENTRY_I32_PARAMS: RefCell<std::collections::HashSet<String>> =
+        RefCell::new(std::collections::HashSet::new());
     /// Whether a region may be rewritten only for its branch on a `u32`
     /// parameter. Cleared for the re-lift of a function that came out of
     /// such a rewrite with a hole (see [`lift_function_body_parts`]).
@@ -52236,6 +52287,12 @@ mod tests {
             param("n", ScSpecTypeDef::U32),
             param("i", ScSpecTypeDef::I32),
             param("u", ScSpecTypeDef::U64),
+            param(
+                "items",
+                ScSpecTypeDef::Vec(Box::new(stellar_xdr::ScSpecTypeVec {
+                    element_type: Box::new(ScSpecTypeDef::U32),
+                })),
+            ),
         ];
         let p = |name: &str| Shared::new(StackVal::Param(name.to_string()));
         let k = |v: u64| Shared::new(StackVal::I64(v as i64));
@@ -52293,6 +52350,61 @@ mod tests {
             CmpOp::LeU,
             k((3 << 32) | 0xFFFF_FFFF)
         )));
+        // The length of a `Vec` parameter, and of nothing else: a list
+        // read from storage is read again where the test is printed, one
+        // a call returned is a `Val` there (PR #283 review).
+        let len_of = |object: SorobanExpr| {
+            Shared::new(StackVal::BinOp(
+                Shared::new(StackVal::HostCallResult(Shared::new(
+                    SorobanExpr::MethodCall {
+                        object: Box::new(object),
+                        method: "len".to_string(),
+                        args: Vec::new(),
+                    },
+                ))),
+                BinOper::And,
+                k(LEN_VAL_MASK),
+            ))
+        };
+        let items = || SorobanExpr::Param("items".to_string());
+        let stored = || SorobanExpr::MethodCall {
+            object: Box::new(SorobanExpr::StorageGet {
+                storage_type: StorageType::Persistent,
+                key: Box::new(SorobanExpr::SymbolLiteral("v".to_string())),
+                unwrap: false,
+                on_missing: None,
+            }),
+            method: "unwrap".to_string(),
+            args: Vec::new(),
+        };
+        let returned = || SorobanExpr::NamedLocal("q".to_string());
+        for (object, is_a_param) in [(items(), true), (stored(), false), (returned(), false)] {
+            assert_eq!(
+                exact(StackVal::Compare(
+                    len_of(object.clone()),
+                    CmpOp::Eq,
+                    k(3 << 32)
+                )),
+                is_a_param,
+                "{object:?}"
+            );
+            assert_eq!(
+                exact(StackVal::Compare(
+                    len_of(object.clone()),
+                    CmpOp::GeU,
+                    k(3 << 32)
+                )),
+                is_a_param,
+                "{object:?}"
+            );
+        }
+        // A `u32` parameter is not a list.
+        assert!(!exact(StackVal::Compare(
+            len_of(SorobanExpr::Param("n".to_string())),
+            CmpOp::Eq,
+            k(3 << 32)
+        )));
+
         // Unmasked equality, a constant of another shape, another type,
         // an unknown test.
         assert!(!exact(StackVal::Compare(p("n"), CmpOp::Eq, k(3 << 32))));
@@ -52304,6 +52416,52 @@ mod tests {
         )));
         assert!(!exact(StackVal::Unknown));
         assert!(!exact(StackVal::Eqz(Shared::new(StackVal::Unknown))));
+    }
+
+    /// In a context lifted with no parameters of its own (an inlined
+    /// helper), an `i32` parameter of the function being lifted is still
+    /// one: a test passed in as part of an argument is read there too
+    /// (PR #283 review: it came out as a hole).
+    #[test]
+    fn an_i32_parameter_is_known_in_a_context_with_no_parameters() {
+        let i = StackVal::Param("i".to_string());
+        let n = StackVal::Param("n".to_string());
+        let own = [
+            FnParam {
+                name: "i".to_string(),
+                type_def: ScSpecTypeDef::I32,
+            },
+            FnParam {
+                name: "n".to_string(),
+                type_def: ScSpecTypeDef::U32,
+            },
+        ];
+        ENTRY_I32_PARAMS.with(|t| *t.borrow_mut() = ["i".to_string()].into_iter().collect());
+        assert!(is_i32_param(&i, &[]));
+        assert!(!is_i32_param(&n, &[]));
+        // A context with parameters goes by its own.
+        assert!(is_i32_param(&i, &own));
+        assert!(!is_i32_param(&i, &own[1..]));
+        let masked = StackVal::BinOp(
+            Shared::new(i.clone()),
+            BinOper::And,
+            Shared::new(StackVal::I64(LEN_VAL_MASK as i64)),
+        );
+        assert_eq!(
+            decode_masked_len_compare(masked.clone(), StackVal::I64(6 << 32), &[]),
+            (i.clone(), StackVal::I64(6))
+        );
+        // The mark renders as the parameter there, not as a hole.
+        assert_eq!(
+            stack_val_to_expr(&masked, &[], &empty_registry(), None),
+            SorobanExpr::Param("i".to_string())
+        );
+        ENTRY_I32_PARAMS.with(|t| t.borrow_mut().clear());
+        assert!(!is_i32_param(&i, &[]));
+        assert_eq!(
+            stack_val_to_expr(&masked, &[], &empty_registry(), None),
+            SorobanExpr::UnknownVal
+        );
     }
 
     /// An `i32` parameter's payload against `N << 32` for equality is the

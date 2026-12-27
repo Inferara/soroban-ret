@@ -1,0 +1,40 @@
+# Source for the `tests/fixtures/sdk30_1/test_i32_pick.wasm` fixture
+# (issue #66).
+#
+# One function: one of two `u32` numbers, chosen by `i == 1` on an `i32`
+# parameter, is stored. Built with `opt-level = 3` and no link-time
+# optimization, not the profile `stellar contract init` writes, and
+# optimized outside the CLI at `-O1`
+# (`WASM_OPT=wasm-opt WASM_OPT_LEVEL=-O1 scripts/build-fixtures-sdk.sh
+# 30.1.0 i32_pick`).
+#
+# The choice is a `select` on the parameter's masked payload against
+# `1 << 32`, and in this build the store is a helper the decompiler
+# inlines. A helper is lifted with no parameters of its own, so the
+# payload of `i`, read by the declared type of `i`, was not read there and
+# the stored value came out as a hole (PR #283 review). The two numbers
+# keep their type: bare, `if i == 1 { 2 } else { 3 }` is stored as an
+# `i32`. Built once and the resulting wasm is committed under
+# tests/fixtures/; see tests/fixtures/README.md. Standalone (see the last
+# section) so it is not pulled into the main cargo workspace.
+[package]
+name = "test_i32_pick"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = "=26.0.1"
+
+# `opt-level = 3` with no link-time optimization: the profile a contract
+# has when only the level is raised.
+[profile.release]
+opt-level = 3
+overflow-checks = true
+panic = "abort"
+
+[workspace]

@@ -6292,6 +6292,26 @@ fn sdk30_1_check_under_an_if_on_an_i32_parameter_stays_under_it() {
     );
 }
 
+/// One of two `u32` numbers chosen by `i == 1` on an `i32` parameter,
+/// stored through a helper the decompiler inlines: a `select` on the
+/// parameter's masked payload, read in a context lifted with no parameters
+/// of its own. The payload was not read there and the stored value came
+/// out as a hole (PR #283 review). The numbers keep their type: bare, they
+/// are stored as an `i32`.
+#[test]
+fn sdk30_1_value_chosen_by_an_i32_equality_is_read_in_an_inlined_helper() {
+    cov_mark::check!(masked_i32_param_compare_decoded);
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_i32_pick.wasm"
+    ))
+    .unwrap();
+    assert!(
+        squashed(&src).contains(".set(&symbol_short!(\"i\"), &if i == 1 { 2u32 } else { 3u32 });"),
+        "the test is in the `i32` domain and the numbers are `u32`:\n{src}"
+    );
+    assert!(!src.contains("todo!"), "no hole:\n{src}");
+}
+
 /// A parameter declared `Val`, refused with a plain `panic!()` unless it is
 /// a `u32`, before a stored `u128` (found by a sweep after PR #280 review,
 /// round 8). The check is an `if` on the parameter's tag with a trap in it.
