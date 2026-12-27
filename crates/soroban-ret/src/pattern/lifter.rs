@@ -20164,11 +20164,17 @@ fn lift_function_body_once(
         // And regions reading a decoded `i128` argument: the contract's own
         // checks and arithmetic on it (xycloans's `amount`, issue #73).
         let i128_locals = decoded_i128_param_locals(wasm_module, func, params, num_wasm_params);
-        let o = super::restructure::restructure_regions(
+        // And regions that branch on a `u32` parameter compared with a
+        // constant, read from the local it arrived in: the contract's own
+        // `if` on it (issue #66).
+        let o = super::restructure::restructure_regions_with_u32(
             &mut structured,
             &|f| detect_i128_intrinsic(wasm_module, f).is_some(),
-            &bool_locals,
-            &i128_locals,
+            &super::restructure::ParamLocals {
+                bools: &bool_locals,
+                i128s: &i128_locals,
+                u32s: &raw_u32_param_locals,
+            },
             &|f| LOOP_REGIONS.with(|c| c.get()) && reads_contract_storage(wasm_module, f),
         );
         // A function with guards and no join (every multi-level branch
@@ -21092,8 +21098,7 @@ fn lift_inline_call_in(
                         && (checks_contract_storage(wasm_module, f)
                             || is_contract_data_read(wasm_module, f)))
             },
-            &[],
-            &[],
+            &super::restructure::ParamLocals::default(),
             &|f| LOOP_REGIONS.with(|c| c.get()) && reads_contract_storage(wasm_module, f),
             Some(ctx.locals.len() as u32),
             &|f| {

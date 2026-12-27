@@ -62,7 +62,7 @@ run `soroban-ret --info <fixture>` to read it back.
 | `test_contracttrait_path_super.wasm` | rs-soroban-sdk | Trait referenced via `super::` path |
 | `test_workspace_contract.wasm` | rs-soroban-sdk | Multi-crate workspace contract |
 | `sdk30/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the five fixtures-src contracts rebuilt with soroban-sdk 30.0.0 (see below) |
-| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and sixteen small contracts built only that way (see below) |
+| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and eighteen small contracts built only that way (see below) |
 
 ## Rebuilds with newer SDKs (`sdk30/`)
 
@@ -235,9 +235,21 @@ Three for issue #66, with the default build
   exits of the block that encodes the value are both left on the stack.
   That is not fixed.
 
-Twelve of the sixteen carry holes, so the compile-back gate skips them (not
-`test_bounded_store`, `test_flag_store`, `test_checked_flag` or
-`test_checked_len`); the equivalence gate runs what they do read against the
+Two more for issue #66, built with `opt-level = 3` and no link-time
+optimization (their own `Cargo.toml` sets it;
+`scripts/build-fixtures-sdk.sh 30.1.0 u32_above u32_at`):
+
+- `test_u32_above.wasm` (`tests/fixtures-src/u32_above`) and
+  `test_u32_at.wasm` (`tests/fixtures-src/u32_at`): a check under an `if` on
+  a `u32` parameter (`n > 3`, `n == 3`), then a `Symbol` is stored. At this
+  level the `if` is a branch out of two blocks around the check, which the
+  walk passed over, so the check read as made on every call. The region is
+  rewritten to nested `if`s before it is read, and both functions have no
+  hole (`sdk30_1_check_under_an_if_on_a_u32_parameter_stays_under_it`).
+
+Twelve of the eighteen carry holes, so the compile-back gate skips them (not
+`test_bounded_store`, `test_flag_store`, `test_checked_flag`,
+`test_checked_len`, `test_u32_above` or `test_u32_at`); the equivalence gate runs what they do read against the
 original.
 
 ## Reference sources for accuracy scoring

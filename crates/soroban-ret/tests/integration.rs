@@ -6192,6 +6192,37 @@ fn sdk30_1_param_check_only_some_calls_reach_is_not_written() {
     );
 }
 
+/// A check under an `if` on a `u32` parameter, at `opt-level = 3` (issue
+/// #66). The `if` is a branch out of two blocks around the check; the walk
+/// passed over it and read the check as made on every call, so `n` of 1
+/// with three items succeeded in the contract and panicked in the output.
+/// The region is rewritten to nested `if`s before it is read: by order
+/// (`n > 3`, the parameter compared as it arrived) and by equality (`n ==
+/// 3`, its payload masked).
+#[test]
+fn sdk30_1_check_under_an_if_on_a_u32_parameter_stays_under_it() {
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_u32_above.wasm"
+    ))
+    .unwrap();
+    assert!(
+        fn_body_squashed(&src, "store_above").contains(
+            "if n < 4 { } else { if items.len() != 5 { panic!(); } } env.storage().persistent().set(&symbol_short!(\"k\"), &name);"
+        ),
+        "the check is under the order test:\n{src}"
+    );
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_u32_at.wasm"
+    ))
+    .unwrap();
+    assert!(
+        fn_body_squashed(&src, "store_at").contains(
+            "if n != 3 { } else { if items.len() != 5 { panic!(); } } env.storage().persistent().set(&symbol_short!(\"k\"), &name);"
+        ),
+        "the check is under the equality test:\n{src}"
+    );
+}
+
 /// A parameter declared `Val`, refused with a plain `panic!()` unless it is
 /// a `u32`, before a stored `u128` (found by a sweep after PR #280 review,
 /// round 8). The check is an `if` on the parameter's tag with a trap in it.

@@ -160,6 +160,52 @@ contracts add 3936 in twenty functions, the arithmetic and the stored
 amounts left as holes, so the ceilings are 21946 and 236;
 `test_bounded_store` has no hole and matches in all of its 192 cases.
 
+### Fixed — code under an `if` on a `u32` parameter stays under it (issue #66)
+
+At `opt-level = 3` without link-time optimization,
+
+```rust
+if n > 3 {
+    if items.len() != 5 { panic!() }
+}
+```
+
+came out as `if items.len() != 5 { panic!(); }` on every call: `n` of 1
+with three items succeeds in the contract and panicked in the output. The
+`if` on `n` is a branch out of two blocks, around the check, and the walk
+passes over a branch it has no statement for.
+
+A region with such a branch is now rewritten to nested `if`s before it is
+read, by the pass that already does so for regions on a `bool` or an
+`i128` parameter (issue #74). A region is taken when it branches on a
+`u32` parameter, read from the local it arrived in, compared with a
+constant in one of the forms the lifter decodes exactly:
+
+- `v <u N << 32` (`n < N`) and `v >u (N << 32) - 1` (`n >= N`), the
+  parameter as it arrived;
+- `(v & 0xFFFF_FFFF_0000_0000) == N << 32` and `!=`, its payload masked.
+
+It is left as it was when the parameter is tested any other way anywhere
+in it: against a constant of another shape, by a signed compare, or under
+another mask (`n as u8 != 4` masks one byte, and read with the mask dropped
+it came out as the parameter against `4 << 32`). An `i32` parameter is not
+taken: its tests come out against the raw constant.
+
+Measured on 1792 one-function contracts built with soroban-sdk 30.1.0:
+33 change, all of them from a wrong reading (the check on every call, or
+gone) to one the equivalence gate finds no divergence in, 31 of them with
+every case matching. Of the 96 that test a `u32` parameter by each of the
+six comparisons, 20 behaved differently from the original before and none
+of those do now. Mainnet output is unchanged, and so is every earlier
+fixture.
+
+Two contracts hold the two forms, `test_u32_above` and `test_u32_at`. Both
+decompile with no hole and match the original in all 384 of their cases.
+The hole ceilings are unchanged.
+
+Not fixed here: the same `if` at the default `opt-level = "z"`, where the
+check is still lost with nothing marking it, and on an `i32` parameter.
+
 ### Fixed — a check of a parameter in front of a plain panic is read (issue #66)
 
 `if !enabled { panic!() }` in front of a store came out as the store alone,

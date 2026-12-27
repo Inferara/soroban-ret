@@ -1734,6 +1734,102 @@ fn branches_on_user_bool(seq: &[StructuredBlock], bool_locals: &[u32]) -> bool {
     })
 }
 
+/// The payload of a `u32` `Val`: what is left with the tag masked off.
+const U32_PAYLOAD_MASK: u64 = 0xFFFF_FFFF_0000_0000;
+
+/// Whether `seq` branches on one of `locals`, the raw `Val` of a `u32`
+/// parameter, compared with a constant: the contract's own `if` on it
+/// (issue #66: `if n > 3 { if items.len() != 5 { panic!() } }` at
+/// `opt-level = 3` read as the inner check on every call, the branch around
+/// it passed over).
+///
+/// `Some(true)` for a `br_if` on one of the three forms a compiler writes
+/// and the lifter decodes exactly, with `K` a constant:
+///
+/// - `local.get L; i64.const N << 32; i64.lt_u`: `n < N`, whatever the tag;
+/// - `local.get L; i64.const (N << 32) - 1; i64.gt_u`: `n >= N`;
+/// - `local.get L; i64.const 0xFFFF_FFFF_0000_0000; i64.and;
+///   i64.const N << 32; i64.eq` or `i64.ne`: `n == N`, `n != N`.
+///
+/// `None` when the parameter is tested any other way: against a constant
+/// of another shape, by another compare, or under another mask (`n as u8
+/// != 4` masks one byte of the payload, and read with the mask dropped it
+/// came out as the parameter against `4 << 32`). The region is then not
+/// taken for this reason. The tag check (`& 255`) is not a test of the
+/// number, and neither is a read that is not compared.
+fn tests_a_u32_parameter(seq: &[StructuredBlock], locals: &[u32]) -> Option<bool> {
+    use StructuredBlock::Instruction as I;
+    use WasmInstr as W;
+    if locals.is_empty() {
+        return Some(false);
+    }
+    let compare = |b: Option<&StructuredBlock>| {
+        matches!(
+            b,
+            Some(I(W::I64Eq
+                | W::I64Ne
+                | W::I64LtU
+                | W::I64GtU
+                | W::I64LeU
+                | W::I64GeU
+                | W::I64LtS
+                | W::I64GtS
+                | W::I64LeS
+                | W::I64GeS))
+        )
+    };
+    let branch = |b: Option<&StructuredBlock>| matches!(b, Some(I(W::BrIf(_))));
+    let mut found = false;
+    for (j, b) in seq.iter().enumerate() {
+        match b {
+            I(W::LocalGet(l)) if locals.contains(l) => {
+                let rest = &seq[j + 1..];
+                match rest {
+                    // The tag check.
+                    [I(W::I64Const(255)), I(W::I64And), ..] => {}
+                    [I(W::I64Const(m)), I(W::I64And), after @ ..] => {
+                        if *m as u64 != U32_PAYLOAD_MASK {
+                            return None;
+                        }
+                        match after {
+                            [I(W::I64Const(k)), I(W::I64Eq | W::I64Ne), ..]
+                                if *k as u64 & 0xFFFF_FFFF == 0 =>
+                            {
+                                found |= branch(after.get(2));
+                            }
+                            [I(W::I64Const(_)), c, ..] if compare(Some(c)) => return None,
+                            _ => {}
+                        }
+                    }
+                    [I(W::I64Const(k)), I(W::I64LtU), ..] if *k as u64 & 0xFFFF_FFFF == 0 => {
+                        found |= branch(rest.get(2));
+                    }
+                    [I(W::I64Const(k)), I(W::I64GtU), ..]
+                        if *k as u64 & 0xFFFF_FFFF == 0xFFFF_FFFF =>
+                    {
+                        found |= branch(rest.get(2));
+                    }
+                    [I(W::I64Const(_)), c, ..] if compare(Some(c)) => return None,
+                    _ => {}
+                }
+            }
+            StructuredBlock::Block { body, .. } | StructuredBlock::Loop { body, .. } => {
+                found |= tests_a_u32_parameter(body, locals)?;
+            }
+            StructuredBlock::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                found |= tests_a_u32_parameter(then_body, locals)?;
+                found |= tests_a_u32_parameter(else_body, locals)?;
+            }
+            _ => {}
+        }
+    }
+    Some(found)
+}
+
 /// True when `seq` reads one of `locals` anywhere, nested constructs included.
 fn reads_local(seq: &[StructuredBlock], locals: &[u32]) -> bool {
     !locals.is_empty()
@@ -1773,12 +1869,42 @@ pub fn restructure_regions(
     restructure_regions_with_locals(
         body,
         user_call,
-        bool_locals,
-        i128_locals,
+        &ParamLocals {
+            bools: bool_locals,
+            i128s: i128_locals,
+            u32s: &[],
+        },
         loop_call,
         None,
         &|_| None,
     )
+}
+
+/// The locals holding the contract's parameters whose tests are its own
+/// logic: a region that tests one is rewritten.
+#[derive(Clone, Copy, Default)]
+pub struct ParamLocals<'a> {
+    /// Decoded `bool` parameters (a region that branches on one).
+    pub bools: &'a [u32],
+    /// Limbs of decoded `i128` parameters (a region that reads one).
+    pub i128s: &'a [u32],
+    /// `u32` parameters in the local they arrived in (a region that
+    /// branches on one compared with a constant, see
+    /// [`tests_a_u32_parameter`]).
+    pub u32s: &'a [u32],
+}
+
+/// [`restructure_regions`], also rewriting a region that branches on one of
+/// `locals.u32s` compared with a constant (see [`tests_a_u32_parameter`]):
+/// the contract's own `if` on a `u32` parameter, read from the local it
+/// arrived in.
+pub fn restructure_regions_with_u32(
+    body: &mut Vec<StructuredBlock>,
+    user_call: &dyn Fn(u32) -> bool,
+    locals: &ParamLocals<'_>,
+    loop_call: &dyn Fn(u32) -> bool,
+) -> Outcome {
+    restructure_regions_with_locals(body, user_call, locals, loop_call, None, &|_| None)
 }
 
 /// [`restructure_regions`], also rewriting a region that is a value block
@@ -1790,8 +1916,7 @@ pub fn restructure_regions(
 pub fn restructure_regions_with_locals(
     body: &mut Vec<StructuredBlock>,
     user_call: &dyn Fn(u32) -> bool,
-    bool_locals: &[u32],
-    i128_locals: &[u32],
+    locals: &ParamLocals<'_>,
     loop_call: &dyn Fn(u32) -> bool,
     first_free_local: Option<u32>,
     call_arity: &dyn Fn(u32) -> Option<(u32, u32)>,
@@ -1875,8 +2000,9 @@ pub fn restructure_regions_with_locals(
                 continue;
             };
             if !calls_user_code(rbody, user_call)
-                && !branches_on_user_bool(rbody, bool_locals)
-                && !reads_local(rbody, i128_locals)
+                && !branches_on_user_bool(rbody, locals.bools)
+                && tests_a_u32_parameter(rbody, locals.u32s) != Some(true)
+                && !reads_local(rbody, locals.i128s)
                 && !(has_escaping_loop(rbody) && calls_user_code(rbody, loop_call))
             {
                 continue;
@@ -3647,6 +3773,125 @@ mod tests {
         let mut body = diamond();
         let o = restructure_regions(&mut body, &|_| false, &[], &[], &|_| false);
         assert_eq!(o.regions, 0, "{o:?}");
+    }
+
+    /// A join region that calls nothing the caller accepts is rewritten when
+    /// it branches on a `u32` parameter's local compared with a constant in
+    /// one of the forms read exactly, and only then.
+    #[test]
+    fn region_branching_on_a_u32_parameter_is_rewritten() {
+        let region = |test: &[WasmInstr]| {
+            let mut code = vec![blk(), blk()];
+            code.extend_from_slice(test);
+            code.extend_from_slice(&[
+                BrIf(0),
+                Call(1),
+                LocalSet(6),
+                Br(1),
+                End,
+                Call(2),
+                LocalSet(6),
+                End,
+                LocalGet(6),
+                Drop,
+            ]);
+            structurize(&code)
+        };
+        let regions = |test: &[WasmInstr], locals: &[u32]| {
+            let mut body = region(test);
+            let o = restructure_regions_with_u32(
+                &mut body,
+                &|_| false,
+                &ParamLocals {
+                    u32s: locals,
+                    ..Default::default()
+                },
+                &|_| false,
+            );
+            assert_eq!(o.regions == 1, !has_forward_branch(&body), "{body:#?}");
+            o.regions
+        };
+        let mask = I64Const(U32_PAYLOAD_MASK as i64);
+        // `n < 4`, `n >= 3`, `n == 3`, `n != 3`.
+        let lt = [LocalGet(0), I64Const(4 << 32), I64LtU];
+        let ge = [LocalGet(0), I64Const((3 << 32) - 1), I64GtU];
+        let eq = [LocalGet(0), mask.clone(), I64And, I64Const(3 << 32), I64Eq];
+        let ne = [LocalGet(0), mask.clone(), I64And, I64Const(3 << 32), I64Ne];
+        for test in [&lt[..], &ge[..], &eq[..], &ne[..]] {
+            assert_eq!(regions(test, &[0]), 1, "{test:?}");
+            // Not a `u32` parameter's local.
+            assert_eq!(regions(test, &[1]), 0, "{test:?}");
+            assert_eq!(regions(test, &[]), 0, "{test:?}");
+        }
+        // A constant of another shape: at the same payload the tag decides.
+        assert_eq!(regions(&[LocalGet(0), I64Const(4 << 32), I64GtU], &[0]), 0);
+        assert_eq!(
+            regions(&[LocalGet(0), I64Const((4 << 32) | 4), I64LtU], &[0]),
+            0
+        );
+        // A signed compare: a payload of `2^31` or more is a negative `Val`.
+        assert_eq!(regions(&[LocalGet(0), I64Const(4 << 32), I64LtS], &[0]), 0);
+        // Unmasked, an equality with `N << 32` never holds.
+        assert_eq!(regions(&[LocalGet(0), I64Const(3 << 32), I64Eq], &[0]), 0);
+        // Another mask (`n as u8 != 4`).
+        assert_eq!(
+            regions(
+                &[
+                    LocalGet(0),
+                    I64Const(0xFF << 32),
+                    I64And,
+                    I64Const(4 << 32),
+                    I64Ne
+                ],
+                &[0]
+            ),
+            0
+        );
+    }
+
+    /// One test of the parameter in a form not read exactly keeps the whole
+    /// region out, whatever else it branches on; the tag check does not.
+    #[test]
+    fn a_u32_parameter_tested_another_way_keeps_its_region_out() {
+        use StructuredBlock::Instruction as I;
+        let proven = [I(LocalGet(0)), I(I64Const(4 << 32)), I(I64LtU), I(BrIf(1))];
+        let tag_check = [
+            I(LocalGet(0)),
+            I(I64Const(255)),
+            I(I64And),
+            I(I64Const(4)),
+            I(I64Ne),
+            I(BrIf(0)),
+        ];
+        let narrowed = [
+            I(LocalGet(0)),
+            I(I64Const(0xFF << 32)),
+            I(I64And),
+            I(I64Const(4 << 32)),
+            I(I64Ne),
+        ];
+        assert_eq!(tests_a_u32_parameter(&proven, &[0]), Some(true));
+        assert_eq!(
+            tests_a_u32_parameter(&[&tag_check[..], &proven[..]].concat(), &[0]),
+            Some(true)
+        );
+        // Compared, with no branch on it here.
+        assert_eq!(tests_a_u32_parameter(&proven[..3], &[0]), Some(false));
+        assert_eq!(tests_a_u32_parameter(&tag_check, &[0]), Some(false));
+        assert_eq!(
+            tests_a_u32_parameter(&[&proven[..], &narrowed[..]].concat(), &[0]),
+            None
+        );
+        // In a nested block too.
+        let nested = [
+            proven.to_vec(),
+            vec![StructuredBlock::Block {
+                block_type: BlockType::Empty,
+                body: narrowed.to_vec(),
+            }],
+        ]
+        .concat();
+        assert_eq!(tests_a_u32_parameter(&nested, &[0]), None);
     }
 
     /// xycloans's `borrow_erc` shape: a `[Void; 2]` fill whose exit arm

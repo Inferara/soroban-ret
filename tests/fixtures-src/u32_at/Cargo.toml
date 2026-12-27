@@ -1,0 +1,35 @@
+# Source for the `tests/fixtures/sdk30_1/test_u32_at.wasm` fixture
+# (issue #66).
+#
+# One function: under `if n == 3` on a `u32` parameter, a plain `panic!()`
+# unless a list holds five items; then a `Symbol` is stored. Built with
+# `opt-level = 3` and no link-time optimization, not the profile `stellar
+# contract init` writes (`scripts/build-fixtures-sdk.sh 30.1.0 u32_at`).
+#
+# At this level the `if` is a branch out of two blocks, around the check
+# (its payload masked, compared for equality). The decompiler passed over it and read the check as made on
+# every call. The region is now rewritten to nested `if`s before it is
+# read. Built once and the resulting wasm is committed under
+# tests/fixtures/; see tests/fixtures/README.md. Standalone (see the last
+# section) so it is not pulled into the main cargo workspace.
+[package]
+name = "test_u32_at"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = "=26.0.1"
+
+# `opt-level = 3` with no link-time optimization: the profile a contract
+# has when only the level is raised.
+[profile.release]
+opt-level = 3
+overflow-checks = true
+panic = "abort"
+
+[workspace]
