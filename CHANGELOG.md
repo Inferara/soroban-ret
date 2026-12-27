@@ -195,25 +195,37 @@ out behind a hole. So the function has to be made only of what is read
 exactly. The 64-bit operations it may hold are the two forms above (the
 second also on the result of `vec_len`), tag checks, constants and stores
 to the frame; besides those, locals, the 32-bit operations of a tag check
-and of the frame pointer, branches, and calls of host functions and of
-functions that only panic. Anything else (a load, a shift, any
-arithmetic, a call of the contract's own code) leaves the function as it
-was. An `i32` parameter is not taken.
+and of the frame pointer, branches, and calls of host functions that
+return and of functions that only panic. Anything else (a load, a shift,
+any arithmetic, a call of the contract's own code) leaves the function as
+it was. An `i32` parameter is not taken.
 
-Measured on 1856 one-function contracts built with soroban-sdk 30.1.0: 22
+The host's `fail_with_error` does not return, and is not on the list.
+`panic_with_error!` under the `if` runs on into the trap the argument
+checks branch to, and the check of a `Symbol` argument then came out as
+`if todo!() { panic!(); }` in front of everything: a hole every call hit.
+As a second guard, a function that comes out of such a rewrite with a
+hole in its output is lifted again without it.
+
+Measured on 1936 one-function contracts built with soroban-sdk 30.1.0: 22
 change, and the equivalence gate finds every case of all 22 matching the
 original; 19 of them behaved differently before. Of the 96 with a check
 under an `if` on a `u32` parameter, by each of the six comparisons, 50
 behaved differently from the original before; 15 of those are fixed and 35
 remain. Mainnet output is unchanged, and so is every earlier fixture.
 
-Two contracts hold the two forms, `test_u32_above` and `test_u32_at`. Both
-decompile with no hole and match the original in all 384 of their cases.
-The hole ceilings are unchanged.
+Two contracts hold the two forms, `test_u32_above` (`n > 3`) and
+`test_u32_at` (`n == 2`; the equivalence gate calls a `u32` with 0, 1, 2,
+the maximum and one random value). Both decompile with no hole and match
+the original in all 384 of their cases.
+A third, `test_u32_error`, holds the contract error under the `if`: its
+output is unchanged from before this change (the store alone, the check
+lost). The hole ceilings are unchanged.
 
 Not fixed here: the same `if` at the default `opt-level = "z"`, where the
-check is still lost with nothing marking it; on an `i32` parameter; and in
-a function that does anything outside the list above.
+check is still lost with nothing marking it; on an `i32` parameter; with a
+contract error under it; and in a function that does anything else outside
+the list above.
 
 ### Fixed — a check of a parameter in front of a plain panic is read (issue #66)
 

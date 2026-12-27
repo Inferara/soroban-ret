@@ -6,10 +6,10 @@ pub struct Contract;
 
 #[contractimpl]
 impl Contract {
-    /// At three, a plain panic unless there are five items. Then the name is
+    /// At two, a plain panic unless there are five items. Then the name is
     /// stored.
     pub fn store_at(env: Env, n: u32, items: Vec<u32>, name: Symbol) {
-        if n == 3 {
+        if n == 2 {
             if items.len() != 5 {
                 panic!()
             }

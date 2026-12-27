@@ -19829,6 +19829,37 @@ fn lift_function_body_parts(
     params: &[FnParam],
     return_type: &Option<ScSpecTypeDef>,
 ) -> LiftBodyResult {
+    let lifted = lift_function_body_exactly(wasm_module, registry, func_index, params, return_type);
+    // A region taken only for its branch on a `u32` parameter is taken to
+    // put code back under its test, in a function made of what is read
+    // exactly. A hole in the result says something in it was not: a check
+    // of the SDK's own that the exact walk no longer knows for one, and
+    // asks on every call (PR #282 review: the argument tag checks, once a
+    // contract error under the `if` shared their trap). Lift the function
+    // as before instead. A test with nothing under it is not such a hole:
+    // it is dropped before the output is written.
+    if !TAKEN_FOR_A_U32.with(|c| c.get()) || holes_that_stay(&lifted.stmts) == 0 {
+        return lifted;
+    }
+    cov_mark::hit!(u32_region_with_a_hole_relifted);
+    if std::env::var("DBG_RESTRUCT").is_ok() {
+        eprintln!("[RESTRUCT] func {func_index} lifted again: a hole under a u32 region");
+    }
+    U32_REGIONS.with(|c| c.set(false));
+    let plain = lift_function_body_exactly(wasm_module, registry, func_index, params, return_type);
+    U32_REGIONS.with(|c| c.set(true));
+    plain
+}
+
+/// [`lift_function_body_parts`], with the regions that may be rewritten
+/// already decided.
+fn lift_function_body_exactly(
+    wasm_module: &WasmModule,
+    registry: &TypeRegistry,
+    func_index: u32,
+    params: &[FnParam],
+    return_type: &Option<ScSpecTypeDef>,
+) -> LiftBodyResult {
     ENUM_ARG_DECODE.with(|c| c.set(true));
     let mut lifted =
         lift_function_body_once(wasm_module, registry, func_index, params, return_type);
@@ -20055,6 +20086,7 @@ fn lift_function_body_once(
     params: &[FnParam],
     return_type: &Option<ScSpecTypeDef>,
 ) -> LiftBodyResult {
+    TAKEN_FOR_A_U32.with(|c| c.set(false));
     let func = match wasm_module.get_function(func_index) {
         Some(f) => f,
         None => {
@@ -20151,6 +20183,8 @@ fn lift_function_body_once(
     super::restructure::else_the_rest(&mut structured);
     // Multi-level branches the walk below has no model for (issue #74).
     let mut restructured = false;
+    // A region was rewritten only for its branch on a `u32` parameter.
+    let mut taken_for_a_u32 = false;
     let unrewritten = structured.clone();
     if std::env::var("DBG_NORESTRUCT").is_err() {
         // Only regions doing user `i128` arithmetic (a soft-arith helper
@@ -20173,19 +20207,17 @@ fn lift_function_body_once(
             &super::restructure::ParamLocals {
                 bools: &bool_locals,
                 i128s: &i128_locals,
-                u32s: Some(super::restructure::U32Tests {
-                    locals: &raw_u32_param_locals,
-                    len_call: &|f| {
-                        wasm_module
-                            .imports
-                            .get_by_index(f)
-                            .is_some_and(|hf| hf.module == HostModule::Vec && hf.name == "vec_len")
-                    },
-                    plain_call: &|f| {
-                        wasm_module.imports.get_by_index(f).is_some()
-                            || is_plain_panic(wasm_module, f)
-                    },
-                }),
+                u32s: U32_REGIONS
+                    .with(|c| c.get())
+                    .then_some(super::restructure::U32Tests {
+                        locals: &raw_u32_param_locals,
+                        len_call: &|f| {
+                            wasm_module.imports.get_by_index(f).is_some_and(|hf| {
+                                hf.module == HostModule::Vec && hf.name == "vec_len"
+                            })
+                        },
+                        plain_call: &|f| returns_from_the_host_or_only_panics(wasm_module, f),
+                    }),
             },
             &|f| LOOP_REGIONS.with(|c| c.get()) && reads_contract_storage(wasm_module, f),
         );
@@ -20193,6 +20225,7 @@ fn lift_function_body_once(
         // goes to a panic) is lifted exactly too, under the same acceptance
         // checks.
         restructured = o.regions > 0 || o.guards > 0;
+        taken_for_a_u32 = o.u32_regions > 0;
         if o.regions > 0 && matches!(return_type, Some(ScSpecTypeDef::Result(_))) {
             copy_return_tail_into_exact_arms(&mut structured, true);
         }
@@ -20367,6 +20400,7 @@ fn lift_function_body_once(
             }
             ctx = plain;
             restructured = false;
+            taken_for_a_u32 = false;
             TOP_BLOCK_RETURN_VALUE.with(|v| *v.borrow_mut() = plain_exit);
             ARM_STACK_RETURNS.with(|m| *m.borrow_mut() = plain_arm_returns);
             struct_invokes = plain_struct_invokes;
@@ -20381,6 +20415,8 @@ fn lift_function_body_once(
         ARM_STACK_RETURNS.with(|m| *m.borrow_mut() = structured_arm_returns);
         BOOL_JOIN_BINDINGS.with(|m| *m.borrow_mut() = structured_bools);
     }
+
+    TAKEN_FOR_A_U32.with(|c| c.set(taken_for_a_u32));
 
     place_struct_invoke_bindings(&mut ctx.stmts, &struct_invokes);
 
@@ -24587,6 +24623,19 @@ fn is_plain_panic(module: &WasmModule, idx: u32) -> bool {
         && calls_no_import(module, idx, FAIL_WRAPPER_CHAIN_DEPTH)
 }
 
+/// Whether `idx` is a host function that returns to its caller, or a
+/// function that only panics ([`is_plain_panic`]): the calls a function may
+/// hold for a region on a `u32` parameter to be rewritten. The host's
+/// `fail_with_error` is neither. It ends the call with a contract error, and
+/// the code after it is the trap the SDK's own checks branch to, which the
+/// lifter then reads as the contract's.
+fn returns_from_the_host_or_only_panics(module: &WasmModule, idx: u32) -> bool {
+    match module.imports.get_by_index(idx) {
+        Some(hf) => !(hf.module == HostModule::Context && hf.name == "fail_with_error"),
+        None => is_plain_panic(module, idx),
+    }
+}
+
 /// Record the `br_if`s of `seq` whose label is a bare trap: the code after
 /// the labelled block runs straight to `unreachable`, calling nothing but
 /// plain panics (`plain`) on the way, or runs off the end of its sequence
@@ -25977,6 +26026,13 @@ thread_local! {
     /// function whose body reads the decoded parts other than through the
     /// proven re-encode (see [`lift_function_body`]).
     static ENUM_ARG_DECODE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// Whether a region may be rewritten only for its branch on a `u32`
+    /// parameter. Cleared for the re-lift of a function that came out of
+    /// such a rewrite with a hole (see [`lift_function_body_parts`]).
+    static U32_REGIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// Whether the body [`lift_function_body_once`] last returned was
+    /// lifted from one with such a region rewritten.
+    static TAKEN_FOR_A_U32: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// [`LiftContext::index_domains`] of the caller, for the context an
     /// inlined helper is lifted in; empty outside one.
     static INDEX_DOMAINS: RefCell<HashMap<u32, Vec<i32>>> = RefCell::new(HashMap::new());
@@ -43331,6 +43387,36 @@ fn effect_census(stmts: &[SorobanStmt]) -> [usize; 6] {
     out.into_inner()
 }
 
+/// The unrecovered values in `stmts` that reach the output: an `if` with
+/// nothing under it is dropped on the way, whatever its test.
+fn holes_that_stay(stmts: &[SorobanStmt]) -> usize {
+    holes(&crate::ir::optimizer::remove_empty_matches(stmts.to_vec()))
+}
+
+/// The unrecovered values in `stmts`, at any depth.
+fn holes(stmts: &[SorobanStmt]) -> usize {
+    let n = std::cell::Cell::new(0usize);
+    let _ = crate::ir::correctness::map_exprs_in_stmts(stmts.to_vec(), &|e| {
+        fn count(e: &SorobanExpr, n: &std::cell::Cell<usize>) {
+            if matches!(
+                e,
+                SorobanExpr::UnknownVal
+                    | SorobanExpr::CyclicSlot { .. }
+                    | SorobanExpr::RawHostCall { .. }
+            ) {
+                n.set(n.get() + 1);
+            }
+            let _ = crate::ir::correctness::map_subexprs(e.clone(), &|x| {
+                count(&x, n);
+                x
+            });
+        }
+        count(&e, &n);
+        e
+    });
+    n.get()
+}
+
 /// Statement lists (at any depth) in which a terminator is followed by
 /// further statements.
 fn nonfinal_terminators(stmts: &[SorobanStmt]) -> usize {
@@ -51924,6 +52010,85 @@ mod tests {
         assert!(!bare(vec![i(WI::Return), i(WI::Unreachable)], 1));
         assert!(!bare(vec![], 1));
         assert!(!bare(vec![i(WI::Unreachable)], 2));
+    }
+
+    /// A function taken for its branch on a `u32` parameter is lifted
+    /// again as before when a hole reaches its output (PR #282 review). An
+    /// unknown test with nothing under it does not: it is dropped.
+    #[test]
+    fn a_hole_stays_unless_it_tests_for_nothing() {
+        let unknown_if = |then_body| SorobanStmt::If {
+            condition: SorobanExpr::UnknownVal,
+            then_body,
+            else_body: Vec::new(),
+        };
+        let store = SorobanStmt::Expr(SorobanExpr::StorageSet {
+            storage_type: StorageType::Persistent,
+            key: Box::new(SorobanExpr::SymbolLiteral("k".to_string())),
+            value: Box::new(SorobanExpr::Param("name".to_string())),
+        });
+        // The SDK's check of an argument, its trap not followed.
+        let dropped = vec![unknown_if(Vec::new()), store.clone()];
+        assert_eq!(holes(&dropped), 1);
+        assert_eq!(holes_that_stay(&dropped), 0);
+        // The same check with the trap under it: `if todo!() { panic!() }`.
+        let kept = vec![
+            unknown_if(vec![SorobanStmt::Expr(SorobanExpr::Panic)]),
+            store.clone(),
+        ];
+        assert_eq!(holes_that_stay(&kept), 1);
+        // An `if` holding only an empty `if` is empty too.
+        let nested = vec![
+            SorobanStmt::If {
+                condition: SorobanExpr::Param("flag".to_string()),
+                then_body: vec![unknown_if(Vec::new())],
+                else_body: Vec::new(),
+            },
+            store,
+        ];
+        assert_eq!(holes_that_stay(&nested), 0);
+        // A hole in a value counts wherever it is.
+        let value = vec![SorobanStmt::Expr(SorobanExpr::StorageSet {
+            storage_type: StorageType::Persistent,
+            key: Box::new(SorobanExpr::SymbolLiteral("k".to_string())),
+            value: Box::new(SorobanExpr::UnknownVal),
+        })];
+        assert_eq!(holes_that_stay(&value), 1);
+    }
+
+    /// The host's `fail_with_error` does not return, and a function calling
+    /// it is not taken for its branch on a `u32` parameter; `vec_len` and a
+    /// store are, and so is a function that only panics.
+    #[test]
+    fn a_host_call_that_ends_the_call_is_not_a_plain_one() {
+        let m = WasmModule::parse(include_bytes!(
+            "../../../../tests/fixtures/sdk30_1/test_u32_error.wasm"
+        ))
+        .expect("module parses");
+        let imported = |name: &str| {
+            (0..m.imports.len() as u32)
+                .find(|&f| m.imports.get_by_index(f).is_some_and(|hf| hf.name == name))
+                .unwrap_or_else(|| panic!("{name} is imported"))
+        };
+        assert!(!returns_from_the_host_or_only_panics(
+            &m,
+            imported("fail_with_error")
+        ));
+        assert!(returns_from_the_host_or_only_panics(
+            &m,
+            imported("vec_len")
+        ));
+        assert!(returns_from_the_host_or_only_panics(
+            &m,
+            imported("put_contract_data")
+        ));
+        // Past the imports: the exported function is neither.
+        let own = m.imports.len() as u32;
+        assert!(m.get_function(own).is_some());
+        assert_eq!(
+            returns_from_the_host_or_only_panics(&m, own),
+            is_plain_panic(&m, own)
+        );
     }
 
     /// The checks every call reaches are the ones on the function's own

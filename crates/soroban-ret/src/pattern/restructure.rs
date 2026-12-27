@@ -1656,6 +1656,9 @@ pub fn block_needs_exact_tree(body: &[StructuredBlock]) -> bool {
 pub struct Outcome {
     /// Join regions rewritten.
     pub regions: usize,
+    /// Of them, those taken only for their branch on a `u32` parameter
+    /// (see [`reads_only_proven_tests`]).
+    pub u32_regions: usize,
     /// Join regions left alone, and why.
     pub refused: Vec<Refusal>,
     /// Standalone guards outside the regions rewritten to `if c { trap }`.
@@ -2073,15 +2076,15 @@ pub fn restructure_regions_with_locals(
             else {
                 continue;
             };
-            if !calls_user_code(rbody, user_call)
-                && !branches_on_user_bool(rbody, locals.bools)
-                && !(plain_function
-                    && locals
-                        .u32s
-                        .is_some_and(|t| reads_only_proven_tests(rbody, &t) == Some(true)))
-                && !reads_local(rbody, locals.i128s)
-                && !(has_escaping_loop(rbody) && calls_user_code(rbody, loop_call))
-            {
+            let on_u32 = plain_function
+                && locals
+                    .u32s
+                    .is_some_and(|t| reads_only_proven_tests(rbody, &t) == Some(true));
+            let otherwise = calls_user_code(rbody, user_call)
+                || branches_on_user_bool(rbody, locals.bools)
+                || reads_local(rbody, locals.i128s)
+                || (has_escaping_loop(rbody) && calls_user_code(rbody, loop_call));
+            if !on_u32 && !otherwise {
                 continue;
             }
             // The rewritten arms merge locals, not values left on the stack:
@@ -2112,6 +2115,7 @@ pub fn restructure_regions_with_locals(
                     }
                     rewritten.insert(*bp, new_body);
                     out.regions += 1;
+                    out.u32_regions += usize::from(!otherwise);
                 }
                 Err(e) => out.refused.push(e),
             }

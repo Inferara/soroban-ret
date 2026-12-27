@@ -1,0 +1,38 @@
+# Source for the `tests/fixtures/sdk30_1/test_u32_error.wasm` fixture
+# (issue #66).
+#
+# One function: under `if n == 3` on a `u32` parameter, a contract error
+# unless a list holds five items; then a `Symbol` is stored. Built with
+# `opt-level = 3` and no link-time optimization, not the profile `stellar
+# contract init` writes (`scripts/build-fixtures-sdk.sh 30.1.0 u32_error`).
+#
+# `test_u32_at` with `panic_with_error!` in place of `panic!()`. The call
+# that fails with the error runs on into the trap the argument checks
+# branch to, and with the region on `n` rewritten the check of the
+# `Symbol` argument came out as a hole in front of everything (PR #282
+# review). The function is left as it was: the store alone, with the check
+# and its error lost and nothing marking them. Built once and the
+# resulting wasm is committed under tests/fixtures/; see
+# tests/fixtures/README.md. Standalone (see the last section) so it is not
+# pulled into the main cargo workspace.
+[package]
+name = "test_u32_error"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = "=26.0.1"
+
+# `opt-level = 3` with no link-time optimization: the profile a contract
+# has when only the level is raised.
+[profile.release]
+opt-level = 3
+overflow-checks = true
+panic = "abort"
+
+[workspace]

@@ -6198,7 +6198,8 @@ fn sdk30_1_param_check_only_some_calls_reach_is_not_written() {
 /// with three items succeeded in the contract and panicked in the output.
 /// The region is rewritten to nested `if`s before it is read: by order
 /// (`n > 3`, the parameter compared as it arrived) and by equality (`n ==
-/// 3`, its payload masked).
+/// 2`, its payload masked). Both constants are ones the equivalence gate
+/// calls with.
 #[test]
 fn sdk30_1_check_under_an_if_on_a_u32_parameter_stays_under_it() {
     let src = decompile(include_bytes!(
@@ -6217,9 +6218,29 @@ fn sdk30_1_check_under_an_if_on_a_u32_parameter_stays_under_it() {
     .unwrap();
     assert!(
         fn_body_squashed(&src, "store_at").contains(
-            "if n != 3 { } else { if items.len() != 5 { panic!(); } } env.storage().persistent().set(&symbol_short!(\"k\"), &name);"
+            "if n != 2 { } else { if items.len() != 5 { panic!(); } } env.storage().persistent().set(&symbol_short!(\"k\"), &name);"
         ),
         "the check is under the equality test:\n{src}"
+    );
+}
+
+/// The same `if` with a contract error under it in place of the plain
+/// panic (PR #282 review). The call that fails with the error runs on into
+/// the trap the argument checks branch to, and with the region rewritten
+/// the check of the `Symbol` argument came out as `if todo!() { panic!();
+/// }` in front of everything: a hole every call hit. The function is not
+/// taken, and comes out as before: the store, with the check and its error
+/// lost (issue #66, still open).
+#[test]
+fn sdk30_1_contract_error_under_an_if_on_a_u32_parameter_adds_no_hole() {
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_u32_error.wasm"
+    ))
+    .unwrap();
+    assert_eq!(
+        fn_body_squashed(&src, "store_or_fail"),
+        "{ env.storage().persistent().set(&symbol_short!(\"k\"), &name); }",
+        "the store alone, as before:\n{src}"
     );
 }
 

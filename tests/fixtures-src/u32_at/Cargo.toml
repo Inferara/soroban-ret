@@ -1,7 +1,7 @@
 # Source for the `tests/fixtures/sdk30_1/test_u32_at.wasm` fixture
 # (issue #66).
 #
-# One function: under `if n == 3` on a `u32` parameter, a plain `panic!()`
+# One function: under `if n == 2` on a `u32` parameter, a plain `panic!()`
 # unless a list holds five items; then a `Symbol` is stored. Built with
 # `opt-level = 3` and no link-time optimization, not the profile `stellar
 # contract init` writes (`scripts/build-fixtures-sdk.sh 30.1.0 u32_at`).

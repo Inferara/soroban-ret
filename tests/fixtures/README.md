@@ -235,22 +235,35 @@ Three for issue #66, with the default build
   exits of the block that encodes the value are both left on the stack.
   That is not fixed.
 
-Two more for issue #66, built with `opt-level = 3` and no link-time
+Three more for issue #66, built with `opt-level = 3` and no link-time
 optimization (their own `Cargo.toml` sets it;
 `scripts/build-fixtures-sdk.sh 30.1.0 u32_above u32_at`):
 
 - `test_u32_above.wasm` (`tests/fixtures-src/u32_above`) and
   `test_u32_at.wasm` (`tests/fixtures-src/u32_at`): a check under an `if` on
-  a `u32` parameter (`n > 3`, `n == 3`), then a `Symbol` is stored. At this
+  a `u32` parameter (`n > 3`, `n == 2`), then a `Symbol` is stored. At this
   level the `if` is a branch out of two blocks around the check, which the
   walk passed over, so the check read as made on every call. The region is
   rewritten to nested `if`s before it is read, and both functions have no
   hole (`sdk30_1_check_under_an_if_on_a_u32_parameter_stays_under_it`).
 
-Twelve of the eighteen carry holes, so the compile-back gate skips them (not
+- `test_u32_error.wasm` (`tests/fixtures-src/u32_error`;
+  `scripts/build-fixtures-sdk.sh 30.1.0 u32_error`): `test_u32_at` with
+  `panic_with_error!` in place of `panic!()`. The call that fails with the
+  error runs on into the trap the argument checks branch to; with the
+  region rewritten, the check of the `Symbol` argument came out as
+  `if todo!() { panic!(); }` in front of everything. A function that calls
+  `fail_with_error` is not taken, and one that comes out of the rewrite
+  with a hole is lifted again as before
+  (`sdk30_1_contract_error_under_an_if_on_a_u32_parameter_adds_no_hole`).
+  The output is the store alone: the check and its error are lost with
+  nothing marking them, as on `main`. The equivalence gate does not see it,
+  because none of its cases calls with `n == 3`. That is not fixed.
+
+Twelve of the nineteen carry holes, so the compile-back gate skips them (not
 `test_bounded_store`, `test_flag_store`, `test_checked_flag`,
-`test_checked_len`, `test_u32_above` or `test_u32_at`); the equivalence gate runs what they do read against the
-original.
+`test_checked_len`, `test_u32_above`, `test_u32_at` or `test_u32_error`);
+the equivalence gate runs what they do read against the original.
 
 ## Reference sources for accuracy scoring
 
