@@ -20232,6 +20232,12 @@ fn lift_function_body_once(
     // arm (issue #73): straight-line, so no loop model has to carry it.
     super::restructure::unroll_fill_loops(&mut structured, num_wasm_params);
     super::restructure::guard_the_rest_of_a_block(&mut structured);
+    // A block whose first branch skips the trap checks after it is the
+    // contract's `if` around them (issue #66).
+    super::restructure::nest_checks_behind_a_skip(&mut structured, &|f| {
+        let ft = wasm_module.get_func_type(f)?;
+        Some((ft.params.len() as u32, ft.results.len() as u32))
+    });
     super::restructure::unroll_flag_loops(&mut structured, num_wasm_params, &|f| {
         let ft = wasm_module.get_func_type(f)?;
         Some((ft.params.len() as u32, ft.results.len() as u32))

@@ -937,9 +937,15 @@ fn liquidity_pool_deposit_paths_and_reserves() {
         deposit.contains("==1<<127{panic!();}"),
         "dividend == MIN guard:\n{deposit}"
     );
+    // Each is a block whose first branch skips the second test, read as
+    // the `if` it is (it was `if .. != 1 << 127 { } else { .. }`).
     assert!(
-        deposit.contains("!=1<<127{}else{ifreserve_b==-1{panic!();}}"),
-        "dividend != MIN, else divisor == -1:\n{deposit}"
+        deposit.contains("ifreserve_a==-1{ifdesired_a*reserve_b==1<<127{panic!();}}"),
+        "divisor == -1, then dividend == MIN:\n{deposit}"
+    );
+    assert!(
+        deposit.contains("==1<<127{ifreserve_b==-1{panic!();}}"),
+        "dividend == MIN, then divisor == -1:\n{deposit}"
     );
     assert_eq!(deposit.matches("1<<127").count(), 2, "{deposit}");
     // Token B is sent the merged amount, not `desired_a * reserve_b /
@@ -6335,6 +6341,34 @@ fn sdk30_1_check_under_an_if_on_a_length_stays_under_it() {
         fn_body_squashed(&at, "store_at_three"),
         "{ if other.len() != 3 { } else { if items.len() != 3 { panic!(); } } env.storage().persistent().set(&symbol_short!(\"k\"), &name); }",
         "the check is under the equality test:\n{at}"
+    );
+}
+
+/// A check under an `if`, in a build not passed through `wasm-opt`: the
+/// `if` is a block whose first branch skips the check, `block  test  br_if
+/// 0  check  br_if <trap>  end`. Both branches were passed over and the
+/// output was the store alone. The block is read as the `if` it is, on a
+/// `u32` parameter and on a list's length.
+#[test]
+fn sdk30_1_check_behind_a_skip_is_written_under_its_if() {
+    cov_mark::check!(checks_behind_a_skip_nested);
+    let on_u32 = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_skip_u32.wasm"
+    ))
+    .unwrap();
+    assert_eq!(
+        fn_body_squashed(&on_u32, "store_past_one"),
+        "{ if n >= 2 { if items.len() != 3 { panic!(); } } env.storage().persistent().set(&symbol_short!(\"k\"), &name); }",
+        "the check is under the test of `n`:\n{on_u32}"
+    );
+    let on_len = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_skip_flag.wasm"
+    ))
+    .unwrap();
+    assert_eq!(
+        fn_body_squashed(&on_len, "store_past_one"),
+        "{ if items.len() >= 2 { if !enabled { panic!(); } } env.storage().persistent().set(&symbol_short!(\"k\"), &name); }",
+        "the check is under the test of the length:\n{on_len}"
     );
 }
 
