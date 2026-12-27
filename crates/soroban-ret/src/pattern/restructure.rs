@@ -3329,12 +3329,25 @@ fn guard_the_rest_in(seq: &mut Vec<StructuredBlock>, labels: &mut Vec<bool>, fal
 /// branch of `B` is a `br_if` to a label that lands on a trap. `A` leaves
 /// the condition and nothing else (`call_arity` gives a call's operands
 /// and results): `B` then starts from an empty stack, as an `if` arm does.
-/// Returns how many it rewrote.
+///
+/// The rewrite gives the walk an `if` to read, with all that is in it. So,
+/// as for a region on a `u32` parameter, it is taken only where that is
+/// read exactly: the skip's own test is one of a parameter the walk reads
+/// from the local it arrived in, and the whole function is made of what
+/// [`reads_only_proven_tests`] lists. Elsewhere the `if` came out with a
+/// hole for its test and an unconditional `panic!()` under it, a raw
+/// `n >= 8589934592`, or a constant for a value set under it (PR #285
+/// review). Returns how many it rewrote.
 pub fn nest_checks_behind_a_skip(
     seq: &mut [StructuredBlock],
     call_arity: &dyn Fn(u32) -> Option<(u32, u32)>,
+    tests: &U32Tests<'_>,
 ) -> usize {
-    nest_checks_in(seq, &mut Vec::new(), false, call_arity)
+    if reads_only_proven_tests(seq, tests).is_none() {
+        cov_mark::hit!(skip_left_in_a_function_not_read_exactly);
+        return 0;
+    }
+    nest_checks_in(seq, &mut Vec::new(), false, call_arity, tests)
 }
 
 /// [`nest_checks_behind_a_skip`] for `seq` inside `labels`, innermost last:
@@ -3345,6 +3358,7 @@ fn nest_checks_in(
     labels: &mut Vec<bool>,
     falls: bool,
     call_arity: &dyn Fn(u32) -> Option<(u32, u32)>,
+    tests: &U32Tests<'_>,
 ) -> usize {
     use StructuredBlock as SB;
     // Straight-line code that leaves one value on an empty stack.
@@ -3385,7 +3399,7 @@ fn nest_checks_in(
         match &mut seq[j] {
             SB::Block { block_type, body } => {
                 labels.push(lands);
-                n += nest_checks_in(body, labels, lands, call_arity);
+                n += nest_checks_in(body, labels, lands, call_arity, tests);
                 // `labels` as the body sees them: its own block last.
                 let to_a_trap = |k: u32| {
                     k >= 1
@@ -3401,6 +3415,8 @@ fn nest_checks_in(
                 if let Some(at) = skip
                     && matches!(block_type, BlockType::Empty)
                     && leaves_one(&body[..at])
+                    // The skip is on a test of a parameter read exactly.
+                    && reads_only_proven_tests(&body[..=at], tests) == Some(true)
                     && body[at + 1..].iter().all(|b| {
                         straight(b)
                             || matches!(b, SB::Instruction(WasmInstr::BrIf(k)) if to_a_trap(*k))
@@ -3422,7 +3438,7 @@ fn nest_checks_in(
             }
             SB::Loop { body, .. } => {
                 labels.push(false);
-                n += nest_checks_in(body, labels, false, call_arity);
+                n += nest_checks_in(body, labels, false, call_arity, tests);
                 labels.pop();
             }
             SB::IfElse {
@@ -3431,8 +3447,8 @@ fn nest_checks_in(
                 ..
             } => {
                 labels.push(lands);
-                n += nest_checks_in(then_body, labels, lands, call_arity);
-                n += nest_checks_in(else_body, labels, lands, call_arity);
+                n += nest_checks_in(then_body, labels, lands, call_arity, tests);
+                n += nest_checks_in(else_body, labels, lands, call_arity, tests);
                 labels.pop();
             }
             _ => {}
@@ -6052,12 +6068,21 @@ mod tests {
     /// trap is `block  if !test { check  br_if 3 }  end`: the contract's
     /// `if` around a check, as a build not passed through `wasm-opt` has
     /// it. Left alone when a branch of the rest goes anywhere else, when
-    /// the code before the skip leaves more than the condition, and when
-    /// the rest does not end in its check.
+    /// the code before the skip leaves more than the condition, when the
+    /// rest does not end in its check, when the skip's test is not a
+    /// parameter's, and in a function not made of what is read exactly.
     #[test]
     fn checks_behind_a_skip_are_nested_in_an_if() {
         // 9: `(list) -> len`; 3 and 1 take and return nothing.
         let arity = |f: u32| Some(if f == 9 { (1, 1) } else { (0, 0) });
+        // Local 0 is a `u32` parameter, local 1 a `Vec` one.
+        let t = U32Tests {
+            locals: &[0],
+            i32_locals: &[],
+            vec_locals: &[1],
+            len_call: &|f| f == 9,
+            plain_call: &|f| f < 10,
+        };
         let test = || vec![LocalGet(0), I64Const(2 << 32), I64LtU];
         let check = |to: u32| vec![LocalGet(1), Call(9), I64Const(5 << 32), I64LtU, BrIf(to)];
         // `landing` is what follows the outermost block.
@@ -6090,7 +6115,7 @@ mod tests {
 
         let mut seq = body(test(), check(2), trap());
         cov_mark::check!(checks_behind_a_skip_nested);
-        assert_eq!(nest_checks_behind_a_skip(&mut seq, &arity), 1);
+        assert_eq!(nest_checks_behind_a_skip(&mut seq, &arity, &t), 1);
         let i = StructuredBlock::Instruction;
         let mut want: Vec<StructuredBlock> = test().into_iter().map(i).collect();
         want.push(i(I32Eqz));
@@ -6101,20 +6126,20 @@ mod tests {
         });
         assert_eq!(format!("{:?}", inner(&seq)), format!("{want:?}"));
         // Rewritten once: the block now starts with an `if`.
-        assert_eq!(nest_checks_behind_a_skip(&mut seq, &arity), 0);
+        assert_eq!(nest_checks_behind_a_skip(&mut seq, &arity, &t), 0);
 
         // Two checks behind one skip, one of them to the end of the block
         // around, which runs off into the same trap.
         let two = [check(2), check(1)].concat();
         assert_eq!(
-            nest_checks_behind_a_skip(&mut body(test(), two, trap()), &arity),
+            nest_checks_behind_a_skip(&mut body(test(), two, trap()), &arity, &t),
             1
         );
 
         let unchanged = |before: Vec<WasmInstr>, rest: Vec<WasmInstr>, landing: Vec<WasmInstr>| {
             let mut seq = body(before, rest, landing);
             let was = format!("{seq:?}");
-            assert_eq!(nest_checks_behind_a_skip(&mut seq, &arity), 0, "{was}");
+            assert_eq!(nest_checks_behind_a_skip(&mut seq, &arity, &t), 0, "{was}");
             assert_eq!(format!("{seq:?}"), was);
         };
         // The check's branch lands on code that goes on.
@@ -6130,10 +6155,37 @@ mod tests {
         // is not known to leave one (a call of unknown arity).
         unchanged([vec![LocalGet(5)], test()].concat(), check(2), trap());
         let unknown = |f: u32| (f == 9).then_some((1, 1));
-        let mut seq = body(vec![Call(4), LocalGet(0), I32Eqz], check(2), trap());
-        assert_eq!(nest_checks_behind_a_skip(&mut seq, &unknown), 0);
+        let mut seq = body([vec![Call(4)], test()].concat(), check(2), trap());
+        assert_eq!(nest_checks_behind_a_skip(&mut seq, &unknown, &t), 0);
         // Nothing before the skip: the condition is not the block's own.
         unchanged(vec![], check(2), trap());
+
+        // The skip is on a test that is not a parameter's read exactly: an
+        // argument's tag, in a function otherwise read exactly.
+        let tag = vec![LocalGet(0), I64Const(255), I64And, I64Const(4), I64Ne];
+        unchanged(tag, check(2), trap());
+        // Anything in the function is not read exactly: a local that is
+        // not a parameter compared (PR #285 review: the `if` came out with
+        // a hole for its test and an unconditional `panic!()` under it), or
+        // arithmetic after the block.
+        cov_mark::check_count!(skip_left_in_a_function_not_read_exactly, 3);
+        unchanged(
+            vec![LocalGet(5), I64Const(2 << 32), I64LtU],
+            check(2),
+            trap(),
+        );
+        let other = vec![LocalGet(1), Call(9), I64Const(5 << 32), I64LtU, BrIf(2)];
+        let other = other.into_iter().map(|w| match w {
+            LocalGet(1) => LocalGet(6),
+            w => w,
+        });
+        unchanged(test(), other.collect(), trap());
+        let mut seq = body(test(), check(2), trap());
+        seq.insert(0, i(I64Const(1)));
+        seq.insert(1, i(I64Const(1)));
+        seq.insert(2, i(I64Add));
+        seq.insert(3, i(Drop));
+        assert_eq!(nest_checks_behind_a_skip(&mut seq, &arity, &t), 0);
     }
 
     /// A branch that lands on a trap is the walk's `if c { panic }`: written

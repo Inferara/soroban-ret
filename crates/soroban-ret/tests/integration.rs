@@ -937,15 +937,9 @@ fn liquidity_pool_deposit_paths_and_reserves() {
         deposit.contains("==1<<127{panic!();}"),
         "dividend == MIN guard:\n{deposit}"
     );
-    // Each is a block whose first branch skips the second test, read as
-    // the `if` it is (it was `if .. != 1 << 127 { } else { .. }`).
     assert!(
-        deposit.contains("ifreserve_a==-1{ifdesired_a*reserve_b==1<<127{panic!();}}"),
-        "divisor == -1, then dividend == MIN:\n{deposit}"
-    );
-    assert!(
-        deposit.contains("==1<<127{ifreserve_b==-1{panic!();}}"),
-        "dividend == MIN, then divisor == -1:\n{deposit}"
+        deposit.contains("!=1<<127{}else{ifreserve_b==-1{panic!();}}"),
+        "dividend != MIN, else divisor == -1:\n{deposit}"
     );
     assert_eq!(deposit.matches("1<<127").count(), 2, "{deposit}");
     // Token B is sent the merged amount, not `desired_a * reserve_b /

@@ -20232,12 +20232,37 @@ fn lift_function_body_once(
     // arm (issue #73): straight-line, so no loop model has to carry it.
     super::restructure::unroll_fill_loops(&mut structured, num_wasm_params);
     super::restructure::guard_the_rest_of_a_block(&mut structured);
-    // A block whose first branch skips the trap checks after it is the
-    // contract's `if` around them (issue #66).
-    super::restructure::nest_checks_behind_a_skip(&mut structured, &|f| {
-        let ft = wasm_module.get_func_type(f)?;
-        Some((ft.params.len() as u32, ft.results.len() as u32))
+    let i32_param_locals = unwritten_param_locals(func, params, num_wasm_params, |t| {
+        matches!(t, ScSpecTypeDef::I32)
     });
+    let vec_param_locals = unwritten_param_locals(func, params, num_wasm_params, |t| {
+        matches!(t, ScSpecTypeDef::Vec(_))
+    });
+    let u32_tests = super::restructure::U32Tests {
+        locals: &raw_u32_param_locals,
+        i32_locals: &i32_param_locals,
+        vec_locals: &vec_param_locals,
+        len_call: &|f| {
+            wasm_module
+                .imports
+                .get_by_index(f)
+                .is_some_and(|hf| hf.module == HostModule::Vec && hf.name == "vec_len")
+        },
+        plain_call: &|f| returns_from_the_host_or_only_panics(wasm_module, f),
+    };
+    // A block whose first branch skips the trap checks after it is the
+    // contract's `if` around them (issue #66). Under the same conditions
+    // as a region on a `u32` parameter, and lifted again without it if a
+    // hole comes of it.
+    let nested_a_skip = U32_REGIONS.with(|c| c.get())
+        && super::restructure::nest_checks_behind_a_skip(
+            &mut structured,
+            &|f| {
+                let ft = wasm_module.get_func_type(f)?;
+                Some((ft.params.len() as u32, ft.results.len() as u32))
+            },
+            &u32_tests,
+        ) > 0;
     super::restructure::unroll_flag_loops(&mut structured, num_wasm_params, &|f| {
         let ft = wasm_module.get_func_type(f)?;
         Some((ft.params.len() as u32, ft.results.len() as u32))
@@ -20281,23 +20306,7 @@ fn lift_function_body_once(
             &super::restructure::ParamLocals {
                 bools: &bool_locals,
                 i128s: &i128_locals,
-                u32s: U32_REGIONS
-                    .with(|c| c.get())
-                    .then_some(super::restructure::U32Tests {
-                        locals: &raw_u32_param_locals,
-                        i32_locals: &unwritten_param_locals(func, params, num_wasm_params, |t| {
-                            matches!(t, ScSpecTypeDef::I32)
-                        }),
-                        vec_locals: &unwritten_param_locals(func, params, num_wasm_params, |t| {
-                            matches!(t, ScSpecTypeDef::Vec(_))
-                        }),
-                        len_call: &|f| {
-                            wasm_module.imports.get_by_index(f).is_some_and(|hf| {
-                                hf.module == HostModule::Vec && hf.name == "vec_len"
-                            })
-                        },
-                        plain_call: &|f| returns_from_the_host_or_only_panics(wasm_module, f),
-                    }),
+                u32s: U32_REGIONS.with(|c| c.get()).then_some(u32_tests),
             },
             &|f| LOOP_REGIONS.with(|c| c.get()) && reads_contract_storage(wasm_module, f),
         );
@@ -20496,7 +20505,7 @@ fn lift_function_body_once(
         BOOL_JOIN_BINDINGS.with(|m| *m.borrow_mut() = structured_bools);
     }
 
-    TAKEN_FOR_A_U32.with(|c| c.set(taken_for_a_u32));
+    TAKEN_FOR_A_U32.with(|c| c.set(taken_for_a_u32 || nested_a_skip));
 
     place_struct_invoke_bindings(&mut ctx.stmts, &struct_invokes);
 

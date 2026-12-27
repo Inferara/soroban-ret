@@ -188,33 +188,47 @@ before it is read (`nest_checks_behind_a_skip`). It is taken only when:
   nothing else on the stack, so the rest starts from an empty one as an
   `if` arm does;
 - the rest is straight-line code whose every branch is a `br_if` to a
-  label that lands on a trap, and it ends in one.
+  label that lands on a trap, and it ends in one;
+- the skip's own test is one of a parameter read exactly (a `u32` or
+  `i32` parameter, the length of a `Vec` parameter), and the whole
+  function is made of what is read exactly: the list the rewrite of a
+  region on a `u32` parameter goes by (`reads_only_proven_tests`).
+
+The last is because the rewrite gives the walk an `if` to read, with all
+that is in it. Without it (PR #285 review), a struct field as the test
+came out as a hole with an unconditional `panic!()` under it, a value
+computed under the `if` as `if n >= 8589934592 { todo!() }`, which does
+not compile, and an `i128` set under it was returned as `11`. Those are
+left as they were. A function that still comes out with a hole is lifted
+again without the rewrite, as for a region.
 
 The check is then written in the arm where the `if`'s own test is read
-exactly, by the three entries below: a `u32` or `i32` parameter, a `bool`
-parameter, the length of a `Vec` parameter.
+exactly, by the three entries below.
 
-Measured on 2176 one-function contracts built with soroban-sdk 30.1.0: 24
+Measured on 2182 one-function contracts built with soroban-sdk 30.1.0: 22
 change, each the unoptimized build of its contract at the default level.
-Before, the equivalence gate found 22 of them behaving differently from
+Before, the equivalence gate found 20 of them behaving differently from
 the original; the other 2 lost the same check where the gate has no case
-(they test `n == 3` and `n == -2`). Now every case of each of the 24
-matches. Mainnet output is unchanged.
-
-One earlier fixture changes, to an equal and shorter form:
-`test_liquidity_pool`'s two signed-divide overflow guards were `if x !=
-MIN { } else { if y == -1 { panic!(); } }` and are `if x == MIN { if y ==
--1 { panic!(); } }`. All 299 of its gate cases match, as before.
+(they test `n == 3` and `n == -2`). Now every case of each of the 22
+matches. Mainnet output and every earlier fixture's are unchanged.
 
 Two contracts hold it, both built at the default level and not optimized:
 `test_skip_u32` (`n > 1` over a length check, 384 of 384 cases) and
 `test_skip_flag` (`items.len() > 1` over a `bool` check, 144 of 144).
 Each decompiles with no hole. The hole ceilings are unchanged.
 
-Not fixed here: the same contracts at `opt-level = 3` without link-time
-optimization and not optimized. There the list's length is read through
-a function of the contract's own, not the host's, and the check is still
-lost (as on `main`).
+Not fixed here, each as on `main`:
+
+- the same contracts at `opt-level = 3` without link-time optimization
+  and not optimized: the list's length is read through a function of the
+  contract's own, not the host's, and the check is still lost;
+- in this layout, a function that does anything not on that list: it
+  returns the `u32` it tested (an encode), stores a number, calls another
+  contract, or tests a struct field. Its check under the `if` is still
+  lost. Three such, found while reproducing the review: a storage read
+  under `if n > 1` prints the test as `n >= 8589934592`; an `i128` set
+  under `if n > 1` and returned comes back as `0`; a check after a
+  contract call under `if oa.is_none()` is an unconditional `panic!()`.
 
 ### Fixed — a check under an `if` on a list's length stays under it (issue #66)
 
