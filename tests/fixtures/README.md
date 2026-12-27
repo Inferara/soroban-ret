@@ -62,7 +62,7 @@ run `soroban-ret --info <fixture>` to read it back.
 | `test_contracttrait_path_super.wasm` | rs-soroban-sdk | Trait referenced via `super::` path |
 | `test_workspace_contract.wasm` | rs-soroban-sdk | Multi-crate workspace contract |
 | `sdk30/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the five fixtures-src contracts rebuilt with soroban-sdk 30.0.0 (see below) |
-| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and thirteen small contracts built only that way (see below) |
+| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and sixteen small contracts built only that way (see below) |
 
 ## Rebuilds with newer SDKs (`sdk30/`)
 
@@ -197,10 +197,11 @@ contract optimized outside the CLI
   (`sdk30_1_store_after_a_refused_join_keeps_its_key`).
 - `test_flag_store.wasm` (`tests/fixtures-src/flag_store`, the same
   profile): a `bool` that is not set refuses the call with a plain
-  `panic!()`, then a `u64` is stored. The `u64` is decoded and encoded again
-  by a value `if` whose two arms are one value; after the lost check it is
-  not shown as read. A second function stores the same way with no check,
-  and is read (`sdk30_1_u64_store_behind_a_lost_flag_check_is_a_hole`).
+  `panic!()`, then a `u64` is stored. The check tests the parameter alone
+  and is written as `if !enabled { panic!(); }` (issue #66); with no check
+  lost, the `u64`, decoded and encoded again by a value `if` whose two arms
+  are one value, is read. A second function stores the same way with no
+  check (`sdk30_1_flag_check_before_a_u64_store_is_read`).
 
 One more with the default build (`scripts/build-fixtures-sdk.sh 30.1.0 tag_store`):
 
@@ -212,8 +213,31 @@ One more with the default build (`scripts/build-fixtures-sdk.sh 30.1.0 tag_store
   such check: the `if` stays with its test a hole, and the store is read
   (`sdk30_1_tag_test_of_a_val_parameter_stays_as_a_hole`).
 
-The twelve other than `test_bounded_store` carry holes, so the compile-back
-gate skips them; the equivalence gate runs what they do read against the
+Three for issue #66, with the default build
+(`scripts/build-fixtures-sdk.sh 30.1.0 checked_flag checked_len arm_check`):
+
+- `test_checked_flag.wasm` (`tests/fixtures-src/checked_flag`) and
+  `test_checked_len.wasm` (`tests/fixtures-src/checked_len`): a plain
+  `panic!()` unless a `bool` parameter is set, or unless a list parameter
+  holds five items, then a `Symbol` is stored. Each check is a branch to a
+  bare trap that the walk passes over; both came out as the store alone.
+  They are written as `if !enabled { panic!(); }` and
+  `if items.len() != 5 { panic!(); }`, and both functions have no hole
+  (`sdk30_1_param_check_to_a_bare_trap_is_written_as_its_guard`).
+
+- `test_arm_check.wasm` (`tests/fixtures-src/arm_check`): the `bool` check
+  in the `else` arm of an `if` whose other arm removes an entry, then a
+  `u64` is stored. Only some calls reach the check and the walk reads the
+  rest as one line, so it is not written (with no condition around it, it
+  refused calls the contract accepts); it is counted as lost and the store
+  shows a hole (`sdk30_1_param_check_only_some_calls_reach_is_not_written`).
+  The hole stands in the value's place and the amount in the key's: the two
+  exits of the block that encodes the value are both left on the stack.
+  That is not fixed.
+
+Twelve of the sixteen carry holes, so the compile-back gate skips them (not
+`test_bounded_store`, `test_flag_store`, `test_checked_flag` or
+`test_checked_len`); the equivalence gate runs what they do read against the
 original.
 
 ## Reference sources for accuracy scoring
