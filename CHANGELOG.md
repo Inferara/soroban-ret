@@ -199,9 +199,12 @@ body }` the walk kept the value a local had before the block unless the
 body's was better known. A constant the body replaced with a value that
 is not a constant is neither of the two alone: it is now unknown
 (`forget_constants_the_body_replaced`), and the output has a hole there.
-Only where the body runs on to the block's end: past a body that ends in
-a `return` or a trap, the code after the block is the branch's path
-alone and the local is what it was (PR #286 review).
+Where the body ends in a `return` or a trap, the code after the block
+sees only what the body wrote before a second branch out of the block:
+with no such branch it is the first branch's path alone and the local is
+what it was, and a write after the last one is not seen (PR #286
+review, twice: first the constant was lost past a body that returns,
+then kept past one that leaves by a second branch after the write).
 Not wider: taking any replaced value for unknown turned nine fixtures'
 correct `a + b` and stored arguments into holes.
 
