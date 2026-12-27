@@ -1,0 +1,35 @@
+# Source for the `tests/fixtures/sdk30_1/test_len_walk.wasm` fixture
+# (issue #66).
+#
+# One function: a plain `panic!()` on a path of fewer than two addresses,
+# or with two neighbours the same; then a `Symbol` is stored. Built at
+# `opt-level = 3` and passed through `wasm-opt` as usual
+# (`scripts/build-fixtures-sdk.sh 30.1.0 len_walk`).
+#
+# The loop's bounds checks compare its counter with the path's length. The
+# decompiler reads a loop's body once, with the counter at its start, so
+# they printed as `if path.len() <= 0 { panic!(); }` and `if path.len() <=
+# 1 { panic!(); }`: the first pass's tests, on every pass. They are holes.
+# The test before the loop, of the count of pairs, was a hole and reads `if
+# path.len() - 1 != 0`. Built once and the resulting wasm is committed
+# under tests/fixtures/; see tests/fixtures/README.md. Standalone (see the
+# last section) so it is not pulled into the main cargo workspace.
+[package]
+name = "test_len_walk"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = "=26.0.1"
+
+[profile.release]
+opt-level = 3
+overflow-checks = true
+panic = "abort"
+
+[workspace]

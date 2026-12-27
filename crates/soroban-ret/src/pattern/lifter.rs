@@ -60810,6 +60810,229 @@ mod tests {
         assert_eq!(left(&both, None, &first), 0);
     }
 
+    /// A parameter's length is read through its `>> 32`; another value's
+    /// is not, which may not be a collection's (issue #66).
+    #[test]
+    fn a_parameters_length_is_read_through_its_shift() {
+        use crate::wasm::ir::WasmInstr as WI;
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let len_of = |object: SorobanExpr| SorobanExpr::MethodCall {
+            object: Box::new(object),
+            method: "len".to_string(),
+            args: vec![],
+        };
+        let shifted = |object: SorobanExpr| {
+            let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![], 0);
+            ctx.stack
+                .push(StackVal::HostCallResult(Shared::new(len_of(object))));
+            ctx.lift_instruction(&WI::I64Const(32));
+            ctx.lift_instruction(&WI::I64ShrU);
+            ctx.stack.pop()
+        };
+        {
+            cov_mark::check!(strip_val_encode_len_result);
+            let a = SorobanExpr::Param("a".to_string());
+            assert_eq!(
+                shifted(a.clone()),
+                Some(StackVal::HostCallResult(Shared::new(len_of(a))))
+            );
+        }
+        assert_eq!(shifted(SorobanExpr::Local(3)), Some(StackVal::Unknown));
+    }
+
+    /// `(a.len() ^ b.len()) < 2^32` asks whether the two lengths are
+    /// equal, and their statements go with it (issue #66: `if a.len() !=
+    /// b.len()` at `opt-level = 3` read `if b.len() >= 1`).
+    #[test]
+    fn two_lengths_compared_through_xor_are_tested_equal() {
+        use crate::wasm::ir::WasmInstr as WI;
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let len = |p: &str| {
+            StackVal::HostCallResult(Shared::new(SorobanExpr::MethodCall {
+                object: Box::new(SorobanExpr::Param(p.to_string())),
+                method: "len".to_string(),
+                args: vec![],
+            }))
+        };
+        // The value left and the statements left, after `operands` (a
+        // call's result on the stack with its statement, or a value) and
+        // then `reads`.
+        let run = |operands: &[StackVal], reads: &[WI]| {
+            let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![], 0);
+            for v in operands {
+                if let StackVal::HostCallResult(e) = v {
+                    ctx.stmts.push(SorobanStmt::Expr((**e).clone()));
+                }
+                ctx.stack.push(v.clone());
+            }
+            for i in reads {
+                ctx.lift_instruction(i);
+            }
+            (ctx.stack.pop(), ctx.stmts.len())
+        };
+        let both = [len("a"), len("b")];
+        let compare = |op| {
+            Some(StackVal::Compare(
+                Shared::new(len("a")),
+                op,
+                Shared::new(len("b")),
+            ))
+        };
+        let limit = WI::I64Const(1 << 32);
+        {
+            cov_mark::check_count!(two_lengths_compared_through_xor, 2);
+            assert_eq!(
+                run(&both, &[WI::I64Xor, limit.clone(), WI::I64LtU]),
+                (compare(CmpOp::Eq), 0)
+            );
+            assert_eq!(
+                run(&both, &[WI::I64Xor, limit.clone(), WI::I64GeU]),
+                (compare(CmpOp::Ne), 0)
+            );
+        }
+        cov_mark::check_count!(two_lengths_compared_through_xor, 0);
+        let equality = |v: &Option<StackVal>| {
+            matches!(v, Some(StackVal::Compare(_, CmpOp::Eq | CmpOp::Ne, _)))
+        };
+        // Another limit, or another compare, asks something else.
+        let (v, left) = run(&both, &[WI::I64Xor, WI::I64Const(2 << 32), WI::I64LtU]);
+        assert!(!equality(&v) && left == 2, "{v:?}");
+        let (v, left) = run(&both, &[WI::I64Xor, limit.clone(), WI::I64GtU]);
+        assert!(!equality(&v) && left == 2, "{v:?}");
+        // One operand is not a length.
+        let other = [len("a"), StackVal::Param("n".to_string())];
+        let (v, left) = run(&other, &[WI::I64Xor, limit, WI::I64LtU]);
+        assert!(!equality(&v) && left == 1, "{v:?}");
+    }
+
+    /// A length compared with a local the enclosing loop writes, read
+    /// where it may still hold the first pass's value, is unknown, and
+    /// the length's statement goes with the test (issue #66: `i <
+    /// assets.len()` with the counter at its start read `assets.len() >
+    /// 0` on every pass).
+    #[test]
+    fn a_length_compared_with_a_loop_counter_at_its_start_is_unknown() {
+        use crate::wasm::ir::WasmInstr as WI;
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let len = || SorobanExpr::MethodCall {
+            object: Box::new(SorobanExpr::Param("a".to_string())),
+            method: "len".to_string(),
+            args: vec![],
+        };
+        // Local 0 is the loop's counter, local 1 a value the loop does not
+        // write. `None` among `reads` is the length's call. Returns the
+        // value left and the statements left.
+        let run = |in_loop: bool, reads: &[Option<WI>]| {
+            let locals = vec![StackVal::I32(0), StackVal::I32(7)];
+            let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, locals, 0);
+            if in_loop {
+                ctx.loop_depth = 1;
+                ctx.loop_entry_locals = Rc::new(HashMap::from([(0, StackVal::I32(0))]));
+            }
+            for i in reads {
+                match i {
+                    Some(i) => ctx.lift_instruction(i),
+                    None => {
+                        ctx.stmts.push(SorobanStmt::Expr(len()));
+                        ctx.stack.push(StackVal::HostCallResult(Shared::new(len())));
+                    }
+                }
+            }
+            (ctx.stack.pop(), ctx.stmts.len())
+        };
+        let get = |l| Some(WI::LocalGet(l));
+        {
+            cov_mark::check_count!(length_compared_with_a_stale_loop_local_is_unknown, 3);
+            cov_mark::check_count!(statement_of_a_len_compared_with_a_stale_local_dropped, 3);
+            let unknown = (Some(StackVal::Unknown), 0);
+            assert_eq!(run(true, &[get(0), None, Some(WI::I32LtU)]), unknown);
+            // The length on the left.
+            assert_eq!(run(true, &[None, get(0), Some(WI::I32GtU)]), unknown);
+            // A value made from the counter.
+            let next = [
+                get(0),
+                Some(WI::I32Const(1)),
+                Some(WI::I32Add),
+                None,
+                Some(WI::I32GeU),
+            ];
+            assert_eq!(run(true, &next), unknown);
+        }
+        cov_mark::check_count!(length_compared_with_a_stale_loop_local_is_unknown, 0);
+        let compared = |(v, left): (Option<StackVal>, usize)| {
+            matches!(v, Some(StackVal::Compare(..))) && left == 1
+        };
+        // Outside a loop.
+        assert!(compared(run(false, &[get(0), None, Some(WI::I32LtU)])));
+        // A local the loop does not write.
+        assert!(compared(run(true, &[get(1), None, Some(WI::I32LtU)])));
+        // A constant of the test's own.
+        let zero = [Some(WI::I32Const(0)), None, Some(WI::I32LtU)];
+        assert!(compared(run(true, &zero)));
+        // The counter compared with something that is not a length.
+        let (v, _) = run(true, &[get(0), Some(WI::I32Const(5)), Some(WI::I32LtU)]);
+        assert_ne!(v, Some(StackVal::Unknown));
+    }
+
+    /// A local the enclosing loop writes that holds a parameter's length,
+    /// or a value made from one, reads as unknown where it may still hold
+    /// the first pass's (issue #66: a counter that starts at the length
+    /// and counts down read `while path.len() > 1`).
+    #[test]
+    fn a_loop_written_local_holding_a_length_reads_unknown_in_the_loop() {
+        use crate::wasm::ir::WasmInstr as WI;
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let len = || {
+            StackVal::HostCallResult(Shared::new(SorobanExpr::MethodCall {
+                object: Box::new(SorobanExpr::Param("path".to_string())),
+                method: "len".to_string(),
+                args: vec![],
+            }))
+        };
+        // What a read of local 0 gives when it holds `held`, with `lens`
+        // the bindings of lengths.
+        let read = |in_loop: bool, held: StackVal, lens: &[u32]| {
+            let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![held.clone()], 0);
+            if in_loop {
+                ctx.loop_depth = 1;
+                ctx.loop_entry_locals = Rc::new(HashMap::from([(0, held)]));
+            }
+            ctx.len_bindings.borrow_mut().extend(lens);
+            ctx.lift_instruction(&WI::LocalGet(0));
+            ctx.stack.pop()
+        };
+        let less_one = StackVal::BinOp(
+            Shared::new(len()),
+            BinOper::Sub,
+            Shared::new(StackVal::I32(1)),
+        );
+        {
+            cov_mark::check_count!(stale_loop_local_made_from_a_length_is_unknown, 3);
+            assert_eq!(read(true, len(), &[]), Some(StackVal::Unknown));
+            assert_eq!(read(true, less_one, &[]), Some(StackVal::Unknown));
+            assert_eq!(
+                read(true, StackVal::LetBinding(4), &[4]),
+                Some(StackVal::Unknown)
+            );
+        }
+        cov_mark::check_count!(stale_loop_local_made_from_a_length_is_unknown, 0);
+        // Outside a loop; a binding of something else; a constant.
+        assert_eq!(read(false, len(), &[]), Some(len()));
+        assert_eq!(
+            read(true, StackVal::LetBinding(4), &[]),
+            Some(StackVal::LetBinding(4))
+        );
+        assert_eq!(read(true, StackVal::I32(0), &[]), Some(StackVal::I32(0)));
+    }
+
     /// Nested blocks that each trap and branch to every enclosing block are
     /// walked once, not once per depth at every level (PR #286 review: that
     /// was exponential, and ran out of memory at fourteen levels).

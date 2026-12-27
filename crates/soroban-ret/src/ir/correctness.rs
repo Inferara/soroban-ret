@@ -8446,6 +8446,36 @@ pub fn type_bool_struct_fields(
 mod bool_struct_field_tests {
     use super::*;
 
+    /// A number made from a length is a number too (issue #66: `if
+    /// path.len() - 1 { loop { .. } }` for `0..path.len() - 1`).
+    #[test]
+    fn a_number_made_from_a_length_is_tested_nonzero() {
+        let iff = |c| SorobanStmt::If {
+            condition: c,
+            then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+            else_body: vec![],
+        };
+        let less_one =
+            |of: SorobanExpr| SorobanExpr::Sub(Box::new(of), Box::new(SorobanExpr::I32Literal(1)));
+        let pairs = less_one(SorobanExpr::MethodCall {
+            object: Box::new(SorobanExpr::Param("path".into())),
+            method: "len".into(),
+            args: vec![],
+        });
+        // Not arithmetic over something else.
+        let other = less_one(SorobanExpr::Param("n".into()));
+        let out = integer_flag_conditions(vec![iff(pairs.clone()), iff(other.clone())]);
+        assert!(
+            matches!(&out[0], SorobanStmt::If { condition: SorobanExpr::Ne(a, _), .. }
+                if **a == pairs),
+            "{out:?}"
+        );
+        assert!(
+            matches!(&out[1], SorobanStmt::If { condition, .. } if *condition == other),
+            "{out:?}"
+        );
+    }
+
     #[test]
     fn a_length_tested_as_a_condition_is_tested_nonzero() {
         let len = SorobanExpr::MethodCall {

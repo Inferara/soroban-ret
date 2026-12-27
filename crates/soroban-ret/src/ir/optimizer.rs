@@ -12727,6 +12727,43 @@ mod tests {
         }
     }
 
+    /// A consumer that reads a length already is not given another by
+    /// guess (issue #66: `i + 1 >= path.len()` with the counter lost read
+    /// `path.len() + 1 >= path.len()`).
+    #[test]
+    fn recover_discarded_len_leaves_a_consumer_that_reads_a_length() {
+        let len = |p: &str| SorobanExpr::MethodCall {
+            object: Box::new(SorobanExpr::Param(p.into())),
+            method: "len".into(),
+            args: vec![],
+        };
+        let iff = |condition| SorobanStmt::If {
+            condition,
+            then_body: vec![SorobanStmt::Break],
+            else_body: vec![],
+        };
+        let next = SorobanExpr::Add(
+            Box::new(SorobanExpr::UnknownVal),
+            Box::new(SorobanExpr::I32Literal(1)),
+        );
+        // This very length: the statement is what is left of that read.
+        let same = SorobanExpr::Ge(Box::new(next), Box::new(len("path")));
+        {
+            cov_mark::check!(discarded_len_its_consumer_reads_is_dropped);
+            let out = recover_discarded_len_into_consumer(vec![
+                SorobanStmt::Expr(len("path")),
+                iff(same.clone()),
+            ]);
+            assert_eq!(format!("{out:?}"), format!("{:?}", vec![iff(same)]));
+        }
+        // Another length: both stay as they are.
+        let other = SorobanExpr::Ge(Box::new(SorobanExpr::UnknownVal), Box::new(len("lot")));
+        cov_mark::check!(discarded_len_not_guessed_into_a_consumer_that_reads_one);
+        let stmts = vec![SorobanStmt::Expr(len("bid")), iff(other)];
+        let out = recover_discarded_len_into_consumer(stmts.clone());
+        assert_eq!(format!("{out:?}"), format!("{stmts:?}"));
+    }
+
     #[test]
     fn recover_discarded_get_threads_into_require_auth() {
         cov_mark::check!(discarded_get_into_require_auth);
