@@ -6244,6 +6244,54 @@ fn sdk30_1_contract_error_under_an_if_on_a_u32_parameter_adds_no_hole() {
     );
 }
 
+/// `if n > 1 { if items.len() != 5 { panic!() } }` at the default
+/// `opt-level = "z"`: a WASM `if` with the check alone in its arm, a branch
+/// to the trap. The walk passed over the branch, the arm came out empty and
+/// the `if` was dropped, so the output was the store alone and accepted
+/// calls the contract refuses. The check is written in the arm, under the
+/// `if`: its test is one read exactly. The same on an `i32` compared for
+/// equality, whose payload is masked and compared with `1 << 32`.
+#[test]
+fn sdk30_1_check_in_the_arm_of_an_if_on_a_parameter_is_written_there() {
+    cov_mark::check!(branch_to_a_bare_trap_written_as_its_guard);
+    cov_mark::check!(masked_i32_param_compare_decoded);
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_arm_u32.wasm"
+    ))
+    .unwrap();
+    assert_eq!(
+        fn_body_squashed(&src, "store_past_one"),
+        "{ if n >= 2 { if items.len() != 5 { panic!(); } } env.storage().persistent().set(&symbol_short!(\"k\"), &name); }",
+        "the check is in the arm:\n{src}"
+    );
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_arm_i32.wasm"
+    ))
+    .unwrap();
+    assert_eq!(
+        fn_body_squashed(&src, "store_at_one"),
+        "{ if i == 1 { if items.len() != 5 { panic!(); } } env.storage().persistent().set(&symbol_short!(\"k\"), &name); }",
+        "the check is in the arm, the test in the `i32` domain:\n{src}"
+    );
+}
+
+/// The `i32` equality at `opt-level = 3` with no link-time optimization:
+/// a branch out of two blocks around the check, as for a `u32`
+/// (`test_u32_at`). The region is rewritten to nested `if`s before it is
+/// read, an `i32` parameter being taken for its masked equality.
+#[test]
+fn sdk30_1_check_under_an_if_on_an_i32_parameter_stays_under_it() {
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_i32_at.wasm"
+    ))
+    .unwrap();
+    assert_eq!(
+        fn_body_squashed(&src, "store_at_one"),
+        "{ if i != 1 { } else { if items.len() != 5 { panic!(); } } env.storage().persistent().set(&symbol_short!(\"k\"), &name); }",
+        "the check is under the equality test:\n{src}"
+    );
+}
+
 /// A parameter declared `Val`, refused with a plain `panic!()` unless it is
 /// a `u32`, before a stored `u128` (found by a sweep after PR #280 review,
 /// round 8). The check is an `if` on the parameter's tag with a trap in it.

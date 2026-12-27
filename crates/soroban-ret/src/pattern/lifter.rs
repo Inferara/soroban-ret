@@ -1028,6 +1028,11 @@ struct LiftContext<'a> {
     /// as always passing, and a condition the folds make readable routes
     /// such a guard to merge paths that are not yet exact.
     exact_function: bool,
+    /// This context is an arm of an `if` whose test is not one read exactly
+    /// ([`is_an_exact_test`]), or is inside one. A check passed over there is
+    /// not written as its guard: it would stand under a test that may be
+    /// misread, where before the whole `if` was empty and dropped.
+    under_an_unproven_test: bool,
     /// The next [`Self::lift_structured`] call is lifting a function body's
     /// top-level sequence (cleared on entry, so nested sequences see
     /// `false`). Child contexts start `false`.
@@ -1140,6 +1145,7 @@ impl<'a> LiftContext<'a> {
             relay_index: None,
             pending_store_check: None,
             exact_function: false,
+            under_an_unproven_test: false,
             at_body_top: false,
             raw_u32_param_locals: Rc::new(Vec::new()),
             raw_param_compare: None,
@@ -1206,6 +1212,7 @@ impl<'a> LiftContext<'a> {
             relay_index: None,
             pending_store_check: None,
             exact_function: self.exact_function,
+            under_an_unproven_test: self.under_an_unproven_test,
             at_body_top: false,
             raw_u32_param_locals: Rc::clone(&self.raw_u32_param_locals),
             raw_param_compare: None,
@@ -10752,6 +10759,23 @@ impl<'a> LiftContext<'a> {
                             Shared::new(StackVal::I64(LEN_VAL_MASK as i64)),
                         ));
                     }
+                    // The same mask on a declared `i32` parameter, kept for
+                    // the same reason: an equality against `N << 32` is
+                    // `x == N as i32` only with it.
+                    (_, Some(LEN_VAL_MASK)) if is_i32_param(&a, self.params) => {
+                        self.stack.push(StackVal::BinOp(
+                            Shared::new(a),
+                            BinOper::And,
+                            Shared::new(StackVal::I64(LEN_VAL_MASK as i64)),
+                        ));
+                    }
+                    (Some(LEN_VAL_MASK), _) if is_i32_param(&b, self.params) => {
+                        self.stack.push(StackVal::BinOp(
+                            Shared::new(b),
+                            BinOper::And,
+                            Shared::new(StackVal::I64(LEN_VAL_MASK as i64)),
+                        ));
+                    }
                     // Param/HostCallResult & val-preserving-mask: mask clears tag bits
                     // but keeps the value field. This is inline Val arithmetic (e.g., v+1
                     // encoded as (v & ~3) + (1<<32)). Pass the value through.
@@ -14152,8 +14176,11 @@ impl<'a> LiftContext<'a> {
                     // then-arm store (issue #34 phase 2 sound-join analysis).
                     let pre_wpos = self.slot_write_log.borrow().len();
 
+                    let unproven = !is_an_exact_test(&cond_val, self.params);
+
                     // Lift then branch with child context
                     let mut then_ctx = self.child_context();
+                    then_ctx.under_an_unproven_test |= unproven;
                     then_ctx.refine_selects_on(&cond_val, true);
                     then_ctx.narrow_index_domains(&cond_val, true);
                     then_ctx.lift_structured(then_body);
@@ -14246,6 +14273,7 @@ impl<'a> LiftContext<'a> {
 
                     // Lift else branch with child context
                     let mut else_ctx = self.child_context();
+                    else_ctx.under_an_unproven_test |= unproven;
                     else_ctx.refine_selects_on(&cond_val, false);
                     else_ctx.narrow_index_domains(&cond_val, false);
                     else_ctx.lift_structured(else_body);
@@ -15749,14 +15777,19 @@ impl<'a> LiftContext<'a> {
             && !decode_tag_test
             && TRAP_BOUND_BRANCHES.with(|t| t.borrow().contains(&at))
         {
-            // A test of the parameters alone, to a bare trap, that every
-            // call reaches: the check is read, and written where it stands
-            // (issue #66: `if !enabled { panic!() }` in front of a store
-            // came out as the store alone). One that only some calls reach
-            // has no condition to stand under here, and stays counted.
+            // A test of the parameters alone, to a bare trap, with no
+            // branch around it: the check is read, and written where it
+            // stands (issue #66: `if !enabled { panic!() }` in front of a
+            // store came out as the store alone), in the arm of an `if`
+            // whose own test is read exactly too (`if n > 3 { if
+            // items.len() != 5 { panic!() } }` came out as nothing: the
+            // arm was empty and the `if` dropped). One a branch goes
+            // around has no condition to stand under here, and stays
+            // counted; so does one under a test that is not proven.
             if self.inline_depth == 0
+                && !self.under_an_unproven_test
                 && BARE_TRAP_BRANCHES.with(|t| t.borrow().contains(&at))
-                && ALWAYS_REACHED_BRANCHES.with(|t| t.borrow().contains(&at))
+                && BRANCHES_ON_THE_LINE.with(|t| t.borrow().contains(&at))
                 && is_a_test_of_parameters(cond, self.params)
             {
                 cov_mark::hit!(branch_to_a_bare_trap_written_as_its_guard);
@@ -20211,6 +20244,9 @@ fn lift_function_body_once(
                     .with(|c| c.get())
                     .then_some(super::restructure::U32Tests {
                         locals: &raw_u32_param_locals,
+                        i32_locals: &unwritten_param_locals(func, params, num_wasm_params, |t| {
+                            matches!(t, ScSpecTypeDef::I32)
+                        }),
                         len_call: &|f| {
                             wasm_module.imports.get_by_index(f).is_some_and(|hf| {
                                 hf.module == HostModule::Vec && hf.name == "vec_len"
@@ -20291,11 +20327,11 @@ fn lift_function_body_once(
         })
     });
     // After `arm_trap_labels`, which says which branches lead to a trap.
-    ALWAYS_REACHED_BRANCHES.with(|t| {
+    BRANCHES_ON_THE_LINE.with(|t| {
         let mut t = t.borrow_mut();
         t.clear();
         for body in [&structured, &unrewritten] {
-            branches_every_call_reaches(body, &mut t);
+            branches_on_the_line(body, &mut t);
         }
     });
     ERROR_EPILOGUE_BRANCHES.with(|m| {
@@ -22987,6 +23023,19 @@ fn is_u32_param(v: &StackVal, params: &[FnParam]) -> bool {
         .any(|p| p.name == *name && matches!(p.type_def, ScSpecTypeDef::U32))
 }
 
+/// A declared `i32` parameter. Its `Val` holds the number's 32 bits in the
+/// high half over the tag, like a `u32`'s, so `x & LEN_VAL_MASK` against
+/// `N << 32` for equality is `x == N as i32`. Not for order: the masked
+/// payloads compare unsigned, the numbers signed.
+fn is_i32_param(v: &StackVal, params: &[FnParam]) -> bool {
+    let StackVal::Param(name) = v else {
+        return false;
+    };
+    params
+        .iter()
+        .any(|p| p.name == *name && matches!(p.type_def, ScSpecTypeDef::I32))
+}
+
 /// An operand for which `x & LEN_VAL_MASK` is exactly `x << 32` in the u32
 /// domain: a `*_len` host-call result, or a declared `u32` parameter the SDK
 /// decoded in place (`decimals != 7`, contract `CA35B5JS...`).
@@ -23010,11 +23059,24 @@ fn decode_masked_len_compare(a: StackVal, b: StackVal, params: &[FnParam]) -> (S
         let StackVal::BinOp(len, BinOper::And, mask) = m else {
             return None;
         };
-        if to_u64(mask) != Some(LEN_VAL_MASK) || !is_masked_u32_operand(len, params) {
+        if to_u64(mask) != Some(LEN_VAL_MASK) {
             return None;
         }
         let k = to_u64(k)?;
-        (k & 0xFFFF_FFFF == 0).then(|| ((**len).clone(), StackVal::I64((k >> 32) as i64)))
+        if k & 0xFFFF_FFFF != 0 {
+            return None;
+        }
+        if is_masked_u32_operand(len, params) {
+            Some(((**len).clone(), StackVal::I64((k >> 32) as i64)))
+        } else if is_i32_param(len, params) {
+            cov_mark::hit!(masked_i32_param_compare_decoded);
+            Some((
+                (**len).clone(),
+                StackVal::I64((k >> 32) as u32 as i32 as i64),
+            ))
+        } else {
+            None
+        }
     }
     if let Some((len, n)) = parts(&a, &b, params) {
         cov_mark::hit!(masked_len_compare_decoded);
@@ -23036,9 +23098,22 @@ fn unwritten_u32_param_locals(
     params: &[FnParam],
     num_wasm_params: u32,
 ) -> Vec<u32> {
+    unwritten_param_locals(func, params, num_wasm_params, |t| {
+        matches!(t, ScSpecTypeDef::U32)
+    })
+}
+
+/// The WASM locals of the parameters declared one of `types` that `func`
+/// never writes.
+fn unwritten_param_locals(
+    func: &crate::wasm::ir::WasmFunction,
+    params: &[FnParam],
+    num_wasm_params: u32,
+    types: impl Fn(&ScSpecTypeDef) -> bool,
+) -> Vec<u32> {
     use crate::wasm::ir::WasmInstr as WI;
     (0..num_wasm_params.min(params.len() as u32))
-        .filter(|&l| matches!(params[l as usize].type_def, ScSpecTypeDef::U32))
+        .filter(|&l| types(&params[l as usize].type_def))
         .filter(|&l| {
             !func
                 .body
@@ -24744,16 +24819,23 @@ fn farthest_exit(seq: &[super::structurize::StructuredBlock]) -> Option<u32> {
         .max()
 }
 
-/// Record the `br_if`s of `seq` to a label that traps which every call
-/// reaches, unless it trapped before: the ones on the function's own line
-/// of blocks, with no way around them. A branch that goes on (to the end
-/// of a block, or a `return`) makes the code up to its label reached on
-/// some calls only, and so does an `if` arm or a loop body; a test written
-/// there with no condition around it would refuse calls the contract
-/// accepts (PR #281 review: `if n == 3 { .. } else { if !enabled {
-/// panic!() } }` read as the check on every call). Returns how far the
-/// calls that left `seq` early went ([`farthest_exit`]).
-fn branches_every_call_reaches(
+/// Record the `br_if`s of `seq` to a label that traps which no branch goes
+/// around: the ones on the function's own line of blocks, which every call
+/// reaches unless it trapped before, and the ones on the line of an `if`
+/// arm there, which every such call that takes the arm reaches. A branch
+/// that goes on (to the end of a block, or a `return`) makes the code up
+/// to its label reached on some calls only, and so does a loop body; a
+/// test written there with no condition around it would refuse calls the
+/// contract accepts (PR #281 review: `if n == 3 { .. } else { if !enabled
+/// { panic!() } }`, a branch around the check and not an `if`, read as the
+/// check on every call).
+///
+/// What is written for a branch in an arm stands in the arm, under the
+/// `if`'s test as the lifter reads it; [`count_a_lost_check`] writes it
+/// only where that reading is exact
+/// ([`LiftContext::under_an_unproven_test`]). Returns how far the calls
+/// that left `seq` early went ([`farthest_exit`]).
+fn branches_on_the_line(
     seq: &[super::structurize::StructuredBlock],
     out: &mut std::collections::HashSet<usize>,
 ) -> Option<u32> {
@@ -24771,7 +24853,19 @@ fn branches_every_call_reaches(
             // A block on the line: what leaves it for its own end has
             // joined the rest again after it.
             SB::Block { body, .. } => {
-                branches_every_call_reaches(body, out).and_then(|k| k.checked_sub(1))
+                branches_on_the_line(body, out).and_then(|k| k.checked_sub(1))
+            }
+            // An `if` on the line: each arm is a line of its own, reached
+            // exactly when the `if`'s test says so, and what is written in
+            // it stands under that test.
+            SB::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                let t = branches_on_the_line(then_body, out);
+                let e = branches_on_the_line(else_body, out);
+                t.max(e).and_then(|k| k.checked_sub(1))
             }
             other => farthest_exit(std::slice::from_ref(other)),
         };
@@ -24782,6 +24876,42 @@ fn branches_every_call_reaches(
         }
     }
     None
+}
+
+/// A test an `if` may stand on for a check passed over in its arm to be
+/// written there: one whose reading is exact.
+///
+/// - [`is_a_test_of_parameters`], or its negation;
+/// - a `u32` parameter or a length against a constant by order, in the
+///   forms [`decode_val_order_compare`] reads in the `u32` domain;
+/// - a `u32` parameter as it arrived, `v <=u (N << 32) | 0xFFFF_FFFF`: the
+///   high half decides, whatever the tag, so it is `n <= N`;
+/// - a `u32` or `i32` parameter, or a length, with its payload masked,
+///   against `N << 32` for equality ([`decode_masked_len_compare`]).
+///
+/// Not an `i32` parameter by order, nor anything else: the `if` then stays
+/// as it was, empty where the check was all it held.
+fn is_an_exact_test(v: &StackVal, params: &[FnParam]) -> bool {
+    if is_a_test_of_parameters(v, params) {
+        return true;
+    }
+    match v {
+        StackVal::Eqz(inner) => {
+            matches!(&**inner, StackVal::Compare(..)) && is_an_exact_test(inner, params)
+        }
+        StackVal::Compare(a, CmpOp::Eq | CmpOp::Ne, b) => {
+            let (da, db) = decode_masked_len_compare((**a).clone(), (**b).clone(), params);
+            da != **a || db != **b
+        }
+        StackVal::Compare(a, CmpOp::LeU, b)
+            if is_u32_param(a, params)
+                && to_u64(b).is_some_and(|k| k & 0xFFFF_FFFF == 0xFFFF_FFFF) =>
+        {
+            true
+        }
+        StackVal::Compare(a, op, b) => decode_val_order_compare(a, *op, b, params).is_some(),
+        _ => false,
+    }
 }
 
 /// A test of a parameter that reads the same wherever it stands, in one of
@@ -26130,9 +26260,10 @@ thread_local! {
     static BARE_TRAP_BRANCHES: RefCell<std::collections::HashSet<usize>> =
         RefCell::new(std::collections::HashSet::new());
     /// The `br_if`s of the function being lifted, to a label that traps,
-    /// that every call reaches unless it trapped first (collected by
-    /// [`branches_every_call_reaches`]), by address.
-    static ALWAYS_REACHED_BRANCHES: RefCell<std::collections::HashSet<usize>> =
+    /// with no branch around them (collected by [`branches_on_the_line`]),
+    /// by address: reached by every call that has not trapped, or, in an
+    /// arm of an `if`, by every such call that takes the arm.
+    static BRANCHES_ON_THE_LINE: RefCell<std::collections::HashSet<usize>> =
         RefCell::new(std::collections::HashSet::new());
     /// The `br_if`s of the function being lifted that test a parameter's tag
     /// against one its declared type fixes (collected by
@@ -46291,7 +46422,8 @@ fn stack_val_to_expr_inner(
                 // Gated on the same predicate the `I64And` arm marks with, for
                 // the reason [`is_masked_u32_operand`] gives.
                 BinOper::And
-                    if to_u64(b) == Some(LEN_VAL_MASK) && is_masked_u32_operand(a, params) =>
+                    if to_u64(b) == Some(LEN_VAL_MASK)
+                        && (is_masked_u32_operand(a, params) || is_i32_param(a, params)) =>
                 {
                     stack_val_to_expr_inner(a, params, registry, frame_slots, visiting)
                 }
@@ -52091,10 +52223,140 @@ mod tests {
         );
     }
 
-    /// The checks every call reaches are the ones on the function's own
-    /// line of blocks, up to the first branch that goes on.
+    /// The test an `if` stands on is read exactly in the listed forms
+    /// only: a check in its arm is written there for those.
     #[test]
-    fn a_check_every_call_reaches_has_no_branch_around_it() {
+    fn an_exact_test_is_one_of_the_proven_forms() {
+        let param = |name: &str, type_def| FnParam {
+            name: name.to_string(),
+            type_def,
+        };
+        let params = [
+            param("b", ScSpecTypeDef::Bool),
+            param("n", ScSpecTypeDef::U32),
+            param("i", ScSpecTypeDef::I32),
+            param("u", ScSpecTypeDef::U64),
+        ];
+        let p = |name: &str| Shared::new(StackVal::Param(name.to_string()));
+        let k = |v: u64| Shared::new(StackVal::I64(v as i64));
+        let masked =
+            |name: &str| Shared::new(StackVal::BinOp(p(name), BinOper::And, k(LEN_VAL_MASK)));
+        let exact = |v: StackVal| is_an_exact_test(&v, &params);
+
+        // A `bool` parameter that is false.
+        assert!(exact(StackVal::Eqz(p("b"))));
+        // `n >= 4`, `n < 4`: the marked payload against `4 << 32`.
+        assert!(exact(StackVal::Compare(
+            masked("n"),
+            CmpOp::GeU,
+            k(4 << 32)
+        )));
+        assert!(exact(StackVal::Compare(
+            masked("n"),
+            CmpOp::LtU,
+            k(4 << 32)
+        )));
+        // `n <= 3`: the parameter as it arrived against `3 << 32 | ones`.
+        assert!(exact(StackVal::Compare(
+            p("n"),
+            CmpOp::LeU,
+            k((3 << 32) | 0xFFFF_FFFF)
+        )));
+        // `n == 3`, `i != -2`: the payload against `N << 32`.
+        assert!(exact(StackVal::Compare(masked("n"), CmpOp::Eq, k(3 << 32))));
+        assert!(exact(StackVal::Compare(
+            masked("i"),
+            CmpOp::Ne,
+            k(0xFFFF_FFFE << 32)
+        )));
+        // The negation of a compare.
+        assert!(exact(StackVal::Eqz(Shared::new(StackVal::Compare(
+            masked("n"),
+            CmpOp::Eq,
+            k(3 << 32)
+        )))));
+
+        // An `i32` by order: `i == -1` is compiled to `raw >=u MASK`, and
+        // read as a `u32`'s it printed `i >= -4294967296`.
+        assert!(!exact(StackVal::Compare(
+            p("i"),
+            CmpOp::GeU,
+            k(LEN_VAL_MASK)
+        )));
+        assert!(!exact(StackVal::Compare(
+            masked("i"),
+            CmpOp::GeU,
+            k(4 << 32)
+        )));
+        assert!(!exact(StackVal::Compare(
+            p("i"),
+            CmpOp::LeU,
+            k((3 << 32) | 0xFFFF_FFFF)
+        )));
+        // Unmasked equality, a constant of another shape, another type,
+        // an unknown test.
+        assert!(!exact(StackVal::Compare(p("n"), CmpOp::Eq, k(3 << 32))));
+        assert!(!exact(StackVal::Compare(p("n"), CmpOp::LeU, k(3 << 32))));
+        assert!(!exact(StackVal::Compare(
+            masked("u"),
+            CmpOp::Eq,
+            k(3 << 32)
+        )));
+        assert!(!exact(StackVal::Unknown));
+        assert!(!exact(StackVal::Eqz(Shared::new(StackVal::Unknown))));
+    }
+
+    /// An `i32` parameter's payload against `N << 32` for equality is the
+    /// parameter against `N` as an `i32`.
+    #[test]
+    fn masked_i32_parameter_compare_decodes_to_the_signed_number() {
+        cov_mark::check!(masked_i32_param_compare_decoded);
+        let params = [FnParam {
+            name: "i".to_string(),
+            type_def: ScSpecTypeDef::I32,
+        }];
+        let i = || StackVal::Param("i".to_string());
+        let masked = || {
+            StackVal::BinOp(
+                Shared::new(i()),
+                BinOper::And,
+                Shared::new(StackVal::I64(LEN_VAL_MASK as i64)),
+            )
+        };
+        let k = |v: u64| StackVal::I64(v as i64);
+        assert_eq!(
+            decode_masked_len_compare(masked(), k(0xFFFF_FFFE << 32), &params),
+            (i(), StackVal::I64(-2))
+        );
+        assert_eq!(
+            decode_masked_len_compare(k(1 << 32), masked(), &params),
+            (StackVal::I64(1), i())
+        );
+        assert_eq!(
+            decode_masked_len_compare(masked(), k(0x7FFF_FFFF << 32), &params),
+            (i(), StackVal::I64(i32::MAX as i64))
+        );
+        assert_eq!(
+            decode_masked_len_compare(masked(), k(0x8000_0000 << 32), &params),
+            (i(), StackVal::I64(i32::MIN as i64))
+        );
+        // Low bits in the constant, or no mask: left as it is.
+        let odd = k((1 << 32) | 5);
+        assert_eq!(
+            decode_masked_len_compare(masked(), odd.clone(), &params),
+            (masked(), odd)
+        );
+        assert_eq!(
+            decode_masked_len_compare(i(), k(1 << 32), &params),
+            (i(), k(1 << 32))
+        );
+    }
+
+    /// The checks no branch goes around are the ones on the function's
+    /// own line of blocks and in the arms of the `if`s there, up to the
+    /// first branch that goes on.
+    #[test]
+    fn a_check_on_the_line_has_no_branch_around_it() {
         use crate::pattern::structurize::StructuredBlock as SB;
         use crate::wasm::ir::{BlockType, WasmInstr as WI};
         let i = SB::Instruction;
@@ -52108,7 +52370,7 @@ mod tests {
             else_body,
         };
         // Every `br_if 9` is a check: its label traps. Which of them, in
-        // order, every call reaches.
+        // order, is on the line.
         fn checks<'a>(seq: &'a [SB], out: &mut Vec<&'a WI>) {
             for b in seq {
                 match b {
@@ -52133,7 +52395,7 @@ mod tests {
                 *t.borrow_mut() = all.iter().map(|c| *c as *const WI as usize).collect();
             });
             let mut out = std::collections::HashSet::new();
-            branches_every_call_reaches(&seq, &mut out);
+            branches_on_the_line(&seq, &mut out);
             TRAP_BOUND_BRANCHES.with(|t| t.borrow_mut().clear());
             all.iter()
                 .map(|c| out.contains(&(*c as *const WI as usize)))
@@ -52165,13 +52427,37 @@ mod tests {
             reached(vec![block(vec![i(WI::BrIf(0)), i(WI::Return)]), check()]),
             [false]
         );
-        // An arm of an `if`, on either side, and what follows the `if`:
-        // after it when both arms come to its end, not when one leaves by
-        // a branch (PR #281 review: a check in the `else` arm read as one
-        // on every call).
+        // An arm of an `if`, on either side, is a line of its own, and so
+        // is an arm of an `if` in it. What follows the `if` is on the line
+        // when both arms come to its end, not when one leaves by a branch
+        // (PR #281 review: a check past a branch around it read as one on
+        // every call).
         assert_eq!(
             reached(vec![if_else(vec![check()], vec![check()]), check()]),
-            [false, false, true]
+            [true, true, true]
+        );
+        assert_eq!(
+            reached(vec![if_else(
+                vec![if_else(vec![check()], vec![]), check()],
+                vec![]
+            )]),
+            [true, true]
+        );
+        // In an arm, a branch that goes on ends the arm's line, and a
+        // `return` ends the line after the `if` too.
+        assert_eq!(
+            reached(vec![
+                if_else(vec![block(vec![i(WI::BrIf(0)), check()]), check()], vec![]),
+                check()
+            ]),
+            [false, true, true]
+        );
+        assert_eq!(
+            reached(vec![
+                if_else(vec![check(), i(WI::Return), check()], vec![check()]),
+                check()
+            ]),
+            [true, false, true, false]
         );
         assert_eq!(
             reached(vec![block(vec![
