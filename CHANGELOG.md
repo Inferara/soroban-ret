@@ -205,9 +205,11 @@ block's end: with no such branch it is the first branch's path alone and
 the local is what it was, and a write after the last one is not seen. A
 local written on the way to such a branch, in a nested block or an `if`
 arm too, is unknown whatever it holds at the body's end (PR #286 review,
-three rounds: the constant was lost past a body that returns, then kept
+four rounds: the constant was lost past a body that returns, then kept
 past a second branch after the write, then kept when the write and the
-branch sat together in a nested block).
+branch sat together in a nested block, then lost to a write in an `if`
+arm that returns before the branch). A nested block or arm that ends in
+a `return` or a trap is on the way only by a branch of its own.
 Not wider: taking any replaced value for unknown turned nine fixtures'
 correct `a + b` and stored arguments into holes.
 
