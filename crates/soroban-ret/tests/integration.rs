@@ -6358,6 +6358,25 @@ fn sdk30_1_value_chosen_by_an_i32_equality_is_read_in_an_inlined_helper() {
     assert!(!src.contains("todo!"), "no hole:\n{src}");
 }
 
+/// `test_i32_pick` on a `u32`, by order (`n > 1`): the compare of the
+/// parameter as it arrived, read in the inlined store helper, where the
+/// context has no parameters of its own. A hole on `main`; and once the
+/// compare was marked as one of a raw `u32` parameter, the forms `main`
+/// did read there became holes too (PR #284 review).
+#[test]
+fn sdk30_1_value_chosen_by_a_u32_order_test_is_read_in_an_inlined_helper() {
+    cov_mark::check!(val_order_compare_decoded);
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_u32_pick.wasm"
+    ))
+    .unwrap();
+    assert!(
+        squashed(&src).contains(".set(&symbol_short!(\"i\"), &if n < 2 { 3u32 } else { 2u32 });"),
+        "the test is in the `u32` domain and the numbers are `u32`:\n{src}"
+    );
+    assert!(!src.contains("todo!"), "no hole:\n{src}");
+}
+
 /// A parameter declared `Val`, refused with a plain `panic!()` unless it is
 /// a `u32`, before a stored `u128` (found by a sweep after PR #280 review,
 /// round 8). The check is an `if` on the parameter's tag with a trap in it.

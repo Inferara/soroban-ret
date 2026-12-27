@@ -20194,13 +20194,6 @@ fn lift_function_body_once(
     TYPED_DECODE_CALLS.with(|t| t.borrow_mut().clear());
     OPTION_DECODE_READS.with(|t| t.borrow_mut().clear());
     BOOL_JOIN_BINDINGS.with(|t| t.borrow_mut().clear());
-    ENTRY_I32_PARAMS.with(|t| {
-        *t.borrow_mut() = params
-            .iter()
-            .filter(|p| matches!(p.type_def, ScSpecTypeDef::I32))
-            .map(|p| p.name.clone())
-            .collect();
-    });
     // Initialize locals: WASM params first, then declared locals
     let mut locals: Vec<StackVal> = Vec::new();
     for i in 0..num_wasm_params {
@@ -23059,13 +23052,29 @@ fn is_len_call(v: &StackVal) -> bool {
 /// occupies the high half, so clearing the tag byte leaves exactly `p << 32`.
 /// `i32` is deliberately excluded: its payload is signed and the `>> 32`
 /// decode below is not.
+///
+/// An inlined helper is lifted with no parameters of its own, and a
+/// parameter's value in it is the lifted function's ([`FUNCTION_PARAMS`]):
+/// a test passed into one as part of an argument (`set(&k, &if n > 1 { 2 }
+/// else { 3 })` through an outlined `set`) is read there as it is in the
+/// function itself. Without that, a compare marked in the function as one
+/// of a raw `u32` parameter was a hole in the helper (PR #284 review).
 fn is_u32_param(v: &StackVal, params: &[FnParam]) -> bool {
+    is_param_of_type(v, params, |t| matches!(t, ScSpecTypeDef::U32))
+}
+
+/// Whether `v` is a parameter whose declared type `is` accepts: by
+/// `params`, or, in a context lifted with none of its own, by the
+/// parameters of the function being lifted.
+fn is_param_of_type(v: &StackVal, params: &[FnParam], is: impl Fn(&ScSpecTypeDef) -> bool) -> bool {
     let StackVal::Param(name) = v else {
         return false;
     };
-    params
-        .iter()
-        .any(|p| p.name == *name && matches!(p.type_def, ScSpecTypeDef::U32))
+    let declared = |ps: &[FnParam]| ps.iter().any(|p| p.name == *name && is(&p.type_def));
+    if params.is_empty() {
+        return FUNCTION_PARAMS.with(|m| declared(&m.borrow()));
+    }
+    declared(params)
 }
 
 /// A declared `i32` parameter. Its `Val` holds the number's 32 bits in the
@@ -23073,21 +23082,11 @@ fn is_u32_param(v: &StackVal, params: &[FnParam]) -> bool {
 /// `N << 32` for equality is `x == N as i32`. Not for order: the masked
 /// payloads compare unsigned, the numbers signed.
 ///
-/// An inlined helper is lifted with no parameters of its own, and a
-/// parameter's value in it is the lifted function's
-/// ([`ENTRY_I32_PARAMS`]): a test passed into one as part of an argument
-/// (`set(&k, &if i == 6 { 2 } else { 3 })` through an outlined `set`) is
-/// read there as it is in the function itself.
+/// Read in an inlined helper as a `u32` parameter is ([`is_u32_param`]):
+/// `set(&k, &if i == 6 { 2 } else { 3 })` through an outlined `set` came
+/// out as a hole (PR #283 review).
 fn is_i32_param(v: &StackVal, params: &[FnParam]) -> bool {
-    let StackVal::Param(name) = v else {
-        return false;
-    };
-    if params.is_empty() {
-        return ENTRY_I32_PARAMS.with(|t| t.borrow().contains(name));
-    }
-    params
-        .iter()
-        .any(|p| p.name == *name && matches!(p.type_def, ScSpecTypeDef::I32))
+    is_param_of_type(v, params, |t| matches!(t, ScSpecTypeDef::I32))
 }
 
 /// An operand for which `x & LEN_VAL_MASK` is exactly `x << 32` in the u32
@@ -26255,12 +26254,6 @@ thread_local! {
     /// function whose body reads the decoded parts other than through the
     /// proven re-encode (see [`lift_function_body`]).
     static ENUM_ARG_DECODE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
-    /// The names of the `i32` parameters of the function being lifted
-    /// ([`lift_function_body_once`]), for the contexts lifted with no
-    /// parameters of their own: an inlined helper's, where a parameter's
-    /// value is still this function's (see [`is_i32_param`]).
-    static ENTRY_I32_PARAMS: RefCell<std::collections::HashSet<String>> =
-        RefCell::new(std::collections::HashSet::new());
     /// Whether a region may be rewritten only for its branch on a `u32`
     /// parameter. Cleared for the re-lift of a function that came out of
     /// such a rewrite with a hole (see [`lift_function_body_parts`]).
@@ -52580,11 +52573,11 @@ mod tests {
     }
 
     /// In a context lifted with no parameters of its own (an inlined
-    /// helper), an `i32` parameter of the function being lifted is still
-    /// one: a test passed in as part of an argument is read there too
+    /// helper), an `i32` or `u32` parameter of the function being lifted is
+    /// still one: a test passed in as part of an argument is read there too
     /// (PR #283 review: it came out as a hole).
     #[test]
-    fn an_i32_parameter_is_known_in_a_context_with_no_parameters() {
+    fn a_parameter_is_known_in_a_context_with_no_parameters() {
         let i = StackVal::Param("i".to_string());
         let n = StackVal::Param("n".to_string());
         let own = [
@@ -52597,9 +52590,14 @@ mod tests {
                 type_def: ScSpecTypeDef::U32,
             },
         ];
-        ENTRY_I32_PARAMS.with(|t| *t.borrow_mut() = ["i".to_string()].into_iter().collect());
+        FUNCTION_PARAMS.with(|m| *m.borrow_mut() = own.to_vec());
         assert!(is_i32_param(&i, &[]));
         assert!(!is_i32_param(&n, &[]));
+        // A `u32` parameter the same way (PR #284 review).
+        assert!(is_u32_param(&n, &[]));
+        assert!(!is_u32_param(&i, &[]));
+        assert!(is_u32_param(&n, &own));
+        assert!(!is_u32_param(&n, &own[..1]));
         // A context with parameters goes by its own.
         assert!(is_i32_param(&i, &own));
         assert!(!is_i32_param(&i, &own[1..]));
@@ -52617,12 +52615,39 @@ mod tests {
             stack_val_to_expr(&masked, &[], &empty_registry(), None),
             SorobanExpr::Param("i".to_string())
         );
-        ENTRY_I32_PARAMS.with(|t| t.borrow_mut().clear());
+        // A `u32` parameter's order compare, marked in the function and
+        // read in the helper: by the constants the high half decides.
+        let marked = |v: &StackVal| {
+            Shared::new(StackVal::BinOp(
+                Shared::new(v.clone()),
+                BinOper::And,
+                Shared::new(StackVal::I64(LEN_VAL_MASK as i64)),
+            ))
+        };
+        let render = |op: CmpOp, k: i64| {
+            stack_val_to_expr(
+                &StackVal::Compare(marked(&n), op, Shared::new(StackVal::I64(k))),
+                &[],
+                &empty_registry(),
+                None,
+            )
+        };
+        let num = || Box::new(SorobanExpr::Param("n".to_string()));
+        let lit = |k: i64| Box::new(SorobanExpr::I64Literal(k));
+        let top = (1_i64 << 32) | 0xFFFF_FFFF;
+        assert_eq!(render(CmpOp::GtU, top), SorobanExpr::Gt(num(), lit(1)));
+        assert_eq!(render(CmpOp::LeU, top), SorobanExpr::Le(num(), lit(1)));
+        assert_eq!(render(CmpOp::LtU, 2 << 32), SorobanExpr::Lt(num(), lit(2)));
+        assert_eq!(render(CmpOp::GeU, 2 << 32), SorobanExpr::Ge(num(), lit(2)));
+
+        FUNCTION_PARAMS.with(|m| m.borrow_mut().clear());
         assert!(!is_i32_param(&i, &[]));
+        assert!(!is_u32_param(&n, &[]));
         assert_eq!(
             stack_val_to_expr(&masked, &[], &empty_registry(), None),
             SorobanExpr::UnknownVal
         );
+        assert!(format!("{:?}", render(CmpOp::GtU, top)).contains("UnknownVal"));
     }
 
     /// An `i32` parameter's payload against `N << 32` for equality is the

@@ -1,0 +1,39 @@
+# Source for the `tests/fixtures/sdk30_1/test_u32_pick.wasm` fixture
+# (issue #66).
+#
+# One function: one of two `u32` numbers, chosen by `n > 1` on a `u32`
+# parameter, is stored. `test_i32_pick` on a `u32`, by order: built with
+# `opt-level = 3` and no link-time optimization, and optimized outside the
+# CLI at `-O1`
+# (`WASM_OPT=wasm-opt WASM_OPT_LEVEL=-O1 scripts/build-fixtures-sdk.sh
+# 30.1.0 u32_pick`).
+#
+# The choice is a `select` on the parameter as it arrived, compared with
+# `(1 << 32) | 0xFFFF_FFFF`, and in this build the store is a helper the
+# decompiler inlines. A helper is lifted with no parameters of its own.
+# Once the compare was marked as one of a raw `u32` parameter, it was not
+# read there and the stored value came out as a hole (PR #284 review).
+# Built once and the resulting wasm is committed under tests/fixtures/; see
+# tests/fixtures/README.md. Standalone (see the last section) so it is not
+# pulled into the main cargo workspace.
+[package]
+name = "test_u32_pick"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = "=26.0.1"
+
+# `opt-level = 3` with no link-time optimization: the profile a contract
+# has when only the level is raised.
+[profile.release]
+opt-level = 3
+overflow-checks = true
+panic = "abort"
+
+[workspace]
