@@ -908,7 +908,7 @@ fn is_pure_len_object(e: &SorobanExpr) -> bool {
 /// where 77 is an ScVal type tag) is a derivation of the element, NOT the element
 /// itself, so recovering the raw `.get(i)` fabricates a wrong condition
 /// (`tokens.get(1) != 77`). Correctness over count: only `.len()` qualifies.
-fn discarded_pure_len(stmt: &SorobanStmt) -> Option<&SorobanExpr> {
+pub(crate) fn discarded_pure_len(stmt: &SorobanStmt) -> Option<&SorobanExpr> {
     match stmt {
         SorobanStmt::Expr(
             e @ SorobanExpr::MethodCall {
