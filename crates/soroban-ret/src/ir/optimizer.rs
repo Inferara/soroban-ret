@@ -921,6 +921,16 @@ pub(crate) fn discarded_pure_len(stmt: &SorobanStmt) -> Option<&SorobanExpr> {
     }
 }
 
+/// The expression [`fill_sole_unknown_in_consumer`] fills in `stmt`.
+fn consuming_expr(stmt: &SorobanStmt) -> Option<&SorobanExpr> {
+    match stmt {
+        SorobanStmt::If { condition, .. } => Some(condition),
+        SorobanStmt::Let { value, .. } | SorobanStmt::Assign { value, .. } => Some(value),
+        SorobanStmt::Return(Some(e)) | SorobanStmt::Expr(e) => Some(e),
+        _ => None,
+    }
+}
+
 /// The single "consuming position" of a statement — the condition of an `If`, or
 /// the value of a `Let`/`Assign`/`Return`/`Expr`. Returns the rebuilt statement
 /// with its consuming expression's sole `UnknownVal` replaced by `repl`, or
@@ -1032,12 +1042,32 @@ fn recover_discarded_len_into_consumer(stmts: Vec<SorobanStmt>) -> Vec<SorobanSt
     while k < stmts.len() {
         if k + 1 < stmts.len()
             && let Some(len_expr) = discarded_pure_len(&stmts[k])
-            && let Some(new_next) = fill_sole_unknown_in_consumer(&stmts[k + 1], len_expr)
         {
-            cov_mark::hit!(discarded_len_recovered);
-            result.push(new_next);
-            k += 2;
-            continue;
+            // The consumer reads a length already, so lengths reach it and
+            // its unknown is another value (`i + 1 >= path.len()` with the
+            // counter lost read `path.len() + 1 >= path.len()`). When it is
+            // this very length, the statement is what is left of that read.
+            let reads = consuming_expr(&stmts[k + 1]).map(|c| {
+                (
+                    expr_contains(c, len_expr),
+                    crate::ir::correctness::expr_any(c, &|e| {
+                        discarded_pure_len(&SorobanStmt::Expr(e.clone())).is_some()
+                    }),
+                )
+            });
+            if let Some((true, _)) = reads {
+                cov_mark::hit!(discarded_len_its_consumer_reads_is_dropped);
+                k += 1;
+                continue;
+            }
+            if let Some((_, true)) = reads {
+                cov_mark::hit!(discarded_len_not_guessed_into_a_consumer_that_reads_one);
+            } else if let Some(new_next) = fill_sole_unknown_in_consumer(&stmts[k + 1], len_expr) {
+                cov_mark::hit!(discarded_len_recovered);
+                result.push(new_next);
+                k += 2;
+                continue;
+            }
         }
         result.push(stmts[k].clone());
         k += 1;

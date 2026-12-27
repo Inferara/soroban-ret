@@ -1042,6 +1042,12 @@ struct LiftContext<'a> {
     /// function only (empty in inlined callees, whose locals hold the caller's
     /// arguments). See [`LiftContext::raw_param_operand`].
     raw_u32_param_locals: Rc<Vec<u32>>,
+    /// The bindings (`var_N`) bound to a parameter's length.
+    len_bindings: Rc<RefCell<Vec<u32>>>,
+    /// The stack positions that hold a value read from a local the
+    /// enclosing loop writes, where it may be the first pass's value
+    /// ([`LiftContext::loop_local_is_stale`]), or a value made from one.
+    stale_reads: Vec<usize>,
     /// Set by `lift_structured` for the one compare instruction it is about to
     /// lift: which operand is proven to be such a raw parameter `Val`.
     raw_param_compare: Option<RawSide>,
@@ -1148,6 +1154,8 @@ impl<'a> LiftContext<'a> {
             under_an_unproven_test: false,
             at_body_top: false,
             raw_u32_param_locals: Rc::new(Vec::new()),
+            len_bindings: Rc::new(RefCell::new(Vec::new())),
+            stale_reads: Vec::new(),
             raw_param_compare: None,
             bool_param_locals: Rc::new(Vec::new()),
             index_domains: INDEX_DOMAINS.with(|d| d.borrow().clone()),
@@ -1215,6 +1223,8 @@ impl<'a> LiftContext<'a> {
             under_an_unproven_test: self.under_an_unproven_test,
             at_body_top: false,
             raw_u32_param_locals: Rc::clone(&self.raw_u32_param_locals),
+            len_bindings: Rc::clone(&self.len_bindings),
+            stale_reads: Vec::new(),
             raw_param_compare: None,
             bool_param_locals: Rc::clone(&self.bool_param_locals),
             index_domains: self.index_domains.clone(),
@@ -8299,7 +8309,42 @@ impl<'a> LiftContext<'a> {
         };
         self.loop_entry_store_hole(instr);
         self.drop_the_statement_of_a_len_a_compare_reads(instr);
+        let depth = self.stack.len();
+        self.stale_reads.retain(|at| *at < depth);
+        let stale_against_a_len = self.compares_a_length_with_a_stale_loop_local(instr);
+        if stale_against_a_len {
+            // The statements of the lengths it read go with the test, or
+            // one is guessed into the hole left
+            // ([`crate::ir::optimizer`]'s discarded-length pass).
+            use crate::ir::optimizer::discarded_pure_len;
+            let run = self
+                .stmts
+                .iter()
+                .rev()
+                .take_while(|s| discarded_pure_len(s).is_some())
+                .count();
+            let start = self.stmts.len() - run;
+            let operands = &self.stack[depth - 2..];
+            if self.stmts[start..].iter().any(|s| {
+                discarded_pure_len(s)
+                    .is_some_and(|len| operands.iter().any(|v| stack_val_reads_expr(v, len)))
+            }) {
+                cov_mark::hit!(statement_of_a_len_compared_with_a_stale_local_dropped);
+                self.stmts.truncate(start);
+            }
+        }
         self.lift_instruction_inner(instr);
+        if stale_against_a_len && let Some(top) = self.stack.last_mut() {
+            cov_mark::hit!(length_compared_with_a_stale_loop_local_is_unknown);
+            *top = StackVal::Unknown;
+        }
+        if let crate::wasm::ir::WasmInstr::LocalGet(l) = instr
+            && !self.loop_entry_locals.is_empty()
+            && self.loop_local_is_stale(*l)
+            && !self.stack.is_empty()
+        {
+            self.stale_reads.push(self.stack.len() - 1);
+        }
         self.note_local_get(instr);
         if matches!(
             instr,
@@ -8377,6 +8422,60 @@ impl<'a> LiftContext<'a> {
         }
     }
 
+    /// Does `val` hold a parameter's length: the call, a binding of it, or
+    /// arithmetic or a compare over one?
+    fn mentions_a_param_len(&self, val: &StackVal) -> bool {
+        let lens = self.len_bindings.borrow();
+        stack_val_mentions_a_param_len(val, &lens)
+    }
+
+    /// Before a two-operand compare: is one operand a parameter's length
+    /// and the other a value read from a local the enclosing loop writes,
+    /// which may be the first pass's? The body is lifted once, so `i <
+    /// assets.len()` with the counter at its start read `assets.len() > 0`
+    /// on every pass (fxdao-oracle `set_records`). With the length unknown
+    /// the whole test was; with it known the test is still not.
+    fn compares_a_length_with_a_stale_loop_local(
+        &self,
+        instr: &crate::wasm::ir::WasmInstr,
+    ) -> bool {
+        use crate::wasm::ir::WasmInstr as W;
+        if self.stale_reads.is_empty()
+            || !matches!(
+                instr,
+                W::I32Eq
+                    | W::I32Ne
+                    | W::I32LtU
+                    | W::I32LtS
+                    | W::I32GtU
+                    | W::I32GtS
+                    | W::I32LeU
+                    | W::I32LeS
+                    | W::I32GeU
+                    | W::I32GeS
+                    | W::I64Eq
+                    | W::I64Ne
+                    | W::I64LtU
+                    | W::I64LtS
+                    | W::I64GtU
+                    | W::I64GtS
+                    | W::I64LeU
+                    | W::I64LeS
+                    | W::I64GeU
+                    | W::I64GeS
+            )
+        {
+            return false;
+        }
+        let n = self.stack.len();
+        if n < 2 {
+            return false;
+        }
+        let stale = |at: usize| self.stale_reads.contains(&at);
+        (stale(n - 2) && self.mentions_a_param_len(&self.stack[n - 1]))
+            || (stale(n - 1) && self.mentions_a_param_len(&self.stack[n - 2]))
+    }
+
     fn lift_instruction_inner(&mut self, instr: &crate::wasm::ir::WasmInstr) {
         self.before_instruction(instr);
         use crate::wasm::ir::WasmInstr;
@@ -8399,6 +8498,20 @@ impl<'a> LiftContext<'a> {
                 if val == StackVal::Unknown && self.guard_holed_locals.borrow().contains(idx) {
                     self.reads_guard_holed = true;
                 }
+                // A parameter's length, or a value made from one, in a
+                // local the enclosing loop writes: the body is lifted once,
+                // so this is the first pass's value only (a counter that
+                // starts at the length and counts down read as the length
+                // on every pass: soroswap's `while path.len() > 1`).
+                let val = if !self.loop_entry_locals.is_empty()
+                    && self.mentions_a_param_len(&val)
+                    && self.loop_local_is_stale(*idx)
+                {
+                    cov_mark::hit!(stale_loop_local_made_from_a_length_is_unknown);
+                    StackVal::Unknown
+                } else {
+                    val
+                };
                 self.stack.push(val);
             }
             WasmInstr::LocalSet(idx) => {
@@ -8453,6 +8566,13 @@ impl<'a> LiftContext<'a> {
                         *idx
                     };
                     self.note_binding_type(*idx, expr);
+                    {
+                        let mut lens = self.len_bindings.borrow_mut();
+                        lens.retain(|b| *b != binding);
+                        if is_a_param_len(expr) {
+                            lens.push(binding);
+                        }
+                    }
                     let let_stmt = SorobanStmt::Let {
                         name: format!("var_{}", binding),
                         mutable: false,
@@ -44584,6 +44704,41 @@ fn stackval_references_let_or_phi(val: &StackVal) -> bool {
                 || stackval_references_let_or_phi(then_val)
                 || stackval_references_let_or_phi(else_val)
         }
+        _ => false,
+    }
+}
+
+/// Does `val` read `target`, alone or in arithmetic or a compare?
+fn stack_val_reads_expr(val: &StackVal, target: &SorobanExpr) -> bool {
+    let m = |v: &StackVal| stack_val_reads_expr(v, target);
+    match val {
+        StackVal::HostCallResult(e) => expr_mentions(e, target),
+        StackVal::Compare(a, _, b) | StackVal::BinOp(a, _, b) => m(a) || m(b),
+        StackVal::Eqz(a) => m(a),
+        _ => false,
+    }
+}
+
+/// Is `e` `<parameter>.len()`?
+fn is_a_param_len(e: &SorobanExpr) -> bool {
+    matches!(e, SorobanExpr::MethodCall { object, method, args }
+        if method == "len" && args.is_empty() && matches!(**object, SorobanExpr::Param(_)))
+}
+
+/// Does `val` hold `<parameter>.len()`, or one of the bindings `lens` of
+/// one, alone or in arithmetic or a compare?
+fn stack_val_mentions_a_param_len(val: &StackVal, lens: &[u32]) -> bool {
+    let m = |v: &StackVal| stack_val_mentions_a_param_len(v, lens);
+    match val {
+        StackVal::HostCallResult(e) => crate::ir::correctness::expr_any(e, &is_a_param_len),
+        StackVal::LetBinding(n) => lens.contains(n),
+        StackVal::Compare(a, _, b) | StackVal::BinOp(a, _, b) => m(a) || m(b),
+        StackVal::Eqz(a) => m(a),
+        StackVal::Select {
+            cond,
+            then_val,
+            else_val,
+        } => m(cond) || m(then_val) || m(else_val),
         _ => false,
     }
 }
