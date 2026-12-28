@@ -20,8 +20,9 @@ integer.
   arm is still lifted, each against the frame as it was at the switch, and the
   frame afterwards is the one the taken arm leaves. The stores of the other
   arms are marked as not run, so nothing reads them as what a slot may hold.
-  This applies outside loops only (a helper inlined from a loop body counts
-  as inside), and only where the taken arm's code runs alone: an arm that
+  This applies outside loops only (a helper inlined from a loop body, and
+  the body of a loop rebuilt from the SDK's iterator, count as inside), and
+  only where the taken arm's code runs alone: an arm that
   reaches its end, or branches to another block of the switch, is walked as
   before.
 - The key evaluator follows a `u32` or `u64` argument into the `Val` the
@@ -60,11 +61,11 @@ Two wrong readings this uncovered, both fixed:
 - A variable nothing reads, stored the result of a call: the store is the
   call as a statement. blend's `get_reserve_emissions` kept the raw read of
   its entry and the entry's decoded first field in one such variable, which
-  does not type (`Option<Val>` assigned a `u64`). One store in aqua-amm
-  changes the same way. A store is left as it is where it is the function's
-  last statement (an expression there would read as the value returned),
-  where it stores a new collection, and where the variable's `let` gives it
-  no type.
+  does not type (`Option<Val>` assigned a `u64`). A store is left as it is
+  where it is the function's last statement (an expression there would read
+  as the value returned), where it stores a new collection or a storage read
+  with no value type written on it (the variable is what types those), and
+  where the variable's `let` gives it no type.
 
 All 24 mainnet contracts compile, as before. Restoration over the mainnet
 corpus is 86.9% (was 86.7%): soroswap `CA4HEQTL` 91.1% (89.0%), each blend

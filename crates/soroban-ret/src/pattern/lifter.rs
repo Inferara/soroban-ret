@@ -950,9 +950,11 @@ struct LiftContext<'a> {
     /// never fires at `loop_depth > 0`: a load inside a loop body may observe a
     /// later iteration's store, which single-pass journaling cannot see.
     loop_depth: u32,
-    /// This is the walk of a helper inlined from inside a loop body of one of
-    /// its callers. The helper's own `loop_depth` starts at 0, so a decision
-    /// that must not be made on a loop's first pass tests this too.
+    /// This walk is inside a loop that `loop_depth` does not count: a helper
+    /// inlined from a loop body of one of its callers (its own `loop_depth`
+    /// starts at 0), or the body of a loop rebuilt from the SDK's iterator.
+    /// A decision that must not be made on a loop's first pass tests this
+    /// too.
     in_caller_loop: bool,
     /// In [`LiftContext::lift_structured_loop`]: the labels between this
     /// position and the loop's own label (each enclosing `if` arm adds one),
@@ -1417,6 +1419,8 @@ impl<'a> LiftContext<'a> {
         };
 
         let mut work = self.child_context();
+        // The body is walked once for every pass, without `loop_depth`.
+        work.in_caller_loop = true;
         let mut lets: Vec<SorobanStmt> = Vec::new();
         let mut promoted: Vec<(u32, u32)> = Vec::new();
         for l in &written {
@@ -1651,6 +1655,7 @@ impl<'a> LiftContext<'a> {
                 }
             }
             let mut work = this.child_context();
+            work.in_caller_loop = true;
             let mut lets: Vec<SorobanStmt> = Vec::new();
             let mut promoted: Vec<(u32, u32)> = Vec::new();
             for l in &written {
@@ -62450,6 +62455,18 @@ mod tests {
         pre: &str,
         in_loop: &str,
     ) -> WasmModule {
+        vec_iter_loop_module_and_funcs(idx_init, extra_locals, pre, in_loop, "")
+    }
+
+    /// [`vec_iter_loop_module_with`] and more functions after func 6 (the
+    /// first is func 7).
+    fn vec_iter_loop_module_and_funcs(
+        idx_init: i32,
+        extra_locals: &str,
+        pre: &str,
+        in_loop: &str,
+        more_funcs: &str,
+    ) -> WasmModule {
         let wat = format!(
             r#"(module
                 (import "v" "1" (func (param i64 i64) (result i64)))
@@ -62520,6 +62537,7 @@ mod tests {
                         end
                     end
                     local.get 1 i32.const 48 i32.add global.set 0)
+                {more_funcs}
             )"#
         );
         let wasm = wat::parse_str(&wat).expect("wat parses");
@@ -63372,6 +63390,48 @@ mod tests {
             "",
             "global.get 0 local.tee 3 i32.const 0 i32.store offset=40",
         ));
+    }
+
+    /// A helper called from the rebuilt loop's body switches on a tag the
+    /// body rewrites: 0 on the first pass, 1 after. The walk sees the body
+    /// once, with the tag as it was before the loop, so the switch is not
+    /// fixed to the first pass's arm, and the value the helper stores (222
+    /// in one arm, 333 in the other) is not known where the body uses it
+    /// (PR #290 review).
+    #[test]
+    fn a_switch_in_a_helper_called_from_a_rebuilt_loop_takes_no_one_arm() {
+        cov_mark::check!(vec_iter_loop_rebuilt);
+        cov_mark::check!(constant_switch_in_a_loop_walks_every_arm);
+        let stmts = vec_iter_loop_lift(&vec_iter_loop_module_and_funcs(
+            0,
+            "i32",
+            // A second frame: the tag at 0, the helper's result at 8.
+            "global.get 0 i32.const 16 i32.sub local.tee 3 global.set 0
+             local.get 3 i32.const 0 i32.store",
+            "local.get 3 call 7
+             local.get 0
+             local.get 3 i64.load32_u offset=8 i64.const 32 i64.shl i64.const 4 i64.or
+             call 0 drop
+             local.get 3 i32.const 1 i32.store",
+            "(func (;7;) (param i32)
+                block
+                    block
+                        block
+                            local.get 0 i32.load
+                            br_table 0 1 2
+                        end
+                        i64.const 4 call 2 drop
+                        local.get 0 i32.const 222 i32.store offset=8
+                        return
+                    end
+                    i64.const 4 call 2 drop
+                    local.get 0 i32.const 333 i32.store offset=8
+                    return
+                end)",
+        ));
+        let text = format!("{stmts:?}");
+        assert!(text.contains("For"), "{text}");
+        assert!(!text.contains("222") && !text.contains("333"), "{text}");
     }
 
     /// Two carried locals swapped in the loop: the writes are one parallel
