@@ -154,6 +154,8 @@ pub struct Chat {
     pub account_pending: bool,
     /// The tool servers of the last answer, each with its state.
     pub servers: Vec<(String, String)>,
+    /// Whether the chat already said that Raven is not connected.
+    pub raven_noted: bool,
     /// Whether the current answer is known to use an API key, or not to.
     key: Option<bool>,
     /// Sent once the answer is there.
@@ -255,6 +257,8 @@ impl Chat {
                 if self.account.as_ref().is_some_and(|(a, _)| *a != agent) {
                     self.account = None;
                 }
+                // What the last answer had says nothing about this one.
+                self.servers.clear();
                 self.said.agent = Some(agent);
             }
             Event::Key(used) => {
@@ -330,13 +334,14 @@ impl Chat {
                 let off = |servers: &[(String, String)]| {
                     (servers.iter()).any(|(name, state)| name == RAVEN_NAME && state != "connected")
                 };
-                if off(&servers) && !off(&self.servers) {
+                let off = off(&servers);
+                if off && !self.raven_noted {
                     entries.push(Entry::Note(
                         "Raven is on but not connected: type :raven to sign in, or :raven off"
                             .into(),
                     ));
                 }
-                self.servers = servers;
+                (self.servers, self.raven_noted) = (servers, off);
             }
             Event::Refused(tool) => entries.push(Entry::Note(format!(
                 "Not allowed to use {tool} from here (:full opens the whole agent)"
@@ -729,6 +734,16 @@ mod tests {
             }
             assert_eq!(notes(&chat), expected);
         }
+        // An answer from an agent that does not report its servers leaves
+        // nothing known, and the note is not repeated for it.
+        let (turn, _) = chat.begin("Why?".into());
+        chat.update(turn, Event::Started(Agent::Codex));
+        assert!(chat.servers.is_empty() && chat.raven_noted);
+        chat.update(turn, Event::Done);
+        let (turn, _) = chat.begin("Why?".into());
+        chat.update(turn, Event::Started(Agent::Claude));
+        chat.update(turn, state("failed"));
+        assert_eq!(notes(&chat), 2);
     }
 
     #[test]

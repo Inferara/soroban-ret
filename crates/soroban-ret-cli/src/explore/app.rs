@@ -1816,6 +1816,7 @@ impl App {
     pub fn raven_done(&mut self, on: bool, result: Result<Agent, String>) {
         // Its state is not known again until the next answer.
         self.chat.servers.clear();
+        self.chat.raven_noted = false;
         self.message = Some(match (on, result) {
             (_, Err(error)) => error,
             (false, _) => "Raven is off for the chat".into(),
@@ -2478,8 +2479,9 @@ fn tools(portal: bool, raven: bool, servers: &[(String, String)]) -> String {
     let state = |name: &str, on: bool, turn_on: &str| {
         let found = servers.iter().find(|(n, _)| n == name);
         match found.map(|(_, state)| state.as_str()) {
-            _ if !on => format!("It is off.\n {turn_on}"),
+            // Also when the user added it to the agent themselves.
             Some("connected") => "It is on, and was connected for the last answer.".into(),
+            _ if !on => format!("It is off.\n {turn_on}"),
             Some("needs-auth") => format!("It is on, but not signed in.\n {turn_on}"),
             Some(_) => {
                 format!("It is on, but could not be reached for the last answer.\n {turn_on}")
@@ -3409,6 +3411,9 @@ mod tests {
             "{on}"
         );
         assert!(!on.contains(":portal key"), "{on}");
+        // One that the user added to the agent is on without `:raven`.
+        let own = tools(false, false, &state("connected"));
+        assert!(own.contains("STELLAR RAVEN\n Stellar's own assistant: the documentation, and live data from the network.\n It is on, and was connected"), "{own}");
         let unsigned = tools(true, true, &state("needs-auth"));
         assert!(
             unsigned.contains("not signed in.\n Type :raven to sign in"),
