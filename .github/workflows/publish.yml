@@ -7,6 +7,10 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # As in build.yml: test threads get 8 MiB of stack. At the 2 MiB default
+  # the spec-consistency test overflows in a debug build, and the release
+  # would stop at "Run tests".
+  RUST_MIN_STACK: 8388608
 
 jobs:
   publish:
