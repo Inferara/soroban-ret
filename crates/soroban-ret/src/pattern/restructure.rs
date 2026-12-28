@@ -1784,6 +1784,7 @@ fn reads_only_proven_tests(seq: &[StructuredBlock], t: &U32Tests<'_>) -> Option<
         param(b) || matches!(b, Some(I(W::LocalGet(l))) if t.i32_locals.contains(l))
     };
     let length = |b: Option<&StructuredBlock>| matches!(b, Some(I(W::Call(f))) if (t.len_call)(*f));
+    let vec_param = |b: Option<&StructuredBlock>| matches!(b, Some(I(W::LocalGet(l))) if t.vec_locals.contains(l));
     // `seq[j]` is the compare of a masked payload with `N << 32`, and what
     // is masked.
     let payload_test = |j: usize| match (at(j, 3), at(j, 2), at(j, 1)) {
@@ -1804,13 +1805,18 @@ fn reads_only_proven_tests(seq: &[StructuredBlock], t: &U32Tests<'_>) -> Option<
             )
         )
     };
-    // `seq[j]` is an order compare of a parameter as it arrived.
-    let order_test = |j: usize| match (&seq[j], at(j, 1)) {
-        (I(W::I64LtU), Some(I(W::I64Const(k)))) => high_only(*k) && param(at(j, 2)),
-        (I(W::I64GtU), Some(I(W::I64Const(k)))) => {
-            *k as u64 & 0xFFFF_FFFF == 0xFFFF_FFFF && param(at(j, 2))
-        }
-        _ => false,
+    // `seq[j]` is an order compare, decided by the high half, of a `u32`
+    // parameter as it arrived or of the length of a `Vec` parameter as the
+    // host returned it.
+    let order_test = |j: usize| {
+        let by_the_high_half = match (&seq[j], at(j, 1)) {
+            (I(W::I64LtU | W::I64GeU), Some(I(W::I64Const(k)))) => high_only(*k),
+            (I(W::I64GtU | W::I64LeU), Some(I(W::I64Const(k)))) => {
+                *k as u64 & 0xFFFF_FFFF == 0xFFFF_FFFF
+            }
+            _ => false,
+        };
+        by_the_high_half && (param(at(j, 2)) || (length(at(j, 2)) && vec_param(at(j, 3))))
     };
     let mut found = false;
     for (j, b) in seq.iter().enumerate() {
@@ -1842,10 +1848,15 @@ fn reads_only_proven_tests(seq: &[StructuredBlock], t: &U32Tests<'_>) -> Option<
                 | W::Select
                 | W::Nop => {}
                 W::BrIf(_) => {
+                    // The payload tested for equality is a parameter's, or
+                    // the length of a `Vec` parameter.
+                    let equality = |j: usize| {
+                        let operand = payload_test(j);
+                        eq_param(operand) || (length(operand) && vec_param(at(j, 5)))
+                    };
                     found |= j > 0
                         && (order_test(j - 1)
-                            || (matches!(seq[j - 1], I(W::I64Eq | W::I64Ne))
-                                && eq_param(payload_test(j - 1))));
+                            || (matches!(seq[j - 1], I(W::I64Eq | W::I64Ne)) && equality(j - 1)));
                 }
                 W::Call(f) => {
                     if !(t.plain_call)(*f) {
@@ -1871,7 +1882,7 @@ fn reads_only_proven_tests(seq: &[StructuredBlock], t: &U32Tests<'_>) -> Option<
                         return None;
                     }
                 }
-                W::I64LtU | W::I64GtU => {
+                W::I64LtU | W::I64GtU | W::I64LeU | W::I64GeU => {
                     if !order_test(j) {
                         return None;
                     }
@@ -1967,6 +1978,9 @@ pub struct U32Tests<'a> {
     /// The locals of the `i32` parameters it never writes: compared for
     /// equality only.
     pub i32_locals: &'a [u32],
+    /// The locals of the `Vec` parameters it never writes: their length,
+    /// compared by order.
+    pub vec_locals: &'a [u32],
     /// Whether a function is the host's `vec_len`.
     pub len_call: &'a dyn Fn(u32) -> bool,
     /// Whether a function is a host function, or one that only panics.
@@ -3894,6 +3908,7 @@ mod tests {
                     u32s: Some(U32Tests {
                         locals,
                         i32_locals: &[],
+                        vec_locals: &[],
                         len_call: &|f| f == 9,
                         plain_call: &|f| f < 10,
                     }),
@@ -3916,8 +3931,23 @@ mod tests {
             assert_eq!(regions(test, &[1]), 0, "{test:?}");
             assert_eq!(regions(test, &[]), 0, "{test:?}");
         }
+        // `n >= 4` and `n <= 3` written with the other two compares.
+        let ge2 = [LocalGet(0), I64Const(4 << 32), I64GeU];
+        let le = [LocalGet(0), I64Const((3 << 32) | 0xFFFF_FFFF), I64LeU];
+        for test in [&ge2[..], &le[..]] {
+            assert_eq!(regions(test, &[0]), 1, "{test:?}");
+            assert_eq!(regions(test, &[1]), 0, "{test:?}");
+        }
         // A constant of another shape: at the same payload the tag decides.
         assert_eq!(regions(&[LocalGet(0), I64Const(4 << 32), I64GtU], &[0]), 0);
+        assert_eq!(regions(&[LocalGet(0), I64Const(4 << 32), I64LeU], &[0]), 0);
+        assert_eq!(
+            regions(
+                &[LocalGet(0), I64Const((3 << 32) | 0xFFFF_FFFF), I64GeU],
+                &[0]
+            ),
+            0
+        );
         assert_eq!(
             regions(&[LocalGet(0), I64Const((4 << 32) | 4), I64LtU], &[0]),
             0
@@ -3937,6 +3967,101 @@ mod tests {
         assert_eq!(regions(&byte, &[0]), 0);
     }
 
+    /// A join region that branches on the length of a `Vec` parameter,
+    /// compared with a constant as the host returned it, is rewritten: by
+    /// order in the four directions the high half decides, and for equality
+    /// under the payload mask. The length of anything else is not.
+    #[test]
+    fn region_branching_on_the_length_of_a_vec_parameter_is_rewritten() {
+        let regions = |test: &[WasmInstr], vec_locals: &[u32]| {
+            let mut code = vec![blk(), blk()];
+            code.extend_from_slice(test);
+            code.extend_from_slice(&[
+                BrIf(0),
+                Call(1),
+                LocalSet(6),
+                Br(1),
+                End,
+                Call(2),
+                LocalSet(6),
+                End,
+                LocalGet(6),
+                Drop,
+            ]);
+            let mut body = structurize(&code);
+            let o = restructure_regions_with_u32(
+                &mut body,
+                &|_| false,
+                &ParamLocals {
+                    u32s: Some(U32Tests {
+                        locals: &[],
+                        i32_locals: &[],
+                        vec_locals,
+                        len_call: &|f| f == 9,
+                        plain_call: &|f| f < 10,
+                    }),
+                    ..Default::default()
+                },
+                &|_| false,
+            );
+            assert_eq!(o.regions == 1, !has_forward_branch(&body), "{body:#?}");
+            assert_eq!(o.u32_regions, o.regions);
+            o.regions
+        };
+        let mask = I64Const(U32_PAYLOAD_MASK as i64);
+        let (low, top) = (2_i64 << 32, (2_i64 << 32) | 0xFFFF_FFFF);
+        let order = |k: i64, op: WasmInstr| vec![LocalGet(0), Call(9), I64Const(k), op];
+        let equality = |op: WasmInstr| {
+            vec![
+                LocalGet(0),
+                Call(9),
+                mask.clone(),
+                I64And,
+                I64Const(low),
+                op,
+            ]
+        };
+        // `len < 2`, `len >= 2`, `len > 2`, `len <= 2`, `len == 2`, `len != 2`.
+        for test in [
+            order(low, I64LtU),
+            order(low, I64GeU),
+            order(top, I64GtU),
+            order(top, I64LeU),
+            equality(I64Eq),
+            equality(I64Ne),
+        ] {
+            assert_eq!(regions(&test, &[0]), 1, "{test:?}");
+            // Not a `Vec` parameter's local.
+            assert_eq!(regions(&test, &[1]), 0, "{test:?}");
+            assert_eq!(regions(&test, &[]), 0, "{test:?}");
+        }
+        // At the same length the tag decides these.
+        for test in [
+            order(low, I64GtU),
+            order(low, I64LeU),
+            order(top, I64LtU),
+            order(top, I64GeU),
+            order(low | 4, I64LtU),
+            order(low, I64LtS),
+        ] {
+            assert_eq!(regions(&test, &[0]), 0, "{test:?}");
+        }
+        // Another call's result.
+        assert_eq!(
+            regions(&[LocalGet(0), Call(8), I64Const(low), I64LtU], &[0]),
+            0
+        );
+        // The length of a value that is not read from the parameter's
+        // local right before the call.
+        assert_eq!(
+            regions(
+                &[LocalGet(0), Call(8), Call(9), I64Const(low), I64LtU],
+                &[0]
+            ),
+            0
+        );
+    }
+
     /// One thing in the function whose reading is not proven keeps its
     /// regions out, whatever they branch on (PR #282 review).
     #[test]
@@ -3945,6 +4070,7 @@ mod tests {
         let t = U32Tests {
             locals: &[0],
             i32_locals: &[],
+            vec_locals: &[],
             len_call: &|f| f == 9,
             plain_call: &|f| f < 10,
         };
@@ -4033,6 +4159,7 @@ mod tests {
         let t = U32Tests {
             locals: &[],
             i32_locals: &[0],
+            vec_locals: &[],
             len_call: &|f| f == 9,
             plain_call: &|f| f < 10,
         };
@@ -4103,6 +4230,7 @@ mod tests {
                     u32s: Some(U32Tests {
                         locals: &[0],
                         i32_locals: &[],
+                        vec_locals: &[],
                         len_call: &|_| false,
                         plain_call: &|f| f < 10,
                     }),

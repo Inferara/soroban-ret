@@ -6292,6 +6292,52 @@ fn sdk30_1_check_under_an_if_on_an_i32_parameter_stays_under_it() {
     );
 }
 
+/// A check under `if other.len() > 1` on a list parameter, at the default
+/// level: a WASM `if` on the length as the host returned it (`len >=u
+/// 2 << 32`), with the check alone in its arm. The compare was not among
+/// the tests read exactly, so the check stayed lost and the output was the
+/// store alone.
+#[test]
+fn sdk30_1_check_in_the_arm_of_an_if_on_a_length_is_written_there() {
+    cov_mark::check!(val_order_compare_decoded);
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_arm_len.wasm"
+    ))
+    .unwrap();
+    assert_eq!(
+        fn_body_squashed(&src, "store_past_one"),
+        "{ if other.len() >= 2 { if items.len() != 3 { panic!(); } } env.storage().persistent().set(&symbol_short!(\"k\"), &name); }",
+        "the check is in the arm, under the length test:\n{src}"
+    );
+}
+
+/// The same at `opt-level = 3` with no link-time optimization, by order
+/// and for equality: a branch out of two blocks around the check, on the
+/// length. The check was printed on every call. The region is rewritten to
+/// nested `if`s before it is read, as for a `u32` parameter
+/// (`test_u32_above`, `test_u32_at`).
+#[test]
+fn sdk30_1_check_under_an_if_on_a_length_stays_under_it() {
+    let above = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_len_above.wasm"
+    ))
+    .unwrap();
+    assert_eq!(
+        fn_body_squashed(&above, "store_past_one"),
+        "{ if other.len() < 2 { } else { if items.len() != 3 { panic!(); } } env.storage().persistent().set(&symbol_short!(\"k\"), &name); }",
+        "the check is under the order test:\n{above}"
+    );
+    let at = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_len_at.wasm"
+    ))
+    .unwrap();
+    assert_eq!(
+        fn_body_squashed(&at, "store_at_three"),
+        "{ if other.len() != 3 { } else { if items.len() != 3 { panic!(); } } env.storage().persistent().set(&symbol_short!(\"k\"), &name); }",
+        "the check is under the equality test:\n{at}"
+    );
+}
+
 /// One of two `u32` numbers chosen by `i == 1` on an `i32` parameter,
 /// stored through a helper the decompiler inlines: a `select` on the
 /// parameter's masked payload, read in a context lifted with no parameters
@@ -6308,6 +6354,25 @@ fn sdk30_1_value_chosen_by_an_i32_equality_is_read_in_an_inlined_helper() {
     assert!(
         squashed(&src).contains(".set(&symbol_short!(\"i\"), &if i == 1 { 2u32 } else { 3u32 });"),
         "the test is in the `i32` domain and the numbers are `u32`:\n{src}"
+    );
+    assert!(!src.contains("todo!"), "no hole:\n{src}");
+}
+
+/// `test_i32_pick` on a `u32`, by order (`n > 1`): the compare of the
+/// parameter as it arrived, read in the inlined store helper, where the
+/// context has no parameters of its own. A hole on `main`; and once the
+/// compare was marked as one of a raw `u32` parameter, the forms `main`
+/// did read there became holes too (PR #284 review).
+#[test]
+fn sdk30_1_value_chosen_by_a_u32_order_test_is_read_in_an_inlined_helper() {
+    cov_mark::check!(val_order_compare_decoded);
+    let src = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_u32_pick.wasm"
+    ))
+    .unwrap();
+    assert!(
+        squashed(&src).contains(".set(&symbol_short!(\"i\"), &if n < 2 { 3u32 } else { 2u32 });"),
+        "the test is in the `u32` domain and the numbers are `u32`:\n{src}"
     );
     assert!(!src.contains("todo!"), "no hole:\n{src}");
 }

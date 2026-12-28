@@ -160,6 +160,85 @@ contracts add 3936 in twenty functions, the arithmetic and the stored
 amounts left as holes, so the ceilings are 21946 and 236;
 `test_bounded_store` has no hole and matches in all of its 192 cases.
 
+### Fixed — a check under an `if` on a list's length stays under it (issue #66)
+
+```rust
+if other.len() > 1 {
+    if items.len() != 3 { panic!() }
+}
+```
+
+on two `Vec` parameters lost the check at the default `opt-level = "z"`
+(the store alone, nothing marking the loss) and, at `opt-level = 3`
+without link-time optimization, printed it on every call: one other item
+with two items succeeds in the contract and panicked in the output. Both
+are on `main`.
+
+The `if` is a compare of the length as the host returned it, a `U32Val`,
+with a constant: `len >=u 2 << 32` here, `len <=u (2 << 32) | 0xFFFF_FFFF`
+for `other.len() < 3`. The two entries below read such a compare exactly
+only for a `u32` parameter, so a check in the arm of this `if` stayed
+lost, and a branch on it did not admit its region to the rewrite.
+
+- The result of `vec_len`, compared with a constant right as it came
+  back, is known to be the raw `Val` (the two instructions before the
+  compare say so, as for a parameter's local) in the four directions its
+  high half decides: `<u` and `>=u` against `N << 32`, `>u` and `<=u`
+  against `(N << 32) | 0xFFFF_FFFF`. A `u32` parameter's local is taken
+  in the second pair too.
+- That second pair decodes to `> N` and `<= N` for any `N`. It was read
+  only for `N` up to 1000, by a rule that takes the constant's shape for
+  a threshold.
+- A region that branches on the length of a `Vec` parameter, by order or
+  for equality, is rewritten to nested `if`s, in a function made only of
+  tests read exactly (the same list as for a `u32` parameter, with these
+  compares added).
+
+A length counts as an exact test only when it is a parameter's, as in
+the entry below.
+
+A `u32` parameter is known in a helper the decompiler inlines, as an
+`i32` one already was (the entry below): a helper is lifted with no
+parameters of its own, and a parameter's value in it is the lifted
+function's. A compare marked in the function as one of a raw `u32`
+parameter was otherwise a hole where it is read in the helper, for
+`n > N` and `n <= N` a hole `main` did not have (PR #284 review). With
+it, a value chosen by a test on a `u32` parameter and stored through an
+outlined `set` is read (`&if n < 2 { 3u32 } else { 2u32 }`), which was a
+hole on `main` for `>= N`, `< N` and equality.
+
+Measured on 2176 one-function contracts built with soroban-sdk 30.1.0: 57
+change.
+
+- 56 with an `if` on a second list's length. Before, the equivalence
+  gate found every one behaving differently from the original, in 48 to
+  288 of its 384 cases. Now every case of each matches.
+- 1 with a value chosen by `n == 1` on a `u32` parameter, stored through
+  an inlined helper: a hole before, now matching in all 40 cases.
+
+Mainnet output is unchanged, and so is every earlier fixture.
+
+Four contracts hold it: `test_arm_len` (`other.len() > 1`) at the
+default level, `test_len_above` (the same) and `test_len_at`
+(`other.len() == 3`) at `opt-level = 3` with no link-time optimization,
+each matching the original in all 384 of its cases; and `test_u32_pick`
+(one of two `u32`s chosen by `n > 1`, stored through an inlined helper),
+in all 40 of its cases. Each decompiles with no hole. The hole ceilings
+are unchanged.
+
+Not fixed here, both as on `main`:
+
+- a build not passed through `wasm-opt` (`stellar contract build
+  --optimize=false`): the `if` is a block with a branch to its own end,
+  and the check under it is lost, on a `u32` parameter as on a length.
+  16 of the builds made for this entry;
+- a check under a test joined from two (`if items.len() > 1 { if
+  !enabled { panic!() } }` is compiled to one test of both): lost in 6 of
+  10 builds, and in the other 4 printed as `if items.len() == 0 {
+  panic!(); }`, a wrong test. That comes from an older pass that puts a
+  discarded length in the place of a lone unknown value; ten mainnet
+  contracts read through it today.
+
 ### Fixed — a check in the arm of an `if` on a parameter is written there (issue #66)
 
 At the default `opt-level = "z"`, `if n > 3 { if items.len() != 5 {
@@ -233,9 +312,9 @@ an `if` and its `else if`. Of 80 more builds made for these forms, 8 are
 among the 62; of the other 72, 56 still behave differently from the
 original and 2 do not compile. Nor a check under an `if` on the length
 of anything but a `Vec` parameter (the 40 builds made for it decompile
-as on the base), or a value chosen by a test on a `u32` parameter where
-the test itself is lost in an inlined helper (1 build; a hole, as on the
-base).
+as on the base). A value chosen by a test on a `u32` parameter where
+the test itself is lost in an inlined helper (1 build, a hole) is read
+by the entry above.
 
 ### Fixed — code under an `if` on a `u32` parameter stays under it (issue #66)
 
