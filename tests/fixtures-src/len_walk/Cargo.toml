@@ -6,12 +6,12 @@
 # `opt-level = 3` and passed through `wasm-opt` as usual
 # (`scripts/build-fixtures-sdk.sh 30.1.0 len_walk`).
 #
-# The loop's bounds checks compare its counter with the path's length. The
-# decompiler reads a loop's body once, with the counter at its start, so
-# they printed as `if path.len() <= 0 { panic!(); }` and `if path.len() <=
-# 1 { panic!(); }`: the first pass's tests, on every pass. They are holes.
-# The test before the loop, of the count of pairs, was a hole and reads `if
-# path.len() - 1 != 0`. Built once and the resulting wasm is committed
+# The loop's bounds checks compare its counter with the path's length,
+# taken through a shift the decompiler does not follow. It reads a loop's
+# body once, with the counter at its start, and the length's statement was
+# guessed into each test: `if path.len() <= 0 { panic!(); }` and `if
+# path.len() <= 1 { panic!(); }`, the first pass's tests, on every pass.
+# They are holes. Built once and the resulting wasm is committed
 # under tests/fixtures/; see tests/fixtures/README.md. Standalone (see the
 # last section) so it is not pulled into the main cargo workspace.
 [package]

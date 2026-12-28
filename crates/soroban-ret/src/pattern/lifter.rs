@@ -1042,8 +1042,6 @@ struct LiftContext<'a> {
     /// function only (empty in inlined callees, whose locals hold the caller's
     /// arguments). See [`LiftContext::raw_param_operand`].
     raw_u32_param_locals: Rc<Vec<u32>>,
-    /// The bindings (`var_N`) bound to a parameter's length.
-    len_bindings: Rc<RefCell<Vec<u32>>>,
     /// The stack positions that hold a value read from a local the
     /// enclosing loop writes, where it may be the first pass's value
     /// ([`LiftContext::loop_local_is_stale`]), or a value made from one.
@@ -1154,7 +1152,6 @@ impl<'a> LiftContext<'a> {
             under_an_unproven_test: false,
             at_body_top: false,
             raw_u32_param_locals: Rc::new(Vec::new()),
-            len_bindings: Rc::new(RefCell::new(Vec::new())),
             stale_reads: Vec::new(),
             raw_param_compare: None,
             bool_param_locals: Rc::new(Vec::new()),
@@ -1223,7 +1220,6 @@ impl<'a> LiftContext<'a> {
             under_an_unproven_test: self.under_an_unproven_test,
             at_body_top: false,
             raw_u32_param_locals: Rc::clone(&self.raw_u32_param_locals),
-            len_bindings: Rc::clone(&self.len_bindings),
             stale_reads: Vec::new(),
             raw_param_compare: None,
             bool_param_locals: Rc::clone(&self.bool_param_locals),
@@ -8315,11 +8311,13 @@ impl<'a> LiftContext<'a> {
         }
         let depth = self.stack.len();
         self.stale_reads.retain(|at| *at < depth);
-        let stale_against_a_len = self.compares_a_length_with_a_stale_loop_local(instr);
-        if stale_against_a_len {
-            // The statements of the lengths it read go with the test, or
-            // one is guessed into the hole left
-            // ([`crate::ir::optimizer`]'s discarded-length pass).
+        // A value made from a stale read is stale: the mark follows it.
+        let made_from_a_stale_read = value_op_arity(instr)
+            .filter(|k| depth >= *k && (depth - k..depth).any(|at| self.stale_reads.contains(&at)));
+        if self.tests_a_stale_loop_local_against_an_unknown(instr) {
+            // The length statements left before it go: one would be
+            // guessed into the hole ([`crate::ir::optimizer`]'s
+            // discarded-length pass), against the first pass's value.
             use crate::ir::optimizer::discarded_pure_len;
             let run = self
                 .stmts
@@ -8327,20 +8325,18 @@ impl<'a> LiftContext<'a> {
                 .rev()
                 .take_while(|s| discarded_pure_len(s).is_some())
                 .count();
-            let start = self.stmts.len() - run;
-            let operands = &self.stack[depth - 2..];
-            if self.stmts[start..].iter().any(|s| {
-                discarded_pure_len(s)
-                    .is_some_and(|len| operands.iter().any(|v| stack_val_reads_expr(v, len)))
-            }) {
-                cov_mark::hit!(statement_of_a_len_compared_with_a_stale_local_dropped);
-                self.stmts.truncate(start);
+            if run > 0 {
+                cov_mark::hit!(len_statements_before_a_stale_local_s_test_dropped);
+                self.stmts.truncate(self.stmts.len() - run);
             }
         }
         self.lift_instruction_inner(instr);
-        if stale_against_a_len && let Some(top) = self.stack.last_mut() {
-            cov_mark::hit!(length_compared_with_a_stale_loop_local_is_unknown);
-            *top = StackVal::Unknown;
+        if let Some(k) = made_from_a_stale_read
+            && self.stack.len() == depth + 1 - k
+        {
+            let at = self.stack.len() - 1;
+            self.stale_reads.retain(|p| *p < at);
+            self.stale_reads.push(at);
         }
         if let crate::wasm::ir::WasmInstr::LocalGet(l) = instr
             && !self.loop_entry_locals.is_empty()
@@ -8433,10 +8429,6 @@ impl<'a> LiftContext<'a> {
     /// which read `if b.len() >= 1`: the `xor` was unknown, and the last
     /// length statement was guessed into its place). Lifts the compare
     /// and returns `true`.
-    ///
-    /// A parameter's length taken through its shift is the same value
-    /// here ([`strip_val_encode`]). Two such numbers' `xor` is below
-    /// `2^32` always, a test a compiler folds away and does not emit.
     fn two_lengths_compared_through_xor(&mut self, instr: &crate::wasm::ir::WasmInstr) -> bool {
         use crate::ir::optimizer::discarded_pure_len;
         use crate::wasm::ir::WasmInstr as W;
@@ -8481,58 +8473,32 @@ impl<'a> LiftContext<'a> {
         true
     }
 
-    /// Does `val` hold a parameter's length: the call, a binding of it, or
-    /// arithmetic or a compare over one?
-    fn mentions_a_param_len(&self, val: &StackVal) -> bool {
-        let lens = self.len_bindings.borrow();
-        stack_val_mentions_a_param_len(val, &lens)
-    }
-
-    /// Before a two-operand compare: is one operand a parameter's length
-    /// and the other a value read from a local the enclosing loop writes,
-    /// which may be the first pass's? The body is lifted once, so `i <
-    /// assets.len()` with the counter at its start read `assets.len() > 0`
-    /// on every pass (fxdao-oracle `set_records`). With the length unknown
-    /// the whole test was; with it known the test is still not.
-    fn compares_a_length_with_a_stale_loop_local(
+    /// Before a two-operand compare or arithmetic: is one operand a value
+    /// read from a local the enclosing loop writes, which may be the first
+    /// pass's, or a value made from one, and the other unknown?
+    ///
+    /// The body is lifted once. A bounds check `i >= path.len()` reads the
+    /// length through its `>> 32`, which is not read, against the counter
+    /// at its start; the length's statement, left before it, was then
+    /// guessed into the hole, and the check printed as `if path.len() <= 0
+    /// { panic!(); }` on every pass (soroswap's loops over a path). The
+    /// result is unknown as it is. What must not happen is that guess.
+    fn tests_a_stale_loop_local_against_an_unknown(
         &self,
         instr: &crate::wasm::ir::WasmInstr,
     ) -> bool {
-        use crate::wasm::ir::WasmInstr as W;
-        if self.stale_reads.is_empty()
-            || !matches!(
-                instr,
-                W::I32Eq
-                    | W::I32Ne
-                    | W::I32LtU
-                    | W::I32LtS
-                    | W::I32GtU
-                    | W::I32GtS
-                    | W::I32LeU
-                    | W::I32LeS
-                    | W::I32GeU
-                    | W::I32GeS
-                    | W::I64Eq
-                    | W::I64Ne
-                    | W::I64LtU
-                    | W::I64LtS
-                    | W::I64GtU
-                    | W::I64GtS
-                    | W::I64LeU
-                    | W::I64LeS
-                    | W::I64GeU
-                    | W::I64GeS
-            )
-        {
-            return false;
-        }
         let n = self.stack.len();
-        if n < 2 {
+        if self.stale_reads.is_empty() || value_op_arity(instr) != Some(2) || n < 2 {
             return false;
         }
-        let stale = |at: usize| self.stale_reads.contains(&at);
-        (stale(n - 2) && self.mentions_a_param_len(&self.stack[n - 1]))
-            || (stale(n - 1) && self.mentions_a_param_len(&self.stack[n - 2]))
+        match (
+            self.stale_reads.contains(&(n - 2)),
+            self.stale_reads.contains(&(n - 1)),
+        ) {
+            (true, false) => stack_val_contains_unknown(&self.stack[n - 1]),
+            (false, true) => stack_val_contains_unknown(&self.stack[n - 2]),
+            _ => false,
+        }
     }
 
     fn lift_instruction_inner(&mut self, instr: &crate::wasm::ir::WasmInstr) {
@@ -8557,20 +8523,6 @@ impl<'a> LiftContext<'a> {
                 if val == StackVal::Unknown && self.guard_holed_locals.borrow().contains(idx) {
                     self.reads_guard_holed = true;
                 }
-                // A parameter's length, or a value made from one, in a
-                // local the enclosing loop writes: the body is lifted once,
-                // so this is the first pass's value only (a counter that
-                // starts at the length and counts down read as the length
-                // on every pass: soroswap's `while path.len() > 1`).
-                let val = if !self.loop_entry_locals.is_empty()
-                    && self.mentions_a_param_len(&val)
-                    && self.loop_local_is_stale(*idx)
-                {
-                    cov_mark::hit!(stale_loop_local_made_from_a_length_is_unknown);
-                    StackVal::Unknown
-                } else {
-                    val
-                };
                 self.stack.push(val);
             }
             WasmInstr::LocalSet(idx) => {
@@ -8625,13 +8577,6 @@ impl<'a> LiftContext<'a> {
                         *idx
                     };
                     self.note_binding_type(*idx, expr);
-                    {
-                        let mut lens = self.len_bindings.borrow_mut();
-                        lens.retain(|b| *b != binding);
-                        if is_a_param_len(expr) {
-                            lens.push(binding);
-                        }
-                    }
                     let let_stmt = SorobanStmt::Let {
                         name: format!("var_{}", binding),
                         mutable: false,
@@ -40730,15 +40675,6 @@ fn strip_val_encode(val: StackVal) -> StackVal {
             cov_mark::hit!(strip_val_encode_u32_host_result);
             val
         }
-        // A collection's length is a `U32Val` as well. Only a declared
-        // parameter's: what a local holds is less surely a collection.
-        StackVal::HostCallResult(ref inner)
-            if matches!(**inner, SorobanExpr::MethodCall { ref object, ref method, ref args }
-                if method == "len" && args.is_empty() && matches!(**object, SorobanExpr::Param(_))) =>
-        {
-            cov_mark::hit!(strip_val_encode_len_result);
-            val
-        }
         _ => StackVal::Unknown,
     }
 }
@@ -44777,38 +44713,60 @@ fn stackval_references_let_or_phi(val: &StackVal) -> bool {
     }
 }
 
-/// Does `val` read `target`, alone or in arithmetic or a compare?
-fn stack_val_reads_expr(val: &StackVal, target: &SorobanExpr) -> bool {
-    let m = |v: &StackVal| stack_val_reads_expr(v, target);
-    match val {
-        StackVal::HostCallResult(e) => expr_mentions(e, target),
-        StackVal::Compare(a, _, b) | StackVal::BinOp(a, _, b) => m(a) || m(b),
-        StackVal::Eqz(a) => m(a),
-        _ => false,
-    }
-}
-
-/// Is `e` `<parameter>.len()`?
-fn is_a_param_len(e: &SorobanExpr) -> bool {
-    matches!(e, SorobanExpr::MethodCall { object, method, args }
-        if method == "len" && args.is_empty() && matches!(**object, SorobanExpr::Param(_)))
-}
-
-/// Does `val` hold `<parameter>.len()`, or one of the bindings `lens` of
-/// one, alone or in arithmetic or a compare?
-fn stack_val_mentions_a_param_len(val: &StackVal, lens: &[u32]) -> bool {
-    let m = |v: &StackVal| stack_val_mentions_a_param_len(v, lens);
-    match val {
-        StackVal::HostCallResult(e) => crate::ir::correctness::expr_any(e, &is_a_param_len),
-        StackVal::LetBinding(n) => lens.contains(n),
-        StackVal::Compare(a, _, b) | StackVal::BinOp(a, _, b) => m(a) || m(b),
-        StackVal::Eqz(a) => m(a),
-        StackVal::Select {
-            cond,
-            then_val,
-            else_val,
-        } => m(cond) || m(then_val) || m(else_val),
-        _ => false,
+/// How many operands `instr` takes to make one value from them: a compare
+/// or arithmetic (2), a zero test or a width change (1). `None` for any
+/// other instruction.
+fn value_op_arity(instr: &crate::wasm::ir::WasmInstr) -> Option<usize> {
+    use crate::wasm::ir::WasmInstr as W;
+    match instr {
+        W::I32Eqz | W::I64Eqz | W::I32WrapI64 | W::I64ExtendI32S | W::I64ExtendI32U => Some(1),
+        W::I32Add
+        | W::I32Sub
+        | W::I32Mul
+        | W::I32DivS
+        | W::I32DivU
+        | W::I32RemS
+        | W::I32RemU
+        | W::I64Add
+        | W::I64Sub
+        | W::I64Mul
+        | W::I64DivS
+        | W::I64DivU
+        | W::I64RemS
+        | W::I64RemU
+        | W::I32And
+        | W::I32Or
+        | W::I32Xor
+        | W::I32Shl
+        | W::I32ShrS
+        | W::I32ShrU
+        | W::I64And
+        | W::I64Or
+        | W::I64Xor
+        | W::I64Shl
+        | W::I64ShrS
+        | W::I64ShrU
+        | W::I32Eq
+        | W::I32Ne
+        | W::I32LtS
+        | W::I32LtU
+        | W::I32GtS
+        | W::I32GtU
+        | W::I32LeS
+        | W::I32LeU
+        | W::I32GeS
+        | W::I32GeU
+        | W::I64Eq
+        | W::I64Ne
+        | W::I64LtS
+        | W::I64LtU
+        | W::I64GtS
+        | W::I64GtU
+        | W::I64LeS
+        | W::I64LeU
+        | W::I64GeS
+        | W::I64GeU => Some(2),
+        _ => None,
     }
 }
 
@@ -60814,38 +60772,6 @@ mod tests {
         assert_eq!(left(&both, None, &first), 0);
     }
 
-    /// A parameter's length is read through its `>> 32`; another value's
-    /// is not, which may not be a collection's (issue #66).
-    #[test]
-    fn a_parameters_length_is_read_through_its_shift() {
-        use crate::wasm::ir::WasmInstr as WI;
-        let wasm = empty_lift_module();
-        let reg = empty_registry();
-        let rt = None;
-        let len_of = |object: SorobanExpr| SorobanExpr::MethodCall {
-            object: Box::new(object),
-            method: "len".to_string(),
-            args: vec![],
-        };
-        let shifted = |object: SorobanExpr| {
-            let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![], 0);
-            ctx.stack
-                .push(StackVal::HostCallResult(Shared::new(len_of(object))));
-            ctx.lift_instruction(&WI::I64Const(32));
-            ctx.lift_instruction(&WI::I64ShrU);
-            ctx.stack.pop()
-        };
-        {
-            cov_mark::check!(strip_val_encode_len_result);
-            let a = SorobanExpr::Param("a".to_string());
-            assert_eq!(
-                shifted(a.clone()),
-                Some(StackVal::HostCallResult(Shared::new(len_of(a))))
-            );
-        }
-        assert_eq!(shifted(SorobanExpr::Local(3)), Some(StackVal::Unknown));
-    }
-
     /// `(a.len() ^ b.len()) < 2^32` asks whether the two lengths are
     /// equal, and their statements go with it (issue #66: `if a.len() !=
     /// b.len()` at `opt-level = 3` read `if b.len() >= 1`).
@@ -60913,13 +60839,13 @@ mod tests {
         assert!(!equality(&v) && left == 1, "{v:?}");
     }
 
-    /// A length compared with a local the enclosing loop writes, read
-    /// where it may still hold the first pass's value, is unknown, and
-    /// the length's statement goes with the test (issue #66: `i <
-    /// assets.len()` with the counter at its start read `assets.len() >
-    /// 0` on every pass).
+    /// A test of a local the enclosing loop writes, read where it may
+    /// still hold the first pass's value, against an unknown: the length
+    /// statements left before it are dropped, so that none is guessed into
+    /// the test (issue #66: the bounds check `i >= path.len()` printed as
+    /// `if path.len() <= 0 { panic!(); }` on every pass).
     #[test]
-    fn a_length_compared_with_a_loop_counter_at_its_start_is_unknown() {
+    fn the_length_statement_before_a_loop_counter_s_unknown_test_is_dropped() {
         use crate::wasm::ir::WasmInstr as WI;
         let wasm = empty_lift_module();
         let reg = empty_registry();
@@ -60930,9 +60856,10 @@ mod tests {
             args: vec![],
         };
         // Local 0 is the loop's counter, local 1 a value the loop does not
-        // write. `None` among `reads` is the length's call. Returns the
-        // value left and the statements left.
-        let run = |in_loop: bool, reads: &[Option<WI>]| {
+        // write. Each `reads` is followed by the length's call, its `>>
+        // 32` (lost), and `test`. Returns the value left and the
+        // statements left.
+        let run = |in_loop: bool, reads: &[WI], test: WI| {
             let locals = vec![StackVal::I32(0), StackVal::I32(7)];
             let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, locals, 0);
             if in_loop {
@@ -60940,101 +60867,38 @@ mod tests {
                 ctx.loop_entry_locals = Rc::new(HashMap::from([(0, StackVal::I32(0))]));
             }
             for i in reads {
-                match i {
-                    Some(i) => ctx.lift_instruction(i),
-                    None => {
-                        ctx.stmts.push(SorobanStmt::Expr(len()));
-                        ctx.stack.push(StackVal::HostCallResult(Shared::new(len())));
-                    }
-                }
+                ctx.lift_instruction(i);
             }
-            (ctx.stack.pop(), ctx.stmts.len())
+            ctx.stmts.push(SorobanStmt::Expr(len()));
+            ctx.stack.push(StackVal::HostCallResult(Shared::new(len())));
+            for i in [WI::I64Const(32), WI::I64ShrU, WI::I32WrapI64, test] {
+                ctx.lift_instruction(&i);
+            }
+            let v = ctx.stack.pop();
+            assert!(v.as_ref().is_some_and(stack_val_contains_unknown), "{v:?}");
+            ctx.stmts.len()
         };
-        let get = |l| Some(WI::LocalGet(l));
         {
-            cov_mark::check_count!(length_compared_with_a_stale_loop_local_is_unknown, 3);
-            cov_mark::check_count!(statement_of_a_len_compared_with_a_stale_local_dropped, 3);
-            let unknown = (Some(StackVal::Unknown), 0);
-            assert_eq!(run(true, &[get(0), None, Some(WI::I32LtU)]), unknown);
-            // The length on the left.
-            assert_eq!(run(true, &[None, get(0), Some(WI::I32GtU)]), unknown);
-            // A value made from the counter.
-            let next = [
-                get(0),
-                Some(WI::I32Const(1)),
-                Some(WI::I32Add),
-                None,
-                Some(WI::I32GeU),
-            ];
-            assert_eq!(run(true, &next), unknown);
+            cov_mark::check_count!(len_statements_before_a_stale_local_s_test_dropped, 4);
+            assert_eq!(run(true, &[WI::LocalGet(0)], WI::I32GeU), 0);
+            // A value made from the counter, with the counter on either
+            // side of it (PR #288 review), and not a test.
+            let next = [WI::LocalGet(0), WI::I32Const(1), WI::I32Add];
+            assert_eq!(run(true, &next, WI::I32GeU), 0);
+            let left = [WI::I32Const(9), WI::LocalGet(0), WI::I32Sub];
+            assert_eq!(run(true, &left, WI::I32LtU), 0);
+            assert_eq!(run(true, &[WI::LocalGet(0)], WI::I32Sub), 0);
         }
-        cov_mark::check_count!(length_compared_with_a_stale_loop_local_is_unknown, 0);
-        let compared = |(v, left): (Option<StackVal>, usize)| {
-            matches!(v, Some(StackVal::Compare(..))) && left == 1
-        };
+        cov_mark::check_count!(len_statements_before_a_stale_local_s_test_dropped, 0);
         // Outside a loop.
-        assert!(compared(run(false, &[get(0), None, Some(WI::I32LtU)])));
+        assert_eq!(run(false, &[WI::LocalGet(0)], WI::I32GeU), 1);
         // A local the loop does not write.
-        assert!(compared(run(true, &[get(1), None, Some(WI::I32LtU)])));
+        assert_eq!(run(true, &[WI::LocalGet(1)], WI::I32GeU), 1);
         // A constant of the test's own.
-        let zero = [Some(WI::I32Const(0)), None, Some(WI::I32LtU)];
-        assert!(compared(run(true, &zero)));
-        // The counter compared with something that is not a length.
-        let (v, _) = run(true, &[get(0), Some(WI::I32Const(5)), Some(WI::I32LtU)]);
-        assert_ne!(v, Some(StackVal::Unknown));
-    }
-
-    /// A local the enclosing loop writes that holds a parameter's length,
-    /// or a value made from one, reads as unknown where it may still hold
-    /// the first pass's (issue #66: a counter that starts at the length
-    /// and counts down read `while path.len() > 1`).
-    #[test]
-    fn a_loop_written_local_holding_a_length_reads_unknown_in_the_loop() {
-        use crate::wasm::ir::WasmInstr as WI;
-        let wasm = empty_lift_module();
-        let reg = empty_registry();
-        let rt = None;
-        let len = || {
-            StackVal::HostCallResult(Shared::new(SorobanExpr::MethodCall {
-                object: Box::new(SorobanExpr::Param("path".to_string())),
-                method: "len".to_string(),
-                args: vec![],
-            }))
-        };
-        // What a read of local 0 gives when it holds `held`, with `lens`
-        // the bindings of lengths.
-        let read = |in_loop: bool, held: StackVal, lens: &[u32]| {
-            let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![held.clone()], 0);
-            if in_loop {
-                ctx.loop_depth = 1;
-                ctx.loop_entry_locals = Rc::new(HashMap::from([(0, held)]));
-            }
-            ctx.len_bindings.borrow_mut().extend(lens);
-            ctx.lift_instruction(&WI::LocalGet(0));
-            ctx.stack.pop()
-        };
-        let less_one = StackVal::BinOp(
-            Shared::new(len()),
-            BinOper::Sub,
-            Shared::new(StackVal::I32(1)),
-        );
-        {
-            cov_mark::check_count!(stale_loop_local_made_from_a_length_is_unknown, 3);
-            assert_eq!(read(true, len(), &[]), Some(StackVal::Unknown));
-            assert_eq!(read(true, less_one, &[]), Some(StackVal::Unknown));
-            assert_eq!(
-                read(true, StackVal::LetBinding(4), &[4]),
-                Some(StackVal::Unknown)
-            );
-        }
-        cov_mark::check_count!(stale_loop_local_made_from_a_length_is_unknown, 0);
-        // Outside a loop; a binding of something else; a constant.
-        assert_eq!(read(false, len(), &[]), Some(len()));
-        assert_eq!(
-            read(true, StackVal::LetBinding(4), &[]),
-            Some(StackVal::LetBinding(4))
-        );
-        assert_eq!(read(true, StackVal::I32(0), &[]), Some(StackVal::I32(0)));
+        assert_eq!(run(true, &[WI::I32Const(0)], WI::I32GeU), 1);
+        // A value under the counter's on the stack is not made from it.
+        let under = [WI::I32Const(0), WI::LocalGet(0), WI::Drop, WI::I32Const(3)];
+        assert_eq!(run(true, &under, WI::I32GeU), 1);
     }
 
     /// Nested blocks that each trap and branch to every enclosing block are

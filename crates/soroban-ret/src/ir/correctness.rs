@@ -5590,18 +5590,10 @@ pub fn integer_flag_conditions(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
         // A collection's `len()` is a `u32`: as a branch condition the
         // WASM tests it nonzero (issue #66: blend's `new_auction` rendered
         // `if positions.len() { panic_with_error!(InvalidBid) }`, E0308).
-        // So is a number made from one (`if path.len() - 1 { loop { .. } }`
-        // for `0..path.len() - 1`).
-        fn is_len(e: &SorobanExpr) -> bool {
-            match e {
-                SorobanExpr::MethodCall { method, args, .. } => method == "len" && args.is_empty(),
-                SorobanExpr::Add(a, b) | SorobanExpr::Sub(a, b) | SorobanExpr::Mul(a, b) => {
-                    (is_len(a) && (is_len(b) || is_int_literal(b)))
-                        || (is_int_literal(a) && is_len(b))
-                }
-                _ => false,
-            }
-        }
+        let is_len = |e: &SorobanExpr| {
+            matches!(e, SorobanExpr::MethodCall { method, args, .. }
+                if method == "len" && args.is_empty())
+        };
         let is_flag =
             |e: &SorobanExpr| is_len(e) || name_of(e).is_some_and(|n| flags.get(&n) == Some(&true));
         stmts
@@ -8445,36 +8437,6 @@ pub fn type_bool_struct_fields(
 #[cfg(test)]
 mod bool_struct_field_tests {
     use super::*;
-
-    /// A number made from a length is a number too (issue #66: `if
-    /// path.len() - 1 { loop { .. } }` for `0..path.len() - 1`).
-    #[test]
-    fn a_number_made_from_a_length_is_tested_nonzero() {
-        let iff = |c| SorobanStmt::If {
-            condition: c,
-            then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
-            else_body: vec![],
-        };
-        let less_one =
-            |of: SorobanExpr| SorobanExpr::Sub(Box::new(of), Box::new(SorobanExpr::I32Literal(1)));
-        let pairs = less_one(SorobanExpr::MethodCall {
-            object: Box::new(SorobanExpr::Param("path".into())),
-            method: "len".into(),
-            args: vec![],
-        });
-        // Not arithmetic over something else.
-        let other = less_one(SorobanExpr::Param("n".into()));
-        let out = integer_flag_conditions(vec![iff(pairs.clone()), iff(other.clone())]);
-        assert!(
-            matches!(&out[0], SorobanStmt::If { condition: SorobanExpr::Ne(a, _), .. }
-                if **a == pairs),
-            "{out:?}"
-        );
-        assert!(
-            matches!(&out[1], SorobanStmt::If { condition, .. } if *condition == other),
-            "{out:?}"
-        );
-    }
 
     #[test]
     fn a_length_tested_as_a_condition_is_tested_nonzero() {

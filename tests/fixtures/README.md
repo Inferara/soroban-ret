@@ -368,9 +368,10 @@ Two more at that level, each one function over list parameters
   (`sdk30_1_two_lengths_compared_through_xor_read_as_unequal`). No hole.
 - `test_len_walk.wasm` (`tests/fixtures-src/len_walk`): a walk over the
   neighbouring pairs of a path. Its bounds checks compare the loop's
-  counter with the length, and printed with the counter at its start:
-  `if path.len() <= 0`, `if path.len() <= 1`. They are holes
-  (`sdk30_1_length_test_against_a_loop_counter_is_not_its_first_pass`).
+  counter with the length, read through a shift that is not followed. The
+  length's statement was guessed into each, with the counter at its
+  start: `if path.len() <= 0`, `if path.len() <= 1`. They are holes
+  (`sdk30_1_length_is_not_guessed_into_a_loop_counter_s_test`).
 
 Fifteen of the thirty-four carry holes, so the compile-back gate skips them
 (not `test_bounded_store`, `test_flag_store`, `test_checked_flag`,

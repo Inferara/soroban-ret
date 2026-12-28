@@ -921,16 +921,6 @@ pub(crate) fn discarded_pure_len(stmt: &SorobanStmt) -> Option<&SorobanExpr> {
     }
 }
 
-/// The expression [`fill_sole_unknown_in_consumer`] fills in `stmt`.
-fn consuming_expr(stmt: &SorobanStmt) -> Option<&SorobanExpr> {
-    match stmt {
-        SorobanStmt::If { condition, .. } => Some(condition),
-        SorobanStmt::Let { value, .. } | SorobanStmt::Assign { value, .. } => Some(value),
-        SorobanStmt::Return(Some(e)) | SorobanStmt::Expr(e) => Some(e),
-        _ => None,
-    }
-}
-
 /// The single "consuming position" of a statement — the condition of an `If`, or
 /// the value of a `Let`/`Assign`/`Return`/`Expr`. Returns the rebuilt statement
 /// with its consuming expression's sole `UnknownVal` replaced by `repl`, or
@@ -1042,32 +1032,12 @@ fn recover_discarded_len_into_consumer(stmts: Vec<SorobanStmt>) -> Vec<SorobanSt
     while k < stmts.len() {
         if k + 1 < stmts.len()
             && let Some(len_expr) = discarded_pure_len(&stmts[k])
+            && let Some(new_next) = fill_sole_unknown_in_consumer(&stmts[k + 1], len_expr)
         {
-            // The consumer reads a length already, so lengths reach it and
-            // its unknown is another value (`i + 1 >= path.len()` with the
-            // counter lost read `path.len() + 1 >= path.len()`). When it is
-            // this very length, the statement is what is left of that read.
-            let reads = consuming_expr(&stmts[k + 1]).map(|c| {
-                (
-                    expr_contains(c, len_expr),
-                    crate::ir::correctness::expr_any(c, &|e| {
-                        discarded_pure_len(&SorobanStmt::Expr(e.clone())).is_some()
-                    }),
-                )
-            });
-            if let Some((true, _)) = reads {
-                cov_mark::hit!(discarded_len_its_consumer_reads_is_dropped);
-                k += 1;
-                continue;
-            }
-            if let Some((_, true)) = reads {
-                cov_mark::hit!(discarded_len_not_guessed_into_a_consumer_that_reads_one);
-            } else if let Some(new_next) = fill_sole_unknown_in_consumer(&stmts[k + 1], len_expr) {
-                cov_mark::hit!(discarded_len_recovered);
-                result.push(new_next);
-                k += 2;
-                continue;
-            }
+            cov_mark::hit!(discarded_len_recovered);
+            result.push(new_next);
+            k += 2;
+            continue;
         }
         result.push(stmts[k].clone());
         k += 1;
@@ -12725,43 +12695,6 @@ mod tests {
             ),
             other => panic!("expected If; got {other:?}"),
         }
-    }
-
-    /// A consumer that reads a length already is not given another by
-    /// guess (issue #66: `i + 1 >= path.len()` with the counter lost read
-    /// `path.len() + 1 >= path.len()`).
-    #[test]
-    fn recover_discarded_len_leaves_a_consumer_that_reads_a_length() {
-        let len = |p: &str| SorobanExpr::MethodCall {
-            object: Box::new(SorobanExpr::Param(p.into())),
-            method: "len".into(),
-            args: vec![],
-        };
-        let iff = |condition| SorobanStmt::If {
-            condition,
-            then_body: vec![SorobanStmt::Break],
-            else_body: vec![],
-        };
-        let next = SorobanExpr::Add(
-            Box::new(SorobanExpr::UnknownVal),
-            Box::new(SorobanExpr::I32Literal(1)),
-        );
-        // This very length: the statement is what is left of that read.
-        let same = SorobanExpr::Ge(Box::new(next), Box::new(len("path")));
-        {
-            cov_mark::check!(discarded_len_its_consumer_reads_is_dropped);
-            let out = recover_discarded_len_into_consumer(vec![
-                SorobanStmt::Expr(len("path")),
-                iff(same.clone()),
-            ]);
-            assert_eq!(format!("{out:?}"), format!("{:?}", vec![iff(same)]));
-        }
-        // Another length: both stay as they are.
-        let other = SorobanExpr::Ge(Box::new(SorobanExpr::UnknownVal), Box::new(len("lot")));
-        cov_mark::check!(discarded_len_not_guessed_into_a_consumer_that_reads_one);
-        let stmts = vec![SorobanStmt::Expr(len("bid")), iff(other)];
-        let out = recover_discarded_len_into_consumer(stmts.clone());
-        assert_eq!(format!("{out:?}"), format!("{stmts:?}"));
     }
 
     #[test]

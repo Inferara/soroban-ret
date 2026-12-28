@@ -6401,14 +6401,14 @@ fn sdk30_1_two_lengths_compared_through_xor_read_as_unequal() {
 }
 
 /// `for i in 0..path.len() - 1 { path.get(i); path.get(i + 1); .. }`: the
-/// bounds checks compare the counter with the length. The loop's body is
-/// read once, with the counter at its start, so they printed as `if
+/// bounds checks compare the counter with the length, read through a shift
+/// that is not followed. The loop's body is read once, with the counter at
+/// its start, and the length's statement was guessed into each test: `if
 /// path.len() <= 0` and `if path.len() <= 1`, the first pass's tests on
-/// every pass. They are holes; the test before the loop, of the count of
-/// pairs, is read.
+/// every pass. They are holes.
 #[test]
-fn sdk30_1_length_test_against_a_loop_counter_is_not_its_first_pass() {
-    cov_mark::check!(length_compared_with_a_stale_loop_local_is_unknown);
+fn sdk30_1_length_is_not_guessed_into_a_loop_counter_s_test() {
+    cov_mark::check!(len_statements_before_a_stale_local_s_test_dropped);
     let rust = decompile(include_bytes!(
         "../../../tests/fixtures/sdk30_1/test_len_walk.wasm"
     ))
@@ -6421,7 +6421,7 @@ fn sdk30_1_length_test_against_a_loop_counter_is_not_its_first_pass() {
     assert!(
         body.starts_with(
             "{ if path.len() >= 2 { if path.len() == 0 { panic!(); } \
-             if path.len() - 1 != 0 { loop { if todo!(\"unknown value\") { panic!(); }"
+             if todo!(\"unknown value\") { loop { if todo!(\"unknown value\") { panic!(); }"
         ),
         "{rust}"
     );
@@ -6644,10 +6644,8 @@ fn sdk30_vec_first_returned_as_option_is_recovered() {
 /// out of a type-check `if`. The host's `Bool` is `1` exactly when the key
 /// is present, so the guard keeps that test rather than a hole, and it stays
 /// a refusal, not `get(ADMIN).unwrap()` (issue #80). `yeet` reads its call
-/// tuples' fields as fields (issue #73). Its loop's counter starts at the
-/// calls' length and is later given a `Val` field: it was a variable
-/// declared with the length and assigned a hole, read nowhere, and is not
-/// declared now that such a local reads as unknown in the loop (issue #66).
+/// tuples' fields as fields, and the loop length the lift wrote a `Val`
+/// field into is a hole (issue #73).
 #[test]
 fn arb_bot_init_refuses_a_second_call() {
     cov_mark::check!(trap_branch_has_test_kept);
@@ -6663,8 +6661,8 @@ fn arb_bot_init_refuses_a_second_call() {
         "init refuses a second call:\n{src}"
     );
     assert!(
-        flat.contains(".0 .2;") && !flat.contains("= calls.len();"),
-        "yeet reads tuple fields, and declares nothing with the conflated length:\n{src}"
+        flat.contains(".0 .2;") && flat.contains("len = todo!(\"unknown value\");"),
+        "yeet reads tuple fields, and holes the conflated length:\n{src}"
     );
 }
 
