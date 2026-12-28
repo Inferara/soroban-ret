@@ -19,7 +19,8 @@ contract. `gd` goes to the definition of a name in the Rust or the bytecode,
 them. `o` sums the contract up: its code hash and SDK, and for each function
 whether it requires authorization, which storage it writes, and whether it
 publishes events, calls other contracts or can replace the contract's code.
-`s` lists every storage entry with its kind and where it is read and written.
+`s` shows the storage map: every entry by kind, joined by lines to the functions
+that write it and those that read it; Enter goes to the code.
 `K` on a line of bytecode says in plain words what the line does.
 `:load` opens another contract in place of the one shown, by file, address or
 link, or from a list of those built here and opened before.

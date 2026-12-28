@@ -4,6 +4,7 @@
 use super::app::{App, Focus, OVERVIEW_WIDTH, Pane, Popup, State};
 use super::chat_ui::{self, About};
 use super::rust_doc::{RustDoc, TokenKind};
+use super::storage_map;
 use super::theme::{self, Theme};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -45,8 +46,9 @@ pub const HELP: &str = " The decompiled Rust and the contract's bytecode are sho
    o               about this contract: its code hash and SDK, what each function
                    does (authorization, storage, events, calls), and which ones
                    to look at first
-   s               list every storage entry, its kind, and where it is read and
-                   written; Enter goes there
+   s               the storage map: every entry by kind, with the code that
+                   writes it on the left and the code that reads it on the
+                   right; Enter goes to the code
    a               ask Claude Code or Codex, in a chat beside the code
    p               search published audit findings on the Security Portal
 
@@ -192,6 +194,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     };
     frame.render_widget(Line::from(format!(" {text}")), status);
     frame.render_widget(key_hints(app, keys.width), keys);
+    if let Some(map) = &mut app.storage_map {
+        storage_map::draw(frame, map, cursor_style);
+    }
     if let Some(popup) = &mut app.popup {
         draw_popup(frame, popup);
     }

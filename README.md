@@ -143,9 +143,11 @@ show: whether it requires authorization, which kind of storage it writes,
 whether it publishes events, calls other contracts or can replace the
 contract's code. Functions that change the contract's data or code without
 requiring authorization are listed apart, and so are those that only call other
-contracts. Press `s` for the contract's storage: each entry, whether it is
-instance, persistent or temporary, and every place in the Rust that reads,
-writes or deletes it. Enter goes to that place.
+contracts. Press `s` for the storage map: every entry, grouped into instance,
+persistent and temporary, with the functions that write or delete the chosen
+entry on its left and those that read it on its right, joined to it by lines.
+An entry that nothing writes, or nothing reads, says so. The arrow keys move
+between entries and functions, and Enter goes to that place in the Rust.
 
 How far to trust the two: what each function does is read from the bytecode, so
 it does not depend on how much Rust was recovered. Checked against the published

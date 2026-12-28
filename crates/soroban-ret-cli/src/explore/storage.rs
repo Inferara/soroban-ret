@@ -10,8 +10,9 @@ pub enum Access {
     Read,
 }
 
+#[cfg(test)]
 impl Access {
-    pub fn word(self) -> &'static str {
+    fn word(self) -> &'static str {
         match self {
             Access::Write => "written",
             Access::Delete => "deleted",

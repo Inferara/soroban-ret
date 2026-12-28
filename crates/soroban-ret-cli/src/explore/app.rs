@@ -9,6 +9,7 @@ use super::mention::Mention;
 use super::names::{self, Names, Symbol};
 use super::rust_doc::RustDoc;
 use super::storage::{self, Access};
+use super::storage_map::{self, Outcome};
 use super::theme::{self, Theme};
 use super::view::{Place, Spot};
 use super::wat_doc::{WatAnchor, WatDoc};
@@ -253,6 +254,8 @@ pub struct App {
     /// Shown in place of the link description until the next key.
     pub message: Option<String>,
     pub popup: Option<Popup>,
+    /// The storage map, while it is open.
+    pub storage_map: Option<storage_map::Map>,
     /// Wrap long lines of code instead of cutting them off.
     pub wrap: bool,
     pub colors: theme::Choice,
@@ -339,6 +342,7 @@ impl App {
             prompt: Prompt::default(),
             message: None,
             popup: None,
+            storage_map: None,
             wrap: true,
             colors: theme::Choice::Auto,
             detected: Theme::Terminal,
@@ -473,6 +477,7 @@ impl App {
             .rust_doc
             .function_at(self.rust.cursor)
             .map(|f| (f.name.clone(), self.rust.cursor - f.lines.start));
+        self.storage_map = None;
         match update {
             Update::Signatures(rust) => {
                 self.rust_doc = rust;
@@ -641,7 +646,10 @@ impl App {
         if key.code == KeyCode::Esc && self.waiting.take().is_some() {
             return;
         }
-        let elsewhere = self.search.typing || self.prompt.line.is_some() || self.popup.is_some();
+        let elsewhere = self.search.typing
+            || self.prompt.line.is_some()
+            || self.popup.is_some()
+            || self.storage_map.is_some();
         if self.chat.focused && !elsewhere {
             return self.chat_key(key);
         }
@@ -669,6 +677,10 @@ impl App {
         }
         if let Some(popup) = self.popup.take() {
             return self.popup_key(key.code, popup);
+        }
+        if let Some(map) = &mut self.storage_map {
+            let outcome = map.key(key.code);
+            return self.storage_map_did(outcome);
         }
         if std::mem::take(&mut self.going) {
             match key.code {
@@ -1485,8 +1497,8 @@ impl App {
         }
     }
 
-    /// List every place where the Rust reads or writes the contract's
-    /// storage, to choose from.
+    /// Show the map of the contract's storage: each entry, with the places in
+    /// the Rust that write and read it.
     fn show_storage(&mut self) {
         if self.is_loading() {
             self.message = Some("Still decompiling: storage is listed once that is done".into());
@@ -1497,29 +1509,22 @@ impl App {
             self.message = Some("The decompiled Rust does not use storage".into());
             return;
         }
-        let width = uses.iter().map(|u| u.key.chars().count()).max();
-        let width = width.unwrap_or(0).min(44);
-        let row = |u: &storage::Use| {
-            let (kind, access) = (storage::kind_name(u.kind), u.access.word());
-            let line = u.line + 1;
-            format!(
-                "{:<width$}  {kind:<10}  {access:<7}  in {}, line {line}",
-                u.key, u.function
-            )
-        };
-        let rows: Vec<String> = uses.iter().map(row).collect();
-        let place = |u: &storage::Use| names::Place {
-            line: u.line,
-            columns: 0..0,
-        };
-        let places = uses.iter().map(|u| (Focus::Rust, place(u))).collect();
-        self.findings = None;
-        self.show_popup(
-            "Storage: each entry, its kind, and where it is used",
-            String::new(),
-        );
-        if let Some(popup) = &mut self.popup {
-            (popup.places, popup.rows) = (places, rows);
+        self.storage_map = Some(storage_map::Map::new(uses));
+        (self.popup, self.findings) = (None, None);
+    }
+
+    fn storage_map_did(&mut self, outcome: Outcome) {
+        match outcome {
+            Outcome::Stay => {}
+            Outcome::Close => self.storage_map = None,
+            Outcome::Open(line) => {
+                self.storage_map = None;
+                let place = names::Place {
+                    line,
+                    columns: 0..0,
+                };
+                self.go_to_place(Focus::Rust, &place);
+            }
         }
     }
 
@@ -1661,7 +1666,7 @@ impl App {
 
         let uses = self.storage();
         if !uses.is_empty() {
-            out += "\n STORAGE (press s for every place)\n";
+            out += "\n STORAGE (press s for the map)\n";
         }
         let mut entries: Vec<(&str, Durability)> = uses.iter().map(|u| (&*u.key, u.kind)).collect();
         entries.dedup();
@@ -2198,6 +2203,15 @@ impl App {
         let at = (mouse.column, mouse.row).into();
         if self.popup.is_some() {
             return self.popup_mouse(mouse);
+        }
+        if let Some(map) = &mut self.storage_map {
+            let outcome = match mouse.kind {
+                MouseEventKind::ScrollDown => map.key(KeyCode::Down),
+                MouseEventKind::ScrollUp => map.key(KeyCode::Up),
+                MouseEventKind::Down(MouseButton::Left) => map.click(at),
+                _ => Outcome::Stay,
+            };
+            return self.storage_map_did(outcome);
         }
         if self.chat.area.contains(at) {
             match mouse.kind {
@@ -3290,12 +3304,37 @@ mod tests {
         let about = app.about();
         assert!(about.contains("STORAGE (press s"), "{about}");
         let screen = press(&mut app, &mut terminal, "s");
-        assert!(screen.contains("Storage: each entry"), "{screen}");
-        let (_, place) = app.popup.as_ref().unwrap().places[0].clone();
+        assert!(screen.contains("Storage map"), "{screen}");
+        assert!(
+            screen.contains("WRITTEN BY") && screen.contains("READ BY"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("INSTANCE") && screen.contains("▶"),
+            "{screen}"
+        );
+        let line = app.storage_map.as_ref().unwrap().entries[0].writers[0].lines[0];
+        // The keys go to the map and not to the code under it.
+        let before = app.rust.cursor;
+        press(&mut app, &mut terminal, "jk");
+        assert_eq!(app.rust.cursor, before);
         press(&mut app, &mut terminal, "\n");
-        assert!(app.popup.is_none() && app.focus == Focus::Rust);
-        assert_eq!(app.rust.cursor, place.line);
-        assert!(app.rust_doc.line(place.line).contains("storage()"));
+        assert!(app.storage_map.is_none() && app.focus == Focus::Rust);
+        assert_eq!(app.rust.cursor, line);
+        assert!(app.rust_doc.line(line).contains("storage()"));
+        // A click on a reader goes to its line, and one outside closes.
+        press(&mut app, &mut terminal, "s");
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.storage_map.is_none());
+        // It fits a small screen without going over its edges.
+        let mut small = Terminal::new(TestBackend::new(50, 12)).unwrap();
+        let screen = press(&mut app, &mut small, "sjjlh\t\x1b");
+        assert!(app.storage_map.is_none(), "{screen}");
         // A contract without storage says so.
         let (mut app, mut terminal) = explore("test_auth");
         let screen = press(&mut app, &mut terminal, ":storage\n");

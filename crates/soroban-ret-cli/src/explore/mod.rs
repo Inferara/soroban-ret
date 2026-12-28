@@ -13,6 +13,7 @@ mod mention;
 pub mod names;
 pub mod rust_doc;
 mod storage;
+mod storage_map;
 mod theme;
 mod ui;
 mod view;
