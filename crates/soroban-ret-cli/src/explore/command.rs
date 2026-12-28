@@ -33,6 +33,8 @@ pub enum Command {
     ClearSearch,
     /// Search the Security Portal's findings.
     Portal(String),
+    /// Ask for the Security Portal API key and save it, or forget it.
+    PortalKey(bool),
     /// Turn Raven on for the chat and sign in, or turn it off.
     Raven(bool),
     /// Show which tools the chat has.
@@ -158,6 +160,8 @@ pub fn parse(line: &str) -> Result<Option<Command>, String> {
         ("show", _) => Command::Show(pane(argument)?),
         ("hide", _) => Command::Hide(pane(argument)?),
         ("only", _) => Command::Only(pane(argument)?),
+        ("portal", "key" | "on") => Command::PortalKey(true),
+        ("portal", "off") => Command::PortalKey(false),
         ("portal", _) => Command::Portal(argument.into()),
         ("raven", "" | "on") => Command::Raven(true),
         ("raven", "off") => Command::Raven(false),

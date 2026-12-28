@@ -18,6 +18,17 @@ pub fn portal_key() -> Option<String> {
         .filter(|key| !key.is_empty())
 }
 
+/// Forget the saved key. `Ok(false)` when there was none.
+pub fn remove_portal_key() -> Result<bool, String> {
+    let path = key_file().ok_or("this system has no configuration folder")?;
+    if !path.exists() {
+        return Ok(false);
+    }
+    std::fs::remove_file(&path)
+        .map(|()| true)
+        .map_err(|e| format!("Could not remove {}: {e}", path.display()))
+}
+
 fn raven_file() -> Option<PathBuf> {
     Some(dirs::config_dir()?.join("soroban-ret").join("raven"))
 }

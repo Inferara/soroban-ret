@@ -75,6 +75,8 @@ pub const HELP: &str = " The decompiled Rust and the contract's bytecode are sho
    :42             go to line 42
    :colors NAME    use dark, light or the terminal's own colors ( :colors auto
                    picks dark or light to suit the background)
+   :portal key     turn the Stellar Security Portal on: asks for your API
+                   key and saves it ( :portal off removes it)
    :mcp            which tools the chat's agent has: this contract, the
                    Stellar Security Portal and Stellar Raven, and how to turn
                    each on

@@ -88,7 +88,7 @@ impl Portal {
         let detail = error.map(|e| e.message).unwrap_or_default();
         Err(match (status.as_u16(), wait) {
             (401, _) => "The Security Portal did not accept your API key: \
-                         save a new one with `soroban-ret portal-key`"
+                         save a new one with :portal key, or `soroban-ret portal-key`"
                 .into(),
             (429, Some(seconds)) => {
                 format!("The Security Portal's call limit is reached: try again in {seconds}s")

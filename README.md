@@ -239,11 +239,10 @@ settings and tools of the project you are in do not apply. `:full` asks you to
 trust that folder the first time.
 
 The portal needs an API key, which you create on the API keys tab of your
-profile there. Save it once, or set `SOROBAN_RET_PORTAL_KEY`:
-
-```bash
-soroban-ret portal-key
-```
+profile there. Type `:portal key` in the explorer to save it once: what you type
+or paste is not shown. `:portal off` removes it. Outside the explorer,
+`soroban-ret portal-key` does the same, and `SOROBAN_RET_PORTAL_KEY` is read
+too.
 
 A search sends only the words you type. With a key saved, the agent in the chat
 also gets the portal's own MCP server.

@@ -286,6 +286,8 @@ pub struct App {
     /// is out of its way.
     pub full_request: Option<(Agent, String)>,
     pub portal_request: Option<PortalRequest>,
+    /// The Security Portal's API key is to be asked for, or forgotten.
+    pub portal_key_request: Option<bool>,
     /// Raven is to be turned on, with a sign-in, or off.
     pub raven_request: Option<bool>,
     /// Another contract to show in place of this one.
@@ -363,6 +365,7 @@ impl App {
             full_request: None,
             portal_request: None,
             raven_request: None,
+            portal_key_request: None,
             load_request: None,
             waiting: None,
             checking: false,
@@ -1391,6 +1394,14 @@ impl App {
             Command::Storage => self.show_storage(),
             Command::Load(Some(named)) => self.load_request = Some(source(&named)),
             Command::Load(None) => self.show_contracts(),
+            Command::PortalKey(_) if self.chat.running.is_some() => {
+                self.message = Some("Wait for the answer, or press Esc in the chat".into());
+            }
+            Command::PortalKey(on) => self.portal_key_request = Some(on),
+            // Without words and without a key, the key is what is missing.
+            Command::Portal(query) if query.is_empty() && crate::config::portal_key().is_none() => {
+                self.portal_key_request = Some(true);
+            }
             Command::Portal(query) => self.look_up(PortalQuestion::Search(query)),
             Command::Raven(_) if self.chat.running.is_some() => {
                 self.message = Some("Wait for the answer, or press Esc in the chat".into());
@@ -1787,6 +1798,18 @@ impl App {
                 persistent storage      kept until it is removed: balances, positions\n \
                 temporary storage       gone after a while by itself: allowances, price quotes\n";
         out
+    }
+
+    /// After `:portal key` or `:portal off`: what was done, or why not.
+    pub fn portal_key_done(&mut self, on: bool, result: Result<bool, String>) {
+        self.message = Some(match (on, result) {
+            (_, Err(error)) => error,
+            (true, _) => {
+                "The Security Portal is on: press p to search it, and the chat has it too".into()
+            }
+            (false, Ok(true)) => "The Security Portal is off: the saved key was removed".into(),
+            (false, Ok(false)) => "No Security Portal key was saved".into(),
+        });
     }
 
     /// After `:raven`: what was done, or why not.
@@ -2467,8 +2490,8 @@ fn tools(portal: bool, raven: bool, servers: &[(String, String)]) -> String {
     let portal = state(
         "stellar-security-portal",
         portal,
-        "To turn it on, quit and run `soroban-ret portal-key`. It asks for an API\n \
-         key, which you create on your profile at stellarsecurityportal.com.",
+        "To turn it on, type :portal key. It asks for an API key, which you\n \
+         create on your profile at stellarsecurityportal.com.",
     );
     let raven_how = if raven {
         "Type :raven to sign in through the browser."
@@ -2483,7 +2506,8 @@ fn tools(portal: bool, raven: bool, servers: &[(String, String)]) -> String {
          of host functions. It is always on.\n\n \
          STELLAR SECURITY PORTAL\n \
          Audit findings and known vulnerabilities in Stellar contracts.\n \
-         {portal}\n\n \
+         {portal}\n \
+         :portal off turns it off.\n\n \
          STELLAR RAVEN\n \
          Stellar's own assistant: the documentation, and live data from the network.\n \
          {raven}\n \
@@ -3377,14 +3401,14 @@ mod tests {
     #[test]
     fn the_chats_tools_say_how_to_turn_each_on() {
         let off = tools(false, false, &[]);
-        assert!(off.contains("soroban-ret portal-key") && off.contains("type :raven and sign in"));
+        assert!(off.contains("type :portal key") && off.contains("type :raven and sign in"));
         let state = |state: &str| vec![(agent::RAVEN_NAME.to_string(), state.to_string())];
         let on = tools(true, true, &state("connected"));
         assert!(
             on.contains("It is on, and was connected for the last answer"),
             "{on}"
         );
-        assert!(!on.contains("portal-key"), "{on}");
+        assert!(!on.contains(":portal key"), "{on}");
         let unsigned = tools(true, true, &state("needs-auth"));
         assert!(
             unsigned.contains("not signed in.\n Type :raven to sign in"),
@@ -3397,6 +3421,12 @@ mod tests {
         // Turning Raven on leaves the screen, so it is asked for and not done here.
         press(&mut app, &mut terminal, "\x1b:raven\n");
         assert_eq!(app.raven_request.take(), Some(true));
+        press(&mut app, &mut terminal, ":portal key\n");
+        assert_eq!(app.portal_key_request.take(), Some(true));
+        press(&mut app, &mut terminal, ":portal off\n");
+        assert_eq!(app.portal_key_request.take(), Some(false));
+        app.portal_key_done(false, Ok(true));
+        assert!(app.message.as_deref().unwrap().contains("key was removed"));
         press(&mut app, &mut terminal, ":raven off\n");
         assert_eq!(app.raven_request.take(), Some(false));
         let screen = press(&mut app, &mut terminal, ":raven maybe\n");

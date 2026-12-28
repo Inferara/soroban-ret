@@ -223,10 +223,8 @@ pub fn recent_contracts() -> Vec<Source> {
 fn look_up(request: PortalRequest, updates: Sender<Update>) {
     std::thread::spawn(move || {
         let ask = || {
-            let key = portal_key().ok_or(
-                "To search the Security Portal, save your API key: quit and run \
-                 `soroban-ret portal-key`",
-            )?;
+            let key = portal_key()
+                .ok_or("To search the Security Portal, save your API key: type :portal key")?;
             let portal = Portal {
                 url: portal::URL.into(),
                 key,
@@ -286,6 +284,44 @@ fn run_agent(
         Ok(()) => format!("Back from {}", agent.name()),
         Err(error) => error,
     });
+    Ok(())
+}
+
+/// Ask for the Security Portal's API key outside of the screen, where what is
+/// typed is not shown, and save it; or forget the saved one.
+fn turn_portal(
+    terminal: &mut ratatui::DefaultTerminal,
+    app: &mut App,
+    on: bool,
+) -> Result<(), String> {
+    if !on {
+        let removed = crate::config::remove_portal_key();
+        let from_variable = std::env::var(crate::config::PORTAL_KEY_VARIABLE).is_ok();
+        app.portal_key_done(
+            on,
+            match removed {
+                Ok(_) if from_variable => Err(format!(
+                    "The key comes from the variable {}: unset it to turn the portal off",
+                    crate::config::PORTAL_KEY_VARIABLE
+                )),
+                other => other,
+            },
+        );
+        return Ok(());
+    }
+    let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
+    ratatui::restore();
+    let result = crate::config::save_portal_key();
+    enable_raw_mode().map_err(|e| e.to_string())?;
+    execute!(
+        stdout(),
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )
+    .map_err(|e| e.to_string())?;
+    terminal.clear().map_err(|e| e.to_string())?;
+    app.portal_key_done(on, result.map(|()| true));
     Ok(())
 }
 
@@ -398,6 +434,9 @@ fn event_loop(
         if let Some(request) = app.full_request.take() {
             run_agent(terminal, app, request)?;
         }
+        if let Some(on) = app.portal_key_request.take() {
+            turn_portal(terminal, app, on)?;
+        }
         if let Some(on) = app.raven_request.take() {
             turn_raven(terminal, app, on)?;
         }
@@ -445,6 +484,7 @@ fn event_loop(
                 || app.load_request.is_some()
                 || app.full_request.is_some()
                 || app.raven_request.is_some()
+                || app.portal_key_request.is_some()
                 || app.chat_request.is_some()
                 || app.portal_request.is_some()
                 || !event::poll(Duration::ZERO).map_err(|e| e.to_string())?
