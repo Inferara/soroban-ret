@@ -65,7 +65,7 @@ pub enum Command {
 }
 
 /// Names as completed, and shorter ones that vim users will try.
-const NAMES: [(&str, &[&str]); 30] = [
+const NAMES: [(&str, &[&str]); 31] = [
     ("about", &["overview", "info"]),
     ("ask", &[]),
     ("back", &[]),
@@ -75,6 +75,7 @@ const NAMES: [(&str, &[&str]); 30] = [
     ("copy", &[]),
     ("def", &["definition"]),
     ("doc", &["K"]),
+    ("findings", &[]),
     ("fn", &["f"]),
     ("full", &[]),
     ("help", &["h"]),
@@ -160,6 +161,8 @@ pub fn parse(line: &str) -> Result<Option<Command>, String> {
         ("show", _) => Command::Show(pane(argument)?),
         ("hide", _) => Command::Hide(pane(argument)?),
         ("only", _) => Command::Only(pane(argument)?),
+        // Whatever the words are, they are searched for.
+        ("findings", _) => Command::Portal(argument.into()),
         ("portal", "key" | "on") => Command::PortalKey(true),
         ("portal", "off") => Command::PortalKey(false),
         ("portal", _) => Command::Portal(argument.into()),

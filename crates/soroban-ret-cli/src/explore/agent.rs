@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 /// The name that the portal tells its users to add it under, so that a user who
 /// has does not get it twice.
-const PORTAL_NAME: &str = "stellar-security-portal";
+pub const PORTAL_NAME: &str = "stellar-security-portal";
 const PORTAL_MCP: &str = "https://stellarsecurityportal.com/api/mcp";
 /// Stellar's assistant, under the name that its documentation uses. It signs in
 /// through the browser, and the agent keeps that sign-in by name and address.

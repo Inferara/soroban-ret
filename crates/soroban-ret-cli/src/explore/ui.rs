@@ -192,7 +192,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     };
     chat_ui::draw(frame, &mut app.chat, area, &about);
 
-    let text = if app.search.typing {
+    let text = if let Some(secret) = &app.secret {
+        let typed = "•".repeat(secret.chars().count().min(40));
+        format!("Security Portal API key (not shown): {typed}█")
+    } else if app.search.typing {
         format!("/{}█", app.search.query)
     } else if let Some(line) = &app.prompt.line {
         format!(":{line}█")
@@ -215,11 +218,15 @@ fn key_hints(app: &App, width: u16) -> Line<'static> {
     let mut hints: Vec<(&str, &str)> = Vec::new();
     let mut last: Vec<(&str, &str)> = Vec::new();
     let mut note = String::new();
-    if app.search.typing {
+    if app.secret.is_some() {
+        hints.extend([("Enter", "save"), ("Esc", "cancel")]);
+        note = "Paste the key from the API keys tab of your profile at stellarsecurityportal.com"
+            .into();
+    } else if app.search.typing {
         hints.extend([("Enter", "find"), ("Esc", "cancel")]);
     } else if let Some(line) = &app.prompt.line {
         hints.extend([("Tab", "complete"), ("Enter", "run"), ("Esc", "cancel")]);
-        note = if line.starts_with("portal ") {
+        note = if line.starts_with("findings ") {
             "Words to look for in audit findings".into()
         } else {
             app.candidates(line).join("  ")

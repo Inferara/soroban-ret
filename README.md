@@ -239,8 +239,8 @@ settings and tools of the project you are in do not apply. `:full` asks you to
 trust that folder the first time.
 
 The portal needs an API key, which you create on the API keys tab of your
-profile there. Type `:portal key` in the explorer to save it once: what you type
-or paste is not shown. `:portal off` removes it. Outside the explorer,
+profile there. Type `:portal key` in the explorer to save it once: it is asked for on the
+status line, where what you type or paste is not shown, and Esc cancels. `:portal off` removes it. Outside the explorer,
 `soroban-ret portal-key` does the same, and `SOROBAN_RET_PORTAL_KEY` is read
 too.
 

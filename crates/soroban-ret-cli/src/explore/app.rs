@@ -286,8 +286,10 @@ pub struct App {
     /// is out of its way.
     pub full_request: Option<(Agent, String)>,
     pub portal_request: Option<PortalRequest>,
-    /// The Security Portal's API key is to be asked for, or forgotten.
-    pub portal_key_request: Option<bool>,
+    /// The Security Portal's API key is to be saved, or forgotten.
+    pub portal_key_request: Option<Option<String>>,
+    /// The API key as typed so far, while it is asked for. It is not shown.
+    pub secret: Option<String>,
     /// Raven is to be turned on, with a sign-in, or off.
     pub raven_request: Option<bool>,
     /// Another contract to show in place of this one.
@@ -366,6 +368,7 @@ impl App {
             portal_request: None,
             raven_request: None,
             portal_key_request: None,
+            secret: None,
             load_request: None,
             waiting: None,
             checking: false,
@@ -646,6 +649,9 @@ impl App {
 
     pub fn key(&mut self, key: KeyEvent) {
         self.message = None;
+        if let Some(secret) = self.secret.take() {
+            return self.secret_key(key, secret);
+        }
         if key.code == KeyCode::F(1) && self.popup.is_none() {
             return self.show_help();
         }
@@ -716,7 +722,7 @@ impl App {
             KeyCode::Char('s') => self.show_storage(),
             KeyCode::Char('K') => self.explain(None),
             // Not sent at once: a stray key must not start a conversation.
-            KeyCode::Char('p') => self.open_prompt("portal "),
+            KeyCode::Char('p') => self.open_prompt("findings "),
             KeyCode::Char('a') => self.open_chat(),
             KeyCode::Tab if self.chat.shown && self.is_last_pane() => self.open_chat(),
             KeyCode::Tab => self.cycle_focus(1),
@@ -934,7 +940,9 @@ impl App {
     pub fn paste(&mut self, text: &str) {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         let line = text.lines().next().unwrap_or_default();
-        if self.search.typing {
+        if let Some(secret) = &mut self.secret {
+            *secret += line;
+        } else if self.search.typing {
             self.search.query += line;
         } else if let Some(typed) = &mut self.prompt.line {
             *typed += line;
@@ -1394,13 +1402,11 @@ impl App {
             Command::Storage => self.show_storage(),
             Command::Load(Some(named)) => self.load_request = Some(source(&named)),
             Command::Load(None) => self.show_contracts(),
-            Command::PortalKey(_) if self.chat.running.is_some() => {
-                self.message = Some("Wait for the answer, or press Esc in the chat".into());
-            }
-            Command::PortalKey(on) => self.portal_key_request = Some(on),
+            Command::PortalKey(false) => self.portal_key_request = Some(None),
+            Command::PortalKey(true) => self.ask_for_key(),
             // Without words and without a key, the key is what is missing.
             Command::Portal(query) if query.is_empty() && crate::config::portal_key().is_none() => {
-                self.portal_key_request = Some(true);
+                self.ask_for_key();
             }
             Command::Portal(query) => self.look_up(PortalQuestion::Search(query)),
             Command::Raven(_) if self.chat.running.is_some() => {
@@ -1800,8 +1806,43 @@ impl App {
         out
     }
 
+    /// Ask for the Security Portal's API key on the status line.
+    fn ask_for_key(&mut self) {
+        if crate::config::portal_key_is_set() {
+            // A saved key would never be used.
+            self.message = Some(format!(
+                "The key comes from the variable {}: change or unset it",
+                crate::config::PORTAL_KEY_VARIABLE
+            ));
+        } else {
+            self.secret = Some(String::new());
+        }
+    }
+
+    fn secret_key(&mut self, key: KeyEvent, mut secret: String) {
+        match key.code {
+            KeyCode::Esc => {}
+            KeyCode::Char('c') if is_control(&key) => {}
+            KeyCode::Enter if secret.trim().is_empty() => {}
+            KeyCode::Enter => self.portal_key_request = Some(Some(secret)),
+            KeyCode::Backspace => {
+                secret.pop();
+                self.secret = Some(secret);
+            }
+            KeyCode::Char(c) if !is_control(&key) => {
+                secret.push(c);
+                self.secret = Some(secret);
+            }
+            _ => self.secret = Some(secret),
+        }
+    }
+
     /// After `:portal key` or `:portal off`: what was done, or why not.
     pub fn portal_key_done(&mut self, on: bool, result: Result<bool, String>) {
+        // What the last answer had no longer holds for the portal.
+        self.chat
+            .servers
+            .retain(|(name, _)| name != agent::PORTAL_NAME);
         self.message = Some(match (on, result) {
             (_, Err(error)) => error,
             (true, _) => {
@@ -2490,7 +2531,7 @@ fn tools(portal: bool, raven: bool, servers: &[(String, String)]) -> String {
         }
     };
     let portal = state(
-        "stellar-security-portal",
+        agent::PORTAL_NAME,
         portal,
         "To turn it on, type :portal key. It asks for an API key, which you\n \
          create on your profile at stellarsecurityportal.com.",
@@ -3426,12 +3467,35 @@ mod tests {
         // Turning Raven on leaves the screen, so it is asked for and not done here.
         press(&mut app, &mut terminal, "\x1b:raven\n");
         assert_eq!(app.raven_request.take(), Some(true));
-        press(&mut app, &mut terminal, ":portal key\n");
-        assert_eq!(app.portal_key_request.take(), Some(true));
+        // The key is typed on the status line, where it is not shown.
+        let screen = press(&mut app, &mut terminal, ":portal key\nq:w");
+        assert!(screen.contains("API key (not shown): •••█"), "{screen}");
+        assert!(!app.quit && app.secret.as_deref() == Some("q:w"));
+        app.paste("-pasted\nmore");
+        press(&mut app, &mut terminal, "\n");
+        assert_eq!(
+            app.portal_key_request.take(),
+            Some(Some("q:w-pasted".into()))
+        );
+        // Esc and Ctrl+C give it up without ending the explorer.
+        press(&mut app, &mut terminal, ":portal key\nabc\x1b");
+        assert!(app.secret.is_none() && app.portal_key_request.is_none());
+        press(&mut app, &mut terminal, ":portal key\nabc");
+        app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.secret.is_none() && !app.quit && app.portal_key_request.is_none());
         press(&mut app, &mut terminal, ":portal off\n");
-        assert_eq!(app.portal_key_request.take(), Some(false));
+        assert_eq!(app.portal_key_request.take(), Some(None));
+        // Turning it off drops what the last answer said of it, and of it only.
+        let connected = |name: &str| (name.to_string(), "connected".to_string());
+        app.chat.servers = vec![connected(agent::PORTAL_NAME), connected(agent::RAVEN_NAME)];
         app.portal_key_done(false, Ok(true));
         assert!(app.message.as_deref().unwrap().contains("key was removed"));
+        assert_eq!(app.chat.servers, [connected(agent::RAVEN_NAME)]);
+        // `p` searches for any words, also those that are commands after `:portal`.
+        press(&mut app, &mut terminal, "poff\n");
+        assert!(app.portal_key_request.is_none());
+        let request = app.portal_request.take().unwrap();
+        assert!(matches!(&request.question, PortalQuestion::Search(q) if q == "off"));
         press(&mut app, &mut terminal, ":raven off\n");
         assert_eq!(app.raven_request.take(), Some(false));
         let screen = press(&mut app, &mut terminal, ":raven maybe\n");

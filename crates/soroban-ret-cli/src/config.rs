@@ -50,9 +50,14 @@ pub fn set_raven(on: bool) -> Result<(), String> {
     done.map_err(|e| format!("Could not save {}: {e}", path.display()))
 }
 
+/// Whether the key comes from the environment, which a saved one never
+/// overrides.
+pub fn portal_key_is_set() -> bool {
+    std::env::var(PORTAL_KEY_VARIABLE).is_ok()
+}
+
 /// Ask for the key and keep it where only this user can read it.
 pub fn save_portal_key() -> Result<(), String> {
-    let path = key_file().ok_or("this system has no configuration folder")?;
     let key = if std::io::stdin().is_terminal() {
         eprintln!(
             "Create a key on the API keys tab of your profile at {}",
@@ -63,13 +68,20 @@ pub fn save_portal_key() -> Result<(), String> {
     } else {
         std::io::read_to_string(std::io::stdin()).map_err(|e| e.to_string())?
     };
-    let key = key.trim();
-    if key.is_empty() || key.contains(|c: char| c.is_whitespace() || c.is_control()) {
-        return Err("that is not an API key: nothing was saved".into());
-    }
-    write_private(&path, key).map_err(|e| format!("Could not save {}: {e}", path.display()))?;
+    let path = store_portal_key(&key)?;
     eprintln!("Saved to {}", path.display());
     Ok(())
+}
+
+/// Keep `key` where only this user can read it.
+pub fn store_portal_key(key: &str) -> Result<PathBuf, String> {
+    let path = key_file().ok_or("this system has no configuration folder")?;
+    let key = key.trim();
+    if key.is_empty() || key.contains(|c: char| c.is_whitespace() || c.is_control()) {
+        return Err("That is not an API key: nothing was saved".into());
+    }
+    write_private(&path, key).map_err(|e| format!("Could not save {}: {e}", path.display()))?;
+    Ok(path)
 }
 
 fn write_private(path: &PathBuf, text: &str) -> std::io::Result<()> {

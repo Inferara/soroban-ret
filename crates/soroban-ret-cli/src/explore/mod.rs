@@ -287,42 +287,17 @@ fn run_agent(
     Ok(())
 }
 
-/// Ask for the Security Portal's API key outside of the screen, where what is
-/// typed is not shown, and save it; or forget the saved one.
-fn turn_portal(
-    terminal: &mut ratatui::DefaultTerminal,
-    app: &mut App,
-    on: bool,
-) -> Result<(), String> {
-    if !on {
-        let removed = crate::config::remove_portal_key();
-        let from_variable = std::env::var(crate::config::PORTAL_KEY_VARIABLE).is_ok();
-        app.portal_key_done(
-            on,
-            match removed {
-                Ok(_) if from_variable => Err(format!(
-                    "The key comes from the variable {}: unset it to turn the portal off",
-                    crate::config::PORTAL_KEY_VARIABLE
-                )),
-                other => other,
-            },
-        );
-        return Ok(());
-    }
-    let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
-    ratatui::restore();
-    let result = crate::config::save_portal_key();
-    enable_raw_mode().map_err(|e| e.to_string())?;
-    execute!(
-        stdout(),
-        EnterAlternateScreen,
-        EnableMouseCapture,
-        EnableBracketedPaste
-    )
-    .map_err(|e| e.to_string())?;
-    terminal.clear().map_err(|e| e.to_string())?;
-    app.portal_key_done(on, result.map(|()| true));
-    Ok(())
+/// Save the Security Portal's API key that was typed, or forget the saved one.
+fn turn_portal(app: &mut App, key: Option<String>) {
+    let result = match &key {
+        Some(key) => crate::config::store_portal_key(key).map(|_| true),
+        None if crate::config::portal_key_is_set() => Err(format!(
+            "The key comes from the variable {}: unset it to turn the portal off",
+            crate::config::PORTAL_KEY_VARIABLE
+        )),
+        None => crate::config::remove_portal_key(),
+    };
+    app.portal_key_done(key.is_some(), result);
 }
 
 /// Keep the choice, and to turn Raven on, give the terminal to the agent for
@@ -434,8 +409,8 @@ fn event_loop(
         if let Some(request) = app.full_request.take() {
             run_agent(terminal, app, request)?;
         }
-        if let Some(on) = app.portal_key_request.take() {
-            turn_portal(terminal, app, on)?;
+        if let Some(key) = app.portal_key_request.take() {
+            turn_portal(app, key);
         }
         if let Some(on) = app.raven_request.take() {
             turn_raven(terminal, app, on)?;
