@@ -18,6 +18,27 @@ pub fn portal_key() -> Option<String> {
         .filter(|key| !key.is_empty())
 }
 
+fn raven_file() -> Option<PathBuf> {
+    Some(dirs::config_dir()?.join("soroban-ret").join("raven"))
+}
+
+/// Whether the user turned Raven on for the chat.
+pub fn raven_on() -> bool {
+    raven_file().is_some_and(|file| file.exists())
+}
+
+pub fn set_raven(on: bool) -> Result<(), String> {
+    let path = raven_file().ok_or("this system has no configuration folder")?;
+    let done = if on {
+        write_private(&path, "on\n")
+    } else if path.exists() {
+        std::fs::remove_file(&path)
+    } else {
+        Ok(())
+    };
+    done.map_err(|e| format!("Could not save {}: {e}", path.display()))
+}
+
 /// Ask for the key and keep it where only this user can read it.
 pub fn save_portal_key() -> Result<(), String> {
     let path = key_file().ok_or("this system has no configuration folder")?;

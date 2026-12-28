@@ -1,7 +1,7 @@
 //! The conversation with an agent beside the code: what was said, and the
 //! question being typed.
 
-use super::agent::{self, Account, Agent, Event, Model, Running};
+use super::agent::{self, Account, Agent, Event, Model, RAVEN_NAME, Running};
 use super::app::is_control;
 use super::chat_ui::Transcript;
 use super::mention::Mention;
@@ -152,6 +152,8 @@ pub struct Chat {
     /// That has been asked for, also if there was no answer.
     pub account_asked: bool,
     pub account_pending: bool,
+    /// The tool servers of the last answer, each with its state.
+    pub servers: Vec<(String, String)>,
     /// Whether the current answer is known to use an API key, or not to.
     key: Option<bool>,
     /// Sent once the answer is there.
@@ -322,6 +324,19 @@ impl Chat {
                         StepState::Failed
                     };
                 }
+            }
+            Event::Servers(servers) => {
+                // Said once, and again only after it had worked meanwhile.
+                let off = |servers: &[(String, String)]| {
+                    (servers.iter()).any(|(name, state)| name == RAVEN_NAME && state != "connected")
+                };
+                if off(&servers) && !off(&self.servers) {
+                    entries.push(Entry::Note(
+                        "Raven is on but not connected: type :raven to sign in, or :raven off"
+                            .into(),
+                    ));
+                }
+                self.servers = servers;
             }
             Event::Refused(tool) => entries.push(Entry::Note(format!(
                 "Not allowed to use {tool} from here (:full opens the whole agent)"
@@ -692,6 +707,28 @@ mod tests {
         input.cursor = 4;
         assert!(input.step_line(true) && input.cursor == 5);
         assert!(input.step_line(true) && input.cursor == 6);
+    }
+
+    #[test]
+    fn raven_that_is_not_connected_is_said_once() {
+        let mut chat = Chat::default();
+        let state = |state: &str| Event::Servers(vec![(RAVEN_NAME.into(), state.into())]);
+        let notes = |chat: &Chat| {
+            let note = |e: &&Entry| matches!(e, Entry::Note(n) if n.contains(":raven"));
+            chat.said.entries.iter().filter(note).count()
+        };
+        for (states, expected) in [
+            (["needs-auth", "needs-auth"], 1),
+            (["connected", "connected"], 1),
+            (["failed", "failed"], 2),
+        ] {
+            for state_now in states {
+                let (turn, _) = chat.begin("Why?".into());
+                chat.update(turn, state(state_now));
+                chat.update(turn, Event::Done);
+            }
+            assert_eq!(notes(&chat), expected);
+        }
     }
 
     #[test]

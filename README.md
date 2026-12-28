@@ -248,13 +248,16 @@ soroban-ret portal-key
 A search sends only the words you type. With a key saved, the agent in the chat
 also gets the portal's own MCP server.
 
-[Raven](https://raven.stellar.org), Stellar's assistant, signs in through the
-browser, so add it to your agent once and the chat has it too:
+[Raven](https://raven.stellar.org), Stellar's assistant, answers from Stellar's
+documentation and live network data. Type `:raven` in the explorer to turn it on
+for the chat: the explorer hands the terminal to your agent for the sign-in in
+the browser, which is needed once. In Claude Code, choose `stellar-raven` in the
+list that opens, then Authenticate, and leave with `/exit`; Codex opens the
+browser by itself. `:raven off` turns it off again. If you already added Raven
+to Claude Code for all your projects, or to Codex, the chat has it without this.
 
-```bash
-claude mcp add --scope user --transport http raven https://raven.stellar.org/mcp
-codex mcp add raven --url https://raven.stellar.org/mcp
-```
+`:mcp` shows the tools the chat has (this contract, the portal, Raven), whether
+each is on, whether it was connected for the last answer, and how to turn it on.
 
 #### From Rex
 

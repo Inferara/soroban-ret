@@ -33,6 +33,10 @@ pub enum Command {
     ClearSearch,
     /// Search the Security Portal's findings.
     Portal(String),
+    /// Turn Raven on for the chat and sign in, or turn it off.
+    Raven(bool),
+    /// Show which tools the chat has.
+    Tools,
     /// Explain a host function; `None` for the one on the current line.
     Doc(Option<String>),
     /// Ask an agent about the current function; `None` for any installed one.
@@ -59,7 +63,7 @@ pub enum Command {
 }
 
 /// Names as completed, and shorter ones that vim users will try.
-const NAMES: [(&str, &[&str]); 28] = [
+const NAMES: [(&str, &[&str]); 30] = [
     ("about", &["overview", "info"]),
     ("ask", &[]),
     ("back", &[]),
@@ -75,12 +79,14 @@ const NAMES: [(&str, &[&str]); 28] = [
     ("hide", &[]),
     ("hole", &[]),
     ("load", &["open", "e", "edit"]),
+    ("mcp", &["tools"]),
     ("new", &[]),
     ("nohlsearch", &["noh"]),
     ("nowrap", &[]),
     ("only", &["on"]),
     ("portal", &[]),
     ("quit", &["q", "q!", "qa", "qa!"]),
+    ("raven", &[]),
     ("refs", &["ref", "references"]),
     ("set", &["se"]),
     ("show", &[]),
@@ -153,6 +159,12 @@ pub fn parse(line: &str) -> Result<Option<Command>, String> {
         ("hide", _) => Command::Hide(pane(argument)?),
         ("only", _) => Command::Only(pane(argument)?),
         ("portal", _) => Command::Portal(argument.into()),
+        ("raven", "" | "on") => Command::Raven(true),
+        ("raven", "off") => Command::Raven(false),
+        ("raven", _) => {
+            return Err("Type :raven to turn Raven on and sign in, or :raven off".into());
+        }
+        ("mcp", _) => Command::Tools,
         ("def", _) => Command::Definition((!argument.is_empty()).then(|| argument.into())),
         ("refs", _) => Command::References((!argument.is_empty()).then(|| argument.into())),
         ("back", _) => Command::Back,

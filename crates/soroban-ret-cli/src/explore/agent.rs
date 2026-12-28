@@ -3,7 +3,7 @@
 //! time runs in the background for the chat pane; the agent's full interface
 //! can take over the terminal to go on with the same conversation.
 
-use crate::config::{PORTAL_KEY_VARIABLE, portal_key};
+use crate::config::{PORTAL_KEY_VARIABLE, portal_key, raven_on};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
@@ -16,6 +16,10 @@ use std::time::{Duration, Instant};
 /// has does not get it twice.
 const PORTAL_NAME: &str = "stellar-security-portal";
 const PORTAL_MCP: &str = "https://stellarsecurityportal.com/api/mcp";
+/// Stellar's assistant, under the name that its documentation uses. It signs in
+/// through the browser, and the agent keeps that sign-in by name and address.
+pub const RAVEN_NAME: &str = "stellar-raven";
+const RAVEN_MCP: &str = "https://raven.stellar.org/mcp";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Agent {
@@ -118,6 +122,8 @@ pub enum Event {
     },
     /// A tool that it wanted but was not allowed.
     Refused(String),
+    /// The tool servers it has, each with its state, such as `connected`.
+    Servers(Vec<(String, String)>),
     Failed(String),
     /// Nothing follows.
     Done,
@@ -213,7 +219,7 @@ impl Agent {
     /// Arguments that connect the servers for this run only: nothing is written
     /// to the user's settings. The key goes by the name of its variable, since
     /// other users can see a program's arguments.
-    fn servers(self, server: &str, known: Option<&Path>, portal: bool) -> Vec<String> {
+    fn servers(self, server: &str, known: Option<&Path>, portal: bool, raven: bool) -> Vec<String> {
         let mut serve = vec!["mcp".to_string()];
         if let Some(file) = known {
             serve.extend(["--known".into(), file.to_string_lossy().into_owned()]);
@@ -233,11 +239,17 @@ impl Agent {
                         },
                     });
                 }
+                if raven {
+                    servers[RAVEN_NAME] = serde_json::json!({ "type": "http", "url": RAVEN_MCP });
+                }
                 let config = serde_json::json!({ "mcpServers": servers });
                 vec![
                     // These only look things up, so asking about each call
-                    // adds nothing. The user may have added Raven.
-                    format!("--allowedTools=mcp__soroban-ret,mcp__{PORTAL_NAME},mcp__raven"),
+                    // adds nothing. The user may have added Raven under a
+                    // shorter name.
+                    format!(
+                        "--allowedTools=mcp__soroban-ret,mcp__{PORTAL_NAME},mcp__{RAVEN_NAME},mcp__raven"
+                    ),
                     format!("--mcp-config={config}"),
                 ]
             }
@@ -255,6 +267,13 @@ impl Agent {
                     settings.extend([
                         format!("{table}.url=\"{PORTAL_MCP}\""),
                         format!("{table}.bearer_token_env_var=\"{PORTAL_KEY_VARIABLE}\""),
+                        format!("{table}.default_tools_approval_mode=\"approve\""),
+                    ]);
+                }
+                if raven {
+                    let table = format!("mcp_servers.{RAVEN_NAME}");
+                    settings.extend([
+                        format!("{table}.url=\"{RAVEN_MCP}\""),
                         format!("{table}.default_tools_approval_mode=\"approve\""),
                     ]);
                 }
@@ -340,7 +359,7 @@ impl Agent {
             .map_err(|e| format!("Could not make {}: {e}", setup.folder.display()))?;
         for name in self.programs() {
             let mut command = Command::new(name);
-            let servers = self.servers(&server, setup.known.as_deref(), key.is_some());
+            let servers = self.servers(&server, setup.known.as_deref(), key.is_some(), raven_on());
             match self {
                 Agent::Claude => command.args(arguments).args(servers),
                 // Settings go before the subcommand and its arguments.
@@ -400,6 +419,10 @@ impl Agent {
                     }
                     if let Some(source) = line["apiKeySource"].as_str() {
                         events.push(Event::Key(source != "none"));
+                    }
+                    if let Some(servers) = line["mcp_servers"].as_array() {
+                        let state = |s: &Value| (text(&s["name"]), text(&s["status"]));
+                        events.push(Event::Servers(servers.iter().map(state).collect()));
                     }
                     events
                 }
@@ -757,17 +780,43 @@ fn run_turn(turn: &Turn, running: &Running, report: &impl Fn(Event)) -> Result<(
 /// Give this terminal to the agent's own interface, to go on with a
 /// conversation until the user leaves it.
 pub fn open(agent: Agent, session: &str, setup: &Setup) -> Result<(), String> {
-    // Ctrl+C in the agent reaches every program in this terminal. With a
-    // handler in place it does not end the explorer; the agent gets its own.
-    #[cfg(unix)]
-    let handler = signal_hook::flag::register(signal_hook::consts::SIGINT, Default::default());
     let arguments = match agent {
         Agent::Claude => vec![format!("--resume={session}")],
         Agent::Codex => vec!["resume".into(), session.into()],
     };
-    let result = match agent.start(&arguments, setup, |_| {}) {
-        Ok(Some(mut child)) => child.wait().map(|_| ()).map_err(|e| e.to_string()),
-        Ok(None) => Err(not_installed(Some(agent))),
+    match interactive(agent, &arguments, setup) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(not_installed(Some(agent))),
+        Err(error) => Err(error),
+    }
+}
+
+/// Give this terminal to an agent to sign in to Raven through the browser:
+/// the first of `agent`'s choices that is installed. Raven must be on.
+pub fn sign_in_raven(agent: Option<Agent>, setup: &Setup) -> Result<Agent, String> {
+    for agent in wanted(agent) {
+        let arguments: Vec<String> = match agent {
+            // Its list of servers, where one signs in.
+            Agent::Claude => vec!["/mcp".into()],
+            Agent::Codex => vec!["mcp".into(), "login".into(), RAVEN_NAME.into()],
+        };
+        if interactive(agent, &arguments, setup)? {
+            return Ok(agent);
+        }
+    }
+    Err(not_installed(agent))
+}
+
+/// Run an agent in this terminal until it ends. `Ok(false)` when it is not
+/// installed.
+fn interactive(agent: Agent, arguments: &[String], setup: &Setup) -> Result<bool, String> {
+    // Ctrl+C in the agent reaches every program in this terminal. With a
+    // handler in place it does not end the explorer; the agent gets its own.
+    #[cfg(unix)]
+    let handler = signal_hook::flag::register(signal_hook::consts::SIGINT, Default::default());
+    let result = match agent.start(arguments, setup, |_| {}) {
+        Ok(Some(mut child)) => child.wait().map(|_| true).map_err(|e| e.to_string()),
+        Ok(None) => Ok(false),
         Err(error) => Err(error),
     };
     #[cfg(unix)]
@@ -823,10 +872,21 @@ mod tests {
     #[test]
     fn the_portal_key_is_never_an_argument() {
         for agent in Agent::ALL {
-            let with = agent.servers("/bin/soroban ret", None, true).join("\n");
+            let with = agent
+                .servers("/bin/soroban ret", None, true, false)
+                .join("\n");
             assert!(with.contains(PORTAL_MCP) && with.contains(PORTAL_KEY_VARIABLE));
-            let without = agent.servers("/bin/soroban ret", None, false).join("\n");
-            assert!(!without.contains(PORTAL_MCP));
+            let without = agent
+                .servers("/bin/soroban ret", None, false, false)
+                .join("\n");
+            assert!(!without.contains(PORTAL_MCP) && !without.contains(RAVEN_MCP));
+            // Raven is there only once it is turned on, under the name that
+            // Stellar's own setup gives it.
+            let raven = agent
+                .servers("/bin/soroban ret", None, false, true)
+                .join("\n");
+            assert!(raven.contains(RAVEN_MCP) && !raven.contains(PORTAL_MCP));
+            assert!(raven.contains("stellar-raven"), "{raven}");
             assert!(without.contains("\"/bin/soroban ret\""));
         }
     }
@@ -944,7 +1004,7 @@ mod tests {
             Agent::Claude,
             &[
                 "not JSON",
-                r#"{"type":"system","subtype":"init","session_id":"s1","model":"m-1","apiKeySource":"none"}"#,
+                r#"{"type":"system","subtype":"init","session_id":"s1","model":"m-1","apiKeySource":"none","mcp_servers":[{"name":"stellar-raven","status":"needs-auth"}]}"#,
                 r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"thinking"}}}"#,
                 r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","id":"t0","name":"ToolSearch","input":{}}}}"#,
                 r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","id":"t1","name":"mcp__soroban-ret__read_rust","input":{}}},"parent_tool_use_id":null}"#,
@@ -964,6 +1024,7 @@ mod tests {
                 effort: None,
             }),
             Event::Key(false),
+            Event::Servers(vec![("stellar-raven".into(), "needs-auth".into())]),
             Event::Thinking,
             begun("t1", "Read the Rust"),
             begun("t1", "Read the Rust of `pay`"),

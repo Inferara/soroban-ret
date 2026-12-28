@@ -22,6 +22,9 @@ publishes events, calls other contracts or can replace the contract's code.
 `s` shows the storage map: every entry by kind, joined by lines to the functions
 that write it and those that read it; Enter goes to the code.
 `K` on a line of bytecode says in plain words what the line does.
+`:raven` turns Stellar Raven's MCP server on for the chat and signs in through
+the browser; `:mcp` shows the chat's tools (this contract, the Security Portal,
+Raven), whether each is on and connected, and how to turn it on.
 `:load` opens another contract in place of the one shown, by file, address or
 link, or from a list of those built here and opened before.
 Storage entries are named as a reader knows them (`Admin`, `Balance(..)`,

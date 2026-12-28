@@ -289,6 +289,43 @@ fn run_agent(
     Ok(())
 }
 
+/// Keep the choice, and to turn Raven on, give the terminal to the agent for
+/// the sign-in in the browser.
+fn turn_raven(
+    terminal: &mut ratatui::DefaultTerminal,
+    app: &mut App,
+    on: bool,
+) -> Result<(), String> {
+    let agent = app.chat.said.agent;
+    if let Err(error) = crate::config::set_raven(on) {
+        app.raven_done(on, Err(error));
+        return Ok(());
+    }
+    if !on {
+        app.raven_done(on, Ok(agent.unwrap_or(Agent::Claude)));
+        return Ok(());
+    }
+    let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
+    ratatui::restore();
+    println!(
+        "Signing in to Stellar Raven. In Claude Code, choose {} in the list, then Authenticate; \
+         afterwards leave with /exit. Codex opens the browser by itself.\n",
+        agent::RAVEN_NAME
+    );
+    let result = agent::sign_in_raven(agent, &app.agent_setup);
+    enable_raw_mode().map_err(|e| e.to_string())?;
+    execute!(
+        stdout(),
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )
+    .map_err(|e| e.to_string())?;
+    terminal.clear().map_err(|e| e.to_string())?;
+    app.raven_done(on, result);
+    Ok(())
+}
+
 /// Decompile in the background: a large contract can take a while, and its
 /// bytecode and signatures can be read meanwhile.
 pub fn decompile(
@@ -361,6 +398,9 @@ fn event_loop(
         if let Some(request) = app.full_request.take() {
             run_agent(terminal, app, request)?;
         }
+        if let Some(on) = app.raven_request.take() {
+            turn_raven(terminal, app, on)?;
+        }
         if let Some(request) = app.portal_request.take() {
             look_up(request, lookups.clone());
         }
@@ -404,6 +444,7 @@ fn event_loop(
             if app.quit
                 || app.load_request.is_some()
                 || app.full_request.is_some()
+                || app.raven_request.is_some()
                 || app.chat_request.is_some()
                 || app.portal_request.is_some()
                 || !event::poll(Duration::ZERO).map_err(|e| e.to_string())?

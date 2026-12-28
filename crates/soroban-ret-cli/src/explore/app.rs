@@ -286,6 +286,8 @@ pub struct App {
     /// is out of its way.
     pub full_request: Option<(Agent, String)>,
     pub portal_request: Option<PortalRequest>,
+    /// Raven is to be turned on, with a sign-in, or off.
+    pub raven_request: Option<bool>,
     /// Another contract to show in place of this one.
     pub load_request: Option<Source>,
     /// Number of the lookup being waited for. A late answer to another one, or
@@ -360,6 +362,7 @@ impl App {
             copy_request: None,
             full_request: None,
             portal_request: None,
+            raven_request: None,
             load_request: None,
             waiting: None,
             checking: false,
@@ -1389,6 +1392,20 @@ impl App {
             Command::Load(Some(named)) => self.load_request = Some(source(&named)),
             Command::Load(None) => self.show_contracts(),
             Command::Portal(query) => self.look_up(PortalQuestion::Search(query)),
+            Command::Raven(_) if self.chat.running.is_some() => {
+                self.message = Some("Wait for the answer, or press Esc in the chat".into());
+            }
+            Command::Raven(on) => self.raven_request = Some(on),
+            Command::Tools => {
+                let (portal, raven) = (
+                    crate::config::portal_key().is_some(),
+                    crate::config::raven_on(),
+                );
+                self.show_popup(
+                    "Tools the chat can use",
+                    tools(portal, raven, &self.chat.servers),
+                );
+            }
             Command::Doc(name) => self.explain(name.as_deref()),
             Command::Ask { agent, question } => {
                 self.open_chat();
@@ -1770,6 +1787,20 @@ impl App {
                 persistent storage      kept until it is removed: balances, positions\n \
                 temporary storage       gone after a while by itself: allowances, price quotes\n";
         out
+    }
+
+    /// After `:raven`: what was done, or why not.
+    pub fn raven_done(&mut self, on: bool, result: Result<Agent, String>) {
+        // Its state is not known again until the next answer.
+        self.chat.servers.clear();
+        self.message = Some(match (on, result) {
+            (_, Err(error)) => error,
+            (false, _) => "Raven is off for the chat".into(),
+            (true, Ok(agent)) => format!(
+                "Raven is on for the chat. Back from {}: :mcp shows whether it is connected, once you have asked something",
+                agent.name()
+            ),
+        });
     }
 
     fn show_popup(&mut self, title: &str, text: String) {
@@ -2415,6 +2446,51 @@ fn wrapped(list: &str, width: usize) -> Vec<String> {
         *lines.last_mut().expect("there is a first line") += item;
     }
     lines
+}
+
+/// The tool servers of the chat, whether each is on, and how to turn it on.
+/// `servers` are those that the agent reported with its last answer.
+fn tools(portal: bool, raven: bool, servers: &[(String, String)]) -> String {
+    // Lines are broken here, since wrapping would lose their indent.
+    let state = |name: &str, on: bool, turn_on: &str| {
+        let found = servers.iter().find(|(n, _)| n == name);
+        match found.map(|(_, state)| state.as_str()) {
+            _ if !on => format!("It is off.\n {turn_on}"),
+            Some("connected") => "It is on, and was connected for the last answer.".into(),
+            Some("needs-auth") => format!("It is on, but not signed in.\n {turn_on}"),
+            Some(_) => {
+                format!("It is on, but could not be reached for the last answer.\n {turn_on}")
+            }
+            None => "It is on.".into(),
+        }
+    };
+    let portal = state(
+        "stellar-security-portal",
+        portal,
+        "To turn it on, quit and run `soroban-ret portal-key`. It asks for an API\n \
+         key, which you create on your profile at stellarsecurityportal.com.",
+    );
+    let raven_how = if raven {
+        "Type :raven to sign in through the browser."
+    } else {
+        "To turn it on, type :raven and sign in through the browser."
+    };
+    let raven = state(agent::RAVEN_NAME, raven, raven_how);
+    format!(
+        " The agent in the chat (press a) looks things up with these tools.\n\n \
+         THIS CONTRACT\n \
+         Its Rust and bytecode, what was not recovered, and the documentation\n \
+         of host functions. It is always on.\n\n \
+         STELLAR SECURITY PORTAL\n \
+         Audit findings and known vulnerabilities in Stellar contracts.\n \
+         {portal}\n\n \
+         STELLAR RAVEN\n \
+         Stellar's own assistant: the documentation, and live data from the network.\n \
+         {raven}\n \
+         :raven off turns it off.\n\n \
+         What you have added to Claude Code for all your projects, or to Codex,\n \
+         is there too.\n"
+    )
 }
 
 #[cfg(test)]
@@ -3296,6 +3372,37 @@ mod tests {
         press(&mut app, &mut terminal, "\n");
         assert_eq!(app.load_request, Some(listed));
         assert!(app.popup.is_none());
+    }
+
+    #[test]
+    fn the_chats_tools_say_how_to_turn_each_on() {
+        let off = tools(false, false, &[]);
+        assert!(off.contains("soroban-ret portal-key") && off.contains("type :raven and sign in"));
+        let state = |state: &str| vec![(agent::RAVEN_NAME.to_string(), state.to_string())];
+        let on = tools(true, true, &state("connected"));
+        assert!(
+            on.contains("It is on, and was connected for the last answer"),
+            "{on}"
+        );
+        assert!(!on.contains("portal-key"), "{on}");
+        let unsigned = tools(true, true, &state("needs-auth"));
+        assert!(
+            unsigned.contains("not signed in.\n Type :raven to sign in"),
+            "{unsigned}"
+        );
+
+        let (mut app, mut terminal) = explore("test_auth");
+        let screen = press(&mut app, &mut terminal, ":mcp\n");
+        assert!(screen.contains("STELLAR RAVEN") && screen.contains("STELLAR SECURITY PORTAL"));
+        // Turning Raven on leaves the screen, so it is asked for and not done here.
+        press(&mut app, &mut terminal, "\x1b:raven\n");
+        assert_eq!(app.raven_request.take(), Some(true));
+        press(&mut app, &mut terminal, ":raven off\n");
+        assert_eq!(app.raven_request.take(), Some(false));
+        let screen = press(&mut app, &mut terminal, ":raven maybe\n");
+        assert!(screen.contains(":raven off"), "{screen}");
+        app.raven_done(true, Err("Claude Code is not installed".into()));
+        assert_eq!(app.message.as_deref(), Some("Claude Code is not installed"));
     }
 
     #[test]
