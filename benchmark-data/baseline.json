@@ -10,7 +10,7 @@
       "fn_clean": 41,
       "fn_partial": 33,
       "fn_logic_lost": 1,
-      "artifacts_total": 468,
+      "artifacts_total": 470,
       "wasm_size": 44514,
       "error": null
     },
@@ -245,12 +245,12 @@
     {
       "file": "soroswap-CAG5LRYQ.wasm",
       "entity": "Soroswap",
-      "restoration_pct": 51.9,
+      "restoration_pct": 51.4,
       "spec_functions": 20,
       "fn_clean": 0,
       "fn_partial": 10,
       "fn_logic_lost": 10,
-      "artifacts_total": 233,
+      "artifacts_total": 239,
       "wasm_size": 34253,
       "error": null
     },

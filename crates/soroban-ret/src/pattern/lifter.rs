@@ -1042,6 +1042,10 @@ struct LiftContext<'a> {
     /// function only (empty in inlined callees, whose locals hold the caller's
     /// arguments). See [`LiftContext::raw_param_operand`].
     raw_u32_param_locals: Rc<Vec<u32>>,
+    /// The stack positions that hold a value read from a local the
+    /// enclosing loop writes, where it may be the first pass's value
+    /// ([`LiftContext::loop_local_is_stale`]), or a value made from one.
+    stale_reads: Vec<usize>,
     /// Set by `lift_structured` for the one compare instruction it is about to
     /// lift: which operand is proven to be such a raw parameter `Val`.
     raw_param_compare: Option<RawSide>,
@@ -1148,6 +1152,7 @@ impl<'a> LiftContext<'a> {
             under_an_unproven_test: false,
             at_body_top: false,
             raw_u32_param_locals: Rc::new(Vec::new()),
+            stale_reads: Vec::new(),
             raw_param_compare: None,
             bool_param_locals: Rc::new(Vec::new()),
             index_domains: INDEX_DOMAINS.with(|d| d.borrow().clone()),
@@ -1215,6 +1220,7 @@ impl<'a> LiftContext<'a> {
             under_an_unproven_test: self.under_an_unproven_test,
             at_body_top: false,
             raw_u32_param_locals: Rc::clone(&self.raw_u32_param_locals),
+            stale_reads: Vec::new(),
             raw_param_compare: None,
             bool_param_locals: Rc::clone(&self.bool_param_locals),
             index_domains: self.index_domains.clone(),
@@ -8299,7 +8305,46 @@ impl<'a> LiftContext<'a> {
         };
         self.loop_entry_store_hole(instr);
         self.drop_the_statement_of_a_len_a_compare_reads(instr);
+        if self.two_lengths_compared_through_xor(instr) {
+            self.note_local_get(instr);
+            return;
+        }
+        let depth = self.stack.len();
+        self.stale_reads.retain(|at| *at < depth);
+        // A value made from a stale read is stale: the mark follows it.
+        let made_from_a_stale_read = value_op_arity(instr)
+            .filter(|k| depth >= *k && (depth - k..depth).any(|at| self.stale_reads.contains(&at)));
+        if self.tests_a_stale_loop_local_against_an_unknown(instr) {
+            // The length statements left before it go: one would be
+            // guessed into the hole ([`crate::ir::optimizer`]'s
+            // discarded-length pass), against the first pass's value.
+            use crate::ir::optimizer::discarded_pure_len;
+            let run = self
+                .stmts
+                .iter()
+                .rev()
+                .take_while(|s| discarded_pure_len(s).is_some())
+                .count();
+            if run > 0 {
+                cov_mark::hit!(len_statements_before_a_stale_local_s_test_dropped);
+                self.stmts.truncate(self.stmts.len() - run);
+            }
+        }
         self.lift_instruction_inner(instr);
+        if let Some(k) = made_from_a_stale_read
+            && self.stack.len() == depth + 1 - k
+        {
+            let at = self.stack.len() - 1;
+            self.stale_reads.retain(|p| *p < at);
+            self.stale_reads.push(at);
+        }
+        if let crate::wasm::ir::WasmInstr::LocalGet(l) = instr
+            && !self.loop_entry_locals.is_empty()
+            && self.loop_local_is_stale(*l)
+            && !self.stack.is_empty()
+        {
+            self.stale_reads.push(self.stack.len() - 1);
+        }
         self.note_local_get(instr);
         if matches!(
             instr,
@@ -8374,6 +8419,85 @@ impl<'a> LiftContext<'a> {
                 cov_mark::hit!(len_statements_before_the_compared_one_dropped);
             }
             self.stmts.truncate(start);
+        }
+    }
+
+    /// `(a.len() ^ b.len()) <u 2^32`, or `>=u`: are the two lengths equal?
+    /// Each is a `U32Val`, the length in its high half over one tag, so
+    /// the low half of their `xor` is zero and the high half is zero when
+    /// the lengths are equal (`if a.len() != b.len()` at `opt-level = 3`,
+    /// which read `if b.len() >= 1`: the `xor` was unknown, and the last
+    /// length statement was guessed into its place). Lifts the compare
+    /// and returns `true`.
+    fn two_lengths_compared_through_xor(&mut self, instr: &crate::wasm::ir::WasmInstr) -> bool {
+        use crate::ir::optimizer::discarded_pure_len;
+        use crate::wasm::ir::WasmInstr as W;
+        let op = match instr {
+            W::I64LtU => CmpOp::Eq,
+            W::I64GeU => CmpOp::Ne,
+            _ => return false,
+        };
+        let n = self.stack.len();
+        if n < 2 || to_u64(&self.stack[n - 1]) != Some(1 << 32) {
+            return false;
+        }
+        let StackVal::BinOp(a, BinOper::Xor, b) = &self.stack[n - 2] else {
+            return false;
+        };
+        if !(is_len_call(a) && is_len_call(b)) {
+            return false;
+        }
+        let (a, b) = ((**a).clone(), (**b).clone());
+        // The statements of the lengths it read go with the compare.
+        let run = self
+            .stmts
+            .iter()
+            .rev()
+            .take_while(|s| discarded_pure_len(s).is_some())
+            .count();
+        let start = self.stmts.len() - run;
+        let reads = |s: &SorobanStmt| {
+            discarded_pure_len(s).is_some_and(|len| {
+                [&a, &b]
+                    .iter()
+                    .any(|v| matches!(v, StackVal::HostCallResult(e) if **e == *len))
+            })
+        };
+        if self.stmts[start..].iter().any(reads) {
+            self.stmts.truncate(start);
+        }
+        cov_mark::hit!(two_lengths_compared_through_xor);
+        self.stack.truncate(n - 2);
+        self.stack
+            .push(StackVal::Compare(Shared::new(a), op, Shared::new(b)));
+        true
+    }
+
+    /// Before a two-operand compare or arithmetic: is one operand a value
+    /// read from a local the enclosing loop writes, which may be the first
+    /// pass's, or a value made from one, and the other unknown?
+    ///
+    /// The body is lifted once. A bounds check `i >= path.len()` reads the
+    /// length through its `>> 32`, which is not read, against the counter
+    /// at its start; the length's statement, left before it, was then
+    /// guessed into the hole, and the check printed as `if path.len() <= 0
+    /// { panic!(); }` on every pass (soroswap's loops over a path). The
+    /// result is unknown as it is. What must not happen is that guess.
+    fn tests_a_stale_loop_local_against_an_unknown(
+        &self,
+        instr: &crate::wasm::ir::WasmInstr,
+    ) -> bool {
+        let n = self.stack.len();
+        if self.stale_reads.is_empty() || value_op_arity(instr) != Some(2) || n < 2 {
+            return false;
+        }
+        match (
+            self.stale_reads.contains(&(n - 2)),
+            self.stale_reads.contains(&(n - 1)),
+        ) {
+            (true, false) => stack_val_contains_unknown(&self.stack[n - 1]),
+            (false, true) => stack_val_contains_unknown(&self.stack[n - 2]),
+            _ => false,
         }
     }
 
@@ -11094,6 +11218,16 @@ impl<'a> LiftContext<'a> {
                     | (StackVal::I64(_), StackVal::I128Limb { .. })
                         if self.exact_function =>
                     {
+                        self.stack.push(StackVal::BinOp(
+                            Shared::new(a),
+                            BinOper::Xor,
+                            Shared::new(b),
+                        ));
+                    }
+                    // Two lengths, for their compare through it
+                    // ([`Self::two_lengths_compared_through_xor`]). It
+                    // reads as unknown everywhere else.
+                    _ if is_len_call(&a) && is_len_call(&b) => {
                         self.stack.push(StackVal::BinOp(
                             Shared::new(a),
                             BinOper::Xor,
@@ -44579,6 +44713,63 @@ fn stackval_references_let_or_phi(val: &StackVal) -> bool {
     }
 }
 
+/// How many operands `instr` takes to make one value from them: a compare
+/// or arithmetic (2), a zero test or a width change (1). `None` for any
+/// other instruction.
+fn value_op_arity(instr: &crate::wasm::ir::WasmInstr) -> Option<usize> {
+    use crate::wasm::ir::WasmInstr as W;
+    match instr {
+        W::I32Eqz | W::I64Eqz | W::I32WrapI64 | W::I64ExtendI32S | W::I64ExtendI32U => Some(1),
+        W::I32Add
+        | W::I32Sub
+        | W::I32Mul
+        | W::I32DivS
+        | W::I32DivU
+        | W::I32RemS
+        | W::I32RemU
+        | W::I64Add
+        | W::I64Sub
+        | W::I64Mul
+        | W::I64DivS
+        | W::I64DivU
+        | W::I64RemS
+        | W::I64RemU
+        | W::I32And
+        | W::I32Or
+        | W::I32Xor
+        | W::I32Shl
+        | W::I32ShrS
+        | W::I32ShrU
+        | W::I64And
+        | W::I64Or
+        | W::I64Xor
+        | W::I64Shl
+        | W::I64ShrS
+        | W::I64ShrU
+        | W::I32Eq
+        | W::I32Ne
+        | W::I32LtS
+        | W::I32LtU
+        | W::I32GtS
+        | W::I32GtU
+        | W::I32LeS
+        | W::I32LeU
+        | W::I32GeS
+        | W::I32GeU
+        | W::I64Eq
+        | W::I64Ne
+        | W::I64LtS
+        | W::I64LtU
+        | W::I64GtS
+        | W::I64GtU
+        | W::I64LeS
+        | W::I64LeU
+        | W::I64GeS
+        | W::I64GeU => Some(2),
+        _ => None,
+    }
+}
+
 fn stack_val_contains_unknown(val: &StackVal) -> bool {
     match val {
         StackVal::Unknown => true,
@@ -60579,6 +60770,135 @@ mod tests {
             WI::I64LtU,
         ];
         assert_eq!(left(&both, None, &first), 0);
+    }
+
+    /// `(a.len() ^ b.len()) < 2^32` asks whether the two lengths are
+    /// equal, and their statements go with it (issue #66: `if a.len() !=
+    /// b.len()` at `opt-level = 3` read `if b.len() >= 1`).
+    #[test]
+    fn two_lengths_compared_through_xor_are_tested_equal() {
+        use crate::wasm::ir::WasmInstr as WI;
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let len = |p: &str| {
+            StackVal::HostCallResult(Shared::new(SorobanExpr::MethodCall {
+                object: Box::new(SorobanExpr::Param(p.to_string())),
+                method: "len".to_string(),
+                args: vec![],
+            }))
+        };
+        // The value left and the statements left, after `operands` (a
+        // call's result on the stack with its statement, or a value) and
+        // then `reads`.
+        let run = |operands: &[StackVal], reads: &[WI]| {
+            let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![], 0);
+            for v in operands {
+                if let StackVal::HostCallResult(e) = v {
+                    ctx.stmts.push(SorobanStmt::Expr((**e).clone()));
+                }
+                ctx.stack.push(v.clone());
+            }
+            for i in reads {
+                ctx.lift_instruction(i);
+            }
+            (ctx.stack.pop(), ctx.stmts.len())
+        };
+        let both = [len("a"), len("b")];
+        let compare = |op| {
+            Some(StackVal::Compare(
+                Shared::new(len("a")),
+                op,
+                Shared::new(len("b")),
+            ))
+        };
+        let limit = WI::I64Const(1 << 32);
+        {
+            cov_mark::check_count!(two_lengths_compared_through_xor, 2);
+            assert_eq!(
+                run(&both, &[WI::I64Xor, limit.clone(), WI::I64LtU]),
+                (compare(CmpOp::Eq), 0)
+            );
+            assert_eq!(
+                run(&both, &[WI::I64Xor, limit.clone(), WI::I64GeU]),
+                (compare(CmpOp::Ne), 0)
+            );
+        }
+        cov_mark::check_count!(two_lengths_compared_through_xor, 0);
+        let equality = |v: &Option<StackVal>| {
+            matches!(v, Some(StackVal::Compare(_, CmpOp::Eq | CmpOp::Ne, _)))
+        };
+        // Another limit, or another compare, asks something else.
+        let (v, left) = run(&both, &[WI::I64Xor, WI::I64Const(2 << 32), WI::I64LtU]);
+        assert!(!equality(&v) && left == 2, "{v:?}");
+        let (v, left) = run(&both, &[WI::I64Xor, limit.clone(), WI::I64GtU]);
+        assert!(!equality(&v) && left == 2, "{v:?}");
+        // One operand is not a length.
+        let other = [len("a"), StackVal::Param("n".to_string())];
+        let (v, left) = run(&other, &[WI::I64Xor, limit, WI::I64LtU]);
+        assert!(!equality(&v) && left == 1, "{v:?}");
+    }
+
+    /// A test of a local the enclosing loop writes, read where it may
+    /// still hold the first pass's value, against an unknown: the length
+    /// statements left before it are dropped, so that none is guessed into
+    /// the test (issue #66: the bounds check `i >= path.len()` printed as
+    /// `if path.len() <= 0 { panic!(); }` on every pass).
+    #[test]
+    fn the_length_statement_before_a_loop_counter_s_unknown_test_is_dropped() {
+        use crate::wasm::ir::WasmInstr as WI;
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let len = || SorobanExpr::MethodCall {
+            object: Box::new(SorobanExpr::Param("a".to_string())),
+            method: "len".to_string(),
+            args: vec![],
+        };
+        // Local 0 is the loop's counter, local 1 a value the loop does not
+        // write. Each `reads` is followed by the length's call, its `>>
+        // 32` (lost), and `test`. Returns the value left and the
+        // statements left.
+        let run = |in_loop: bool, reads: &[WI], test: WI| {
+            let locals = vec![StackVal::I32(0), StackVal::I32(7)];
+            let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, locals, 0);
+            if in_loop {
+                ctx.loop_depth = 1;
+                ctx.loop_entry_locals = Rc::new(HashMap::from([(0, StackVal::I32(0))]));
+            }
+            for i in reads {
+                ctx.lift_instruction(i);
+            }
+            ctx.stmts.push(SorobanStmt::Expr(len()));
+            ctx.stack.push(StackVal::HostCallResult(Shared::new(len())));
+            for i in [WI::I64Const(32), WI::I64ShrU, WI::I32WrapI64, test] {
+                ctx.lift_instruction(&i);
+            }
+            let v = ctx.stack.pop();
+            assert!(v.as_ref().is_some_and(stack_val_contains_unknown), "{v:?}");
+            ctx.stmts.len()
+        };
+        {
+            cov_mark::check_count!(len_statements_before_a_stale_local_s_test_dropped, 4);
+            assert_eq!(run(true, &[WI::LocalGet(0)], WI::I32GeU), 0);
+            // A value made from the counter, with the counter on either
+            // side of it (PR #288 review), and not a test.
+            let next = [WI::LocalGet(0), WI::I32Const(1), WI::I32Add];
+            assert_eq!(run(true, &next, WI::I32GeU), 0);
+            let left = [WI::I32Const(9), WI::LocalGet(0), WI::I32Sub];
+            assert_eq!(run(true, &left, WI::I32LtU), 0);
+            assert_eq!(run(true, &[WI::LocalGet(0)], WI::I32Sub), 0);
+        }
+        cov_mark::check_count!(len_statements_before_a_stale_local_s_test_dropped, 0);
+        // Outside a loop.
+        assert_eq!(run(false, &[WI::LocalGet(0)], WI::I32GeU), 1);
+        // A local the loop does not write.
+        assert_eq!(run(true, &[WI::LocalGet(1)], WI::I32GeU), 1);
+        // A constant of the test's own.
+        assert_eq!(run(true, &[WI::I32Const(0)], WI::I32GeU), 1);
+        // A value under the counter's on the stack is not made from it.
+        let under = [WI::I32Const(0), WI::LocalGet(0), WI::Drop, WI::I32Const(3)];
+        assert_eq!(run(true, &under, WI::I32GeU), 1);
     }
 
     /// Nested blocks that each trap and branch to every enclosing block are
