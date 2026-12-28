@@ -1161,6 +1161,7 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         // and a guaranteed E0308 → an honest hole.
         let body = crate::ir::correctness::husk_type_mismatched_assignments(body);
         let body = crate::ir::correctness::hole_clashing_stores(body);
+        let body = crate::ir::correctness::unread_variable_stores_are_statements(body);
         // A joined integer flag tested bare reads against zero.
         let body = crate::ir::correctness::integer_flag_conditions(body);
         let body = crate::ir::correctness::complete_hole_scrutinee_matches(body, &registry);
