@@ -950,6 +950,10 @@ struct LiftContext<'a> {
     /// never fires at `loop_depth > 0`: a load inside a loop body may observe a
     /// later iteration's store, which single-pass journaling cannot see.
     loop_depth: u32,
+    /// This is the walk of a helper inlined from inside a loop body of one of
+    /// its callers. The helper's own `loop_depth` starts at 0, so a decision
+    /// that must not be made on a loop's first pass tests this too.
+    in_caller_loop: bool,
     /// In [`LiftContext::lift_structured_loop`]: the labels between this
     /// position and the loop's own label (each enclosing `if` arm adds one),
     /// so `br N` returns to the loop header exactly when `N` equals it.
@@ -1135,6 +1139,7 @@ impl<'a> LiftContext<'a> {
             fallible_get_count: Rc::new(RefCell::new(0)),
             slot_defs: Rc::new(RefCell::new(HashMap::new())),
             loop_depth: 0,
+            in_caller_loop: false,
             loop_label_depth: 0,
             loop_outer_ends: Rc::new(Vec::new()),
             prev_local_get: None,
@@ -1201,6 +1206,7 @@ impl<'a> LiftContext<'a> {
             fallible_get_count: Rc::clone(&self.fallible_get_count),
             slot_defs: Rc::clone(&self.slot_defs),
             loop_depth: self.loop_depth,
+            in_caller_loop: self.in_caller_loop,
             loop_label_depth: self.loop_label_depth,
             loop_outer_ends: Rc::clone(&self.loop_outer_ends),
             prev_local_get: None,
@@ -2230,6 +2236,18 @@ impl<'a> LiftContext<'a> {
     fn slot_writes_untaken_since(&self, from: usize) {
         for w in &mut self.slot_write_log.borrow_mut()[from..] {
             w.untaken = true;
+        }
+    }
+
+    /// Every static slot written since log position `from` holds a value
+    /// that is not known.
+    fn slots_unknown_since(&self, from: usize) {
+        let log = self.slot_write_log.borrow();
+        let mut slots = self.frame_slots.borrow_mut();
+        let mut taints = self.slot_taints.borrow_mut();
+        for w in &log[from..] {
+            slots.insert(w.key, StackVal::Unknown);
+            taints.remove(&w.key);
         }
     }
 
@@ -3804,6 +3822,7 @@ impl<'a> LiftContext<'a> {
             self.next_frame_id.clone(),
             self.slot_write_log.clone(),
             false,
+            self.loop_depth > 0 || self.in_caller_loop,
         );
         let Some((stmts, Some(SorobanExpr::StructConstruct { type_name, fields }))) =
             inlined.content
@@ -10305,6 +10324,7 @@ impl<'a> LiftContext<'a> {
                                 Rc::clone(&self.next_frame_id),
                                 Rc::clone(&self.slot_write_log),
                                 self.exact_function,
+                                self.loop_depth > 0 || self.in_caller_loop,
                             );
                             INDEX_DOMAINS.with(|d| d.replace(outer));
                             // Always propagate memory stores from inlined calls — helper
@@ -17704,17 +17724,38 @@ impl<'a> LiftContext<'a> {
         // is still lifted (the match is folded to that arm afterwards), but
         // against the frame as it was at the switch, and the frame after the
         // switch is the one the taken arm leaves (issue #68).
-        // Outside a loop only: in one, a constant may be the first pass's.
+        // Outside a loop only, a caller's included (a helper inlined from a
+        // loop body is walked once for every pass): in one, a constant may
+        // be the first pass's. And only where the arm's code runs alone: an
+        // arm that reaches its end runs on into the next arm's code, which
+        // is walked as that arm's.
         let taken_target = match (&scrutinee_val, &scrutinee) {
             (StackVal::I32(c), SorobanExpr::I32Literal(_) | SorobanExpr::U32Literal(_))
-                if *c >= 0 && self.loop_depth == 0 =>
+                if *c >= 0 =>
             {
                 Some(targets.get(*c as usize).copied().unwrap_or(default_target))
             }
             _ => None,
-        };
+        }
+        .filter(|&t| {
+            if self.loop_depth > 0 || self.in_caller_loop {
+                cov_mark::hit!(constant_switch_in_a_loop_walks_every_arm);
+                return false;
+            }
+            let alone = blocks
+                .get(t as usize)
+                .is_none_or(|body| switch_arm_runs_alone(body, t as usize, blocks.len()));
+            if !alone {
+                cov_mark::hit!(constant_switch_arm_runs_on);
+            }
+            alone
+        });
         let switch_entry = taken_target.map(|_| self.slot_state_mark());
-        let mut taken_end: Option<Vec<SlotEnd>> = None;
+        // A target past the last block leaves the switch at once: no arm's
+        // code runs.
+        let mut taken_end: Option<Vec<SlotEnd>> = taken_target
+            .filter(|&t| t as usize >= blocks.len())
+            .map(|_| Vec::new());
 
         // Build match arms: group discriminants by target block index
         let num_blocks = blocks.len();
@@ -18305,16 +18346,21 @@ impl<'a> LiftContext<'a> {
             }
         }
 
+        if let Some(entry) = &switch_entry {
+            cov_mark::hit!(constant_switch_leaves_its_taken_arm_s_frame);
+            self.slots_back_to(entry);
+            match taken_end {
+                Some(ends) => self.leave_slot_ends(ends),
+                // The taken arm's code was not walked: what it stores is
+                // not known.
+                None => self.slots_unknown_since(entry.wpos),
+            }
+        }
         if arms.is_empty() {
             if std::env::var("DBG_TRACE").is_ok() {
                 eprintln!("[DBG_TRACE] MATCH DISCARDED: arms empty (scrutinee={scrutinee:?})");
             }
             return None;
-        }
-        if let (Some(entry), Some(ends)) = (&switch_entry, taken_end) {
-            cov_mark::hit!(constant_switch_leaves_its_taken_arm_s_frame);
-            self.slots_back_to(entry);
-            self.leave_slot_ends(ends);
         }
 
         // A match on a choice between two constants (an `Option` decode's
@@ -21558,7 +21604,57 @@ fn lift_inline_call(
         next_frame_id,
         slot_write_log,
         false,
+        false,
     )
+}
+
+/// Whether the code of switch arm `arm_index` runs alone: it ends in a
+/// branch, a return or a trap, and every branch out of it leaves the switch.
+/// An arm that reaches its end runs on into the next arm's code, and a
+/// branch to another block of the switch runs that block's. `Br(n)` at
+/// nesting depth `d` inside the arm goes to block `arm_index + (n - d) + 1`
+/// when `n >= d`, and stays inside the arm otherwise.
+fn switch_arm_runs_alone(
+    body: &[super::structurize::StructuredBlock],
+    arm_index: usize,
+    num_blocks: usize,
+) -> bool {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    fn branches_leave(body: &[SB], arm_index: usize, depth: usize, num_blocks: usize) -> bool {
+        let leaves = |n: u32| {
+            let n = n as usize;
+            n < depth || arm_index + (n - depth) + 1 >= num_blocks
+        };
+        body.iter().all(|b| match b {
+            SB::Instruction(WI::Br(n) | WI::BrIf(n)) => leaves(*n),
+            SB::Instruction(WI::BrTable { targets, default }) => targets
+                .iter()
+                .chain(std::iter::once(default))
+                .all(|n| leaves(*n)),
+            SB::Block { body, .. } | SB::Loop { body, .. } => {
+                branches_leave(body, arm_index, depth + 1, num_blocks)
+            }
+            SB::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                branches_leave(then_body, arm_index, depth + 1, num_blocks)
+                    && branches_leave(else_body, arm_index, depth + 1, num_blocks)
+            }
+            _ => true,
+        })
+    }
+    let ends_closed = arm_index + 1 >= num_blocks
+        || matches!(
+            body.last(),
+            Some(
+                SB::Instruction(WI::Br(_) | WI::BrTable { .. } | WI::Return | WI::Unreachable)
+                    | SB::SafetyNetUnreachable
+            )
+        );
+    ends_closed && branches_leave(body, arm_index, 0, num_blocks)
 }
 
 /// [`lift_inline_call`] from a caller that was lifted exactly (`exact`, see
@@ -21575,6 +21671,7 @@ fn lift_inline_call_in(
     next_frame_id: Rc<RefCell<u32>>,
     slot_write_log: Rc<RefCell<SlotWriteLog>>,
     exact: bool,
+    in_caller_loop: bool,
 ) -> InlineResult {
     let func = match wasm_module.get_function(target_idx) {
         Some(f) => f,
@@ -21630,6 +21727,7 @@ fn lift_inline_call_in(
         };
     }
     ctx.inline_depth = inline_depth + 1;
+    ctx.in_caller_loop = in_caller_loop;
     ctx.func_index = Some(target_idx);
     ctx.frame_slots = frame_slots;
     ctx.next_frame_id = next_frame_id;
@@ -50216,6 +50314,57 @@ mod tests {
         cov_mark::check!(frame_descriptor_key_integer_part_unknown);
         let source = crate::decompile(wasm).expect("decompiles");
         assert!(!source.contains("RewardInvData"));
+    }
+
+    /// A switch arm runs alone when it ends in a branch out of the switch
+    /// and no branch in it goes to another block of the switch. Three
+    /// blocks: `Br(n)` at the arm's top level goes to block `arm + n + 1`.
+    #[test]
+    fn a_switch_arm_that_runs_on_is_not_alone() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::WasmInstr as WI;
+        let i = |w: WI| SB::Instruction(w);
+        let nested = |body: Vec<SB>| SB::Block {
+            block_type: crate::wasm::ir::BlockType::Empty,
+            body,
+        };
+        // Arm 0 of 3: `br 2` leaves the switch (block 3 is past the last).
+        assert!(switch_arm_runs_alone(&[i(WI::Nop), i(WI::Br(2))], 0, 3));
+        // No closing branch: it runs on into arm 1.
+        assert!(!switch_arm_runs_alone(&[i(WI::Nop)], 0, 3));
+        // The last arm falls out of the switch.
+        assert!(switch_arm_runs_alone(&[i(WI::Nop)], 2, 3));
+        // `br 0` goes to arm 1's code, `br 1` to arm 2's.
+        assert!(!switch_arm_runs_alone(&[i(WI::Br(0))], 0, 3));
+        assert!(!switch_arm_runs_alone(&[i(WI::Br(1))], 0, 3));
+        // A conditional branch to another arm, under a closing one.
+        assert!(!switch_arm_runs_alone(
+            &[i(WI::BrIf(1)), i(WI::Br(2))],
+            0,
+            3
+        ));
+        // Inside a nested block the depths shift by one: `br 0` stays in
+        // the arm, `br 2` goes to arm 2, `br 3` leaves.
+        assert!(switch_arm_runs_alone(
+            &[nested(vec![i(WI::BrIf(0)), i(WI::Br(3))]), i(WI::Return)],
+            0,
+            3
+        ));
+        assert!(!switch_arm_runs_alone(
+            &[nested(vec![i(WI::BrIf(2))]), i(WI::Return)],
+            0,
+            3
+        ));
+    }
+
+    /// A switch on a constant inside a loop, or inside a helper inlined
+    /// from a loop body, is walked arm after arm on one frame as before: the
+    /// constant may be the first pass's (aqua-rewards has both).
+    #[test]
+    fn a_constant_switch_in_a_loop_is_not_fixed_to_one_arm() {
+        let wasm = include_bytes!("../../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm");
+        cov_mark::check!(constant_switch_in_a_loop_walks_every_arm);
+        crate::decompile(wasm).expect("decompiles");
     }
 
     /// Issue #68: soroswap's factory copies the key record
