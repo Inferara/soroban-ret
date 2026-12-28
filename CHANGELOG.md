@@ -30,8 +30,8 @@ Gates measured on the release branch at `e14f532` (`main` at `7052dd2`, after
   All 24 compile (3).
 - **Functional equivalence:** 0 divergences (4) over 71517 cases in 115
   contracts, none of them left out for not recompiling. 694 of 702 functions
-  are executed (the other 8 are constructors and one `__check_auth`, not
-  callable directly), 294 of them match on a returned value, and the
+  are executed (the other 8, seven constructors and one `__check_auth`, are
+  not callable directly), 294 of them match on a returned value, and the
   behavioral match is 68.5%. 22558 cases in 239 functions reach a `todo!()`
   hole; they count as unverified, not as matches. Since 0.0.4 the gate runs
   every function, runs functions in state the original reaches, and compares
