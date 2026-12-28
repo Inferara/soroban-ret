@@ -7257,6 +7257,125 @@ pub fn hole_clashing_stores(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
     stmts
 }
 
+/// A variable nothing reads holds no value the output uses, so a later
+/// store of a call's result to it is only that call being made: the store
+/// becomes the expression as a statement. The variable keeps its first
+/// value and its one type (issue #68: blend's `get_reserve_emissions` keeps
+/// the raw read of its entry in a slot, then decodes the entry's first field
+/// into the same slot; one variable for both is an `Option<Val>` assigned a
+/// `u64`, E0308).
+///
+/// Only a name bound by exactly one `let` is taken, so a shadowed name
+/// (separate variables) is left alone. A store of a value with no effect is
+/// left too (soroban-domains' `vp = core_data.adm`): it says where the
+/// value went, and removing it would leave nothing of it.
+pub fn unread_variable_stores_are_statements(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    use std::collections::{HashMap, HashSet};
+    fn collect(
+        stmts: &[SorobanStmt],
+        lets: &mut HashMap<String, usize>,
+        stored: &mut HashSet<String>,
+    ) {
+        for stmt in stmts {
+            match stmt {
+                SorobanStmt::Let { name, .. } => *lets.entry(name.clone()).or_default() += 1,
+                SorobanStmt::Assign { target, .. } => {
+                    stored.insert(target.clone());
+                }
+                SorobanStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    collect(then_body, lets, stored);
+                    collect(else_body, lets, stored);
+                }
+                SorobanStmt::Match { arms, .. } => {
+                    for a in arms {
+                        collect(&a.body, lets, stored);
+                    }
+                }
+                SorobanStmt::Loop { body } | SorobanStmt::Block(body) => {
+                    collect(body, lets, stored)
+                }
+                SorobanStmt::For { var, body, .. } => {
+                    // The loop's own variable is bound by the loop.
+                    *lets.entry(var.clone()).or_default() += 2;
+                    collect(body, lets, stored);
+                }
+                _ => {}
+            }
+        }
+    }
+    fn rewrite(stmts: Vec<SorobanStmt>, unread: &HashSet<String>) -> Vec<SorobanStmt> {
+        let mut out = Vec::with_capacity(stmts.len());
+        for stmt in stmts {
+            match stmt {
+                // A hole stored stays a store: it says which variable the
+                // lost value went to.
+                SorobanStmt::Assign { target, value }
+                    if unread.contains(&target)
+                        && !value.is_effect_free()
+                        && !value.is_never_rooted() =>
+                {
+                    cov_mark::hit!(store_to_an_unread_variable_is_a_statement);
+                    out.push(SorobanStmt::Expr(value));
+                }
+                SorobanStmt::If {
+                    condition,
+                    then_body,
+                    else_body,
+                } => out.push(SorobanStmt::If {
+                    condition,
+                    then_body: rewrite(then_body, unread),
+                    else_body: rewrite(else_body, unread),
+                }),
+                SorobanStmt::Match {
+                    scrutinee,
+                    mut arms,
+                } => {
+                    for a in arms.iter_mut() {
+                        a.body = rewrite(std::mem::take(&mut a.body), unread);
+                    }
+                    out.push(SorobanStmt::Match { scrutinee, arms });
+                }
+                SorobanStmt::Loop { body } => out.push(SorobanStmt::Loop {
+                    body: rewrite(body, unread),
+                }),
+                SorobanStmt::Block(body) => out.push(SorobanStmt::Block(rewrite(body, unread))),
+                SorobanStmt::For {
+                    var,
+                    start,
+                    end,
+                    step,
+                    body,
+                } => out.push(SorobanStmt::For {
+                    var,
+                    start,
+                    end,
+                    step,
+                    body: rewrite(body, unread),
+                }),
+                other => out.push(other),
+            }
+        }
+        out
+    }
+    let (mut lets, mut stored) = (HashMap::new(), HashSet::new());
+    collect(&stmts, &mut lets, &mut stored);
+    stored.retain(|n| lets.get(n) == Some(&1));
+    if stored.is_empty() {
+        return stmts;
+    }
+    let mut read = HashSet::new();
+    for_each_expr_in_stmts(&stmts, &mut |e| visit_expr_names(e, &mut read));
+    stored.retain(|n| !read.contains(n));
+    if stored.is_empty() {
+        return stmts;
+    }
+    rewrite(stmts, &stored)
+}
+
 fn literal_scalar_class(e: &SorobanExpr) -> Option<&'static str> {
     match e {
         SorobanExpr::U32Literal(_)
@@ -13845,6 +13964,71 @@ mod tests {
                 }
             ),
             "{out:?}"
+        );
+    }
+
+    /// A store of a call's result to a variable nothing reads is the call
+    /// as a statement. A plain value or a hole stays a store, and a
+    /// variable that is read, or bound twice, is left alone.
+    #[test]
+    fn a_store_to_an_unread_variable_is_a_statement() {
+        let get = || SorobanExpr::MethodCall {
+            object: Box::new(SorobanExpr::Param("m".into())),
+            method: "get".into(),
+            args: vec![SorobanExpr::U32Literal(0)],
+        };
+        let let_ = |name: &str| SorobanStmt::Let {
+            name: name.into(),
+            mutable: true,
+            value: SorobanExpr::Param("a".into()),
+        };
+        let store = |name: &str, value: SorobanExpr| SorobanStmt::Assign {
+            target: name.into(),
+            value,
+        };
+        let body = vec![
+            let_("unread"),
+            let_("read"),
+            let_("twice"),
+            let_("twice"),
+            SorobanStmt::If {
+                condition: SorobanExpr::Param("c".into()),
+                then_body: vec![
+                    store("unread", get()),
+                    store("unread", SorobanExpr::U32Literal(7)),
+                    store("unread", SorobanExpr::UnknownVal),
+                    store("read", get()),
+                    store("twice", get()),
+                ],
+                else_body: vec![],
+            },
+            SorobanStmt::Expr(SorobanExpr::NamedLocal("read".into())),
+        ];
+        let out = {
+            cov_mark::check_count!(store_to_an_unread_variable_is_a_statement, 1);
+            unread_variable_stores_are_statements(body)
+        };
+        let SorobanStmt::If { then_body, .. } = &out[4] else {
+            panic!("{out:?}")
+        };
+        assert!(
+            matches!(
+                then_body.as_slice(),
+                [
+                    SorobanStmt::Expr(SorobanExpr::MethodCall { .. }),
+                    SorobanStmt::Assign {
+                        value: SorobanExpr::U32Literal(7),
+                        ..
+                    },
+                    SorobanStmt::Assign {
+                        value: SorobanExpr::UnknownVal,
+                        ..
+                    },
+                    SorobanStmt::Assign { target: r, .. },
+                    SorobanStmt::Assign { target: t, .. },
+                ] if r == "read" && t == "twice"
+            ),
+            "{then_body:?}"
         );
     }
 

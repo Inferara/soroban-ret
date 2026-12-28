@@ -9298,3 +9298,75 @@ fn constant_plain_bounds_and_pieces_are_the_numbers() {
         assert!(flat.contains(&format!("{{ {whole} }}")), "{flat}");
     }
 }
+
+/// Issue #68: a storage key whose `DataKey` variant carries an integer.
+///
+/// Both contracts build the key record in the caller's frame, copy it with
+/// the enum's `Clone` (a switch on the record's tag), and hand the copy to
+/// the key's encoder, which turns the integer into a `Val`. The walk ran
+/// every arm of the switch on one frame, so the copy had no tag left and the
+/// key was a hole.
+#[test]
+fn test_storage_key_with_an_integer_part_is_named() {
+    // soroswap's factory: `PairAddressesNIndexed(u32)`, the index a
+    // parameter in one function and a stored count in the other.
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/soroswap-CA4HEQTL.wasm");
+    let source = decompile(wasm).expect("decompilation failed");
+    assert_in_fn(
+        &source,
+        "pub fn all_pairs(",
+        &[
+            ".has(&DataKey::PairAddressesNIndexed(n",
+            ".get::<_, Val>(&DataKey::PairAddressesNIndexed(n",
+        ],
+    );
+    // The pair is stored under the count read before it is incremented, and
+    // it is that entry whose lifetime is extended. The switch's last arm
+    // left `TotalPairs` there, which the output took for the extended key.
+    let flat = squashed(&source);
+    assert!(
+        flat.contains(".set(&DataKey::PairAddressesNIndexed(total_pairs), &vp);"),
+        "{flat}"
+    );
+    assert!(
+        flat.contains(
+            "env.storage().persistent().extend_ttl( &DataKey::PairAddressesNIndexed(total_pairs),"
+        ) || flat.contains(
+            "env.storage().persistent().extend_ttl(&DataKey::PairAddressesNIndexed(total_pairs),"
+        ),
+        "{flat}"
+    );
+
+    // blend's pool: `EmisData(u32)`, the index a parameter.
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/blend-fixed-pool-CAJJZSGM.wasm");
+    let source = decompile(wasm).expect("decompilation failed");
+    assert_in_fn(
+        &source,
+        "pub fn get_reserve_emissions(",
+        &[".has(&PoolDataKey::EmisData(reserve_token_index"],
+    );
+    // The entry's raw read and its decoded field shared a slot nothing
+    // reads: one variable for both did not type.
+    assert!(
+        !squashed(&source).contains("else { emis_data = "),
+        "{source}"
+    );
+}
+
+/// Issue #68: a constant left in a slot before a loop is not the status a
+/// decode inside the loop writes there. aqua-rewards' loops over a map's
+/// entries left the loop when the entry's value failed to decode; read as the
+/// constant, the test was always true and the rest of the body unreachable.
+#[test]
+fn test_loop_exit_on_a_decode_status_stays_conditional() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm");
+    let source = decompile(wasm).expect("decompilation failed");
+    let lines: Vec<&str> = source.lines().map(str::trim).collect();
+    for pair in lines.windows(2) {
+        assert!(
+            pair[0] != "break;" || pair[1].starts_with('}'),
+            "code after an unconditional break: {}",
+            pair[1]
+        );
+    }
+}

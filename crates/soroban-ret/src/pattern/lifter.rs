@@ -2165,6 +2165,7 @@ impl<'a> LiftContext<'a> {
                 width,
                 depth: self.inline_depth,
                 at: self.cur_instr,
+                untaken: false,
             });
             // After this store the slot holds a value this path produced
             // itself, so any join taint is lifted.
@@ -2189,6 +2190,91 @@ impl<'a> LiftContext<'a> {
                 .insert((id, slot), StackVal::LetBinding(var_idx));
         } else {
             self.frame_slots.borrow_mut().insert((id, slot), value);
+        }
+    }
+
+    /// The frame as it is now, to come back to with [`Self::slots_back_to`].
+    fn slot_state_mark(&self) -> SlotStateMark {
+        SlotStateMark {
+            slots: self.frame_slots.borrow().clone(),
+            taints: self.slot_taints.borrow().clone(),
+            wpos: self.slot_write_log.borrow().len(),
+        }
+    }
+
+    /// Give every static slot written since `mark` the value and the taint
+    /// it had then. The write log keeps its entries: a slot put back this
+    /// way no longer holds its last logged store, which is what a reader of
+    /// the log must see (the store did not happen on this path).
+    fn slots_back_to(&self, mark: &SlotStateMark) {
+        let keys: Vec<(u32, i32)> = self.slot_write_log.borrow()[mark.wpos..]
+            .iter()
+            .map(|w| w.key)
+            .collect();
+        let mut slots = self.frame_slots.borrow_mut();
+        let mut taints = self.slot_taints.borrow_mut();
+        for key in keys {
+            match mark.slots.get(&key) {
+                Some(v) => slots.insert(key, v.clone()),
+                None => slots.remove(&key),
+            };
+            match mark.taints.get(&key) {
+                Some(t) => taints.insert(key, t.clone()),
+                None => taints.remove(&key),
+            };
+        }
+    }
+
+    /// The stores logged since position `from` are a walk of code that does
+    /// not run.
+    fn slot_writes_untaken_since(&self, from: usize) {
+        for w in &mut self.slot_write_log.borrow_mut()[from..] {
+            w.untaken = true;
+        }
+    }
+
+    /// What each static slot written since log position `from` holds now,
+    /// in the order of the slots' last stores.
+    fn slot_ends_since(&self, from: usize) -> Vec<SlotEnd> {
+        let log = self.slot_write_log.borrow();
+        let slots = self.frame_slots.borrow();
+        let taints = self.slot_taints.borrow();
+        let mut out: Vec<SlotEnd> = Vec::new();
+        for w in &log[from..] {
+            out.retain(|e| e.key != w.key);
+            out.push(SlotEnd {
+                key: w.key,
+                value: slots.get(&w.key).cloned(),
+                taint: taints.get(&w.key).cloned(),
+                stored: w.new.clone(),
+                width: w.width,
+            });
+        }
+        out
+    }
+
+    /// Leave the slots as `ends` has them. A slot that ends holding its last
+    /// store, untainted, is stored again, so the log's last entry for it is
+    /// that store; any other is set as it was, and is not a store the log
+    /// can vouch for.
+    fn leave_slot_ends(&mut self, ends: Vec<SlotEnd>) {
+        for e in ends {
+            let (id, slot) = e.key;
+            if e.taint.is_none()
+                && e.value.as_ref() == Some(&e.stored)
+                && !self.promoted_slots.contains_key(&e.key)
+            {
+                self.store_frame_slot(id, slot, e.stored, e.width);
+                continue;
+            }
+            match e.value {
+                Some(v) => self.frame_slots.borrow_mut().insert(e.key, v),
+                None => self.frame_slots.borrow_mut().remove(&e.key),
+            };
+            match e.taint {
+                Some(t) => self.slot_taints.borrow_mut().insert(e.key, t),
+                None => self.slot_taints.borrow_mut().remove(&e.key),
+            };
         }
     }
 
@@ -2249,7 +2335,7 @@ impl<'a> LiftContext<'a> {
         let log = self.slot_write_log.borrow();
         let mut out: Vec<((u32, i32), StackVal)> = Vec::new();
         for w in &log[from..to] {
-            if w.depth != self.inline_depth {
+            if w.depth != self.inline_depth || w.untaken {
                 continue;
             }
             match out.iter_mut().find(|(k, _)| *k == w.key) {
@@ -5920,15 +6006,17 @@ impl<'a> LiftContext<'a> {
             // entries changing (an `i64.store` at `+4` rewriting half of
             // the payload at `+8` — greptile P1), so it is refused.
             let mut later_writes: Vec<(i32, u32)> = Vec::new();
-            let total = (0..DESC_BYTES / 8)
-                .filter(|k| slots.contains_key(&(*id, off.base + 8 * k)))
+            // Every slot in the window, the 4-byte fields between the
+            // words included (a tag's `u32` payload sits at `+4`).
+            let total = (0..DESC_BYTES)
+                .filter(|k| slots.contains_key(&(*id, off.base + k)))
                 .count();
             for w in log.iter().rev() {
                 if seen.len() >= total {
                     break;
                 }
                 let (sid, soff) = w.key;
-                if sid != *id {
+                if sid != *id || w.untaken {
                     continue;
                 }
                 let k = soff - off.base;
@@ -6365,6 +6453,45 @@ impl<'a> LiftContext<'a> {
                             }
                         }
                         DkVal::SymObj(n) => SorobanExpr::SymbolLiteral(n.clone()),
+                        // An integer the encoder made a `Val` of: the
+                        // payload as that integer. The cast is the proof of
+                        // its width, where the payload is not known to have
+                        // it already; a payload not recovered stays a hole.
+                        DkVal::ArgInt {
+                            arg,
+                            form: form @ (ArgForm::U32Val | ArgForm::U64Val),
+                        } => {
+                            let ex = payload_or_hole(stack_val_to_expr(
+                                args.get(*arg)?,
+                                self.params,
+                                self.registry,
+                                Some(&self.frame_slots.borrow()),
+                            ));
+                            let (ty, has_it) = match form {
+                                ArgForm::U32Val => ("u32", is_u32_expr(&ex, self.params)),
+                                _ => ("u64", is_u64_expr(&ex, self.params)),
+                            };
+                            cov_mark::hit!(frame_descriptor_key_integer_part);
+                            if ex.is_never_rooted() {
+                                // Not recovered: the key stays one hole. A
+                                // key named around an unknown integer is
+                                // more than the output can carry yet: the
+                                // slot the key sits in is reused for the
+                                // value read under it, and a variable
+                                // holding first a known key and then that
+                                // value does not type (aqua-rewards and the
+                                // blend pools stopped compiling).
+                                cov_mark::hit!(frame_descriptor_key_integer_part_unknown);
+                                return None;
+                            } else if has_it {
+                                ex
+                            } else {
+                                SorobanExpr::CastAs {
+                                    value: Box::new(ex),
+                                    target_type: ty.to_string(),
+                                }
+                            }
+                        }
                         _ => return None,
                     });
                 }
@@ -6483,6 +6610,7 @@ impl<'a> LiftContext<'a> {
                 depth: self.inline_depth,
                 // The call's: it is the write.
                 at: self.cur_instr,
+                untaken: false,
             });
             GUARD_HOLED_SLOTS.with(|r| r.borrow_mut().insert(key));
             self.slot_taints.borrow_mut().remove(&key);
@@ -11524,6 +11652,25 @@ impl<'a> LiftContext<'a> {
             WasmInstr::I64Store(offset) => {
                 let value = self.stack.pop().unwrap_or(StackVal::Unknown);
                 let addr = self.stack.pop().unwrap_or(StackVal::Unknown);
+                // An address is an `i32`. An `i64` constant in its place is
+                // the value a `br` out of a result block left under the
+                // block's own result (`i64.store out, (block (result i64)
+                // .. (br 0 (i64.const 0)) .. (i64.const 1))`, the status
+                // word of the SDK's `u128` decode): the address is the
+                // pointer beneath, and the value is whichever the path
+                // taken produced, which is not known here. Without the
+                // store the slot kept what it held before the call.
+                let (addr, value) = if matches!(addr, StackVal::I64(_))
+                    && matches!(self.stack.last(), Some(StackVal::FrameSlot(_, s)) if s.term.is_none())
+                {
+                    cov_mark::hit!(store_of_a_result_block_reaches_its_slot);
+                    (
+                        self.stack.pop().unwrap_or(StackVal::Unknown),
+                        StackVal::Unknown,
+                    )
+                } else {
+                    (addr, value)
+                };
                 self.relay_invalidate_on_store(&addr, *offset);
                 let at = match &addr {
                     StackVal::FrameSlot(id, slot) if slot.term.is_none() => {
@@ -12496,6 +12643,7 @@ impl<'a> LiftContext<'a> {
                 width,
                 depth: self.inline_depth,
                 at: 0,
+                untaken: false,
             });
         }
     }
@@ -14687,6 +14835,7 @@ impl<'a> LiftContext<'a> {
                                     width,
                                     depth: self.inline_depth,
                                     at: 0,
+                                    untaken: false,
                                 });
                                 slots.insert(*k, v);
                             }
@@ -17551,6 +17700,22 @@ impl<'a> LiftContext<'a> {
         self.enum_cases = None;
         self.enum_match_scrutinee = None;
 
+        // A selector the walk knows as a constant takes one arm. Every arm
+        // is still lifted (the match is folded to that arm afterwards), but
+        // against the frame as it was at the switch, and the frame after the
+        // switch is the one the taken arm leaves (issue #68).
+        // Outside a loop only: in one, a constant may be the first pass's.
+        let taken_target = match (&scrutinee_val, &scrutinee) {
+            (StackVal::I32(c), SorobanExpr::I32Literal(_) | SorobanExpr::U32Literal(_))
+                if *c >= 0 && self.loop_depth == 0 =>
+            {
+                Some(targets.get(*c as usize).copied().unwrap_or(default_target))
+            }
+            _ => None,
+        };
+        let switch_entry = taken_target.map(|_| self.slot_state_mark());
+        let mut taken_end: Option<Vec<SlotEnd>> = None;
+
         // Build match arms: group discriminants by target block index
         let num_blocks = blocks.len();
         let mut block_to_discriminants: std::collections::HashMap<u32, Vec<usize>> =
@@ -17645,6 +17810,11 @@ impl<'a> LiftContext<'a> {
             // clone of self.stack, so inherited values are NOT the case's own return value).
             let parent_stack_len = self.stack.len();
             let calls_before = LAST_CALL_SITE.with(|c| c.get());
+            if let Some(entry) = &switch_entry {
+                self.slots_back_to(entry);
+            }
+            let arm_from = self.slot_write_log.borrow().len();
+            let exits_before = switch_entry.as_ref().map(|_| exit_arm_snapshot_counts());
             let mut case_ctx = self.child_context();
             case_ctx.lift_structured(blocks[target_idx]);
 
@@ -17661,6 +17831,14 @@ impl<'a> LiftContext<'a> {
             );
             for cont_idx in &continuations {
                 case_ctx.lift_structured(blocks[*cont_idx]);
+            }
+            if taken_target == Some(*target) {
+                taken_end = Some(self.slot_ends_since(arm_from));
+            } else if let Some(before) = &exits_before {
+                // An arm not taken leaves the block by no `br`, and its
+                // stores are none.
+                drop_exit_arm_snapshots_since(before);
+                self.slot_writes_untaken_since(arm_from);
             }
             self.found_host_calls |= case_ctx.found_host_calls;
             // Apply implicit return: if the function has a return type and the case body
@@ -17781,8 +17959,19 @@ impl<'a> LiftContext<'a> {
             let already_covered = sorted_groups.iter().any(|(t, _)| *t == default_target);
             if !already_covered {
                 let parent_stack_len = self.stack.len();
+                if let Some(entry) = &switch_entry {
+                    self.slots_back_to(entry);
+                }
+                let arm_from = self.slot_write_log.borrow().len();
+                let exits_before = switch_entry.as_ref().map(|_| exit_arm_snapshot_counts());
                 let mut case_ctx = self.child_context();
                 case_ctx.lift_structured(blocks[default_idx]);
+                if taken_target == Some(default_target) {
+                    taken_end = Some(self.slot_ends_since(arm_from));
+                } else if let Some(before) = &exits_before {
+                    drop_exit_arm_snapshots_since(before);
+                    self.slot_writes_untaken_since(arm_from);
+                }
                 self.found_host_calls |= case_ctx.found_host_calls;
                 if self.return_type.is_some()
                     && !matches!(case_ctx.stmts.last(), Some(SorobanStmt::Return(_)))
@@ -18121,6 +18310,11 @@ impl<'a> LiftContext<'a> {
                 eprintln!("[DBG_TRACE] MATCH DISCARDED: arms empty (scrutinee={scrutinee:?})");
             }
             return None;
+        }
+        if let (Some(entry), Some(ends)) = (&switch_entry, taken_end) {
+            cov_mark::hit!(constant_switch_leaves_its_taken_arm_s_frame);
+            self.slots_back_to(entry);
+            self.leave_slot_ends(ends);
         }
 
         // A match on a choice between two constants (an `Option` decode's
@@ -21581,7 +21775,7 @@ fn lift_inline_call_in(
     if !ctx.exact_function {
         let mut first: HashMap<(u32, i32), (StackVal, bool)> = HashMap::new();
         for w in &ctx.slot_write_log.borrow()[log_start..] {
-            if w.key.0 >= fid_start {
+            if w.key.0 >= fid_start || w.untaken {
                 continue;
             }
             let e = first.entry(w.key).or_insert_with(|| (w.new.clone(), false));
@@ -25973,6 +26167,29 @@ enum DkVal {
         off: i32,
         stage: u8,
     },
+    /// The dispatcher's `arg`-th argument as an integer the key encoder is
+    /// turning into a `Val` (issue #68: aqua-rewards' `RewardInvDataV2(u32,
+    /// u64)`), see [`ArgForm`]. Nothing but the next step of the same
+    /// encoding accepts it, and only a finished `Val` is a key element.
+    ArgInt {
+        arg: usize,
+        form: ArgForm,
+    },
+}
+
+/// How far an argument is on its way to the `Val` of an integer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ArgForm {
+    /// Its low 32 bits, zero-extended to 64.
+    U32Ext,
+    /// Those, `<< 32`.
+    U32Shl,
+    /// Those, `| 4`: the `U32Val` of its low 32 bits.
+    U32Val,
+    /// The `Val` the SDK's `u64` encoder makes of it
+    /// ([`SdkHelper::U64EncodeOut`]): a small `U64` or a `U64Object`, by
+    /// its size at run time.
+    U64Val,
 }
 
 /// A symbolic value in a protocol-mode evaluation. The arena is deliberately
@@ -31124,6 +31341,27 @@ impl DkEval<'_> {
         {
             return handled;
         }
+        // The SDK's `u64` encoder, given an argument: which of its two
+        // encodings it makes is decided by the value at run time, so the
+        // body cannot be walked. Known by its exact shape, it writes `Ok`
+        // and the `u64` `Val` of that argument.
+        if self.proto.is_none()
+            && let [.., DkVal::StackPtr(out), DkVal::Arg(arg)] = stack.as_slice()
+            && sdk_helper_kind(self.module, target) == Some(SdkHelper::U64EncodeOut)
+        {
+            let (out, arg) = (*out, *arg);
+            stack.truncate(stack.len() - 2);
+            self.store(out, DkVal::I64(0), 8);
+            self.store(
+                out.checked_add(8)?,
+                DkVal::ArgInt {
+                    arg,
+                    form: ArgForm::U64Val,
+                },
+                8,
+            );
+            return Some(());
+        }
         let ft = self.module.get_func_type(target)?;
         let n = ft.params.len();
         if stack.len() < n {
@@ -31410,6 +31648,22 @@ impl DkEval<'_> {
                     };
                     stack.push(DkVal::PtrU32Val { off, stage: 2 });
                 }
+                WI::I64Or
+                    if matches!(stack.as_slice(), [.., a, b]
+                        if matches!((a, b),
+                            (DkVal::ArgInt { form: ArgForm::U32Shl, .. }, DkVal::I64(4))
+                            | (DkVal::I64(4), DkVal::ArgInt { form: ArgForm::U32Shl, .. }))) =>
+                {
+                    let (b, a) = (stack.pop()?, stack.pop()?);
+                    let ((DkVal::ArgInt { arg, .. }, _) | (_, DkVal::ArgInt { arg, .. })) = (a, b)
+                    else {
+                        return None;
+                    };
+                    stack.push(DkVal::ArgInt {
+                        arg,
+                        form: ArgForm::U32Val,
+                    });
+                }
                 WI::I64Or => bin_i64!(|a, b| a | b),
                 WI::I64Xor => bin_i64!(|a, b| a ^ b),
                 WI::I64Shl
@@ -31423,6 +31677,28 @@ impl DkEval<'_> {
                         return None;
                     };
                     stack.push(DkVal::PtrU32Val { off, stage: 1 });
+                }
+                WI::I64Shl
+                    if matches!(
+                        stack.as_slice(),
+                        [
+                            ..,
+                            DkVal::ArgInt {
+                                form: ArgForm::U32Ext,
+                                ..
+                            },
+                            DkVal::I64(32)
+                        ]
+                    ) =>
+                {
+                    stack.pop()?;
+                    let Some(DkVal::ArgInt { arg, .. }) = stack.pop() else {
+                        return None;
+                    };
+                    stack.push(DkVal::ArgInt {
+                        arg,
+                        form: ArgForm::U32Shl,
+                    });
                 }
                 WI::I64Shl => bin_i64!(|a: i64, b: i64| a.wrapping_shl(b as u32)),
                 WI::I64ShrU => bin_i64!(|a: i64, b: i64| ((a as u64) >> (b as u64 & 63)) as i64),
@@ -31482,6 +31758,13 @@ impl DkEval<'_> {
                 }
                 WI::I64ExtendI32U => match stack.pop()? {
                     DkVal::StackPtr(off) => stack.push(DkVal::PtrU32Val { off, stage: 0 }),
+                    // An argument held as an `i32` (a 4-byte cell read
+                    // back, or an `i32` parameter): its low 32 bits,
+                    // whatever wider value the lift keeps for it.
+                    DkVal::Arg(arg) if self.proto.is_none() => stack.push(DkVal::ArgInt {
+                        arg,
+                        form: ArgForm::U32Ext,
+                    }),
                     a => {
                         let a = dk_i32(&a)?;
                         stack.push(DkVal::I64(a as u32 as i64));
@@ -31534,9 +31817,18 @@ impl DkEval<'_> {
                     // pass-through needs a proof the source is genuinely
                     // 32-bit — the tag/type-hinted payloads planned for the
                     // packing-chain tranche.
+                    //
+                    // An argument's cell is read as [`ArgForm::U32Ext`]
+                    // instead: a value that says it is the low 32 bits, which
+                    // is all the encoding that follows may use, and what the
+                    // key is then written with (`.. as u32`).
                     let addr = stack.pop()?;
                     stack.push(match self.load(&addr, *off, 4)? {
                         DkVal::I32(x) => DkVal::I64(x as u32 as i64),
+                        DkVal::Arg(arg) if self.proto.is_none() => DkVal::ArgInt {
+                            arg,
+                            form: ArgForm::U32Ext,
+                        },
                         _ => return None,
                     });
                 }
@@ -46448,6 +46740,48 @@ type DynamicSlotMap = HashMap<(u32, SymTerm, i32), StackVal>;
 /// `(frame_id, offset)` slot, in program order (see `LiftContext::slot_defs`).
 type SlotDefJournal = HashMap<(u32, i32), Vec<StackVal>>;
 
+/// How many frame snapshots each [`SlotExitArms`] block has now.
+fn exit_arm_snapshot_counts() -> HashMap<usize, usize> {
+    SLOT_EXIT_ARMS.with(|r| {
+        r.borrow()
+            .snapshots
+            .iter()
+            .map(|(k, v)| (*k, v.len()))
+            .collect()
+    })
+}
+
+/// Forget the [`SlotExitArms`] snapshots taken since `before`
+/// ([`exit_arm_snapshot_counts`]): the walk of code that does not run.
+fn drop_exit_arm_snapshots_since(before: &HashMap<usize, usize>) {
+    SLOT_EXIT_ARMS.with(|r| {
+        r.borrow_mut().snapshots.retain(|k, v| {
+            v.truncate(before.get(k).copied().unwrap_or(0));
+            !v.is_empty()
+        })
+    });
+}
+
+/// The static frame slots at one point of the walk (see
+/// [`LiftContext::slot_state_mark`]).
+struct SlotStateMark {
+    slots: HashMap<(u32, i32), StackVal>,
+    taints: HashMap<(u32, i32), SlotTaint>,
+    /// The write log's length then.
+    wpos: usize,
+}
+
+/// What a slot holds where a stretch of the walk ends (see
+/// [`LiftContext::slot_ends_since`]).
+struct SlotEnd {
+    key: (u32, i32),
+    value: Option<StackVal>,
+    taint: Option<SlotTaint>,
+    /// The last store to it in the stretch, and that store's width.
+    stored: StackVal,
+    width: u32,
+}
+
 /// One entry of the ordered static-slot write log (see
 /// `LiftContext::slot_write_log`), in simulation order.
 #[derive(Clone, Debug)]
@@ -46470,6 +46804,9 @@ struct SlotWrite {
     depth: u32,
     /// The store instruction, by address; 0 where no one store made it.
     at: usize,
+    /// Made by the walk of a switch arm its constant selector does not take
+    /// (see [`LiftContext::try_recognize_match`]): a store that never runs.
+    untaken: bool,
 }
 
 /// Type alias for the ordered static-slot write log.
@@ -49854,6 +50191,102 @@ mod tests {
             cov_mark::check_count!(option_unwrap_guard_is_the_read_unwrapped, 2);
             crate::decompile(&reordered).expect("decompiles");
         }
+    }
+
+    /// Issue #68: the SDK's `u128` decode stores its status word from a
+    /// result block (`i64.store out, (block (result i64) ..)`), whose `br`
+    /// values the walk leaves under the block's own. The store went to the
+    /// constant beneath it, so the status slot kept what it held before: here
+    /// a `true` the checks on it then never fired on.
+    #[test]
+    fn a_status_stored_from_a_result_block_is_not_the_slot_s_old_value() {
+        let wasm = include_bytes!("../../../../tests/fixtures/sdk30_1/test_byte_store.wasm");
+        cov_mark::check!(store_of_a_result_block_reaches_its_slot);
+        let source = crate::decompile(wasm).expect("decompiles");
+        assert!(!source.contains("= true;"), "{source}");
+    }
+
+    /// Issue #68: a key whose integer part is not recovered stays one hole
+    /// (aqua-rewards' `RewardInvDataV2(u32, u64)`): the slot the key sits in
+    /// is reused for the value read under it, and a variable holding first
+    /// a known key and then that value does not type.
+    #[test]
+    fn a_key_with_an_unknown_integer_part_stays_a_hole() {
+        let wasm = include_bytes!("../../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm");
+        cov_mark::check!(frame_descriptor_key_integer_part_unknown);
+        let source = crate::decompile(wasm).expect("decompiles");
+        assert!(!source.contains("RewardInvData"));
+    }
+
+    /// Issue #68: soroswap's factory copies the key record
+    /// `PairAddressesNIndexed(n)` with the enum's `Clone`, a switch on the
+    /// record's tag, before it encodes the key. The tag is a constant the
+    /// caller just stored, so one arm runs: the copy is that arm's, and the
+    /// encoder's `u32` payload is the key's integer part.
+    #[test]
+    fn a_key_record_copied_by_a_switch_on_its_tag_keeps_its_tag() {
+        let wasm = include_bytes!("../../../../benchmark-data/mainnet/soroswap-CA4HEQTL.wasm");
+        cov_mark::check!(constant_switch_leaves_its_taken_arm_s_frame);
+        cov_mark::check!(frame_descriptor_key_integer_part);
+        let source = crate::decompile(wasm).expect("decompiles");
+        assert!(source.contains("DataKey::PairAddressesNIndexed(total_pairs)"));
+    }
+
+    /// The key evaluator's integer payloads: an argument's 4-byte cell read
+    /// zero-extended is its low 32 bits, `<< 32 | 4` of that its `U32Val`,
+    /// and nothing else is made of either.
+    #[test]
+    fn dk_eval_follows_a_u32_argument_into_its_val() {
+        use crate::wasm::ir::WasmInstr as WI;
+        let m = frame_descriptor_module();
+        let run = |body: Vec<WI>| {
+            let mut ev = DkEval {
+                module: &m,
+                mem: HashMap::new(),
+                sp: DkVal::StackPtr(0),
+                steps: 0,
+                gap_zero: None,
+                limits: DkLimits::STANDARD,
+                proto: None,
+                static_reads: Vec::new(),
+                unlisted_static: false,
+            };
+            ev.store(4, DkVal::Arg(0), 4);
+            ev.run_instrs(&body, &mut [DkVal::StackPtr(0)], 1, 0)
+        };
+        let encode = |tail: Vec<WI>| {
+            let mut body = vec![WI::LocalGet(0), WI::I64Load32U(4)];
+            body.extend(tail);
+            body
+        };
+        let val = |form| Some(Some(DkVal::ArgInt { arg: 0, form }));
+        assert_eq!(run(encode(vec![])), val(ArgForm::U32Ext));
+        assert_eq!(
+            run(encode(vec![WI::I64Const(32), WI::I64Shl])),
+            val(ArgForm::U32Shl)
+        );
+        assert_eq!(
+            run(encode(vec![
+                WI::I64Const(32),
+                WI::I64Shl,
+                WI::I64Const(4),
+                WI::I64Or
+            ])),
+            val(ArgForm::U32Val)
+        );
+        // Any other use is out of model.
+        assert_eq!(run(encode(vec![WI::I64Const(8), WI::I64Shl])), None);
+        assert_eq!(
+            run(encode(vec![
+                WI::I64Const(32),
+                WI::I64Shl,
+                WI::I64Const(6),
+                WI::I64Or
+            ])),
+            None
+        );
+        assert_eq!(run(encode(vec![WI::I64Const(1), WI::I64Add])), None);
+        assert_eq!(run(encode(vec![WI::I64Eqz])), None);
     }
 
     /// Issue #66: fxdao-oracle's func 58 passes Rust's message for
@@ -63425,6 +63858,7 @@ mod tests {
                 width: 8,
                 depth: 0,
                 at,
+                untaken: false,
             };
             ctx.slot_write_log.borrow_mut().push(write(first_write_at));
             ctx.slot_read_log.borrow_mut().push((key, 1, 0x200));
@@ -63452,6 +63886,7 @@ mod tests {
             width: 8,
             depth: 0,
             at: UNCLASSIFIED_AT,
+            untaken: false,
         });
         assert_eq!(ctx.loop_carried_stale_slots(&classes, 0, 0), vec![key]);
     }
