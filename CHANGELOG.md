@@ -160,6 +160,111 @@ contracts add 3936 in twenty functions, the arithmetic and the stored
 amounts left as holes, so the ceilings are 21946 and 236;
 `test_bounded_store` has no hole and matches in all of its 192 cases.
 
+### Fixed — two list lengths compared, and a length guessed into a loop counter's test (issue #66)
+
+Two wrong tests on a list's length, on `main`.
+
+**Two lengths compared.** In a contract built at `opt-level = 3`,
+
+```rust
+if a.len() != b.len() { panic!() }
+```
+
+came out as `if b.len() >= 1 { panic!(); }`: it fires on two lists of
+one item and passes one item against none. The compiler tests the two
+raw values as `(a.len() ^ b.len()) < 2^32`. The walk did not read the
+`xor`, and a later pass (`recover_discarded_len_into_consumer`) wrote
+the last length statement into the unknown's place. A length is a
+`U32Val`, the number in its high half over one tag, so that test asks
+whether the two are equal, and it is read so
+(`two_lengths_compared_through_xor`): `if a.len() != b.len() { panic!();
+}`.
+
+**A length guessed into a loop counter's test.** A loop's body is read
+once. A local the loop writes holds, where it is read before this pass
+wrote it, the first pass's value. The bounds check of `path.get(i)`
+compares that counter with the length, which the contract takes from
+its `U32Val` with `>> 32`; the walk does not follow that shift, so the
+test is unknown. The length's statement, left before the test, was then
+guessed into the hole, against the counter at its start: `if path.len()
+<= 0 { panic!(); }`, on every pass. Where one operand of a compare or of
+arithmetic is such a read, or a value made from one, and the other is
+unknown, the length statements left before it are dropped
+(`tests_a_stale_loop_local_against_an_unknown`), and the test stays a
+hole:
+
+- soroswap `swap_exact_tokens_for_tokens`, `get_amounts_out` and
+  `router_get_amounts_out`: `if path.len() <= 0 { panic!(); }` and `if
+  path.len() <= 1 {` inside the loop over the path, the bounds checks of
+  `path.get(i)` and `path.get(i + 1)`.
+- aqua-amm `fill_liquidity` (and the `aquarius` fixture): `if
+  get_liquidity.len() <= 0 { panic!(); }`, twice, inside its loop over
+  the liquidity calculator's answer.
+
+A loop variable the output declares and updates is read on every pass
+and is not touched by this.
+
+- New fixtures `tests/fixtures/sdk30_1/test_two_lens.wasm` and
+  `test_len_walk.wasm` (`tests/fixtures-src/two_lens`, `len_walk`), each
+  one function at `opt-level = 3`. On the code before this change the
+  equivalence gate saw 192 of `test_two_lens`'s 384 cases diverge; all
+  384 match. `test_len_walk` reaches a hole in 24 of its 72 cases,
+  before and after: its wrong bounds checks sat behind one.
+- Of 2228 one-function builds, seven change, each from a wrong test to
+  the contract's or to a hole: the two-lengths compare, three builds of
+  a loop over neighbouring pairs, two of `if n - i < path.len()` in a
+  loop (it printed `if path.len() > n`), and one of `if path.len() - i
+  == 4` in a loop, whose check before it printed `if path.len() < 0`.
+- Two mainnet contracts change (soroswap, aqua-amm) and one of the 93
+  fixtures besides the new ones (`aquarius`). All 24 mainnet contracts
+  still compile.
+- The equivalence gate runs 115 contracts with 0 divergences. Its hole
+  ceilings go from 22534 to 22558 cases and from 238 to 239 functions:
+  `test_len_walk`'s 24 cases and one function.
+- The plausibility baseline counts the holes: soroswap 233 to 239
+  artifacts (restoration 51.9% to 51.4%) and aqua-amm 468 to 470.
+
+**Tried and not kept.**
+
+- Reading a parameter's length through its `>> 32`. comet's `init` read
+  its two tests of one list's length against another's where it has two
+  holes, but the number then reached arithmetic and conversions that are
+  not read as a length's (PR #288 review): a cast to `i128`, `u64` or
+  `i32` printed without the cast, `x * (a.len() as i128)` stored as the
+  length alone at `opt-level = "s"`, and inside a loop `a.len() - i`
+  printed as `a.len()`. Passing every length through, not a parameter's
+  alone, changed 17 mainnet contracts and left 46 compile errors in
+  seven of them.
+- Making every compare against a first-pass read unknown, whatever the
+  other operand: 4811 lines of mainnet output changed and tests that are
+  right were lost with the wrong ones (`if amount <= 0`, xycloans's
+  repayment check).
+- Keeping a length out of every local a loop writes: a local is reused,
+  and `hash.len() != 32` in soroban-domains became a hole.
+
+**Still wrong**, on `main` and here:
+
+- A loop's counter read at its start anywhere but in a test against an
+  unknown. The new `test_len_walk` prints `if path.get_unchecked(0) ==
+  path.get_unchecked(todo!("unknown value"))` in its loop (the index is
+  the counter), and a one-function build of the same loop over `u32`s
+  tests `if 1 != var_6` against a variable. Both sit behind a hole
+  earlier in the loop. aqua-amm's `swap_chained_strict_receive` prints
+  `if 0 != swaps_chain.len() { if swaps_chain.len() <= 0 { panic!(); }`
+  in the loop that walks the chain backwards.
+- `if a.len() != b.len() { panic!() }` in a contract with a second
+  function, and at `opt-level = "z"`: the check is dropped. The test is
+  a branch out from the middle of a block, which the walk reads past.
+- `if n >= 3 { if items.len() != 5 { panic!() } }` at `opt-level = "s"`:
+  the same, the whole check is dropped.
+- One-function builds from the PR's review, the same before this
+  change: a range test on a length, `if n >= 2 && n <= 5` with `n =
+  path.len()`, prints the compiler's wrapping form `if path.len() - 2 <=
+  3` (`"z"`; at 3, `if path.len() - 8589934592 <= 3`); `if a.len() >
+  b.len() { a.len() } else { b.len() }` prints `a.len()` at 3; and
+  `if a.len() > limit { if !enabled { panic!() } }` prints `if a.len()
+  == 0`.
+
 ### Fixed — a length a compare already read is not written into a lost test (issue #66)
 
 On `main`, in a contract built at `opt-level = 3`:

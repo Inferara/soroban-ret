@@ -62,7 +62,7 @@ run `soroban-ret --info <fixture>` to read it back.
 | `test_contracttrait_path_super.wasm` | rs-soroban-sdk | Trait referenced via `super::` path |
 | `test_workspace_contract.wasm` | rs-soroban-sdk | Multi-crate workspace contract |
 | `sdk30/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the five fixtures-src contracts rebuilt with soroban-sdk 30.0.0 (see below) |
-| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and thirty-two small contracts built only that way (see below) |
+| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and thirty-four small contracts built only that way (see below) |
 
 ## Rebuilds with newer SDKs (`sdk30/`)
 
@@ -357,14 +357,29 @@ joined_len`; its `Cargo.toml` sets the level):
   place: `if items.len() == 0 { panic!(); }`. The test is a hole
   (`sdk30_1_length_a_compare_read_is_not_written_into_a_lost_test`).
 
-Fourteen of the thirty-two carry holes, so the compile-back gate skips them
+Two more at that level, each one function over list parameters
+(`scripts/build-fixtures-sdk.sh 30.1.0 two_lens len_walk`):
+
+- `test_two_lens.wasm` (`tests/fixtures-src/two_lens`): a plain panic
+  unless two lists are as long as each other. The compiler tests the two
+  raw lengths as `(a.len() ^ b.len()) < 2^32`. The `xor` was not read and
+  the second length was written into its place, `if b.len() >= 1 {
+  panic!(); }`; it reads `if a.len() != b.len()`
+  (`sdk30_1_two_lengths_compared_through_xor_read_as_unequal`). No hole.
+- `test_len_walk.wasm` (`tests/fixtures-src/len_walk`): a walk over the
+  neighbouring pairs of a path. Its bounds checks compare the loop's
+  counter with the length, read through a shift that is not followed. The
+  length's statement was guessed into each, with the counter at its
+  start: `if path.len() <= 0`, `if path.len() <= 1`. They are holes
+  (`sdk30_1_length_is_not_guessed_into_a_loop_counter_s_test`).
+
+Fifteen of the thirty-four carry holes, so the compile-back gate skips them
 (not `test_bounded_store`, `test_flag_store`, `test_checked_flag`,
 `test_checked_len`, `test_u32_above`, `test_u32_at`, `test_u32_error`,
 `test_arm_u32`, `test_arm_i32`, `test_i32_at`, `test_i32_pick`,
 `test_arm_len`, `test_len_above`, `test_len_at`, `test_u32_pick`,
-`test_skip_u32`, `test_skip_flag` or `test_skip_read`); the equivalence
-gate
-runs what they do read against the original.
+`test_skip_u32`, `test_skip_flag`, `test_skip_read` or `test_two_lens`);
+the equivalence gate runs what they do read against the original.
 
 ## Reference sources for accuracy scoring
 

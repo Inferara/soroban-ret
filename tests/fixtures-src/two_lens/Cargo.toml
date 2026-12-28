@@ -1,0 +1,35 @@
+# Source for the `tests/fixtures/sdk30_1/test_two_lens.wasm` fixture
+# (issue #66).
+#
+# One function: a plain `panic!()` unless two lists are as long as each
+# other; then a `Symbol` is stored. Built at `opt-level = 3` and passed
+# through `wasm-opt` as usual (`scripts/build-fixtures-sdk.sh 30.1.0
+# two_lens`).
+#
+# At this level the compiler tests the two lengths as `(a.len() ^ b.len())
+# < 2^32`, on the two raw values. The decompiler did not read the `xor`,
+# and the second length was then written into its place: `if b.len() >= 1
+# { panic!(); }`, a check that fires on two lists of one item and passes
+# one item against none. It reads `if a.len() != b.len()`. Built once and
+# the resulting wasm is committed under tests/fixtures/; see
+# tests/fixtures/README.md. Standalone (see the last section) so it is not
+# pulled into the main cargo workspace.
+[package]
+name = "test_two_lens"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = "=26.0.1"
+
+[profile.release]
+opt-level = 3
+overflow-checks = true
+panic = "abort"
+
+[workspace]
