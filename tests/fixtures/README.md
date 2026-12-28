@@ -62,7 +62,7 @@ run `soroban-ret --info <fixture>` to read it back.
 | `test_contracttrait_path_super.wasm` | rs-soroban-sdk | Trait referenced via `super::` path |
 | `test_workspace_contract.wasm` | rs-soroban-sdk | Multi-crate workspace contract |
 | `sdk30/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the five fixtures-src contracts rebuilt with soroban-sdk 30.0.0 (see below) |
-| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and twenty-seven small contracts built only that way (see below) |
+| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and thirty-one small contracts built only that way (see below) |
 
 ## Rebuilds with newer SDKs (`sdk30/`)
 
@@ -316,6 +316,30 @@ scripts/build-fixtures-sdk.sh 30.1.0 u32_pick`):
   else { 2u32 }`
   (`sdk30_1_value_chosen_by_a_u32_order_test_is_read_in_an_inlined_helper`).
 
+Four more in the layout of a build not passed through `wasm-opt`
+(`WASM_OPT=wasm-opt WASM_OPT_LEVEL=-O0 scripts/build-fixtures-sdk.sh
+30.1.0 skip_u32 skip_flag skip_read skip_default`; at `-O0` the binary
+only rewrites the file):
+
+- `test_skip_u32.wasm` (`tests/fixtures-src/skip_u32`) and
+  `test_skip_flag.wasm` (`tests/fixtures-src/skip_flag`), built with the
+  profile `stellar contract init` writes: a check under an `if` (`n > 1`
+  over a length check; `items.len() > 1` over a `bool` check), then a
+  `Symbol` is stored. The `if` is a block whose first branch skips the
+  check. The walk passed over both branches: the store alone. The block
+  is read as the `if` it is
+  (`sdk30_1_check_behind_a_skip_is_written_under_its_if`).
+- `test_skip_read.wasm` (`tests/fixtures-src/skip_read`): under `if n >
+  1`, a `Symbol` is read from storage and stored under another key. The
+  value read is kept in the local `n` arrived in, and the test of `n`
+  before it printed as `n >= 8589934592`, which does not compile. It is
+  `n >= 2`, and the function has no hole
+  (`sdk30_1_test_of_a_u32_parameter_is_read_before_its_local_is_reused`).
+- `test_skip_default.wasm` (`tests/fixtures-src/skip_default`): under `if
+  n < 2`, `get(..).unwrap_or(4)` is stored under another key. The stored
+  value was read as the default on both paths, `&4u32`. It is a hole
+  (`sdk30_1_default_replaced_under_a_skipped_block_is_not_the_value`).
+
 The constants are ones the equivalence gate calls with (it calls a `u32`
 with 0, 1, 2, the maximum and one random value, an `i32` with the minimum,
 -1, 0, 1, the maximum and one random value, a list with none, one and
@@ -323,12 +347,13 @@ three items), so its cases take both sides of each `if`. The inner check
 of the three length fixtures is on three items, so its cases pass it
 and fail it.
 
-Twelve of the twenty-seven carry holes, so the compile-back gate skips them
+Thirteen of the thirty-one carry holes, so the compile-back gate skips them
 (not `test_bounded_store`, `test_flag_store`, `test_checked_flag`,
 `test_checked_len`, `test_u32_above`, `test_u32_at`, `test_u32_error`,
 `test_arm_u32`, `test_arm_i32`, `test_i32_at`, `test_i32_pick`,
-`test_arm_len`, `test_len_above`, `test_len_at` or `test_u32_pick`); the
-equivalence gate
+`test_arm_len`, `test_len_above`, `test_len_at`, `test_u32_pick`,
+`test_skip_u32`, `test_skip_flag` or `test_skip_read`); the equivalence
+gate
 runs what they do read against the original.
 
 ## Reference sources for accuracy scoring
