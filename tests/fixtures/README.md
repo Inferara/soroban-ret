@@ -62,7 +62,7 @@ run `soroban-ret --info <fixture>` to read it back.
 | `test_contracttrait_path_super.wasm` | rs-soroban-sdk | Trait referenced via `super::` path |
 | `test_workspace_contract.wasm` | rs-soroban-sdk | Multi-crate workspace contract |
 | `sdk30/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the five fixtures-src contracts rebuilt with soroban-sdk 30.0.0 (see below) |
-| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and thirty-four small contracts built only that way (see below) |
+| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and thirty-six small contracts built only that way (see below) |
 
 ## Rebuilds with newer SDKs (`sdk30/`)
 
@@ -373,12 +373,32 @@ Two more at that level, each one function over list parameters
   start: `if path.len() <= 0`, `if path.len() <= 1`. They are holes
   (`sdk30_1_length_is_not_guessed_into_a_loop_counter_s_test`).
 
-Fifteen of the thirty-four carry holes, so the compile-back gate skips them
+Two more whose check went missing from the output altogether
+(`scripts/build-fixtures-sdk.sh 30.1.0 two_lens_small shared_panic`):
+
+- `test_two_lens_small.wasm` (`tests/fixtures-src/two_lens_small`):
+  `two_lens`'s function at the default `opt-level = "z"`, with the
+  release profile's `lto` and one codegen unit. The test is a branch from
+  the middle of the function's block to its trap, which is written as its
+  check only for a test of the parameters read exactly; two lists'
+  lengths against each other is one now
+  (`sdk30_1_two_lengths_check_before_a_trap_is_kept`). No hole.
+- `test_shared_panic.wasm` (`tests/fixtures-src/shared_panic`): two
+  functions at `opt-level = 3`, each a plain panic on a check of its
+  parameters and then a store. The panic is one function both call, and
+  each check is a branch around that call (two branches, for `if n > 3 {
+  if items.len() != 5 { panic!() } }`). Both functions came out as the
+  store alone; they read `if a.len() != b.len()` and `if n >= 4 &&
+  items.len() != 5`
+  (`sdk30_1_check_that_branches_around_a_shared_panic_is_kept`). No hole.
+
+Fifteen of the thirty-six carry holes, so the compile-back gate skips them
 (not `test_bounded_store`, `test_flag_store`, `test_checked_flag`,
 `test_checked_len`, `test_u32_above`, `test_u32_at`, `test_u32_error`,
 `test_arm_u32`, `test_arm_i32`, `test_i32_at`, `test_i32_pick`,
 `test_arm_len`, `test_len_above`, `test_len_at`, `test_u32_pick`,
-`test_skip_u32`, `test_skip_flag`, `test_skip_read` or `test_two_lens`);
+`test_skip_u32`, `test_skip_flag`, `test_skip_read`, `test_two_lens`,
+`test_two_lens_small` or `test_shared_panic`);
 the equivalence gate runs what they do read against the original.
 
 ## Reference sources for accuracy scoring

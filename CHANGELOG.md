@@ -160,6 +160,75 @@ contracts add 3936 in twenty functions, the arithmetic and the stored
 amounts left as holes, so the ceilings are 21946 and 236;
 `test_bounded_store` has no hole and matches in all of its 192 cases.
 
+### Fixed — a check that branches around a shared panic, or tests two lists' lengths before a trap, was dropped (issue #66)
+
+Two shapes of `if .. { panic!() }` on a function's parameters that came
+out as nothing: the function printed as the code after the check, and
+accepted every call the contract refuses.
+
+**A branch around the panic.** A contract of two functions at `opt-level
+= 3`, each with a `panic!()`: the panic is one function both call, and
+each check is a `br_if` out when the test passes, then the call.
+
+```rust
+pub fn store_matched(env: Env, a: Vec<u32>, b: Vec<u32>, name: Symbol) {
+    if a.len() != b.len() { panic!() }
+    env.storage().persistent().set(&symbol_short!("k"), &name);
+}
+pub fn store_past_three(env: Env, n: u32, items: Vec<u32>, name: Symbol) {
+    if n > 3 { if items.len() != 5 { panic!() } }
+    env.storage().persistent().set(&symbol_short!("j"), &name);
+}
+```
+
+The walk reads a `br_if` as nothing and went on into the call, which it
+read as `panic!()` on every call; a later pass drops a bare `panic!()`
+standing in front of more code. Both functions printed as their store
+alone. A run of `br_if`s to one label with nothing after it but that
+call (`skips_of_a_bare_trap`: values worked out between them, a list's
+length asked of the host, then a function that only panics, or the trap)
+is a check with its tests' sense turned: the panic is reached exactly
+when none is taken. Where the run is on the function's own line of
+blocks, so that every call reaches it, and each test is a compare read
+exactly (`is_an_exact_test`), the check is written at the run's last
+branch (`write_a_skipped_bare_trap_as_its_guard`): `if a.len() !=
+b.len() { panic!(); }` and `if n >= 4 && items.len() != 5 { panic!();
+}`. A run with a test that is not read exactly is left as it was.
+
+**Two lengths before a trap.** At the default `opt-level = "z"` the first
+function's test is a branch from the middle of the block to its trap.
+Such a branch is already written as its check for a test of the
+parameters that reads the same wherever it stands
+(`is_a_test_of_parameters`); two `Vec` parameters' lengths against each
+other, for equality, is one now. It printed as the store alone and reads
+`if a.len() != b.len() { panic!(); }`.
+
+- New fixtures `tests/fixtures/sdk30_1/test_shared_panic.wasm` (the two
+  functions above, `opt-level = 3`) and `test_two_lens_small.wasm` (the
+  first alone at `"z"`), `tests/fixtures-src/shared_panic` and
+  `two_lens_small`. On the code before this change the equivalence gate
+  saw 440 of `test_shared_panic`'s 768 cases and 240 of
+  `test_two_lens_small`'s 384 diverge; all match now, with no hole.
+- Of 2234 one-function and two-function builds, 13 change, each from no
+  check to the contract's: the two-lengths check at `"z"` alone and with
+  a second function at `"z"` and at 3, five builds not passed through
+  `wasm-opt` of `if items.len() != 5 { panic!() }` at 3, and one of `if
+  n > 3 { if i == -2 { panic!() } }`, which reads `if n >= 4 && i == -2 {
+  panic!(); }`.
+- No mainnet contract and none of the 95 fixtures before these changes.
+- The equivalence gate's hole ceilings stay at 22558 cases and 239
+  functions.
+
+**Still wrong**, before and after:
+
+- The first function in a build where the two lengths are compared
+  after their `>> 32`, in a helper (the default profile without `lto`):
+  the check is dropped. The length is not read through that shift (see
+  the next entry).
+- `if a.len() > b.len() { if !enabled { panic!() } }` in the two-function
+  contract: the check is dropped. Its tests are an order compare of two
+  lengths and a flag, neither read exactly.
+
 ### Fixed — two list lengths compared, and a length guessed into a loop counter's test (issue #66)
 
 Two wrong tests on a list's length, on `main`.

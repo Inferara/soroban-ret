@@ -6400,6 +6400,52 @@ fn sdk30_1_two_lengths_compared_through_xor_read_as_unequal() {
     );
 }
 
+/// `if a.len() != b.len() { panic!() }` at the default `opt-level = "z"`:
+/// the test is a branch from the middle of the function's block to its
+/// trap. Such a branch is written as its check for a test of the
+/// parameters that reads exactly; two lists' lengths against each other
+/// was not one, and the function came out as the store alone.
+#[test]
+fn sdk30_1_two_lengths_check_before_a_trap_is_kept() {
+    cov_mark::check!(branch_to_a_bare_trap_written_as_its_guard);
+    let rust = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_two_lens_small.wasm"
+    ))
+    .unwrap();
+    assert_eq!(
+        fn_body_squashed(&rust, "store_matched"),
+        "{ if a.len() != b.len() { panic!(); } \
+         env.storage().persistent().set(&symbol_short!(\"k\"), &name); }",
+        "{rust}"
+    );
+}
+
+/// Two functions that share one panic, at `opt-level = 3`: each check is a
+/// branch around the call of it (two branches, for `if n > 3 { if
+/// items.len() != 5 { panic!() } }`). The walk read the branch as nothing
+/// and the call as `panic!()` on every call, which was then dropped in
+/// front of the store: both functions came out as the store alone.
+#[test]
+fn sdk30_1_check_that_branches_around_a_shared_panic_is_kept() {
+    cov_mark::check_count!(branch_around_a_bare_trap_written_as_its_guard, 2);
+    let rust = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_shared_panic.wasm"
+    ))
+    .unwrap();
+    assert_eq!(
+        fn_body_squashed(&rust, "store_matched"),
+        "{ if a.len() != b.len() { panic!(); } \
+         env.storage().persistent().set(&symbol_short!(\"k\"), &name); }",
+        "{rust}"
+    );
+    assert_eq!(
+        fn_body_squashed(&rust, "store_past_three"),
+        "{ if n >= 4 && items.len() != 5 { panic!(); } \
+         env.storage().persistent().set(&symbol_short!(\"j\"), &name); }",
+        "{rust}"
+    );
+}
+
 /// `for i in 0..path.len() - 1 { path.get(i); path.get(i + 1); .. }`: the
 /// bounds checks compare the counter with the length, read through a shift
 /// that is not followed. The loop's body is read once, with the counter at

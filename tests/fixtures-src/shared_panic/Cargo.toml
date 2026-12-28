@@ -1,0 +1,38 @@
+# Source for the `tests/fixtures/sdk30_1/test_shared_panic.wasm` fixture
+# (issue #66).
+#
+# Two functions, each a plain `panic!()` on a check of its parameters and
+# then a store: two lists that are not as long as each other, and a list
+# that is not five long when a number is above three. Built at `opt-level
+# = 3` and passed through `wasm-opt` as usual
+# (`scripts/build-fixtures-sdk.sh 30.1.0 shared_panic`).
+#
+# With two functions the panic is one function they both call, and each
+# check is a branch around that call: `br_if` out when the lists are equal
+# (when the number is small, when the length is five), then the call. The
+# decompiler read each branch as nothing and the call as `panic!()` on
+# every call, which a later pass dropped in front of the store: both
+# functions came out as the store alone. They read `if a.len() != b.len()
+# { panic!(); }` and `if n >= 4 && items.len() != 5 { panic!(); }`. Built
+# once and the resulting wasm is committed under tests/fixtures/; see
+# tests/fixtures/README.md. Standalone (see the last section) so it is not
+# pulled into the main cargo workspace.
+[package]
+name = "test_shared_panic"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = "=26.0.1"
+
+[profile.release]
+opt-level = 3
+overflow-checks = true
+panic = "abort"
+
+[workspace]
