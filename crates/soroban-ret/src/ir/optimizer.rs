@@ -8938,6 +8938,33 @@ pub fn propagate_variable_names(
             let_match_names.insert(name.clone(), derived);
         }
     }
+    // Of those, the pairs the code generator writes as one `let x = match p
+    // { .. }` (`try_combine_let_match`): nothing assigns `x` after the match,
+    // and neither the scrutinee nor an arm's value reads it. Only there is
+    // `p` read before `x` is bound.
+    let mut folds_into_its_match: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    for (i, w) in stmts.windows(2).enumerate() {
+        if let (SorobanStmt::Let { name, .. }, SorobanStmt::Match { scrutinee, arms }) =
+            (&w[0], &w[1])
+            && let_match_names.contains_key(name)
+        {
+            let mut later = std::collections::HashSet::new();
+            collect_assign_targets(&stmts[i + 2..], &mut later);
+            let reads = |e: &SorobanExpr| crate::ir::correctness::expr_reads_name(e, name);
+            let read_in_the_match = reads(scrutinee)
+                || arms.iter().any(|arm| {
+                    arm.body
+                        .iter()
+                        .any(|s| matches!(s, SorobanStmt::Assign { value, .. } if reads(value)))
+                });
+            if !later.contains(name) && !read_in_the_match {
+                folds_into_its_match.insert(name.clone());
+            } else {
+                cov_mark::hit!(let_match_left_apart_is_not_named_over_its_param);
+            }
+        }
+    }
 
     // Streaming approach: process each statement sequentially, accumulating
     // renames as we go. This correctly handles shadowed var_N bindings —
@@ -8966,7 +8993,7 @@ pub fn propagate_variable_names(
                         .or_else(|| derive_name_from_expr(value));
                     // `let x = init; match p { .. x = .. }` is one `let x =
                     // match p { .. }`: `p` is read before `x` is bound.
-                    let after = if let_match_names.contains_key(name) {
+                    let after = if folds_into_its_match.contains(name) {
                         i + 2
                     } else {
                         i + 1
@@ -11082,6 +11109,59 @@ mod tests {
         };
         assert_eq!(name(vec![key.clone(), reads("admin")]), "admin_key");
         assert_eq!(name(vec![key, reads("admin"), reads("admin_key")]), "var_7");
+    }
+
+    /// `let mut var_1 = 0; match a { .. var_1 = v .. }` takes the scrutinee's
+    /// name only where the code generator writes the pair as one `let a =
+    /// match a { .. }`. Assigned again after the match it stays two
+    /// statements, and a binding named `a` would be what `match a` reads.
+    #[test]
+    fn a_let_match_assigned_again_is_not_named_over_its_scrutinee() {
+        use SorobanExpr as E;
+        let pair = || {
+            vec![
+                SorobanStmt::Let {
+                    name: "var_1".into(),
+                    mutable: true,
+                    value: E::I64Literal(0),
+                },
+                SorobanStmt::Match {
+                    scrutinee: E::Param("a".into()),
+                    arms: vec![
+                        MatchArm {
+                            pattern: crate::ir::soroban_ir::MatchPattern::EnumVariant {
+                                type_name: "UdtEnum".into(),
+                                variant: "UdtC".into(),
+                                bindings: vec!["val".into()],
+                            },
+                            body: vec![SorobanStmt::Assign {
+                                target: "var_1".into(),
+                                value: E::NamedLocal("val".into()),
+                            }],
+                        },
+                        MatchArm {
+                            pattern: crate::ir::soroban_ir::MatchPattern::Wildcard,
+                            body: vec![],
+                        },
+                    ],
+                },
+            ]
+        };
+        let name_of = |stmts: Vec<SorobanStmt>| {
+            let out = propagate_variable_names(stmts, &[]);
+            let SorobanStmt::Let { name, .. } = &out[0] else {
+                panic!("expected the let to survive, got {:?}", out[0]);
+            };
+            name.clone()
+        };
+        assert_eq!(name_of(pair()), "a");
+        let mut again = pair();
+        again.push(SorobanStmt::Assign {
+            target: "var_1".into(),
+            value: E::I64Literal(7),
+        });
+        cov_mark::check!(let_match_left_apart_is_not_named_over_its_param);
+        assert_ne!(name_of(again), "a");
     }
 
     #[test]

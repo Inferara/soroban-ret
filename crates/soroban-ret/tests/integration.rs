@@ -607,6 +607,13 @@ fn test_decompile_udt() {
         !source.contains("a.a + a + b"),
         "regressed: spurious a.a leak in udt::add (#14)"
     );
+    // Each sum is bound by the `match` on the parameter it is named after.
+    // `let mut a = 0; match a { .. }` reads the new `a` and does not compile.
+    assert_in_fn(
+        &source,
+        "fn add",
+        &["let a = match a {", "let b = match b {", "a + b"],
+    );
     assert!(!source.contains("todo!("), "unexpected todo! artifact");
 }
 
