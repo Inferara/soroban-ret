@@ -160,6 +160,93 @@ contracts add 3936 in twenty functions, the arithmetic and the stored
 amounts left as holes, so the ceilings are 21946 and 236;
 `test_bounded_store` has no hole and matches in all of its 192 cases.
 
+### Fixed — a length a compare already read is not written into a lost test (issue #66)
+
+On `main`, in a contract built at `opt-level = 3`:
+
+```rust
+if items.len() > 1 {
+    if !enabled { panic!() }
+}
+env.storage().persistent().set(&symbol_short!("k"), &name);
+```
+
+came out as
+
+```rust
+if items.len() == 0 { panic!(); }
+```
+
+a check that fires on an empty list, where the contract's never does,
+and never fires where the contract's does. At that level the two tests
+are one, `flag | (len < 2)`, with no branch between them, and the walk
+does not read it: the `if` is left with an unknown test. A later pass
+(`recover_discarded_len_into_consumer`) then finds the statement
+`items.len();` the call left before that `if` and writes the length
+into the unknown's place. That pass is for a length that never reached
+its reader. Here the compare `len < 2` had read it.
+
+When an `i64` compare reads a `.len()`, the statement written for the
+call is now dropped (`drop_the_statement_of_a_len_a_compare_reads`): the
+call is pure and the compare's result carries it. The lost test stays a
+hole: `if todo!("unknown value") { panic!(); }`.
+
+- New fixture `tests/fixtures/sdk30_1/test_joined_len.wasm`
+  (`tests/fixtures-src/joined_len`, the source of `skip_flag` at
+  `opt-level = 3`). With the length in, the equivalence gate saw 72 of
+  its 144 cases diverge; all 144 now reach the hole.
+- Of 2198 one-function builds made to look for this, six change: this
+  contract at `opt-level = 3` (the default `wasm-opt` pass, and `-O2`,
+  `-O3`, `-Oz`), and two with a second length taken before the compared
+  one.
+- Six mainnet contracts lose one guessed length each to a hole, and all
+  24 still compile:
+  - both reflector builds, `set_price`: `if vec.len() >= 8193 { panic!();
+    }`. In the wasm the test is on `min(x, len * 32)`, a bounds check of
+    a fixed buffer, not on the length.
+  - both blend pools: `if map_2.len() != 0 { panic_with_error!(..,
+    InvalidBid) }`. The compare that read the length is `len >= 1`, and
+    what the `if` tests is a value made from its result and lost.
+  - aqua-amm `swap_chained`: `let mut len = swaps_chain.len();`
+    declared a variable that is later given an address. It is declared
+    with a hole, and the later assignment, which was a hole because of
+    the type, is read: `var_10 = token_in;`.
+  - blend-backstop `claim`: `let mut len = pool_addresses.len();`
+    declared a variable that is the map the function fills. The
+    declaration is gone and the later `len = todo!()` is read as
+    `map.set(b_token.clone(), todo!("unknown value"));`. (In
+    `queue_withdrawal` a `let` of a hole that nothing read is now the
+    hole alone.)
+  The two reflector builds I read in the wasm; the other four are judged
+  from the output around them.
+- The equivalence hole ceilings rise from 22282 to 22534 cases and from
+  237 to 238 functions: the fixture's 144, and 108 cases of aqua-amm's
+  `swap_chained` that matched while the guessed length sat unused in the
+  variable and now reach the hole at the function's start. 0
+  divergences.
+- The plausibility baseline counts the new holes: aqua-amm 466 to 468
+  artifacts, the two blend pools 1500 to 1501, the two reflector builds
+  156 to 157.
+
+The statement goes together with any length statements directly before
+it: with only the compared one gone, `a.len(); b.len();` and a compare
+of `b`'s length left `a.len();` next to the lost test, and it came out
+as `if a.len() == 0` (PR #287 review). A length of something that has an
+effect keeps its statement.
+
+**Still wrong**, on `main` and here: the same contract when the compare
+reads the length through a shift. `if a.len() > limit { if !enabled {
+panic!() } }` compares `len >> 32` with `limit >> 32`, the walk loses
+the length at the shift, and the output is still `if a.len() == 0 {
+panic!(); }`; `a.len() < b.len()` gives `if b.len() == 0`. The host
+returns a length as a `u32` value, so the shift is the length itself;
+reading it that way changes 17 mainnet contracts and is left for its
+own change.
+
+The pass still writes a length nothing read into a lost value's place.
+Whether that guess is right where it is left has not been checked case
+by case.
+
 ### Fixed — two wrong values under an `if` in a build not passed through `wasm-opt` (issue #66)
 
 Both are in contracts built with `stellar contract build

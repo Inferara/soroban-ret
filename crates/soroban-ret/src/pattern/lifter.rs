@@ -8298,6 +8298,7 @@ impl<'a> LiftContext<'a> {
             instr as *const _ as usize
         };
         self.loop_entry_store_hole(instr);
+        self.drop_the_statement_of_a_len_a_compare_reads(instr);
         self.lift_instruction_inner(instr);
         self.note_local_get(instr);
         if matches!(
@@ -8305,6 +8306,74 @@ impl<'a> LiftContext<'a> {
             crate::wasm::ir::WasmInstr::Call(_) | crate::wasm::ir::WasmInstr::CallIndirect(_)
         ) {
             self.call_mark = Some(self.stack.len());
+        }
+    }
+
+    /// A `.len()` is written as a statement when it is called, and its value
+    /// goes on the stack. When `instr` compares that value, the length has
+    /// reached its reader: the statement is dropped (the call is pure, and
+    /// the compare's result carries it).
+    ///
+    /// Left in place, a statement `x.len();` followed by a test the walk
+    /// lost is taken for a length that never reached its test, and the test
+    /// is rewritten on the length (`recover_discarded_len_into_consumer`).
+    /// That is a guess about a length nothing read. Here something did, so
+    /// the lost test is not the length (issue #66: `if items.len() > 1 { if
+    /// !enabled { panic!() } }`, compiled at `opt-level = 3` to one test
+    /// `flag | (len < 2)`, was printed as `if items.len() == 0 { panic!();
+    /// }`).
+    ///
+    /// The statement is one of the run of such statements the function
+    /// ends in so far, and the whole run goes. Each of the others had a
+    /// call and this compare after it, so what follows is not its
+    /// immediate reader either; with only the compared one gone, the one
+    /// before it would stand next to the lost test and be written into it
+    /// (PR #287 review: `a.len(); b.len();` and a compare of `b`'s gave
+    /// `if a.len() == 0`).
+    ///
+    /// Only a compare: its result is a test of the length, and nothing of
+    /// the length itself is left on the stack. Only statements the guess
+    /// can use ([`discarded_pure_len`]): a length of something that has an
+    /// effect keeps its statement.
+    fn drop_the_statement_of_a_len_a_compare_reads(&mut self, instr: &crate::wasm::ir::WasmInstr) {
+        use crate::ir::optimizer::discarded_pure_len;
+        use crate::wasm::ir::WasmInstr as W;
+        let pops = match instr {
+            W::I64Eqz => 1,
+            W::I64Eq
+            | W::I64Ne
+            | W::I64LtU
+            | W::I64LtS
+            | W::I64GtU
+            | W::I64GtS
+            | W::I64LeU
+            | W::I64LeS
+            | W::I64GeU
+            | W::I64GeS => 2,
+            _ => return,
+        };
+        // The run of length statements at the end.
+        let run = self
+            .stmts
+            .iter()
+            .rev()
+            .take_while(|s| discarded_pure_len(s).is_some())
+            .count();
+        if run == 0 {
+            return;
+        }
+        let from = self.stack.len().saturating_sub(pops);
+        let start = self.stmts.len() - run;
+        let read = self.stack[from..].iter().any(|v| {
+            matches!(v, StackVal::HostCallResult(e)
+                if self.stmts[start..].iter().any(|s| discarded_pure_len(s) == Some(&**e)))
+        });
+        if read {
+            cov_mark::hit!(statement_of_a_compared_len_dropped);
+            if run > 1 {
+                cov_mark::hit!(len_statements_before_the_compared_one_dropped);
+            }
+            self.stmts.truncate(start);
         }
     }
 
@@ -60425,6 +60494,91 @@ mod tests {
         ]
         .concat();
         assert_eq!(raw(after), [0, 1]);
+    }
+
+    /// The statement written for a `.len()` call is dropped when a compare
+    /// reads the length: the length reached its reader, so a later lost
+    /// test is not rewritten on it (issue #66). It is kept while nothing has
+    /// read the length, when what reads it is not a compare, and when
+    /// another statement was written after it. Length statements directly
+    /// before the compared one go with it, whichever of the run the compare
+    /// reads (PR #287 review). A length of something that has an effect
+    /// keeps its statement.
+    #[test]
+    fn the_statement_of_a_len_a_compare_reads_is_dropped() {
+        use crate::wasm::ir::WasmInstr as WI;
+        // The parameters' types play no part here.
+        let params: Vec<FnParam> = ["a", "b"]
+            .into_iter()
+            .map(|name| FnParam {
+                name: name.to_string(),
+                type_def: ScSpecTypeDef::Val,
+            })
+            .collect();
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let len_of = |object: SorobanExpr| SorobanExpr::MethodCall {
+            object: Box::new(object),
+            method: "len".to_string(),
+            args: vec![],
+        };
+        let len = |p: &str| len_of(SorobanExpr::Param(p.to_string()));
+        // The statements left after `calls` (each a statement and a value
+        // on the stack), then `then`, then `reads`.
+        let left = |calls: &[SorobanExpr], then: Option<SorobanStmt>, reads: &[WI]| {
+            let locals = vec![StackVal::Unknown, StackVal::Unknown];
+            let mut ctx = LiftContext::new(&wasm, &reg, &params, &rt, locals, 2);
+            for call in calls {
+                ctx.stmts.push(SorobanStmt::Expr(call.clone()));
+                ctx.stack
+                    .push(StackVal::HostCallResult(Shared::new(call.clone())));
+            }
+            ctx.stmts.extend(then);
+            for i in reads {
+                ctx.lift_instruction(i);
+            }
+            ctx.stmts.len()
+        };
+        let two = || WI::I64Const(2 << 32);
+        let a = [len("a")];
+        let both = [len("a"), len("b")];
+        {
+            cov_mark::check_count!(statement_of_a_compared_len_dropped, 0);
+            assert_eq!(left(&a, None, &[]), 1);
+            // Shifted or copied, not compared.
+            assert_eq!(left(&a, None, &[WI::I64Const(32), WI::I64ShrU]), 1);
+            assert_eq!(left(&a, None, &[WI::LocalTee(0)]), 1);
+            // A compare of something else.
+            assert_eq!(left(&a, None, &[WI::Drop, two(), WI::I64Eqz]), 1);
+            // Another statement came after the call.
+            let other = SorobanStmt::Expr(SorobanExpr::Panic);
+            assert_eq!(left(&a, Some(other), &[two(), WI::I64LtU]), 2);
+            // The length of a call's result: the statement is the call.
+            let of_a_call = [len_of(SorobanExpr::CurrentContractAddress)];
+            assert_eq!(left(&of_a_call, None, &[two(), WI::I64LtU]), 1);
+        }
+        {
+            cov_mark::check_count!(statement_of_a_compared_len_dropped, 3);
+            cov_mark::check_count!(len_statements_before_the_compared_one_dropped, 0);
+            assert_eq!(left(&a, None, &[two(), WI::I64LtU]), 0);
+            assert_eq!(left(&a, None, &[WI::I64Eqz]), 0);
+            // The length as the right operand.
+            let right = [WI::LocalSet(0), two(), WI::LocalGet(0), WI::I64GeU];
+            assert_eq!(left(&a, None, &right), 0);
+        }
+        // Two lengths in a row: both statements go, whether the compare
+        // reads the second or, from a local, the first.
+        cov_mark::check_count!(len_statements_before_the_compared_one_dropped, 2);
+        assert_eq!(left(&both, None, &[two(), WI::I64LtU]), 0);
+        let first = [
+            WI::LocalSet(1),
+            WI::LocalSet(0),
+            WI::LocalGet(0),
+            two(),
+            WI::I64LtU,
+        ];
+        assert_eq!(left(&both, None, &first), 0);
     }
 
     /// Nested blocks that each trap and branch to every enclosing block are

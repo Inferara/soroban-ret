@@ -62,7 +62,7 @@ run `soroban-ret --info <fixture>` to read it back.
 | `test_contracttrait_path_super.wasm` | rs-soroban-sdk | Trait referenced via `super::` path |
 | `test_workspace_contract.wasm` | rs-soroban-sdk | Multi-crate workspace contract |
 | `sdk30/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the five fixtures-src contracts rebuilt with soroban-sdk 30.0.0 (see below) |
-| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and thirty-one small contracts built only that way (see below) |
+| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and thirty-two small contracts built only that way (see below) |
 
 ## Rebuilds with newer SDKs (`sdk30/`)
 
@@ -347,7 +347,17 @@ three items), so its cases take both sides of each `if`. The inner check
 of the three length fixtures is on three items, so its cases pass it
 and fail it.
 
-Thirteen of the thirty-one carry holes, so the compile-back gate skips them
+One more at `opt-level = 3` (`scripts/build-fixtures-sdk.sh 30.1.0
+joined_len`; its `Cargo.toml` sets the level):
+
+- `test_joined_len.wasm` (`tests/fixtures-src/joined_len`): the source of
+  `skip_flag`. At this level `items.len() > 1` and the flag check are one
+  test, `flag | (len < 2)`, which the decompiler does not read. The
+  length, already read by its compare, was written into the lost test's
+  place: `if items.len() == 0 { panic!(); }`. The test is a hole
+  (`sdk30_1_length_a_compare_read_is_not_written_into_a_lost_test`).
+
+Fourteen of the thirty-two carry holes, so the compile-back gate skips them
 (not `test_bounded_store`, `test_flag_store`, `test_checked_flag`,
 `test_checked_len`, `test_u32_above`, `test_u32_at`, `test_u32_error`,
 `test_arm_u32`, `test_arm_i32`, `test_i32_at`, `test_i32_pick`,

@@ -396,7 +396,15 @@ const EXECUTED_FN_FLOOR: usize = 616;
 /// `get(..).unwrap_or(4)`, and the stored value is a hole where it was the
 /// default on both paths. The 48 cases that take that path reach it. No
 /// case stores the key, so with `4u32` in the output all 120 matched.
-const HOLE_CASE_CEILING: usize = 22282;
+///
+/// 22534 with `joined_len` (issue #66), and with a length a compare had
+/// already read no longer written into a lost value's place. The
+/// fixture's one function printed its lost test as `items.len() == 0`
+/// and diverged in 72 of its 144 cases; the test is a hole, which all 144
+/// reach. aqua-amm's `swap_chained` declared a variable that holds an
+/// address with `swaps_chain.len()`; declared with a hole, the 108 of its
+/// cases that matched reach it at the function's start.
+const HOLE_CASE_CEILING: usize = 22534;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -506,7 +514,9 @@ const HOLE_CASE_CEILING: usize = 22282;
 /// 236: `store_checked` in `arm_check`.
 ///
 /// 237: `copy_below_two` in `skip_default`.
-const HOLE_FN_CEILING: usize = 237;
+///
+/// 238: `store_past_one` in `joined_len`.
+const HOLE_FN_CEILING: usize = 238;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against

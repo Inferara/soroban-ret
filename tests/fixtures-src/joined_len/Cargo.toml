@@ -1,0 +1,34 @@
+# Source for the `tests/fixtures/sdk30_1/test_joined_len.wasm` fixture
+# (issue #66).
+#
+# One function: under `if items.len() > 1`, a plain `panic!()` unless a flag
+# is set; then a `Symbol` is stored. The source of `skip_flag`, built at
+# `opt-level = 3` and passed through `wasm-opt` as usual
+# (`scripts/build-fixtures-sdk.sh 30.1.0 joined_len`).
+#
+# At this level the two tests are one: `flag | (len < 2)`, with no branch
+# between them. The decompiler does not read that test. The length, already
+# read by its compare, was then written into the test's place, giving `if
+# items.len() == 0 { panic!(); }`: a check that never fires where the
+# contract's does. The test is a hole. Built once and the resulting wasm is
+# committed under tests/fixtures/; see tests/fixtures/README.md. Standalone
+# (see the last section) so it is not pulled into the main cargo workspace.
+[package]
+name = "test_joined_len"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = "=26.0.1"
+
+[profile.release]
+opt-level = 3
+overflow-checks = true
+panic = "abort"
+
+[workspace]
