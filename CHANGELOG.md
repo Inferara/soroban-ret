@@ -22,9 +22,9 @@ or not at all (issue #66, which stays open).
 A 0.0.5 section was first written on 2026-12-12 and never tagged or
 published. This one replaces it and covers everything since 0.0.4.
 
-Gates measured on the release branch at `e14f532` (`main` at `7052dd2`, after
-#288, plus this release's `test_udt` fix) with rustc 1.95.0; figures for
-0.0.4 in parentheses:
+Gates measured on the release branch with `main` at `7279ec5` merged in
+(after #290), plus this release's `test_udt` fix, with rustc 1.95.0; figures
+for 0.0.4 in parentheses:
 
 - **Corpus soundness:** 0 hard errors across the 24 mainnet contracts (326).
   All 24 compile (3).
@@ -43,7 +43,7 @@ Gates measured on the release branch at `e14f532` (`main` at `7052dd2`, after
 - **Spec consistency:** 0 dropped or extra functions and 0 arity mismatches
   on 115 contracts (91 fixtures and the corpus). Signatures score 99.4% and
   types 99.3%.
-- **Restoration benchmark:** 86.7% over the 24 mainnet contracts. The
+- **Restoration benchmark:** 86.9% over the 24 mainnet contracts. The
   grader has counted lost return values and unread parameters since 0.0.4,
   so the figure is not comparable with 0.0.4's.
 
@@ -79,6 +79,70 @@ fixtures are byte-identical).
 stack, where the spec-consistency test overflows in a debug build; pushing a
 tag would have stopped at "Run tests", before publishing. It now sets
 `RUST_MIN_STACK` as `build.yml` does.
+
+### Fixed — a storage key with an integer part, and a decode's status read stale (issue #68)
+
+A `DataKey` variant that carries an integer was a lost key. The contract
+builds the key record in its frame, copies it with the enum's `Clone` (a
+switch on the record's tag) and hands the copy to the key's encoder, which
+makes a `Val` of the integer. The walk ran every arm of that switch on one
+frame, so the copy was left with no tag, and the key evaluator stopped at the
+integer.
+
+- A switch whose selector the walk knows as a constant takes one arm: every
+  arm is still lifted, each against the frame as it was at the switch, and the
+  frame afterwards is the one the taken arm leaves. The stores of the other
+  arms are marked as not run, so nothing reads them as what a slot may hold.
+  This applies outside loops only (a helper inlined from a loop body, and
+  the body of a loop rebuilt from the SDK's iterator, count as inside), and
+  only where the taken arm's code runs alone: an arm that
+  reaches its end, or branches to another block of the switch, is walked as
+  before.
+- The key evaluator follows a `u32` or `u64` argument into the `Val` the
+  encoder makes of it (`(x << 32) | 4`, or the SDK's `u64` encoder), and the
+  key's part is that argument.
+- soroswap's factory (`CA4HEQTL`): `all_pairs` reads
+  `DataKey::PairAddressesNIndexed(n)` in its three storage calls, and
+  `create_pair` stores the new pair under
+  `DataKey::PairAddressesNIndexed(total_pairs)` and extends that entry's
+  lifetime. Before, the store had a hole for its key and the `extend_ttl`
+  named `DataKey::TotalPairs`, the key the switch's last arm had left in the
+  frame: a wrong key, now the right one.
+- blend's two pools: `get_reserve_emissions` reads
+  `PoolDataKey::EmisData(reserve_token_index)` in its three storage calls.
+- A key whose integer is not recovered stays one hole. aqua-rewards'
+  `RewardInvDataV2(u32, u64)` keys are in this state: naming the key around
+  two unknown integers made three contracts stop compiling (the slot the key
+  sits in is reused for the value read under it), so the count of storage
+  calls with a lost key in aqua-rewards is unchanged by this entry.
+
+Two wrong readings this uncovered, both fixed:
+
+- The SDK's `u128` decode stores its status word from a result block
+  (`i64.store out, (block (result i64) ..)`). The walk leaves the values of
+  the block's `br`s under the block's own value, so the store took one of
+  them for its address and never reached the slot, which kept whatever it
+  held before. The store now goes to the slot, as an unknown value.
+  - aqua-rewards: 26 reads of a stored `u128` had their failed-decode check
+    removed on the strength of a stale `0`. Each is now
+    `if has(key) { get(key).unwrap(); if todo!() { panic!() } } else { panic!() }`:
+    the check is back, its test a hole (26 more holes in that contract).
+  - Of the 2234 test builds, 120 lose a `let var = true;` and the
+    `if !var { panic!() }` checks on it that could never fire (134 such
+    variables, 284 checks); nothing else in them changes. Four of the
+    `tests/fixtures/sdk30_1` builds are among them.
+- A variable nothing reads, stored the result of a call: the store is the
+  call as a statement. blend's `get_reserve_emissions` kept the raw read of
+  its entry and the entry's decoded first field in one such variable, which
+  does not type (`Option<Val>` assigned a `u64`). A store is left as it is
+  where it is the function's last statement (an expression there would read
+  as the value returned), where it stores a new collection or a storage read
+  with no value type written on it (the variable is what types those), and
+  where the variable's `let` gives it no type.
+
+All 24 mainnet contracts compile, as before. Restoration over the mainnet
+corpus is 86.9% (was 86.7%): soroswap `CA4HEQTL` 91.1% (89.0%), each blend
+pool 78.2% (76.5%), and aqua-rewards has 2639 artifacts (2613).
 
 ### Changed — soroban-rs 30.1.0, and the optimized builds its CLI makes (issue #240)
 

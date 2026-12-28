@@ -108,8 +108,8 @@ checkbox:
 ## Validation gates: measured status
 
 > The current-status figures in this section were re-measured for v0.0.5
-> on the release branch at `e14f532` (`main` at `7052dd2`, after #288, plus that
-> branch's `test_udt` fix);
+> on the release branch with `main` at `7279ec5` merged in (after #290), plus
+> that branch's `test_udt` fix;
 > the history around them records how they got there. The three heavy gates
 > are pinned to **rustc 1.95.0**
 > (`RUSTUP_TOOLCHAIN`, as in `.github/workflows/build.yml`): they are hard
@@ -214,7 +214,7 @@ functions, or more decompilation artifacts). Improvements pass; an intentional
 change refreshes the baseline (`scripts/rebuild-benchmark-baseline.sh`). Runs in
 the default `cargo test`.
 
-The headline restoration figure this produces — **86.7 %**
+The headline restoration figure this produces — **86.9 %**
 (`benchmark-data/baseline.json` → `overall_restoration`) — is the equal-weight
 mean of per-contract `restoration_pct` across the 24 corpus contracts. It is
 **correctness-blind**: it grades how much of each function lifted to concrete
