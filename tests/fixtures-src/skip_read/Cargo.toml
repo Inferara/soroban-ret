@@ -1,0 +1,41 @@
+# Source for the `tests/fixtures/sdk30_1/test_skip_read.wasm` fixture
+# (issue #66).
+#
+# One function: under `if n > 1`, a `Symbol` is read from storage and stored under
+# another key; then the name is stored.
+# Built with the profile `stellar contract init` writes and not passed
+# through `wasm-opt` (`WASM_OPT=wasm-opt WASM_OPT_LEVEL=-O0
+# scripts/build-fixtures-sdk.sh 30.1.0 skip_read`): the layout `stellar
+# contract build --optimize=false` gives.
+#
+# In this layout the value read is kept in the local `n` arrived in. The
+# test of `n` before it was not known for one of the parameter as it
+# arrived, and printed as `n >= 8589934592`, which does not compile.
+# Built once and the resulting wasm is committed under tests/fixtures/;
+# see tests/fixtures/README.md. Standalone (see the last section) so it is
+# not pulled into the main cargo workspace.
+[package]
+name = "test_skip_read"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = "=26.0.1"
+
+# The release profile of a `stellar contract init` project.
+[profile.release]
+opt-level = "z"
+overflow-checks = true
+debug = 0
+strip = "symbols"
+debug-assertions = false
+panic = "abort"
+codegen-units = 1
+lto = true
+
+[workspace]

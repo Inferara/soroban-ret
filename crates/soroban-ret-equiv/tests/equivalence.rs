@@ -391,7 +391,12 @@ const EXECUTED_FN_FLOOR: usize = 616;
 /// 22234 with `arm_check` (PR #281 review): its one function has the check
 /// in an `else` arm, where it is counted as lost, and all 384 of its cases
 /// reach the hole in the store after it.
-const HOLE_CASE_CEILING: usize = 22234;
+///
+/// 22282 with `skip_default` (issue #66): its one function stores
+/// `get(..).unwrap_or(4)`, and the stored value is a hole where it was the
+/// default on both paths. The 48 cases that take that path reach it. No
+/// case stores the key, so with `4u32` in the output all 120 matched.
+const HOLE_CASE_CEILING: usize = 22282;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -499,7 +504,9 @@ const HOLE_CASE_CEILING: usize = 22234;
 /// 235: `store_enabled` is read whole (issue #66).
 ///
 /// 236: `store_checked` in `arm_check`.
-const HOLE_FN_CEILING: usize = 236;
+///
+/// 237: `copy_below_two` in `skip_default`.
+const HOLE_FN_CEILING: usize = 237;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against

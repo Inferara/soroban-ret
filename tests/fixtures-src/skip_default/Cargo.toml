@@ -1,0 +1,41 @@
+# Source for the `tests/fixtures/sdk30_1/test_skip_default.wasm` fixture
+# (issue #66).
+#
+# One function: under `if n < 2`, a stored `u32` is read with a default of 4
+# and stored under another key; then the name is stored.
+# Built with the profile `stellar contract init` writes and not passed
+# through `wasm-opt` (`WASM_OPT=wasm-opt WASM_OPT_LEVEL=-O0
+# scripts/build-fixtures-sdk.sh 30.1.0 skip_default`): the layout `stellar
+# contract build --optimize=false` gives.
+#
+# The default is set before a block the read is in, which a branch skips
+# when the key is there. The value stored was read as the default on both
+# paths: `set(.., &4u32)`. It is neither alone, and is now a hole.
+# Built once and the resulting wasm is committed under tests/fixtures/;
+# see tests/fixtures/README.md. Standalone (see the last section) so it is
+# not pulled into the main cargo workspace.
+[package]
+name = "test_skip_default"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = "=26.0.1"
+
+# The release profile of a `stellar contract init` project.
+[profile.release]
+opt-level = "z"
+overflow-checks = true
+debug = 0
+strip = "symbols"
+debug-assertions = false
+panic = "abort"
+codegen-units = 1
+lto = true
+
+[workspace]

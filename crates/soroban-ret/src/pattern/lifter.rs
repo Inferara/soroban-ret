@@ -13424,6 +13424,23 @@ impl<'a> LiftContext<'a> {
                                 &body_ctx.locals,
                                 post,
                             );
+                            // A body that never reaches the block's end
+                            // (it ends in a `return`, a trap or a branch
+                            // past the block) leaves it only by a branch.
+                            // With no branch to the block's end in it,
+                            // the code after is the first branch's path
+                            // alone, with the locals as they were. With
+                            // one, however deep, that code sees what the
+                            // body wrote on the way to it.
+                            if !is_static_condition(&cond_val) {
+                                let runs_on = !(body_terminates || never_falls_through(post));
+                                self.forget_constants_the_body_replaced(
+                                    &pre_branch_locals,
+                                    &body_ctx.locals,
+                                    post,
+                                    runs_on,
+                                );
+                            }
                             // An inlined helper's result code: preset to one
                             // constant, set to another by the guarded body, then
                             // returned (xycloans's repayment check, issue #73:
@@ -16233,6 +16250,53 @@ impl<'a> LiftContext<'a> {
                 cov_mark::hit!(guarded_constant_left_by_another_exit);
                 *cur = StackVal::Unknown;
                 self.guard_holed_locals.borrow_mut().insert(l);
+            }
+        }
+    }
+
+    /// After `block { c; br_if 0; body }`, a constant a local held before
+    /// it and `body` replaced with a value that is not one is either of the
+    /// two: unknown (issue #66: `let mut c = 0; if n > 1 { c =
+    /// token.balance(..) }` returned `0`, the value of the path that skips
+    /// the body, on both).
+    ///
+    /// Two ways a write reaches the code after the block. `runs_on`: the
+    /// body reaches the block's end, with the values `after`. And a branch
+    /// of the body's own to the block's end, at any depth, carries what
+    /// was written on the way to it ([`written_on_the_way_out`]); `after`
+    /// does not tell those values, so such a local is in doubt whatever it
+    /// holds at the body's end.
+    #[inline(never)]
+    fn forget_constants_the_body_replaced(
+        &mut self,
+        pre: &[StackVal],
+        after: &[StackVal],
+        body: &[super::structurize::StructuredBlock],
+        runs_on: bool,
+    ) {
+        use crate::wasm::ir::WasmInstr;
+        let constant = |v: &StackVal| matches!(v, StackVal::I32(_) | StackVal::I64(_));
+        let carried = written_on_the_way_out(body);
+        let mut instrs: Vec<&WasmInstr> = Vec::new();
+        collect_instrs(body, &mut instrs);
+        for w in instrs {
+            let (WasmInstr::LocalSet(l) | WasmInstr::LocalTee(l)) = w else {
+                continue;
+            };
+            let i = *l as usize;
+            let by_a_branch = carried.contains(l);
+            if let (Some(was), Some(now), Some(cur)) =
+                (pre.get(i), after.get(i), self.locals.get_mut(i))
+                && constant(was)
+                && (by_a_branch || (runs_on && !constant(now)))
+                && cur == was
+            {
+                if by_a_branch && (!runs_on || constant(now)) {
+                    cov_mark::hit!(guarded_constant_carried_out_by_a_branch);
+                }
+                cov_mark::hit!(guarded_constant_replaced_by_the_body);
+                *cur = StackVal::Unknown;
+                self.guard_holed_locals.borrow_mut().insert(*l);
             }
         }
     }
@@ -20219,7 +20283,10 @@ fn lift_function_body_once(
     ctx.func_index = Some(func_index);
 
     let raw_u32_param_locals = Rc::new(unwritten_u32_param_locals(func, params, num_wasm_params));
-    ctx.raw_u32_param_locals = Rc::clone(&raw_u32_param_locals);
+    // For the compares the walk reads; the rewrites below go by the locals
+    // never written.
+    let compared_raw = Rc::new(u32_param_locals_compared_raw(func, params, num_wasm_params));
+    ctx.raw_u32_param_locals = Rc::clone(&compared_raw);
     let bool_param_locals = Rc::new(decoded_bool_param_locals(func, params, num_wasm_params));
     ctx.bool_param_locals = Rc::clone(&bool_param_locals);
 
@@ -20455,7 +20522,7 @@ fn lift_function_body_once(
             fresh_locals,
             num_wasm_params,
         );
-        plain.raw_u32_param_locals = Rc::clone(&raw_u32_param_locals);
+        plain.raw_u32_param_locals = Rc::clone(&compared_raw);
         plain.bool_param_locals = Rc::clone(&bool_param_locals);
         plain.func_index = Some(func_index);
         plain.at_body_top = true;
@@ -23169,6 +23236,59 @@ fn unwritten_u32_param_locals(
     unwritten_param_locals(func, params, num_wasm_params, |t| {
         matches!(t, ScSpecTypeDef::U32)
     })
+}
+
+/// The WASM locals of declared `u32` parameters that hold the incoming raw
+/// `Val` wherever `func` compares one, unsigned, with a constant: those it
+/// never writes, and those it writes only after every such compare.
+///
+/// A build not passed through `wasm-opt` reuses a parameter's local for a
+/// value it reads later (issue #66: `if n > 1 { let x = storage.get(..) }`
+/// keeps `x` in `n`'s local, and the test of `n` before it printed as `n >=
+/// 8589934592`). A write that comes later in the body has not run when an
+/// earlier instruction does, unless a branch goes back: so not for a local
+/// written inside a `loop`.
+fn u32_param_locals_compared_raw(
+    func: &crate::wasm::ir::WasmFunction,
+    params: &[FnParam],
+    num_wasm_params: u32,
+) -> Vec<u32> {
+    use crate::wasm::ir::WasmInstr as WI;
+    let body = &func.body;
+    let compare = |w: &WI| matches!(w, WI::I64LtU | WI::I64GtU | WI::I64LeU | WI::I64GeU);
+    (0..num_wasm_params.min(params.len() as u32))
+        .filter(|&l| matches!(params[l as usize].type_def, ScSpecTypeDef::U32))
+        .filter(|&l| {
+            let writes = |w: &WI| matches!(w, WI::LocalSet(x) | WI::LocalTee(x) if *x == l);
+            let Some(first) = body.iter().position(writes) else {
+                return true;
+            };
+            // Whether each open construct is a `loop`.
+            let mut open: Vec<bool> = Vec::new();
+            for w in body {
+                match w {
+                    WI::Loop { .. } => open.push(true),
+                    WI::Block { .. } | WI::If { .. } => open.push(false),
+                    WI::End => {
+                        open.pop();
+                    }
+                    w if writes(w) && open.contains(&true) => return false,
+                    _ => {}
+                }
+            }
+            let reads = |w: &WI| matches!(w, WI::LocalGet(x) if *x == l);
+            let compared_after = body.windows(3).enumerate().any(|(at, w)| {
+                at + 1 > first
+                    && compare(&w[2])
+                    && ((reads(&w[0]) && matches!(w[1], WI::I64Const(_)))
+                        || (matches!(w[0], WI::I64Const(_)) && reads(&w[1])))
+            });
+            if !compared_after {
+                cov_mark::hit!(u32_param_local_written_after_its_compares);
+            }
+            !compared_after
+        })
+        .collect()
 }
 
 /// The WASM locals of the parameters declared one of `types` that `func`
@@ -42949,6 +43069,87 @@ fn written_before_another_exit(body: &[super::structurize::StructuredBlock]) -> 
     out
 }
 
+/// The locals `body`, the rest of a block, writes on the way to a branch
+/// that leaves the block, at any depth: the code after the block may see
+/// what it wrote. [`written_before_another_exit`] stops at the last node
+/// that holds such a branch; this goes into it, so a write that sits with
+/// the branch in a nested block or an `if` arm counts (PR #286 review).
+///
+/// A nested block or arm before that node which ends in a `return` or a
+/// trap is not on the way as a whole: only what it writes before a branch
+/// of its own out of it is (PR #286 review: `if n < 4 { v = ..; return v
+/// }` before the branch made `v` unknown, where the code after the block
+/// is reached only with the value `v` had).
+fn written_on_the_way_out(body: &[super::structurize::StructuredBlock]) -> Vec<u32> {
+    use super::structurize::StructuredBlock as B;
+    use crate::wasm::ir::WasmInstr;
+    // What `seq`, nodes before a branch, writes on a path that goes on to
+    // it. `hi`: the depth of the block's end, seen from `seq`.
+    fn reaching<'a>(seq: &'a [B], hi: u32, out: &mut Vec<&'a WasmInstr>) {
+        for b in seq {
+            let bodies: [&[B]; 2] = match b {
+                B::Block { body, .. } => [body, &[]],
+                B::IfElse {
+                    then_body,
+                    else_body,
+                    ..
+                } => [then_body, else_body],
+                _ => {
+                    collect_instrs(std::slice::from_ref(b), out);
+                    continue;
+                }
+            };
+            for body in bodies {
+                if diverges_at_end(body) {
+                    // It goes on only by a branch of its own, to its own
+                    // end or to an enclosing one up to the block's.
+                    walk(body, 0, hi + 1, out);
+                } else {
+                    collect_instrs(body, out);
+                }
+            }
+        }
+    }
+    // What `seq` writes on the way to a branch to a depth in `lo..=hi`.
+    // One walk for the whole range: a walk per depth, each walking the
+    // nested bodies per depth again, is exponential in the nesting (PR
+    // #286 review: a 1.7 KB module ran the decompiler out of memory).
+    fn walk<'a>(seq: &'a [B], lo: u32, hi: u32, out: &mut Vec<&'a WasmInstr>) {
+        let Some(last) = seq
+            .iter()
+            .rposition(|b| (lo..=hi).any(|k| branch_targets_depth(std::slice::from_ref(b), k)))
+        else {
+            return;
+        };
+        reaching(&seq[..last], hi, out);
+        match &seq[last] {
+            B::Block { body, .. } => walk(body, lo + 1, hi + 1, out),
+            // A loop can come back to the branch after any write in it.
+            B::Loop { body, .. } => collect_instrs(body, out),
+            B::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                walk(then_body, lo + 1, hi + 1, out);
+                walk(else_body, lo + 1, hi + 1, out);
+            }
+            _ => {}
+        }
+    }
+    let mut instrs: Vec<&WasmInstr> = Vec::new();
+    walk(body, 0, 0, &mut instrs);
+    let mut out: Vec<u32> = Vec::new();
+    for i in instrs {
+        if let WasmInstr::LocalSet(l) | WasmInstr::LocalTee(l) = i
+            && !out.contains(l)
+        {
+            out.push(*l);
+        }
+    }
+    out
+}
+
 /// Can control fall off the end of `blocks`? False only when the last node
 /// provably diverges: `return`, `unreachable` (raw or the issue-#11 safety-net
 /// reclassification), or a nested block that itself diverges at its end with
@@ -60134,6 +60335,331 @@ mod tests {
             let e = run(&mut ctx, l, h, kk, &[WI::I64Eqz]);
             assert!(hole(&e), "{e:?}");
         }
+    }
+
+    /// A `u32` parameter's local written later in the body still holds the
+    /// raw `Val` at a compare before the write (issue #66: an unoptimized
+    /// build keeps a value read under `if n > 1` in `n`'s local). Not when
+    /// a compare of it follows the write, in either operand order, or when
+    /// the write is in a loop, which a branch back can run first.
+    #[test]
+    fn a_u32_param_local_written_after_its_compares_is_read_raw() {
+        use crate::wasm::ir::{BlockType, WasmFunction, WasmInstr as WI};
+        let params = vec![
+            FnParam {
+                name: "n".to_string(),
+                type_def: ScSpecTypeDef::U32,
+            },
+            FnParam {
+                name: "m".to_string(),
+                type_def: ScSpecTypeDef::U32,
+            },
+            FnParam {
+                name: "name".to_string(),
+                type_def: ScSpecTypeDef::Symbol,
+            },
+        ];
+        let raw = |body: Vec<WI>| {
+            let func = WasmFunction {
+                index: 0,
+                type_index: 0,
+                locals: Vec::new(),
+                body,
+            };
+            u32_param_locals_compared_raw(&func, &params, 3)
+        };
+        let k = 2_i64 << 32;
+        let compare = |l: u32| vec![WI::LocalGet(l), WI::I64Const(k), WI::I64LtU, WI::Drop];
+        let write = |l: u32| vec![WI::I64Const(7), WI::LocalSet(l)];
+        let empty = || BlockType::Empty;
+
+        // Never written: both. A symbol parameter is not one.
+        assert_eq!(raw([compare(0), compare(1), compare(2)].concat()), [0, 1]);
+        // `n` is written after its compare; `m` never.
+        {
+            cov_mark::check!(u32_param_local_written_after_its_compares);
+            assert_eq!(raw([compare(0), write(0)].concat()), [0, 1]);
+        }
+        // Written, and never compared: nothing reads it as raw.
+        assert_eq!(raw(write(0)), [0, 1]);
+        // A compare after the write reads what was written.
+        assert_eq!(raw([compare(0), write(0), compare(0)].concat()), [1]);
+        assert_eq!(raw([write(0), compare(0)].concat()), [1]);
+        let reversed = vec![WI::I64Const(k), WI::LocalGet(0), WI::I64GtU, WI::Drop];
+        assert_eq!(raw([write(0), reversed].concat()), [1]);
+        // `local.tee` writes too.
+        let tee = vec![WI::I64Const(7), WI::LocalTee(0), WI::Drop];
+        assert_eq!(raw([tee, compare(0)].concat()), [1]);
+        // The write is in a loop the compare is in: a later turn reads it.
+        let looped = [
+            vec![WI::Loop {
+                block_type: empty(),
+            }],
+            compare(0),
+            write(0),
+            vec![WI::End],
+        ]
+        .concat();
+        assert_eq!(raw(looped), [1]);
+        // In a block it is not: nothing goes back.
+        let blocked = [
+            compare(0),
+            vec![WI::Block {
+                block_type: empty(),
+            }],
+            write(0),
+            vec![WI::End],
+        ]
+        .concat();
+        assert_eq!(raw(blocked), [0, 1]);
+        // After a loop that has ended, a write is in no loop.
+        let after = [
+            compare(0),
+            vec![
+                WI::Loop {
+                    block_type: empty(),
+                },
+                WI::End,
+            ],
+            write(0),
+        ]
+        .concat();
+        assert_eq!(raw(after), [0, 1]);
+    }
+
+    /// Nested blocks that each trap and branch to every enclosing block are
+    /// walked once, not once per depth at every level (PR #286 review: that
+    /// was exponential, and ran out of memory at fourteen levels).
+    #[test]
+    fn written_on_the_way_out_walks_deep_nesting_once() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
+        let flat = |i: Vec<WI>| i.into_iter().map(SB::Instruction).collect::<Vec<SB>>();
+        let levels = 40u32;
+        // `L_i = block { L_(i-1); local i = ..; br_if to each enclosing
+        // block, outermost first; unreachable }`.
+        let mut inner: Vec<SB> = Vec::new();
+        for i in 1..=levels {
+            let mut body = std::mem::take(&mut inner);
+            body.extend(flat(vec![WI::I64Const(1), WI::LocalSet(i)]));
+            for k in (0..=levels - i + 1).rev() {
+                body.extend(flat(vec![WI::LocalGet(0), WI::I64Eqz, WI::BrIf(k)]));
+            }
+            body.push(SB::Instruction(WI::Unreachable));
+            inner = vec![SB::Block {
+                block_type: BlockType::Empty,
+                body,
+            }];
+        }
+        // Then a write, a branch to the block's end, a write, a return.
+        let mut post = inner;
+        post.extend(flat(vec![
+            WI::I64Const(1),
+            WI::LocalSet(levels + 1),
+            WI::LocalGet(0),
+            WI::I64Eqz,
+            WI::BrIf(0),
+            WI::I64Const(1),
+            WI::LocalSet(levels + 2),
+            WI::Return,
+        ]));
+        let mut written = written_on_the_way_out(&post);
+        written.sort_unstable();
+        // Every level's write is before a branch out; the last is not.
+        assert_eq!(written, (1..=levels + 1).collect::<Vec<u32>>());
+    }
+
+    /// `v = 5; block { n > K; br_if 0; v = n; return v }`: the code after
+    /// the block is reached only by the branch, with `v` still `5`. The
+    /// body's write does not make it unknown (PR #286 review: a `return`
+    /// at the top level has emitted no statement, so the body did not look
+    /// like one that ends). The same for a body that ends in a trap.
+    ///
+    /// A body that runs on to the block's end does make it unknown, and so
+    /// does one that leaves by a branch of its own, flat or nested, with
+    /// the write before it: the code after sees either value (PR #286
+    /// review, twice: the constant was kept, and stored). A write after
+    /// the last such branch is not seen.
+    #[test]
+    fn a_constant_is_kept_past_a_skipped_block_that_returns() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
+        let params = vec![FnParam {
+            name: "n".to_string(),
+            type_def: ScSpecTypeDef::U32,
+        }];
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let flat = |i: Vec<WI>| i.into_iter().map(SB::Instruction).collect::<Vec<SB>>();
+        let block = |body: Vec<SB>| SB::Block {
+            block_type: BlockType::Empty,
+            body,
+        };
+        // Locals 1 and 2 after `1 = 5; 2 = 5; block { n > 7; br_if 0; rest }`.
+        let after = |rest: Vec<SB>| {
+            let locals = vec![
+                StackVal::Param("n".to_string()),
+                StackVal::I64(0),
+                StackVal::I64(0),
+            ];
+            let mut ctx = LiftContext::new(&wasm, &reg, &params, &rt, locals, 1);
+            let test = vec![WI::LocalGet(0), WI::I64Const(7), WI::I64GtS, WI::BrIf(0)];
+            let mut blocks = flat(vec![
+                WI::I64Const(5),
+                WI::LocalSet(1),
+                WI::I64Const(5),
+                WI::LocalSet(2),
+            ]);
+            blocks.push(block([flat(test), rest].concat()));
+            ctx.lift_structured(&blocks);
+            (ctx.locals[1].clone(), ctx.locals[2].clone())
+        };
+        let write = |l: u32| {
+            vec![
+                WI::LocalGet(0),
+                WI::I64Const(1),
+                WI::I64Add,
+                WI::LocalSet(l),
+            ]
+        };
+        // `n < 100; br_if k`.
+        let leave = |k: u32| vec![WI::LocalGet(0), WI::I64Const(100), WI::I64LtS, WI::BrIf(k)];
+        let ends = || [vec![WI::Unreachable], vec![WI::LocalGet(1), WI::Return]];
+        let five = || StackVal::I64(5);
+        let kept = (five(), five());
+        {
+            cov_mark::check_count!(guarded_constant_replaced_by_the_body, 0);
+            for end in ends() {
+                assert_eq!(after(flat([write(1), end].concat())), kept);
+            }
+        }
+        // The body runs on to the block's end.
+        assert_eq!(after(flat(write(1))), (StackVal::Unknown, five()));
+        for end in ends() {
+            // A second branch out after the write.
+            let twice = [write(1), leave(0), end.clone()].concat();
+            assert_eq!(after(flat(twice)), (StackVal::Unknown, five()), "{end:?}");
+            // The write and the branch in a nested block.
+            let nested = vec![block(flat([write(1), leave(1)].concat()))];
+            let nested = [nested, flat(end.clone())].concat();
+            assert_eq!(after(nested), (StackVal::Unknown, five()), "{end:?}");
+            // In a nested block that is itself skipped, left by `br`.
+            let skipped = [leave(0), write(1), vec![WI::Br(1)]].concat();
+            let skipped = [vec![block(flat(skipped))], flat(end.clone())].concat();
+            assert_eq!(after(skipped), (StackVal::Unknown, five()), "{end:?}");
+            // In an `if` arm that leaves by `br`.
+            let arm = SB::IfElse {
+                block_type: BlockType::Empty,
+                then_body: flat([write(1), vec![WI::Br(1)]].concat()),
+                else_body: vec![],
+            };
+            let test = flat(vec![WI::LocalGet(0), WI::I64Const(3), WI::I64GtS]);
+            let in_arm = [test, vec![arm], flat(end.clone())].concat();
+            assert_eq!(after(in_arm), (StackVal::Unknown, five()), "{end:?}");
+            // An `if` arm that writes and then returns or traps is not on
+            // the way to a later branch: the code after the block is
+            // reached with the value the local had.
+            let arm = SB::IfElse {
+                block_type: BlockType::Empty,
+                then_body: flat([write(1), end.clone()].concat()),
+                else_body: vec![],
+            };
+            let test = flat(vec![WI::LocalGet(0), WI::I64Const(3), WI::I64GtS]);
+            let dead_end = [test, vec![arm], flat(leave(0))].concat();
+            assert_eq!(after([dead_end.clone(), flat(end.clone())].concat()), kept);
+            // With the body running on, where the walk's own `if` leaves
+            // the local alone: in this bare setting it does not after an
+            // arm that ends in `return`, with no skipped block around it
+            // either.
+            if matches!(end[..], [WI::Unreachable]) {
+                assert_eq!(after(dead_end), kept);
+            }
+            // The same arm, left by a branch of its own after the write.
+            let arm = SB::IfElse {
+                block_type: BlockType::Empty,
+                then_body: flat([write(1), leave(0), end.clone()].concat()),
+                else_body: vec![],
+            };
+            let test = flat(vec![WI::LocalGet(0), WI::I64Const(3), WI::I64GtS]);
+            let goes_on = [test, vec![arm], flat(leave(0)), flat(end.clone())].concat();
+            assert_eq!(after(goes_on), (StackVal::Unknown, five()), "{end:?}");
+            // Only the write before the last branch out is seen.
+            let both = [write(1), leave(0), write(2), end].concat();
+            assert_eq!(after(flat(both)), (StackVal::Unknown, five()));
+        }
+        // The nested, skipped block in a body that runs on.
+        cov_mark::check!(guarded_constant_carried_out_by_a_branch);
+        let skipped = [leave(0), write(1), vec![WI::Br(1)]].concat();
+        assert_eq!(
+            after(vec![block(flat(skipped))]),
+            (StackVal::Unknown, five())
+        );
+    }
+
+    /// After `block { c; br_if 0; body }`, a constant a local held and the
+    /// body replaced with a value that is not one is unknown (issue #66: it
+    /// stayed the constant, the skipping path's value, on both paths). A
+    /// local the body did not write, one it set to another constant, one
+    /// that held no constant, and one the join already gave the body's
+    /// value are left.
+    #[test]
+    fn a_constant_replaced_under_a_skipped_block_is_unknown() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::WasmInstr as WI;
+        let params = vec![FnParam {
+            name: "n".to_string(),
+            type_def: ScSpecTypeDef::U32,
+        }];
+        let wasm = empty_lift_module();
+        let reg = empty_registry();
+        let rt = None;
+        let n = || StackVal::Param("n".to_string());
+        let pre = vec![
+            n(),
+            StackVal::I64(0),
+            StackVal::I64(5),
+            StackVal::I32(9),
+            StackVal::I64(3),
+            StackVal::I64(4),
+        ];
+        let after = vec![
+            StackVal::Unknown,
+            StackVal::Unknown,
+            StackVal::I64(6),
+            StackVal::Unknown,
+            StackVal::Unknown,
+            n(),
+        ];
+        let mut ctx = LiftContext::new(&wasm, &reg, &params, &rt, pre.clone(), 1);
+        // The join took the body's value for local 5.
+        ctx.locals[5] = n();
+        // The body writes every local but 4.
+        let body: Vec<SB> = [
+            WI::LocalSet(0),
+            WI::LocalTee(1),
+            WI::LocalSet(2),
+            WI::LocalSet(3),
+            WI::LocalSet(5),
+        ]
+        .into_iter()
+        .map(SB::Instruction)
+        .collect();
+        cov_mark::check_count!(guarded_constant_replaced_by_the_body, 2);
+        ctx.forget_constants_the_body_replaced(&pre, &after, &body, true);
+        assert_eq!(
+            ctx.locals,
+            vec![
+                n(),
+                StackVal::Unknown,
+                StackVal::I64(5),
+                StackVal::Unknown,
+                StackVal::I64(3),
+                n(),
+            ]
+        );
+        let holed = ctx.guard_holed_locals.borrow();
+        assert!(holed.contains(&1) && holed.contains(&3) && holed.len() == 2);
     }
 
     /// The raw-`Val` mark comes from the bytecode, not from the operand's

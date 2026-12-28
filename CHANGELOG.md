@@ -160,6 +160,89 @@ contracts add 3936 in twenty functions, the arithmetic and the stored
 amounts left as holes, so the ceilings are 21946 and 236;
 `test_bounded_store` has no hole and matches in all of its 192 cases.
 
+### Fixed — two wrong values under an `if` in a build not passed through `wasm-opt` (issue #66)
+
+Both are in contracts built with `stellar contract build
+--optimize=false`, and both are on `main`.
+
+**A test of a `u32` parameter printed as `n >= 8589934592`.** Such a
+build keeps a value it reads later in the local the parameter arrived in:
+
+```rust
+if n > 1 {
+    let x: Symbol = env.storage().persistent().get(&symbol_short!("x")).unwrap();
+    env.storage().temporary().set(&symbol_short!("t"), &x);
+}
+```
+
+`x` goes in `n`'s local. An unsigned compare of a `u32` parameter with a
+constant was read as the number only for a local the function never
+writes, so here it was printed raw, and rustc rejects the literal. A
+write that comes later in the body has not run when the compare does,
+so the local still holds the parameter there
+(`u32_param_locals_compared_raw`): taken when every such compare of the
+local comes before its first write, and no write of it is inside a
+`loop`, which a branch back could run first. The rewrites that go by the
+locals never written (#282, #285) still do.
+
+**A value set under an `if` was read as the constant it held before.**
+
+```rust
+let mut c: i128 = 0;
+if n > 1 { c = token.balance(&b); }
+env.storage().persistent().set(&name, &c);
+c                      // was `0`
+```
+
+and `get(..).unwrap_or(4)` stored as `&4u32`. After `block { c; br_if 0;
+body }` the walk kept the value a local had before the block unless the
+body's was better known. A constant the body replaced with a value that
+is not a constant is neither of the two alone: it is now unknown
+(`forget_constants_the_body_replaced`), and the output has a hole there.
+Where the body ends in a `return` or a trap, the code after the block
+sees only what the body wrote on the way to a branch of its own to the
+block's end: with no such branch it is the first branch's path alone and
+the local is what it was, and a write after the last one is not seen. A
+local written on the way to such a branch, in a nested block or an `if`
+arm too, is unknown whatever it holds at the body's end (PR #286 review,
+four rounds: the constant was lost past a body that returns, then kept
+past a second branch after the write, then kept when the write and the
+branch sat together in a nested block, then lost to a write in an `if`
+arm that returns before the branch). A nested block or arm that ends in
+a `return` or a trap is on the way only by a branch of its own.
+Not wider: taking any replaced value for unknown turned nine fixtures'
+correct `a + b` and stored arguments into holes.
+
+Measured on 2190 one-function contracts built with soroban-sdk 30.1.0: 6
+change, all unoptimized builds. Four printed the raw test and now read
+`n >= 2` or `n <= 1`; three of those have no hole and match the original
+in every case of the equivalence gate, and one returns a hole where it
+returned `5`. One returned `0` and one stored `4u32`; both are holes
+now. None diverges. Mainnet output and every earlier fixture's are
+unchanged.
+
+Before, the four with the raw test did not compile, so the equivalence
+gate did not run them. It ran the other two and found no divergence: it
+has no case that reaches either wrong value (the call of another
+contract fails in its environment, and it stores nothing under the key
+the default stands in for). So for `4u32` the gate's count gets worse:
+120 of 120 cases matched, and now 72 match and 48 reach the hole.
+
+Two contracts hold it: `test_skip_read` (no hole, 120 of 120 cases match)
+and `test_skip_default` (a hole for the stored value; 72 of 120 cases
+match and 48 reach it). Those 48 cases and that one function are added
+to the equivalence gate's hole ceilings: 22282 cases in 237 functions,
+from 22234 in 236.
+
+Still wrong in these builds, as on `main`: a contract call or a storage
+read under an `if` on an `Option` or on a `u32` can lose its `if` and run
+on every call (`if oa.is_none() { token.transfer(..) }`, `let mut c = 5;
+if n > 1 { c = get(..).unwrap_or(8) }`); a value set under an `if` from a
+parameter (`let mut c = m; if n > 1 { c = get(..).unwrap() }`) is read as
+the parameter; a check on an `i128` or a `u64` under an `if` is lost; a
+check after a contract call under `if oa.is_none()` is an unconditional
+`panic!()`.
+
 ### Fixed — a check under an `if` is kept in a build not passed through `wasm-opt` (issue #66)
 
 `stellar contract build --optimize=false` at the default `opt-level =
@@ -226,9 +309,10 @@ Not fixed here, each as on `main`:
   returns the `u32` it tested (an encode), stores a number, calls another
   contract, or tests a struct field. Its check under the `if` is still
   lost. Three such, found while reproducing the review: a storage read
-  under `if n > 1` prints the test as `n >= 8589934592`; an `i128` set
-  under `if n > 1` and returned comes back as `0`; a check after a
-  contract call under `if oa.is_none()` is an unconditional `panic!()`.
+  under `if n > 1` prints the test as `n >= 8589934592` and an `i128`
+  set under `if n > 1` and returned comes back as `0` (both fixed by the
+  entry above); a check after a contract call under `if oa.is_none()` is
+  an unconditional `panic!()`.
 
 ### Fixed — a check under an `if` on a list's length stays under it (issue #66)
 
