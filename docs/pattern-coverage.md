@@ -96,9 +96,10 @@ checkbox:
 
 - Source for the tests above: `crates/soroban-ret/tests/integration.rs`.
 - Smoke list of every fixture exercised today:
-  `ALL_FIXTURES` constant in the same file (40 entries; `tests/fixtures/`
-  holds 43 `.wasm` in total, of which 39 are the `test_*.wasm` the
-  compile-back and equivalence gates sweep).
+  `ALL_FIXTURES` constant in the same file (44 entries; `tests/fixtures/`
+  holds 95 `.wasm` in total, of which 91 are the `test_*.wasm` the
+  compile-back and equivalence gates sweep: 43 at the top level, 9 rebuilt
+  with SDK 30.0.0 in `sdk30/` and 39 built with SDK 30.1.0 in `sdk30_1/`).
 - Snapshots: `crates/soroban-ret/tests/snapshots/`.
 - For **quantitative** accuracy measurement (per-contract scoring against a
   reference Rust source), see the `soroban-ret-accuracy` crate
@@ -106,8 +107,9 @@ checkbox:
 
 ## Validation gates: measured status
 
-> The headline figures in this section (corpus soundness, functional
-> equivalence) were re-measured for v0.0.5 against `main` at `2455fd2`;
+> The current-status figures in this section were re-measured for v0.0.5
+> on the release branch at `e14f532` (`main` at `7052dd2`, after #288, plus that
+> branch's `test_udt` fix);
 > the history around them records how they got there. The three heavy gates
 > are pinned to **rustc 1.95.0**
 > (`RUSTUP_TOOLCHAIN`, as in `.github/workflows/build.yml`): they are hard
@@ -136,14 +138,14 @@ every fixture reports in `contractmetav0`.
 - `… -- --against accuracy-baseline.json --tolerance 0.5` — regression gate
   (exit 1 if any contract drops > 0.5 pp from the committed baseline).
 
-Current status (v26.0.1): **98.3 % overall** over 37 scored contracts
-(`liquidity_pool` and `sub_u64` are skipped for lacking a reference source —
-`sub_u64` is a decompiler-authored fixture added with the `checked_sub`
-recovery, not an SDK example), every complexity
-level meets its target (L1 = 100 %, L2 = 100 %, L3 = 100 %, L4 = 100 %,
-L5 = 96.6 % ≥ 80 %). `import_contract` (74.3) and `logging` (70.0, release WASM
-strips `log!`) sit below their individual level targets but are absorbed by the
-level averages. The committed baseline is `accuracy-baseline.json` at the repo
+Current status (v26.0.1): **98.2 % overall** over 37 scored contracts
+(`guard_multi`, `guard_panic`, `has_guard`, `liquidity_pool`, `select_folds`
+and `sub_u64` are skipped for lacking a reference source — all but
+`liquidity_pool` are decompiler-authored fixtures, not SDK examples), every
+complexity level meets its target (L1 = 100 %, L2 = 100 %, L3 = 99.3 %,
+L4 = 100 %, L5 = 96.6 % ≥ 80 %). `import_contract` (74.3) and `logging` (70.0,
+release WASM strips `log!`) sit below their individual level targets but are
+absorbed by the level averages. The committed baseline is `accuracy-baseline.json` at the repo
 root; refresh it via an explicit PR when output changes intentionally.
 
 ### Compile-back fidelity (`scripts/check-compilable.sh`)
@@ -157,20 +159,20 @@ SDK the generated code targets; the fixtures under `tests/fixtures/sdk30/` and
 `compile_back` test gate (`SOROBAN_RET_COMPILE_BACK=1`) wraps it with a 95 %
 floor.
 
-Current status: **38 pass / 0 fail / 4 skip of 42 fixtures — 100 % of the
+Current status: **71 pass / 0 fail / 20 skip of 91 fixtures — 100 % of the
 non-skipped** (gate passes; floor is 95 %). A fixture whose output holds a
-`todo!()` hole is skipped, not counted as a pass. **`test_liquidity_pool`** is
-one of the four: `deposit` mints `min(shares_a, shares_b)`, and one operand of
-that `min` is not recovered, so the two stored share values are honest holes
-(issue #74). Before issue #80 its output had no hole only because a wasm
-`select` rendered its first operand whatever the condition, and it then failed
-to compile back with 3 hard errors.
+`todo!()` hole is skipped, not counted as a pass: `check-compilable.sh`
+treats any output containing `todo!` as unscoreable. The 20 are
+`test_constructor`, `test_events`, `test_events_ref`, `test_import_contract`,
+`sdk30/test_events` and 15 of the `sdk30_1/` fixtures. `test_liquidity_pool`
+has had no hole since issue #74 and compiles back.
 
-Note the difference in denominator between the two fixture gates: compile-back
-sweeps the 42 `test_*.wasm` fixtures, while `ALL_FIXTURES` (the artifact-sweep
-in `integration.rs`) covers 43. `check-compilable.sh` *skips* any output
-containing `todo!` as unscoreable; currently 4 are skipped, so the pass rate
-is over the other 38.
+The floor can hide a failure: from #229 until the v0.0.5 release branch,
+`test_udt` (both builds) did not compile back, and the gate passed at 97 %.
+
+The compile-back and equivalence gates sweep the 91 `test_*.wasm` fixtures
+(top level, `sdk30/` and `sdk30_1/`), while `ALL_FIXTURES` (the
+artifact-sweep in `integration.rs`) covers 44.
 
 Two earlier compile-fidelity codegen fixes landed in
 `crates/soroban-ret/src/ir/optimizer.rs`:
@@ -192,9 +194,9 @@ only covers the SDK fixtures), this gate checks the generated Rust against the
 contract's **own** `contractspecv0` — so it covers **every** contract including
 the 24 mainnet corpus contracts that have no reference source. It builds the
 expected interface from the spec (via the same `generate_type_ident` codegen
-uses) and asserts, across all 63 contracts (39 fixtures + 24 corpus): **0**
+uses) and asserts, across all 115 contracts (91 fixtures + 24 corpus): **0**
 dropped/extra functions and **0** arity mismatches on both halves, with mean
-signature similarity **98.9 %** and type similarity **98.6 %**. Runs in the
+signature similarity **99.4 %** and type similarity **99.3 %**. Runs in the
 default `cargo test` (decompile + `syn`, no wasm build; ~12 s).
 
 Run it explicitly:
@@ -212,7 +214,7 @@ functions, or more decompilation artifacts). Improvements pass; an intentional
 change refreshes the baseline (`scripts/rebuild-benchmark-baseline.sh`). Runs in
 the default `cargo test`.
 
-The headline restoration figure this produces — **88.1 %**
+The headline restoration figure this produces — **86.7 %**
 (`benchmark-data/baseline.json` → `overall_restoration`) — is the equal-weight
 mean of per-contract `restoration_pct` across the 24 corpus contracts. It is
 **correctness-blind**: it grades how much of each function lifted to concrete
@@ -283,10 +285,8 @@ every mainnet corpus contract and `cargo check`s the result for
 lifter emitted: output that *looks* like code but does not type-check. The
 metric is "wrong output", not "incomplete output".
 
-Current status (v0.0.5): **195 hard errors across 24 contracts** (ceiling
-195), with **7 contracts compiling cleanly**: `arb-bot`, `digicus`,
-`fxdao-liquidity-locking-pool`, `fxdao-oracle`, `unknown-oracle`, `xycloans`
-and `ybx-claim`.
+Current status (v0.0.5): **0 hard errors across 24 contracts** (ceiling 0):
+**all 24 compile**.
 The steps below 250 are recorded in the `ERROR_CEILING` docstring and the
 v0.0.5 CHANGELOG entries.
 Down from 1042 at the start of the v0.0.4 cycle, and up from 303: the
@@ -366,46 +366,47 @@ authorization enforced and once with it mocked, and compares the outcomes (lower
 decompiler correctness limitation; the gate is a ratchet on the divergence
 count, like the corpus-soundness gate.
 
-Current baseline (v0.0.5): **233 of 236 functions / 11580 cases executed;
-76 contracts checked (52 fixtures + all 24 mainnet corpus), 0 errored, 0
+Current baseline (v0.0.5): **694 of 702 functions / 71517 cases executed;
+115 contracts checked (91 fixtures + all 24 mainnet corpus), 0 errored, 0
 divergences** (ceiling 0). A contract whose divergences first appear when
 it starts compiling can be given a ceiling of its own
 (`KNOWN_DIVERGENT_CONTRACTS`; the gate fails if a listed contract is not
-executed); none is listed. Of those cases 74.7 % match, 2620 of them on a
-returned value; **2929 cases in 38 functions reach a `todo!()` hole** and
-are counted as unverified, neither a match nor
+executed); none is listed. Of those cases 68.5 % match, 8778 of them on a
+returned value, in 294 functions; **22558 cases in 239 functions reach a
+`todo!()` hole** and are counted as unverified, neither a match nor
 a divergence (the recompiled contract fails with a reserved error code at a
-hole, so a hole is told apart from wrong code). Seven corpus contracts
-recompile and run: `arb-bot`, `digicus`, `fxdao-liquidity-locking-pool`,
-`fxdao-oracle`, `unknown-oracle`, `xycloans` and `ybx-claim`. When xycloans ran for the
+hole, so a hole is told apart from wrong code). The match rate is below the
+74.7 % measured when 7 corpus contracts compiled: the other 17 run now, and
+so do the fixtures added to pin shapes that are still holes, and a case that
+reaches a hole is not a match. All 24 corpus contracts
+recompile and run. When xycloans ran for the
 first time, 38.3 % of its 1120 cases
 matched and 491 diverged: 378 lost a guard (`amount <= 0`,
 `balance < amount`), 88 trapped in getters that return in the original, 16
 `initialize` cases returned where the original fails, and 5
 `withdraw_matured` cases trapped; the compile error had hidden all of them.
-All 491 are fixed: 1048 of its cases match (93.6 %) and 72 reach a hole.
+All 491 are fixed: 93.6 % of its cases match and the rest reach a hole.
 
 A case matches only if the return outcome **and the call's effects** are
 equal: the contract events published, the ledger afterwards (every entry of
 every contract), the lifetime of every entry, and under mocked auth the
 recorded authorizations. Effects are compared when both sides return a value
 (a failed call is rolled back). What that comparison actually covered among
-the matching cases: **a published event in 4 functions** (248 cases),
-**a ledger write in 18 functions** (234 cases), **an authorization in 9
-functions** (42 cases), and **no lifetime-only change**, which remains a gap.
+the matching cases: **a published event in 11 functions** (305 cases),
+**a ledger write in 77 functions** (3668 cases), **an authorization in 37
+functions** (490 cases), and **a lifetime-only change in 19 functions**
+(82 cases).
 The events fixtures' `transfer` still reaches the `to_muxed_id` hole, in the
 SDK 26 and SDK 30 builds alike.
 
 Each function runs as registered and in up to three further **states** that
 the original contract reaches (a call that returns a value and changes the
 ledger builds the next one; the recompiled contract is then put in the
-original's place in that ledger). 5786 cases run in a built state, in the
-12 contracts that have one; **24 functions match on a returned value there**.
+original's place in that ledger). 49120 cases run in a built state, in the
+58 contracts that have one; **152 functions match on a returned value there**.
 
-**17 of the 76 are reported `not_recompilable`** and are therefore never
-executed, all of them mainnet corpus contracts. The seven corpus contracts
-that recompile are the seven the corpus-soundness gate reports as
-clean-compiling.
+**None of the 115 is reported `not_recompilable`**: every fixture and all 24
+mainnet corpus contracts recompile and are executed.
 
 Limits that remain: the states are the ones a short greedy search reaches;
 effects are compared only for calls that return a value; cost / budget and
@@ -424,9 +425,8 @@ populate-loop and returns an empty `Vec`" no longer holds.
 
 **Coverage is limited**: every function in a contract that recompiles is
 executed (≤48 input vectors per function, each under both auth modes) except
-`__constructor`/`__check_auth` — 147 of 149 today. The built states are the
-ones a short greedy search reaches, not every reachable state, and no
-matching case publishes an event yet (see above). Contracts
+`__constructor`/`__check_auth` — 694 of 702 today. The built states are the
+ones a short greedy search reaches, not every reachable state. Contracts
 whose output does not recompile are skipped. The gate prints every skipped function with its reason and a
 count of functions blocked per parameter type; `SOROBAN_RET_EQUIV_REPORT=<path>`
 writes the same as JSON. It is a

@@ -7,6 +7,79 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.5] - 2026-12-28
+
+The SDK 30.1 release, and the first in which every mainnet contract in the
+corpus compiles. soroban-ret now builds on soroban 30.1.0. It reads contracts
+built with **soroban-sdk 20 through 30 (protocol 20 through 30)**, measured on
+builds from 20.0.3 to 26.0.1, on 30.0.0 and on 30.1.0, the last as
+stellar-cli 30.1 builds them (passed through `wasm-opt`). The Rust it
+generates targets **soroban-sdk 30.1.0**. Two themes ran through the cycle:
+values that compiled but were wrong (issue #80), each now either recovered or
+an honest `todo!()`, and checks that came out as `if todo!() { panic!() }`
+or not at all (issue #66, which stays open).
+
+A 0.0.5 section was first written on 2026-12-12 and never tagged or
+published. This one replaces it and covers everything since 0.0.4.
+
+Gates measured on the release branch at `e14f532` (`main` at `7052dd2`, after
+#288, plus this release's `test_udt` fix) with rustc 1.95.0; figures for
+0.0.4 in parentheses:
+
+- **Corpus soundness:** 0 hard errors across the 24 mainnet contracts (326).
+  All 24 compile (3).
+- **Functional equivalence:** 0 divergences (4) over 71517 cases in 115
+  contracts, none of them left out for not recompiling. 694 of 702 functions
+  are executed (the other 8 are constructors and one `__check_auth`, not
+  callable directly), 294 of them match on a returned value, and the
+  behavioral match is 68.5%. 22558 cases in 239 functions reach a `todo!()`
+  hole; they count as unverified, not as matches. Since 0.0.4 the gate runs
+  every function, runs functions in state the original reaches, and compares
+  events, ledger writes, lifetimes and authorizations, so its match rate is
+  not comparable with 0.0.4's 99.2%.
+- **Compile-back:** 71 of 71 non-skipped fixtures compile (100%); 20 are
+  skipped because they contain holes.
+- **Accuracy:** 98.2% over 37 scored fixtures.
+- **Spec consistency:** 0 dropped or extra functions and 0 arity mismatches
+  on 115 contracts (91 fixtures and the corpus). Signatures score 99.4% and
+  types 99.3%.
+- **Restoration benchmark:** 86.7% over the 24 mainnet contracts. The
+  grader has counted lost return values and unread parameters since 0.0.4,
+  so the figure is not comparable with 0.0.4's.
+
+### Fixed — a sum bound by a `match` on the parameter it is named after compiles again
+
+- `test_udt`'s `add(a, b)` reads `let a = match a { .. }; let b = match b
+  { .. }; a + b`. Since the change that stopped a `let` and the `if` or
+  `match` after it from being joined when they read the binding, it came out
+  as `let mut a = 0; match a { .. }`: the `match` then read the new integer
+  `a`, and the fixture (both builds) stopped compiling back.
+- A parameter of the binding's name is not the binding. The scrutinee and
+  the arms' values are evaluated before the `let` binds, so the two
+  statements are joined again when only the parameter is read; a read of the
+  binding itself still keeps them apart.
+- A payload the arm's own pattern binds under that name is not the binding
+  either (`UdtC(val) => val as i64` for a parameter called `val`).
+- The pass that names a binding after the scrutinee counted on the join.
+  Where the binding is assigned again after the `match` (in a `for` body
+  too), or read inside it, the pair stays two statements, and the binding
+  now keeps a name of its own.
+
+Not changed: at the top level of a function that returns nothing, and in a
+`while` body, statements are written one at a time and the pair is never
+joined, so such a binding still takes the parameter's name there. No
+contract in the corpus or the fixtures has the shape.
+
+Only `test_udt`'s output changes (the 24 mainnet contracts and the other 91
+fixtures are byte-identical).
+
+### Fixed — the release workflow runs its tests with the stack the build workflow gives them
+
+`publish.yml` ran `cargo test --workspace` at the default 2 MiB test-thread
+stack, where the spec-consistency test overflows in a debug build; pushing a
+tag would have stopped at "Run tests", before publishing. It now sets
+`RUST_MIN_STACK` as `build.yml` does.
+
 ### Changed — soroban-rs 30.1.0, and the optimized builds its CLI makes (issue #240)
 
 The spec and meta parsers are soroban-spec / soroban-meta 30.1.0, and the
@@ -1148,36 +1221,110 @@ less than half the memory. A trial lift copied every abstract value it could
 see; the copies now share their parts until one is changed. The output is
 unchanged.
 
-## [0.0.5] - 2026-12-12
+### Fixed — the changes that took the corpus from 7 compiling contracts to all 24 (issues #66, #140, #149, #239, #243)
 
-The SDK 30 and silent-wrong release. soroban-ret now builds on soroban 30.0.0.
-It reads contracts built with **soroban-sdk 20 through 30 (protocol 20 through
-30)**, measured on builds from 20.0.3 to 26.0.1 and on 30.0.0. The Rust it
-generates targets **soroban-sdk 30.0.0**. The cycle's main theme was values
-that compiled but were wrong (issue #80): each such value is now either
-recovered or an honest `todo!()`.
+The pull requests below were recorded in their own descriptions and in the
+`ERROR_CEILING` history of `crates/soroban-ret/tests/corpus_soundness.rs`
+rather than here. One line each, newest first:
 
-Gates measured at `2455fd2` (`main` after #184) with rustc 1.95.0; figures
-for 0.0.4 in parentheses:
-
-- **Corpus soundness:** 195 hard errors across the 24 mainnet contracts
-  (326). 7 contracts compile cleanly (3): arb-bot, digicus,
-  fxdao-liquidity-locking-pool, fxdao-oracle, unknown-oracle, xycloans and
-  ybx-claim.
-- **Functional equivalence:** 0 divergences (4) over 11580 cases in 76
-  contracts. 233 of 236 functions in recompilable contracts are executed,
-  156 of them match on a returned value, and the behavioral match is 74.7%.
-  2929 cases in 38 functions reach a `todo!()` hole; they count as
-  unverified, not as matches. Since 0.0.4 the gate runs every function,
-  runs functions in state the original reaches, and compares events, ledger
-  writes, lifetimes and authorizations, so its match rate is not comparable
-  with 0.0.4's 99.2%.
-- **Compile-back:** 47 of 47 non-skipped fixtures compile (100%); 5 are
-  skipped because they contain holes.
-- **Accuracy:** 98.0% over 37 scored fixtures.
-- **Spec consistency:** 0 dropped or extra functions and 0 arity mismatches
-  on the fixtures and the corpus. Signatures score 99.1% and types 98.9%.
-- **Restoration benchmark:** 86.9% over the 24 mainnet contracts.
+- Leave the result of 256-bit fixed-point helpers unknown instead of inlining
+  them (#279, issue #66)
+- Keep a constant integer's type where nothing else types it (#278, issue #66)
+- Give each contract call an identity; with #275 and #276 (#274, issue #66)
+- Read a constant plain-integer argument as the number (#277, issue #66)
+- Recover aqua's ownership transfers and lost guards (#273, issue #66)
+- Check the role aqua-rewards checks (#272, issue #66)
+- Fill in aqua's admin checks and pool lookups (#271, issue #66)
+- aqua-amm compiles, and with it the whole corpus (#270, issue #66)
+- blend-backstop and the blend pools compile (#268, issue #66)
+- Read blend's and comet's getters; keep a helper's return its own (#267,
+  issue #66)
+- Aqua: right keys and defaults, u64 getters; aqua-rewards compiles (#266,
+  issue #66)
+- Keep the code after a contract error that lost its condition (#264, issue
+  #66)
+- Fix soroban-domains' 180 divergences: a looping check's exit, a getter's
+  test (#262, issue #66)
+- Equivalence: compare contracts in states that store telling numbers (#260,
+  issue #66)
+- Recover a proven u32/u64 read divided by a constant (#259, issue #66)
+- Reflector compiles: type collections only pushed holes, hole lost returns
+  after a typed read (#258, issue #66)
+- Render a struct literal beside another type in a vec! as Vec<Val> (#257,
+  issue #66)
+- Keep a vector a loop trims in place as a let mut (#256, issue #66)
+- Test an Option parameter's Void word as is_none; a len() condition as
+  nonzero (#255, issue #66)
+- Keep a struct for reads taken before its local is rebound to a field (#254,
+  issue #66)
+- Follow 64-byte stack frames (#253, issue #66)
+- Test each i128 a sign test of or-ed high words covers (#252, issue #66)
+- Soroswap router compiles: lift its guards' Result error exits (#251, issue
+  #239)
+- Hole the condition of a trap followed by writes instead of cutting the
+  writes (#250, issue #243)
+- Comet compiles: lift the token helpers as written, keep guard-only helpers
+  (#249, issue #66)
+- soroban-domains 4 -> 1, blend pools 5 -> 3: mistyped payloads, misread auth
+  fields, mixed events (#247, issue #66)
+- Lightecho compiles: type holes and length reads from proven collection kinds
+  (#246, issue #66)
+- A hole stored into a collection, or a collection written to storage, fixes
+  no value type (#245, issue #66)
+- Return None / Some(..) for an Option result encoded as a select of Void
+  (#244, issue #66)
+- Compile the blend pool factory: hole stores of two certain types into one
+  variable (#242, issue #66)
+- Compile the soroswap factory: hole a literal into a contract-typed local,
+  type a lost deploy hash, read a dead-stored get as Val (#241, issue #66)
+- Count every compile error in the corpus gate; drop SDK-30-rejected export =
+  false (#238, issue #66)
+- Render a panic with a lost error as the hole; read a presence-only get as
+  Val (#236, issue #66)
+- Hole an element read off a never-filled empty collection (#235, issue #66)
+- Type comet's round-trip and membership reads; hole a hole-literal comparison
+  (#234, issue #66)
+- Three one-error contracts compile: blend-emitter, phoenix-amm, fxdao-vault
+  (#233, issue #66)
+- Hole arithmetic on a bool literal; drop an unread enum argument length
+  (#232, issue #66)
+- Hole a query on the host's modified copy of a local collection (#231, issue
+  #66)
+- Hole a Val tag check that cannot compile, keeping both paths (#230, issue
+  #66)
+- Bind a reused slot anew at each straight-line redefinition (#229, issue #66)
+- Hole a returned index, ledger read or untyped call of another type (#228,
+  issue #66)
+- Hole a comparison of two integer widths (#227, issue #66)
+- Type a hole searched for in a typed Vec (#226, issue #66)
+- Hole a returned value of a type the return type can never be (#225, issue
+  #66)
+- Coerce a returned digest to the declared BytesN (#224, issue #66)
+- Keep no unwrap the bytecode does not have when folding a presence guard
+  (#223, issue #66)
+- Clone a reused handle local like a parameter (#222, issue #66)
+- Render a two-argument slice as the SDK's range (#221, issue #66)
+- Keep a folded tag guard folded when an emptied body is rebuilt (#220, issue
+  #66)
+- Hole the decoding of a union or struct parameter (#219, issue #66)
+- Type a map read by the struct its elements' fields name (#218, issue #66)
+- Pin to Val a collection no use types (#217, issue #66)
+- Render the value of a collection mutator the SDK way (#216, issue #66)
+- Render a constructor deploy as the SDK's deploy_v2 (#215, issue #66)
+- Test an integer flag written a hole against zero (#214, issue #66)
+- Read soroban-domains' decoded key argument as the key itself (#213, issue
+  #66)
+- Read a two-arm match on a lost value as an if on the hole (#212, issue #66)
+- Return a getter's decoded wide field; invert a void helper's guarded return
+  (#210, issue #66)
+- Do not bind a lost local to an operation that returns () (#209, issue #66)
+- Read the iterator's and getter's traps, and error tails, as conditional
+  (#208, issue #66)
+- Put the failing path of a guard that branches out in its else (#207, issue
+  #66)
+- Lift a loop body's exits and its br_table exactly (#205, issue #140)
+- Lower the SDK Vec iterator's next() without its stray trap (#204, issue
+  #149)
 
 ### Fixed — a getter's `Option` tag built as `if has(k) { ..; 1 } else { 0 }` is the `has` test (issue #66)
 
