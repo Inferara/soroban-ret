@@ -8949,8 +8949,26 @@ pub fn propagate_variable_names(
             (&w[0], &w[1])
             && let_match_names.contains_key(name)
         {
-            let mut later = std::collections::HashSet::new();
-            collect_assign_targets(&stmts[i + 2..], &mut later);
+            // As the code generator looks (`has_assign_to_in`): into a
+            // `for` body too, which `collect_assign_targets` passes over.
+            fn assigns(stmts: &[SorobanStmt], name: &str) -> bool {
+                stmts.iter().any(|s| match s {
+                    SorobanStmt::Assign { target, .. } => target == name,
+                    SorobanStmt::If {
+                        then_body,
+                        else_body,
+                        ..
+                    } => assigns(then_body, name) || assigns(else_body, name),
+                    SorobanStmt::Match { arms, .. } => {
+                        arms.iter().any(|arm| assigns(&arm.body, name))
+                    }
+                    SorobanStmt::Loop { body }
+                    | SorobanStmt::Block(body)
+                    | SorobanStmt::For { body, .. } => assigns(body, name),
+                    _ => false,
+                })
+            }
+            let assigned_later = assigns(&stmts[i + 2..], name);
             let reads = |e: &SorobanExpr| crate::ir::correctness::expr_reads_name(e, name);
             let read_in_the_match = reads(scrutinee)
                 || arms.iter().any(|arm| {
@@ -8958,7 +8976,7 @@ pub fn propagate_variable_names(
                         .iter()
                         .any(|s| matches!(s, SorobanStmt::Assign { value, .. } if reads(value)))
                 });
-            if !later.contains(name) && !read_in_the_match {
+            if !assigned_later && !read_in_the_match {
                 folds_into_its_match.insert(name.clone());
             } else {
                 cov_mark::hit!(let_match_left_apart_is_not_named_over_its_param);
@@ -11162,6 +11180,19 @@ mod tests {
         });
         cov_mark::check!(let_match_left_apart_is_not_named_over_its_param);
         assert_ne!(name_of(again), "a");
+        // The same when the later assignment sits in a `for` body.
+        let mut in_a_for = pair();
+        in_a_for.push(SorobanStmt::For {
+            var: "i".into(),
+            start: E::U32Literal(0),
+            end: E::U32Literal(3),
+            step: 1,
+            body: vec![SorobanStmt::Assign {
+                target: "var_1".into(),
+                value: E::I64Literal(7),
+            }],
+        });
+        assert_ne!(name_of(in_a_for), "a");
     }
 
     #[test]

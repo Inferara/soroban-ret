@@ -2018,12 +2018,15 @@ fn try_combine_let_match(
     // the fold. A parameter of the same name is another matter: the fold is
     // what keeps `match a { .. }` reading it, where `let mut a = 0; match a`
     // would read the new `a` (the optimizer names the binding after the
-    // scrutinee counting on this fold).
+    // scrutinee counting on this fold). So is a payload the arm's own
+    // pattern binds under that name: `UdtC(val) => val as i64` reads the
+    // payload, folded or not.
     let reads = |e: &SorobanExpr| crate::ir::correctness::expr_reads_binding(e, name);
+    let binds_the_name = |p: &MatchPattern| matches!(p, MatchPattern::EnumVariant { bindings, .. } if bindings.iter().any(|b| b == name));
     if reads(scrutinee)
         || arm_values
             .iter()
-            .any(|(_, v)| !std::ptr::eq(*v, init) && reads(v))
+            .any(|(p, v)| !std::ptr::eq(*v, init) && !binds_the_name(p) && reads(v))
     {
         return None;
     }
@@ -2913,6 +2916,22 @@ mod generate_expr_tests {
         assert!(folded.contains("let a = match a"), "{folded}");
         let kept = render(stmts(E::NamedLocal("a".into())));
         assert!(kept.contains("let mut a = 0"), "{kept}");
+        // A parameter called like the payload: the arm's `val` is the
+        // payload its pattern binds, not the binding being declared.
+        let mut payload = stmts(E::Param("val".into()));
+        if let SorobanStmt::Let { name, .. } = &mut payload[0] {
+            *name = "val".into();
+        }
+        if let SorobanStmt::Match { arms, .. } = &mut payload[1]
+            && let SorobanStmt::Assign { target, .. } = &mut arms[0].body[0]
+        {
+            *target = "val".into();
+        }
+        let folded = render(payload).replace(' ', "");
+        assert!(
+            folded.contains("letval=matchval{UdtEnum::UdtC(val)=>val,"),
+            "{folded}"
+        );
     }
 
     /// `let mut x = init; if c { x = v }` folds to `let x = if c { v } else
