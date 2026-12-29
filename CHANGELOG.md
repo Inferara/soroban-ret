@@ -70,13 +70,12 @@ other, for equality, is one now. It printed as the store alone and reads
 
 - The first function in a build where the two lengths are compared
   after their `>> 32`, in a helper (the default profile without `lto`):
-  the check is dropped. The length is not read through that shift (see
-  the next entry).
+  the check is dropped. The length is not read through that shift.
 - `if a.len() > b.len() { if !enabled { panic!() } }` in the two-function
   contract: the check is dropped. Its tests are an order compare of two
   lengths and a flag, neither read exactly.
 
-## [0.0.5] - 2026-12-28
+## [0.0.5] - 2026-12-29
 
 The SDK 30.1 release, and the first in which every mainnet contract in the
 corpus compiles. soroban-ret now builds on soroban 30.1.0. It reads contracts
