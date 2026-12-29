@@ -40559,6 +40559,17 @@ fn detect_memory_copy_loop(
                     need -= 1;
                 }
                 WasmInstr::I32Add => need += 1,
+                // `x - C`, the constant on top: wasm-opt writes `x + 64` as
+                // `x - (-64)` (issue #68: aqua's `set_rewards_state` copies
+                // its event's topics from there).
+                WasmInstr::I32Sub => {
+                    k = k.checked_sub(1)?;
+                    let WasmInstr::I32Const(c) = all_instrs[k] else {
+                        return None;
+                    };
+                    cov_mark::hit!(copy_loop_address_by_a_subtraction);
+                    konst = konst.checked_add(c.checked_neg()?)?;
+                }
                 _ => return None,
             }
         }
@@ -53941,6 +53952,43 @@ mod tests {
         assert_eq!((info.base_local, info.counter_local), (0, 1));
         assert_eq!((info.limit, info.step), (24, 8));
         assert!(info.continue_test);
+
+        // wasm-opt writes `base + 64` as `base - (-64)` (issue #68: the
+        // topics of aqua's `set_rewards_state` are copied from there).
+        {
+            cov_mark::check!(copy_loop_address_by_a_subtraction);
+            let copy = [
+                WI::LocalGet(0),
+                WI::I32Const(16),
+                WI::I32Add,
+                WI::LocalGet(1),
+                WI::I32Add,
+                WI::LocalGet(0),
+                WI::I32Const(-64),
+                WI::I32Sub,
+                WI::LocalGet(1),
+                WI::I32Add,
+                WI::I64Load(0),
+                WI::I64Store(0),
+                WI::LocalGet(1),
+                WI::I32Const(8),
+                WI::I32Add,
+                WI::LocalSet(1),
+                WI::Br(1),
+            ];
+            let body = [
+                SB::Instruction(WI::LocalGet(1)),
+                SB::Instruction(WI::I32Const(16)),
+                SB::Instruction(WI::I32Ne),
+                SB::IfElse {
+                    block_type: BlockType::Empty,
+                    then_body: copy.iter().cloned().map(SB::Instruction).collect(),
+                    else_body: Vec::new(),
+                },
+            ];
+            let info = detect_memory_copy_loop(&body).expect("a copy loop");
+            assert_eq!((info.src_base, info.dest_base), (64, 16));
+        }
 
         // `i != 24; br_if 1` leaves the loop at once when entered at 0: no
         // word is copied, so there is no copy to model.

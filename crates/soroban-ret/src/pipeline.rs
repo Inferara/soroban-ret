@@ -1114,7 +1114,10 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
             crate::ir::correctness::hole_mistyped_param_payloads(body, &func.params, &registry);
         let body =
             crate::ir::correctness::annotate_round_trip_and_membership_gets(body, &func.params);
-        let body = crate::ir::correctness::drop_assignments_nothing_reads(body);
+        let body = crate::ir::correctness::drop_assignments_nothing_reads(
+            body,
+            func.return_type.is_some(),
+        );
         let body = crate::ir::correctness::val_lists_grown_by_pushes(body);
         let body = crate::ir::correctness::hole_values_of_an_impossible_type(body);
         let body =
@@ -1185,6 +1188,7 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         let body = crate::ir::correctness::hole_hole_literal_comparisons(body);
         let body = crate::ir::correctness::hole_field_reads_of_hole_keyed_gets(body);
         let body = clone_reused_move_params(body, &func.params);
+        let body = crate::ir::correctness::clone_deployments_read_again(body);
         let body = crate::ir::correctness::unfold_mutation_statements(body);
         let body = shadow_straight_line_redefinitions(body);
         let body = crate::ir::correctness::read_loop_elements_after_the_exit_test(body);
@@ -1192,6 +1196,7 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         let body = crate::ir::correctness::hole_collections_compared_to_numbers(body);
         let body = crate::ir::correctness::type_call_results(body, func.return_type.as_ref());
         let body = crate::ir::correctness::digests_as_bytes(body);
+        let body = crate::ir::correctness::bound_digests_as_bytes(body, func.return_type.as_ref());
         let body = crate::ir::correctness::hole_lost_collection_values(body);
         let body = match &func.return_type {
             Some(ret) => crate::ir::correctness::hole_mistyped_tuple_elements(body, ret),

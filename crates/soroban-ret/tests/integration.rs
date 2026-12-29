@@ -7869,8 +7869,56 @@ fn blend_pool_factory_deploys_its_pool_once_and_records_it() {
             "IntoVal::<_, Val>::into_val(&(admin), &env),",
             "IntoVal::<_, Val>::into_val(&(name), &env),",
             "env.storage().persistent().set::<_, soroban_sdk::Val>(",
+            // PR #293 review: the address is moved by each reader that
+            // takes it by value, so every one but the last takes a copy;
+            // and the function returns it there, where it ran on into the
+            // `InvalidPoolInitArgs` failure after the `if`.
+            "&PoolFactoryDataKey::Contracts(deployed.clone()),",
             "env.storage().persistent().extend_ttl(",
             "env.events().publish(",
+            "return deployed;",
+        ],
+    );
+}
+
+/// PR #293 review: the code after a fill leaves by the function's `return`
+/// or by a branch out. Written in a block before the loop's trap, its arm
+/// read as never reaching what follows, and what it had put in its locals
+/// was lost there: aqua's `init_standard_pool` returned its payment token
+/// as the new pool's address. The pool's record is keyed by the digest of
+/// its parameters, and the digest is returned, as the bytes it holds.
+#[test]
+fn aqua_router_returns_the_pool_it_deployed() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/aqua-amm-CBQDHNBF.wasm");
+    let source = decompile(wasm).expect("decompilation failed");
+    assert_in_fn(
+        &source,
+        "pub fn init_standard_pool(",
+        &[
+            "let deployed = env",
+            "address: deployed.clone(),",
+            "(hash_13.to_bytes(), deployed)",
+        ],
+    );
+    assert!(!source.contains(", init_pool_payment_token)\n"), "{source}");
+}
+
+/// PR #293 review: aqua's `set_rewards_state` copies its event's topics
+/// from `frame - (-64)`, which is how wasm-opt writes `frame + 64`. The
+/// copy was not read, and the topics were a hole once the loop the event
+/// stood in was gone.
+#[test]
+fn aqua_rewards_set_rewards_state_names_its_event() {
+    cov_mark::check!(copy_loop_address_by_a_subtraction);
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm");
+    let source = decompile(wasm).expect("decompilation failed");
+    assert_in_fn(
+        &source,
+        "pub fn set_rewards_state(",
+        &[
+            "IntoVal::<_, Val>::into_val(&(Symbol::new(&env, \"set_rewards_state\")), &env),",
+            "IntoVal::<_, Val>::into_val(&(user), &env),",
+            "vec![&env, state],",
         ],
     );
 }

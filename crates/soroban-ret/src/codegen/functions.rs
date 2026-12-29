@@ -3771,6 +3771,33 @@ mod generate_expr_tests {
             out.starts_with("vec ! [& env , IntoVal :: < _ , Val > :: into_val"),
             "{out}"
         );
+        // A read with a default keeps the default's type, and its result
+        // is converted (PR #293 review: `get::<_, Val>(..).unwrap_or(0)` is
+        // no Rust).
+        let read = |own: &str, miss: SorobanExpr| SorobanExpr::CastAs {
+            value: boxed(SorobanExpr::CastAs {
+                value: boxed(SorobanExpr::StorageGet {
+                    storage_type: StorageType::Instance,
+                    key: boxed(SorobanExpr::SymbolLiteral("K".into())),
+                    unwrap: false,
+                    on_missing: Some(boxed(miss)),
+                }),
+                target_type: own.into(),
+            }),
+            target_type: "Val".into(),
+        };
+        assert_eq!(
+            collapse(&s(generate_expr(&read("_", SorobanExpr::U32Literal(0))))),
+            "IntoVal :: < _ , Val > :: into_val (& (env . storage () . instance () . get :: < _ , _ > (& symbol_short ! (\"K\")) . unwrap_or (0)) , & env)"
+        );
+        let out = collapse(&s(generate_expr(&read(
+            "Vec<Val>",
+            SorobanExpr::CollectionNew("Vec".into()),
+        ))));
+        assert!(
+            out.contains("get :: < _ , Vec < Val > >") && out.starts_with("IntoVal"),
+            "{out}"
+        );
         assert!(
             SorobanExpr::CyclicSlot {
                 frame_id: 0,

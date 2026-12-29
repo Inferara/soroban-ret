@@ -415,17 +415,17 @@ const EXECUTED_FN_FLOOR: usize = 616;
 /// its topics match (matched cases that publish an event: 305 to 344, in
 /// 11 to 16 functions).
 ///
-/// 22730 with the code after an array fill that ends in a trap kept
+/// 22602 with the code after an array fill that ends in a trap kept
 /// (issue #68). The code that was dropped has unknown values in it, and a
 /// case that runs into one counts here: aqua-rewards goes from 88.9% of
-/// its 8848 cases matching to 84.6%. Its `gauge_schedule_reward` declares
+/// its 8848 cases matching to 86.0%. Its `gauge_schedule_reward` declares
 /// the local its recovered call and event read with a hole, at the
 /// function's start, as `swap_chained` did. aqua-amm goes the other way,
 /// 87.2% to 88.4% of 11192: `swap_chained` has that declaration no more,
 /// and `pool_gauge_switch_token` publishes its event with no loop on a
 /// hole around it. Matched cases that publish an event: 344 to 368, in
 /// 16 to 17 functions.
-const HOLE_CASE_CEILING: usize = 22730;
+const HOLE_CASE_CEILING: usize = 22602;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -541,7 +541,11 @@ const HOLE_CASE_CEILING: usize = 22730;
 /// 239: `store_distinct` in `len_walk`.
 ///
 /// 230: nine functions whose only hole was an event's topics (issue #68).
-const HOLE_FN_CEILING: usize = 230;
+///
+/// 229: aqua-amm's `pool_gauge_switch_token` and aqua-rewards'
+/// `claim_protocol_fees` reach none; aqua-rewards'
+/// `gauge_schedule_reward` reaches one at its start (issue #68).
+const HOLE_FN_CEILING: usize = 229;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against
