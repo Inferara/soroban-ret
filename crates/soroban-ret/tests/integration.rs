@@ -6795,6 +6795,82 @@ fn checks_in_front_of_a_run_of_branches_in_a_guard_chain_are_kept() {
     );
 }
 
+/// A parameter's type check in the same chain is not a check of the
+/// contract's: the typed parameter makes it. A `Symbol` has two tags, so
+/// its check is two compares joined by `and`, alone or joined to the other
+/// parameters' by `or`. Counted as lost, it was written as a check with an
+/// unknown test, and the output refused every call (PR #291 review).
+#[test]
+fn a_type_check_in_front_of_a_run_of_branches_is_not_a_hole() {
+    cov_mark::check!(joined_type_check_not_counted);
+    const SEVEN_ITEMS: &str =
+        "local.get $items call $len i64.const -4294967296 i64.and i64.const 30064771072 i64.eq";
+    const SYMBOL: &str =
+        "local.get $t i32.const 14 i32.ne local.get $t i32.const 74 i32.ne i32.and";
+    const U32_AND_VEC: &str = "local.get $n i64.const 255 i64.and i64.const 4 i64.ne
+         local.get $items i64.const 255 i64.and i64.const 75 i64.ne i32.or";
+    for type_check in [SYMBOL.to_string(), format!("{U32_AND_VEC} {SYMBOL} i32.or")] {
+        let wasm = store_past_three_module(
+            "",
+            &format!(
+                "block $ok
+                   block $in
+                     {type_check} br_if $in
+                     {SEVEN_ITEMS} br_if $in
+                     {N_AT_MOST_3} br_if $ok
+                     {FIVE_ITEMS} br_if $ok
+                     i32.const 1048620 call $panic
+                     unreachable
+                   end
+                   unreachable
+                 end
+                 i64.const 12302 local.get $name call $store"
+            ),
+        );
+        let rust = decompile(&wasm).expect("decompile");
+        assert_eq!(
+            fn_body_squashed(&rust, "store_past_three"),
+            "{ if items.len() == 7 { panic!(); } \
+             if n >= 4 && items.len() != 5 { panic!(); } \
+             env.storage().persistent().set(&symbol_short!(\"k\"), &name); }",
+            "{rust}"
+        );
+    }
+}
+
+/// Half of a `Symbol`'s type check is not its type check: `t != 14` holds
+/// for an object `Symbol`, which the typed parameter accepts. Joined to
+/// another parameter's check by `or` it is still a test of the contract's
+/// own, and where the run is written it is a check with its test unknown.
+#[test]
+fn a_tag_test_the_typed_parameter_does_not_make_is_a_hole() {
+    let wasm = store_past_three_module(
+        "",
+        &format!(
+            "block $ok
+               block $in
+                 local.get $n i64.const 255 i64.and i64.const 4 i64.ne
+                 local.get $t i32.const 14 i32.ne i32.or br_if $in
+                 {N_AT_MOST_3} br_if $ok
+                 {FIVE_ITEMS} br_if $ok
+                 i32.const 1048620 call $panic
+                 unreachable
+               end
+               unreachable
+             end
+             i64.const 12302 local.get $name call $store"
+        ),
+    );
+    let rust = decompile(&wasm).expect("decompile");
+    assert_eq!(
+        fn_body_squashed(&rust, "store_past_three"),
+        "{ if todo!(\"unknown value\") { panic!(); } \
+         if n >= 4 && items.len() != 5 { panic!(); } \
+         env.storage().persistent().set(&symbol_short!(\"k\"), &name); }",
+        "{rust}"
+    );
+}
+
 /// A check in front of the run whose test is not one that reads exactly
 /// (a `Symbol` against a number): it is a check with its test unknown, a
 /// hole, where the run is written. Dropped, the function read as whole

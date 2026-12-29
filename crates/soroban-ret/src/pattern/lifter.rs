@@ -13561,6 +13561,7 @@ impl<'a> LiftContext<'a> {
                         // #280 review: `u32::try_from_val(&e, &x).is_err()
                         // || ..` on parameters declared `Val`). Counted
                         // before the body is lifted, where the store is.
+                        let lost_before = LOST_TRAP_BRANCHES.with(|n| n.get());
                         if !pre_ctx.reads_guard_holed
                             && (stack_val_contains_unknown(&cond_val)
                                 || is_tag_check_condition(&cond_val))
@@ -13569,6 +13570,9 @@ impl<'a> LiftContext<'a> {
                             cov_mark::hit!(always_passing_block_guard_checked_for_a_lost_check);
                             self.count_a_lost_check(br_if, &cond_val);
                         }
+                        let guard_counted_lost =
+                            LOST_TRAP_BRANCHES.with(|n| n.get()) != lost_before;
+                        let before_the_body = self.stmts.len();
 
                         // Lift post-branch.
                         // If the outer block has a guard error path, increment
@@ -13622,6 +13626,16 @@ impl<'a> LiftContext<'a> {
                             && (stack_val_contains_unknown(&cond_val)
                                 || is_tag_check_condition(&cond_val))
                         {
+                            // The lost check counted above stood behind the
+                            // body's `panic!()`. Where that was the trap of
+                            // a run written as its check, nothing refuses
+                            // the calls this check refused: it is written
+                            // with its test unknown (PR #291 review).
+                            if run_written_in_body && guard_counted_lost {
+                                cov_mark::hit!(check_before_a_written_run_is_a_hole);
+                                self.stmts
+                                    .insert(before_the_body, a_check_with_an_unknown_test());
+                            }
                             self.stack = body_ctx.stack;
                             self.locals = body_ctx.locals;
                             if never_falls_through(post) {
@@ -16385,11 +16399,7 @@ impl<'a> LiftContext<'a> {
             self.count_a_lost_check(br_if, cond);
             if LOST_TRAP_BRANCHES.with(|n| n.get()) != lost {
                 cov_mark::hit!(check_before_a_written_run_is_a_hole);
-                self.stmts.push(SorobanStmt::If {
-                    condition: SorobanExpr::UnknownVal,
-                    then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
-                    else_body: Vec::new(),
-                });
+                self.stmts.push(a_check_with_an_unknown_test());
             }
         }
     }
@@ -16474,6 +16484,13 @@ impl<'a> LiftContext<'a> {
         if decode_tag_test {
             cov_mark::hit!(tag_test_of_an_in_place_decode_not_counted);
         }
+        // A type check made of several compares, which the walk does not
+        // read as a test at all: the branch's own instructions say it.
+        let joined = TYPE_CHECK_BRANCHES.with(|t| t.borrow().contains(&at));
+        if joined {
+            cov_mark::hit!(joined_type_check_not_counted);
+        }
+        let decode_tag_test = decode_tag_test || joined;
         if is_a_lost_check(cond, self.params)
             && !decode_tag_test
             && TRAP_BOUND_BRANCHES.with(|t| t.borrow().contains(&at))
@@ -21156,6 +21173,7 @@ fn lift_function_body_once(
     BRANCHES_TO_THEIR_OWN_END.with(|t| t.borrow_mut().clear());
     TRAPS_UNDER_A_BRANCH.with(|t| t.borrow_mut().clear());
     SKIP_RUNS_WRITTEN.with(|n| n.set(0));
+    TYPE_CHECK_BRANCHES.with(|t| t.borrow_mut().clear());
     TAG_TEST_BRANCHES.with(|t| {
         let mut t = t.borrow_mut();
         t.clear();
@@ -27567,6 +27585,12 @@ thread_local! {
     /// against one its declared type fixes (collected by
     /// [`tag_test_branches`]), by address.
     static TAG_TEST_BRANCHES: RefCell<std::collections::HashSet<usize>> =
+        RefCell::new(std::collections::HashSet::new());
+    /// The `br_if`s of the function being lifted whose test, as its
+    /// instructions spell it, holds only for a call the typed parameters
+    /// refuse ([`TagTest::is_the_type_check`]; collected by
+    /// [`tag_test_branches`]), by address.
+    static TYPE_CHECK_BRANCHES: RefCell<std::collections::HashSet<usize>> =
         RefCell::new(std::collections::HashSet::new());
     /// How many branches to a trap ([`TRAP_BOUND_BRANCHES`]) the walk passed
     /// over with no statement, on a test the output does not repeat, and
@@ -49467,6 +49491,187 @@ fn tag_local_before(
     }
 }
 
+/// `if todo!("unknown value") { panic!(); }`: a check that stands here,
+/// with a test the walk did not read.
+fn a_check_with_an_unknown_test() -> SorobanStmt {
+    SorobanStmt::If {
+        condition: SorobanExpr::UnknownVal,
+        then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+        else_body: Vec::new(),
+    }
+}
+
+/// A test of parameters' tags, as the instructions in front of a `br_if`
+/// spell it.
+#[derive(Debug)]
+enum TagTest {
+    /// The tag of that parameter is, or is not, that number.
+    Is(u32, u64, bool),
+    And(Box<TagTest>, Box<TagTest>),
+    Or(Box<TagTest>, Box<TagTest>),
+    Not(Box<TagTest>),
+}
+
+impl TagTest {
+    fn params(&self, out: &mut Vec<u32>) {
+        match self {
+            TagTest::Is(p, ..) => {
+                if !out.contains(p) {
+                    out.push(*p)
+                }
+            }
+            TagTest::And(a, b) | TagTest::Or(a, b) => {
+                a.params(out);
+                b.params(out);
+            }
+            TagTest::Not(a) => a.params(out),
+        }
+    }
+
+    /// The test's answer when each parameter in `tags` has that tag.
+    fn holds(&self, tags: &[(u32, u64)]) -> bool {
+        match self {
+            TagTest::Is(p, k, is) => tags.iter().any(|(q, t)| q == p && (t == k) == *is),
+            TagTest::And(a, b) => a.holds(tags) && b.holds(tags),
+            TagTest::Or(a, b) => a.holds(tags) || b.holds(tags),
+            TagTest::Not(a) => !a.holds(tags),
+        }
+    }
+
+    /// Whether the test can hold only for a call the typed parameters of
+    /// the output refuse: it is false whenever every parameter it reads
+    /// has a tag its declared type fixes
+    /// ([`tags_fixed_by_declared_type`]). A `Symbol`'s `t != 14 && t !=
+    /// 74` is one, alone or joined by `or` to the other parameters'; `t
+    /// != 14` alone is not, since an object `Symbol` passes the type and
+    /// fails the test.
+    fn is_the_type_check(&self, params: &[FnParam]) -> bool {
+        let mut read = Vec::new();
+        self.params(&mut read);
+        let mut domains: Vec<(u32, &'static [u64])> = Vec::new();
+        for p in read {
+            let Some(q) = params.get(p as usize) else {
+                return false;
+            };
+            let fixed = tags_fixed_by_declared_type(&q.type_def);
+            if fixed.is_empty() {
+                return false;
+            }
+            domains.push((p, fixed));
+        }
+        if domains.is_empty() || domains.len() > 8 {
+            return false;
+        }
+        let mut pick = vec![0usize; domains.len()];
+        loop {
+            let tags: Vec<(u32, u64)> = domains
+                .iter()
+                .zip(&pick)
+                .map(|((p, fixed), i)| (*p, fixed[*i]))
+                .collect();
+            if self.holds(&tags) {
+                return false;
+            }
+            let mut d = 0;
+            loop {
+                if d == pick.len() {
+                    return true;
+                }
+                pick[d] += 1;
+                if pick[d] < domains[d].1.len() {
+                    break;
+                }
+                pick[d] = 0;
+                d += 1;
+            }
+        }
+    }
+}
+
+/// The test the instructions of `seq` that end before index `end` leave on
+/// the stack, with the index they start at, when it is made of compares of
+/// parameters' tags with constants and nothing else: `<tag> <const> ne|eq`
+/// ([`tag_operand_before`]), joined by `i32.and` and `i32.or`, under
+/// `i32.eqz`. Read from the end: the second operand of a join is the whole
+/// test that ends in front of it, the first the one that ends where that
+/// starts.
+fn tag_test_before(
+    seq: &[super::structurize::StructuredBlock],
+    end: usize,
+    locals: &HashMap<u32, TagLocal>,
+) -> Option<(TagTest, usize)> {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    let instr = |i: usize| match seq.get(i) {
+        Some(SB::Instruction(i)) => Some(i),
+        _ => None,
+    };
+    match instr(end.checked_sub(1)?)? {
+        join @ (WI::I32And | WI::I32Or) => {
+            let (second, at) = tag_test_before(seq, end - 1, locals)?;
+            let (first, start) = tag_test_before(seq, at, locals)?;
+            let (first, second) = (Box::new(first), Box::new(second));
+            Some(match join {
+                WI::I32And => (TagTest::And(first, second), start),
+                _ => (TagTest::Or(first, second), start),
+            })
+        }
+        WI::I32Eqz => {
+            let (inner, start) = tag_test_before(seq, end - 1, locals)?;
+            Some((TagTest::Not(Box::new(inner)), start))
+        }
+        compare @ (WI::I32Ne | WI::I32Eq | WI::I64Ne | WI::I64Eq) => {
+            let k = match instr(end.checked_sub(2)?)? {
+                WI::I32Const(k) => *k as i64 as u64,
+                WI::I64Const(k) => *k as u64,
+                _ => return None,
+            };
+            let (p, start) = tag_operand_before(seq, end - 2, locals)?;
+            let is = matches!(compare, WI::I32Eq | WI::I64Eq);
+            Some((TagTest::Is(p, k, is), start))
+        }
+        _ => None,
+    }
+}
+
+/// The parameter whose tag the instructions of `seq` that end before index
+/// `end` leave on the stack, with the index they start at: a local that
+/// holds the tag, or the tag made right there ([`tag_local_before`]), kept
+/// by a `local.tee` or not.
+fn tag_operand_before(
+    seq: &[super::structurize::StructuredBlock],
+    end: usize,
+    locals: &HashMap<u32, TagLocal>,
+) -> Option<(u32, usize)> {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    let instr = |i: usize| match seq.get(i) {
+        Some(SB::Instruction(i)) => Some(i),
+        _ => None,
+    };
+    let made = |end: usize| {
+        let Some(TagLocal::Tag(p)) = tag_local_before(seq, end, locals) else {
+            return None;
+        };
+        // `local.get p; i32.wrap_i64; i32.const 255; i32.and`, or `local.get
+        // p; i64.const 255; i64.and`.
+        let len = match instr(end.checked_sub(1)?)? {
+            WI::I32And => 4,
+            WI::I64And => 3,
+            _ => return None,
+        };
+        Some((p, end.checked_sub(len)?))
+    };
+    match instr(end.checked_sub(1)?)? {
+        WI::LocalGet(n) => match locals.get(n) {
+            Some(TagLocal::Tag(p)) => Some((*p, end - 1)),
+            _ => None,
+        },
+        WI::LocalTee(_) => made(end - 1),
+        _ => made(end),
+    }
+}
+
 /// Collect the `br_if`s that test the tag of a parameter against a constant
 /// for equality: `<tag> <const> ne|eq br_if`, with the tag made right there
 /// ([`tag_local_before`], kept in a local by `local.tee` or not) or read
@@ -49524,6 +49729,15 @@ fn tag_test_branches(
                     })
                 {
                     out.insert(ins as *const WI as usize);
+                }
+                // Several compares joined: a `Symbol`'s two tags, or the
+                // checks of several parameters in one branch. The walk
+                // reads no test there at all, so the instructions alone
+                // say it is a type check (PR #291 review).
+                if tag_test_before(seq, j, locals)
+                    .is_some_and(|(test, _)| test.is_the_type_check(params))
+                {
+                    TYPE_CHECK_BRANCHES.with(|t| t.borrow_mut().insert(ins as *const WI as usize));
                 }
             }
             SB::Block { body, .. } | SB::Loop { body, .. } => {

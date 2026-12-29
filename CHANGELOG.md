@@ -73,6 +73,13 @@ review and each with a hand-written module:
   a block read as one guard or as a chain of them, and is `if
   todo!("unknown value") { panic!(); }` when it does not: a check the
   output does not make, in the open.
+  A parameter's type check in that place is neither: the typed
+  parameter makes it. One made of several compares, a `Symbol`'s two tags
+  or several parameters' checks joined by `or`, is read by the walk as no
+  test at all, so it is recognised from the branch's own instructions
+  (`tag_test_before`, `TagTest::is_the_type_check`): a test that is false
+  whenever every parameter it reads has a tag its declared type fixes.
+  `count_a_lost_check` no longer counts such a branch anywhere.
 
 A list's length against a whole `u32` `Val`, `vec_len(a) == (5 << 32) |
 4`, was accepted as a test that reads exactly and printed with the `Val`
