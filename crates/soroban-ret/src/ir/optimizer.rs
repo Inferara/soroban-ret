@@ -6786,8 +6786,13 @@ fn remove_redundant_lets(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
             // matters as it does for a value that is one.
             let own_effect = expr_has_side_effects(value);
             let side_effect = own_effect || makes_a_call_or_change(value);
-            // Unread, its items' effects are what is left of it. Read, it
-            // is a value like any other.
+            // A list makes each of its items where it is built. Unread,
+            // their effects are what is left of it; read once, it goes to
+            // its reader only where that is the next statement, as a value
+            // that is an effect itself does. Carried further, a read that
+            // fails where its key is missing ran after the writes and
+            // calls in between (PR #292 review: aqua's `deposit` read
+            // `TokenB` after it had stored the reserves).
             let list_effect = is_a_list_with_an_effect_for_an_item(value);
 
             // Dead store: never used and no side effects → drop it.
@@ -6854,6 +6859,7 @@ fn remove_redundant_lets(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
                 && uses == 1
                 && !in_loop
                 && !side_effect
+                && !list_effect
                 && !reads_var_assigned_before_use(value, idx, &stmts[i + 1..])
                 && !storage_changes_before_use(value, idx, &stmts[i + 1..])
             {
@@ -6868,7 +6874,24 @@ fn remove_redundant_lets(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
 
             // Immutable single-use with side effects, used in immediately next
             // statement → safe to inline (execution order unchanged).
-            if !*mutable && uses == 1 && !in_loop && side_effect && i + 1 < stmts.len() {
+            // A list's reader may stand behind bindings of constants (an
+            // event's topic, bound before the event is published): nothing
+            // runs in them, so the list is still made where it was.
+            let reader = if list_effect && !side_effect {
+                i + 1
+                    + stmts[i + 1..]
+                        .iter()
+                        .take_while(|s| is_a_binding_of_a_constant(s))
+                        .count()
+            } else {
+                i + 1
+            };
+            if !*mutable
+                && uses == 1
+                && !in_loop
+                && (side_effect || list_effect)
+                && reader < stmts.len()
+            {
                 // The use must be in a position the next statement ALWAYS
                 // evaluates. Counting uses anywhere in it also accepted a
                 // use nested in an `if`/`match` arm: the read then moved
@@ -6882,16 +6905,19 @@ fn remove_redundant_lets(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
                 // (PR #274 review).
                 let call_into_condition = holds_numbered_call(value)
                     && matches!(
-                        &stmts[i + 1],
+                        &stmts[reader],
                         SorobanStmt::If { .. } | SorobanStmt::Match { .. }
                     );
                 if call_into_condition {
                     cov_mark::hit!(numbered_call_kept_out_of_a_condition);
-                } else if count_unconditional_uses(&stmts[i + 1], idx) == 1 {
+                } else if count_unconditional_uses(&stmts[reader], idx) == 1 {
+                    if reader > i + 1 {
+                        cov_mark::hit!(list_inlined_past_bindings_of_constants);
+                    }
                     let SorobanStmt::Let { value, .. } = stmts.remove(i) else {
                         unreachable!()
                     };
-                    substitute_local(&mut stmts[i..i + 1], idx, &value);
+                    substitute_local(&mut stmts[reader - 1..reader], idx, &value);
                     continue;
                 }
             }
@@ -7390,6 +7416,20 @@ fn replace_local_reads(
             crate::ir::correctness::map_subexprs(other, &|x| replace_local_reads(x, idx, with, hit))
         }
     }
+}
+
+/// An immutable binding of a constant: a parameter or a literal
+/// ([`reads_only_params`]), a symbol or a text. Nothing runs in it.
+fn is_a_binding_of_a_constant(stmt: &SorobanStmt) -> bool {
+    matches!(
+        stmt,
+        SorobanStmt::Let { mutable: false, value, .. }
+            if reads_only_params(value)
+                || matches!(
+                    value,
+                    SorobanExpr::SymbolLiteral(_) | SorobanExpr::StringLiteral(_)
+                )
+    )
 }
 
 /// `e` is built from parameters and literals only (field reads and
@@ -15436,6 +15476,85 @@ mod typed_call_dedup_tests {
             &SorobanExpr::VecConstruct(vec![field])
         ));
         assert!(!is_a_list_with_an_effect_for_an_item(&read));
+    }
+
+    /// A list with a storage read for an item is made where it is built:
+    /// it does not go to a reader behind a write (PR #292 review: aqua's
+    /// `deposit` read `TokenB` after it had stored the reserves, so with
+    /// the key missing the stores ran first). It does go to a reader in
+    /// the next statement, and past bindings of constants, where nothing
+    /// runs in between.
+    #[test]
+    fn a_list_with_a_read_is_not_carried_past_a_write() {
+        let b = Box::new;
+        let read = SorobanExpr::CastAs {
+            value: b(SorobanExpr::StorageGet {
+                storage_type: StorageType::Instance,
+                key: b(SorobanExpr::SymbolLiteral("TokenB".into())),
+                unwrap: false,
+                on_missing: Some(b(SorobanExpr::PanicWithError(b(SorobanExpr::U32Literal(
+                    1,
+                ))))),
+            }),
+            target_type: "Address".into(),
+        };
+        let list = SorobanStmt::Let {
+            name: "var_5".into(),
+            mutable: false,
+            value: SorobanExpr::VecConstruct(vec![SorobanExpr::Param("token_a".into()), read]),
+        };
+        let store = SorobanStmt::Expr(SorobanExpr::StorageSet {
+            storage_type: StorageType::Persistent,
+            key: b(SorobanExpr::SymbolLiteral("Reserve".into())),
+            value: b(SorobanExpr::Param("amount".into())),
+        });
+        let publish = |topic: SorobanExpr| {
+            SorobanStmt::Expr(SorobanExpr::PublishEvent {
+                event_name: None,
+                topics: vec![topic],
+                data: b(SorobanExpr::Local(5)),
+            })
+        };
+        let topic = || SorobanExpr::SymbolLiteral("sync".into());
+        let at =
+            |text: &str, what: &str| text.find(what).unwrap_or_else(|| panic!("{what}: {text}"));
+
+        // Behind a write: the list stays in front of it.
+        let out = format!(
+            "{:?}",
+            optimize_stmts(vec![list.clone(), store.clone(), publish(topic())])
+        );
+        assert!(at(&out, "TokenB") < at(&out, "StorageSet"), "{out}");
+        assert!(at(&out, "StorageSet") < at(&out, "PublishEvent"), "{out}");
+
+        // The next statement reads it: no binding is left.
+        let out = format!(
+            "{:?}",
+            optimize_stmts(vec![list.clone(), publish(topic()), store.clone()])
+        );
+        assert!(!out.contains("Let"), "{out}");
+        assert!(at(&out, "PublishEvent") < at(&out, "TokenB"), "{out}");
+        assert!(at(&out, "TokenB") < at(&out, "StorageSet"), "{out}");
+
+        // So does the statement after a constant's binding.
+        cov_mark::check!(list_inlined_past_bindings_of_constants);
+        let bound_topic = SorobanStmt::Let {
+            name: "var_6".into(),
+            mutable: false,
+            value: topic(),
+        };
+        let out = format!(
+            "{:?}",
+            optimize_stmts(vec![
+                list.clone(),
+                bound_topic,
+                publish(SorobanExpr::Local(6)),
+                store.clone()
+            ])
+        );
+        assert!(!out.contains("Let"), "{out}");
+        assert!(at(&out, "PublishEvent") < at(&out, "TokenB"), "{out}");
+        assert!(at(&out, "TokenB") < at(&out, "StorageSet"), "{out}");
     }
 
     /// What an unread value leaves behind: its calls, in order, when they

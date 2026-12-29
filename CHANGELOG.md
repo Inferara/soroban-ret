@@ -73,15 +73,23 @@ Two things the recovered lists showed, fixed here:
   `("SoroswapFactory", "init")`, now read, printed as `Pair(..)` of two
   holes, which does not compile. A struct is not the list's type where
   a text or symbol constant stands in a field of another type
-  (`find_tuple_struct_by_arity`).
-- **A storage read dropped with an unread list.** aqua-rewards'
-  `deposit` builds `[token_a, <read of TokenB>]` for code the walk
-  loses. A binding nobody reads is removed, and one whose value is a
-  list was removed whole: the read of `TokenB`, which fails where the
-  key is missing, went with it. What is left of an unread list is now
-  the effects among its items, in order
-  (`is_a_list_with_an_effect_for_an_item`). A list that is read is a
-  value as before.
+  (`a_constant_rules_out_the_field`). `Some(x)` is stored as `x`, so an
+  `Option` field is read as what it holds: `Tagged(Option<Symbol>, u32)`
+  built with `Some(symbol_short!("hello"))` is still `Tagged`.
+- **A storage read dropped with an unread list, or carried past a
+  write.** aqua-rewards reads its two tokens, asks each for its balance
+  and stores the reserves; the tokens are a list, `[token_a, <read of
+  TokenB>]`, whose reader the walk loses or finds behind those calls
+  and stores. A binding nobody reads is removed, and one whose value is
+  a list was removed whole: the read of `TokenB`, which fails where the
+  key is missing, went with it. A binding read once goes to its reader,
+  and the list took the read there, after the stores. A list with an
+  effect for an item (`is_a_list_with_an_effect_for_an_item`) is now
+  made where it is built: unread, what is left of it is those effects,
+  in order; read once, it goes to its reader only where that is the
+  next statement, or stands behind bindings of constants. In the eight
+  functions of aqua-rewards that read both tokens, the reads, balance
+  calls and stores are in the order they have on `main`.
 
 ### Fixed — a check that branches around a shared panic, or tests two lists' lengths before a trap, was dropped (issue #66)
 

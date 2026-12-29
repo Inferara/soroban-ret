@@ -7843,6 +7843,38 @@ fn aqua_rewards_tells_the_plane_after_a_fill_loop_in_a_helper() {
     }
 }
 
+/// PR #292 review: aqua's pool reads both of its tokens, then asks each for
+/// its balance and stores the reserves. The two tokens are a list, built
+/// by a fill now unrolled; the list's one reader stands behind those calls
+/// and stores, and carried to it the read of `TokenB` ran after them. It
+/// is made where the contract makes it.
+#[test]
+fn aqua_rewards_reads_its_second_token_before_it_stores_reserves() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm");
+    let source = decompile(wasm).expect("decompilation failed");
+    for f in [
+        "pub fn deposit",
+        "pub fn estimate_deposit",
+        "pub fn estimate_swap(",
+        "pub fn estimate_swap_strict_receive",
+        "pub fn get_reserves",
+        "pub fn swap(",
+        "pub fn swap_strict_receive",
+        "pub fn withdraw",
+    ] {
+        assert_in_fn(
+            &source,
+            f,
+            &[
+                ".get::<_, Address>(&DataKey::TokenA)",
+                ".get::<_, Address>(&DataKey::TokenB)",
+                "&symbol_short!(\"balance\"),",
+                ".set(&DataKey::ReservesSyncLedger, &env.ledger().sequence());",
+            ],
+        );
+    }
+}
+
 /// Issue #66: fxdao-oracle's admin entry points read `CoreData` through a
 /// helper that traps with `Option::unwrap`'s panic when it is missing. The
 /// trap lifted as `if todo!() { panic!() }` before the read; it is the
