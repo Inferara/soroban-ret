@@ -206,6 +206,8 @@ pub struct Popup {
     pub selected: usize,
     /// Text laid out for a wider box than usual.
     pub wide: bool,
+    /// The help, whose keys are drawn as keys.
+    pub help: bool,
     /// Where it was drawn, border included, and its first row.
     pub area: Rect,
     pub top: usize,
@@ -1879,6 +1881,7 @@ impl App {
             sources: Vec::new(),
             selected: 0,
             wide: false,
+            help: false,
             area: Rect::default(),
             top: 0,
         });
@@ -2000,6 +2003,9 @@ impl App {
 
     fn show_help(&mut self) {
         self.show_popup("Help", super::ui::HELP.into());
+        if let Some(popup) = &mut self.popup {
+            popup.help = true;
+        }
     }
 
     /// Names of the host functions called on the focused line.
@@ -3502,6 +3508,29 @@ mod tests {
         assert!(screen.contains(":raven off"), "{screen}");
         app.raven_done(true, Err("Claude Code is not installed".into()));
         assert_eq!(app.message.as_deref(), Some("Claude Code is not installed"));
+    }
+
+    #[test]
+    fn help_is_in_two_columns_where_they_fit() {
+        let (mut app, _) = explore("test_auth");
+        let mut wide = Terminal::new(TestBackend::new(180, 50)).unwrap();
+        let screen = press(&mut app, &mut wide, "?");
+        // Both the first and the last section are in view at once.
+        assert!(screen.contains("MOVING AROUND") && screen.contains("WHAT THE MARKS MEAN"));
+        let row = screen
+            .lines()
+            .find(|l| l.contains("MOVING AROUND"))
+            .unwrap();
+        assert!(row.contains("IN THE CHAT"), "{row}");
+        // On a narrow screen it is one column, wrapped, and scrolls to its end.
+        press(&mut app, &mut wide, "\x1b");
+        let mut narrow = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        let screen = press(&mut app, &mut narrow, "?");
+        assert!(screen.contains("MOVING AROUND") && !screen.contains("IN THE CHAT"));
+        assert!(screen.contains("match in"), "{screen}");
+        let keys = "j".repeat(400);
+        let screen = press(&mut app, &mut narrow, &keys);
+        assert!(screen.contains("not as proof"), "{screen}");
     }
 
     #[test]

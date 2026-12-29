@@ -3,6 +3,7 @@
 
 use super::app::{App, Focus, OVERVIEW_WIDTH, Pane, Popup, State};
 use super::chat_ui::{self, About};
+use super::help;
 use super::rust_doc::{RustDoc, TokenKind};
 use super::storage_map;
 use super::theme::{self, Theme};
@@ -785,13 +786,17 @@ fn draw_popup(frame: &mut Frame, popup: &mut Popup) {
     if !popup.rows.is_empty() {
         return draw_choices(frame, popup);
     }
+    if popup.help {
+        return help::draw(frame, popup);
+    }
     let width = if popup.wide {
         OVERVIEW_WIDTH as u16 + 3
     } else {
         80
     };
     let width = width.min(screen.width);
-    let text = Paragraph::new(popup.text.as_str()).wrap(Wrap { trim: false });
+    let lines = help::styled(&popup.text, false, usize::from(width.saturating_sub(2)));
+    let text = Paragraph::new(lines).wrap(Wrap { trim: false });
     let rows = text.line_count(width.saturating_sub(2)) as u16;
     let height = rows.saturating_add(2).min(screen.height);
     let hidden = (rows + 2).saturating_sub(height);
