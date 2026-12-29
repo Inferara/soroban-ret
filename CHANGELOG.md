@@ -7,6 +7,133 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a check that branches around a shared panic, or tests two lists' lengths before a trap, was dropped (issue #66)
+
+Two shapes of `if .. { panic!() }` on a function's parameters that came
+out as nothing: the function printed as the code after the check, and
+accepted every call the contract refuses.
+
+**A branch around the panic.** A contract of two functions at `opt-level
+= 3`, each with a `panic!()`: the panic is one function both call, and
+each check is a `br_if` out when the test passes, then the call.
+
+```rust
+pub fn store_matched(env: Env, a: Vec<u32>, b: Vec<u32>, name: Symbol) {
+    if a.len() != b.len() { panic!() }
+    env.storage().persistent().set(&symbol_short!("k"), &name);
+}
+pub fn store_past_three(env: Env, n: u32, items: Vec<u32>, name: Symbol) {
+    if n > 3 { if items.len() != 5 { panic!() } }
+    env.storage().persistent().set(&symbol_short!("j"), &name);
+}
+```
+
+The walk reads a `br_if` as nothing and went on into the call, which it
+read as `panic!()` on every call; a later pass drops a bare `panic!()`
+standing in front of more code. Both functions printed as their store
+alone. A run of `br_if`s to one label with nothing after it but that
+call (`skips_of_a_bare_trap`: values worked out between them, a list's
+length asked of the host, then a function that only panics, or the trap)
+is a check with its tests' sense turned: the panic is reached exactly
+when none is taken. Where the run is on the function's own line of
+blocks, so that every call reaches it, and each test is a compare read
+exactly (`is_an_exact_test`), the check is written at the run's last
+branch (`write_a_skipped_bare_trap_as_its_guard`): `if a.len() !=
+b.len() { panic!(); }` and `if n >= 4 && items.len() != 5 { panic!();
+}`. A run with a test that is not read exactly is left as it was.
+
+The same holds where the branches go to the end of the block or `if` arm
+they stand in (`br_if 0`), which the walk reads by another path. There the
+output was not a missing check but a wrong one: `block { n <= 3 br_if 0;
+items.len() == 5 br_if 0; call panic }` was read as `if n > 3 { .. }`
+around the rest, with the second branch passed over, and printed `if n >=
+4 { panic!(); }`; in an `if` arm the arm ended in a `panic!()` on every
+call that took it. Both are the check now
+(`write_a_block_s_skipped_bare_trap_as_its_guard`, and the walk's own arm
+for `br_if 0`). A run written as its check stands for the trap it goes
+around, which is not read again as a second `panic!()`. No fixture, no
+mainnet contract and none of the 2234 builds has either shape; the cases
+are hand-written modules in the tests.
+
+Three things follow from a run standing for its trap, each found in
+review and each with a hand-written module:
+
+- A run is written as its check only where a call that takes a branch
+  goes where the end of the run's own code would take it
+  (`branches_to_their_own_end`): each block on the way to the label is
+  the last thing in the one around it, or is followed by a trap only. In
+  `block { if n > 3 { items.len() == 5 br_if 1; call panic } store j }`
+  the branch goes around the store too, and the output is left as it was.
+- A local written between two branches of a run has its new value only
+  on the calls that got past the first. After the run it is unknown; read
+  on, `x = 1; n <= 3 br_if; x = 7; ..` stored `7` on every call.
+- A check in front of the run, to the trap after the run's block, used to
+  stand behind the run's `panic!()`. With that gone it is written where
+  it stands when its test reads exactly (`if n >= 10 { panic!(); }`), in
+  a block read as one guard or as a chain of them, and is `if
+  todo!("unknown value") { panic!(); }` when it does not: a check the
+  output does not make, in the open.
+  A parameter's type check in that place is neither: the typed
+  parameter makes it. One made of several compares, a `Symbol`'s two tags
+  or several parameters' checks joined by `or`, is read by the walk as no
+  test at all, so it is recognised from the branch's own instructions
+  (`tag_test_before`, `TagTest::is_the_type_check`): a test that is false
+  whenever every parameter it reads has a tag a value of its declared
+  type arrives with (`tags_a_declared_type_arrives_with`: for a type the
+  contract declares, the one tag of its kind, a map for a struct with
+  named fields, a vector for a tuple struct or a union, a `u32` for an
+  integer enum; for a `bool`, `false` and `true`).
+  `count_a_lost_check` no longer counts such a branch anywhere.
+
+A list's length against a whole `u32` `Val`, `vec_len(a) == (5 << 32) |
+4`, was accepted as a test that reads exactly and printed with the `Val`
+as the number: `if a.len() != 21474836484`, which does not fit `u32`. It
+is decoded where the compare is printed (`decode_whole_len_val_compare`)
+and reads `if a.len() != 5`.
+
+**Two lengths before a trap.** At the default `opt-level = "z"` the first
+function's test is a branch from the middle of the block to its trap.
+Such a branch is already written as its check for a test of the
+parameters that reads the same wherever it stands
+(`is_a_test_of_parameters`); two `Vec` parameters' lengths against each
+other, for equality, is one now. It printed as the store alone and reads
+`if a.len() != b.len() { panic!(); }`.
+
+- New fixtures `tests/fixtures/sdk30_1/test_shared_panic.wasm` (the two
+  functions above, `opt-level = 3`) and `test_two_lens_small.wasm` (the
+  first alone at `"z"`), `tests/fixtures-src/shared_panic` and
+  `two_lens_small`. On the code before this change the equivalence gate
+  saw 440 of `test_shared_panic`'s 768 cases and 240 of
+  `test_two_lens_small`'s 384 diverge; all match now, with no hole.
+- Of 2234 one-function and two-function builds, 13 change, each from no
+  check to the contract's: the two-lengths check at `"z"` alone and with
+  a second function at `"z"` and at 3, five builds not passed through
+  `wasm-opt` of `if items.len() != 5 { panic!() }` at 3, and one of `if
+  n > 3 { if i == -2 { panic!() } }`, which reads `if n >= 4 && i == -2 {
+  panic!(); }`.
+- No mainnet contract and none of the 95 fixtures before these changes.
+- The equivalence gate's hole ceilings stay at 22558 cases and 239
+  functions.
+
+**Still wrong**, before and after:
+
+- The first function in a build where the two lengths are compared
+  after their `>> 32`, in a helper (the default profile without `lto`):
+  the check is dropped. The length is not read through that shift.
+- `if a.len() > b.len() { if !enabled { panic!() } }` in the two-function
+  contract: the check is dropped. Its tests are an order compare of two
+  lengths and a flag, neither read exactly.
+- A run of `br_if 0` around a trap, from a block's first branch, with a
+  test that is not read exactly: the check prints with its first test
+  alone, so it refuses calls the contract accepts. `block { n <= 3 br_if
+  0; name == "k" br_if 0; call panic }` prints `if n >= 4 { panic!(); }`.
+- A branch around a trap and around code after it, `block { if n > 3 {
+  items.len() == 5 br_if 1; call panic } store j }`: the branch is passed
+  over and the arm is a `panic!()` for every call that takes it.
+- An `if` with no `else` followed by a bare trap, `if n > 3 { .. }
+  unreachable`: the trap after the `if` is not in the output, so a call
+  that skips the arm runs on.
+
 ## [0.0.5] - 2026-12-29
 
 The SDK 30.1 release, and the first in which every mainnet contract in the

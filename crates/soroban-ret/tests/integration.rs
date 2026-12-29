@@ -6407,6 +6407,722 @@ fn sdk30_1_two_lengths_compared_through_xor_read_as_unequal() {
     );
 }
 
+/// `if a.len() != b.len() { panic!() }` at the default `opt-level = "z"`:
+/// the test is a branch from the middle of the function's block to its
+/// trap. Such a branch is written as its check for a test of the
+/// parameters that reads exactly; two lists' lengths against each other
+/// was not one, and the function came out as the store alone.
+#[test]
+fn sdk30_1_two_lengths_check_before_a_trap_is_kept() {
+    cov_mark::check!(branch_to_a_bare_trap_written_as_its_guard);
+    let rust = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_two_lens_small.wasm"
+    ))
+    .unwrap();
+    assert_eq!(
+        fn_body_squashed(&rust, "store_matched"),
+        "{ if a.len() != b.len() { panic!(); } \
+         env.storage().persistent().set(&symbol_short!(\"k\"), &name); }",
+        "{rust}"
+    );
+}
+
+/// Two functions that share one panic, at `opt-level = 3`: each check is a
+/// branch around the call of it (two branches, for `if n > 3 { if
+/// items.len() != 5 { panic!() } }`). The walk read the branch as nothing
+/// and the call as `panic!()` on every call, which was then dropped in
+/// front of the store: both functions came out as the store alone.
+#[test]
+fn sdk30_1_check_that_branches_around_a_shared_panic_is_kept() {
+    cov_mark::check_count!(branch_around_a_bare_trap_written_as_its_guard, 2);
+    let rust = decompile(include_bytes!(
+        "../../../tests/fixtures/sdk30_1/test_shared_panic.wasm"
+    ))
+    .unwrap();
+    assert_eq!(
+        fn_body_squashed(&rust, "store_matched"),
+        "{ if a.len() != b.len() { panic!(); } \
+         env.storage().persistent().set(&symbol_short!(\"k\"), &name); }",
+        "{rust}"
+    );
+    assert_eq!(
+        fn_body_squashed(&rust, "store_past_three"),
+        "{ if n >= 4 && items.len() != 5 { panic!(); } \
+         env.storage().persistent().set(&symbol_short!(\"j\"), &name); }",
+        "{rust}"
+    );
+}
+
+/// The same check with its branches to the end of the block they stand in
+/// (`br_if 0`), after a store: `block { store; n <= 3 br_if 0; items.len()
+/// == 5 br_if 0; call panic }`. The block was read as `if n > 3 { .. }`
+/// around the rest, where the second branch was passed over and the panic
+/// was all that was left: `if n >= 4 { panic!(); }`, a check that refuses
+/// calls the contract accepts (PR #291 review).
+#[test]
+fn a_check_whose_branches_end_their_own_block_is_kept() {
+    cov_mark::check!(run_from_a_block_s_first_branch_written_as_its_guard);
+    // The spec of `store_past_three(n: u32, items: Vec<u32>, name: Symbol)`.
+    let wat = r#"(module
+  (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\10\73\74\6f\72\65\5f\70\61\73\74\5f\74\68\72\65\65\00\00\00\03\00\00\00\00\00\00\00\01\6e\00\00\00\00\00\00\04\00\00\00\00\00\00\00\05\69\74\65\6d\73\00\00\00\00\00\03\ea\00\00\00\04\00\00\00\00\00\00\00\04\6e\61\6d\65\00\00\00\11\00\00\00\00")
+  (import "l" "_" (func $put (param i64 i64 i64) (result i64)))
+  (import "v" "3" (func $len (param i64) (result i64)))
+  (memory 17)
+  (export "memory" (memory 0))
+  (func $store (param i64 i64)
+    local.get 0
+    local.get 1
+    i64.const 1
+    call $put
+    drop)
+  (func $panic (param i32)
+    unreachable)
+  (func (export "store_past_three") (param $n i64) (param $items i64) (param $name i64) (result i64)
+    (local $t i32)
+    block $bad
+      local.get $n
+      i64.const 255
+      i64.and
+      i64.const 4
+      i64.ne
+      local.get $items
+      i64.const 255
+      i64.and
+      i64.const 75
+      i64.ne
+      i32.or
+      br_if $bad
+      local.get $name
+      i32.wrap_i64
+      i32.const 255
+      i32.and
+      local.tee $t
+      i32.const 14
+      i32.ne
+      local.get $t
+      i32.const 74
+      i32.ne
+      i32.and
+      br_if $bad
+      block $ok
+        i64.const 12046
+        local.get $name
+        call $store
+        local.get $n
+        i64.const 17179869184
+        i64.lt_u
+        br_if $ok
+        local.get $items
+        call $len
+        i64.const -4294967296
+        i64.and
+        i64.const 21474836480
+        i64.eq
+        br_if $ok
+        i32.const 1048620
+        call $panic
+        unreachable
+      end
+      i64.const 12302
+      local.get $name
+      call $store
+      i64.const 2
+      return
+    end
+    unreachable))"#;
+    let wasm = wat::parse_str(wat).expect("assemble wat");
+    let rust = decompile(&wasm).expect("decompile");
+    assert_eq!(
+        fn_body_squashed(&rust, "store_past_three"),
+        "{ env.storage().persistent().set(&symbol_short!(\"j\"), &name); \
+         if n >= 4 && items.len() != 5 { panic!(); } \
+         env.storage().persistent().set(&symbol_short!(\"k\"), &name); }",
+        "{rust}"
+    );
+}
+
+/// The same kind of check in an `if` arm: `if n > 3 { store; n <= 6 br_if
+/// 0; items.len() == 5 br_if 0; call panic }`. The branches are to the
+/// arm's own end, and the structured walk's arm for a `br_if 0` passed
+/// the tests over: the arm came out as its store and a `panic!()` on
+/// every call that takes it, a check that refuses calls the contract
+/// accepts. Written as its check, the trap after it is not read again as
+/// a second `panic!()` (PR #291 review).
+#[test]
+fn a_check_whose_branch_ends_an_if_arm_is_kept() {
+    cov_mark::check!(trap_of_a_written_skip_run_not_repeated);
+    // The spec of `store_past_three(n: u32, items: Vec<u32>, name: Symbol)`.
+    let wat = r#"(module
+  (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\10\73\74\6f\72\65\5f\70\61\73\74\5f\74\68\72\65\65\00\00\00\03\00\00\00\00\00\00\00\01\6e\00\00\00\00\00\00\04\00\00\00\00\00\00\00\05\69\74\65\6d\73\00\00\00\00\00\03\ea\00\00\00\04\00\00\00\00\00\00\00\04\6e\61\6d\65\00\00\00\11\00\00\00\00")
+  (import "l" "_" (func $put (param i64 i64 i64) (result i64)))
+  (import "v" "3" (func $len (param i64) (result i64)))
+  (memory 17)
+  (export "memory" (memory 0))
+  (func $store (param i64 i64)
+    local.get 0
+    local.get 1
+    i64.const 1
+    call $put
+    drop)
+  (func $panic (param i32)
+    unreachable)
+  (func (export "store_past_three") (param $n i64) (param $items i64) (param $name i64) (result i64)
+    (local $t i32)
+    block $bad
+      local.get $n
+      i64.const 255
+      i64.and
+      i64.const 4
+      i64.ne
+      local.get $items
+      i64.const 255
+      i64.and
+      i64.const 75
+      i64.ne
+      i32.or
+      br_if $bad
+      local.get $name
+      i32.wrap_i64
+      i32.const 255
+      i32.and
+      local.tee $t
+      i32.const 14
+      i32.ne
+      local.get $t
+      i32.const 74
+      i32.ne
+      i32.and
+      br_if $bad
+      local.get $n
+      i64.const 17179869184
+      i64.ge_u
+      if
+        i64.const 12046
+        local.get $name
+        call $store
+        local.get $n
+        i64.const 30064771072
+        i64.lt_u
+        br_if 0
+        local.get $items
+        call $len
+        i64.const -4294967296
+        i64.and
+        i64.const 21474836480
+        i64.eq
+        br_if 0
+        i32.const 1048620
+        call $panic
+        unreachable
+      end
+      i64.const 12302
+      local.get $name
+      call $store
+      i64.const 2
+      return
+    end
+    unreachable))"#;
+    let wasm = wat::parse_str(wat).expect("assemble wat");
+    let rust = decompile(&wasm).expect("decompile");
+    assert_eq!(
+        fn_body_squashed(&rust, "store_past_three"),
+        "{ if n >= 4 { env.storage().persistent().set(&symbol_short!(\"j\"), &name); \
+         if n >= 7 && items.len() != 5 { panic!(); } } \
+         env.storage().persistent().set(&symbol_short!(\"k\"), &name); }",
+        "{rust}"
+    );
+}
+
+/// A module of `store_past_three(n: u32, items: Vec<u32>, name: Symbol)`:
+/// the parameters' type checks, then `code`, in a block whose end traps.
+/// `$store` is the outlined `persistent().set`, `$panic` a plain panic and
+/// `$len` the host's `vec_len`.
+fn store_past_three_module(locals: &str, code: &str) -> Vec<u8> {
+    let wat = format!(
+        r#"(module
+  (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\10\73\74\6f\72\65\5f\70\61\73\74\5f\74\68\72\65\65\00\00\00\03\00\00\00\00\00\00\00\01\6e\00\00\00\00\00\00\04\00\00\00\00\00\00\00\05\69\74\65\6d\73\00\00\00\00\00\03\ea\00\00\00\04\00\00\00\00\00\00\00\04\6e\61\6d\65\00\00\00\11\00\00\00\00")
+  (import "l" "_" (func $put (param i64 i64 i64) (result i64)))
+  (import "v" "3" (func $len (param i64) (result i64)))
+  (memory 17)
+  (export "memory" (memory 0))
+  (func $store (param i64 i64)
+    local.get 0
+    local.get 1
+    i64.const 1
+    call $put
+    drop)
+  (func $panic (param i32)
+    unreachable)
+  (func (export "store_past_three") (param $n i64) (param $items i64) (param $name i64) (result i64)
+    (local $t i32) {locals}
+    block $bad
+      local.get $n
+      i64.const 255
+      i64.and
+      i64.const 4
+      i64.ne
+      local.get $items
+      i64.const 255
+      i64.and
+      i64.const 75
+      i64.ne
+      i32.or
+      br_if $bad
+      local.get $name
+      i32.wrap_i64
+      i32.const 255
+      i32.and
+      local.tee $t
+      i32.const 14
+      i32.ne
+      local.get $t
+      i32.const 74
+      i32.ne
+      i32.and
+      br_if $bad
+      {code}
+      i64.const 2
+      return
+    end
+    unreachable))"#
+    );
+    wat::parse_str(wat).expect("assemble wat")
+}
+
+/// `n <= 3`, and `items.len() == 5`, as the tests of a `br_if`.
+const N_AT_MOST_3: &str = "local.get $n i64.const 17179869184 i64.lt_u";
+const FIVE_ITEMS: &str =
+    "local.get $items call $len i64.const -4294967296 i64.and i64.const 21474836480 i64.eq";
+
+/// A local written between two branches of the run has its new value only
+/// on the calls that got past the first: `x = 1; block { n <= 3 br_if 0; x
+/// = 7; items.len() == 5 br_if 0; call panic } store x`. With the run
+/// written as its check on this line, the store read `7` on every call;
+/// the value is one or the other, a hole (PR #291 review).
+#[test]
+fn a_local_written_inside_a_run_of_branches_is_unknown_after_it() {
+    cov_mark::check!(local_written_inside_a_skip_run_is_unknown);
+    let wasm = store_past_three_module(
+        "(local $x i64)",
+        &format!(
+            "i64.const 4294967300 local.set $x
+             block $ok
+               {N_AT_MOST_3} br_if $ok
+               i64.const 30064771076 local.set $x
+               {FIVE_ITEMS} br_if $ok
+               i32.const 1048620 call $panic
+               unreachable
+             end
+             i64.const 12302 local.get $x call $store"
+        ),
+    );
+    let rust = decompile(&wasm).expect("decompile");
+    assert_eq!(
+        fn_body_squashed(&rust, "store_past_three"),
+        "{ if n >= 4 && items.len() != 5 { panic!(); } env.storage() .persistent() \
+         .set::<_, soroban_sdk::Val>(&symbol_short!(\"k\"), todo!(\"unknown value\")); }",
+        "{rust}"
+    );
+}
+
+/// A check in front of the run, in the run's block, to the trap after the
+/// block: `block { n > 9 br_if 0; n <= 3 br_if 1; items.len() == 5 br_if 1;
+/// call panic } unreachable`. The block's body ended in the run's
+/// `panic!()`; with the run written as its check it does not, the body is
+/// spliced with no `if`, and the first check went with that: a call with
+/// `n = 10` was accepted, and nothing said a check was lost (PR #291
+/// review).
+#[test]
+fn a_check_in_front_of_a_run_of_branches_is_kept() {
+    cov_mark::check!(check_before_a_written_run_kept);
+    let wasm = store_past_three_module(
+        "",
+        &format!(
+            "block $ok
+               block $in
+                 local.get $n i64.const 42949672960 i64.ge_u br_if $in
+                 {N_AT_MOST_3} br_if $ok
+                 {FIVE_ITEMS} br_if $ok
+                 i32.const 1048620 call $panic
+                 unreachable
+               end
+               unreachable
+             end
+             i64.const 12302 local.get $name call $store"
+        ),
+    );
+    let rust = decompile(&wasm).expect("decompile");
+    assert_eq!(
+        fn_body_squashed(&rust, "store_past_three"),
+        "{ if n >= 10 { panic!(); } if n >= 4 && items.len() != 5 { panic!(); } \
+         env.storage().persistent().set(&symbol_short!(\"k\"), &name); }",
+        "{rust}"
+    );
+}
+
+/// The same with two checks in front, which the walk reads by another
+/// path (a chain of guards): there each was passed over as a compare with
+/// a multiple of 2^32, which a `u32` or a length against a constant is
+/// too. Both are written where they stand.
+#[test]
+fn checks_in_front_of_a_run_of_branches_in_a_guard_chain_are_kept() {
+    cov_mark::check!(checks_before_a_written_run_in_a_guard_chain);
+    let wasm = store_past_three_module(
+        "",
+        &format!(
+            "block $ok
+               block $in
+                 local.get $n i64.const 42949672960 i64.ge_u br_if $in
+                 local.get $items call $len i64.const -4294967296 i64.and
+                 i64.const 30064771072 i64.eq br_if $in
+                 {N_AT_MOST_3} br_if $ok
+                 {FIVE_ITEMS} br_if $ok
+                 i32.const 1048620 call $panic
+                 unreachable
+               end
+               unreachable
+             end
+             i64.const 12302 local.get $name call $store"
+        ),
+    );
+    let rust = decompile(&wasm).expect("decompile");
+    assert_eq!(
+        fn_body_squashed(&rust, "store_past_three"),
+        "{ if n >= 10 { panic!(); } if items.len() == 7 { panic!(); } \
+         if n >= 4 && items.len() != 5 { panic!(); } \
+         env.storage().persistent().set(&symbol_short!(\"k\"), &name); }",
+        "{rust}"
+    );
+}
+
+/// A parameter's type check in the same chain is not a check of the
+/// contract's: the typed parameter makes it. A `Symbol` has two tags, so
+/// its check is two compares joined by `and`, alone or joined to the other
+/// parameters' by `or`. Counted as lost, it was written as a check with an
+/// unknown test, and the output refused every call (PR #291 review).
+#[test]
+fn a_type_check_in_front_of_a_run_of_branches_is_not_a_hole() {
+    cov_mark::check!(joined_type_check_not_counted);
+    const SEVEN_ITEMS: &str =
+        "local.get $items call $len i64.const -4294967296 i64.and i64.const 30064771072 i64.eq";
+    const SYMBOL: &str =
+        "local.get $t i32.const 14 i32.ne local.get $t i32.const 74 i32.ne i32.and";
+    const U32_AND_VEC: &str = "local.get $n i64.const 255 i64.and i64.const 4 i64.ne
+         local.get $items i64.const 255 i64.and i64.const 75 i64.ne i32.or";
+    for type_check in [SYMBOL.to_string(), format!("{U32_AND_VEC} {SYMBOL} i32.or")] {
+        let wasm = store_past_three_module(
+            "",
+            &format!(
+                "block $ok
+                   block $in
+                     {type_check} br_if $in
+                     {SEVEN_ITEMS} br_if $in
+                     {N_AT_MOST_3} br_if $ok
+                     {FIVE_ITEMS} br_if $ok
+                     i32.const 1048620 call $panic
+                     unreachable
+                   end
+                   unreachable
+                 end
+                 i64.const 12302 local.get $name call $store"
+            ),
+        );
+        let rust = decompile(&wasm).expect("decompile");
+        assert_eq!(
+            fn_body_squashed(&rust, "store_past_three"),
+            "{ if items.len() == 7 { panic!(); } \
+             if n >= 4 && items.len() != 5 { panic!(); } \
+             env.storage().persistent().set(&symbol_short!(\"k\"), &name); }",
+            "{rust}"
+        );
+    }
+}
+
+/// The same for a parameter of a type the contract declares, and for a
+/// `bool`: `store_typed(n: u32, items: Vec<u32>, name: Symbol, x: Cfg, b:
+/// bool, p: Pair, k: Kind, c: Choice)`, with `Cfg` a struct with named
+/// fields (a map), `Pair` a tuple struct and `Choice` a union (vectors),
+/// `Kind` an integer enum (a `u32`). All the type checks stand in one
+/// branch in front of the run. A struct's check is `tag != 76`, which is
+/// not false for every tag a declared type may have, only for the one
+/// this type has; a `bool`'s is `tag != 0 && tag != 1` (PR #291 review).
+/// A check for the wrong kind, `tag != 75` on the struct, is the
+/// contract's own, and a hole.
+#[test]
+fn a_type_check_of_a_struct_or_a_bool_in_front_of_a_run_is_not_a_hole() {
+    const BASE: &str = "local.get $n i64.const 255 i64.and i64.const 4 i64.ne
+         local.get $items i64.const 255 i64.and i64.const 75 i64.ne i32.or
+         local.get $name i32.wrap_i64 i32.const 255 i32.and local.tee $t i32.const 14 i32.ne
+         local.get $t i32.const 74 i32.ne i32.and i32.or";
+    const STRUCT: &str = "local.get $x i64.const 255 i64.and i64.const 76 i64.ne i32.or";
+    const NOT_A_VEC: &str = "local.get $x i64.const 255 i64.and i64.const 75 i64.ne i32.or";
+    const BOOL: &str = "local.get $b i64.const 255 i64.and i64.const 0 i64.ne
+         local.get $b i64.const 255 i64.and i64.const 1 i64.ne i32.and i32.or";
+    const OTHERS: &str = "local.get $p i64.const 255 i64.and i64.const 75 i64.ne i32.or
+         local.get $k i64.const 255 i64.and i64.const 4 i64.ne i32.or
+         local.get $c i64.const 255 i64.and i64.const 75 i64.ne i32.or";
+    let body = |type_check: &str| {
+        let wat = format!(
+            r#"(module
+  (@custom "contractspecv0" "\00\00\00\01\00\00\00\00\00\00\00\00\00\00\00\03\43\66\67\00\00\00\00\01\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\04\00\00\00\01\00\00\00\00\00\00\00\00\00\00\00\04\50\61\69\72\00\00\00\02\00\00\00\00\00\00\00\01\30\00\00\00\00\00\00\04\00\00\00\00\00\00\00\01\31\00\00\00\00\00\00\04\00\00\00\03\00\00\00\00\00\00\00\00\00\00\00\04\4b\69\6e\64\00\00\00\02\00\00\00\00\00\00\00\01\41\00\00\00\00\00\00\01\00\00\00\00\00\00\00\01\42\00\00\00\00\00\00\02\00\00\00\02\00\00\00\00\00\00\00\00\00\00\00\06\43\68\6f\69\63\65\00\00\00\00\00\02\00\00\00\00\00\00\00\00\00\00\00\01\41\00\00\00\00\00\00\00\00\00\00\00\00\00\00\01\42\00\00\00\00\00\00\00\00\00\00\00\00\00\00\0b\73\74\6f\72\65\5f\74\79\70\65\64\00\00\00\00\08\00\00\00\00\00\00\00\01\6e\00\00\00\00\00\00\04\00\00\00\00\00\00\00\05\69\74\65\6d\73\00\00\00\00\00\03\ea\00\00\00\04\00\00\00\00\00\00\00\04\6e\61\6d\65\00\00\00\11\00\00\00\00\00\00\00\01\78\00\00\00\00\00\07\d0\00\00\00\03\43\66\67\00\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\01\00\00\00\00\00\00\00\01\70\00\00\00\00\00\07\d0\00\00\00\04\50\61\69\72\00\00\00\00\00\00\00\01\6b\00\00\00\00\00\07\d0\00\00\00\04\4b\69\6e\64\00\00\00\00\00\00\00\01\63\00\00\00\00\00\07\d0\00\00\00\06\43\68\6f\69\63\65\00\00\00\00\00\00")
+  (import "l" "_" (func $put (param i64 i64 i64) (result i64)))
+  (import "v" "3" (func $len (param i64) (result i64)))
+  (memory 17)
+  (export "memory" (memory 0))
+  (func $store (param i64 i64)
+    local.get 0
+    local.get 1
+    i64.const 1
+    call $put
+    drop)
+  (func $panic (param i32)
+    unreachable)
+  (func (export "store_typed")
+    (param $n i64) (param $items i64) (param $name i64) (param $x i64) (param $b i64)
+    (param $p i64) (param $k i64) (param $c i64)
+    (result i64)
+    (local $t i32)
+    block $bad
+      {type_check}
+      br_if $bad
+      block $ok
+        {N_AT_MOST_3} br_if $ok
+        {FIVE_ITEMS} br_if $ok
+        i32.const 1048620 call $panic
+        unreachable
+      end
+      i64.const 12302 local.get $name call $store
+      i64.const 2
+      return
+    end
+    unreachable))"#
+        );
+        let wasm = wat::parse_str(wat).expect("assemble wat");
+        let rust = decompile(&wasm).expect("decompile");
+        fn_body_squashed(&rust, "store_typed")
+    };
+    let checked = "{ if n >= 4 && items.len() != 5 { panic!(); } \
+         env.storage().persistent().set(&symbol_short!(\"k\"), &name); }";
+    for type_check in [
+        format!("{BASE} {STRUCT}"),
+        format!("{BASE} {BOOL}"),
+        format!("{BASE} {STRUCT} {BOOL}"),
+        format!("{BASE} {STRUCT} {BOOL} {OTHERS}"),
+    ] {
+        assert_eq!(body(&type_check), checked, "{type_check}");
+    }
+    assert_eq!(
+        body(&format!("{BASE} {NOT_A_VEC}")),
+        format!(
+            "{{ if todo!(\"unknown value\") {{ panic!(); }} {}",
+            &checked[2..]
+        ),
+    );
+}
+
+/// Half of a `Symbol`'s type check is not its type check: `t != 14` holds
+/// for an object `Symbol`, which the typed parameter accepts. Joined to
+/// another parameter's check by `or` it is still a test of the contract's
+/// own, and where the run is written it is a check with its test unknown.
+#[test]
+fn a_tag_test_the_typed_parameter_does_not_make_is_a_hole() {
+    let wasm = store_past_three_module(
+        "",
+        &format!(
+            "block $ok
+               block $in
+                 local.get $n i64.const 255 i64.and i64.const 4 i64.ne
+                 local.get $t i32.const 14 i32.ne i32.or br_if $in
+                 {N_AT_MOST_3} br_if $ok
+                 {FIVE_ITEMS} br_if $ok
+                 i32.const 1048620 call $panic
+                 unreachable
+               end
+               unreachable
+             end
+             i64.const 12302 local.get $name call $store"
+        ),
+    );
+    let rust = decompile(&wasm).expect("decompile");
+    assert_eq!(
+        fn_body_squashed(&rust, "store_past_three"),
+        "{ if todo!(\"unknown value\") { panic!(); } \
+         if n >= 4 && items.len() != 5 { panic!(); } \
+         env.storage().persistent().set(&symbol_short!(\"k\"), &name); }",
+        "{rust}"
+    );
+}
+
+/// A check in front of the run whose test is not one that reads exactly
+/// (a `Symbol` against a number): it is a check with its test unknown, a
+/// hole, where the run is written. Dropped, the function read as whole
+/// with a check missing.
+#[test]
+fn an_unread_check_in_front_of_a_run_of_branches_is_a_hole() {
+    cov_mark::check!(check_before_a_written_run_is_a_hole);
+    let wasm = store_past_three_module(
+        "",
+        &format!(
+            "block $ok
+               block $in
+                 local.get $name i64.const 12302 i64.eq br_if $in
+                 {N_AT_MOST_3} br_if $ok
+                 {FIVE_ITEMS} br_if $ok
+                 i32.const 1048620 call $panic
+                 unreachable
+               end
+               unreachable
+             end
+             i64.const 12302 local.get $name call $store"
+        ),
+    );
+    let rust = decompile(&wasm).expect("decompile");
+    assert_eq!(
+        fn_body_squashed(&rust, "store_past_three"),
+        "{ if todo!(\"unknown value\") { panic!(); } \
+         if n >= 4 && items.len() != 5 { panic!(); } \
+         env.storage().persistent().set(&symbol_short!(\"k\"), &name); }",
+        "{rust}"
+    );
+}
+
+/// A branch out of an `if` arm, around the arm's trap, to the end of the
+/// block the `if` is the last thing in: `block { if n > 3 { items.len() ==
+/// 5 br_if 1; call panic } } store k`. Nothing stands between the arm's
+/// end and the label, so the check in the arm is the whole of it.
+#[test]
+fn a_branch_out_of_an_if_arm_to_the_end_of_its_block_is_a_check() {
+    let wasm = store_past_three_module(
+        "",
+        &format!(
+            "block $ok
+               local.get $n i64.const 17179869184 i64.ge_u
+               if
+                 {FIVE_ITEMS} br_if $ok
+                 i32.const 1048620 call $panic
+                 unreachable
+               end
+             end
+             i64.const 12302 local.get $name call $store"
+        ),
+    );
+    let rust = decompile(&wasm).expect("decompile");
+    assert_eq!(
+        fn_body_squashed(&rust, "store_past_three"),
+        "{ if n >= 4 { if items.len() != 5 { panic!(); } } \
+         env.storage().persistent().set(&symbol_short!(\"k\"), &name); }",
+        "{rust}"
+    );
+}
+
+/// A branch around a trap that also goes around code: `block { if n > 3 {
+/// items.len() == 5 br_if 1; call panic } store j } store k`. A call that
+/// takes the branch does not run the first store; written as the check in
+/// the arm, the output would run it. So the run is not written as a
+/// check, and the output is what it was: the branch passed over, and the
+/// arm a `panic!()` for every call that takes it. That refuses calls the
+/// contract accepts, and is listed as still wrong in the changelog.
+#[test]
+fn a_branch_around_a_trap_and_more_code_is_not_written_as_a_check() {
+    let wasm = store_past_three_module(
+        "",
+        &format!(
+            "block $ok
+               local.get $n i64.const 17179869184 i64.ge_u
+               if
+                 {FIVE_ITEMS} br_if $ok
+                 i32.const 1048620 call $panic
+                 unreachable
+               end
+               i64.const 12046 local.get $name call $store
+             end
+             i64.const 12302 local.get $name call $store"
+        ),
+    );
+    let rust = decompile(&wasm).expect("decompile");
+    assert_eq!(
+        fn_body_squashed(&rust, "store_past_three"),
+        "{ if n >= 4 { panic!(); } env.storage().persistent().set(&symbol_short!(\"j\"), &name); \
+         env.storage().persistent().set(&symbol_short!(\"k\"), &name); }",
+        "{rust}"
+    );
+}
+
+/// A list's length against a whole `U32Val` constant, `vec_len(a) == (5 <<
+/// 32) | 4`, is a test of parameters that reads exactly, and it was
+/// printed with the `Val` as the number: `if a.len() != 21474836484`,
+/// which does not fit `u32`. The constant is the `5` it encodes (PR #291
+/// review).
+#[test]
+fn a_length_against_a_whole_u32_val_is_its_number() {
+    cov_mark::check!(whole_len_val_compare_decoded);
+    // The spec of `store_matched(a: Vec<u32>, b: Vec<u32>, name: Symbol)`.
+    let wat = r#"(module
+  (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\0d\73\74\6f\72\65\5f\6d\61\74\63\68\65\64\00\00\00\00\00\00\03\00\00\00\00\00\00\00\01\61\00\00\00\00\00\03\ea\00\00\00\04\00\00\00\00\00\00\00\01\62\00\00\00\00\00\03\ea\00\00\00\04\00\00\00\00\00\00\00\04\6e\61\6d\65\00\00\00\11\00\00\00\00")
+  (import "l" "_" (func $put (param i64 i64 i64) (result i64)))
+  (import "v" "3" (func $len (param i64) (result i64)))
+  (memory 17)
+  (export "memory" (memory 0))
+  (func $store (param i64 i64)
+    local.get 0
+    local.get 1
+    i64.const 1
+    call $put
+    drop)
+  (func $panic (param i32)
+    unreachable)
+  (func (export "store_matched") (param $a i64) (param $b i64) (param $name i64) (result i64)
+    (local $t i32)
+    block $ok
+      block $bad
+        local.get $a
+        i64.const 255
+        i64.and
+        i64.const 75
+        i64.ne
+        local.get $b
+        i64.const 255
+        i64.and
+        i64.const 75
+        i64.ne
+        i32.or
+        br_if $bad
+        local.get $name
+        i32.wrap_i64
+        i32.const 255
+        i32.and
+        local.tee $t
+        i32.const 14
+        i32.ne
+        local.get $t
+        i32.const 74
+        i32.ne
+        i32.and
+        br_if $bad
+        local.get $a
+        call $len
+        i64.const 21474836484
+        i64.eq
+        br_if $ok
+        i32.const 1048604
+        call $panic
+      end
+      unreachable
+    end
+    i64.const 12302
+    local.get $name
+    call $store
+    i64.const 2))"#;
+    let wasm = wat::parse_str(wat).expect("assemble wat");
+    let rust = decompile(&wasm).expect("decompile");
+    assert_eq!(
+        fn_body_squashed(&rust, "store_matched"),
+        "{ if a.len() != 5 { panic!(); } \
+         env.storage().persistent().set(&symbol_short!(\"k\"), &name); }",
+        "{rust}"
+    );
+}
+
 /// `for i in 0..path.len() - 1 { path.get(i); path.get(i + 1); .. }`: the
 /// bounds checks compare the counter with the length, read through a shift
 /// that is not followed. The loop's body is read once, with the counter at

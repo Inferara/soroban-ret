@@ -1,0 +1,41 @@
+# Source for the `tests/fixtures/sdk30_1/test_two_lens_small.wasm` fixture
+# (issue #66).
+#
+# The one function of `two_lens`: a plain `panic!()` unless two lists are
+# as long as each other; then a `Symbol` is stored. Built at the default
+# `opt-level = "z"`, with `lto` and one codegen unit as a release profile
+# has them, and passed through `wasm-opt` as usual
+# (`scripts/build-fixtures-sdk.sh 30.1.0 two_lens_small`).
+#
+# At this level the test, `(a.len() ^ b.len()) >= 2^32`, is a branch from
+# the middle of the function's block to its trap. The decompiler walks past
+# such a branch, and writes the check there only for a test of the
+# parameters it reads exactly; two parameters' lengths against each other
+# was not one, and the check was gone from the output. It reads `if
+# a.len() != b.len() { panic!(); }`. Built once and the resulting wasm is
+# committed under tests/fixtures/; see tests/fixtures/README.md. Standalone
+# (see the last section) so it is not pulled into the main cargo workspace.
+[package]
+name = "test_two_lens_small"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = "=26.0.1"
+
+[profile.release]
+opt-level = "z"
+overflow-checks = true
+debug = 0
+strip = "symbols"
+debug-assertions = false
+panic = "abort"
+codegen-units = 1
+lto = true
+
+[workspace]

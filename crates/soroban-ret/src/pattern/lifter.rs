@@ -1052,6 +1052,18 @@ struct LiftContext<'a> {
     /// enclosing loop writes, where it may be the first pass's value
     /// ([`LiftContext::loop_local_is_stale`]), or a value made from one.
     stale_reads: Vec<usize>,
+    /// The tests of the run of branches around a bare trap being walked
+    /// ([`LiftContext::write_a_skipped_bare_trap_as_its_guard`]).
+    skip_run_tests: Vec<StackVal>,
+    /// The run being walked was written as its check.
+    skip_run_written: bool,
+    /// The locals as they were at the first branch of the run being walked:
+    /// what a call that leaves there has in them.
+    skip_run_locals: Vec<StackVal>,
+    /// The trap of the run last written as its check, by address
+    /// ([`SKIP_RUN_TRAPS`]): the check stands for it, and the walk makes
+    /// nothing more of it.
+    skip_run_trap: Option<usize>,
     /// Set by `lift_structured` for the one compare instruction it is about to
     /// lift: which operand is proven to be such a raw parameter `Val`.
     raw_param_compare: Option<RawSide>,
@@ -1160,6 +1172,10 @@ impl<'a> LiftContext<'a> {
             at_body_top: false,
             raw_u32_param_locals: Rc::new(Vec::new()),
             stale_reads: Vec::new(),
+            skip_run_tests: Vec::new(),
+            skip_run_written: false,
+            skip_run_locals: Vec::new(),
+            skip_run_trap: None,
             raw_param_compare: None,
             bool_param_locals: Rc::new(Vec::new()),
             index_domains: INDEX_DOMAINS.with(|d| d.borrow().clone()),
@@ -1229,6 +1245,10 @@ impl<'a> LiftContext<'a> {
             at_body_top: false,
             raw_u32_param_locals: Rc::clone(&self.raw_u32_param_locals),
             stale_reads: Vec::new(),
+            skip_run_tests: Vec::new(),
+            skip_run_written: false,
+            skip_run_locals: Vec::new(),
+            skip_run_trap: None,
             raw_param_compare: None,
             bool_param_locals: Rc::clone(&self.bool_param_locals),
             index_domains: self.index_domains.clone(),
@@ -11808,6 +11828,7 @@ impl<'a> LiftContext<'a> {
                         UNREAD_TESTS.with(|n| n.set(n.get() + 1));
                     }
                     if let Some(c) = &cond {
+                        self.write_a_skipped_bare_trap_as_its_guard(instr, c);
                         self.count_a_lost_check(instr, c);
                     }
                 }
@@ -12953,6 +12974,27 @@ impl<'a> LiftContext<'a> {
                     stmts: self.stmts.len(),
                 });
             }
+            // The trap a run of branches goes around, after the run was
+            // written as its check: that check is this trap, with its
+            // tests. Read again here it is a second `panic!()` on every
+            // call that gets this far, which nothing drops at the end of
+            // an `if` arm (PR #291 review). Nothing after a trap runs.
+            if let Some(trap) = self.skip_run_trap
+                && let StructuredBlock::Instruction(ins) = &blocks[i]
+                && ins as *const crate::wasm::ir::WasmInstr as usize == trap
+            {
+                cov_mark::hit!(trap_of_a_written_skip_run_not_repeated);
+                self.skip_run_trap = None;
+                if let crate::wasm::ir::WasmInstr::Call(f) = ins {
+                    let args = self
+                        .wasm_module
+                        .get_func_type(*f)
+                        .map_or(0, |ft| ft.params.len());
+                    let keep = self.stack.len().saturating_sub(args);
+                    self.stack.truncate(keep);
+                }
+                break;
+            }
             match &blocks[i] {
                 // A `br_if` out of an `if` arm that ends in the function's
                 // `return`, to a label that traps (see `TRAP_BRANCH_GUARDS`):
@@ -13107,10 +13149,15 @@ impl<'a> LiftContext<'a> {
                 // For constant conditions, fold away (true → break, false → continue).
                 // Non-trivial conditions fall through to the default instruction handler
                 // (no-op: just pops condition) to preserve existing behavior.
-                StructuredBlock::Instruction(crate::wasm::ir::WasmInstr::BrIf(0))
+                StructuredBlock::Instruction(instr @ crate::wasm::ir::WasmInstr::BrIf(0))
                     if i + 1 < blocks.len() =>
                 {
                     let cond_val = self.stack.pop().unwrap_or(StackVal::Unknown);
+                    // One of a run around a bare trap: its test is taken
+                    // here as it is where the instruction is lifted on its
+                    // own, whatever is made of it below (PR #291 review:
+                    // a run to the end of its own block was passed over).
+                    self.write_a_skipped_bare_trap_as_its_guard(instr, &cond_val);
 
                     // Unknown conditions (dispatch preamble type checks): always pass.
                     if stack_val_contains_unknown(&cond_val) {
@@ -13494,6 +13541,15 @@ impl<'a> LiftContext<'a> {
                             continue;
                         }
 
+                        if let StructuredBlock::Instruction(first) = &body[brif_pos]
+                            && self.write_a_block_s_skipped_bare_trap_as_its_guard(
+                                first, &cond_val, post,
+                            )
+                        {
+                            i += 1;
+                            continue;
+                        }
+
                         // GLR Phase 2: snapshot locals before body_ctx creation
                         let pre_branch_locals = self.locals.clone();
 
@@ -13505,6 +13561,7 @@ impl<'a> LiftContext<'a> {
                         // #280 review: `u32::try_from_val(&e, &x).is_err()
                         // || ..` on parameters declared `Val`). Counted
                         // before the body is lifted, where the store is.
+                        let lost_before = LOST_TRAP_BRANCHES.with(|n| n.get());
                         if !pre_ctx.reads_guard_holed
                             && (stack_val_contains_unknown(&cond_val)
                                 || is_tag_check_condition(&cond_val))
@@ -13513,6 +13570,9 @@ impl<'a> LiftContext<'a> {
                             cov_mark::hit!(always_passing_block_guard_checked_for_a_lost_check);
                             self.count_a_lost_check(br_if, &cond_val);
                         }
+                        let guard_counted_lost =
+                            LOST_TRAP_BRANCHES.with(|n| n.get()) != lost_before;
+                        let before_the_body = self.stmts.len();
 
                         // Lift post-branch.
                         // If the outer block has a guard error path, increment
@@ -13522,7 +13582,10 @@ impl<'a> LiftContext<'a> {
                         if is_guard_error_path(&blocks[i + 1..]) {
                             body_ctx.guard_block_depth += 1;
                         }
+                        let runs_written = SKIP_RUNS_WRITTEN.with(|n| n.get());
                         body_ctx.lift_structured(post);
+                        let run_written_in_body =
+                            SKIP_RUNS_WRITTEN.with(|n| n.get()) != runs_written;
                         let then_stmts = body_ctx.stmts;
                         self.found_host_calls |= body_ctx.found_host_calls;
 
@@ -13563,6 +13626,16 @@ impl<'a> LiftContext<'a> {
                             && (stack_val_contains_unknown(&cond_val)
                                 || is_tag_check_condition(&cond_val))
                         {
+                            // The lost check counted above stood behind the
+                            // body's `panic!()`. Where that was the trap of
+                            // a run written as its check, nothing refuses
+                            // the calls this check refused: it is written
+                            // with its test unknown (PR #291 review).
+                            if run_written_in_body && guard_counted_lost {
+                                cov_mark::hit!(check_before_a_written_run_is_a_hole);
+                                self.stmts
+                                    .insert(before_the_body, a_check_with_an_unknown_test());
+                            }
                             self.stack = body_ctx.stack;
                             self.locals = body_ctx.locals;
                             if never_falls_through(post) {
@@ -13697,6 +13770,21 @@ impl<'a> LiftContext<'a> {
                                     }
                                 }
                             } else {
+                                // The body's trap was the check of a run
+                                // written in it, so the body no longer
+                                // ends in a `panic!()` and is spliced with
+                                // no `if`: the block's own test, a branch
+                                // to the error path after it, would go
+                                // with that (PR #291 review: `if n > 9 {
+                                // panic!() }` in front of the run was
+                                // gone, with no hole).
+                                if run_written_in_body
+                                    && let StructuredBlock::Instruction(br_if) = &body[brif_pos]
+                                {
+                                    self.write_or_count_a_check_before_a_written_run(
+                                        br_if, &cond_val,
+                                    );
+                                }
                                 self.stack = body_ctx.stack;
                                 self.locals = body_ctx.locals;
                                 self.stmts.extend(then_stmts);
@@ -16189,6 +16277,200 @@ impl<'a> LiftContext<'a> {
         true
     }
 
+    /// `br_if`, with the test `cond`, is one of a run that goes around a
+    /// bare trap ([`skips_of_a_bare_trap`]): the call of a plain panic
+    /// after the run is reached exactly when none of its branches is
+    /// taken. The walk reads each branch as nothing and that call as
+    /// `panic!()` on every call, which a later pass drops in front of the
+    /// code after it: the check was gone (issue #66). Where every test of
+    /// the run is a compare whose reading is exact
+    /// ([`is_an_exact_test`]), the check is written at the run's last
+    /// branch, under the same conditions as a branch to a bare trap
+    /// ([`Self::count_a_lost_check`]): `if !a && !b { panic!() }`.
+    fn write_a_skipped_bare_trap_as_its_guard(
+        &mut self,
+        br_if: &crate::wasm::ir::WasmInstr,
+        cond: &StackVal,
+    ) {
+        let at = br_if as *const crate::wasm::ir::WasmInstr as usize;
+        let Some((place, len)) = SKIPS_OF_A_BARE_TRAP.with(|s| s.borrow().get(&at).copied()) else {
+            return;
+        };
+        if place == 0 {
+            self.skip_run_tests.clear();
+            self.skip_run_locals = self.locals.clone();
+        }
+        self.skip_run_tests.push(cond.clone());
+        if place + 1 != len {
+            return;
+        }
+        let tests = std::mem::take(&mut self.skip_run_tests);
+        let exact = |c: &StackVal| {
+            let compare = match c {
+                StackVal::Eqz(inner) => matches!(**inner, StackVal::Compare(..)),
+                c => matches!(c, StackVal::Compare(..)),
+            };
+            compare && is_an_exact_test(c, self.params)
+        };
+        if tests.len() != len
+            || self.inline_depth != 0
+            || self.under_an_unproven_test
+            || !tests.iter().all(exact)
+        {
+            return;
+        }
+        cov_mark::hit!(branch_around_a_bare_trap_written_as_its_guard);
+        // A local written between two branches of the run has its new
+        // value only on the calls that got past the first: after the run
+        // it is one or the other (PR #291 review: `x = 1; c1 br_if; x = 7;
+        // c2 br_if` stored `7` on every call).
+        let at_first = std::mem::take(&mut self.skip_run_locals);
+        for (local, was) in self.locals.iter_mut().zip(&at_first) {
+            if local != was {
+                cov_mark::hit!(local_written_inside_a_skip_run_is_unknown);
+                *local = StackVal::Unknown;
+            }
+        }
+        SKIP_RUNS_WRITTEN.with(|n| n.set(n.get() + 1));
+        self.skip_run_written = true;
+        self.skip_run_trap = SKIP_RUN_TRAPS.with(|t| t.borrow().get(&at).copied());
+        let condition = tests
+            .iter()
+            .map(|c| {
+                crate::ir::optimizer::fold_expr_standalone(SorobanExpr::Not(Box::new(
+                    stack_val_to_expr(
+                        c,
+                        self.params,
+                        self.registry,
+                        Some(&self.frame_slots.borrow()),
+                    ),
+                )))
+            })
+            .reduce(|a, b| SorobanExpr::And(Box::new(a), Box::new(b)))
+            .unwrap_or(SorobanExpr::UnknownVal);
+        self.stmts.push(SorobanStmt::If {
+            condition,
+            then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+            else_body: Vec::new(),
+        });
+    }
+
+    /// `br_if`, with the test `cond`, is a branch to the error path after
+    /// its block that the walk passed over with no statement, in a block
+    /// whose body is spliced with no `if` because a run in it was written
+    /// as its check. Until then the body ended in the run's `panic!()`;
+    /// now nothing stands where this check was. It is written here where
+    /// it is a branch to a bare trap on the function's own line and its
+    /// test reads exactly, like the tests of the run itself. Otherwise it
+    /// is left to [`Self::count_a_lost_check`], and where that counts it
+    /// as lost, the check is written with its test unknown: `if todo!() {
+    /// panic!() }` says a check stands here that the output does not make.
+    fn write_or_count_a_check_before_a_written_run(
+        &mut self,
+        br_if: &crate::wasm::ir::WasmInstr,
+        cond: &StackVal,
+    ) {
+        let at = br_if as *const crate::wasm::ir::WasmInstr as usize;
+        let compare = match cond {
+            StackVal::Eqz(inner) => matches!(**inner, StackVal::Compare(..)),
+            c => matches!(c, StackVal::Compare(..)),
+        };
+        if self.inline_depth == 0
+            && !self.under_an_unproven_test
+            && compare
+            && BARE_TRAP_BRANCHES.with(|t| t.borrow().contains(&at))
+            && BRANCHES_ON_THE_LINE.with(|t| t.borrow().contains(&at))
+            && is_an_exact_test(cond, self.params)
+        {
+            cov_mark::hit!(check_before_a_written_run_kept);
+            let condition = crate::ir::optimizer::fold_expr_standalone(stack_val_to_expr(
+                cond,
+                self.params,
+                self.registry,
+                Some(&self.frame_slots.borrow()),
+            ));
+            self.stmts.push(SorobanStmt::If {
+                condition,
+                then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+                else_body: Vec::new(),
+            });
+        } else {
+            let lost = LOST_TRAP_BRANCHES.with(|n| n.get());
+            self.count_a_lost_check(br_if, cond);
+            if LOST_TRAP_BRANCHES.with(|n| n.get()) != lost {
+                cov_mark::hit!(check_before_a_written_run_is_a_hole);
+                self.stmts.push(a_check_with_an_unknown_test());
+            }
+        }
+    }
+
+    /// `first`, with the test `cond`, is the first `br_if 0` of a block, and
+    /// the first of a run around a bare trap whose other branches are the
+    /// next ones in `post`, the rest of the block: `block { c1; br_if 0;
+    /// c2; br_if 0; call panic }`. The block is otherwise read as `if !c1
+    /// { post }`, where the second branch is passed over and the panic is
+    /// all `post` leaves: `if !c1 { panic!() }`, a check that refuses
+    /// calls the contract accepts (PR #291 review; so before these
+    /// changes). Where every test of the run reads exactly, the run is
+    /// walked on this line instead and written as its one check; the trap
+    /// after it is the check's own, and nothing more is made of it.
+    /// Otherwise nothing is done here, and the block is read as before.
+    fn write_a_block_s_skipped_bare_trap_as_its_guard(
+        &mut self,
+        first: &crate::wasm::ir::WasmInstr,
+        cond: &StackVal,
+        post: &[super::structurize::StructuredBlock],
+    ) -> bool {
+        use super::structurize::StructuredBlock;
+        use crate::wasm::ir::WasmInstr as WI;
+        let place_of = |ins: &WI| {
+            SKIPS_OF_A_BARE_TRAP.with(|s| s.borrow().get(&(ins as *const WI as usize)).copied())
+        };
+        let Some((0, len)) = place_of(first) else {
+            return false;
+        };
+        if len < 2 {
+            return false;
+        }
+        // The run's other branches: the next `br_if 0`s of the block.
+        let mut place = 0;
+        let mut last = None;
+        for (at, b) in post.iter().enumerate() {
+            if let StructuredBlock::Instruction(ins @ WI::BrIf(0)) = b {
+                place += 1;
+                if place_of(ins) != Some((place, len)) {
+                    return false;
+                }
+                if place + 1 == len {
+                    last = Some(at);
+                    break;
+                }
+            }
+        }
+        let Some(last) = last else {
+            return false;
+        };
+        let unread = UNREAD_TESTS.with(|n| n.get());
+        let lost = LOST_TRAP_BRANCHES.with(|n| n.get());
+        let mut run = self.child_context();
+        run.skip_run_tests = vec![cond.clone()];
+        run.skip_run_locals = self.locals.clone();
+        run.lift_structured(&post[..=last]);
+        if !run.skip_run_written {
+            // Not read exactly: the walk above did not happen.
+            UNREAD_TESTS.with(|n| n.set(unread));
+            LOST_TRAP_BRANCHES.with(|n| n.set(lost));
+            return false;
+        }
+        cov_mark::hit!(run_from_a_block_s_first_branch_written_as_its_guard);
+        self.stack = run.stack;
+        self.locals = run.locals;
+        self.memory_stores = run.memory_stores;
+        self.stmts.extend(run.stmts);
+        self.found_host_calls |= run.found_host_calls;
+        true
+    }
+
     /// Count `br_if`, a branch with the test `cond` that the walk goes past
     /// with no statement for it, when it is a lost check: its label only
     /// traps ([`TRAP_BOUND_BRANCHES`]), and the test is not one the output
@@ -16202,6 +16484,13 @@ impl<'a> LiftContext<'a> {
         if decode_tag_test {
             cov_mark::hit!(tag_test_of_an_in_place_decode_not_counted);
         }
+        // A type check made of several compares, which the walk does not
+        // read as a test at all: the branch's own instructions say it.
+        let joined = TYPE_CHECK_BRANCHES.with(|t| t.borrow().contains(&at));
+        if joined {
+            cov_mark::hit!(joined_type_check_not_counted);
+        }
+        let decode_tag_test = decode_tag_test || joined;
         if is_a_lost_check(cond, self.params)
             && !decode_tag_test
             && TRAP_BOUND_BRANCHES.with(|t| t.borrow().contains(&at))
@@ -18707,6 +18996,9 @@ impl<'a> LiftContext<'a> {
         brif_positions: &[usize],
     ) {
         let mut cursor = 0;
+        // The branches passed over with no statement, each with the place
+        // in the output it stands at.
+        let mut passed: Vec<(usize, usize, StackVal)> = Vec::new();
 
         for &brif_pos in brif_positions {
             // Process segment between cursor and this BrIf
@@ -18745,6 +19037,7 @@ impl<'a> LiftContext<'a> {
             }
 
             if stack_val_contains_unknown(&cond_val) {
+                passed.push((brif_pos, self.stmts.len(), cond_val));
                 continue; // Dispatch preamble — always passes
             }
 
@@ -18753,6 +19046,7 @@ impl<'a> LiftContext<'a> {
             // These are SDK-generated checks on raw Val-encoded values (type
             // tags, field lengths, etc.) before Val conversion.
             if stack_val_has_val_constant(&cond_val) {
+                passed.push((brif_pos, self.stmts.len(), cond_val));
                 continue;
             }
 
@@ -18775,7 +19069,26 @@ impl<'a> LiftContext<'a> {
         if !tail.is_empty() {
             let mut tail_ctx = self.child_context();
             tail_ctx.guard_block_depth += 1;
+            let runs_written = SKIP_RUNS_WRITTEN.with(|n| n.get());
             tail_ctx.lift_structured(tail);
+            // The tail's trap was the check of a run written in it, so
+            // the tail no longer ends in a `panic!()` for the branches
+            // passed over above to hide behind: a check of the contract's
+            // among them (`n > 9` on a `u32` is a compare with a multiple
+            // of 2^32 too) would be gone with no hole (PR #291 review).
+            // Each is written where it stands, or counted.
+            if SKIP_RUNS_WRITTEN.with(|n| n.get()) != runs_written {
+                cov_mark::hit!(checks_before_a_written_run_in_a_guard_chain);
+                for (brif_pos, at, cond) in passed.into_iter().rev() {
+                    let super::structurize::StructuredBlock::Instruction(br_if) = &body[brif_pos]
+                    else {
+                        continue;
+                    };
+                    let rest = self.stmts.split_off(at);
+                    self.write_or_count_a_check_before_a_written_run(br_if, &cond);
+                    self.stmts.extend(rest);
+                }
+            }
             let tail_stmts = strip_return_panic_pairs_in_guard(tail_ctx.stmts);
             let mut tail_stmts = strip_nonfinal_void_returns(tail_stmts);
             self.stack = tail_ctx.stack;
@@ -20857,6 +21170,14 @@ fn lift_function_body_once(
     UNREAD_TESTS.with(|n| n.set(0));
     LOST_TRAP_BRANCHES.with(|n| n.set(0));
     TRAP_BOUND_BRANCHES.with(|t| t.borrow_mut().clear());
+    BRANCHES_TO_THEIR_OWN_END.with(|t| t.borrow_mut().clear());
+    TRAPS_UNDER_A_BRANCH.with(|t| t.borrow_mut().clear());
+    SKIP_RUNS_WRITTEN.with(|n| n.set(0));
+    TYPE_CHECK_BRANCHES.with(|t| t.borrow_mut().clear());
+    let arrives_with: Vec<Vec<u64>> = params
+        .iter()
+        .map(|p| tags_a_declared_type_arrives_with(&p.type_def, registry))
+        .collect();
     TAG_TEST_BRANCHES.with(|t| {
         let mut t = t.borrow_mut();
         t.clear();
@@ -20870,7 +21191,7 @@ fn lift_function_body_once(
             } else {
                 HashMap::new()
             };
-            tag_test_branches(body, &mut locals, params, &mut t);
+            tag_test_branches(body, &mut locals, params, &arrives_with, &mut t);
         }
     });
     BARE_TRAP_BRANCHES.with(|t| {
@@ -20895,11 +21216,31 @@ fn lift_function_body_once(
         })
     });
     // After `arm_trap_labels`, which says which branches lead to a trap.
+    for body in [&structured, &unrewritten] {
+        branches_to_their_own_end(body, &mut Vec::new());
+    }
+    SKIPS_OF_A_BARE_TRAP.with(|s| s.borrow_mut().clear());
+    SKIP_RUN_TRAPS.with(|s| s.borrow_mut().clear());
     BRANCHES_ON_THE_LINE.with(|t| {
         let mut t = t.borrow_mut();
         t.clear();
         for body in [&structured, &unrewritten] {
-            branches_on_the_line(body, &mut t);
+            SKIPS_OF_A_BARE_TRAP.with(|s| {
+                let plain = |f: u32| is_plain_panic(wasm_module, f);
+                let len_call = |f: u32| {
+                    wasm_module
+                        .imports
+                        .get_by_index(f)
+                        .is_some_and(|hf| hf.module == HostModule::Vec && hf.name == "vec_len")
+                };
+                branches_and_skips_on_the_line(
+                    body,
+                    &mut t,
+                    &plain,
+                    &len_call,
+                    &mut s.borrow_mut(),
+                );
+            });
         }
     });
     ERROR_EPILOGUE_BRANCHES.with(|m| {
@@ -23724,6 +24065,30 @@ fn decode_masked_len_compare(a: StackVal, b: StackVal, params: &[FnParam]) -> (S
     (a, b)
 }
 
+/// `len_val ==/!= (N << 32) | 4` is exactly `len ==/!= N`: the host hands a
+/// length back as a `u32` `Val`, the number in the high half over the tag
+/// `4`, and the constant is one such, whole. Decoded where the compare is
+/// printed, as the masked form is: left as it was, it printed the `Val` as
+/// the number (`a.len() != 21474836484`, which does not fit `u32`; PR #291
+/// review). A constant with another low half is returned untouched: that
+/// compare is constant, and not a test of the length.
+fn decode_whole_len_val_compare(a: &StackVal, b: &StackVal) -> Option<(StackVal, StackVal)> {
+    let number = |k: &StackVal| {
+        to_u64(k)
+            .filter(|k| k & 0xFFFF_FFFF == TAG_U32)
+            .map(|k| StackVal::I64((k >> 32) as i64))
+    };
+    let decoded = if is_len_call(a) {
+        number(b).map(|n| (a.clone(), n))
+    } else if is_len_call(b) {
+        number(a).map(|n| (n, b.clone()))
+    } else {
+        None
+    }?;
+    cov_mark::hit!(whole_len_val_compare_decoded);
+    Some(decoded)
+}
+
 /// The WASM locals of declared `u32` parameters that `func` never writes
 /// (`local.set` / `local.tee`): every read of one is the incoming raw `Val`.
 /// WASM local `i` is the `i`-th spec parameter, as `lift_function_body` binds
@@ -25268,6 +25633,63 @@ struct EpilogueFrame {
     dirty: bool,
 }
 
+/// Record the `br_if`s in `seq` that a call takes to the same place as
+/// running off the end of their own sequence would take it, were that end
+/// reached ([`BRANCHES_TO_THEIR_OWN_END`]). `last` says, for each block or
+/// `if` around `seq`, innermost last, whether it is the last thing in the
+/// sequence it stands in: off its end, nothing runs before the next
+/// label's. Where it is not, what follows it has to be a trap only
+/// ([`TRAPS_UNDER_A_BRANCH`]): code that no call reaches by running off
+/// the end, since the branch's sequence ends in its own trap. A `loop`'s
+/// label is its start, so no branch from inside one counts for a label at
+/// or past it.
+fn branches_to_their_own_end(seq: &[super::structurize::StructuredBlock], last: &mut Vec<bool>) {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    for (j, b) in seq.iter().enumerate() {
+        let is_last = j + 1 == seq.len();
+        match b {
+            SB::Instruction(ins @ WI::BrIf(k)) if (*k as usize) <= last.len() => {
+                let at = ins as *const WI as usize;
+                let traps = TRAPS_UNDER_A_BRANCH.with(|t| t.borrow().get(&at).cloned());
+                let straight = last
+                    .iter()
+                    .rev()
+                    .take(*k as usize)
+                    .enumerate()
+                    .all(|(d, l)| {
+                        *l || traps
+                            .as_ref()
+                            .is_some_and(|t| t.get(d).copied().unwrap_or(false))
+                    });
+                if straight {
+                    BRANCHES_TO_THEIR_OWN_END.with(|t| t.borrow_mut().insert(at));
+                }
+            }
+            SB::Block { body, .. } => {
+                last.push(is_last);
+                branches_to_their_own_end(body, last);
+                last.pop();
+            }
+            SB::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                last.push(is_last);
+                branches_to_their_own_end(then_body, last);
+                branches_to_their_own_end(else_body, last);
+                last.pop();
+            }
+            SB::Loop { body, .. } => {
+                let mut inside = vec![false; last.len() + 1];
+                branches_to_their_own_end(body, &mut inside);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Record, for each non-empty `if` arm in `seq`, whether a branch to each
 /// label around it runs nothing that lasts, the `if`'s own label first. A
 /// `block` or `if` traps at its end when what follows it runs straight to
@@ -25321,6 +25743,13 @@ fn arm_trap_labels(
         match b {
             SB::Instruction(ins @ WI::BrIf(k)) if traps(*k) => {
                 TRAP_BOUND_BRANCHES.with(|t| t.borrow_mut().insert(ins as *const WI as usize));
+            }
+            SB::Instruction(ins @ WI::BrIf(k)) => {
+                // Which of the labels between the branch and its own only
+                // trap, innermost first.
+                let between: Vec<bool> = (0..*k).map(traps).collect();
+                TRAPS_UNDER_A_BRANCH
+                    .with(|t| t.borrow_mut().insert(ins as *const WI as usize, between));
             }
             _ => {}
         }
@@ -25539,9 +25968,23 @@ fn farthest_exit(seq: &[super::structurize::StructuredBlock]) -> Option<u32> {
 /// only where that reading is exact
 /// ([`LiftContext::under_an_unproven_test`]). Returns how far the calls
 /// that left `seq` early went ([`farthest_exit`]).
+#[cfg(test)]
 fn branches_on_the_line(
     seq: &[super::structurize::StructuredBlock],
     out: &mut std::collections::HashSet<usize>,
+) -> Option<u32> {
+    branches_and_skips_on_the_line(seq, out, &|_| false, &|_| false, &mut HashMap::new())
+}
+
+/// [`branches_on_the_line`], and into `skips` the `br_if`s on the line
+/// that go around a bare trap ([`skips_of_a_bare_trap`]), each with its
+/// place in its run and the run's length.
+fn branches_and_skips_on_the_line(
+    seq: &[super::structurize::StructuredBlock],
+    out: &mut std::collections::HashSet<usize>,
+    plain: &dyn Fn(u32) -> bool,
+    len_call: &dyn Fn(u32) -> bool,
+    skips: &mut HashMap<usize, (usize, usize)>,
 ) -> Option<u32> {
     use super::structurize::StructuredBlock as SB;
     use crate::wasm::ir::WasmInstr as WI;
@@ -25557,7 +26000,8 @@ fn branches_on_the_line(
             // A block on the line: what leaves it for its own end has
             // joined the rest again after it.
             SB::Block { body, .. } => {
-                branches_on_the_line(body, out).and_then(|k| k.checked_sub(1))
+                branches_and_skips_on_the_line(body, out, plain, len_call, skips)
+                    .and_then(|k| k.checked_sub(1))
             }
             // An `if` on the line: each arm is a line of its own, reached
             // exactly when the `if`'s test says so, and what is written in
@@ -25567,9 +26011,48 @@ fn branches_on_the_line(
                 else_body,
                 ..
             } => {
-                let t = branches_on_the_line(then_body, out);
-                let e = branches_on_the_line(else_body, out);
+                let t = branches_and_skips_on_the_line(then_body, out, plain, len_call, skips);
+                let e = branches_and_skips_on_the_line(else_body, out, plain, len_call, skips);
                 t.max(e).and_then(|k| k.checked_sub(1))
+            }
+            SB::Instruction(first @ WI::BrIf(_)) => {
+                // Written as its check, the run reads on from here as if
+                // a branch taken came out after its trap, at the end of
+                // the sequence. That is where the branch goes only when
+                // nothing stands between that end and the label: `if c {
+                // t; br_if 1; call panic } more` has `more` there, which
+                // a call that takes the branch does not run, and a trap
+                // there is one the walk may be relying on this trap to
+                // stand in for (PR #291 review).
+                let over_traps = BRANCHES_TO_THEIR_OWN_END
+                    .with(|t| t.borrow().contains(&(first as *const WI as usize)));
+                let run = if over_traps {
+                    skips_of_a_bare_trap(&seq[j..], plain, len_call)
+                } else {
+                    Vec::new()
+                };
+                for (at, ins) in run.iter().enumerate() {
+                    skips.insert(*ins, (at, run.len()));
+                }
+                // The trap the run goes around: the first call or
+                // `unreachable` after its last branch.
+                if let Some(last) = run.last() {
+                    let trap = seq[j..]
+                        .iter()
+                        .skip_while(
+                            |b| !matches!(b, SB::Instruction(i) if i as *const WI as usize == *last),
+                        )
+                        .find_map(|b| match b {
+                            SB::Instruction(i @ (WI::Call(_) | WI::Unreachable)) => {
+                                Some(i as *const WI as usize)
+                            }
+                            _ => None,
+                        });
+                    if let Some(trap) = trap {
+                        SKIP_RUN_TRAPS.with(|t| t.borrow_mut().insert(*last, trap));
+                    }
+                }
+                farthest_exit(std::slice::from_ref(b))
             }
             other => farthest_exit(std::slice::from_ref(other)),
         };
@@ -25580,6 +26063,52 @@ fn branches_on_the_line(
         }
     }
     None
+}
+
+/// `seq` starts at a `br_if`. The run of `br_if`s to that one label, from
+/// it on, that go around a bare trap: between them and after the last
+/// nothing but values worked out (constants, locals, arithmetic, compares,
+/// a list's length asked of the host, `len_call`), and then a call of a
+/// plain panic (`plain`), which does not return, or the trap itself. No
+/// other call, no other branch, no block, no write to memory. By address,
+/// in order; empty when `seq` is not that.
+///
+/// With none of the branches taken the call is over there, and one taken
+/// goes where the others go: the run is a check with its tests' sense
+/// turned. `if a.len() != b.len() { panic!() }` in a contract of two
+/// functions at `opt-level = 3` is `br_if` out when the two are equal,
+/// then the call of the panic the functions share; `if n > 3 { if
+/// items.len() != 5 { panic!() } }` there is two such branches.
+fn skips_of_a_bare_trap(
+    seq: &[super::structurize::StructuredBlock],
+    plain: &dyn Fn(u32) -> bool,
+    len_call: &dyn Fn(u32) -> bool,
+) -> Vec<usize> {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    let Some(SB::Instruction(WI::BrIf(label))) = seq.first() else {
+        return Vec::new();
+    };
+    let mut run = Vec::new();
+    // Whether a value was worked out since the last branch: the trap's own
+    // arguments are constants and locals alone.
+    let mut worked = false;
+    for b in seq {
+        match b {
+            SB::Instruction(ins @ WI::BrIf(k)) if k == label => {
+                run.push(ins as *const WI as usize);
+                worked = false;
+            }
+            SB::Instruction(WI::Unreachable) | SB::SafetyNetUnreachable if !worked => return run,
+            SB::Instruction(WI::Call(f)) if !worked && plain(*f) => return run,
+            SB::Instruction(WI::I32Const(_) | WI::I64Const(_) | WI::LocalGet(_)) => {}
+            SB::Instruction(WI::Call(f)) if len_call(*f) => worked = true,
+            SB::Instruction(WI::LocalTee(_) | WI::LocalSet(_)) => worked = true,
+            SB::Instruction(ins) if value_op_arity(ins).is_some() => worked = true,
+            _ => break,
+        }
+    }
+    Vec::new()
 }
 
 /// A test an `if` may stand on for a check passed over in its arm to be
@@ -25678,6 +26207,9 @@ fn is_len_of_a_vec_param(v: &StackVal, params: &[FnParam]) -> bool {
 fn is_a_test_of_parameters(v: &StackVal, params: &[FnParam]) -> bool {
     let declared = |name: &str| params.iter().find(|p| p.name == name).map(|p| &p.type_def);
     let len_of_a_vec_param = |v: &StackVal| is_len_of_a_vec_param(v, params);
+    if is_two_param_lens_compared(v, params) {
+        return true;
+    }
     match v {
         StackVal::Eqz(inner) => matches!(
             &**inner,
@@ -25698,6 +26230,13 @@ fn is_a_test_of_parameters(v: &StackVal, params: &[FnParam]) -> bool {
         }
         _ => false,
     }
+}
+
+/// The lengths of two `Vec` parameters, tested for equality
+/// ([`LiftContext::two_lengths_compared_through_xor`] makes it).
+fn is_two_param_lens_compared(v: &StackVal, params: &[FnParam]) -> bool {
+    matches!(v, StackVal::Compare(a, CmpOp::Eq | CmpOp::Ne, b)
+        if is_len_of_a_vec_param(a, params) && is_len_of_a_vec_param(b, params))
 }
 
 /// The `br_if`s in `seq`, code at nesting `depth` inside an `if` arm whose
@@ -27010,6 +27549,20 @@ thread_local! {
     /// (collected by [`arm_trap_labels`]), by address.
     static TRAP_BOUND_BRANCHES: RefCell<std::collections::HashSet<usize>> =
         RefCell::new(std::collections::HashSet::new());
+    /// For each `br_if` of the function being lifted to a label that does
+    /// not trap, by address: which of the labels between it and its own
+    /// only trap, innermost first (collected by [`arm_trap_labels`]).
+    static TRAPS_UNDER_A_BRANCH: RefCell<HashMap<usize, Vec<bool>>> = RefCell::new(HashMap::new());
+    /// The `br_if`s of the function being lifted that a call takes to
+    /// where running off the end of their own sequence would take it
+    /// (collected by [`branches_to_their_own_end`]), by address. A `br_if
+    /// 0` is always one.
+    static BRANCHES_TO_THEIR_OWN_END: RefCell<std::collections::HashSet<usize>> =
+        RefCell::new(std::collections::HashSet::new());
+    /// How many runs of branches around a bare trap were written as their
+    /// check in the function being lifted
+    /// ([`LiftContext::write_a_skipped_bare_trap_as_its_guard`]).
+    static SKIP_RUNS_WRITTEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// The `br_if`s of the function being lifted whose label is a bare
     /// trap (collected by [`bare_trap_branches`]), by address: taken, the
     /// call ends in `panic!()` and nothing else.
@@ -27021,10 +27574,27 @@ thread_local! {
     /// arm of an `if`, by every such call that takes the arm.
     static BRANCHES_ON_THE_LINE: RefCell<std::collections::HashSet<usize>> =
         RefCell::new(std::collections::HashSet::new());
+    /// The `br_if`s of the function being lifted, by address, that go
+    /// around a bare trap, with no branch around them (collected by
+    /// [`branches_and_skips_on_the_line`]).
+    /// Each with its place in its run and the run's length
+    /// ([`skips_of_a_bare_trap`]).
+    static SKIPS_OF_A_BARE_TRAP: RefCell<HashMap<usize, (usize, usize)>> =
+        RefCell::new(HashMap::new());
+    /// For the last `br_if` of each such run, by address: the trap the run
+    /// goes around, the call of a plain panic or the `unreachable` after
+    /// it, by address.
+    static SKIP_RUN_TRAPS: RefCell<HashMap<usize, usize>> = RefCell::new(HashMap::new());
     /// The `br_if`s of the function being lifted that test a parameter's tag
     /// against one its declared type fixes (collected by
     /// [`tag_test_branches`]), by address.
     static TAG_TEST_BRANCHES: RefCell<std::collections::HashSet<usize>> =
+        RefCell::new(std::collections::HashSet::new());
+    /// The `br_if`s of the function being lifted whose test, as its
+    /// instructions spell it, holds only for a call the typed parameters
+    /// refuse ([`TagTest::is_the_type_check`]; collected by
+    /// [`tag_test_branches`]), by address.
+    static TYPE_CHECK_BRANCHES: RefCell<std::collections::HashSet<usize>> =
         RefCell::new(std::collections::HashSet::new());
     /// How many branches to a trap ([`TRAP_BOUND_BRANCHES`]) the walk passed
     /// over with no statement, on a test the output does not repeat, and
@@ -47551,6 +48121,10 @@ fn stack_val_to_expr_inner(
             let (a, b, is_decoded) = if matches!(op, CmpOp::Eq | CmpOp::Ne) {
                 let (da, db) = decode_masked_len_compare((**a).clone(), (**b).clone(), params);
                 let changed = da != **a || db != **b;
+                let (da, db, changed) = match decode_whole_len_val_compare(&da, &db) {
+                    Some((la, lb)) if !changed => (la, lb, true),
+                    _ => (da, db, changed),
+                };
                 decoded = (Shared::new(da), Shared::new(db));
                 (&decoded.0, &decoded.1, changed)
             } else if let Some((da, db)) = decode_val_order_compare(a, *op, b, params) {
@@ -48921,6 +49495,231 @@ fn tag_local_before(
     }
 }
 
+/// `if todo!("unknown value") { panic!(); }`: a check that stands here,
+/// with a test the walk did not read.
+fn a_check_with_an_unknown_test() -> SorobanStmt {
+    SorobanStmt::If {
+        condition: SorobanExpr::UnknownVal,
+        then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+        else_body: Vec::new(),
+    }
+}
+
+/// A test of parameters' tags, as the instructions in front of a `br_if`
+/// spell it.
+#[derive(Debug)]
+enum TagTest {
+    /// The tag of that parameter is, or is not, that number.
+    Is(u32, u64, bool),
+    And(Box<TagTest>, Box<TagTest>),
+    Or(Box<TagTest>, Box<TagTest>),
+    Not(Box<TagTest>),
+}
+
+impl TagTest {
+    fn params(&self, out: &mut Vec<u32>) {
+        match self {
+            TagTest::Is(p, ..) => {
+                if !out.contains(p) {
+                    out.push(*p)
+                }
+            }
+            TagTest::And(a, b) | TagTest::Or(a, b) => {
+                a.params(out);
+                b.params(out);
+            }
+            TagTest::Not(a) => a.params(out),
+        }
+    }
+
+    /// The test's answer when each parameter in `tags` has that tag.
+    fn holds(&self, tags: &[(u32, u64)]) -> bool {
+        match self {
+            TagTest::Is(p, k, is) => tags.iter().any(|(q, t)| q == p && (t == k) == *is),
+            TagTest::And(a, b) => a.holds(tags) && b.holds(tags),
+            TagTest::Or(a, b) => a.holds(tags) || b.holds(tags),
+            TagTest::Not(a) => !a.holds(tags),
+        }
+    }
+
+    /// Whether the test can hold only for a call the typed parameters of
+    /// the output refuse: it is false whenever every parameter it reads
+    /// has a tag a value of its declared type arrives with (`tags`, by
+    /// parameter: [`tags_a_declared_type_arrives_with`]). A `Symbol`'s `t
+    /// != 14 && t != 74` is one, alone or joined by `or` to the other
+    /// parameters'; `t != 14` alone is not, since an object `Symbol`
+    /// passes the type and fails the test.
+    fn is_the_type_check(&self, tags: &[Vec<u64>]) -> bool {
+        let mut read = Vec::new();
+        self.params(&mut read);
+        let mut domains: Vec<(u32, &[u64])> = Vec::new();
+        for p in read {
+            let Some(fixed) = tags.get(p as usize) else {
+                return false;
+            };
+            if fixed.is_empty() {
+                return false;
+            }
+            domains.push((p, fixed.as_slice()));
+        }
+        if domains.is_empty() || domains.len() > 8 {
+            return false;
+        }
+        let mut pick = vec![0usize; domains.len()];
+        loop {
+            let tags: Vec<(u32, u64)> = domains
+                .iter()
+                .zip(&pick)
+                .map(|((p, fixed), i)| (*p, fixed[*i]))
+                .collect();
+            if self.holds(&tags) {
+                return false;
+            }
+            let mut d = 0;
+            loop {
+                if d == pick.len() {
+                    return true;
+                }
+                pick[d] += 1;
+                if pick[d] < domains[d].1.len() {
+                    break;
+                }
+                pick[d] = 0;
+                d += 1;
+            }
+        }
+    }
+}
+
+/// The tags a value of the declared type `t` arrives with, for
+/// [`TagTest::is_the_type_check`], which wants its test false for every
+/// one of them. Where the type alone fixes them
+/// ([`tags_fixed_by_declared_type`]), those. Beyond that:
+///
+/// - a type the contract declares has the one tag of its kind: a struct
+///   with named fields is a map, a tuple struct or a union a vector, an
+///   integer enum a `u32`. [`tags_fixed_by_declared_type`] names all three
+///   for any of them, which serves a test of one tag and would refuse
+///   `tag != 76` here for being true of a vector;
+/// - a `bool` is `false` or `true`. Its value is its tag, so a test of
+///   one of them is the contract's own, and one that is false for both is
+///   not (PR #291 review).
+///
+/// Empty for anything else: a `Val`, an `Option`, a `Result`, an error.
+fn tags_a_declared_type_arrives_with(t: &ScSpecTypeDef, registry: &TypeRegistry) -> Vec<u64> {
+    match t {
+        ScSpecTypeDef::Bool => vec![TAG_FALSE, TAG_TRUE],
+        ScSpecTypeDef::Udt(u) => {
+            let name = u.name.to_utf8_string_lossy();
+            if let Some(s) = registry.get_struct(&name) {
+                let fields: Vec<String> = s
+                    .fields
+                    .iter()
+                    .map(|f| f.name.to_utf8_string_lossy())
+                    .collect();
+                if fields.is_empty() {
+                    Vec::new()
+                } else if fields.iter().all(|n| n.parse::<u32>().is_ok()) {
+                    vec![TAG_VEC_OBJECT]
+                } else {
+                    vec![TAG_MAP_OBJECT]
+                }
+            } else if registry.get_union(&name).is_some() {
+                vec![TAG_VEC_OBJECT]
+            } else if registry.is_integer_enum(&name) {
+                vec![TAG_U32]
+            } else {
+                Vec::new()
+            }
+        }
+        other => tags_fixed_by_declared_type(other).to_vec(),
+    }
+}
+
+/// The test the instructions of `seq` that end before index `end` leave on
+/// the stack, with the index they start at, when it is made of compares of
+/// parameters' tags with constants and nothing else: `<tag> <const> ne|eq`
+/// ([`tag_operand_before`]), joined by `i32.and` and `i32.or`, under
+/// `i32.eqz`. Read from the end: the second operand of a join is the whole
+/// test that ends in front of it, the first the one that ends where that
+/// starts.
+fn tag_test_before(
+    seq: &[super::structurize::StructuredBlock],
+    end: usize,
+    locals: &HashMap<u32, TagLocal>,
+) -> Option<(TagTest, usize)> {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    let instr = |i: usize| match seq.get(i) {
+        Some(SB::Instruction(i)) => Some(i),
+        _ => None,
+    };
+    match instr(end.checked_sub(1)?)? {
+        join @ (WI::I32And | WI::I32Or) => {
+            let (second, at) = tag_test_before(seq, end - 1, locals)?;
+            let (first, start) = tag_test_before(seq, at, locals)?;
+            let (first, second) = (Box::new(first), Box::new(second));
+            Some(match join {
+                WI::I32And => (TagTest::And(first, second), start),
+                _ => (TagTest::Or(first, second), start),
+            })
+        }
+        WI::I32Eqz => {
+            let (inner, start) = tag_test_before(seq, end - 1, locals)?;
+            Some((TagTest::Not(Box::new(inner)), start))
+        }
+        compare @ (WI::I32Ne | WI::I32Eq | WI::I64Ne | WI::I64Eq) => {
+            let k = match instr(end.checked_sub(2)?)? {
+                WI::I32Const(k) => *k as i64 as u64,
+                WI::I64Const(k) => *k as u64,
+                _ => return None,
+            };
+            let (p, start) = tag_operand_before(seq, end - 2, locals)?;
+            let is = matches!(compare, WI::I32Eq | WI::I64Eq);
+            Some((TagTest::Is(p, k, is), start))
+        }
+        _ => None,
+    }
+}
+
+/// The parameter whose tag the instructions of `seq` that end before index
+/// `end` leave on the stack, with the index they start at: a local that
+/// holds the tag, or the tag made right there ([`tag_local_before`]), kept
+/// by a `local.tee` or not.
+fn tag_operand_before(
+    seq: &[super::structurize::StructuredBlock],
+    end: usize,
+    locals: &HashMap<u32, TagLocal>,
+) -> Option<(u32, usize)> {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    let instr = |i: usize| match seq.get(i) {
+        Some(SB::Instruction(i)) => Some(i),
+        _ => None,
+    };
+    let made = |end: usize| {
+        let Some(TagLocal::Tag(p)) = tag_local_before(seq, end, locals) else {
+            return None;
+        };
+        // `local.get p; i32.wrap_i64; i32.const 255; i32.and`, or `local.get
+        // p; i64.const 255; i64.and`.
+        let len = match instr(end.checked_sub(1)?)? {
+            WI::I32And => 4,
+            WI::I64And => 3,
+            _ => return None,
+        };
+        Some((p, end.checked_sub(len)?))
+    };
+    match instr(end.checked_sub(1)?)? {
+        WI::LocalGet(n) => match locals.get(n) {
+            Some(TagLocal::Tag(p)) => Some((*p, end - 1)),
+            _ => None,
+        },
+        WI::LocalTee(_) => made(end - 1),
+        _ => made(end),
+    }
+}
+
 /// Collect the `br_if`s that test the tag of a parameter against a constant
 /// for equality: `<tag> <const> ne|eq br_if`, with the tag made right there
 /// ([`tag_local_before`], kept in a local by `local.tee` or not) or read
@@ -48939,6 +49738,7 @@ fn tag_test_branches(
     seq: &[super::structurize::StructuredBlock],
     locals: &mut HashMap<u32, TagLocal>,
     params: &[FnParam],
+    arrives_with: &[Vec<u64>],
     out: &mut std::collections::HashSet<usize>,
 ) {
     use super::structurize::StructuredBlock as SB;
@@ -48979,6 +49779,15 @@ fn tag_test_branches(
                 {
                     out.insert(ins as *const WI as usize);
                 }
+                // Several compares joined: a `Symbol`'s two tags, or the
+                // checks of several parameters in one branch. The walk
+                // reads no test there at all, so the instructions alone
+                // say it is a type check (PR #291 review).
+                if tag_test_before(seq, j, locals)
+                    .is_some_and(|(test, _)| test.is_the_type_check(arrives_with))
+                {
+                    TYPE_CHECK_BRANCHES.with(|t| t.borrow_mut().insert(ins as *const WI as usize));
+                }
             }
             SB::Block { body, .. } | SB::Loop { body, .. } => {
                 let mut assigned = std::collections::HashSet::new();
@@ -48986,7 +49795,7 @@ fn tag_test_branches(
                 if matches!(b, SB::Loop { .. }) {
                     locals.retain(|n, _| !assigned.contains(n));
                 }
-                tag_test_branches(body, locals, params, out);
+                tag_test_branches(body, locals, params, arrives_with, out);
                 locals.retain(|n, _| !assigned.contains(n));
             }
             SB::IfElse {
@@ -48995,8 +49804,8 @@ fn tag_test_branches(
                 ..
             } => {
                 let mut other = locals.clone();
-                tag_test_branches(then_body, locals, params, out);
-                tag_test_branches(else_body, &mut other, params, out);
+                tag_test_branches(then_body, locals, params, arrives_with, out);
+                tag_test_branches(else_body, &mut other, params, arrives_with, out);
                 locals.retain(|n, held| other.get(n) == Some(held));
             }
             _ => {}
@@ -49864,7 +50673,11 @@ mod tests {
                 .collect();
             let mut out = std::collections::HashSet::new();
             let mut locals = (0..2).map(|p| (p, TagLocal::Val(p))).collect();
-            tag_test_branches(seq, &mut locals, &params, &mut out);
+            let arrives_with: Vec<Vec<u64>> = params
+                .iter()
+                .map(|p| tags_fixed_by_declared_type(&p.type_def).to_vec())
+                .collect();
+            tag_test_branches(seq, &mut locals, &params, &arrives_with, &mut out);
             out.len()
         };
         let found = |seq: &[SB]| found_for(seq, [ScSpecTypeDef::Address, ScSpecTypeDef::I128]);
@@ -53265,6 +54078,87 @@ mod tests {
         assert!(!yes(&cmp(len("items"), CmpOp::LtU, (5 << 32) | TAG_U32)));
         assert!(!yes(&cmp(len("name"), CmpOp::Ne, (5 << 32) | TAG_U32)));
         assert!(!yes(&StackVal::Unknown));
+
+        // Two lists' lengths against each other, for equality: two such
+        // `Val`s are equal exactly when the numbers are.
+        let two =
+            |a: &str, op, b: &str| StackVal::Compare(Shared::new(len(a)), op, Shared::new(len(b)));
+        assert!(yes(&two("items", CmpOp::Ne, "items")));
+        assert!(yes(&two("items", CmpOp::Eq, "items")));
+        assert!(!yes(&two("items", CmpOp::LtU, "items")));
+        assert!(!yes(&two("items", CmpOp::Ne, "name")));
+    }
+
+    /// A run of `br_if`s to one label with nothing after it but a call of
+    /// a plain panic, or the trap, goes around a bare trap; anything else
+    /// between or after them, and it is not read as one.
+    #[test]
+    fn a_run_of_branches_around_a_bare_trap_is_found_whole_or_not_at_all() {
+        use crate::pattern::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
+        let i = SB::Instruction;
+        // Function 7 is a plain panic, 2 the host's `vec_len`, 3 neither.
+        let run = |seq: &[SB]| {
+            let found = skips_of_a_bare_trap(seq, &|f| f == 7, &|f| f == 2);
+            let places: Vec<usize> = seq
+                .iter()
+                .enumerate()
+                .filter_map(|(at, b)| match b {
+                    SB::Instruction(ins) => {
+                        found.contains(&(ins as *const WI as usize)).then_some(at)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(places.len(), found.len());
+            places
+        };
+        let panic = || [i(WI::I32Const(1048604)), i(WI::Call(7))];
+        // One branch, then the panic with its location; or the trap.
+        let one = [vec![i(WI::BrIf(1))], panic().to_vec()].concat();
+        assert_eq!(run(&one), [0]);
+        assert_eq!(run(&[i(WI::BrIf(1)), i(WI::Unreachable)]), [0]);
+        assert_eq!(run(&[i(WI::BrIf(1)), SB::SafetyNetUnreachable]), [0]);
+        // Two to one label, a length worked out between them.
+        let second = [
+            i(WI::LocalGet(1)),
+            i(WI::Call(2)),
+            i(WI::I64Const(5 << 32)),
+            i(WI::I64Eq),
+            i(WI::BrIf(1)),
+        ];
+        let two = [vec![i(WI::BrIf(1))], second.to_vec(), panic().to_vec()].concat();
+        assert_eq!(run(&two), [0, 5]);
+        // To another label: the two do not go to one place.
+        let mut other = two.clone();
+        other[5] = i(WI::BrIf(0));
+        assert_eq!(run(&other), Vec::<usize>::new());
+        // A call that is not a length's, a write to memory, a block, a
+        // `return`: not a run.
+        for between in [
+            i(WI::Call(3)),
+            i(WI::I64Store(0)),
+            SB::Block {
+                block_type: BlockType::Empty,
+                body: vec![],
+            },
+            i(WI::Return),
+        ] {
+            let seq = [vec![i(WI::BrIf(1)), between], panic().to_vec()].concat();
+            assert_eq!(run(&seq), Vec::<usize>::new());
+        }
+        // The panic takes constants and locals alone: a value worked out
+        // and left for it is something else.
+        let worked = [i(WI::BrIf(1)), i(WI::I32Eqz), i(WI::Call(7))];
+        assert_eq!(run(&worked), Vec::<usize>::new());
+        // A call that returns, and code that goes on: no trap.
+        assert_eq!(run(&[i(WI::BrIf(1)), i(WI::Call(3))]), Vec::<usize>::new());
+        assert_eq!(
+            run(&[i(WI::BrIf(1)), i(WI::I32Const(0))]),
+            Vec::<usize>::new()
+        );
+        // Not a branch at its start.
+        assert_eq!(run(&panic()), Vec::<usize>::new());
     }
 
     /// A `br_if` is to a bare trap when the code after its block runs
