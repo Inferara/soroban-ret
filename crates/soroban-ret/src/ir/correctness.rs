@@ -4447,6 +4447,24 @@ pub(crate) fn expr_reads_name(expr: &SorobanExpr, name: &str) -> bool {
     names.contains(name)
 }
 
+/// True when `expr` reads the local binding `name`. A parameter of that name
+/// is not the binding: it is what the name means until the binding's `let`.
+pub(crate) fn expr_reads_binding(expr: &SorobanExpr, name: &str) -> bool {
+    let here = match expr {
+        SorobanExpr::NamedLocal(n) => n == name,
+        SorobanExpr::Local(i) => format!("var_{i}") == name,
+        _ => false,
+    };
+    if here {
+        return true;
+    }
+    let mut found = false;
+    for_each_subexpr(expr, &mut |child| {
+        found = found || expr_reads_binding(child, name)
+    });
+    found
+}
+
 fn visit_expr_names(expr: &SorobanExpr, out: &mut HashSet<String>) {
     match expr {
         SorobanExpr::Param(n) | SorobanExpr::NamedLocal(n) => {
