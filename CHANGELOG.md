@@ -54,6 +54,11 @@ fixtures or the 2234 test builds does):
   text topics.
 - `todo!("unknown value")` over the corpus: 6469 → 6426. All 24
   contracts compile, as before.
+- Restoration over the corpus: 86.9% → 87.1%.
+- Equivalence gate: 0 divergences, as before. Cases that reach a hole:
+  22558 → 22478, in 239 → 230 functions. Matched cases that publish an
+  event: 305 → 344, in 11 → 16 functions. The two hole ceilings are
+  lowered to the measured values.
 
 **Still wrong.** aqua-rewards' `deposit`, `withdraw`, `swap` and
 `swap_strict_receive` call the same helper after code the walk does not

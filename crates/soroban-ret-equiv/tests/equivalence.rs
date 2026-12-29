@@ -408,7 +408,13 @@ const EXECUTED_FN_FLOOR: usize = 616;
 /// 22558 with `len_walk` and `two_lens` (issue #66). `len_walk`'s one
 /// function reaches a hole in its loop in 24 of its 72 cases; `two_lens`
 /// has none.
-const HOLE_CASE_CEILING: usize = 22558;
+///
+/// 22478, down from 22558, with a helper's code after an array fill kept
+/// where the helper is inlined (issue #68): event topics built that way
+/// are read, and the functions that published an event with a hole for
+/// its topics match (matched cases that publish an event: 305 to 344, in
+/// 11 to 16 functions).
+const HOLE_CASE_CEILING: usize = 22478;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -522,7 +528,9 @@ const HOLE_CASE_CEILING: usize = 22558;
 /// 238: `store_past_one` in `joined_len`.
 ///
 /// 239: `store_distinct` in `len_walk`.
-const HOLE_FN_CEILING: usize = 239;
+///
+/// 230: nine functions whose only hole was an event's topics (issue #68).
+const HOLE_FN_CEILING: usize = 230;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against
