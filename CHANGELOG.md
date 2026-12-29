@@ -27,7 +27,11 @@ whenever a branch leaves the arm untraced, because the paths that left
 may not have run the code that made the value. Declining left no
 statement at all, and the paths that do reach the arm's end ran on into
 whatever follows the `if`. The `return` is now written, with a hole for
-the value:
+the value, where every branch out of the arm goes to a label that only
+traps. An arm with a branch to code that runs and goes on keeps none, as
+before: the lift reads that path as reaching the arm's end, and a
+`return` there would hide the code it really runs. Nor does a function
+whose success is `()`, which has no value to lose:
 
 ```rust
             env.events().publish(.., var_3);

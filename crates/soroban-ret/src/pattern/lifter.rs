@@ -12200,8 +12200,25 @@ impl<'a> LiftContext<'a> {
             // `AlreadyClaimedError`). What it returns is not known here:
             // the paths that left may not have been through the code that
             // made the value on the stack. A hole says so.
+            //
+            // Only where every branch out of the arm goes to a label that
+            // traps, as for a `()` function above. One that lands on code
+            // which runs and goes on is a path the lift reads as reaching
+            // the arm's end: a `return` there would end it, and the code
+            // it really runs, after the `if`, would read as skipped (PR
+            // #294 review: `if has(k1) { if a > 5 { br_if 0 }; set(k1);
+            // return 10 } set(k2); 7`). And only where a value is
+            // returned: a `()` success has none to lose, and codegen
+            // writes its `Ok(())` at the function's end.
+            let returns_a_value = match self.return_type {
+                None | Some(ScSpecTypeDef::Void) => false,
+                Some(ScSpecTypeDef::Result(r)) => {
+                    !crate::codegen::module::is_unit_ok_type(&r.ok_type)
+                }
+                Some(_) => true,
+            };
             if self.inline_depth == 0
-                && self.return_type.is_some()
+                && returns_a_value
                 && matches!(
                     arm.last(),
                     Some(super::structurize::StructuredBlock::Instruction(
@@ -12210,8 +12227,17 @@ impl<'a> LiftContext<'a> {
                 )
                 && !arm_stmts.last().is_some_and(is_terminator_stmt)
             {
-                cov_mark::hit!(arm_return_with_untraced_exits_is_a_hole);
-                arm_stmts.push(SorobanStmt::Return(Some(SorobanExpr::UnknownVal)));
+                let only_to_traps = ARM_TRAP_LABELS.with(|t| {
+                    t.borrow()
+                        .get(&(arm.as_ptr() as usize))
+                        .is_some_and(|labels| !leaves_arm_but_to_trap(arm, 0, labels))
+                });
+                if only_to_traps {
+                    cov_mark::hit!(arm_return_with_untraced_exits_is_a_hole);
+                    arm_stmts.push(SorobanStmt::Return(Some(SorobanExpr::UnknownVal)));
+                } else {
+                    cov_mark::hit!(arm_return_left_out_where_a_branch_runs_on);
+                }
             }
             return false;
         }

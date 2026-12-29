@@ -9151,6 +9151,114 @@ fn an_arm_ending_in_the_functions_return_does_not_run_on() {
     }
 }
 
+/// PR #294 review: the `return` is written only where every branch out of
+/// the arm goes to a label that traps. `if a { br_if 0 (b); w(1); return
+/// 10 } w(2); 7` runs `w(2)` and returns `7` when `b` holds: the lift
+/// drops that branch, and a `return` at the arm's end would end that path
+/// there, with `w(2)` reading as run only when `a` does not hold. The arm
+/// keeps none, as a `()` function's does
+/// (`an_arm_that_branches_out_keeps_no_return`).
+#[test]
+fn a_value_arm_that_branches_to_live_code_keeps_no_return() {
+    cov_mark::check!(arm_return_left_out_where_a_branch_runs_on);
+    // The spec of `f(a: u64, b: u64) -> u64`, XDR.
+    let wat = r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\00\06")
+      (import "env" "w" (func $w (param i64)))
+      (func (export "f") (param $a i64) (param $b i64) (result i64)
+        (if (i64.ne (local.get $a) (i64.const 6)) (then
+          (br_if 0 (i64.ne (local.get $b) (i64.const 6)))
+          (call $w (i64.const 1))
+          (return (i64.const 2566))))
+        (call $w (i64.const 2))
+        (i64.const 1798)))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    assert!(!src.contains("return todo!"), "{src}");
+    assert!(
+        fn_body_squashed(&src, "f").ends_with("env.unknown().w(()); 7 }"),
+        "{src}"
+    );
+}
+
+/// The same arm with its branch to a trap: `block { if a { br_if 1 (b);
+/// w(1); return 10 } } unreachable`. Every path that reaches the arm's end
+/// returns, and the `return` is written, its value a hole.
+#[test]
+fn a_value_arm_that_branches_to_a_trap_returns_a_hole() {
+    cov_mark::check!(arm_return_with_untraced_exits_is_a_hole);
+    let wat = r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\00\06")
+      (import "env" "w" (func $w (param i64)))
+      (func (export "f") (param $a i64) (param $b i64) (result i64)
+        (block
+          (if (i64.ne (local.get $a) (i64.const 6)) (then
+            (br_if 1 (i64.ne (local.get $b) (i64.const 6)))
+            (call $w (i64.const 1))
+            (return (i64.const 2566)))))
+        (unreachable)))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    assert!(src.contains("return todo!(\"unknown value\");"), "{src}");
+}
+
+/// PR #294 review: a function whose success is `()` has no value to lose,
+/// and codegen writes its `Ok(())` at the function's end. A hole written
+/// at the arm's end would stop a call that succeeds.
+#[test]
+fn a_unit_result_arm_gets_no_hole_for_its_return() {
+    // The spec of `f(a: u64, b: u64) -> Result<(), Error>`, XDR.
+    let wat = r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\03\e9\00\00\03\ed\00\00\00\00\00\00\00\03")
+      (import "env" "w" (func $w (param i64)))
+      (func (export "f") (param $a i64) (param $b i64) (result i64)
+        (block
+          (if (i64.ne (local.get $a) (i64.const 6)) (then
+            (br_if 1 (i64.ne (local.get $b) (i64.const 6)))
+            (call $w (i64.const 1))
+            (return (i64.const 2)))))
+        (unreachable)))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    assert!(src.contains("-> Result<(), "), "{src}");
+    assert_eq!(
+        fn_body_squashed(&src, "f"),
+        "{ if a != 6 { env.unknown().w(true); } Ok(()) }",
+        "{src}"
+    );
+}
+
+/// PR #294 review: the parameters' joined type checks fold away only when
+/// the arm's `return` is a statement. Where it is left out because a
+/// branch of the arm reaches the code after the `if`, the test stays
+/// unknown and that code stays in the output: `if tags_ok { br_if 0 (a >
+/// 5); w(1); return 10 } w(2); 7` keeps `w(2)`.
+#[test]
+fn code_after_a_joined_type_check_stays_when_the_arm_branches_to_it() {
+    cov_mark::check!(joined_tag_checks_with_a_lost_exit_stay_unknown);
+    // The spec of `f(a: u32, b: u32) -> u32`, XDR.
+    let wat = r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\04\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\04\00\00\00\01\00\00\00\04")
+      (import "env" "w" (func $w (param i64)))
+      (func (export "f") (param $a i64) (param $b i64) (result i64)
+        (if (i32.eqz (i32.or
+              (i64.ne (i64.and (local.get $a) (i64.const 255)) (i64.const 4))
+              (i64.ne (i64.and (local.get $b) (i64.const 255)) (i64.const 4))))
+          (then
+            (br_if 0 (i64.gt_u (i64.shr_u (local.get $a) (i64.const 32)) (i64.const 5)))
+            (call $w (i64.const 1))
+            (return (i64.const 42949672964))))
+        (call $w (i64.const 2))
+        (i64.const 30064771076)))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    assert_eq!(
+        fn_body_squashed(&src, "f"),
+        "{ if todo!(\"unknown value\") { env.unknown().w(true); } env.unknown().w(()); 7 }",
+        "{src}"
+    );
+}
+
 /// Issue #68: Blend backstop reads a user's balance with a default, an
 /// empty withdrawal queue. The stored queue's path branches past the
 /// default, and the walk, reading both in a row, took the new `Vec` for the
