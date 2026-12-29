@@ -5183,7 +5183,23 @@ fn visit_stmt_names(stmts: &[SorobanStmt], out: &mut HashSet<String>) {
 /// the next pass of the loop may read it. So is any value but a variable or
 /// a constant, which may do something where it stands (a hole panics
 /// there).
-pub fn drop_assignments_nothing_reads(stmts: Vec<SorobanStmt>, returns: bool) -> Vec<SorobanStmt> {
+///
+/// `ret` is the function's declared return type. Where the function
+/// returns a value, a dropped assignment that was its last statement
+/// leaves a hole (see `go`). A function that returns nothing, or a
+/// `Result` whose success is `()`, returns no value its body writes: the
+/// end of the first is `()`, and codegen writes the `Ok(())` of the second
+/// itself, after whatever the body ends in. A hole there would stop a
+/// call that succeeds (PR #293 review).
+pub fn drop_assignments_nothing_reads(
+    stmts: Vec<SorobanStmt>,
+    ret: Option<&ScSpecTypeDef>,
+) -> Vec<SorobanStmt> {
+    let returns = match ret {
+        None | Some(ScSpecTypeDef::Void) => false,
+        Some(ScSpecTypeDef::Result(r)) => !crate::codegen::module::is_unit_ok_type(&r.ok_type),
+        Some(_) => true,
+    };
     fn plain(e: &SorobanExpr) -> bool {
         matches!(
             e,
@@ -11816,14 +11832,14 @@ mod tests {
             cov_mark::check!(assignment_nothing_reads_dropped);
             let out = drop_assignments_nothing_reads(
                 vec![start(), in_if(vec![assign(issue68_param("b"))])],
-                false,
+                None,
             );
             assert!(!kept(&out), "{out:?}");
         }
         // Read afterwards.
         let out = drop_assignments_nothing_reads(
             vec![start(), in_if(vec![assign(issue68_param("b"))]), read()],
-            false,
+            None,
         );
         assert!(kept(&out), "{out:?}");
         // The next pass of a loop may read it.
@@ -11834,12 +11850,12 @@ mod tests {
                     body: vec![assign(issue68_param("b")), SorobanStmt::Break],
                 },
             ],
-            false,
+            None,
         );
         assert!(kept(&out), "{out:?}");
         // A hole panics where it stands.
         let out =
-            drop_assignments_nothing_reads(vec![start(), assign(SorobanExpr::UnknownVal)], false);
+            drop_assignments_nothing_reads(vec![start(), assign(SorobanExpr::UnknownVal)], None);
         assert!(kept(&out), "{out:?}");
         // A later `let` of the name is another variable: its reads are not
         // reads of this one.
@@ -11850,7 +11866,7 @@ mod tests {
                 issue68_let(1, false, issue68_param("c")),
                 read(),
             ],
-            false,
+            None,
         );
         assert!(!kept(&out), "{out:?}");
         // A `let` inside a block shadows the name to the block's end only:
@@ -11865,7 +11881,7 @@ mod tests {
                 ]),
                 read(),
             ],
-            false,
+            None,
         );
         assert!(kept(&out), "{out:?}");
     }
@@ -11884,13 +11900,42 @@ mod tests {
         let hole = dbg68(&SorobanStmt::Expr(SorobanExpr::UnknownVal));
         {
             cov_mark::check!(dropped_tail_assignment_leaves_a_hole);
-            let out = drop_assignments_nothing_reads(vec![start(), call(), assign()], true);
+            let out = drop_assignments_nothing_reads(
+                vec![start(), call(), assign()],
+                Some(&ScSpecTypeDef::U32),
+            );
             assert_eq!(out.len(), 3, "{out:?}");
             assert_eq!(dbg68(&out[2]), hole);
         }
-        // A function that returns nothing ends in nothing.
-        let out = drop_assignments_nothing_reads(vec![start(), call(), assign()], false);
-        assert_eq!(out.len(), 2, "{out:?}");
+        // A function that returns nothing ends in nothing. Neither does
+        // one declared `Void`, nor a `Result<(), E>`: codegen writes its
+        // `Ok(())` after the body, and a hole before it would stop a call
+        // that succeeds (PR #293 review).
+        let unit = |ok: ScSpecTypeDef| {
+            ScSpecTypeDef::Result(Box::new(stellar_xdr::ScSpecTypeResult {
+                ok_type: Box::new(ok),
+                error_type: Box::new(ScSpecTypeDef::Error),
+            }))
+        };
+        let empty = ScSpecTypeDef::Tuple(Box::new(stellar_xdr::ScSpecTypeTuple {
+            value_types: Vec::new().try_into().unwrap(),
+        }));
+        for ret in [
+            None,
+            Some(ScSpecTypeDef::Void),
+            Some(unit(ScSpecTypeDef::Void)),
+            Some(unit(empty)),
+        ] {
+            let out = drop_assignments_nothing_reads(vec![start(), call(), assign()], ret.as_ref());
+            assert_eq!(out.len(), 2, "{ret:?}: {out:?}");
+        }
+        // A `Result` with a value is a value.
+        let out = drop_assignments_nothing_reads(
+            vec![start(), call(), assign()],
+            Some(&unit(ScSpecTypeDef::U32)),
+        );
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert_eq!(dbg68(&out[2]), hole);
         // Both arms of an `if` that ends the function are its end.
         let out = drop_assignments_nothing_reads(
             vec![
@@ -11901,7 +11946,7 @@ mod tests {
                     else_body: vec![call()],
                 },
             ],
-            true,
+            Some(&ScSpecTypeDef::U32),
         );
         let SorobanStmt::If { then_body, .. } = &out[1] else {
             panic!("{out:?}");
@@ -11917,14 +11962,17 @@ mod tests {
                     else_body: vec![],
                 },
             ],
-            true,
+            Some(&ScSpecTypeDef::U32),
         );
         let SorobanStmt::If { then_body, .. } = &out[1] else {
             panic!("{out:?}");
         };
         assert_eq!(then_body.len(), 1, "{out:?}");
         // Not the last statement: nothing stands in its place.
-        let out = drop_assignments_nothing_reads(vec![start(), assign(), call()], true);
+        let out = drop_assignments_nothing_reads(
+            vec![start(), assign(), call()],
+            Some(&ScSpecTypeDef::U32),
+        );
         assert_eq!(out.len(), 2, "{out:?}");
     }
 
@@ -11945,7 +11993,7 @@ mod tests {
                     else_body: vec![assign("b")],
                 },
             ],
-            false,
+            None,
         );
         assert_eq!(dbg68(&out).matches("Assign").count(), 2, "{out:?}");
     }

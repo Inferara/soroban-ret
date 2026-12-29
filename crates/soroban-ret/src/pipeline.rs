@@ -1114,10 +1114,8 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
             crate::ir::correctness::hole_mistyped_param_payloads(body, &func.params, &registry);
         let body =
             crate::ir::correctness::annotate_round_trip_and_membership_gets(body, &func.params);
-        let body = crate::ir::correctness::drop_assignments_nothing_reads(
-            body,
-            func.return_type.is_some(),
-        );
+        let body =
+            crate::ir::correctness::drop_assignments_nothing_reads(body, func.return_type.as_ref());
         let body = crate::ir::correctness::val_lists_grown_by_pushes(body);
         let body = crate::ir::correctness::hole_values_of_an_impossible_type(body);
         let body =
