@@ -6838,6 +6838,88 @@ fn a_type_check_in_front_of_a_run_of_branches_is_not_a_hole() {
     }
 }
 
+/// The same for a parameter of a type the contract declares, and for a
+/// `bool`: `store_typed(n: u32, items: Vec<u32>, name: Symbol, x: Cfg, b:
+/// bool, p: Pair, k: Kind, c: Choice)`, with `Cfg` a struct with named
+/// fields (a map), `Pair` a tuple struct and `Choice` a union (vectors),
+/// `Kind` an integer enum (a `u32`). All the type checks stand in one
+/// branch in front of the run. A struct's check is `tag != 76`, which is
+/// not false for every tag a declared type may have, only for the one
+/// this type has; a `bool`'s is `tag != 0 && tag != 1` (PR #291 review).
+/// A check for the wrong kind, `tag != 75` on the struct, is the
+/// contract's own, and a hole.
+#[test]
+fn a_type_check_of_a_struct_or_a_bool_in_front_of_a_run_is_not_a_hole() {
+    const BASE: &str = "local.get $n i64.const 255 i64.and i64.const 4 i64.ne
+         local.get $items i64.const 255 i64.and i64.const 75 i64.ne i32.or
+         local.get $name i32.wrap_i64 i32.const 255 i32.and local.tee $t i32.const 14 i32.ne
+         local.get $t i32.const 74 i32.ne i32.and i32.or";
+    const STRUCT: &str = "local.get $x i64.const 255 i64.and i64.const 76 i64.ne i32.or";
+    const NOT_A_VEC: &str = "local.get $x i64.const 255 i64.and i64.const 75 i64.ne i32.or";
+    const BOOL: &str = "local.get $b i64.const 255 i64.and i64.const 0 i64.ne
+         local.get $b i64.const 255 i64.and i64.const 1 i64.ne i32.and i32.or";
+    const OTHERS: &str = "local.get $p i64.const 255 i64.and i64.const 75 i64.ne i32.or
+         local.get $k i64.const 255 i64.and i64.const 4 i64.ne i32.or
+         local.get $c i64.const 255 i64.and i64.const 75 i64.ne i32.or";
+    let body = |type_check: &str| {
+        let wat = format!(
+            r#"(module
+  (@custom "contractspecv0" "\00\00\00\01\00\00\00\00\00\00\00\00\00\00\00\03\43\66\67\00\00\00\00\01\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\04\00\00\00\01\00\00\00\00\00\00\00\00\00\00\00\04\50\61\69\72\00\00\00\02\00\00\00\00\00\00\00\01\30\00\00\00\00\00\00\04\00\00\00\00\00\00\00\01\31\00\00\00\00\00\00\04\00\00\00\03\00\00\00\00\00\00\00\00\00\00\00\04\4b\69\6e\64\00\00\00\02\00\00\00\00\00\00\00\01\41\00\00\00\00\00\00\01\00\00\00\00\00\00\00\01\42\00\00\00\00\00\00\02\00\00\00\02\00\00\00\00\00\00\00\00\00\00\00\06\43\68\6f\69\63\65\00\00\00\00\00\02\00\00\00\00\00\00\00\00\00\00\00\01\41\00\00\00\00\00\00\00\00\00\00\00\00\00\00\01\42\00\00\00\00\00\00\00\00\00\00\00\00\00\00\0b\73\74\6f\72\65\5f\74\79\70\65\64\00\00\00\00\08\00\00\00\00\00\00\00\01\6e\00\00\00\00\00\00\04\00\00\00\00\00\00\00\05\69\74\65\6d\73\00\00\00\00\00\03\ea\00\00\00\04\00\00\00\00\00\00\00\04\6e\61\6d\65\00\00\00\11\00\00\00\00\00\00\00\01\78\00\00\00\00\00\07\d0\00\00\00\03\43\66\67\00\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\01\00\00\00\00\00\00\00\01\70\00\00\00\00\00\07\d0\00\00\00\04\50\61\69\72\00\00\00\00\00\00\00\01\6b\00\00\00\00\00\07\d0\00\00\00\04\4b\69\6e\64\00\00\00\00\00\00\00\01\63\00\00\00\00\00\07\d0\00\00\00\06\43\68\6f\69\63\65\00\00\00\00\00\00")
+  (import "l" "_" (func $put (param i64 i64 i64) (result i64)))
+  (import "v" "3" (func $len (param i64) (result i64)))
+  (memory 17)
+  (export "memory" (memory 0))
+  (func $store (param i64 i64)
+    local.get 0
+    local.get 1
+    i64.const 1
+    call $put
+    drop)
+  (func $panic (param i32)
+    unreachable)
+  (func (export "store_typed")
+    (param $n i64) (param $items i64) (param $name i64) (param $x i64) (param $b i64)
+    (param $p i64) (param $k i64) (param $c i64)
+    (result i64)
+    (local $t i32)
+    block $bad
+      {type_check}
+      br_if $bad
+      block $ok
+        {N_AT_MOST_3} br_if $ok
+        {FIVE_ITEMS} br_if $ok
+        i32.const 1048620 call $panic
+        unreachable
+      end
+      i64.const 12302 local.get $name call $store
+      i64.const 2
+      return
+    end
+    unreachable))"#
+        );
+        let wasm = wat::parse_str(wat).expect("assemble wat");
+        let rust = decompile(&wasm).expect("decompile");
+        fn_body_squashed(&rust, "store_typed")
+    };
+    let checked = "{ if n >= 4 && items.len() != 5 { panic!(); } \
+         env.storage().persistent().set(&symbol_short!(\"k\"), &name); }";
+    for type_check in [
+        format!("{BASE} {STRUCT}"),
+        format!("{BASE} {BOOL}"),
+        format!("{BASE} {STRUCT} {BOOL}"),
+        format!("{BASE} {STRUCT} {BOOL} {OTHERS}"),
+    ] {
+        assert_eq!(body(&type_check), checked, "{type_check}");
+    }
+    assert_eq!(
+        body(&format!("{BASE} {NOT_A_VEC}")),
+        format!(
+            "{{ if todo!(\"unknown value\") {{ panic!(); }} {}",
+            &checked[2..]
+        ),
+    );
+}
+
 /// Half of a `Symbol`'s type check is not its type check: `t != 14` holds
 /// for an object `Symbol`, which the typed parameter accepts. Joined to
 /// another parameter's check by `or` it is still a test of the contract's

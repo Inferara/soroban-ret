@@ -21174,6 +21174,10 @@ fn lift_function_body_once(
     TRAPS_UNDER_A_BRANCH.with(|t| t.borrow_mut().clear());
     SKIP_RUNS_WRITTEN.with(|n| n.set(0));
     TYPE_CHECK_BRANCHES.with(|t| t.borrow_mut().clear());
+    let arrives_with: Vec<Vec<u64>> = params
+        .iter()
+        .map(|p| tags_a_declared_type_arrives_with(&p.type_def, registry))
+        .collect();
     TAG_TEST_BRANCHES.with(|t| {
         let mut t = t.borrow_mut();
         t.clear();
@@ -21187,7 +21191,7 @@ fn lift_function_body_once(
             } else {
                 HashMap::new()
             };
-            tag_test_branches(body, &mut locals, params, &mut t);
+            tag_test_branches(body, &mut locals, params, &arrives_with, &mut t);
         }
     });
     BARE_TRAP_BRANCHES.with(|t| {
@@ -49540,24 +49544,23 @@ impl TagTest {
 
     /// Whether the test can hold only for a call the typed parameters of
     /// the output refuse: it is false whenever every parameter it reads
-    /// has a tag its declared type fixes
-    /// ([`tags_fixed_by_declared_type`]). A `Symbol`'s `t != 14 && t !=
-    /// 74` is one, alone or joined by `or` to the other parameters'; `t
-    /// != 14` alone is not, since an object `Symbol` passes the type and
-    /// fails the test.
-    fn is_the_type_check(&self, params: &[FnParam]) -> bool {
+    /// has a tag a value of its declared type arrives with (`tags`, by
+    /// parameter: [`tags_a_declared_type_arrives_with`]). A `Symbol`'s `t
+    /// != 14 && t != 74` is one, alone or joined by `or` to the other
+    /// parameters'; `t != 14` alone is not, since an object `Symbol`
+    /// passes the type and fails the test.
+    fn is_the_type_check(&self, tags: &[Vec<u64>]) -> bool {
         let mut read = Vec::new();
         self.params(&mut read);
-        let mut domains: Vec<(u32, &'static [u64])> = Vec::new();
+        let mut domains: Vec<(u32, &[u64])> = Vec::new();
         for p in read {
-            let Some(q) = params.get(p as usize) else {
+            let Some(fixed) = tags.get(p as usize) else {
                 return false;
             };
-            let fixed = tags_fixed_by_declared_type(&q.type_def);
             if fixed.is_empty() {
                 return false;
             }
-            domains.push((p, fixed));
+            domains.push((p, fixed.as_slice()));
         }
         if domains.is_empty() || domains.len() > 8 {
             return false;
@@ -49585,6 +49588,51 @@ impl TagTest {
                 d += 1;
             }
         }
+    }
+}
+
+/// The tags a value of the declared type `t` arrives with, for
+/// [`TagTest::is_the_type_check`], which wants its test false for every
+/// one of them. Where the type alone fixes them
+/// ([`tags_fixed_by_declared_type`]), those. Beyond that:
+///
+/// - a type the contract declares has the one tag of its kind: a struct
+///   with named fields is a map, a tuple struct or a union a vector, an
+///   integer enum a `u32`. [`tags_fixed_by_declared_type`] names all three
+///   for any of them, which serves a test of one tag and would refuse
+///   `tag != 76` here for being true of a vector;
+/// - a `bool` is `false` or `true`. Its value is its tag, so a test of
+///   one of them is the contract's own, and one that is false for both is
+///   not (PR #291 review).
+///
+/// Empty for anything else: a `Val`, an `Option`, a `Result`, an error.
+fn tags_a_declared_type_arrives_with(t: &ScSpecTypeDef, registry: &TypeRegistry) -> Vec<u64> {
+    match t {
+        ScSpecTypeDef::Bool => vec![TAG_FALSE, TAG_TRUE],
+        ScSpecTypeDef::Udt(u) => {
+            let name = u.name.to_utf8_string_lossy();
+            if let Some(s) = registry.get_struct(&name) {
+                let fields: Vec<String> = s
+                    .fields
+                    .iter()
+                    .map(|f| f.name.to_utf8_string_lossy())
+                    .collect();
+                if fields.is_empty() {
+                    Vec::new()
+                } else if fields.iter().all(|n| n.parse::<u32>().is_ok()) {
+                    vec![TAG_VEC_OBJECT]
+                } else {
+                    vec![TAG_MAP_OBJECT]
+                }
+            } else if registry.get_union(&name).is_some() {
+                vec![TAG_VEC_OBJECT]
+            } else if registry.is_integer_enum(&name) {
+                vec![TAG_U32]
+            } else {
+                Vec::new()
+            }
+        }
+        other => tags_fixed_by_declared_type(other).to_vec(),
     }
 }
 
@@ -49690,6 +49738,7 @@ fn tag_test_branches(
     seq: &[super::structurize::StructuredBlock],
     locals: &mut HashMap<u32, TagLocal>,
     params: &[FnParam],
+    arrives_with: &[Vec<u64>],
     out: &mut std::collections::HashSet<usize>,
 ) {
     use super::structurize::StructuredBlock as SB;
@@ -49735,7 +49784,7 @@ fn tag_test_branches(
                 // reads no test there at all, so the instructions alone
                 // say it is a type check (PR #291 review).
                 if tag_test_before(seq, j, locals)
-                    .is_some_and(|(test, _)| test.is_the_type_check(params))
+                    .is_some_and(|(test, _)| test.is_the_type_check(arrives_with))
                 {
                     TYPE_CHECK_BRANCHES.with(|t| t.borrow_mut().insert(ins as *const WI as usize));
                 }
@@ -49746,7 +49795,7 @@ fn tag_test_branches(
                 if matches!(b, SB::Loop { .. }) {
                     locals.retain(|n, _| !assigned.contains(n));
                 }
-                tag_test_branches(body, locals, params, out);
+                tag_test_branches(body, locals, params, arrives_with, out);
                 locals.retain(|n, _| !assigned.contains(n));
             }
             SB::IfElse {
@@ -49755,8 +49804,8 @@ fn tag_test_branches(
                 ..
             } => {
                 let mut other = locals.clone();
-                tag_test_branches(then_body, locals, params, out);
-                tag_test_branches(else_body, &mut other, params, out);
+                tag_test_branches(then_body, locals, params, arrives_with, out);
+                tag_test_branches(else_body, &mut other, params, arrives_with, out);
                 locals.retain(|n, held| other.get(n) == Some(held));
             }
             _ => {}
@@ -50624,7 +50673,11 @@ mod tests {
                 .collect();
             let mut out = std::collections::HashSet::new();
             let mut locals = (0..2).map(|p| (p, TagLocal::Val(p))).collect();
-            tag_test_branches(seq, &mut locals, &params, &mut out);
+            let arrives_with: Vec<Vec<u64>> = params
+                .iter()
+                .map(|p| tags_fixed_by_declared_type(&p.type_def).to_vec())
+                .collect();
+            tag_test_branches(seq, &mut locals, &params, &arrives_with, &mut out);
             out.len()
         };
         let found = |seq: &[SB]| found_for(seq, [ScSpecTypeDef::Address, ScSpecTypeDef::I128]);
