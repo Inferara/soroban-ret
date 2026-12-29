@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.0.5] - 2026-12-28
+## [0.0.5] - 2026-12-29
 
 The SDK 30.1 release, and the first in which every mainnet contract in the
 corpus compiles. soroban-ret now builds on soroban 30.1.0. It reads contracts
