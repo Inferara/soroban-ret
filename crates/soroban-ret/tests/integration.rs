@@ -2537,11 +2537,16 @@ fn soroswap_factory_recovers_unwrap_getter_and_its_key() {
 /// Issue #80 item 4 + the never-typed event publish: the two constructs
 /// that kept soroswap factory from compiling after its getters were
 /// recovered. A raw `U32Val`-space length constant decodes to the u32
-/// length (`len() != 32`, not `!= 137438953472`), and a `publish` whose
-/// topics are a lost `todo!()` pins the `()` type rustc would otherwise
-/// fall back to (a deny-by-default lint).
+/// length (`len() != 32`, not `!= 137438953472`), and no `publish` has
+/// topics that are a bare `todo!()` with nothing to say its type.
+///
+/// The topics themselves are read since the fill loop in the helper that
+/// publishes is unrolled (issue #68): `("SoroswapFactory", "init")`, a
+/// text and a symbol. They are not the contract's `Pair`, a tuple struct
+/// of two addresses that has their length and nothing else.
 #[test]
-fn soroswap_factory_decodes_len_compare_and_pins_never_publish() {
+fn soroswap_factory_decodes_len_compare_and_reads_event_topics() {
+    cov_mark::check!(tuple_struct_ruled_out_by_a_constant);
     let wasm = include_bytes!("../../../benchmark-data/mainnet/soroswap-CA4HEQTL.wasm");
     let src = decompile(wasm).expect("soroswap factory should decompile");
     assert_in_fn(&src, "pub fn initialize", &["pair_wasm_hash.len() != 32"]);
@@ -2553,7 +2558,20 @@ fn soroswap_factory_decodes_len_compare_and_pins_never_publish() {
         !src.contains(".publish(todo!("),
         "a never-typed publish must pin its type parameters:\n{src}"
     );
-    assert!(src.contains(".publish::<(), _>(todo!("));
+    assert_in_fn(
+        &src,
+        "pub fn initialize",
+        &[
+            "String::from_str(&env, \"SoroswapFactory\")",
+            "symbol_short!(\"init\")",
+            "InitializedEvent { setter }",
+        ],
+    );
+    let packed: String = src.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        !packed.contains("publish(Pair("),
+        "topics named as a struct:\n{src}"
+    );
 }
 
 /// Issue #80: soroswap factory's `Result` exports keep their not-initialized
@@ -7793,6 +7811,36 @@ fn a_void_helper_early_return_puts_its_error_in_the_else() {
             "env.storage().instance().set(&DataKey::Plane, &plane);\n        } else {\n            panic_with_error!(&env, LiquidityPoolError::PlaneAlreadyInitialized);",
         ],
     );
+}
+
+/// Issue #68: aqua's `update_plane` builds the arguments of its call to
+/// the pools plane with `[0; N]` fills that rustc compiles to a loop with
+/// the rest of the helper in the loop's exit arm. The loop was unrolled
+/// only in a function lifted on its own; inlined into its callers the
+/// helper lost everything after its first fill, the call among them, and
+/// `backfill_plane_data` ended without telling the plane anything. The
+/// fee and the reserves it sends are still holes.
+#[test]
+fn aqua_rewards_tells_the_plane_after_a_fill_loop_in_a_helper() {
+    cov_mark::check!(fill_loop_unrolled_in_an_inlined_helper);
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm");
+    let source = decompile(wasm).expect("decompilation failed");
+    for f in [
+        "pub fn backfill_plane_data",
+        "pub fn initialize(",
+        "pub fn initialize_all",
+    ] {
+        assert_in_fn(
+            &source,
+            f,
+            &[
+                ".get::<_, Address>(&DataKey::Plane)",
+                "&symbol_short!(\"update\"),",
+                "env.current_contract_address().into_val(&env),",
+                "symbol_short!(\"standard\").into_val(&env),",
+            ],
+        );
+    }
 }
 
 /// Issue #66: fxdao-oracle's admin entry points read `CoreData` through a

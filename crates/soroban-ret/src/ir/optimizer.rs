@@ -6786,9 +6786,12 @@ fn remove_redundant_lets(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
             // matters as it does for a value that is one.
             let own_effect = expr_has_side_effects(value);
             let side_effect = own_effect || makes_a_call_or_change(value);
+            // Unread, its items' effects are what is left of it. Read, it
+            // is a value like any other.
+            let list_effect = is_a_list_with_an_effect_for_an_item(value);
 
             // Dead store: never used and no side effects → drop it.
-            if uses == 0 && !side_effect {
+            if uses == 0 && !side_effect && !list_effect {
                 cov_mark::hit!(dead_let_removed);
                 // `stmts[i]` is removed below in either case; the `Let` that
                 // redefines the name then sits at `i + redef_limit`.
@@ -6813,9 +6816,12 @@ fn remove_redundant_lets(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
             // Dead store with side effects: never used but the expression
             // might have side effects → keep the expression, drop the binding.
             // A mutable one whose value is itself the effect stays as it is.
-            if uses == 0 && side_effect && (!*mutable || !own_effect) {
-                if !own_effect {
+            if uses == 0 && (side_effect || list_effect) && (!*mutable || !own_effect) {
+                if !own_effect && side_effect {
                     cov_mark::hit!(dead_let_with_a_call_inside_kept);
+                }
+                if !side_effect {
+                    cov_mark::hit!(unread_list_left_its_items_effects);
                 }
                 let SorobanStmt::Let {
                     name,
@@ -6995,6 +7001,26 @@ fn makes_a_call_or_change(value: &SorobanExpr) -> bool {
     contains_expr(value, &is_call_or_change)
 }
 
+/// Whether `value` is a list one of whose items is an effect of its own
+/// ([`expr_has_side_effects`]: a storage read among them, which fails
+/// where the key is missing). Each item of a list is made, so the list
+/// cannot be dropped around it: a list of two tokens read from storage,
+/// built for a consumer the walk lost, took the read of the second with
+/// it. Only an item itself: a field of a struct read from storage is one
+/// of several copies of that read.
+fn is_a_list_with_an_effect_for_an_item(value: &SorobanExpr) -> bool {
+    let SorobanExpr::VecConstruct(items) = value else {
+        return false;
+    };
+    items.iter().any(|item| {
+        let mut item = item;
+        while let SorobanExpr::ValConvert { value, .. } = item {
+            item = value;
+        }
+        expr_has_side_effects(item)
+    })
+}
+
 /// Whether `test` holds for `e` or for an expression inside it.
 fn contains_expr(e: &SorobanExpr, test: &dyn Fn(&SorobanExpr) -> bool) -> bool {
     if test(e) {
@@ -7035,13 +7061,15 @@ fn remains_of_unread_value(value: SorobanExpr) -> Vec<SorobanStmt> {
             SorobanExpr::Not(a)
             | SorobanExpr::ValConvert { value: a, .. }
             | SorobanExpr::CastAs { value: a, .. } => always_made(a, out),
+            // Every item of a list is made, in order.
+            SorobanExpr::VecConstruct(items) => items.iter().all(|i| always_made(i, out)),
             _ => !contains_expr(e, &expr_has_side_effects),
         }
     }
     if expr_has_side_effects(&value) {
         return vec![SorobanStmt::Expr(value)];
     }
-    if !makes_a_call_or_change(&value) {
+    if !makes_a_call_or_change(&value) && !is_a_list_with_an_effect_for_an_item(&value) {
         return Vec::new();
     }
     let mut effects = Vec::new();
@@ -15338,6 +15366,76 @@ mod typed_call_dedup_tests {
             text(&optimize_stmts(stmts)),
             text(std::slice::from_ref(&store))
         );
+    }
+
+    /// A list nobody reads still makes each of its items: a storage read
+    /// that fails where the key is missing stays, as a statement (issue
+    /// #68: aqua's `deposit` built `[token_a, <read of TokenB>]` for a
+    /// consumer the walk lost, and the read of `TokenB` went with the
+    /// list). A list of plain values goes; a list that is read is a value
+    /// like any other.
+    #[test]
+    fn unread_list_leaves_the_reads_among_its_items() {
+        let b = Box::new;
+        let read = SorobanExpr::CastAs {
+            value: b(SorobanExpr::StorageGet {
+                storage_type: StorageType::Instance,
+                key: b(SorobanExpr::SymbolLiteral("TokenB".into())),
+                unwrap: false,
+                on_missing: Some(b(SorobanExpr::PanicWithError(b(SorobanExpr::U32Literal(
+                    1,
+                ))))),
+            }),
+            target_type: "Address".into(),
+        };
+        let store = SorobanStmt::Expr(SorobanExpr::StorageSet {
+            storage_type: StorageType::Persistent,
+            key: b(SorobanExpr::SymbolLiteral("K".into())),
+            value: b(SorobanExpr::UnknownVal),
+        });
+        let text = |stmts: &[SorobanStmt]| format!("{stmts:?}");
+        let list = |second: SorobanExpr| SorobanStmt::Let {
+            name: "var_5".into(),
+            mutable: false,
+            value: SorobanExpr::VecConstruct(vec![SorobanExpr::Param("token_a".into()), second]),
+        };
+        {
+            cov_mark::check!(unread_list_left_its_items_effects);
+            assert_eq!(
+                text(&optimize_stmts(vec![list(read.clone()), store.clone()])),
+                text(&[SorobanStmt::Expr(read.clone()), store.clone()])
+            );
+        }
+        // Converted to a `Val` for the list, it is the same read.
+        let converted = SorobanExpr::ValConvert {
+            value: b(read.clone()),
+            target_type: "Val".into(),
+        };
+        assert_eq!(
+            text(&optimize_stmts(vec![list(converted), store.clone()])),
+            text(&[SorobanStmt::Expr(read.clone()), store.clone()])
+        );
+        // Nothing but values: the list goes whole.
+        assert_eq!(
+            text(&optimize_stmts(vec![
+                list(SorobanExpr::Param("token_b".into())),
+                store.clone()
+            ])),
+            text(std::slice::from_ref(&store))
+        );
+        assert!(is_a_list_with_an_effect_for_an_item(
+            &SorobanExpr::VecConstruct(vec![read.clone()])
+        ));
+        // A field of what was read is not the read itself, and neither is
+        // a value that is not a list.
+        let field = SorobanExpr::FieldAccess {
+            object: b(read.clone()),
+            field: "total".into(),
+        };
+        assert!(!is_a_list_with_an_effect_for_an_item(
+            &SorobanExpr::VecConstruct(vec![field])
+        ));
+        assert!(!is_a_list_with_an_effect_for_an_item(&read));
     }
 
     /// What an unread value leaves behind: its calls, in order, when they

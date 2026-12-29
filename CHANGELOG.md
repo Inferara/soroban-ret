@@ -7,6 +7,77 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a helper's code after an array fill was dropped where the helper is inlined (issue #68)
+
+aqua-rewards has a helper that reads the pool's fee and reserves and
+calls `update` on its pools plane with them. Six functions call it. The
+decompiled contract had no `update` call in any function:
+`backfill_plane_data`, which is that helper and nothing else, printed as
+three storage reads and ended. It now ends with
+
+```rust
+let plane = env.storage().instance().get::<_, Address>(&DataKey::Plane)
+    .unwrap_or_else(|| panic_with_error!(&env, StorageError::ValueNotInitialized));
+env.invoke_contract::<()>(
+    &plane,
+    &symbol_short!("update"),
+    vec![
+        &env,
+        env.current_contract_address().into_val(&env),
+        symbol_short!("standard").into_val(&env),
+        Vec::<Val>::from_array(&env, [todo!("unknown value")]).into_val(&env),
+        todo!("unknown value"),
+    ],
+);
+```
+
+rustc compiles `[CONST; N]` to a loop whose exit arm holds the rest of
+the function. `unroll_fill_loops` rewrites that loop as its stores
+followed by the rest, but it ran only for a function lifted on its own.
+A helper inlined into its caller kept the loop, the walk does not follow
+a loop it cannot count, and everything in the exit arm went with it.
+The pass now runs on an inlined helper's body too, and reads one more
+form of the store's address: the counter added to the buffer in either
+order (`c + buf` as well as `buf + c`).
+
+Measured on the 24 mainnet contracts (seven change; no output of the 97
+fixtures or the 2234 test builds does):
+
+- **aqua-rewards**: `backfill_plane_data`, `initialize` and
+  `initialize_all` make the `update` call, with the pool's address and
+  `"standard"`; the two lists it sends are still holes. `get_tokens`
+  returns its list of the two tokens where it returned a hole.
+- **Event topics**: an event's topics are built the same way. Events
+  whose topics are a hole: 49 → 17. comet reads `("POOL", "join_pool")`
+  and `("transfer", from, to)`, the Blend pools `("delete_auction",
+  auction_type, user)`, phoenix and the two soroswap contracts their
+  text topics.
+- `todo!("unknown value")` over the corpus: 6469 → 6426. All 24
+  contracts compile, as before.
+
+**Still wrong.** aqua-rewards' `deposit`, `withdraw`, `swap` and
+`swap_strict_receive` call the same helper after code the walk does not
+follow yet, and still print no `update` call. Those functions are full
+of holes; `backfill_plane_data` was not.
+
+Two things the recovered lists showed, fixed here:
+
+- **A list named as a struct it is not.** A list of N values built from
+  memory is named as the contract's tuple struct of N fields. Soroswap's
+  factory has `Pair(Address, Address)`, and its event topics
+  `("SoroswapFactory", "init")`, now read, printed as `Pair(..)` of two
+  holes, which does not compile. A struct is not the list's type where
+  a text or symbol constant stands in a field of another type
+  (`find_tuple_struct_by_arity`).
+- **A storage read dropped with an unread list.** aqua-rewards'
+  `deposit` builds `[token_a, <read of TokenB>]` for code the walk
+  loses. A binding nobody reads is removed, and one whose value is a
+  list was removed whole: the read of `TokenB`, which fails where the
+  key is missing, went with it. What is left of an unread list is now
+  the effects among its items, in order
+  (`is_a_list_with_an_effect_for_an_item`). A list that is read is a
+  value as before.
+
 ### Fixed — a check that branches around a shared panic, or tests two lists' lengths before a trap, was dropped (issue #66)
 
 Two shapes of `if .. { panic!() }` on a function's parameters that came
