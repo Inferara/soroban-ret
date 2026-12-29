@@ -52,8 +52,27 @@ call that took it. Both are the check now
 (`write_a_block_s_skipped_bare_trap_as_its_guard`, and the walk's own arm
 for `br_if 0`). A run written as its check stands for the trap it goes
 around, which is not read again as a second `panic!()`. No fixture, no
-mainnet contract and none of the 2234 builds has either shape; the three
-cases are hand-written modules in the tests.
+mainnet contract and none of the 2234 builds has either shape; the cases
+are hand-written modules in the tests.
+
+Three things follow from a run standing for its trap, each found in
+review and each with a hand-written module:
+
+- A run is written as its check only where a call that takes a branch
+  goes where the end of the run's own code would take it
+  (`branches_to_their_own_end`): each block on the way to the label is
+  the last thing in the one around it, or is followed by a trap only. In
+  `block { if n > 3 { items.len() == 5 br_if 1; call panic } store j }`
+  the branch goes around the store too, and the output is left as it was.
+- A local written between two branches of a run has its new value only
+  on the calls that got past the first. After the run it is unknown; read
+  on, `x = 1; n <= 3 br_if; x = 7; ..` stored `7` on every call.
+- A check in front of the run, to the trap after the run's block, used to
+  stand behind the run's `panic!()`. With that gone it is written where
+  it stands when its test reads exactly (`if n >= 10 { panic!(); }`), in
+  a block read as one guard or as a chain of them, and is `if
+  todo!("unknown value") { panic!(); }` when it does not: a check the
+  output does not make, in the open.
 
 A list's length against a whole `u32` `Val`, `vec_len(a) == (5 << 32) |
 4`, was accepted as a test that reads exactly and printed with the `Val`
@@ -97,6 +116,12 @@ other, for equality, is one now. It printed as the store alone and reads
   test that is not read exactly: the check prints with its first test
   alone, so it refuses calls the contract accepts. `block { n <= 3 br_if
   0; name == "k" br_if 0; call panic }` prints `if n >= 4 { panic!(); }`.
+- A branch around a trap and around code after it, `block { if n > 3 {
+  items.len() == 5 br_if 1; call panic } store j }`: the branch is passed
+  over and the arm is a `panic!()` for every call that takes it.
+- An `if` with no `else` followed by a bare trap, `if n > 3 { .. }
+  unreachable`: the trap after the `if` is not in the output, so a call
+  that skips the arm runs on.
 
 ## [0.0.5] - 2026-12-29
 

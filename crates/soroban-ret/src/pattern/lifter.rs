@@ -1057,6 +1057,9 @@ struct LiftContext<'a> {
     skip_run_tests: Vec<StackVal>,
     /// The run being walked was written as its check.
     skip_run_written: bool,
+    /// The locals as they were at the first branch of the run being walked:
+    /// what a call that leaves there has in them.
+    skip_run_locals: Vec<StackVal>,
     /// The trap of the run last written as its check, by address
     /// ([`SKIP_RUN_TRAPS`]): the check stands for it, and the walk makes
     /// nothing more of it.
@@ -1171,6 +1174,7 @@ impl<'a> LiftContext<'a> {
             stale_reads: Vec::new(),
             skip_run_tests: Vec::new(),
             skip_run_written: false,
+            skip_run_locals: Vec::new(),
             skip_run_trap: None,
             raw_param_compare: None,
             bool_param_locals: Rc::new(Vec::new()),
@@ -1243,6 +1247,7 @@ impl<'a> LiftContext<'a> {
             stale_reads: Vec::new(),
             skip_run_tests: Vec::new(),
             skip_run_written: false,
+            skip_run_locals: Vec::new(),
             skip_run_trap: None,
             raw_param_compare: None,
             bool_param_locals: Rc::clone(&self.bool_param_locals),
@@ -13573,7 +13578,10 @@ impl<'a> LiftContext<'a> {
                         if is_guard_error_path(&blocks[i + 1..]) {
                             body_ctx.guard_block_depth += 1;
                         }
+                        let runs_written = SKIP_RUNS_WRITTEN.with(|n| n.get());
                         body_ctx.lift_structured(post);
+                        let run_written_in_body =
+                            SKIP_RUNS_WRITTEN.with(|n| n.get()) != runs_written;
                         let then_stmts = body_ctx.stmts;
                         self.found_host_calls |= body_ctx.found_host_calls;
 
@@ -13748,6 +13756,21 @@ impl<'a> LiftContext<'a> {
                                     }
                                 }
                             } else {
+                                // The body's trap was the check of a run
+                                // written in it, so the body no longer
+                                // ends in a `panic!()` and is spliced with
+                                // no `if`: the block's own test, a branch
+                                // to the error path after it, would go
+                                // with that (PR #291 review: `if n > 9 {
+                                // panic!() }` in front of the run was
+                                // gone, with no hole).
+                                if run_written_in_body
+                                    && let StructuredBlock::Instruction(br_if) = &body[brif_pos]
+                                {
+                                    self.write_or_count_a_check_before_a_written_run(
+                                        br_if, &cond_val,
+                                    );
+                                }
                                 self.stack = body_ctx.stack;
                                 self.locals = body_ctx.locals;
                                 self.stmts.extend(then_stmts);
@@ -16261,6 +16284,7 @@ impl<'a> LiftContext<'a> {
         };
         if place == 0 {
             self.skip_run_tests.clear();
+            self.skip_run_locals = self.locals.clone();
         }
         self.skip_run_tests.push(cond.clone());
         if place + 1 != len {
@@ -16282,6 +16306,18 @@ impl<'a> LiftContext<'a> {
             return;
         }
         cov_mark::hit!(branch_around_a_bare_trap_written_as_its_guard);
+        // A local written between two branches of the run has its new
+        // value only on the calls that got past the first: after the run
+        // it is one or the other (PR #291 review: `x = 1; c1 br_if; x = 7;
+        // c2 br_if` stored `7` on every call).
+        let at_first = std::mem::take(&mut self.skip_run_locals);
+        for (local, was) in self.locals.iter_mut().zip(&at_first) {
+            if local != was {
+                cov_mark::hit!(local_written_inside_a_skip_run_is_unknown);
+                *local = StackVal::Unknown;
+            }
+        }
+        SKIP_RUNS_WRITTEN.with(|n| n.set(n.get() + 1));
         self.skip_run_written = true;
         self.skip_run_trap = SKIP_RUN_TRAPS.with(|t| t.borrow().get(&at).copied());
         let condition = tests
@@ -16303,6 +16339,59 @@ impl<'a> LiftContext<'a> {
             then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
             else_body: Vec::new(),
         });
+    }
+
+    /// `br_if`, with the test `cond`, is a branch to the error path after
+    /// its block that the walk passed over with no statement, in a block
+    /// whose body is spliced with no `if` because a run in it was written
+    /// as its check. Until then the body ended in the run's `panic!()`;
+    /// now nothing stands where this check was. It is written here where
+    /// it is a branch to a bare trap on the function's own line and its
+    /// test reads exactly, like the tests of the run itself. Otherwise it
+    /// is left to [`Self::count_a_lost_check`], and where that counts it
+    /// as lost, the check is written with its test unknown: `if todo!() {
+    /// panic!() }` says a check stands here that the output does not make.
+    fn write_or_count_a_check_before_a_written_run(
+        &mut self,
+        br_if: &crate::wasm::ir::WasmInstr,
+        cond: &StackVal,
+    ) {
+        let at = br_if as *const crate::wasm::ir::WasmInstr as usize;
+        let compare = match cond {
+            StackVal::Eqz(inner) => matches!(**inner, StackVal::Compare(..)),
+            c => matches!(c, StackVal::Compare(..)),
+        };
+        if self.inline_depth == 0
+            && !self.under_an_unproven_test
+            && compare
+            && BARE_TRAP_BRANCHES.with(|t| t.borrow().contains(&at))
+            && BRANCHES_ON_THE_LINE.with(|t| t.borrow().contains(&at))
+            && is_an_exact_test(cond, self.params)
+        {
+            cov_mark::hit!(check_before_a_written_run_kept);
+            let condition = crate::ir::optimizer::fold_expr_standalone(stack_val_to_expr(
+                cond,
+                self.params,
+                self.registry,
+                Some(&self.frame_slots.borrow()),
+            ));
+            self.stmts.push(SorobanStmt::If {
+                condition,
+                then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+                else_body: Vec::new(),
+            });
+        } else {
+            let lost = LOST_TRAP_BRANCHES.with(|n| n.get());
+            self.count_a_lost_check(br_if, cond);
+            if LOST_TRAP_BRANCHES.with(|n| n.get()) != lost {
+                cov_mark::hit!(check_before_a_written_run_is_a_hole);
+                self.stmts.push(SorobanStmt::If {
+                    condition: SorobanExpr::UnknownVal,
+                    then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+                    else_body: Vec::new(),
+                });
+            }
+        }
     }
 
     /// `first`, with the test `cond`, is the first `br_if 0` of a block, and
@@ -16355,6 +16444,7 @@ impl<'a> LiftContext<'a> {
         let lost = LOST_TRAP_BRANCHES.with(|n| n.get());
         let mut run = self.child_context();
         run.skip_run_tests = vec![cond.clone()];
+        run.skip_run_locals = self.locals.clone();
         run.lift_structured(&post[..=last]);
         if !run.skip_run_written {
             // Not read exactly: the walk above did not happen.
@@ -18889,6 +18979,9 @@ impl<'a> LiftContext<'a> {
         brif_positions: &[usize],
     ) {
         let mut cursor = 0;
+        // The branches passed over with no statement, each with the place
+        // in the output it stands at.
+        let mut passed: Vec<(usize, usize, StackVal)> = Vec::new();
 
         for &brif_pos in brif_positions {
             // Process segment between cursor and this BrIf
@@ -18927,6 +19020,7 @@ impl<'a> LiftContext<'a> {
             }
 
             if stack_val_contains_unknown(&cond_val) {
+                passed.push((brif_pos, self.stmts.len(), cond_val));
                 continue; // Dispatch preamble — always passes
             }
 
@@ -18935,6 +19029,7 @@ impl<'a> LiftContext<'a> {
             // These are SDK-generated checks on raw Val-encoded values (type
             // tags, field lengths, etc.) before Val conversion.
             if stack_val_has_val_constant(&cond_val) {
+                passed.push((brif_pos, self.stmts.len(), cond_val));
                 continue;
             }
 
@@ -18957,7 +19052,26 @@ impl<'a> LiftContext<'a> {
         if !tail.is_empty() {
             let mut tail_ctx = self.child_context();
             tail_ctx.guard_block_depth += 1;
+            let runs_written = SKIP_RUNS_WRITTEN.with(|n| n.get());
             tail_ctx.lift_structured(tail);
+            // The tail's trap was the check of a run written in it, so
+            // the tail no longer ends in a `panic!()` for the branches
+            // passed over above to hide behind: a check of the contract's
+            // among them (`n > 9` on a `u32` is a compare with a multiple
+            // of 2^32 too) would be gone with no hole (PR #291 review).
+            // Each is written where it stands, or counted.
+            if SKIP_RUNS_WRITTEN.with(|n| n.get()) != runs_written {
+                cov_mark::hit!(checks_before_a_written_run_in_a_guard_chain);
+                for (brif_pos, at, cond) in passed.into_iter().rev() {
+                    let super::structurize::StructuredBlock::Instruction(br_if) = &body[brif_pos]
+                    else {
+                        continue;
+                    };
+                    let rest = self.stmts.split_off(at);
+                    self.write_or_count_a_check_before_a_written_run(br_if, &cond);
+                    self.stmts.extend(rest);
+                }
+            }
             let tail_stmts = strip_return_panic_pairs_in_guard(tail_ctx.stmts);
             let mut tail_stmts = strip_nonfinal_void_returns(tail_stmts);
             self.stack = tail_ctx.stack;
@@ -21039,6 +21153,9 @@ fn lift_function_body_once(
     UNREAD_TESTS.with(|n| n.set(0));
     LOST_TRAP_BRANCHES.with(|n| n.set(0));
     TRAP_BOUND_BRANCHES.with(|t| t.borrow_mut().clear());
+    BRANCHES_TO_THEIR_OWN_END.with(|t| t.borrow_mut().clear());
+    TRAPS_UNDER_A_BRANCH.with(|t| t.borrow_mut().clear());
+    SKIP_RUNS_WRITTEN.with(|n| n.set(0));
     TAG_TEST_BRANCHES.with(|t| {
         let mut t = t.borrow_mut();
         t.clear();
@@ -21077,6 +21194,9 @@ fn lift_function_body_once(
         })
     });
     // After `arm_trap_labels`, which says which branches lead to a trap.
+    for body in [&structured, &unrewritten] {
+        branches_to_their_own_end(body, &mut Vec::new());
+    }
     SKIPS_OF_A_BARE_TRAP.with(|s| s.borrow_mut().clear());
     SKIP_RUN_TRAPS.with(|s| s.borrow_mut().clear());
     BRANCHES_ON_THE_LINE.with(|t| {
@@ -25491,6 +25611,63 @@ struct EpilogueFrame {
     dirty: bool,
 }
 
+/// Record the `br_if`s in `seq` that a call takes to the same place as
+/// running off the end of their own sequence would take it, were that end
+/// reached ([`BRANCHES_TO_THEIR_OWN_END`]). `last` says, for each block or
+/// `if` around `seq`, innermost last, whether it is the last thing in the
+/// sequence it stands in: off its end, nothing runs before the next
+/// label's. Where it is not, what follows it has to be a trap only
+/// ([`TRAPS_UNDER_A_BRANCH`]): code that no call reaches by running off
+/// the end, since the branch's sequence ends in its own trap. A `loop`'s
+/// label is its start, so no branch from inside one counts for a label at
+/// or past it.
+fn branches_to_their_own_end(seq: &[super::structurize::StructuredBlock], last: &mut Vec<bool>) {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as WI;
+    for (j, b) in seq.iter().enumerate() {
+        let is_last = j + 1 == seq.len();
+        match b {
+            SB::Instruction(ins @ WI::BrIf(k)) if (*k as usize) <= last.len() => {
+                let at = ins as *const WI as usize;
+                let traps = TRAPS_UNDER_A_BRANCH.with(|t| t.borrow().get(&at).cloned());
+                let straight = last
+                    .iter()
+                    .rev()
+                    .take(*k as usize)
+                    .enumerate()
+                    .all(|(d, l)| {
+                        *l || traps
+                            .as_ref()
+                            .is_some_and(|t| t.get(d).copied().unwrap_or(false))
+                    });
+                if straight {
+                    BRANCHES_TO_THEIR_OWN_END.with(|t| t.borrow_mut().insert(at));
+                }
+            }
+            SB::Block { body, .. } => {
+                last.push(is_last);
+                branches_to_their_own_end(body, last);
+                last.pop();
+            }
+            SB::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                last.push(is_last);
+                branches_to_their_own_end(then_body, last);
+                branches_to_their_own_end(else_body, last);
+                last.pop();
+            }
+            SB::Loop { body, .. } => {
+                let mut inside = vec![false; last.len() + 1];
+                branches_to_their_own_end(body, &mut inside);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Record, for each non-empty `if` arm in `seq`, whether a branch to each
 /// label around it runs nothing that lasts, the `if`'s own label first. A
 /// `block` or `if` traps at its end when what follows it runs straight to
@@ -25544,6 +25721,13 @@ fn arm_trap_labels(
         match b {
             SB::Instruction(ins @ WI::BrIf(k)) if traps(*k) => {
                 TRAP_BOUND_BRANCHES.with(|t| t.borrow_mut().insert(ins as *const WI as usize));
+            }
+            SB::Instruction(ins @ WI::BrIf(k)) => {
+                // Which of the labels between the branch and its own only
+                // trap, innermost first.
+                let between: Vec<bool> = (0..*k).map(traps).collect();
+                TRAPS_UNDER_A_BRANCH
+                    .with(|t| t.borrow_mut().insert(ins as *const WI as usize, between));
             }
             _ => {}
         }
@@ -25809,8 +25993,22 @@ fn branches_and_skips_on_the_line(
                 let e = branches_and_skips_on_the_line(else_body, out, plain, len_call, skips);
                 t.max(e).and_then(|k| k.checked_sub(1))
             }
-            SB::Instruction(WI::BrIf(_)) => {
-                let run = skips_of_a_bare_trap(&seq[j..], plain, len_call);
+            SB::Instruction(first @ WI::BrIf(_)) => {
+                // Written as its check, the run reads on from here as if
+                // a branch taken came out after its trap, at the end of
+                // the sequence. That is where the branch goes only when
+                // nothing stands between that end and the label: `if c {
+                // t; br_if 1; call panic } more` has `more` there, which
+                // a call that takes the branch does not run, and a trap
+                // there is one the walk may be relying on this trap to
+                // stand in for (PR #291 review).
+                let over_traps = BRANCHES_TO_THEIR_OWN_END
+                    .with(|t| t.borrow().contains(&(first as *const WI as usize)));
+                let run = if over_traps {
+                    skips_of_a_bare_trap(&seq[j..], plain, len_call)
+                } else {
+                    Vec::new()
+                };
                 for (at, ins) in run.iter().enumerate() {
                     skips.insert(*ins, (at, run.len()));
                 }
@@ -27329,6 +27527,20 @@ thread_local! {
     /// (collected by [`arm_trap_labels`]), by address.
     static TRAP_BOUND_BRANCHES: RefCell<std::collections::HashSet<usize>> =
         RefCell::new(std::collections::HashSet::new());
+    /// For each `br_if` of the function being lifted to a label that does
+    /// not trap, by address: which of the labels between it and its own
+    /// only trap, innermost first (collected by [`arm_trap_labels`]).
+    static TRAPS_UNDER_A_BRANCH: RefCell<HashMap<usize, Vec<bool>>> = RefCell::new(HashMap::new());
+    /// The `br_if`s of the function being lifted that a call takes to
+    /// where running off the end of their own sequence would take it
+    /// (collected by [`branches_to_their_own_end`]), by address. A `br_if
+    /// 0` is always one.
+    static BRANCHES_TO_THEIR_OWN_END: RefCell<std::collections::HashSet<usize>> =
+        RefCell::new(std::collections::HashSet::new());
+    /// How many runs of branches around a bare trap were written as their
+    /// check in the function being lifted
+    /// ([`LiftContext::write_a_skipped_bare_trap_as_its_guard`]).
+    static SKIP_RUNS_WRITTEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// The `br_if`s of the function being lifted whose label is a bare
     /// trap (collected by [`bare_trap_branches`]), by address: taken, the
     /// call ends in `panic!()` and nothing else.
