@@ -7,6 +7,104 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a function ran on into an unrelated failure after its own `return`, and a queue was popped off a list just made (issue #68)
+
+ybx-claim's `claim` transfers the tokens, publishes `dist_claim`, and
+returns. It read as doing all that and then failing:
+
+```rust
+            env.events().publish(.., var_3);
+        }
+        panic_with_error!(&env, ContractError::AlreadyClaimedError)
+    }
+```
+
+The walk has no statement for a `return` at the function's own level:
+it reads the result off the stack at the function's end. An arm of an
+`if` that ends in `return` never gets there, so the arm is given an
+explicit `return` with the value on its stack. That was declined
+whenever a branch leaves the arm untraced, because the paths that left
+may not have run the code that made the value. Declining left no
+statement at all, and the paths that do reach the arm's end ran on into
+whatever follows the `if`. The `return` is now written, with a hole for
+the value:
+
+```rust
+            env.events().publish(.., var_3);
+            return todo!("unknown value");
+        }
+        panic_with_error!(&env, ContractError::AlreadyClaimedError)
+    }
+```
+
+**A read guessed from a function's name is gone.** A stage wrote a
+function whose body was nothing but a hole as a storage read, when the
+function's name contained the name of a key variant taking its one
+parameter: `is_relayer(address)` as
+`env.storage().persistent().get(&DataKey::Relayer(address)).unwrap()`.
+band's `is_relayer` tests its instance storage with `has`, and traps
+when there is no admin. The stage fired on none of the 24 mainnet
+contracts, the 97 fixtures or the 2234 test builds, and would have fired
+on band with the change above. A body left with only `return todo!()`
+is now rebuilt with the reads the optimizer dropped as orphans, as an
+emptied body already was, so band's `is_relayer` is unchanged.
+
+**An empty collection made on one path is not the value at the join.**
+Blend backstop reads a user's balance with a default: no shares and an
+empty withdrawal queue. In the bytecode the stored balance's path
+branches past the default (`block { if has { ..decode..; br 1 } q4w =
+vec_new() }`), and the walk, which reads both in a row, took the new
+vector for the queue. `dequeue_withdrawal` read:
+
+```rust
+let mut vec = Vec::<Val>::new(&env);
+..
+vec.last();
+..
+vec.pop_back();
+```
+
+where the contract pops the user's stored queue. At the end of a block,
+a local the walk holds as a constant, which a branch out of the block
+carried with another value, was already unknown; a collection made
+empty now counts as such a constant. The three calls are holes.
+
+**What changed in the output**
+
+- **ybx-claim** `claim`: `return todo!(..)` after its event, as above.
+- **comet**: `swap_exact_amount_in`, `swap_exact_amount_out`,
+  `dep_tokn_amt_in_get_lp_tokns_out` and
+  `dep_lp_tokn_amt_out_get_tokn_in` return after their last store
+  instead of failing with `ErrFreezeOnlyWithdrawals`;
+  `wdr_tokn_amt_in_get_lp_tokns_out` and
+  `wdr_tokn_amt_out_get_lp_tokns_in` instead of `ErrNotBound`.
+- **blend-backstop** `queue_withdrawal` returns after its event instead
+  of failing with `BalanceError`; `dequeue_withdrawal` no longer makes
+  a vector to pop.
+- soroban-sdk 30.1.0 fixture `test_encode_shapes`, `sum_authed`: the
+  two `require_auth` calls and the `TooBig` check stand at the
+  function's level, where the whole body was under `if todo!(..)`. The
+  parameters' joined type checks fold away now that the arm's `return`
+  is a statement.
+- Functions that end in a loop or a call end in
+  `todo!("unknown value")` where codegen wrote
+  `todo!("decompiled return value")` (band `get_ref_data` and
+  `get_reference_data`, aqua-amm `get_total_liquidity`, each Blend pool's
+  `gulp`).
+- Over the corpus: `todo!("unknown value")` 6929 → 6943, nine of them the
+  new `return`s.
+- Restoration over the corpus: 87.3%, as before.
+- Equivalence gate: 0 divergences, as before. Cases that reach a hole:
+  22602 → 22350, in 229 functions as before; the case ceiling is lowered
+  to that. All of it is `sum_authed`, whose contract goes from 48.4% of
+  its 744 cases matching to 82.3%: a call that fails with `TooBig` now
+  matches.
+
+**Still wrong.** reflector's `extend_asset_ttl` and aqua-rewards'
+`apply_upgrade` still run on into the failure after their recovered
+code; their `return` is lost another way. The functions that now end in
+`return todo!(..)` return a hole where the contract returns a value.
+
 ### Fixed — code after an array fill that ends in a trap was dropped, and a deployment was printed once per reader (issue #68)
 
 Blend's pool factory `deploy` deploys a pool, records its address and

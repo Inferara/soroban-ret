@@ -425,7 +425,13 @@ const EXECUTED_FN_FLOOR: usize = 616;
 /// and `pool_gauge_switch_token` publishes its event with no loop on a
 /// hole around it. Matched cases that publish an event: 344 to 368, in
 /// 16 to 17 functions.
-const HOLE_CASE_CEILING: usize = 22602;
+///
+/// 22350 with the function's own `return` written at the end of an arm
+/// whose other exits are not traced (issue #68). The soroban-sdk 30.1.0
+/// fixture's `sum_authed` goes from 48.4% of its contract's 744 cases
+/// matching to 82.3%: its `TooBig` failure matches, where every case
+/// stopped at the unknown test the body stood under.
+const HOLE_CASE_CEILING: usize = 22350;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
