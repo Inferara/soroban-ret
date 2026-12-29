@@ -1055,6 +1055,12 @@ struct LiftContext<'a> {
     /// The tests of the run of branches around a bare trap being walked
     /// ([`LiftContext::write_a_skipped_bare_trap_as_its_guard`]).
     skip_run_tests: Vec<StackVal>,
+    /// The run being walked was written as its check.
+    skip_run_written: bool,
+    /// The trap of the run last written as its check, by address
+    /// ([`SKIP_RUN_TRAPS`]): the check stands for it, and the walk makes
+    /// nothing more of it.
+    skip_run_trap: Option<usize>,
     /// Set by `lift_structured` for the one compare instruction it is about to
     /// lift: which operand is proven to be such a raw parameter `Val`.
     raw_param_compare: Option<RawSide>,
@@ -1164,6 +1170,8 @@ impl<'a> LiftContext<'a> {
             raw_u32_param_locals: Rc::new(Vec::new()),
             stale_reads: Vec::new(),
             skip_run_tests: Vec::new(),
+            skip_run_written: false,
+            skip_run_trap: None,
             raw_param_compare: None,
             bool_param_locals: Rc::new(Vec::new()),
             index_domains: INDEX_DOMAINS.with(|d| d.borrow().clone()),
@@ -1234,6 +1242,8 @@ impl<'a> LiftContext<'a> {
             raw_u32_param_locals: Rc::clone(&self.raw_u32_param_locals),
             stale_reads: Vec::new(),
             skip_run_tests: Vec::new(),
+            skip_run_written: false,
+            skip_run_trap: None,
             raw_param_compare: None,
             bool_param_locals: Rc::clone(&self.bool_param_locals),
             index_domains: self.index_domains.clone(),
@@ -12959,6 +12969,27 @@ impl<'a> LiftContext<'a> {
                     stmts: self.stmts.len(),
                 });
             }
+            // The trap a run of branches goes around, after the run was
+            // written as its check: that check is this trap, with its
+            // tests. Read again here it is a second `panic!()` on every
+            // call that gets this far, which nothing drops at the end of
+            // an `if` arm (PR #291 review). Nothing after a trap runs.
+            if let Some(trap) = self.skip_run_trap
+                && let StructuredBlock::Instruction(ins) = &blocks[i]
+                && ins as *const crate::wasm::ir::WasmInstr as usize == trap
+            {
+                cov_mark::hit!(trap_of_a_written_skip_run_not_repeated);
+                self.skip_run_trap = None;
+                if let crate::wasm::ir::WasmInstr::Call(f) = ins {
+                    let args = self
+                        .wasm_module
+                        .get_func_type(*f)
+                        .map_or(0, |ft| ft.params.len());
+                    let keep = self.stack.len().saturating_sub(args);
+                    self.stack.truncate(keep);
+                }
+                break;
+            }
             match &blocks[i] {
                 // A `br_if` out of an `if` arm that ends in the function's
                 // `return`, to a label that traps (see `TRAP_BRANCH_GUARDS`):
@@ -13113,10 +13144,15 @@ impl<'a> LiftContext<'a> {
                 // For constant conditions, fold away (true → break, false → continue).
                 // Non-trivial conditions fall through to the default instruction handler
                 // (no-op: just pops condition) to preserve existing behavior.
-                StructuredBlock::Instruction(crate::wasm::ir::WasmInstr::BrIf(0))
+                StructuredBlock::Instruction(instr @ crate::wasm::ir::WasmInstr::BrIf(0))
                     if i + 1 < blocks.len() =>
                 {
                     let cond_val = self.stack.pop().unwrap_or(StackVal::Unknown);
+                    // One of a run around a bare trap: its test is taken
+                    // here as it is where the instruction is lifted on its
+                    // own, whatever is made of it below (PR #291 review:
+                    // a run to the end of its own block was passed over).
+                    self.write_a_skipped_bare_trap_as_its_guard(instr, &cond_val);
 
                     // Unknown conditions (dispatch preamble type checks): always pass.
                     if stack_val_contains_unknown(&cond_val) {
@@ -13496,6 +13532,15 @@ impl<'a> LiftContext<'a> {
 
                         // The read's `.unwrap()` (see the loop-body twin).
                         if self.push_option_unwrap_guard_read(blocks, i, &cond_val, pre, post) {
+                            i += 1;
+                            continue;
+                        }
+
+                        if let StructuredBlock::Instruction(first) = &body[brif_pos]
+                            && self.write_a_block_s_skipped_bare_trap_as_its_guard(
+                                first, &cond_val, post,
+                            )
+                        {
                             i += 1;
                             continue;
                         }
@@ -16237,6 +16282,8 @@ impl<'a> LiftContext<'a> {
             return;
         }
         cov_mark::hit!(branch_around_a_bare_trap_written_as_its_guard);
+        self.skip_run_written = true;
+        self.skip_run_trap = SKIP_RUN_TRAPS.with(|t| t.borrow().get(&at).copied());
         let condition = tests
             .iter()
             .map(|c| {
@@ -16256,6 +16303,72 @@ impl<'a> LiftContext<'a> {
             then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
             else_body: Vec::new(),
         });
+    }
+
+    /// `first`, with the test `cond`, is the first `br_if 0` of a block, and
+    /// the first of a run around a bare trap whose other branches are the
+    /// next ones in `post`, the rest of the block: `block { c1; br_if 0;
+    /// c2; br_if 0; call panic }`. The block is otherwise read as `if !c1
+    /// { post }`, where the second branch is passed over and the panic is
+    /// all `post` leaves: `if !c1 { panic!() }`, a check that refuses
+    /// calls the contract accepts (PR #291 review; so before these
+    /// changes). Where every test of the run reads exactly, the run is
+    /// walked on this line instead and written as its one check; the trap
+    /// after it is the check's own, and nothing more is made of it.
+    /// Otherwise nothing is done here, and the block is read as before.
+    fn write_a_block_s_skipped_bare_trap_as_its_guard(
+        &mut self,
+        first: &crate::wasm::ir::WasmInstr,
+        cond: &StackVal,
+        post: &[super::structurize::StructuredBlock],
+    ) -> bool {
+        use super::structurize::StructuredBlock;
+        use crate::wasm::ir::WasmInstr as WI;
+        let place_of = |ins: &WI| {
+            SKIPS_OF_A_BARE_TRAP.with(|s| s.borrow().get(&(ins as *const WI as usize)).copied())
+        };
+        let Some((0, len)) = place_of(first) else {
+            return false;
+        };
+        if len < 2 {
+            return false;
+        }
+        // The run's other branches: the next `br_if 0`s of the block.
+        let mut place = 0;
+        let mut last = None;
+        for (at, b) in post.iter().enumerate() {
+            if let StructuredBlock::Instruction(ins @ WI::BrIf(0)) = b {
+                place += 1;
+                if place_of(ins) != Some((place, len)) {
+                    return false;
+                }
+                if place + 1 == len {
+                    last = Some(at);
+                    break;
+                }
+            }
+        }
+        let Some(last) = last else {
+            return false;
+        };
+        let unread = UNREAD_TESTS.with(|n| n.get());
+        let lost = LOST_TRAP_BRANCHES.with(|n| n.get());
+        let mut run = self.child_context();
+        run.skip_run_tests = vec![cond.clone()];
+        run.lift_structured(&post[..=last]);
+        if !run.skip_run_written {
+            // Not read exactly: the walk above did not happen.
+            UNREAD_TESTS.with(|n| n.set(unread));
+            LOST_TRAP_BRANCHES.with(|n| n.set(lost));
+            return false;
+        }
+        cov_mark::hit!(run_from_a_block_s_first_branch_written_as_its_guard);
+        self.stack = run.stack;
+        self.locals = run.locals;
+        self.memory_stores = run.memory_stores;
+        self.stmts.extend(run.stmts);
+        self.found_host_calls |= run.found_host_calls;
+        true
     }
 
     /// Count `br_if`, a branch with the test `cond` that the walk goes past
@@ -20965,6 +21078,7 @@ fn lift_function_body_once(
     });
     // After `arm_trap_labels`, which says which branches lead to a trap.
     SKIPS_OF_A_BARE_TRAP.with(|s| s.borrow_mut().clear());
+    SKIP_RUN_TRAPS.with(|s| s.borrow_mut().clear());
     BRANCHES_ON_THE_LINE.with(|t| {
         let mut t = t.borrow_mut();
         t.clear();
@@ -23809,6 +23923,30 @@ fn decode_masked_len_compare(a: StackVal, b: StackVal, params: &[FnParam]) -> (S
     (a, b)
 }
 
+/// `len_val ==/!= (N << 32) | 4` is exactly `len ==/!= N`: the host hands a
+/// length back as a `u32` `Val`, the number in the high half over the tag
+/// `4`, and the constant is one such, whole. Decoded where the compare is
+/// printed, as the masked form is: left as it was, it printed the `Val` as
+/// the number (`a.len() != 21474836484`, which does not fit `u32`; PR #291
+/// review). A constant with another low half is returned untouched: that
+/// compare is constant, and not a test of the length.
+fn decode_whole_len_val_compare(a: &StackVal, b: &StackVal) -> Option<(StackVal, StackVal)> {
+    let number = |k: &StackVal| {
+        to_u64(k)
+            .filter(|k| k & 0xFFFF_FFFF == TAG_U32)
+            .map(|k| StackVal::I64((k >> 32) as i64))
+    };
+    let decoded = if is_len_call(a) {
+        number(b).map(|n| (a.clone(), n))
+    } else if is_len_call(b) {
+        number(a).map(|n| (n, b.clone()))
+    } else {
+        None
+    }?;
+    cov_mark::hit!(whole_len_val_compare_decoded);
+    Some(decoded)
+}
+
 /// The WASM locals of declared `u32` parameters that `func` never writes
 /// (`local.set` / `local.tee`): every read of one is the incoming raw `Val`.
 /// WASM local `i` is the `i`-th spec parameter, as `lift_function_body` binds
@@ -25676,6 +25814,24 @@ fn branches_and_skips_on_the_line(
                 for (at, ins) in run.iter().enumerate() {
                     skips.insert(*ins, (at, run.len()));
                 }
+                // The trap the run goes around: the first call or
+                // `unreachable` after its last branch.
+                if let Some(last) = run.last() {
+                    let trap = seq[j..]
+                        .iter()
+                        .skip_while(
+                            |b| !matches!(b, SB::Instruction(i) if i as *const WI as usize == *last),
+                        )
+                        .find_map(|b| match b {
+                            SB::Instruction(i @ (WI::Call(_) | WI::Unreachable)) => {
+                                Some(i as *const WI as usize)
+                            }
+                            _ => None,
+                        });
+                    if let Some(trap) = trap {
+                        SKIP_RUN_TRAPS.with(|t| t.borrow_mut().insert(*last, trap));
+                    }
+                }
                 farthest_exit(std::slice::from_ref(b))
             }
             other => farthest_exit(std::slice::from_ref(other)),
@@ -27191,6 +27347,10 @@ thread_local! {
     /// ([`skips_of_a_bare_trap`]).
     static SKIPS_OF_A_BARE_TRAP: RefCell<HashMap<usize, (usize, usize)>> =
         RefCell::new(HashMap::new());
+    /// For the last `br_if` of each such run, by address: the trap the run
+    /// goes around, the call of a plain panic or the `unreachable` after
+    /// it, by address.
+    static SKIP_RUN_TRAPS: RefCell<HashMap<usize, usize>> = RefCell::new(HashMap::new());
     /// The `br_if`s of the function being lifted that test a parameter's tag
     /// against one its declared type fixes (collected by
     /// [`tag_test_branches`]), by address.
@@ -47721,6 +47881,10 @@ fn stack_val_to_expr_inner(
             let (a, b, is_decoded) = if matches!(op, CmpOp::Eq | CmpOp::Ne) {
                 let (da, db) = decode_masked_len_compare((**a).clone(), (**b).clone(), params);
                 let changed = da != **a || db != **b;
+                let (da, db, changed) = match decode_whole_len_val_compare(&da, &db) {
+                    Some((la, lb)) if !changed => (la, lb, true),
+                    _ => (da, db, changed),
+                };
                 decoded = (Shared::new(da), Shared::new(db));
                 (&decoded.0, &decoded.1, changed)
             } else if let Some((da, db)) = decode_val_order_compare(a, *op, b, params) {

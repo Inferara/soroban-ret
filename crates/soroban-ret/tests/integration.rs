@@ -6453,6 +6453,261 @@ fn sdk30_1_check_that_branches_around_a_shared_panic_is_kept() {
     );
 }
 
+/// The same check with its branches to the end of the block they stand in
+/// (`br_if 0`), after a store: `block { store; n <= 3 br_if 0; items.len()
+/// == 5 br_if 0; call panic }`. The block was read as `if n > 3 { .. }`
+/// around the rest, where the second branch was passed over and the panic
+/// was all that was left: `if n >= 4 { panic!(); }`, a check that refuses
+/// calls the contract accepts (PR #291 review).
+#[test]
+fn a_check_whose_branches_end_their_own_block_is_kept() {
+    cov_mark::check!(run_from_a_block_s_first_branch_written_as_its_guard);
+    // The spec of `store_past_three(n: u32, items: Vec<u32>, name: Symbol)`.
+    let wat = r#"(module
+  (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\10\73\74\6f\72\65\5f\70\61\73\74\5f\74\68\72\65\65\00\00\00\03\00\00\00\00\00\00\00\01\6e\00\00\00\00\00\00\04\00\00\00\00\00\00\00\05\69\74\65\6d\73\00\00\00\00\00\03\ea\00\00\00\04\00\00\00\00\00\00\00\04\6e\61\6d\65\00\00\00\11\00\00\00\00")
+  (import "l" "_" (func $put (param i64 i64 i64) (result i64)))
+  (import "v" "3" (func $len (param i64) (result i64)))
+  (memory 17)
+  (export "memory" (memory 0))
+  (func $store (param i64 i64)
+    local.get 0
+    local.get 1
+    i64.const 1
+    call $put
+    drop)
+  (func $panic (param i32)
+    unreachable)
+  (func (export "store_past_three") (param $n i64) (param $items i64) (param $name i64) (result i64)
+    (local $t i32)
+    block $bad
+      local.get $n
+      i64.const 255
+      i64.and
+      i64.const 4
+      i64.ne
+      local.get $items
+      i64.const 255
+      i64.and
+      i64.const 75
+      i64.ne
+      i32.or
+      br_if $bad
+      local.get $name
+      i32.wrap_i64
+      i32.const 255
+      i32.and
+      local.tee $t
+      i32.const 14
+      i32.ne
+      local.get $t
+      i32.const 74
+      i32.ne
+      i32.and
+      br_if $bad
+      block $ok
+        i64.const 12046
+        local.get $name
+        call $store
+        local.get $n
+        i64.const 17179869184
+        i64.lt_u
+        br_if $ok
+        local.get $items
+        call $len
+        i64.const -4294967296
+        i64.and
+        i64.const 21474836480
+        i64.eq
+        br_if $ok
+        i32.const 1048620
+        call $panic
+        unreachable
+      end
+      i64.const 12302
+      local.get $name
+      call $store
+      i64.const 2
+      return
+    end
+    unreachable))"#;
+    let wasm = wat::parse_str(wat).expect("assemble wat");
+    let rust = decompile(&wasm).expect("decompile");
+    assert_eq!(
+        fn_body_squashed(&rust, "store_past_three"),
+        "{ env.storage().persistent().set(&symbol_short!(\"j\"), &name); \
+         if n >= 4 && items.len() != 5 { panic!(); } \
+         env.storage().persistent().set(&symbol_short!(\"k\"), &name); }",
+        "{rust}"
+    );
+}
+
+/// The same kind of check in an `if` arm: `if n > 3 { store; n <= 6 br_if
+/// 0; items.len() == 5 br_if 0; call panic }`. The branches are to the
+/// arm's own end, and the structured walk's arm for a `br_if 0` passed
+/// the tests over: the arm came out as its store and a `panic!()` on
+/// every call that takes it, a check that refuses calls the contract
+/// accepts. Written as its check, the trap after it is not read again as
+/// a second `panic!()` (PR #291 review).
+#[test]
+fn a_check_whose_branch_ends_an_if_arm_is_kept() {
+    cov_mark::check!(trap_of_a_written_skip_run_not_repeated);
+    // The spec of `store_past_three(n: u32, items: Vec<u32>, name: Symbol)`.
+    let wat = r#"(module
+  (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\10\73\74\6f\72\65\5f\70\61\73\74\5f\74\68\72\65\65\00\00\00\03\00\00\00\00\00\00\00\01\6e\00\00\00\00\00\00\04\00\00\00\00\00\00\00\05\69\74\65\6d\73\00\00\00\00\00\03\ea\00\00\00\04\00\00\00\00\00\00\00\04\6e\61\6d\65\00\00\00\11\00\00\00\00")
+  (import "l" "_" (func $put (param i64 i64 i64) (result i64)))
+  (import "v" "3" (func $len (param i64) (result i64)))
+  (memory 17)
+  (export "memory" (memory 0))
+  (func $store (param i64 i64)
+    local.get 0
+    local.get 1
+    i64.const 1
+    call $put
+    drop)
+  (func $panic (param i32)
+    unreachable)
+  (func (export "store_past_three") (param $n i64) (param $items i64) (param $name i64) (result i64)
+    (local $t i32)
+    block $bad
+      local.get $n
+      i64.const 255
+      i64.and
+      i64.const 4
+      i64.ne
+      local.get $items
+      i64.const 255
+      i64.and
+      i64.const 75
+      i64.ne
+      i32.or
+      br_if $bad
+      local.get $name
+      i32.wrap_i64
+      i32.const 255
+      i32.and
+      local.tee $t
+      i32.const 14
+      i32.ne
+      local.get $t
+      i32.const 74
+      i32.ne
+      i32.and
+      br_if $bad
+      local.get $n
+      i64.const 17179869184
+      i64.ge_u
+      if
+        i64.const 12046
+        local.get $name
+        call $store
+        local.get $n
+        i64.const 30064771072
+        i64.lt_u
+        br_if 0
+        local.get $items
+        call $len
+        i64.const -4294967296
+        i64.and
+        i64.const 21474836480
+        i64.eq
+        br_if 0
+        i32.const 1048620
+        call $panic
+        unreachable
+      end
+      i64.const 12302
+      local.get $name
+      call $store
+      i64.const 2
+      return
+    end
+    unreachable))"#;
+    let wasm = wat::parse_str(wat).expect("assemble wat");
+    let rust = decompile(&wasm).expect("decompile");
+    assert_eq!(
+        fn_body_squashed(&rust, "store_past_three"),
+        "{ if n >= 4 { env.storage().persistent().set(&symbol_short!(\"j\"), &name); \
+         if n >= 7 && items.len() != 5 { panic!(); } } \
+         env.storage().persistent().set(&symbol_short!(\"k\"), &name); }",
+        "{rust}"
+    );
+}
+
+/// A list's length against a whole `U32Val` constant, `vec_len(a) == (5 <<
+/// 32) | 4`, is a test of parameters that reads exactly, and it was
+/// printed with the `Val` as the number: `if a.len() != 21474836484`,
+/// which does not fit `u32`. The constant is the `5` it encodes (PR #291
+/// review).
+#[test]
+fn a_length_against_a_whole_u32_val_is_its_number() {
+    cov_mark::check!(whole_len_val_compare_decoded);
+    // The spec of `store_matched(a: Vec<u32>, b: Vec<u32>, name: Symbol)`.
+    let wat = r#"(module
+  (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\0d\73\74\6f\72\65\5f\6d\61\74\63\68\65\64\00\00\00\00\00\00\03\00\00\00\00\00\00\00\01\61\00\00\00\00\00\03\ea\00\00\00\04\00\00\00\00\00\00\00\01\62\00\00\00\00\00\03\ea\00\00\00\04\00\00\00\00\00\00\00\04\6e\61\6d\65\00\00\00\11\00\00\00\00")
+  (import "l" "_" (func $put (param i64 i64 i64) (result i64)))
+  (import "v" "3" (func $len (param i64) (result i64)))
+  (memory 17)
+  (export "memory" (memory 0))
+  (func $store (param i64 i64)
+    local.get 0
+    local.get 1
+    i64.const 1
+    call $put
+    drop)
+  (func $panic (param i32)
+    unreachable)
+  (func (export "store_matched") (param $a i64) (param $b i64) (param $name i64) (result i64)
+    (local $t i32)
+    block $ok
+      block $bad
+        local.get $a
+        i64.const 255
+        i64.and
+        i64.const 75
+        i64.ne
+        local.get $b
+        i64.const 255
+        i64.and
+        i64.const 75
+        i64.ne
+        i32.or
+        br_if $bad
+        local.get $name
+        i32.wrap_i64
+        i32.const 255
+        i32.and
+        local.tee $t
+        i32.const 14
+        i32.ne
+        local.get $t
+        i32.const 74
+        i32.ne
+        i32.and
+        br_if $bad
+        local.get $a
+        call $len
+        i64.const 21474836484
+        i64.eq
+        br_if $ok
+        i32.const 1048604
+        call $panic
+      end
+      unreachable
+    end
+    i64.const 12302
+    local.get $name
+    call $store
+    i64.const 2))"#;
+    let wasm = wat::parse_str(wat).expect("assemble wat");
+    let rust = decompile(&wasm).expect("decompile");
+    assert_eq!(
+        fn_body_squashed(&rust, "store_matched"),
+        "{ if a.len() != 5 { panic!(); } \
+         env.storage().persistent().set(&symbol_short!(\"k\"), &name); }",
+        "{rust}"
+    );
+}
+
 /// `for i in 0..path.len() - 1 { path.get(i); path.get(i + 1); .. }`: the
 /// bounds checks compare the counter with the length, read through a shift
 /// that is not followed. The loop's body is read once, with the counter at

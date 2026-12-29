@@ -42,6 +42,25 @@ branch (`write_a_skipped_bare_trap_as_its_guard`): `if a.len() !=
 b.len() { panic!(); }` and `if n >= 4 && items.len() != 5 { panic!();
 }`. A run with a test that is not read exactly is left as it was.
 
+The same holds where the branches go to the end of the block or `if` arm
+they stand in (`br_if 0`), which the walk reads by another path. There the
+output was not a missing check but a wrong one: `block { n <= 3 br_if 0;
+items.len() == 5 br_if 0; call panic }` was read as `if n > 3 { .. }`
+around the rest, with the second branch passed over, and printed `if n >=
+4 { panic!(); }`; in an `if` arm the arm ended in a `panic!()` on every
+call that took it. Both are the check now
+(`write_a_block_s_skipped_bare_trap_as_its_guard`, and the walk's own arm
+for `br_if 0`). A run written as its check stands for the trap it goes
+around, which is not read again as a second `panic!()`. No fixture, no
+mainnet contract and none of the 2234 builds has either shape; the three
+cases are hand-written modules in the tests.
+
+A list's length against a whole `u32` `Val`, `vec_len(a) == (5 << 32) |
+4`, was accepted as a test that reads exactly and printed with the `Val`
+as the number: `if a.len() != 21474836484`, which does not fit `u32`. It
+is decoded where the compare is printed (`decode_whole_len_val_compare`)
+and reads `if a.len() != 5`.
+
 **Two lengths before a trap.** At the default `opt-level = "z"` the first
 function's test is a branch from the middle of the block to its trap.
 Such a branch is already written as its check for a test of the
@@ -74,6 +93,10 @@ other, for equality, is one now. It printed as the store alone and reads
 - `if a.len() > b.len() { if !enabled { panic!() } }` in the two-function
   contract: the check is dropped. Its tests are an order compare of two
   lengths and a flag, neither read exactly.
+- A run of `br_if 0` around a trap, from a block's first branch, with a
+  test that is not read exactly: the check prints with its first test
+  alone, so it refuses calls the contract accepts. `block { n <= 3 br_if
+  0; name == "k" br_if 0; call panic }` prints `if n >= 4 { panic!(); }`.
 
 ## [0.0.5] - 2026-12-29
 
