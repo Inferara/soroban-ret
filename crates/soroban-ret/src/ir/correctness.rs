@@ -497,6 +497,7 @@ pub fn annotate_uninferable_gets(
     let stmts = annotate_shadowed_dead_gets(stmts);
     let stmts = annotate_hole_filled_collection_gets(stmts);
     let stmts = annotate_passed_along_gets(stmts);
+    let stmts = annotate_published_list_gets(stmts);
     let stmts = map_exprs_in_stmts(stmts, &annotate_gets_in_place);
     annotate_gets(stmts, body_supplies_tail, &used, &assign_kept)
 }
@@ -591,6 +592,84 @@ fn annotate_gets_in_place(e: SorobanExpr) -> SorobanExpr {
         },
         other => other,
     }
+}
+
+/// A list of untyped reads bound to a name that is an event's data and
+/// nothing else is a list of `Val`s, as it is written in the event itself
+/// ([`annotate_gets_in_place`]). The list stays bound where a write stands
+/// between it and the event; with nothing to fix its items' type the output
+/// did not compile (E0283, PR #292 review).
+fn annotate_published_list_gets(mut stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    fn reads_of(e: &SorobanExpr, out: &mut HashMap<String, usize>) {
+        if let Some(n) = var_name_of(e) {
+            *out.entry(n).or_default() += 1;
+        }
+        for_each_subexpr(e, &mut |c| reads_of(c, out));
+    }
+    let mut reads: HashMap<String, usize> = HashMap::new();
+    let mut published: HashMap<String, usize> = HashMap::new();
+    for_each_stmt(&stmts, &mut |st| {
+        let e = match st {
+            SorobanStmt::Expr(e) | SorobanStmt::Return(Some(e)) => e,
+            SorobanStmt::Let { value, .. } | SorobanStmt::Assign { value, .. } => value,
+            SorobanStmt::If { condition, .. } => condition,
+            SorobanStmt::Match { scrutinee, .. } => scrutinee,
+            SorobanStmt::For { start, end, .. } => {
+                reads_of(start, &mut reads);
+                end
+            }
+            _ => return,
+        };
+        reads_of(e, &mut reads);
+        if let SorobanStmt::Expr(SorobanExpr::PublishEvent { data, .. }) = st {
+            let mut data = data.as_ref();
+            while let SorobanExpr::ValConvert { value, .. } = data {
+                data = value;
+            }
+            if let Some(n) = var_name_of(data) {
+                *published.entry(n).or_default() += 1;
+            }
+        }
+    });
+    published.retain(|n, count| reads.get(n) == Some(count));
+    if published.is_empty() {
+        return stmts;
+    }
+    fn walk(stmts: &mut [SorobanStmt], published: &HashMap<String, usize>) {
+        for st in stmts {
+            match st {
+                SorobanStmt::Let { name, value, .. } if published.contains_key(name) => {
+                    if let SorobanExpr::VecConstruct(items) = value
+                        && items.iter().all(is_bare_unwrapped_get)
+                    {
+                        cov_mark::hit!(published_list_reads_annotated);
+                        for item in items.iter_mut() {
+                            *item = annotate_with(item.clone(), "Val");
+                        }
+                    }
+                }
+                SorobanStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    walk(then_body, published);
+                    walk(else_body, published);
+                }
+                SorobanStmt::Match { arms, .. } => {
+                    for a in arms {
+                        walk(&mut a.body, published);
+                    }
+                }
+                SorobanStmt::Loop { body }
+                | SorobanStmt::Block(body)
+                | SorobanStmt::For { body, .. } => walk(body, published),
+                _ => {}
+            }
+        }
+    }
+    walk(&mut stmts, &published);
+    stmts
 }
 
 /// A stored value only passed along: an argument of a contract call, event
@@ -10589,6 +10668,65 @@ fn materialize_nested(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A list of untyped reads that stays bound and is an event's data is
+    /// a list of `Val`s, as it is written in the event itself (PR #292
+    /// review: with nothing to fix its items' type the output did not
+    /// compile). Read anywhere else, its type is that reader's to fix.
+    #[test]
+    fn reads_of_a_bound_list_that_is_published_are_vals() {
+        let read = |key: &str| SorobanExpr::StorageGet {
+            storage_type: StorageType::Instance,
+            key: Box::new(SorobanExpr::SymbolLiteral(key.into())),
+            unwrap: true,
+            on_missing: None,
+        };
+        let list = || SorobanStmt::Let {
+            name: "var_3".into(),
+            mutable: false,
+            value: SorobanExpr::VecConstruct(vec![read("A"), read("B")]),
+        };
+        let store = SorobanStmt::Expr(SorobanExpr::StorageSet {
+            storage_type: StorageType::Instance,
+            key: Box::new(SorobanExpr::SymbolLiteral("N".into())),
+            value: Box::new(SorobanExpr::Param("n".into())),
+        });
+        let publish = SorobanStmt::Expr(SorobanExpr::PublishEvent {
+            event_name: None,
+            topics: vec![SorobanExpr::SymbolLiteral("sync".into())],
+            data: Box::new(SorobanExpr::Local(3)),
+        });
+        let typed = |stmts: &[SorobanStmt]| {
+            match &stmts[0] {
+            SorobanStmt::Let {
+                value: SorobanExpr::VecConstruct(items),
+                ..
+            } => items
+                .iter()
+                .filter(|i| {
+                    matches!(i, SorobanExpr::CastAs { target_type, .. } if target_type == "Val")
+                })
+                .count(),
+            other => panic!("{other:?}"),
+        }
+        };
+        {
+            cov_mark::check!(published_list_reads_annotated);
+            let out = annotate_published_list_gets(vec![list(), store.clone(), publish.clone()]);
+            assert_eq!(typed(&out), 2, "{out:?}");
+        }
+        // Read by something else too: left as it is.
+        let also_read = SorobanStmt::Expr(SorobanExpr::MethodCall {
+            object: Box::new(SorobanExpr::Local(3)),
+            method: "len".into(),
+            args: vec![],
+        });
+        let out = annotate_published_list_gets(vec![list(), also_read, publish.clone()]);
+        assert_eq!(typed(&out), 0, "{out:?}");
+        // Not published: left as it is.
+        let out = annotate_published_list_gets(vec![list(), store]);
+        assert_eq!(typed(&out), 0, "{out:?}");
+    }
 
     /// A comparison of two integers of proven, different types is a hole
     /// (issue #66): a `u128` read against a `u32` parameter. Same-type

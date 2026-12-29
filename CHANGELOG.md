@@ -90,6 +90,20 @@ Two things the recovered lists showed, fixed here:
   next statement, or stands behind bindings of constants. In the eight
   functions of aqua-rewards that read both tokens, the reads, balance
   calls and stores are in the order they have on `main`.
+  The reader is not looked for past a binding that takes the name of a
+  variable the list reads.
+- **A list that stays bound and is published.** Where a write stands
+  between such a list and the event that publishes it, the list is now
+  a `let`. Two later steps did not expect one: an event's data naming a
+  variable was taken for an unbound local and replaced with a parameter
+  (`resolve_event_data_params`), and the list's untyped reads had
+  nothing to fix their type. A name the body binds is left alone, and
+  the reads of a bound list that is an event's data and nothing else
+  are `Val`s, as they are written in the event itself
+  (`annotate_published_list_gets`). A contract that reads two addresses,
+  stores a number and publishes the two, built at `opt-level = 3` with
+  soroban-sdk 30.1.0, prints the reads in front of the store and
+  publishes the list.
 
 ### Fixed — a check that branches around a shared panic, or tests two lists' lengths before a trap, was dropped (issue #66)
 

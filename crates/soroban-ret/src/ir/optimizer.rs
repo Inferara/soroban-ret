@@ -6877,7 +6877,13 @@ fn remove_redundant_lets(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
             // A list's reader may stand behind bindings of constants (an
             // event's topic, bound before the event is published): nothing
             // runs in them, so the list is still made where it was.
-            let reader = if list_effect && !side_effect {
+            //
+            // Not where one of them takes the name of a variable the list
+            // reads: the item would read the constant (PR #292 review).
+            let reader = if list_effect
+                && !side_effect
+                && !reads_var_assigned_before_use(value, idx, &stmts[i + 1..])
+            {
                 i + 1
                     + stmts[i + 1..]
                         .iter()
@@ -15555,6 +15561,44 @@ mod typed_call_dedup_tests {
         assert!(!out.contains("Let"), "{out}");
         assert!(at(&out, "PublishEvent") < at(&out, "TokenB"), "{out}");
         assert!(at(&out, "TokenB") < at(&out, "StorageSet"), "{out}");
+
+        // Not past a constant that takes the name of a variable the list
+        // reads: the item would read the constant (PR #292 review).
+        let reads_a_local = SorobanStmt::Let {
+            name: "var_5".into(),
+            mutable: false,
+            value: SorobanExpr::VecConstruct(vec![
+                SorobanExpr::Local(1),
+                SorobanExpr::StorageGet {
+                    storage_type: StorageType::Instance,
+                    key: b(SorobanExpr::SymbolLiteral("TokenB".into())),
+                    unwrap: true,
+                    on_missing: None,
+                },
+            ]),
+        };
+        let renamed_topic = SorobanStmt::Let {
+            name: "var_1".into(),
+            mutable: false,
+            value: SorobanExpr::SymbolLiteral("reserves_synced".into()),
+        };
+        let out = format!(
+            "{:?}",
+            optimize_stmts(vec![
+                reads_a_local,
+                renamed_topic,
+                publish(SorobanExpr::Local(1)),
+                store.clone()
+            ])
+        );
+        assert!(
+            !out.contains("VecConstruct([SymbolLiteral(\"reserves_synced\")"),
+            "the list's first item is not the topic: {out}"
+        );
+        // The item still names the variable, and no binding of the
+        // constant under that name is left in front of it.
+        assert!(out.contains("VecConstruct([Local(1), "), "{out}");
+        assert!(!out.contains("Let { name: \"var_1\""), "{out}");
     }
 
     /// What an unread value leaves behind: its calls, in order, when they
