@@ -3521,7 +3521,7 @@ mod tests {
             .lines()
             .find(|l| l.contains("MOVING AROUND"))
             .unwrap();
-        assert!(row.contains("IN THE CHAT"), "{row}");
+        assert!(row.contains("go through your earlier questions"), "{row}");
         // On a narrow screen it is one column, wrapped, and scrolls to its end.
         press(&mut app, &mut wide, "\x1b");
         let mut narrow = Terminal::new(TestBackend::new(60, 20)).unwrap();
