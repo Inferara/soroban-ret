@@ -9032,15 +9032,38 @@ impl<'a> LiftContext<'a> {
                     let mut expr = expr;
                     number_call_site(&mut expr);
 
-                    // Push result(s) onto stack
-                    for _ in 0..num_results {
-                        self.stack
-                            .push(StackVal::HostCallResult(Shared::new(expr.clone())));
+                    // A deployment is made once, whatever reads the address
+                    // it returns. Left as its expression, each reader of a
+                    // copy printed the deployment again (issue #68: Blend's
+                    // pool factory stores the new pool's address, extends
+                    // its entry and publishes it, and printed three
+                    // deployments). It is bound here, under a name of its
+                    // own, and its readers read the binding.
+                    let bound_here = num_results == 1 && is_a_deployment(&expr);
+                    if bound_here {
+                        cov_mark::hit!(deployment_bound_where_it_is_made);
+                        let id = {
+                            let mut ctr = self.next_frame_id.borrow_mut();
+                            *ctr += 1;
+                            PROTO_BINDING_BASE + *ctr
+                        };
+                        self.stmts.push(SorobanStmt::Let {
+                            name: format!("var_{id}"),
+                            mutable: false,
+                            value: expr.clone(),
+                        });
+                        self.stack.push(StackVal::LetBinding(id));
+                    } else {
+                        // Push result(s) onto stack
+                        for _ in 0..num_results {
+                            self.stack
+                                .push(StackVal::HostCallResult(Shared::new(expr.clone())));
+                        }
                     }
 
                     // Struct constructs are value expressions, not side-effecting statements.
                     // They are consumed via the stack when used as arguments or return values.
-                    if is_struct_construct {
+                    if is_struct_construct || bound_here {
                         self.found_host_calls = true;
                     } else {
                         // Only emit meaningful expressions
@@ -20582,6 +20605,13 @@ thread_local! {
     /// ([`crate::ir::CallSite`]): one for each call instruction it reads, in
     /// every inlined helper too, so no two calls of a function share one.
     static LAST_CALL_SITE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// A contract deployed by the deployer: `deploy` or `deploy_v2` on
+/// `env.deployer().with_address(..)`.
+fn is_a_deployment(expr: &SorobanExpr) -> bool {
+    matches!(expr, SorobanExpr::MethodCall { method, .. }
+        if matches!(method.as_str(), "deploy" | "deploy_v2"))
 }
 
 /// Number `expr` if it is a contract call: this call instruction, and no

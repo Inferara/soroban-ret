@@ -7,6 +7,125 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — code after an array fill that ends in a trap was dropped, and a deployment was printed once per reader (issue #68)
+
+Blend's pool factory `deploy` deploys a pool, records its address and
+publishes it. The decompiled function made no deployment, wrote nothing
+and published nothing, with no marker where that code had been. It now
+reads
+
+```rust
+let hash = env.crypto().keccak256(todo!("unknown value"));
+let self_addr = env.current_contract_address();
+let deployed = env.deployer().with_address(self_addr, hash).deploy_v2(
+    {
+        let typed_hole: BytesN<32> = todo!("unknown value");
+        typed_hole
+    },
+    vec![
+        &env,
+        IntoVal::<_, Val>::into_val(&(admin), &env),
+        IntoVal::<_, Val>::into_val(&(name), &env),
+        IntoVal::<_, Val>::into_val(&(oracle), &env),
+        IntoVal::<_, Val>::into_val(&(backstop_take_rate), &env),
+        IntoVal::<_, Val>::into_val(&(max_positions), &env),
+        todo!("unknown value"),
+        todo!("unknown value"),
+        todo!("unknown value"),
+    ],
+);
+env.storage().persistent().set::<_, soroban_sdk::Val>(
+    &PoolFactoryDataKey::Contracts(deployed),
+    todo!("unknown value"),
+);
+```
+
+followed by the entry's lifetime extension and the event.
+
+rustc compiles `[CONST; N]` to a loop whose exit arm holds the rest of
+the function, and `unroll_fill_loops` rewrites that loop as its stores
+followed by the rest. One form of the loop ends in a trap after its
+`if`, reached where the rest falls off its arm. The pass did not know
+that form: the loop stayed, the walk does not follow a loop it cannot
+count, and everything in the exit arm went with it. The loop is now
+unrolled, and the trap stays after the rest.
+
+A second fault showed in the recovered code. A deployment's result was
+kept as the call's expression, so each place that read the new address
+printed the call again: two deployments in aqua-rewards' `initialize`
+and `initialize_all` before this change, and three in the pool
+factory's recovered code.
+A deployment is now bound where it is made (`let deployed = ..`), and
+its readers read the binding.
+
+The recovered code had values the output could not type, which are now
+written as what they are:
+
+- constructor arguments are each the `Val` the host reads, whatever
+  their types;
+- an event's topics that start as `vec![&env, name]` and have other
+  values pushed are a list of `Val`s (aqua-rewards' `deposit` and
+  `withdraw` push the pool's two token addresses);
+- an assignment of a variable, a constant or a field to a name nothing
+  reads afterwards is dropped (a wasm local reused for a string and an
+  address joined the two in one untyped assignment);
+- a list of nothing but holes that a function returns is one hole; a
+  list that only has holes written or pushed into it, and is stored or
+  published, is a list of `Val`s; a read passed to a contract call is a
+  `Val`;
+- an authorization entry whose invocation is lost is a hole.
+
+Two values in aqua-rewards' recovered code were wrong, not merely
+untyped, and are holes now: `gauge_schedule_reward` published a
+contract call's `Address` result as its event's topics, and
+`gauges_get_reward_info`, which returns a map of maps, stored a map
+into itself. The topics vector and the outer map the contract built
+are lost.
+
+Measured on the 24 mainnet contracts (14 change; of the 97 fixtures the
+two large real contracts `aquarius` and `blend` change, and no output of
+the 2234 test builds does):
+
+- **blend-pool-factory** `deploy`: the deployment, the record of the
+  pool's address, its lifetime extension and the event, as above.
+- **reflector** (both builds) `extend_asset_ttl`: the `burn` call on the
+  fee token and the write of the `expiration` list.
+- **soroswap router** and **phoenix**: a `swap` call on the pair or
+  pool. **aqua-amm** `estimate_swap` makes its call to the pool, and
+  `distribute_outstanding_reward` its `transfer_from`.
+- **ybx-claim**: a `loop` around its `dist_claim` event, which the
+  contract does not have, is gone.
+- Over the corpus: contract calls 270 → 311, events 143 → 157, storage
+  writes 841 → 890. `todo!("unknown value")` 6426 → 6936: the recovered
+  code has unknown values in it, where before there was no code and no
+  marker. All 24 contracts compile, as before.
+- Restoration over the corpus: 87.1% → 87.3%.
+- Equivalence gate: 0 divergences, as before. Matched cases that
+  publish an event: 344 → 368, in 16 → 17 functions; that write to the
+  ledger: 4081 → 4105, in 85 → 86 functions; that record an
+  authorization: 521 → 545, in 41 → 42 functions.
+- Cases that reach a hole: 22478 → 22730, in 230 functions as before,
+  and the ceiling is raised to that. aqua-amm has fewer (87.2% → 88.4%
+  of its cases match): `pool_gauge_switch_token` publishes its event
+  with no loop on a hole around it, and `swap_chained` no longer
+  declares a hole at its start. aqua-rewards has more (88.9% → 84.6%):
+  its recovered code has unknown values, and a case that runs into one
+  is counted here where it matched before.
+
+**Still wrong.** The pool factory's `deploy` still ends in
+`panic_with_error!(&env, PoolFactoryError::InvalidPoolInitArgs)` on its
+success path, as it did before: the function's return is not read yet.
+The value it stores under the pool's address is a hole.
+
+aqua-rewards' `gauge_schedule_reward` now declares the start time its
+recovered call and event read as `let mut var_8 = todo!(..)` at the top
+of the function, set under `if start_at.is_some()`. Every case of that
+function stops there, before its `require_auth`.
+
+aqua-amm's `swap_chained` sent its final `transfer` to `token_in`, the
+first hop's token; with the swap call in the loop recovered, the token
+is a hole.
+
 ### Fixed — a helper's code after an array fill was dropped where the helper is inlined (issue #68)
 
 aqua-rewards has a helper that reads the pool's fee and reserves and

@@ -1908,6 +1908,7 @@ fn aquarius_estimate_swap_recovers_first_index_of_unwrap() {
         }
     }
     let body = &after[..end];
+    let body = &squashed(body).replace(' ', "");
     assert!(
         body.contains("first_index_of(token_in.clone()).unwrap()")
             && body.contains("first_index_of(token_out.clone()).unwrap()"),
@@ -2313,7 +2314,9 @@ fn fixed_point_helper_calls_are_holes_not_loops() {
         decompile(pool).expect("blend-fixed-pool should decompile")
     };
     let loops = src.matches("while !todo!(").count();
-    assert!(loops <= 9, "{loops} loops over a hole");
+    // One of them stands in code after an array fill, dropped before
+    // issue #68.
+    assert!(loops <= 10, "{loops} loops over a hole");
     assert_in_fn(
         &src,
         "pub fn gulp",
@@ -3650,7 +3653,9 @@ fn each_value_of_a_reused_slot_gets_its_own_name() {
         init.contains("letcore_data=env.storage().instance().get::<_,CoreData>(&CoreDataKeys::CoreData).unwrap();"),
         "{init}"
     );
-    assert!(init.contains("vp=core_data.adm;"), "{init}");
+    // Nothing reads the slot after the admin field is put in it: that
+    // assignment is gone (issue #68).
+    assert!(!init.contains("vp=core_data.adm;"), "{init}");
     // The slot's own init was the KEY of that read — the lost default arm — and
     // is a hole, not a `CoreDataKeys` value (stage 4m6 through a bound read).
     assert!(!init.contains("letmutvp=CoreDataKeys::CoreData;"), "{init}");
@@ -7401,9 +7406,11 @@ fn arb_bot_init_refuses_a_second_call() {
         ),
         "init refuses a second call:\n{src}"
     );
+    // The length the lift wrote a `Val` field into is read by nothing
+    // afterwards: the assignment is gone (issue #68), not a hole.
     assert!(
-        flat.contains(".0 .2;") && flat.contains("len = todo!(\"unknown value\");"),
-        "yeet reads tuple fields, and holes the conflated length:\n{src}"
+        flat.contains(".0 .2;") && !flat.contains("len = todo!"),
+        "yeet reads tuple fields, and assigns no conflated length:\n{src}"
     );
 }
 
@@ -7839,6 +7846,81 @@ fn aqua_rewards_tells_the_plane_after_a_fill_loop_in_a_helper() {
                 "env.current_contract_address().into_val(&env),",
                 "symbol_short!(\"standard\").into_val(&env),",
             ],
+        );
+    }
+}
+
+/// Issue #68: a fill loop whose body ends in a trap after its `if` was not
+/// unrolled, and everything in the loop's exit arm was dropped without a
+/// marker. Blend's pool factory lost the deployment of the pool, the
+/// record of its address and the event; the deployment is made once, and
+/// its address read where it is stored and published.
+#[test]
+fn blend_pool_factory_deploys_its_pool_once_and_records_it() {
+    cov_mark::check!(deployment_bound_where_it_is_made);
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/blend-pool-factory-CDSYOAVX.wasm");
+    let source = decompile(wasm).expect("decompilation failed");
+    assert_eq!(source.matches(".deploy_v2(").count(), 1, "{source}");
+    assert_in_fn(
+        &source,
+        "pub fn deploy(",
+        &[
+            ".deploy_v2(",
+            "IntoVal::<_, Val>::into_val(&(admin), &env),",
+            "IntoVal::<_, Val>::into_val(&(name), &env),",
+            "env.storage().persistent().set::<_, soroban_sdk::Val>(",
+            "env.storage().persistent().extend_ttl(",
+            "env.events().publish(",
+        ],
+    );
+}
+
+/// Issue #68: the same dropped code in other contracts. Reflector burns
+/// the sponsor's fee and writes the asset's new expiration; the Soroswap
+/// router and Phoenix call `swap` on the pair or pool.
+#[test]
+fn code_after_a_fill_with_a_trap_is_kept() {
+    let reflector = include_bytes!("../../../benchmark-data/mainnet/reflector-CAFJZQWS.wasm");
+    let source = decompile(reflector).expect("decompilation failed");
+    assert_in_fn(
+        &source,
+        "pub fn extend_asset_ttl",
+        &[
+            "&symbol_short!(\"burn\"),",
+            "vec![&env, sponsor.into_val(&env), amount.into_val(&env)],",
+            ".get::<_, Vec<soroban_sdk::Val>>(&String::from_str(&env, \"expiration\"))",
+            ".set(&String::from_str(&env, \"expiration\"),",
+        ],
+    );
+    let phoenix = include_bytes!("../../../benchmark-data/mainnet/phoenix-amm-CCLZRD4E.wasm");
+    let source = decompile(phoenix).expect("decompilation failed");
+    assert!(
+        source
+            .contains("&query_for_pool_by_token_pair,\n                &symbol_short!(\"swap\"),"),
+        "{source}"
+    );
+    let router = include_bytes!("../../../benchmark-data/mainnet/soroswap-CAG5LRYQ.wasm");
+    let source = decompile(router).expect("decompilation failed");
+    assert_eq!(
+        source.matches("&symbol_short!(\"swap\"),").count(),
+        2,
+        "{source}"
+    );
+}
+
+/// Issue #68: aqua's pool deployed its share token twice in the output,
+/// once as a statement and once where the address is stored. It is made
+/// once.
+#[test]
+fn aqua_rewards_deploys_its_share_token_once() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm");
+    let source = decompile(wasm).expect("decompilation failed");
+    for f in ["initialize", "initialize_all"] {
+        let body = fn_body_squashed(&source, f);
+        assert_eq!(body.matches(".deploy_v2(").count(), 1, "{f}: {body}");
+        assert!(
+            body.contains("Symbol::new(&env, \"TokenShare\")], &deployed);"),
+            "{f}: {body}"
         );
     }
 }
@@ -8869,8 +8951,11 @@ fn a_constructor_deploy_is_deploy_v2() {
     // The fourth sat in a fill loop's exit arm, which the lift dropped
     // (issue #239).
     assert_eq!(src.matches(".deploy_v2(").count(), 4, "{src}");
+    // The deployment is bound where it is made (issue #68), and its salt
+    // is the digest the contract computes, read there.
     assert!(
-        src.contains(".with_address(env.current_contract_address(), "),
+        squashed(&src)
+            .contains(".with_address( env.current_contract_address(), env.crypto().sha256(&{"),
         "{src}"
     );
 }
@@ -9251,7 +9336,10 @@ fn a_reused_slot_is_a_new_binding_per_value() {
         body.contains("env.storage().persistent().get::<_, Val>(&vp).unwrap()"),
         "{body}"
     );
-    assert!(body.contains("let mut vp = env.crypto().sha256("), "{body}");
+    // The deployed pair has a name of its own (issue #68), so the digest's
+    // is assigned nothing more.
+    assert!(body.contains("let vp = env.crypto().sha256("), "{body}");
+    assert!(body.contains("let deployed = env"), "{body}");
     assert!(!body.contains("let vp = if vp."), "{body}");
     // The SDK's tag check on the value read is a hole, not `Tag::Error`,
     // which is not public SDK surface.
@@ -10128,7 +10216,7 @@ fn test_storage_key_with_an_integer_part_is_named() {
     // left `TotalPairs` there, which the output took for the extended key.
     let flat = squashed(&source);
     assert!(
-        flat.contains(".set(&DataKey::PairAddressesNIndexed(total_pairs), &vp);"),
+        flat.contains(".set(&DataKey::PairAddressesNIndexed(total_pairs), &deployed);"),
         "{flat}"
     );
     assert!(
