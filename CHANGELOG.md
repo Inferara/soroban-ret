@@ -33,14 +33,15 @@ binding's uses up to the next `let` of its name, and the read in that
 unread, and the read was written as a hole (issue #80: left in place it
 named whatever else took the local's name).
 
-The read is counted now. Where it is the binding's only use and the
-value is the same there as where it was bound (nothing it reads is
-assigned or stored in between, and it makes no call), the value goes
-into the read. Otherwise the binding stays where it is, shadowed by the
-`let` that reads it. It is still a hole where the first value is a hole
-or a call on one, under a mutable `let` (whose later assignments the
-naming passes give to the first of the two), and where a nested scope
-binds or assigns the name between the two.
+The read is counted now. Where it is the binding's only use, the `let`
+always makes it (it is not in one arm of a select), and the value is the
+same there as where it was bound (nothing it reads is assigned or stored
+in between, and it makes no call), the value goes into the read. It is
+still a hole everywhere else: where the first value is a hole or a call
+on one, where the value cannot move, and where a nested scope binds or
+assigns the name between the two. The first binding is never kept for
+the second to read: the passes that follow do not allow for two live
+bindings of one name.
 
 fxdao-oracle's `price` counts the request it serves: it stores the
 caller's quota with `current: <the stored quota's current> + 1`, a hole
@@ -52,8 +53,8 @@ a binding (phoenix's `simulate_swap` ends in the `symbol` call it
 binds), and a collection's mutator on a variable, which gives `()` in
 the SDK (`v.push_back(x)`).
 
-Six mainnet contracts change, none for the worse; no other build of the
-2331 swept does.
+Four mainnet contracts change (aqua-rewards, fxdao-oracle, phoenix-amm,
+lightecho), none for the worse; no other build of the 2331 swept does.
 
 ### Fixed — a loop that leaves for the code at the function's end read as running on into a failure (issue #68)
 

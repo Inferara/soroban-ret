@@ -6816,54 +6816,51 @@ fn remove_redundant_lets(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
             // It is not among the uses counted above, so this binding was
             // dropped as unread and the read left a hole
             // (`let m = Map::new(); let m = m.set(k, v)`, a map built one
-            // entry at a time: aqua's `get_privileged_addrs`), or it went
-            // into its one use before and the read named a binding that was
-            // gone.
+            // entry at a time: aqua's `get_privileged_addrs`).
+            //
+            // Read there and nowhere else, and the same value there as here:
+            // it goes into the read, as it would into a use before. The read
+            // is one the redefinition always makes (not in an arm of a
+            // `Select`, where a read that fails on a missing key would no
+            // longer fail on the other arm: PR #297 review).
+            //
+            // Anything else is left to the code below, and the read is a
+            // hole as before. The binding is not kept for the redefinition
+            // to read: two live bindings of one name are more than the
+            // passes after this one allow for (PR #297 review: the
+            // self-reference pass took the statement before the second for
+            // its lost value, and the merging of equal values below took
+            // the second's value, which reads the first, for a later
+            // binding's).
             //
             // A hole stays one, whatever is done, and so does a call on one
-            // (`<hole>.push_back(x)`). A value that reads only
-            // parameters goes into the read below
-            // ([`replace_redefining_let_read`]).
-            let read_by_redefinition = stmts.get(i + 1 + redef_limit).map_or(0, |redef| {
-                count_local_uses(std::slice::from_ref(redef), idx).0
-            });
-            //
+            // (`<hole>.push_back(x)`). A value that reads only parameters
+            // goes into the read below ([`replace_redefining_let_read`]).
             // Not where a nested scope takes the name between two `let`s of
             // it (an arm that binds or assigns it): the read may be of that
             // value.
-            if read_by_redefinition > 0
+            let redefinition = stmts.get(i + 1 + redef_limit);
+            let read_by_redefinition = redefinition.map_or(0, |redef| {
+                count_local_uses(std::slice::from_ref(redef), idx).0
+            });
+            if uses == 0
+                && read_by_redefinition == 1
+                && redefinition.is_some_and(|redef| count_unconditional_uses(redef, idx) == 1)
+                && !*mutable
+                && !side_effect
+                && !list_effect
                 && !is_rooted_in_a_hole(value)
-                && !(!*mutable && reads_only_params(value))
+                && !reads_only_params(value)
                 && !taken_nested.contains(name.as_str())
+                && !reads_var_assigned_before_use(value, idx, &stmts[i + 1..])
+                && !storage_changes_before_use(value, idx, &stmts[i + 1..])
             {
-                // Read there and nowhere else, and the same value there as
-                // here: it goes into the read, as it would into a use before.
-                if uses == 0
-                    && read_by_redefinition == 1
-                    && !*mutable
-                    && !side_effect
-                    && !list_effect
-                    && !reads_var_assigned_before_use(value, idx, &stmts[i + 1..])
-                    && !storage_changes_before_use(value, idx, &stmts[i + 1..])
-                {
-                    cov_mark::hit!(binding_read_by_its_redefinition_inlined);
-                    let SorobanStmt::Let { value, .. } = stmts.remove(i) else {
-                        unreachable!()
-                    };
-                    replace_redefining_let_read(&mut stmts, i + redef_limit, idx, Some(value));
-                    continue;
-                }
-                // Else it stays as it is, shadowed by the one that reads it.
-                // Not under a mutable one, whose later assignments the
-                // naming passes give to the first of the two.
-                if matches!(
-                    stmts.get(i + 1 + redef_limit),
-                    Some(SorobanStmt::Let { mutable: false, .. })
-                ) {
-                    cov_mark::hit!(binding_read_by_its_redefinition_kept);
-                    i += 1;
-                    continue;
-                }
+                cov_mark::hit!(binding_read_by_its_redefinition_inlined);
+                let SorobanStmt::Let { value, .. } = stmts.remove(i) else {
+                    unreachable!()
+                };
+                replace_redefining_let_read(&mut stmts, i + redef_limit, idx, Some(value));
+                continue;
             }
 
             // Dead store: never used and no side effects → drop it.
@@ -11001,20 +10998,163 @@ mod tests {
     }
 
     /// The value cannot move to the read (storage is written in between):
-    /// the binding stays, and the `let` that shadows it reads it.
+    /// the read is a hole, as before. The binding is not kept for the `let`
+    /// that shadows it to read (PR #297 review).
     #[test]
-    fn a_let_read_by_the_let_that_shadows_it_stays_where_its_value_cannot_move() {
-        cov_mark::check!(binding_read_by_its_redefinition_kept);
+    fn a_let_read_by_the_let_that_shadows_it_is_a_hole_where_its_value_cannot_move() {
         let body = redefined_let_body(stored_count(), a_write_between(), false);
         let out = format!("{:?}", optimize_stmts(body));
-        // The read of storage is before the write, as it was.
-        let (get, set) = (
-            out.find("Add(StorageGet").expect(&out),
-            out.find("value: I64Literal(0)").expect(&out),
+        assert!(out.contains("(\"current\", UnknownVal)"), "{out}");
+        assert!(!out.contains("Local(2)"), "{out}");
+        assert!(!out.contains("Add(StorageGet"), "{out}");
+    }
+
+    /// A read in one arm of a `Select` is not one the `let` always makes: a
+    /// storage read that fails on a missing key would no longer fail on the
+    /// other arm. A hole, as before (PR #297 review).
+    #[test]
+    fn a_let_read_in_an_arm_of_the_let_that_shadows_it_is_a_hole() {
+        let body = vec![
+            SorobanStmt::Let {
+                name: "var_2".into(),
+                mutable: false,
+                value: stored_count(),
+            },
+            SorobanStmt::Let {
+                name: "var_2".into(),
+                mutable: false,
+                value: SorobanExpr::Select {
+                    cond: Box::new(SorobanExpr::Param("flag".into())),
+                    then_val: Box::new(SorobanExpr::Local(2)),
+                    else_val: Box::new(SorobanExpr::I64Literal(0)),
+                },
+            },
+            SorobanStmt::Expr(SorobanExpr::StorageSet {
+                storage_type: StorageType::Temporary,
+                key: Box::new(SorobanExpr::Param("a".into())),
+                value: Box::new(SorobanExpr::Local(2)),
+            }),
+            SorobanStmt::Expr(SorobanExpr::StorageSet {
+                storage_type: StorageType::Temporary,
+                key: Box::new(SorobanExpr::Param("b".into())),
+                value: Box::new(SorobanExpr::Local(2)),
+            }),
+        ];
+        let out = format!("{:?}", optimize_stmts(body));
+        assert!(!out.contains("then_val: Add(StorageGet"), "{out}");
+        assert!(out.contains("then_val: UnknownVal"), "{out}");
+    }
+
+    /// `let v = a; let v = v + 1; let w = v + 1;`: `w` is one more than the
+    /// second `v`, not the same value (PR #297 review: with the first
+    /// binding kept, the two `v + 1` compared equal and `w` was merged).
+    #[test]
+    fn an_increment_after_a_let_that_shadows_is_not_merged_into_it() {
+        let plus_one = || {
+            SorobanExpr::Add(
+                Box::new(SorobanExpr::Local(2)),
+                Box::new(SorobanExpr::I64Literal(1)),
+            )
+        };
+        let set = |key: &str, local: u32| {
+            SorobanStmt::Expr(SorobanExpr::StorageSet {
+                storage_type: StorageType::Temporary,
+                key: Box::new(SorobanExpr::Param(key.into())),
+                value: Box::new(SorobanExpr::Local(local)),
+            })
+        };
+        let body = vec![
+            SorobanStmt::Let {
+                name: "var_2".into(),
+                mutable: false,
+                value: stored_count(),
+            },
+            SorobanStmt::Let {
+                name: "var_2".into(),
+                mutable: false,
+                value: plus_one(),
+            },
+            SorobanStmt::Let {
+                name: "var_5".into(),
+                mutable: false,
+                value: plus_one(),
+            },
+            set("a", 2),
+            set("b", 5),
+            set("c", 5),
+        ];
+        let out = format!("{:?}", optimize_stmts(body));
+        assert!(
+            out.contains("name: \"var_5\", mutable: false, value: Add(Local(2), I64Literal(1))"),
+            "{out}"
         );
-        assert!(get < set, "{out}");
-        assert!(!out.contains("UnknownVal"), "{out}");
-        assert_eq!(out.matches("StorageGet").count(), 1, "{out}");
+    }
+
+    /// Three in a row, the last mutable and assigned later: each value goes
+    /// into the next one's read, and none reads the name it binds
+    /// (PR #297 review).
+    #[test]
+    fn a_chain_of_lets_that_shadow_ends_in_one_that_does_not_read_itself() {
+        let get = || SorobanExpr::MethodCall {
+            object: Box::new(SorobanExpr::Param("m".into())),
+            method: "get".into(),
+            args: vec![SorobanExpr::U32Literal(1)],
+        };
+        let plus_one = || {
+            SorobanExpr::Add(
+                Box::new(SorobanExpr::Local(2)),
+                Box::new(SorobanExpr::I64Literal(1)),
+            )
+        };
+        let set = |key: &str| {
+            SorobanStmt::Expr(SorobanExpr::StorageSet {
+                storage_type: StorageType::Temporary,
+                key: Box::new(SorobanExpr::Param(key.into())),
+                value: Box::new(SorobanExpr::Local(2)),
+            })
+        };
+        let body = vec![
+            SorobanStmt::Let {
+                name: "var_2".into(),
+                mutable: false,
+                value: get(),
+            },
+            SorobanStmt::Let {
+                name: "var_2".into(),
+                mutable: false,
+                value: plus_one(),
+            },
+            SorobanStmt::Let {
+                name: "var_2".into(),
+                mutable: true,
+                value: plus_one(),
+            },
+            SorobanStmt::If {
+                condition: SorobanExpr::Param("flag".into()),
+                then_body: vec![SorobanStmt::Assign {
+                    target: "var_2".into(),
+                    value: SorobanExpr::Param("other".into()),
+                }],
+                else_body: vec![],
+            },
+            set("a"),
+            set("b"),
+        ];
+        let out = optimize_stmts(body);
+        let lets: Vec<_> = out
+            .iter()
+            .filter_map(|s| match s {
+                SorobanStmt::Let { name, value, .. } => Some((name.clone(), format!("{value:?}"))),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lets.len(), 1, "{out:?}");
+        let (name, value) = &lets[0];
+        assert!(!value.contains("Local(2)"), "{out:?}");
+        assert!(
+            !value.contains(&format!("NamedLocal(\"{name}\")")),
+            "{out:?}"
+        );
     }
 
     /// Under a mutable `let` the binding is not kept: the naming passes give
@@ -11859,6 +11999,25 @@ mod tests {
         let out = bind_unbound_locals(stmts);
         assert!(
             matches!(&out[0], SorobanStmt::Let { name, .. } if name == "var_4"),
+            "{out:?}"
+        );
+    }
+
+    /// A collection's mutator gives the changed collection in the host's
+    /// call: a lost local after it may be that value (PR #297 review).
+    #[test]
+    fn an_unbound_local_binds_a_collection_mutator_before_it() {
+        let stmts = vec![
+            SorobanStmt::Expr(SorobanExpr::MethodCall {
+                object: Box::new(SorobanExpr::NamedLocal("v".into())),
+                method: "push_back".into(),
+                args: vec![SorobanExpr::Param("x".into())],
+            }),
+            SorobanStmt::Return(Some(SorobanExpr::Local(7))),
+        ];
+        let out = bind_unbound_locals(stmts);
+        assert!(
+            matches!(&out[0], SorobanStmt::Let { name, .. } if name == "var_7"),
             "{out:?}"
         );
     }

@@ -435,7 +435,7 @@ pub(crate) fn tail_is_unit(stmt: &SorobanStmt) -> bool {
         }
         SorobanStmt::Loop { .. } | SorobanStmt::For { .. } => true,
         SorobanStmt::Block(body) => stmts_tail_is_unit(body),
-        SorobanStmt::Expr(e) => expr_is_unit_typed(e),
+        SorobanStmt::Expr(e) => expr_is_unit_typed(e) || is_a_mutator_statement(e),
         // A binding is a statement: the function's value is not in it.
         SorobanStmt::Let { .. } => true,
         // Return / Match / Comment / Break / Continue / Assign → not a
@@ -494,11 +494,17 @@ pub(crate) fn expr_is_unit_typed(e: &SorobanExpr) -> bool {
         // A call proven to return `()` (the SDK's `invoke_contract::<()>`,
         // issue #66) is not the function's value.
         SorobanExpr::InvokeContract { return_type: Some(t), .. } if t == "()"
-    ) || matches!(
+    )
+}
+
+/// A collection's mutator on a variable, written as the statement it is in
+/// the SDK (`v.push_back(x)`): `()` there. The host's call gives the changed
+/// collection, so this is asked only of a function's last statement, not of
+/// a statement a lost local may have held the value of
+/// ([`expr_is_unit_typed`]'s other caller).
+fn is_a_mutator_statement(e: &SorobanExpr) -> bool {
+    matches!(
         e,
-        // A collection's mutator on a variable, written as the statement it
-        // is in the SDK (`v.push_back(x)`): the host's call gives the
-        // changed collection, the SDK's gives `()`.
         SorobanExpr::MethodCall { object, method, args }
             if matches!(object.as_ref(), SorobanExpr::Local(_) | SorobanExpr::NamedLocal(_))
                 && match method.as_str() {
