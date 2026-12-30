@@ -286,12 +286,9 @@ fn key_hints(app: &App, width: u16) -> Line<'static> {
         hints.extend([("Tab", "next pane"), ("/", "search")]);
         hints.extend([("o", "about this contract"), ("s", "storage")]);
         if app.focus != Focus::Functions {
-            hints.extend([("gd", "definition"), ("gr", "uses"), ("K", "explain")]);
+            hints.push(("K", "explain"));
         }
         hints.push(("a", "ask Claude or Codex"));
-        if !app.is_loading() && !app.rust_doc.holes.is_empty() {
-            hints.push(("]", "next missing part"));
-        }
         hints.extend([
             ("p", "search audit findings"),
             ("w", "wrap lines"),
