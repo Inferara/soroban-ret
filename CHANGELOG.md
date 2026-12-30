@@ -50,7 +50,10 @@ on reading as the merged variable. Two more writes are now taken:
 
 - a named storage key, which is no call: the evaluator built it from the
   variant's name and the caller's values, and reading the local again
-  writes the same key;
+  writes the same key. Only a key every part of which is a constant, a
+  hole or a parameter: one that names a variable or reads something may
+  be another key by the time the local is read, and leaves the local
+  unknown;
 - the lost result of a call that has just run, which leaves the local
   unknown. This is what turns the read keyed by the cached page into a
   read under a hole where the key is not recovered.
@@ -75,9 +78,12 @@ known:
   Where the same collection is also asked for another kind of key (in
   `get_rewards_info` the lift takes the cache and the function's
   `Map<Symbol, i128>` result for one variable), which key it was asked
-  for is not known: a hole.
+  for is not known: a hole. A list of symbols alone is a key only next
+  to a key with a payload, and a collection whose type is declared (a
+  parameter, or the one the function returns) is left as it is.
 - A map only asked whether a key is there, whose element reads are
-  statements, is a `Map<Val, Val>`.
+  statements, is a `Map<Val, Val>`. Not one read where the function
+  ends, which may be the value it returns.
 
 Measured on the 24 mainnet contracts, three change:
 

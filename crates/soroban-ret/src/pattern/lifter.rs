@@ -13043,6 +13043,15 @@ impl<'a> LiftContext<'a> {
     /// the walk lost is whatever the call returned, which is not what the
     /// local held: a hole.
     ///
+    /// The local holds the key as it is written, not a name bound to it,
+    /// so a later read of the local writes the key again where it stands.
+    /// That is the same key only where every part of it is the same value
+    /// there: a constant, a hole, or a parameter. A part that names a
+    /// variable (a page counter a loop goes on to add to) or reads
+    /// something (a stored value, the ledger) may be another value by then
+    /// (PR #299 review). Such a key is not taken, and the local is left
+    /// unknown: it holds the key, which is not what it was merged as.
+    ///
     /// The merged variable keeps its value and its name: nothing is
     /// assigned to it, and whatever holds its name still reads what it held.
     ///
@@ -13054,23 +13063,53 @@ impl<'a> LiftContext<'a> {
         if self.table_merged_locals.contains(&idx) || self.loop_carried_locals.contains(&idx) {
             return false;
         }
-        let key = matches!(val, StackVal::HostCallResult(e)
-            if matches!(&**e, SorobanExpr::VecConstruct(items)
-                if matches!(items.first(), Some(SorobanExpr::SymbolLiteral(_)))));
+        /// The same value wherever it is written.
+        fn fixed(e: &SorobanExpr) -> bool {
+            match e {
+                SorobanExpr::SymbolLiteral(_)
+                | SorobanExpr::U32Literal(_)
+                | SorobanExpr::I32Literal(_)
+                | SorobanExpr::U64Literal(_)
+                | SorobanExpr::I64Literal(_)
+                | SorobanExpr::BoolLiteral(_)
+                | SorobanExpr::Param(_) => true,
+                SorobanExpr::CastAs { value, .. } => fixed(value),
+                e => e.is_never_rooted(),
+            }
+        }
+        let key = match val {
+            StackVal::HostCallResult(e) => match &**e {
+                SorobanExpr::VecConstruct(items)
+                    if matches!(items.first(), Some(SorobanExpr::SymbolLiteral(_))) =>
+                {
+                    Some(items.iter().all(fixed))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
         // The value on top is the result of the call that just ran.
         let lost = matches!(val, StackVal::Unknown) && self.top_is_last_call;
-        if !key && !lost {
+        if key.is_none() && !lost {
             return false;
         }
         let Some(local) = self.locals.get_mut(idx as usize) else {
             return false;
         };
-        if key {
-            cov_mark::hit!(merged_local_takes_a_named_key);
-        } else {
-            cov_mark::hit!(merged_local_takes_a_lost_call_result);
-        }
-        *local = val.clone();
+        *local = match key {
+            Some(true) => {
+                cov_mark::hit!(merged_local_takes_a_named_key);
+                val.clone()
+            }
+            Some(false) => {
+                cov_mark::hit!(merged_local_is_unknown_after_a_key_that_may_change);
+                StackVal::Unknown
+            }
+            None => {
+                cov_mark::hit!(merged_local_takes_a_lost_call_result);
+                StackVal::Unknown
+            }
+        };
         true
     }
 
@@ -64047,6 +64086,61 @@ mod tests {
             SB::Instruction(WI::Unreachable),
         ];
         assert!(ctx.loop_trap_tail(&loads).is_none());
+    }
+
+    /// PR #299 review: the local holds the key as it is written, so only a
+    /// key that is the same wherever it is written is taken. One with a
+    /// part that names a variable leaves the local unknown: neither the
+    /// key around a value that may have changed, nor what it was merged as.
+    #[test]
+    fn a_merged_local_takes_a_key_only_if_it_cannot_change() {
+        let m = vec_iter_module();
+        let reg = empty_registry();
+        let rt = None;
+        let key = |part: SorobanExpr| {
+            StackVal::HostCallResult(Shared::new(SorobanExpr::VecConstruct(vec![
+                SorobanExpr::SymbolLiteral("Page".into()),
+                part,
+            ])))
+        };
+        let written = |val: StackVal, table: bool, carried: bool| {
+            let merged = StackVal::LetBinding(7);
+            let mut ctx = LiftContext::new(&m, &reg, &[], &rt, vec![merged.clone(); 2], 0);
+            if table {
+                ctx.table_merged_locals.push(1);
+            }
+            if carried {
+                ctx.loop_carried_locals.push(1);
+            }
+            let taken = ctx.merged_local_takes_a_key_or_a_lost_result(1, &val);
+            assert_eq!(taken, ctx.locals[1] != merged);
+            ctx.locals[1].clone()
+        };
+        for part in [
+            SorobanExpr::U32Literal(1),
+            SorobanExpr::UnknownVal,
+            SorobanExpr::Param("page".into()),
+        ] {
+            cov_mark::check!(merged_local_takes_a_named_key);
+            assert_eq!(written(key(part.clone()), false, false), key(part));
+        }
+        for part in [
+            SorobanExpr::Local(3),
+            SorobanExpr::NamedLocal("page".into()),
+            SorobanExpr::LedgerTimestamp,
+        ] {
+            cov_mark::check!(merged_local_is_unknown_after_a_key_that_may_change);
+            assert_eq!(written(key(part), false, false), StackVal::Unknown);
+        }
+        // Not a local a `br_table` merged, nor one a loop carries.
+        let fixed = key(SorobanExpr::U32Literal(1));
+        assert_eq!(written(fixed.clone(), true, false), StackVal::LetBinding(7));
+        assert_eq!(written(fixed, false, true), StackVal::LetBinding(7));
+        // Nor any other value.
+        assert_eq!(
+            written(StackVal::I32(4), false, false),
+            StackVal::LetBinding(7)
+        );
     }
 
     #[test]
