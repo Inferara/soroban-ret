@@ -10581,3 +10581,120 @@ fn test_loop_exit_on_a_decode_status_stays_conditional() {
         );
     }
 }
+
+/// PR #295 review, on small modules of `f(a: u64, b: u64) -> u64`. Each is
+/// an `if` arm that ends `block { ..; return } unreachable`.
+fn lift_f_with_a_returning_block(body: &str) -> String {
+    let wat = format!(
+        r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\00\06")
+      (import "env" "w" (func $w (param i64)))
+      (import "l" "0" (func $has (param i64 i64) (result i64)))
+      (import "l" "1" (func $get (param i64 i64) (result i64)))
+      (func (export "f") (param $a i64) (param $b i64) (result i64) {body}))"#
+    );
+    let wasm = wat::parse_str(&wat).expect("wat assembles");
+    decompile(&wasm).expect("decompile")
+}
+
+/// The block returns the result of the arm's last call, and the `if` ends
+/// the function: the call read as the function's result, and still does.
+/// A hole for the `return` would discard it.
+#[test]
+fn a_returning_block_keeps_the_call_it_returns() {
+    cov_mark::check!(arm_return_takes_back_its_last_call);
+    let src = lift_f_with_a_returning_block(
+        r#"(if (i64.ne (local.get $a) (i64.const 6))
+          (then (call $w (i64.const 2)) (return (i64.const 1798)))
+          (else (block
+              (br_if 0 (i64.ne (call $has (local.get $b) (i64.const 1)) (i64.const 1)))
+              (return (call $get (local.get $b) (i64.const 1))))
+            (unreachable)))
+        (unreachable)"#,
+    );
+    assert!(
+        fn_body_squashed(&src, "f")
+            .ends_with("} else { env.storage().persistent().get(&b).unwrap() } }"),
+        "{src}"
+    );
+    assert!(!src.contains("todo!"), "{src}");
+}
+
+/// The lift read the block's test and wrote its `return` under it. What
+/// reaches the arm's end is the trap after the block: a `panic!()`, not a
+/// second `return`. The same with a call before the block and a storage
+/// test.
+#[test]
+fn a_returning_block_whose_return_is_written_ends_in_its_trap() {
+    cov_mark::check!(arm_end_after_a_written_return_is_the_trap);
+    let src = lift_f_with_a_returning_block(
+        r#"(if (i64.ne (local.get $a) (i64.const 6)) (then
+          (block
+            (br_if 0 (i64.ne (local.get $b) (i64.const 6)))
+            (return (i64.const 2566)))
+          (unreachable)))
+        (call $w (i64.const 2))
+        (i64.const 1798)"#,
+    );
+    assert!(
+        fn_body_squashed(&src, "f").starts_with(
+            "{ if a != 6 { if b == 6 { return 10; } panic!(); } env.unknown().w(()); 7 }"
+        ),
+        "{src}"
+    );
+    let src = lift_f_with_a_returning_block(
+        r#"(if (i64.ne (local.get $a) (i64.const 6)) (then
+          (call $w (i64.const 1))
+          (block
+            (br_if 0 (i64.ne (call $has (local.get $b) (i64.const 1)) (i64.const 1)))
+            (return (i64.const 2566)))
+          (unreachable)))
+        (call $w (i64.const 2))
+        (i64.const 1798)"#,
+    );
+    assert!(
+        fn_body_squashed(&src, "f").starts_with(
+            "{ if a != 6 { env.unknown().w(true); \
+             if env.storage().persistent().has(&b) { return 10; } panic!(); } \
+             env.unknown().w(()); 7 }"
+        ),
+        "{src}"
+    );
+}
+
+/// With a second `return` in the arm, a `return` statement at the arm's
+/// end cannot be told to be the block's: the arm is left as it was, with
+/// neither a trap nor a hole added. And where the block's `return` has no
+/// statement, it is the hole.
+#[test]
+fn a_returning_block_beside_another_return_gets_no_trap() {
+    let src = lift_f_with_a_returning_block(
+        r#"(if (i64.ne (local.get $a) (i64.const 6)) (then
+          (if (i64.ne (local.get $b) (i64.const 2566))
+            (then (call $w (i64.const 3)) (return (i64.const 1798))))
+          (block
+            (br_if 0 (i64.ne (local.get $b) (i64.const 6)))
+            (return (i64.const 2566)))
+          (unreachable)))
+        (call $w (i64.const 2))
+        (i64.const 1798)"#,
+    );
+    assert!(!src.contains("panic!()") && !src.contains("todo!"), "{src}");
+    let src = lift_f_with_a_returning_block(
+        r#"(if (i64.ne (local.get $a) (i64.const 6)) (then
+          (if (i64.ne (local.get $b) (i64.const 2566))
+            (then (call $w (i64.const 3)) (return (i64.const 1798))))
+          (block
+            (br_if 0 (i64.ne (call $has (local.get $b) (i64.const 1)) (i64.const 1)))
+            (call $w (i64.const 1))
+            (return (i64.const 2566)))
+          (unreachable)))
+        (call $w (i64.const 2))
+        (i64.const 1798)"#,
+    );
+    assert!(
+        fn_body_squashed(&src, "f")
+            .contains("env.unknown().w(true); return todo!(\"unknown value\"); }"),
+        "{src}"
+    );
+}

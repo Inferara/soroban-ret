@@ -28,7 +28,17 @@ only where it is the arm's own last instruction, so this one had no
 statement, and the paths that reach it ran on into what follows the
 `if`. It is written now, under the conditions of an arm's own `return`:
 every branch out of the arm goes to a label that only traps, and the
-function returns a value. That value is a hole.
+function returns a value. That value is a hole, with one exception:
+where the arm's last statement is a host call and the `return` takes
+its result, the call is returned (`return get(b)` stays the read it
+was).
+
+Where the block's own test was read, its `return` is written under
+that test already (`if b == 6 { return 10; }`). What reaches the arm's
+end then is the trap after the block, and it is written as `panic!()`,
+when the arm holds no other `return` and calls no function of the
+module. With another `return` in the arm, such an arm is left as it
+was.
 
 ```rust
                     .set(&String::from_str(&env, "expiration"), &var_1048595);

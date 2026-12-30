@@ -12207,10 +12207,38 @@ impl<'a> LiftContext<'a> {
                     .get(&(arm.as_ptr() as usize))
                     .is_some_and(|labels| !leaves_arm_but_to_trap(arm, 0, labels))
             });
-            if only_to_traps {
-                cov_mark::hit!(return_in_a_block_of_an_arm_is_a_hole);
-                arm_stmts.push(SorobanStmt::Return(Some(SorobanExpr::UnknownVal)));
+            if !only_to_traps {
+                return false;
             }
+            // The block's `return` may be written already, where the lift
+            // read the block's own test: `block { br_if 0 (b != 6); return
+            // 10 } unreachable` is `if b == 6 { return 10; }`. What reaches
+            // the arm's end then is the trap after the block, and a
+            // `return` there would say that path returns (PR #295 review).
+            // The trap is written when that statement can only stand for
+            // the block's `return`: the arm holds no other, and calls no
+            // function of the module, whose own `return` an inlined body
+            // may carry. With another, the arm is left as it was.
+            if arm_stmts
+                .last()
+                .is_some_and(|s| count_returns(std::slice::from_ref(s)) > 0)
+            {
+                use crate::wasm::ir::WasmInstr;
+                let module = self.wasm_module;
+                let only_that_return = count_instrs(arm, &|i| matches!(i, WasmInstr::Return)) == 1
+                    && count_instrs(arm, &|i| match i {
+                        WasmInstr::Call(f) => module.imports.get_by_index(*f).is_none(),
+                        WasmInstr::CallIndirect(_) => true,
+                        _ => false,
+                    }) == 0;
+                if only_that_return {
+                    cov_mark::hit!(arm_end_after_a_written_return_is_the_trap);
+                    arm_stmts.push(SorobanStmt::Expr(SorobanExpr::Panic));
+                }
+                return false;
+            }
+            cov_mark::hit!(return_in_a_block_of_an_arm_is_a_hole);
+            self.push_arm_return_of_a_lost_value(arm_ctx, arm_stmts);
             return false;
         }
         // Outside an exact `if`, the generic lift drops a branch out of the
@@ -12253,7 +12281,7 @@ impl<'a> LiftContext<'a> {
                 });
                 if only_to_traps {
                     cov_mark::hit!(arm_return_with_untraced_exits_is_a_hole);
-                    arm_stmts.push(SorobanStmt::Return(Some(SorobanExpr::UnknownVal)));
+                    self.push_arm_return_of_a_lost_value(arm_ctx, arm_stmts);
                 } else {
                     cov_mark::hit!(arm_return_left_out_where_a_branch_runs_on);
                 }
@@ -12301,6 +12329,42 @@ impl<'a> LiftContext<'a> {
         }
         arm_stmts.push(SorobanStmt::Return(Some(value)));
         false
+    }
+
+    /// Write the `return` of an arm whose value is not known, because
+    /// branches left the arm unread: a hole. One value is kept. Where the
+    /// arm's last statement is a host call and its result is what the
+    /// `return` takes off the stack, every path to the `return` has just
+    /// made that call, and the call is taken back into the `return`, as
+    /// for an exact arm. With a hole there the call's value, which read as
+    /// the function's result while the `if` ended the function, would be
+    /// discarded (PR #295 review: `.. else { block { br_if 0 (!has(b));
+    /// return get(b) } unreachable }`).
+    fn push_arm_return_of_a_lost_value(
+        &self,
+        arm_ctx: &LiftContext<'a>,
+        arm_stmts: &mut Vec<SorobanStmt>,
+    ) {
+        if let Some(top @ StackVal::HostCallResult(_)) = arm_ctx.stack.last()
+            && !stack_val_contains_unknown(top)
+        {
+            let e = stack_val_to_expr(
+                top,
+                self.params,
+                self.registry,
+                Some(&self.frame_slots.borrow()),
+            );
+            let value = narrow_to_bool(host_get_unwrapped(e), self.return_type);
+            if !matches!(value, SorobanExpr::Void | SorobanExpr::UnknownVal)
+                && matches!(arm_stmts.last(), Some(SorobanStmt::Expr(e)) if *e == value)
+            {
+                cov_mark::hit!(arm_return_takes_back_its_last_call);
+                arm_stmts.pop();
+                arm_stmts.push(SorobanStmt::Return(Some(value)));
+                return;
+            }
+        }
+        arm_stmts.push(SorobanStmt::Return(Some(SorobanExpr::UnknownVal)));
     }
 
     /// A `block` whose tested branch was taken as always passing (a `Val`
@@ -44184,6 +44248,26 @@ fn returns_a_value(return_type: &Option<ScSpecTypeDef>) -> bool {
         Some(ScSpecTypeDef::Result(r)) => !crate::codegen::module::is_unit_ok_type(&r.ok_type),
         Some(_) => true,
     }
+}
+
+/// How many instructions of `seq`, nested ones included, `pred` takes.
+fn count_instrs(
+    seq: &[super::structurize::StructuredBlock],
+    pred: &dyn Fn(&crate::wasm::ir::WasmInstr) -> bool,
+) -> usize {
+    use super::structurize::StructuredBlock as SB;
+    seq.iter()
+        .map(|b| match b {
+            SB::Instruction(i) => usize::from(pred(i)),
+            SB::Block { body, .. } | SB::Loop { body, .. } => count_instrs(body, pred),
+            SB::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => count_instrs(then_body, pred) + count_instrs(else_body, pred),
+            _ => 0,
+        })
+        .sum()
 }
 
 /// `seq` ends `block { ..; return } unreachable`, the block's last
