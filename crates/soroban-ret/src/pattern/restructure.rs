@@ -87,6 +87,20 @@ pub fn is_exact_guard(bt: &BlockType) -> bool {
     matches!(bt, BlockType::FuncType(GUARD_TYPE))
 }
 
+const FUNCTION_END_TYPE: u32 = u32::MAX - 3;
+
+/// The block type of a copy of the code at the function's end, placed where
+/// a branch to it was (the lifter's `end_loops_that_leave_for_the_tail`):
+/// the function returns when this block ends, with the value it leaves on
+/// the stack. The walk writes that `return` wherever the block sits; a bare
+/// `return` instruction is given a statement only at the end of some arms.
+pub const FUNCTION_END: BlockType = BlockType::FuncType(FUNCTION_END_TYPE);
+
+/// True when `bt` is [`FUNCTION_END`].
+pub fn is_function_end(bt: &BlockType) -> bool {
+    matches!(bt, BlockType::FuncType(FUNCTION_END_TYPE))
+}
+
 /// True when an arm this pass emitted cannot fall through: it ends in a
 /// `return` or a trap (every arm ends at a join, an exit, or one of those).
 pub fn arm_terminates(arm: &[StructuredBlock]) -> bool {
@@ -139,6 +153,17 @@ const MAX_FILL_ITERATIONS: i64 = 64;
 /// earlier pass may have written it.
 pub fn unroll_fill_loops(seq: &mut Vec<StructuredBlock>, params: u32) -> usize {
     unroll_fill_loops_in(seq, params, &mut std::collections::HashSet::new(), false)
+}
+
+/// [`unroll_fill_loops`] for code that runs after other code of the function,
+/// which wrote the locals `written`: a counter among them is not the `0` a
+/// local starts at.
+pub fn unroll_fill_loops_after(
+    seq: &mut Vec<StructuredBlock>,
+    params: u32,
+    written: &mut std::collections::HashSet<u32>,
+) -> usize {
+    unroll_fill_loops_in(seq, params, written, false)
 }
 
 /// Adds the locals `seq` writes, at any depth, to `written`.

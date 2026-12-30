@@ -10699,6 +10699,169 @@ fn a_returning_block_beside_another_return_gets_no_trap() {
     );
 }
 
+/// Issue #68: aqua-rewards' `apply_upgrade` upgrades every gauge in a loop
+/// that leaves for the code at the function's end, where the
+/// `apply_upgrade` event is published and the two hashes are returned. The
+/// loop's exit was not followed, and the function read as upgrading the
+/// gauges and failing with `ValueNotInitialized`, the event and the result
+/// lost. That code is written after the loop, with its `return`.
+#[test]
+fn aqua_rewards_apply_upgrade_publishes_and_returns_after_its_loop() {
+    cov_mark::check!(loop_that_leaves_for_the_tail_is_ended);
+    let aqua = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm"
+    ))
+    .expect("aqua-rewards should decompile");
+    assert_in_fn(
+        &aqua,
+        "apply_upgrade",
+        &[
+            "&symbol_short!(\"upgrade\"),",
+            "env.events().publish(",
+            "(Symbol::new(&env, \"apply_upgrade\"),),",
+            "return (",
+            ".get(&vec![&env, Symbol::new(&env, \"FutureWASM\")])",
+            ".get(&vec![&env, Symbol::new(&env, \"TokenFutureWASM\")])",
+            "panic_with_error!(&env, StorageError::ValueNotInitialized);",
+        ],
+    );
+}
+
+/// The shape on small modules of `f(a: u64, b: u64) -> u64`: `block A { if
+/// a != 6 { loop { br_if A (has(b)); w(1); br 0 } unreachable } fail(3) }
+/// TAIL`.
+fn lift_f_with_a_loop_that_leaves_for_the_tail(in_loop: &str, tail: &str) -> String {
+    let wat = format!(
+        r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\00\06")
+      (import "env" "w" (func $w (param i64)))
+      (import "l" "0" (func $has (param i64 i64) (result i64)))
+      (import "x" "5" (func $fail (param i64) (result i64)))
+      (func (export "f") (param $a i64) (param $b i64) (result i64)
+        (local $c i64)
+        (local.set $c (i64.const 1798))
+        (block
+          (if (i64.ne (local.get $a) (i64.const 6)) (then
+            (loop
+              (br_if 2 (i64.eq (call $has (local.get $b) (i64.const 1)) (i64.const 1)))
+              (call $w (i64.const 1))
+              {in_loop}
+              (br 0))
+            (unreachable)))
+          (drop (call $fail (i64.const 12884901891)))
+          (unreachable))
+        {tail}))"#
+    );
+    let wasm = wat::parse_str(&wat).expect("wat assembles");
+    decompile(&wasm).expect("decompile")
+}
+
+/// The loop's exit runs the function's last code and returns: `w(2)` and
+/// the `return` follow the loop. No branch to the block is left, so that
+/// code at the function's end is dead and is dropped: the path that skips
+/// the `if` ends in its failure.
+#[test]
+fn a_loop_that_leaves_for_the_functions_end_runs_it_and_returns() {
+    cov_mark::check!(loop_that_leaves_for_the_tail_is_ended);
+    cov_mark::check!(tail_no_branch_reaches_is_dropped);
+    let src =
+        lift_f_with_a_loop_that_leaves_for_the_tail("", "(call $w (i64.const 2)) (local.get $c)");
+    assert_eq!(
+        fn_body_squashed(&src, "f"),
+        "{ if a != 6 { while !env.storage().persistent().has(&b) { env.unknown().w(true); } \
+         env.unknown().w(()); return 7; } \
+         panic_with_error!(&env, soroban_sdk::Error::from_contract_error(3)) }",
+        "{src}"
+    );
+}
+
+/// Not where the last code reads a local the loop writes (the walk may
+/// read the loop's body once, and the local as it stood before it), and
+/// not where the last code is a trap: the branch is then a failure.
+#[test]
+fn a_loop_that_leaves_for_the_functions_end_is_left_where_it_is_not_exact() {
+    let src = lift_f_with_a_loop_that_leaves_for_the_tail(
+        "(local.set $c (i64.const 2566))",
+        "(call $w (i64.const 2)) (local.get $c)",
+    );
+    assert!(!fn_body_squashed(&src, "f").contains("return"), "{src}");
+    let src = lift_f_with_a_loop_that_leaves_for_the_tail("", "(unreachable)");
+    assert!(!fn_body_squashed(&src, "f").contains("return"), "{src}");
+}
+
+/// PR #296 review: the loop sits in a `block` that another branch skips,
+/// `block A { block { br_if 0 (a == 6); loop { br_if A (has(b)); w(1); br
+/// 0 } unreachable } w(3); fail(3) } w(2); c`. The walk gives a bare
+/// `return` at the end of that inner block no statement, so the copy of
+/// the function's last code says itself that it returns. For `a != 6` the
+/// function returns 7; it read as running on into the failure.
+#[test]
+fn a_loop_that_leaves_for_the_functions_end_returns_from_an_inner_block() {
+    cov_mark::check!(function_end_copy_returns);
+    let wat = r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\00\06")
+      (import "env" "w" (func $w (param i64)))
+      (import "l" "0" (func $has (param i64 i64) (result i64)))
+      (import "x" "5" (func $fail (param i64) (result i64)))
+      (import "l" "_" (func $put (param i64 i64 i64) (result i64)))
+      (func (export "f") (param $a i64) (param $b i64) (result i64)
+        (block
+          (block
+            (br_if 0 (i64.eq (local.get $a) (i64.const 6)))
+            (loop
+              (br_if 2 (i64.eq (call $has (local.get $b) (i64.const 1)) (i64.const 1)))
+              (call $w (i64.const 1))
+              (br 0))
+            (unreachable))
+          (drop (call $put (i64.const 4) (i64.const 4) (i64.const 1)))
+          (drop (call $fail (i64.const 12884901891)))
+          (unreachable))
+        (drop (call $put (i64.const 4294967300) (i64.const 4) (i64.const 1)))
+        (i64.const 1798)))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+
+    let src = decompile(&wasm).expect("decompile");
+    assert_eq!(
+        fn_body_squashed(&src, "f"),
+        "{ if a != 6 { while !env.storage().persistent().has(&b) { env.unknown().w(true); } \
+         env.storage().persistent().set(&1, &0u32); return 7; } \
+         env.storage().persistent().set(&0, &0u32); \
+         panic_with_error!(&env, soroban_sdk::Error::from_contract_error(3)) }",
+        "{src}"
+    );
+}
+
+/// PR #296 review: a branch out of the loop to another label than the
+/// block the function's last code follows. The walk may read it as the
+/// loop's end, and the copy after the loop would then run on that path
+/// too: the loop is left as it was.
+#[test]
+fn a_loop_with_another_way_out_is_not_given_the_functions_end() {
+    let wat = r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\00\06")
+      (import "env" "w" (func $w (param i64)))
+      (import "l" "0" (func $has (param i64 i64) (result i64)))
+      (import "x" "5" (func $fail (param i64) (result i64)))
+      (func (export "f") (param $a i64) (param $b i64) (result i64)
+        (block
+          (block
+            (if (i64.ne (local.get $a) (i64.const 6)) (then
+              (loop
+                (br_if 3 (i64.eq (call $has (local.get $b) (i64.const 1)) (i64.const 1)))
+                (br_if 2 (i64.eq (call $has (local.get $a) (i64.const 1)) (i64.const 1)))
+                (call $w (i64.const 1))
+                (br 0))
+              (unreachable))))
+          (call $w (i64.const 3))
+          (return (i64.const 2566))
+          (unreachable))
+        (call $w (i64.const 2))
+        (i64.const 1798)))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    assert!(!fn_body_squashed(&src, "f").contains("return 7"), "{src}");
+}
+
 /// Issue #68: a binding read by the `let` that takes its name again was
 /// dropped as unread, and the read left a hole. aqua-rewards'
 /// `get_total_configured_reward` reads the reward config's expiry and
