@@ -436,7 +436,9 @@ pub(crate) fn tail_is_unit(stmt: &SorobanStmt) -> bool {
         SorobanStmt::Loop { .. } | SorobanStmt::For { .. } => true,
         SorobanStmt::Block(body) => stmts_tail_is_unit(body),
         SorobanStmt::Expr(e) => expr_is_unit_typed(e),
-        // Return / Match / Comment / Break / Continue / Assign / Let → not a
+        // A binding is a statement: the function's value is not in it.
+        SorobanStmt::Let { .. } => true,
+        // Return / Match / Comment / Break / Continue / Assign → not a
         // non-diverging unit tail (a `Return`/value already produces a value; a
         // diverging panic/todo tail already type-checks). Leave untouched.
         _ => false,
@@ -492,6 +494,18 @@ pub(crate) fn expr_is_unit_typed(e: &SorobanExpr) -> bool {
         // A call proven to return `()` (the SDK's `invoke_contract::<()>`,
         // issue #66) is not the function's value.
         SorobanExpr::InvokeContract { return_type: Some(t), .. } if t == "()"
+    ) || matches!(
+        e,
+        // A collection's mutator on a variable, written as the statement it
+        // is in the SDK (`v.push_back(x)`): the host's call gives the
+        // changed collection, the SDK's gives `()`.
+        SorobanExpr::MethodCall { object, method, args }
+            if matches!(object.as_ref(), SorobanExpr::Local(_) | SorobanExpr::NamedLocal(_))
+                && match method.as_str() {
+                    "set" | "insert" => args.len() == 2,
+                    "push_back" | "push_front" => args.len() == 1,
+                    _ => false,
+                }
     )
 }
 
@@ -1547,6 +1561,50 @@ mod tests {
         })];
         let out = render_fn(fn_with(Some(ScSpecTypeDef::U64), body));
         assert!(out.contains("todo!"), "missing todo!() tail: {out}");
+    }
+
+    /// A value function that ends in a binding lost its value: a `let` is
+    /// a statement (phoenix's `simulate_swap` ends in the `symbol` call it
+    /// binds, issue #68).
+    #[test]
+    fn a_value_fn_ending_in_a_binding_gets_a_todo_tail() {
+        let body = vec![SorobanStmt::Let {
+            name: "symbol".into(),
+            mutable: false,
+            value: SorobanExpr::LedgerTimestamp,
+        }];
+        let out = render_fn(fn_with(Some(ScSpecTypeDef::Address), body));
+        assert!(out.contains("decompiled return value"), "{out}");
+    }
+
+    /// So did one that ends in a collection's mutator on a variable: the
+    /// SDK's `push_back` and `set` give `()` (lightecho's
+    /// `get_internal_assets` ends in the push its loop makes).
+    #[test]
+    fn a_value_fn_ending_in_a_collection_mutator_gets_a_todo_tail() {
+        let call = |object: SorobanExpr, method: &str, args: Vec<SorobanExpr>| {
+            vec![SorobanStmt::Expr(SorobanExpr::MethodCall {
+                object: Box::new(object),
+                method: method.into(),
+                args,
+            })]
+        };
+        let v = || SorobanExpr::NamedLocal("v".into());
+        let one = || vec![SorobanExpr::U32Literal(1)];
+        let two = || vec![SorobanExpr::U32Literal(1), SorobanExpr::U32Literal(2)];
+        for body in [call(v(), "push_back", one()), call(v(), "set", two())] {
+            let out = render_fn(fn_with(Some(ScSpecTypeDef::Address), body));
+            assert!(out.contains("decompiled return value"), "{out}");
+        }
+        // Another method may give the value, and so may a mutator's
+        // call on something that is not a variable.
+        for body in [
+            call(v(), "len", vec![]),
+            call(SorobanExpr::Param("p".into()), "push_back", one()),
+        ] {
+            let out = render_fn(fn_with(Some(ScSpecTypeDef::Address), body));
+            assert!(!out.contains("decompiled return value"), "{out}");
+        }
     }
 
     #[test]

@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a value read by the `let` that takes its name again was a hole (issue #68)
+
+aqua-rewards' reward getters read the reward config's expiry and clamp
+it to the current time. The read was lost, and the test with it:
+
+```rust
+        let mut var_1048699 = todo!("unknown value");
+        if todo!("unknown value") {
+            var_1048699 = todo!("unknown value");
+```
+
+now reads
+
+```rust
+        let mut expired_at = pool_reward_config.expired_at;
+        if env.ledger().timestamp() < expired_at {
+            expired_at = todo!("unknown value");
+```
+
+The walk binds a wasm local each time it is set, so a local set from its
+own value gives `let v = a; let v = f(v);`. The optimizer counted a
+binding's uses up to the next `let` of its name, and the read in that
+`let`'s own value was not among them: the first binding was dropped as
+unread, and the read was written as a hole (issue #80: left in place it
+named whatever else took the local's name).
+
+The read is counted now. Where it is the binding's only use and the
+value is the same there as where it was bound (nothing it reads is
+assigned or stored in between, and it makes no call), the value goes
+into the read. Otherwise the binding stays where it is, shadowed by the
+`let` that reads it. It is still a hole where the first value is a hole
+or a call on one, under a mutable `let` (whose later assignments the
+naming passes give to the first of the two), and where a nested scope
+binds or assigns the name between the two.
+
+fxdao-oracle's `price` counts the request it serves: it stores the
+caller's quota with `current: <the stored quota's current> + 1`, a hole
+before.
+
+Two things this showed at a function's end, both now followed by
+`todo!("decompiled return value")` in a function that returns a value:
+a binding (phoenix's `simulate_swap` ends in the `symbol` call it
+binds), and a collection's mutator on a variable, which gives `()` in
+the SDK (`v.push_back(x)`).
+
+Six mainnet contracts change, none for the worse; no other build of the
+2331 swept does.
+
 ### Fixed — a function ran on into a failure when its `return` ends a block inside an `if` (issue #68)
 
 reflector's `extend_asset_ttl` burns the sponsor's fee, stores the
