@@ -153,6 +153,16 @@ mod tests {
         };
         assert!(!rows[at].spans.iter().any(underlined));
 
+        // Text that says more than the address is kept.
+        let said = "[https://github.com/org/repo at commit 1a2b3c4](https://github.com/org/repo), \
+                    [http_client.rs, line 40](https://example.org/r)";
+        let finding: Finding =
+            serde_json::from_str(&DETAIL.replace("No **auth** check.", said)).unwrap();
+        let lines: Vec<String> = detail(&finding, 140).iter().map(text).collect();
+        let shown = "https://github.com/org/repo at commit 1a2b3c4 (https://github.com/org/repo), \
+                     http_client.rs, line 40 (https://example.org/r)";
+        assert!(lines.iter().any(|l| l == shown), "{lines:?}");
+
         // A link longer than the window goes on below, whole.
         let link = format!(
             "https://example.org/{}/report.pdf#page=7",

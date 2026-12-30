@@ -388,7 +388,9 @@ fn inline(text: &str, style: Style) -> Vec<Span<'static>> {
                     rest = after;
                 }
                 let mut spans = Vec::new();
-                if title.starts_with("http") || title == address {
+                let only_address = (title.starts_with("http://") || title.starts_with("https://"))
+                    && !title.contains(char::is_whitespace);
+                if only_address || title == address {
                     // The text is the address or a part of it: once is enough.
                     spans.push(Span::styled(address.to_string(), style.fg(LINK)));
                 } else {
