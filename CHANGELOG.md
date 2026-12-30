@@ -7,6 +7,94 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a storage key whose variant is known and whose integers are not read as nothing, or as the value stored under it (issue #68)
+
+aqua-rewards keeps its reward history in pages under
+`RewardInvDataV2(pow, page)`. A page is looked up in a cache, then
+tested, read, extended and written back under that key. The two integers
+come out of loops the lift loses. The key was lost with them, and one of
+its reads was keyed by the page found in the cache:
+
+```rust
+        if env.storage().persistent().has::<soroban_sdk::Val>(todo!("unknown value")) {
+            env.storage().persistent().get::<_, Val>(&var_1048694).unwrap();
+            env.storage().persistent().extend_ttl::<soroban_sdk::Val>(todo!("unknown value"), ..);
+```
+
+It is now the key the contract builds, with holes for the two integers:
+
+```rust
+        if env.storage().persistent().has(&vec![
+            &env,
+            Symbol::new(&env, "RewardInvDataV2"),
+            todo!("unknown value"),
+            todo!("unknown value"),
+        ]) {
+            env.storage().persistent().get::<_, Val>(&vec![&env, Symbol::new(&env, "RewardInvDataV2"), ..]).unwrap();
+            env.storage().persistent().extend_ttl(&vec![&env, Symbol::new(&env, "RewardInvDataV2"), ..], ..);
+```
+
+Two causes.
+
+**The key evaluator gave up on a key with an unknown integer.** It runs
+the contract's key constructor on what the caller wrote to the key's
+frame. The variant is the frame's first word, a constant; an integer
+field it could not trace made the whole key unknown. The variant does
+not depend on the integer: the key is now built around a hole.
+
+**A local an `if` had merged kept its merged value.** The helper holds
+the page from the cache and, later, the key in one local. Once an
+`if`/`else` joins a local, later writes to it are taken only from a host
+call that has just run; any other write was skipped, so the local went
+on reading as the merged variable. Two more writes are now taken:
+
+- a named storage key, which is no call: the evaluator built it from the
+  variant's name and the caller's values, and reading the local again
+  writes the same key;
+- the lost result of a call that has just run, which leaves the local
+  unknown. This is what turns the read keyed by the cached page into a
+  read under a hole where the key is not recovered.
+
+Not for a local a `br_table` merged (the code after it is walked arm
+after arm, and the value written last is the last arm's), nor for one a
+loop carries.
+
+Three follow-ups keep the output compiling and say no more than is
+known:
+
+- A read assigned to a name nothing reads afterwards is the read alone.
+  With the key named, the page read inside the `if` is assigned to the
+  merged variable and never used; the assignment gave it a type the read
+  does not have. The pass that drops dead assignments now follows a name
+  through loops (the rest of the pass, the next pass up to its first
+  assignment, the code after the loop, `break` and `continue`), and an
+  assignment ends the life of the value above it. Only for a storage
+  read, or an element read under a hole key.
+- A key list that keys a collection (the cache is a `Map` of pages by
+  key) is one `Val` there: `IntoVal::<_, Val>::into_val(&vec![..], &env)`.
+  Where the same collection is also asked for another kind of key (in
+  `get_rewards_info` the lift takes the cache and the function's
+  `Map<Symbol, i128>` result for one variable), which key it was asked
+  for is not known: a hole.
+- A map only asked whether a key is there, whose element reads are
+  statements, is a `Map<Val, Val>`.
+
+Measured on the 24 mainnet contracts, three change:
+
+- aqua-rewards: storage calls with no key at all 160 → 47, reads keyed
+  by a variable that holds something else 83 → 0. `RewardInvDataV2` is
+  named at 252 places and `RewardInvData` at 46 (0 and 0 before). The 47
+  left are 30 writes, 16 page reads and one instance read, in loops
+  where the constructor's variant switch is walked arm after arm.
+  `todo!("unknown value")` rises 1927 → 2253: a key that was one hole is
+  a name around two.
+- blend-fixed-pool and blend-yieldblox-pool: `PoolDataKey::EmisData(..)`
+  named at 18 places each around the reserve index, and the value read
+  under it is named `emis_data`.
+
+All three compile as before. No other build in the 2,331-build sweep
+changes.
+
 ### Fixed — a loop that leaves for the code at the function's end read as running on into a failure (issue #68)
 
 aqua-rewards' `apply_upgrade` upgrades the token and every reward gauge,

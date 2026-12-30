@@ -17,12 +17,12 @@
     {
       "file": "aqua-rewards-CCY2PXGM.wasm",
       "entity": "Aqua Rewards",
-      "restoration_pct": 91.9,
+      "restoration_pct": 91.7,
       "spec_functions": 76,
       "fn_clean": 40,
       "fn_partial": 36,
       "fn_logic_lost": 0,
-      "artifacts_total": 2704,
+      "artifacts_total": 2875,
       "wasm_size": 54833,
       "error": null
     },
@@ -77,12 +77,12 @@
     {
       "file": "blend-fixed-pool-CAJJZSGM.wasm",
       "entity": "Blend Fixed Pool",
-      "restoration_pct": 78.2,
+      "restoration_pct": 78.3,
       "spec_functions": 27,
       "fn_clean": 6,
       "fn_partial": 18,
       "fn_logic_lost": 3,
-      "artifacts_total": 1677,
+      "artifacts_total": 1672,
       "wasm_size": 57328,
       "error": null
     },
@@ -101,12 +101,12 @@
     {
       "file": "blend-yieldblox-pool-CCCCIQSD.wasm",
       "entity": "Blend Yieldblox Pool",
-      "restoration_pct": 78.2,
+      "restoration_pct": 78.3,
       "spec_functions": 27,
       "fn_clean": 6,
       "fn_partial": 18,
       "fn_logic_lost": 3,
-      "artifacts_total": 1677,
+      "artifacts_total": 1672,
       "wasm_size": 57328,
       "error": null
     },

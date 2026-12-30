@@ -10861,3 +10861,71 @@ fn a_loop_with_another_way_out_is_not_given_the_functions_end() {
     let src = decompile(&wasm).expect("decompile");
     assert!(!fn_body_squashed(&src, "f").contains("return 7"), "{src}");
 }
+
+/// Issue #68: aqua-rewards reads a page of its reward history under
+/// `RewardInvDataV2(pow, page)`: it tests the key with `has`, reads it with
+/// `get`, extends it, and writes the page back, all through one helper that
+/// keeps the key in a local an earlier `if` had merged. The two integers
+/// come out of loops the lift loses, so they are holes; the variant is
+/// proven whatever they are. Before, the whole key was a hole, or the
+/// merged variable (the page found in the cache) was passed as its own key.
+#[test]
+fn aqua_rewards_reads_a_reward_page_under_the_key_it_tests() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm");
+    cov_mark::check!(key_list_keying_a_collection_is_a_val);
+    cov_mark::check!(key_list_keying_a_collection_of_other_keys_is_a_hole);
+    cov_mark::check!(read_into_a_name_nothing_reads_is_a_statement);
+    let src = decompile(wasm).expect("decompile");
+    let tight = |name: &str| -> String {
+        fn_body_squashed(&src, name)
+            .split_whitespace()
+            .collect::<String>()
+    };
+    let body = tight("get_total_configured_reward");
+    let key = r#"&vec![&env,Symbol::new(&env,"RewardInvDataV2"),todo!("unknownvalue"),todo!("unknownvalue"),]"#;
+    for call in [
+        format!(".persistent().has({key})"),
+        format!(".persistent().get::<_,Val>({key}).unwrap()"),
+        format!(".persistent().extend_ttl({key},"),
+        format!(".persistent().set({key},"),
+    ] {
+        assert!(body.contains(&call), "no `{call}` in:\n{body}");
+    }
+    // The page is kept in a cache under the same key, one `Val` there.
+    assert!(
+        body.contains(
+            r#".set(IntoVal::<_,Val>::into_val(&vec![&env,IntoVal::<_,Val>::into_val(&(Symbol::new(&env,"RewardInvDataV2")),&env),"#
+        ),
+        "{body}"
+    );
+    // No read is keyed by the variable the local was merged into.
+    assert!(!src.contains(".get::<_, Val>(&var_"), "{src}");
+    // `get_rewards_info` builds its `Map<Symbol, i128>` result next to the
+    // cache, and the lift takes one map for the other: the key list keys
+    // no map of symbols.
+    let info = tight("get_rewards_info");
+    assert!(info.contains(r#"map.set(symbol_short!("tps"),"#), "{info}");
+    assert!(
+        !info.contains(".set(IntoVal::<_,Val>::into_val(&vec!["),
+        "{info}"
+    );
+}
+
+/// Issue #68: the Blend pool keys a reserve's emission data by an index the
+/// lift loses. The key is `EmisData` around the hole, not a hole.
+#[test]
+fn blend_pool_names_the_emission_key_around_its_index() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/blend-fixed-pool-CAJJZSGM.wasm");
+    cov_mark::check!(frame_descriptor_key_integer_part_unknown);
+    let src = decompile(wasm).expect("decompile");
+    let tight: String = src.split_whitespace().collect();
+    let key = r#"&PoolDataKey::EmisData(todo!("unknownvalue"))"#;
+    assert!(
+        tight.contains(&format!(".persistent().has({key})")),
+        "{src}"
+    );
+    assert!(
+        tight.contains(&format!(".persistent().extend_ttl({key},")),
+        "{src}"
+    );
+}
