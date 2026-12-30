@@ -44,9 +44,14 @@ calls nothing either, and following it made Blend's pools worse.
 **A switch in a loop was walked arm after arm.** The copy switches on
 the variant. In a loop, or in a helper inlined from one, a constant
 selector is not trusted: it may be the first pass's. It is now, where
-the selector is a slot's load, the slot's last store is a literal stored
-in this pass on the way to the switch, and nothing has stored to the
-slot since.
+the selector is a slot's load and the slot's last store is a literal
+that must have run in this pass:
+
+- the store is at the top level of a helper inlined in the loop, so no
+  branch skips it on the way to the switch;
+- the slot is in a frame made in this pass, so no local the loop moves
+  points at it;
+- nothing has stored to the slot since.
 
 **A word copied whole was logged at eight bytes.** The copy moves the
 variant and the field packed next to it as one word. The log of stores
@@ -66,11 +71,20 @@ And in the output, where the keys now arrive:
   variable starts as a hole.
 - **An element read assigned to a name nothing reads is a statement that
   still traps.** `v = map.get(key)` traps where the element is missing;
-  discarded, it is written `map.get_unchecked(key);`. aqua-amm's
-  `config_pool_rewards` has one, of a stored list.
+  discarded, it is written `map.get_unchecked(key);`. Only of a new
+  collection or a parameter: the name may be all that types any other.
+  A name read as an `Option` elsewhere keeps its assignment.
 - **A map bound with its first entry** (`Map::new(&env).set(key, page)`)
   has the key type its later entries have, and a map keyed only by keys
   written as a `Val` holds `Val`s where nothing reads an element.
+
+### Fixed — the CLI's work runs on 8 MiB of stack on every platform
+
+The lifter recurses as deep as a contract's blocks nest and its calls are
+followed. The main thread has 8 MiB of stack on Linux and macOS and 1 MiB
+on Windows, where a debug build of `soroban-ret --info` overflowed on the
+`test_udt` fixture. The same build needs more than 900 KiB on Linux
+before this change too. The work now runs on a thread with 8 MiB.
 
 ### Fixed — a storage key whose variant is known and whose integers are not read as nothing, or as the value stored under it (issue #68)
 
