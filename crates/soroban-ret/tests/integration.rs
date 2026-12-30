@@ -10925,3 +10925,36 @@ fn an_arm_that_leaves_past_a_block_is_left_as_it_was() {
     assert!(body.contains("if b != 7 {"), "{src}");
     assert!(!body.contains("if b == 7 {"), "{src}");
 }
+
+/// PR #298 review: the arm's branch carries a value to a block with a
+/// result. Without the branch the value is lost and the operands under it
+/// shift: the write of key 5 was shown as a write of 5 under key 9. Not
+/// rewritten; the keys stay where they are.
+#[test]
+fn an_arm_that_carries_a_value_out_is_left_as_it_was() {
+    cov_mark::check_count!(guard_before_an_arm_leaving_for_the_end, 0);
+    let wat = r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\00\06")
+      (import "l" "_" (func $put (param i64 i64 i64) (result i64)))
+      (import "x" "5" (func $fail (param i64) (result i64)))
+      (func (export "f") (param $a i64) (param $b i64) (result i64)
+        (drop (call $put (i64.const 38654705668)
+          (call $put (i64.const 21474836484)
+            (block (result i64)
+              (if (i64.ne (local.get $a) (i64.const 6)) (then
+                (if (i64.ne (local.get $b) (i64.const 7)) (then
+                  (if (i64.gt_u (local.get $a) (local.get $b)) (then
+                    (drop (call $fail (i64.const 4294967299))) (unreachable)))
+                  (i64.const 12884901892) (br 2)))
+                (drop (call $fail (i64.const 8589934595))) (unreachable)))
+              (i64.const 30064771076))
+            (i64.const 1))
+          (i64.const 1)))
+        (i64.const 2566)))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    let body = fn_body_squashed(&src, "f");
+    // Key 9 takes the result of the write to key 5, whose value is a hole.
+    assert!(body.contains("&9, &env"), "{src}");
+    assert!(body.contains("(&5, todo!("), "{src}");
+}
