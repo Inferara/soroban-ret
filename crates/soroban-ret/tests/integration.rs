@@ -9259,6 +9259,82 @@ fn code_after_a_joined_type_check_stays_when_the_arm_branches_to_it() {
     );
 }
 
+/// Issue #68: an arm may end `..; block { ..; return } unreachable`, the
+/// function's `return` the last instruction of a block and every other way
+/// out of that block the trap after it. reflector's `extend_asset_ttl`
+/// stored the asset's new expiration there and read as failing with
+/// `AssetMissing`; aqua-rewards' `claim` as failing with `ClaimKilled`.
+/// The `return` is written, its value a hole.
+#[test]
+fn a_return_at_the_end_of_a_block_in_an_arm_is_written() {
+    cov_mark::check!(return_in_a_block_of_an_arm_is_a_hole);
+    let reflector = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/reflector-CAFJZQWS.wasm"
+    ))
+    .expect("reflector should decompile");
+    assert!(
+        fn_body_squashed(&reflector, "extend_asset_ttl").ends_with(
+            ".set(&String::from_str(&env, \"expiration\"), &var_1048595); \
+             return todo!(\"unknown value\"); } \
+             panic_with_error!(&env, Error::AssetMissing); } \
+             panic_with_error!(&env, Error::InvalidAmount) }"
+        ),
+        "{reflector}"
+    );
+    let aqua = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm"
+    ))
+    .expect("aqua-rewards should decompile");
+    assert!(
+        fn_body_squashed(&aqua, "claim").ends_with(
+            "return todo!(\"unknown value\"); } \
+             panic_with_error!(&env, GaugeError::ClaimKilled) }"
+        ),
+        "{aqua}"
+    );
+}
+
+/// The limits of that `return`, on small modules. `if a { block { br_if 0
+/// (b); w(1); return 10 } unreachable } w(2); 7`: the block's branch goes
+/// to the trap, and the `return` is written. With the branch to the `if`'s
+/// end instead (`br_if 1`), it lands on `w(2)`, which the lift reads as
+/// run after the arm's end: no `return`. And none for a `()` success.
+#[test]
+fn a_return_at_the_end_of_a_block_is_written_only_where_the_exits_trap() {
+    // `f(a: u64, b: u64)`, returning `u64` or `Result<(), Error>`, XDR.
+    let module = |returns: &str, label: u32, value: u64| {
+        format!(
+            r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01{returns}")
+      (import "env" "w" (func $w (param i64)))
+      (func (export "f") (param $a i64) (param $b i64) (result i64)
+        (if (i64.ne (local.get $a) (i64.const 6)) (then
+          (block
+            (br_if {label} (i64.ne (local.get $b) (i64.const 6)))
+            (call $w (i64.const 1))
+            (return (i64.const {value})))
+          (unreachable)))
+        (call $w (i64.const 2))
+        (i64.const {value})))"#
+        )
+    };
+    let lift = |wat: String| {
+        let wasm = wat::parse_str(&wat).expect("wat assembles");
+        decompile(&wasm).expect("decompile")
+    };
+    let u64_ret = r"\00\00\00\06";
+    let unit_result = r"\00\00\03\e9\00\00\03\ed\00\00\00\00\00\00\00\03";
+    let src = lift(module(u64_ret, 0, 2566));
+    assert!(src.contains("return todo!(\"unknown value\");"), "{src}");
+    let src = lift(module(u64_ret, 1, 2566));
+    assert!(!src.contains("return todo!"), "{src}");
+    let src = lift(module(unit_result, 0, 2));
+    assert!(
+        src.contains("-> Result<(), ") && !src.contains("return todo!"),
+        "{src}"
+    );
+}
+
 /// Issue #68: Blend backstop reads a user's balance with a default, an
 /// empty withdrawal queue. The stored queue's path branches past the
 /// default, and the walk, reading both in a row, took the new `Vec` for the
@@ -10504,4 +10580,121 @@ fn test_loop_exit_on_a_decode_status_stays_conditional() {
             pair[1]
         );
     }
+}
+
+/// PR #295 review, on small modules of `f(a: u64, b: u64) -> u64`. Each is
+/// an `if` arm that ends `block { ..; return } unreachable`.
+fn lift_f_with_a_returning_block(body: &str) -> String {
+    let wat = format!(
+        r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\00\06")
+      (import "env" "w" (func $w (param i64)))
+      (import "l" "0" (func $has (param i64 i64) (result i64)))
+      (import "l" "1" (func $get (param i64 i64) (result i64)))
+      (func (export "f") (param $a i64) (param $b i64) (result i64) {body}))"#
+    );
+    let wasm = wat::parse_str(&wat).expect("wat assembles");
+    decompile(&wasm).expect("decompile")
+}
+
+/// The block returns the result of the arm's last call, and the `if` ends
+/// the function: the call read as the function's result, and still does.
+/// A hole for the `return` would discard it.
+#[test]
+fn a_returning_block_keeps_the_call_it_returns() {
+    cov_mark::check!(arm_return_takes_back_its_last_call);
+    let src = lift_f_with_a_returning_block(
+        r#"(if (i64.ne (local.get $a) (i64.const 6))
+          (then (call $w (i64.const 2)) (return (i64.const 1798)))
+          (else (block
+              (br_if 0 (i64.ne (call $has (local.get $b) (i64.const 1)) (i64.const 1)))
+              (return (call $get (local.get $b) (i64.const 1))))
+            (unreachable)))
+        (unreachable)"#,
+    );
+    assert!(
+        fn_body_squashed(&src, "f")
+            .ends_with("} else { env.storage().persistent().get(&b).unwrap() } }"),
+        "{src}"
+    );
+    assert!(!src.contains("todo!"), "{src}");
+}
+
+/// The lift read the block's test and wrote its `return` under it. What
+/// reaches the arm's end is the trap after the block: a `panic!()`, not a
+/// second `return`. The same with a call before the block and a storage
+/// test.
+#[test]
+fn a_returning_block_whose_return_is_written_ends_in_its_trap() {
+    cov_mark::check!(arm_end_after_a_written_return_is_the_trap);
+    let src = lift_f_with_a_returning_block(
+        r#"(if (i64.ne (local.get $a) (i64.const 6)) (then
+          (block
+            (br_if 0 (i64.ne (local.get $b) (i64.const 6)))
+            (return (i64.const 2566)))
+          (unreachable)))
+        (call $w (i64.const 2))
+        (i64.const 1798)"#,
+    );
+    assert!(
+        fn_body_squashed(&src, "f").starts_with(
+            "{ if a != 6 { if b == 6 { return 10; } panic!(); } env.unknown().w(()); 7 }"
+        ),
+        "{src}"
+    );
+    let src = lift_f_with_a_returning_block(
+        r#"(if (i64.ne (local.get $a) (i64.const 6)) (then
+          (call $w (i64.const 1))
+          (block
+            (br_if 0 (i64.ne (call $has (local.get $b) (i64.const 1)) (i64.const 1)))
+            (return (i64.const 2566)))
+          (unreachable)))
+        (call $w (i64.const 2))
+        (i64.const 1798)"#,
+    );
+    assert!(
+        fn_body_squashed(&src, "f").starts_with(
+            "{ if a != 6 { env.unknown().w(true); \
+             if env.storage().persistent().has(&b) { return 10; } panic!(); } \
+             env.unknown().w(()); 7 }"
+        ),
+        "{src}"
+    );
+}
+
+/// With a second `return` in the arm, a `return` statement at the arm's
+/// end cannot be told to be the block's: the arm is left as it was, with
+/// neither a trap nor a hole added. And where the block's `return` has no
+/// statement, it is the hole.
+#[test]
+fn a_returning_block_beside_another_return_gets_no_trap() {
+    let src = lift_f_with_a_returning_block(
+        r#"(if (i64.ne (local.get $a) (i64.const 6)) (then
+          (if (i64.ne (local.get $b) (i64.const 2566))
+            (then (call $w (i64.const 3)) (return (i64.const 1798))))
+          (block
+            (br_if 0 (i64.ne (local.get $b) (i64.const 6)))
+            (return (i64.const 2566)))
+          (unreachable)))
+        (call $w (i64.const 2))
+        (i64.const 1798)"#,
+    );
+    assert!(!src.contains("panic!()") && !src.contains("todo!"), "{src}");
+    let src = lift_f_with_a_returning_block(
+        r#"(if (i64.ne (local.get $a) (i64.const 6)) (then
+          (if (i64.ne (local.get $b) (i64.const 2566))
+            (then (call $w (i64.const 3)) (return (i64.const 1798))))
+          (block
+            (br_if 0 (i64.ne (call $has (local.get $b) (i64.const 1)) (i64.const 1)))
+            (call $w (i64.const 1))
+            (return (i64.const 2566)))
+          (unreachable)))
+        (call $w (i64.const 2))
+        (i64.const 1798)"#,
+    );
+    assert!(
+        fn_body_squashed(&src, "f")
+            .contains("env.unknown().w(true); return todo!(\"unknown value\"); }"),
+        "{src}"
+    );
 }
