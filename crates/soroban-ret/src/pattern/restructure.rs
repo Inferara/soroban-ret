@@ -214,7 +214,29 @@ fn unroll_fill_loops_in(
             n += 1;
             // Scan the spliced code too: the code after a fill can hold
             // the next one.
+            let end = i + flat.len();
+            let leaves = matches!(
+                flat.last(),
+                Some(StructuredBlock::Instruction(
+                    WasmInstr::Br(_) | WasmInstr::Return
+                ))
+            );
             seq.splice(i..=i, flat);
+            // The rest of the function, spliced in, always leaves: a trap
+            // after it is dead, and an arm that ends in one reads as never
+            // reaching what follows (issue #68).
+            while leaves
+                && matches!(
+                    seq.get(end),
+                    Some(
+                        StructuredBlock::Instruction(WasmInstr::Unreachable)
+                            | StructuredBlock::SafetyNetUnreachable
+                    )
+                )
+            {
+                cov_mark::hit!(dead_trap_after_spliced_rest_dropped);
+                seq.remove(end);
+            }
             continue;
         }
         match &mut seq[i] {
@@ -756,6 +778,16 @@ fn fill_step(fill: &[StructuredBlock], c: u32) -> Option<(u32, i32, i64, u32, i3
 /// itself where nothing branches to its end. The loop models lift
 /// the body once with the counter's entry value, which folds the exit test
 /// to the fill arm and loses REST.
+///
+/// rustc may leave a trap after the `if`, which neither arm reaches by
+/// falling through unless REST does (issue #68: a `vec![&env, a, b]` at
+/// `opt-level = "z"`, the store and the event after it in REST). REST
+/// falling off its end, or branching to the `if`, traps as it did: the
+/// trap stays after it. Where nothing branches to REST's end it is written
+/// with no block of its own, and where it also always leaves (a `return`,
+/// a branch out) the trap is dead and is dropped: the walk reads an arm
+/// that ends in a trap as never reaching what follows it, and one that
+/// ends in the function's `return` as returning.
 fn unroll_fill_if_else(
     loop_type: &BlockType,
     body: &[StructuredBlock],
@@ -764,6 +796,13 @@ fn unroll_fill_if_else(
 ) -> Option<Vec<StructuredBlock>> {
     use StructuredBlock::Instruction as I;
     use WasmInstr as W;
+    let (body, trap_after) = match body {
+        [
+            head @ ..,
+            trap @ (I(W::Unreachable) | StructuredBlock::SafetyNetUnreachable),
+        ] if matches!(loop_type, BlockType::Empty) => (head, Some(trap.clone())),
+        _ => (body, None),
+    };
     let [
         I(W::LocalGet(g)),
         I(W::I32Const(limit)),
@@ -855,15 +894,41 @@ fn unroll_fill_if_else(
         j += step;
     }
     flat.extend([I(W::I32Const(limit as i32)), I(W::LocalSet(c))]);
-    match unshift_branches(&rest, 0) {
-        Some(rest) if matches!(loop_type, BlockType::Value(_)) => {
+    let leaves = |seq: &[StructuredBlock]| {
+        matches!(
+            seq.last(),
+            Some(I(W::Br(_) | W::Return | W::Unreachable) | StructuredBlock::SafetyNetUnreachable)
+        )
+    };
+    match (unshift_branches(&rest, 0), trap_after) {
+        (Some(rest), None) if matches!(loop_type, BlockType::Value(_)) => {
             cov_mark::hit!(value_fill_loop_unrolled);
             flat.extend(rest);
         }
-        _ => flat.push(StructuredBlock::Block {
-            block_type: loop_type.clone(),
-            body: rest,
-        }),
+        // Nothing branches to REST's end, so REST needs no block of its
+        // own, and where it always leaves the trap after it is dead. The
+        // walk reads an arm that ends in `return` or in a branch out; it
+        // reads one that ends in a trap as never joining what follows.
+        (Some(rest), Some(trap)) => {
+            cov_mark::hit!(fill_loop_before_a_trap_unrolled);
+            let leaves = leaves(&rest);
+            flat.extend(rest);
+            if leaves {
+                cov_mark::hit!(dead_trap_after_a_fill_dropped);
+            } else {
+                flat.push(trap);
+            }
+        }
+        (_, trap_after) => {
+            flat.push(StructuredBlock::Block {
+                block_type: loop_type.clone(),
+                body: rest,
+            });
+            if let Some(trap) = trap_after {
+                cov_mark::hit!(fill_loop_before_a_trap_unrolled);
+                flat.push(trap);
+            }
+        }
     }
     Some(flat)
 }
@@ -4537,6 +4602,94 @@ mod tests {
         code.extend([LocalGet(5), I32Const(8), I32Add, LocalSet(5), Br(1)]);
         code.extend([End, End]);
         assert_eq!(unroll_fill_loops(&mut structurize(&code), 100), 0);
+    }
+
+    /// A `vec![&env, a, b]` at `opt-level = "z"` (issue #68): the loop's
+    /// body ends in a trap after the `if`, reached where the rest falls off
+    /// its arm. The loop was left as it was, and the lift dropped the rest:
+    /// a store and an event.
+    ///
+    /// The rest stands where the loop was, with no block of its own unless
+    /// something branches to its end. Where it always leaves, the trap
+    /// after it is dead and goes, with any trap after the loop: an arm that
+    /// ends in a trap reads as never reaching what follows it (PR #293
+    /// review: aqua's `init_standard_pool` returned the payment token as
+    /// its new pool's address).
+    #[test]
+    fn a_fill_with_a_trap_after_its_if_keeps_the_rest_and_a_live_trap() {
+        let fill = |rest: &[WasmInstr], after: &[WasmInstr]| {
+            let lp = WasmInstr::Loop {
+                block_type: BlockType::Empty,
+            };
+            let iff = WasmInstr::If {
+                block_type: BlockType::Empty,
+            };
+            let mut code = vec![blk(), I32Const(0), LocalSet(5), lp];
+            code.extend([LocalGet(5), I32Const(16), I32Eq, iff]);
+            code.extend_from_slice(rest);
+            code.extend([Else]);
+            code.extend([LocalGet(3), I32Const(48), I32Add, LocalGet(5), I32Add]);
+            code.extend([I64Const(2), I64Store(0)]);
+            code.extend([LocalGet(5), I32Const(8), I32Add, LocalSet(5), Br(1)]);
+            code.extend([End]);
+            code.extend_from_slice(after);
+            code.extend([End, Unreachable, End]);
+            structurize(&code)
+        };
+        let is_trap = |b: &StructuredBlock| {
+            matches!(
+                b,
+                StructuredBlock::Instruction(Unreachable) | StructuredBlock::SafetyNetUnreachable
+            )
+        };
+        let unrolled = |rest: &[WasmInstr]| {
+            let mut body = fill(rest, &[Unreachable]);
+            assert_eq!(unroll_fill_loops(&mut body, 100), 1);
+            let StructuredBlock::Block { body: outer, .. } = body.remove(0) else {
+                panic!("{body:#?}");
+            };
+            assert!(!format!("{outer:?}").contains("Loop"), "{outer:#?}");
+            outer
+        };
+        // The rest always leaves: it ends the code, and both traps go.
+        {
+            cov_mark::check!(dead_trap_after_a_fill_dropped);
+            cov_mark::check!(dead_trap_after_spliced_rest_dropped);
+            let outer = unrolled(&[Call(9), Br(2)]);
+            let [.., call, leave] = outer.as_slice() else {
+                panic!("{outer:#?}");
+            };
+            let want = [Call(9), Br(0)].map(StructuredBlock::Instruction);
+            assert_eq!(
+                format!("{:?}", [call, leave]),
+                format!("{:?}", want.each_ref())
+            );
+        }
+        // The rest falls off its end: the trap it runs into stays.
+        {
+            cov_mark::check!(fill_loop_before_a_trap_unrolled);
+            let outer = unrolled(&[Call(9)]);
+            let [.., call, trap, after] = outer.as_slice() else {
+                panic!("{outer:#?}");
+            };
+            assert_eq!(
+                format!("{call:?}"),
+                format!("{:?}", StructuredBlock::Instruction(Call(9)))
+            );
+            assert!(is_trap(trap) && is_trap(after), "{outer:#?}");
+        }
+        // A branch to the rest's end keeps the rest in a block, before the
+        // trap that branch reaches.
+        let outer = unrolled(&[Call(9), BrIf(0), Br(2)]);
+        let [.., StructuredBlock::Block { body: rest, .. }, trap, _] = outer.as_slice() else {
+            panic!("{outer:#?}");
+        };
+        let want = [Call(9), BrIf(0), Br(1)].map(StructuredBlock::Instruction);
+        assert_eq!(format!("{rest:?}"), format!("{want:?}"));
+        assert!(is_trap(trap), "{outer:#?}");
+        // Anything else after the `if` is not this shape.
+        let mut body = fill(&[Call(9), Br(2)], &[Call(7)]);
+        assert_eq!(unroll_fill_loops(&mut body, 100), 0);
     }
 
     #[test]

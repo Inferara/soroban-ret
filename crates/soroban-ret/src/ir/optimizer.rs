@@ -9339,6 +9339,8 @@ fn derive_name_from_expr(expr: &SorobanExpr) -> Option<String> {
                 // Crypto: hashing / signatures
                 "sha256" => Some("hash".to_string()),
                 "keccak256" => Some("hash".to_string()),
+                // The address of a contract the deployer deployed.
+                "deploy" | "deploy_v2" => Some("deployed".to_string()),
                 // unwrap → delegate to inner expression
                 "unwrap" => derive_name_from_expr(object),
                 _ => None,

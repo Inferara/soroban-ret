@@ -547,9 +547,15 @@ fn generate_expr_base(expr: &SorobanExpr) -> TokenStream {
         }
         // A list of nothing but holes panics at its first one, before the
         // call; typed `Vec<Val>` it would be no list of entries (E0308).
+        //
+        // So does a list of entries the lift read as plain vectors, each
+        // the entry's variant name and then a hole (`[Contract, <lost
+        // invocation>]`, blend-backstop's deposit into its pool, issue #68):
+        // the name is a constant, so the first thing each does is panic,
+        // and as a `Vec` of symbols it is no entry either.
         SorobanExpr::AuthorizeAsCurrContract(args)
             if matches!(args.as_ref(), SorobanExpr::VecConstruct(items)
-                if !items.is_empty() && items.iter().all(is_never_rooted)) =>
+                if !items.is_empty() && items.iter().all(is_a_hole_or_a_lost_auth_entry)) =>
         {
             quote! { env.authorize_as_current_contract(todo!("unknown value")) }
         }
@@ -896,6 +902,22 @@ fn generate_expr_base(expr: &SorobanExpr) -> TokenStream {
                 let hash = generate_expr(hash);
                 return quote! { #obj.deploy_v2(#hash, Vec::<soroban_sdk::Val>::new(&env)) };
             }
+            // Constructor arguments written out: each is the `Val` the host
+            // reads, whatever its type. As a plain `vec![..]` they would
+            // have to share one type (E0308, issue #68: Blend's pool
+            // factory passes an address, a name, rates and limits).
+            if let Some(items) = constructor_args_written_out(method, args) {
+                cov_mark::hit!(constructor_args_are_vals);
+                let hash = match &args[0] {
+                    h if is_never_rooted(h) => {
+                        let h = generate_expr(h);
+                        quote! { { let wasm_hash: soroban_sdk::BytesN<32> = #h; wasm_hash } }
+                    }
+                    h => generate_expr(h),
+                };
+                let items = items.iter().map(generate_val_elem);
+                return quote! { #obj.deploy_v2(#hash, vec![&env, #(#items),*]) };
+            }
             // The SDK's `append` (`Bytes`, `Vec`) takes the other collection
             // by reference: `append(&mut self, other: &Self)`. A `!`-rooted
             // argument stays bare — it coerces to the reference (issue #73).
@@ -1226,6 +1248,26 @@ fn generate_expr_base(expr: &SorobanExpr) -> TokenStream {
 
         // A hole of a type `as` cannot cast to (a contract type, a
         // collection): bind it to that type. It panics as before.
+        // A list written out as the `Val`s it holds, and a value as the
+        // `Val` it is (`correctness::val_lists_grown_by_pushes`).
+        SorobanExpr::CastAs { value, target_type }
+            if target_type == "Vec<Val>"
+                && matches!(value.as_ref(), SorobanExpr::VecConstruct(_)) =>
+        {
+            let SorobanExpr::VecConstruct(items) = value.as_ref() else {
+                unreachable!("guarded by matches! on VecConstruct")
+            };
+            let items = items.iter().map(generate_val_elem);
+            quote! { vec![&env, #(#items),*] }
+        }
+        SorobanExpr::CastAs { value, target_type }
+            if target_type == "Val"
+                && !is_never_rooted(value)
+                && !matches!(value.as_ref(), SorobanExpr::StorageGet { .. }) =>
+        {
+            generate_val_elem(value)
+        }
+
         SorobanExpr::CastAs { value, target_type }
             if is_never_rooted(value) && !is_as_castable(target_type) =>
         {
@@ -1397,6 +1439,20 @@ fn scalar_class(e: &SorobanExpr) -> Option<&'static str> {
             ["u32", "i32", "u64", "i64", "u128", "i128"]
                 .into_iter()
                 .find(|t| t == target_type)
+        }
+        _ => None,
+    }
+}
+
+/// The constructor arguments of a `deploy_v2(hash, vec![..])` that names
+/// at least one: its arguments written out as a vector.
+pub(crate) fn constructor_args_written_out<'a>(
+    method: &str,
+    args: &'a [SorobanExpr],
+) -> Option<&'a [SorobanExpr]> {
+    match args {
+        [_, SorobanExpr::VecConstruct(items)] if method == "deploy_v2" && !items.is_empty() => {
+            Some(items)
         }
         _ => None,
     }
@@ -2233,6 +2289,15 @@ fn generate_if_else_chain(scrutinee: &SorobanExpr, arms: &[MatchArm]) -> TokenSt
     generate_if_else_chain_with(scrutinee, arms, |stmts| {
         generate_stmt_list_with(stmts, generate_stmt)
     })
+}
+
+/// `e` is a hole, or an authorization entry read as a plain vector whose
+/// payload is one: its variant's name, a constant, and then a hole.
+fn is_a_hole_or_a_lost_auth_entry(e: &SorobanExpr) -> bool {
+    is_never_rooted(e)
+        || matches!(e, SorobanExpr::VecConstruct(parts)
+            if matches!(parts.as_slice(), [SorobanExpr::SymbolLiteral(_), rest @ ..]
+                if !rest.is_empty() && is_never_rooted(&rest[0])))
 }
 
 /// Emit a match on unit enum variants as an if/else if chain, using tail-expression
@@ -3630,6 +3695,116 @@ mod generate_expr_tests {
         assert!(out.contains("env . invoke_contract :: < u64 >"));
         assert!(out.contains("symbol_short ! (\"add\")"));
         assert!(out.contains("x . into_val (& env)"));
+    }
+
+    /// Blend's pool factory passes an address, a name, rates and limits to
+    /// the pool's constructor (issue #68).
+    #[test]
+    fn constructor_arguments_are_written_as_vals() {
+        cov_mark::check!(constructor_args_are_vals);
+        let deploy = |hash: SorobanExpr| SorobanExpr::MethodCall {
+            object: boxed(SorobanExpr::Param("deployer".into())),
+            method: "deploy_v2".into(),
+            args: vec![
+                hash,
+                SorobanExpr::VecConstruct(vec![
+                    SorobanExpr::Param("admin".into()),
+                    SorobanExpr::Param("name".into()),
+                    SorobanExpr::UnknownVal,
+                ]),
+            ],
+        };
+        let out = s(generate_expr(&deploy(SorobanExpr::Param("hash".into()))));
+        assert!(
+            out.contains("IntoVal :: < _ , Val > :: into_val (& (admin) , & env)")
+                && out.contains("IntoVal :: < _ , Val > :: into_val (& (name) , & env)"),
+            "{out}"
+        );
+        // A hole is the `Val` it is asked to be.
+        assert_eq!(out.matches("into_val").count(), 2, "{out}");
+        // A lost hash still has its type.
+        let out = s(generate_expr(&deploy(SorobanExpr::UnknownVal)));
+        assert!(
+            out.contains("let wasm_hash : soroban_sdk :: BytesN < 32 >"),
+            "{out}"
+        );
+    }
+
+    /// blend-backstop authorizes its deposit into its pool: the entry is
+    /// read as `[Contract, <lost invocation>]` (issue #68).
+    #[test]
+    fn a_lost_authorization_entry_is_a_hole() {
+        let entry = |payload: SorobanExpr| {
+            SorobanExpr::AuthorizeAsCurrContract(boxed(SorobanExpr::VecConstruct(vec![
+                SorobanExpr::VecConstruct(vec![
+                    SorobanExpr::SymbolLiteral("Contract".into()),
+                    payload,
+                ]),
+            ])))
+        };
+        assert_eq!(
+            collapse(&s(generate_expr(&entry(SorobanExpr::UnknownVal)))),
+            "env . authorize_as_current_contract (todo ! (\"unknown value\"))"
+        );
+        let out = s(generate_expr(&entry(SorobanExpr::Param("x".into()))));
+        assert!(out.contains("vec !"), "{out}");
+    }
+
+    #[test]
+    fn a_value_cast_to_val_is_converted() {
+        let one = SorobanExpr::CastAs {
+            value: boxed(SorobanExpr::Param("token".into())),
+            target_type: "Val".into(),
+        };
+        assert_eq!(
+            collapse(&s(generate_expr(&one))),
+            "IntoVal :: < _ , Val > :: into_val (& (token) , & env)"
+        );
+        let list = SorobanExpr::CastAs {
+            value: boxed(SorobanExpr::VecConstruct(vec![SorobanExpr::SymbolLiteral(
+                "deposit".into(),
+            )])),
+            target_type: "Vec<Val>".into(),
+        };
+        let out = s(generate_expr(&list));
+        assert!(
+            out.starts_with("vec ! [& env , IntoVal :: < _ , Val > :: into_val"),
+            "{out}"
+        );
+        // A read with a default keeps the default's type, and its result
+        // is converted (PR #293 review: `get::<_, Val>(..).unwrap_or(0)` is
+        // no Rust).
+        let read = |own: &str, miss: SorobanExpr| SorobanExpr::CastAs {
+            value: boxed(SorobanExpr::CastAs {
+                value: boxed(SorobanExpr::StorageGet {
+                    storage_type: StorageType::Instance,
+                    key: boxed(SorobanExpr::SymbolLiteral("K".into())),
+                    unwrap: false,
+                    on_missing: Some(boxed(miss)),
+                }),
+                target_type: own.into(),
+            }),
+            target_type: "Val".into(),
+        };
+        assert_eq!(
+            collapse(&s(generate_expr(&read("_", SorobanExpr::U32Literal(0))))),
+            "IntoVal :: < _ , Val > :: into_val (& (env . storage () . instance () . get :: < _ , _ > (& symbol_short ! (\"K\")) . unwrap_or (0)) , & env)"
+        );
+        let out = collapse(&s(generate_expr(&read(
+            "Vec<Val>",
+            SorobanExpr::CollectionNew("Vec".into()),
+        ))));
+        assert!(
+            out.contains("get :: < _ , Vec < Val > >") && out.starts_with("IntoVal"),
+            "{out}"
+        );
+        assert!(
+            SorobanExpr::CyclicSlot {
+                frame_id: 0,
+                offset: 16
+            }
+            .is_never_rooted()
+        );
     }
 
     #[test]

@@ -9032,15 +9032,38 @@ impl<'a> LiftContext<'a> {
                     let mut expr = expr;
                     number_call_site(&mut expr);
 
-                    // Push result(s) onto stack
-                    for _ in 0..num_results {
-                        self.stack
-                            .push(StackVal::HostCallResult(Shared::new(expr.clone())));
+                    // A deployment is made once, whatever reads the address
+                    // it returns. Left as its expression, each reader of a
+                    // copy printed the deployment again (issue #68: Blend's
+                    // pool factory stores the new pool's address, extends
+                    // its entry and publishes it, and printed three
+                    // deployments). It is bound here, under a name of its
+                    // own, and its readers read the binding.
+                    let bound_here = num_results == 1 && is_a_deployment(&expr);
+                    if bound_here {
+                        cov_mark::hit!(deployment_bound_where_it_is_made);
+                        let id = {
+                            let mut ctr = self.next_frame_id.borrow_mut();
+                            *ctr += 1;
+                            PROTO_BINDING_BASE + *ctr
+                        };
+                        self.stmts.push(SorobanStmt::Let {
+                            name: format!("var_{id}"),
+                            mutable: false,
+                            value: expr.clone(),
+                        });
+                        self.stack.push(StackVal::LetBinding(id));
+                    } else {
+                        // Push result(s) onto stack
+                        for _ in 0..num_results {
+                            self.stack
+                                .push(StackVal::HostCallResult(Shared::new(expr.clone())));
+                        }
                     }
 
                     // Struct constructs are value expressions, not side-effecting statements.
                     // They are consumed via the stack when used as arguments or return values.
-                    if is_struct_construct {
+                    if is_struct_construct || bound_here {
                         self.found_host_calls = true;
                     } else {
                         // Only emit meaningful expressions
@@ -12164,12 +12187,105 @@ impl<'a> LiftContext<'a> {
             arm_stmts.push(SorobanStmt::Return(Some(SorobanExpr::Void)));
             return true;
         }
+        // An arm that ends `..; block { ..; return } unreachable`: the
+        // `return` is the block's last instruction, not the arm's, and
+        // every other way out of the block ends at the trap after it. The
+        // paths that reach the `return` leave the function there too, and
+        // with no statement for it they ran on into what follows the `if`
+        // (issue #68: reflector's `extend_asset_ttl` stored the new
+        // expiration and read as failing with `AssetMissing`). The value
+        // is a hole, and the `return` is written under the same two
+        // conditions as below: every branch out of the arm goes to a label
+        // that traps, and the function returns a value.
+        if self.inline_depth == 0
+            && returns_a_value(self.return_type)
+            && ends_in_a_block_that_returns(arm)
+            && !arm_stmts.last().is_some_and(is_terminator_stmt)
+        {
+            let only_to_traps = ARM_TRAP_LABELS.with(|t| {
+                t.borrow()
+                    .get(&(arm.as_ptr() as usize))
+                    .is_some_and(|labels| !leaves_arm_but_to_trap(arm, 0, labels))
+            });
+            if !only_to_traps {
+                return false;
+            }
+            // The block's `return` may be written already, where the lift
+            // read the block's own test: `block { br_if 0 (b != 6); return
+            // 10 } unreachable` is `if b == 6 { return 10; }`. What reaches
+            // the arm's end then is the trap after the block, and a
+            // `return` there would say that path returns (PR #295 review).
+            // The trap is written when that statement can only stand for
+            // the block's `return`: the arm holds no other, and calls no
+            // function of the module, whose own `return` an inlined body
+            // may carry. With another, the arm is left as it was.
+            if arm_stmts
+                .last()
+                .is_some_and(|s| count_returns(std::slice::from_ref(s)) > 0)
+            {
+                use crate::wasm::ir::WasmInstr;
+                let module = self.wasm_module;
+                let only_that_return = count_instrs(arm, &|i| matches!(i, WasmInstr::Return)) == 1
+                    && count_instrs(arm, &|i| match i {
+                        WasmInstr::Call(f) => module.imports.get_by_index(*f).is_none(),
+                        WasmInstr::CallIndirect(_) => true,
+                        _ => false,
+                    }) == 0;
+                if only_that_return {
+                    cov_mark::hit!(arm_end_after_a_written_return_is_the_trap);
+                    arm_stmts.push(SorobanStmt::Expr(SorobanExpr::Panic));
+                }
+                return false;
+            }
+            cov_mark::hit!(return_in_a_block_of_an_arm_is_a_hole);
+            self.push_arm_return_of_a_lost_value(arm_ctx, arm_stmts);
+            return false;
+        }
         // Outside an exact `if`, the generic lift drops a branch out of the
         // arm without a trace: an arm with one may not reach its `return`
         // at all (band's `is_relayer` traps first when it has no admin). The
         // one branch allowed is the trap on a failed decode of a call the
         // lift typed, which the typed call makes itself.
         if !exact && escaping_branches_untraced(arm, 0) {
+            // The arm still ends in the function's `return` on the paths
+            // that reach its end, and with no statement there they run on
+            // into what follows the `if` (issue #68: ybx-claim's `claim`
+            // transferred, published, and then read as failing with
+            // `AlreadyClaimedError`). What it returns is not known here:
+            // the paths that left may not have been through the code that
+            // made the value on the stack. A hole says so.
+            //
+            // Only where every branch out of the arm goes to a label that
+            // traps, as for a `()` function above. One that lands on code
+            // which runs and goes on is a path the lift reads as reaching
+            // the arm's end: a `return` there would end it, and the code
+            // it really runs, after the `if`, would read as skipped (PR
+            // #294 review: `if has(k1) { if a > 5 { br_if 0 }; set(k1);
+            // return 10 } set(k2); 7`). And only where a value is
+            // returned: a `()` success has none to lose, and codegen
+            // writes its `Ok(())` at the function's end.
+            if self.inline_depth == 0
+                && returns_a_value(self.return_type)
+                && matches!(
+                    arm.last(),
+                    Some(super::structurize::StructuredBlock::Instruction(
+                        crate::wasm::ir::WasmInstr::Return
+                    ))
+                )
+                && !arm_stmts.last().is_some_and(is_terminator_stmt)
+            {
+                let only_to_traps = ARM_TRAP_LABELS.with(|t| {
+                    t.borrow()
+                        .get(&(arm.as_ptr() as usize))
+                        .is_some_and(|labels| !leaves_arm_but_to_trap(arm, 0, labels))
+                });
+                if only_to_traps {
+                    cov_mark::hit!(arm_return_with_untraced_exits_is_a_hole);
+                    self.push_arm_return_of_a_lost_value(arm_ctx, arm_stmts);
+                } else {
+                    cov_mark::hit!(arm_return_left_out_where_a_branch_runs_on);
+                }
+            }
             return false;
         }
         if self.inline_depth != 0
@@ -12213,6 +12329,42 @@ impl<'a> LiftContext<'a> {
         }
         arm_stmts.push(SorobanStmt::Return(Some(value)));
         false
+    }
+
+    /// Write the `return` of an arm whose value is not known, because
+    /// branches left the arm unread: a hole. One value is kept. Where the
+    /// arm's last statement is a host call and its result is what the
+    /// `return` takes off the stack, every path to the `return` has just
+    /// made that call, and the call is taken back into the `return`, as
+    /// for an exact arm. With a hole there the call's value, which read as
+    /// the function's result while the `if` ended the function, would be
+    /// discarded (PR #295 review: `.. else { block { br_if 0 (!has(b));
+    /// return get(b) } unreachable }`).
+    fn push_arm_return_of_a_lost_value(
+        &self,
+        arm_ctx: &LiftContext<'a>,
+        arm_stmts: &mut Vec<SorobanStmt>,
+    ) {
+        if let Some(top @ StackVal::HostCallResult(_)) = arm_ctx.stack.last()
+            && !stack_val_contains_unknown(top)
+        {
+            let e = stack_val_to_expr(
+                top,
+                self.params,
+                self.registry,
+                Some(&self.frame_slots.borrow()),
+            );
+            let value = narrow_to_bool(host_get_unwrapped(e), self.return_type);
+            if !matches!(value, SorobanExpr::Void | SorobanExpr::UnknownVal)
+                && matches!(arm_stmts.last(), Some(SorobanStmt::Expr(e)) if *e == value)
+            {
+                cov_mark::hit!(arm_return_takes_back_its_last_call);
+                arm_stmts.pop();
+                arm_stmts.push(SorobanStmt::Return(Some(value)));
+                return;
+            }
+        }
+        arm_stmts.push(SorobanStmt::Return(Some(SorobanExpr::UnknownVal)));
     }
 
     /// A `block` whose tested branch was taken as always passing (a `Val`
@@ -16841,7 +16993,9 @@ impl<'a> LiftContext<'a> {
     /// `get(k).unwrap_or(0)` off the branch that skips the read), but a
     /// constant is one path's, and taken as the join it folds every test of
     /// it (blend-backstop's `Option` tag set to `0` on a `br` path and `1`
-    /// on the fall-through, read as always `Some`).
+    /// on the fall-through, read as always `Some`). A collection made empty
+    /// counts as one ([`is_path_constant`]): it is the default of a read
+    /// whose stored value took the branch.
     #[inline(never)]
     fn close_block_exits(&mut self, opened: Vec<usize>) {
         // The block's own branches are forgotten here: addresses are reused
@@ -16868,6 +17022,11 @@ impl<'a> LiftContext<'a> {
                     && cur != v
                 {
                     cov_mark::hit!(block_exit_local_differs);
+                    if matches!(cur, StackVal::HostCallResult(e)
+                        if matches!(**e, SorobanExpr::CollectionNew(_)))
+                    {
+                        cov_mark::hit!(block_exit_empty_collection_is_one_paths);
+                    }
                     *cur = StackVal::Unknown;
                     // Unknown but not stale: a later guard that tests it
                     // keeps a hole for its condition (PR #197 review).
@@ -20582,6 +20741,13 @@ thread_local! {
     /// ([`crate::ir::CallSite`]): one for each call instruction it reads, in
     /// every inlined helper too, so no two calls of a function share one.
     static LAST_CALL_SITE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// A contract deployed by the deployer: `deploy` or `deploy_v2` on
+/// `env.deployer().with_address(..)`.
+fn is_a_deployment(expr: &SorobanExpr) -> bool {
+    matches!(expr, SorobanExpr::MethodCall { method, .. }
+        if matches!(method.as_str(), "deploy" | "deploy_v2"))
 }
 
 /// Number `expr` if it is a contract call: this call instruction, and no
@@ -28799,10 +28965,17 @@ fn byte_ranges_overlap(a: u32, aw: u32, b: u32, bw: u32) -> bool {
 /// (the SDK's enum encoder picks its variant's name in an `if`, and the walk
 /// reaching the join with one arm's name built every element as that
 /// variant, issue #149: lightecho's `Asset::Stellar` for an `Other` too).
+/// Or a collection made empty: the default of a read whose other path, the
+/// stored value, branched past it (issue #68: Blend backstop's
+/// `dequeue_withdrawal` popped its entries off a new `Vec`, where the
+/// contract pops the user's stored queue).
 fn is_path_constant(v: &StackVal) -> bool {
     match v {
         StackVal::I32(_) | StackVal::I64(_) => true,
-        StackVal::HostCallResult(e) => matches!(**e, SorobanExpr::SymbolLiteral(_)),
+        StackVal::HostCallResult(e) => matches!(
+            **e,
+            SorobanExpr::SymbolLiteral(_) | SorobanExpr::CollectionNew(_)
+        ),
         _ => false,
     }
 }
@@ -40529,6 +40702,17 @@ fn detect_memory_copy_loop(
                     need -= 1;
                 }
                 WasmInstr::I32Add => need += 1,
+                // `x - C`, the constant on top: wasm-opt writes `x + 64` as
+                // `x - (-64)` (issue #68: aqua's `set_rewards_state` copies
+                // its event's topics from there).
+                WasmInstr::I32Sub => {
+                    k = k.checked_sub(1)?;
+                    let WasmInstr::I32Const(c) = all_instrs[k] else {
+                        return None;
+                    };
+                    cov_mark::hit!(copy_loop_address_by_a_subtraction);
+                    konst = konst.checked_add(c.checked_neg()?)?;
+                }
                 _ => return None,
             }
         }
@@ -44053,6 +44237,54 @@ fn is_symbol_builder(module: &WasmModule, func_idx: u32) -> bool {
             && ft.results.as_slice() == [WasmType::I64]
     }) && func_reaches_symbol_encoder(module, func_idx, 0)
         || is_symbol_from_lm_builder(module, func_idx)
+}
+
+/// Does a function of this declared return type return a value its body
+/// writes? Not one that returns nothing, nor a `Result` whose success is
+/// `()`: codegen writes that `Ok(())` at the function's end.
+fn returns_a_value(return_type: &Option<ScSpecTypeDef>) -> bool {
+    match return_type {
+        None | Some(ScSpecTypeDef::Void) => false,
+        Some(ScSpecTypeDef::Result(r)) => !crate::codegen::module::is_unit_ok_type(&r.ok_type),
+        Some(_) => true,
+    }
+}
+
+/// How many instructions of `seq`, nested ones included, `pred` takes.
+fn count_instrs(
+    seq: &[super::structurize::StructuredBlock],
+    pred: &dyn Fn(&crate::wasm::ir::WasmInstr) -> bool,
+) -> usize {
+    use super::structurize::StructuredBlock as SB;
+    seq.iter()
+        .map(|b| match b {
+            SB::Instruction(i) => usize::from(pred(i)),
+            SB::Block { body, .. } | SB::Loop { body, .. } => count_instrs(body, pred),
+            SB::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => count_instrs(then_body, pred) + count_instrs(else_body, pred),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// `seq` ends `block { ..; return } unreachable`, the block's last
+/// instruction the function's own `return` (through further blocks of the
+/// same form).
+fn ends_in_a_block_that_returns(seq: &[super::structurize::StructuredBlock]) -> bool {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as W;
+    let [
+        ..,
+        SB::Block { body, .. },
+        SB::Instruction(W::Unreachable) | SB::SafetyNetUnreachable,
+    ] = seq
+    else {
+        return false;
+    };
+    matches!(body.last(), Some(SB::Instruction(W::Return))) || ends_in_a_block_that_returns(body)
 }
 
 /// As [`branch_escapes`], except a `br_if` that is the trap on a failed
@@ -53911,6 +54143,43 @@ mod tests {
         assert_eq!((info.base_local, info.counter_local), (0, 1));
         assert_eq!((info.limit, info.step), (24, 8));
         assert!(info.continue_test);
+
+        // wasm-opt writes `base + 64` as `base - (-64)` (issue #68: the
+        // topics of aqua's `set_rewards_state` are copied from there).
+        {
+            cov_mark::check!(copy_loop_address_by_a_subtraction);
+            let copy = [
+                WI::LocalGet(0),
+                WI::I32Const(16),
+                WI::I32Add,
+                WI::LocalGet(1),
+                WI::I32Add,
+                WI::LocalGet(0),
+                WI::I32Const(-64),
+                WI::I32Sub,
+                WI::LocalGet(1),
+                WI::I32Add,
+                WI::I64Load(0),
+                WI::I64Store(0),
+                WI::LocalGet(1),
+                WI::I32Const(8),
+                WI::I32Add,
+                WI::LocalSet(1),
+                WI::Br(1),
+            ];
+            let body = [
+                SB::Instruction(WI::LocalGet(1)),
+                SB::Instruction(WI::I32Const(16)),
+                SB::Instruction(WI::I32Ne),
+                SB::IfElse {
+                    block_type: BlockType::Empty,
+                    then_body: copy.iter().cloned().map(SB::Instruction).collect(),
+                    else_body: Vec::new(),
+                },
+            ];
+            let info = detect_memory_copy_loop(&body).expect("a copy loop");
+            assert_eq!((info.src_base, info.dest_base), (64, 16));
+        }
 
         // `i != 24; br_if 1` leaves the loop at once when entered at 0: no
         // word is copied, so there is no copy to model.

@@ -7,6 +7,338 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a function ran on into a failure when its `return` ends a block inside an `if` (issue #68)
+
+reflector's `extend_asset_ttl` burns the sponsor's fee, stores the
+asset's new expiration and returns it. It read as storing the expiration
+and then failing:
+
+```rust
+                env.storage()
+                    .instance()
+                    .set(&String::from_str(&env, "expiration"), &var_1048595);
+            }
+            panic_with_error!(&env, Error::AssetMissing);
+```
+
+The arm of that `if` ends `..; block { ..; return } unreachable`: the
+function's `return` is the last instruction of a block, and every other
+way out of the block is the trap after it. An arm's `return` was written
+only where it is the arm's own last instruction, so this one had no
+statement, and the paths that reach it ran on into what follows the
+`if`. It is written now, under the conditions of an arm's own `return`:
+every branch out of the arm goes to a label that only traps, and the
+function returns a value. That value is a hole, with one exception:
+where the arm's last statement is a host call and the `return` takes
+its result, the call is returned (`return get(b)` stays the read it
+was).
+
+Where the block's own test was read, its `return` is written under
+that test already (`if b == 6 { return 10; }`). What reaches the arm's
+end then is the trap after the block, and it is written as `panic!()`,
+when the arm holds no other `return` and calls no function of the
+module. With another `return` in the arm, such an arm is left as it
+was.
+
+```rust
+                    .set(&String::from_str(&env, "expiration"), &var_1048595);
+                return todo!("unknown value");
+            }
+            panic_with_error!(&env, Error::AssetMissing);
+```
+
+**What changed in the output**
+
+- **reflector** (both builds) `extend_asset_ttl`: as above.
+- **aqua-rewards** `claim` returns after its last read instead of
+  failing with `ClaimKilled`.
+- No fixture and no test build changes.
+- Over the corpus: `todo!("unknown value")` 6943 → 6946, the three
+  `return`s. Restoration: 87.3%, as before.
+- Equivalence gate: 0 divergences, and the same counts as before
+  (22350 cases reach a hole, in 229 functions): an earlier hole stops
+  these three functions in every case the gate runs.
+
+**Still wrong.** The value these functions return is a hole.
+aqua-rewards' `apply_upgrade` still runs on into
+`ValueNotInitialized`: its `return` is lost another way. A function
+whose success is `()` and whose arm has this shape still runs on into
+the code after the `if`.
+
+### Fixed — a function ran on into an unrelated failure after its own `return`, and a queue was popped off a list just made (issue #68)
+
+ybx-claim's `claim` transfers the tokens, publishes `dist_claim`, and
+returns. It read as doing all that and then failing:
+
+```rust
+            env.events().publish(.., var_3);
+        }
+        panic_with_error!(&env, ContractError::AlreadyClaimedError)
+    }
+```
+
+The walk has no statement for a `return` at the function's own level:
+it reads the result off the stack at the function's end. An arm of an
+`if` that ends in `return` never gets there, so the arm is given an
+explicit `return` with the value on its stack. That was declined
+whenever a branch leaves the arm untraced, because the paths that left
+may not have run the code that made the value. Declining left no
+statement at all, and the paths that do reach the arm's end ran on into
+whatever follows the `if`. The `return` is now written, with a hole for
+the value, where every branch out of the arm goes to a label that only
+traps. An arm with a branch to code that runs and goes on keeps none, as
+before: the lift reads that path as reaching the arm's end, and a
+`return` there would hide the code it really runs. Nor does a function
+whose success is `()`, which has no value to lose:
+
+```rust
+            env.events().publish(.., var_3);
+            return todo!("unknown value");
+        }
+        panic_with_error!(&env, ContractError::AlreadyClaimedError)
+    }
+```
+
+**A read guessed from a function's name is gone.** A stage wrote a
+function whose body was nothing but a hole as a storage read, when the
+function's name contained the name of a key variant taking its one
+parameter: `is_relayer(address)` as
+`env.storage().persistent().get(&DataKey::Relayer(address)).unwrap()`.
+band's `is_relayer` tests its instance storage with `has`, and traps
+when there is no admin. The stage fired on none of the 24 mainnet
+contracts, the 97 fixtures or the 2234 test builds, and would have fired
+on band with the change above. A body left with only `return todo!()`
+is now rebuilt with the reads the optimizer dropped as orphans, as an
+emptied body already was, so band's `is_relayer` is unchanged.
+
+**An empty collection made on one path is not the value at the join.**
+Blend backstop reads a user's balance with a default: no shares and an
+empty withdrawal queue. In the bytecode the stored balance's path
+branches past the default (`block { if has { ..decode..; br 1 } q4w =
+vec_new() }`), and the walk, which reads both in a row, took the new
+vector for the queue. `dequeue_withdrawal` read:
+
+```rust
+let mut vec = Vec::<Val>::new(&env);
+..
+vec.last();
+..
+vec.pop_back();
+```
+
+where the contract pops the user's stored queue. At the end of a block,
+a local the walk holds as a constant, which a branch out of the block
+carried with another value, was already unknown; a collection made
+empty now counts as such a constant. The three calls are holes.
+
+**What changed in the output**
+
+- **ybx-claim** `claim`: `return todo!(..)` after its event, as above.
+- **comet**: `swap_exact_amount_in`, `swap_exact_amount_out`,
+  `dep_tokn_amt_in_get_lp_tokns_out` and
+  `dep_lp_tokn_amt_out_get_tokn_in` return after their last store
+  instead of failing with `ErrFreezeOnlyWithdrawals`;
+  `wdr_tokn_amt_in_get_lp_tokns_out` and
+  `wdr_tokn_amt_out_get_lp_tokns_in` instead of `ErrNotBound`.
+- **blend-backstop** `queue_withdrawal` returns after its event instead
+  of failing with `BalanceError`; `dequeue_withdrawal` no longer makes
+  a vector to pop.
+- soroban-sdk 30.1.0 fixture `test_encode_shapes`, `sum_authed`: the
+  two `require_auth` calls and the `TooBig` check stand at the
+  function's level, where the whole body was under `if todo!(..)`. The
+  parameters' joined type checks fold away now that the arm's `return`
+  is a statement.
+- Functions that end in a loop or a call end in
+  `todo!("unknown value")` where codegen wrote
+  `todo!("decompiled return value")` (band `get_ref_data` and
+  `get_reference_data`, aqua-amm `get_total_liquidity`, each Blend pool's
+  `gulp`).
+- Over the corpus: `todo!("unknown value")` 6929 → 6943, nine of them the
+  new `return`s.
+- Restoration over the corpus: 87.3%, as before.
+- Equivalence gate: 0 divergences, as before. Cases that reach a hole:
+  22602 → 22350, in 229 functions as before; the case ceiling is lowered
+  to that. All of it is `sum_authed`, whose contract goes from 48.4% of
+  its 744 cases matching to 82.3%: a call that fails with `TooBig` now
+  matches.
+
+**Still wrong.** reflector's `extend_asset_ttl` and aqua-rewards'
+`apply_upgrade` still run on into the failure after their recovered
+code; their `return` is lost another way. The functions that now end in
+`return todo!(..)` return a hole where the contract returns a value.
+
+### Fixed — code after an array fill that ends in a trap was dropped, and a deployment was printed once per reader (issue #68)
+
+Blend's pool factory `deploy` deploys a pool, records its address and
+publishes it. The decompiled function made no deployment, wrote nothing
+and published nothing, with no marker where that code had been. It now
+reads
+
+```rust
+let deployed = env
+    .deployer()
+    .with_address(
+        env.current_contract_address(),
+        env.crypto().keccak256(todo!("unknown value")),
+    )
+    .deploy_v2(
+        {
+            let typed_hole: BytesN<32> = todo!("unknown value");
+            typed_hole
+        },
+        vec![
+            &env,
+            IntoVal::<_, Val>::into_val(&(admin), &env),
+            IntoVal::<_, Val>::into_val(&(name), &env),
+            IntoVal::<_, Val>::into_val(&(oracle), &env),
+            IntoVal::<_, Val>::into_val(&(backstop_take_rate), &env),
+            IntoVal::<_, Val>::into_val(&(max_positions), &env),
+            todo!("unknown value"),
+            todo!("unknown value"),
+            todo!("unknown value"),
+        ],
+    );
+env.storage().persistent().set::<_, soroban_sdk::Val>(
+    &PoolFactoryDataKey::Contracts(deployed.clone()),
+    todo!("unknown value"),
+);
+env.storage().persistent().extend_ttl(
+    &vec![&env, todo!("unknown value"), deployed.clone()],
+    1728000,
+    2073600,
+);
+env.events().publish(
+    Vec::<Val>::from_array(&env, [todo!("unknown value")]),
+    deployed.clone(),
+);
+return deployed;
+```
+
+rustc compiles `[CONST; N]` to a loop whose exit arm holds the rest of
+the function, and `unroll_fill_loops` rewrites that loop as its stores
+followed by the rest. One form of the loop ends in a trap after its
+`if`, reached where the rest falls off its arm. The pass did not know
+that form: the loop stayed, the walk does not follow a loop it cannot
+count, and everything in the exit arm went with it. The loop is now
+unrolled, and the rest stands where it was. Where the rest can fall off
+its end, the trap stays after it. Where it always leaves, by the
+function's `return` or by a branch out, the trap is dead and is
+dropped: the walk reads an arm that ends in a trap as never reaching
+what follows it, and what the rest had put in its locals was lost there
+(aqua's `init_standard_pool` returned its payment token as the address
+of the pool it had just deployed).
+
+A second fault showed in the recovered code. A deployment's result was
+kept as the call's expression, so each place that read the new address
+printed the call again: two deployments in aqua-rewards' `initialize`
+and `initialize_all` before this change, and three in the pool
+factory's recovered code.
+A deployment is now bound where it is made (`let deployed = ..`), and
+its readers read the binding. A reader that takes the address by value
+(a key's payload, a list's item, an event's data) moves it, so every
+such reader but the last read of all takes a copy.
+
+The recovered code had values the output could not type, which are now
+written as what they are:
+
+- constructor arguments are each the `Val` the host reads, whatever
+  their types;
+- an event's topics that start as `vec![&env, name]` and have other
+  values pushed are a list of `Val`s (aqua-rewards' `deposit` and
+  `withdraw` push the pool's two token addresses);
+- an assignment of a variable, a constant or a field to a name nothing
+  reads afterwards is dropped (a wasm local reused for a string and an
+  address joined the two in one untyped assignment). Where it was the
+  last statement of a function that returns a value, a hole stands in
+  its place, so the statement before it does not read as the value
+  returned; a name declared with no value (`let mut x;`) keeps its
+  assignments, which give it its type;
+- a list of nothing but holes that a function returns is one hole; a
+  list that only has holes written or pushed into it, and is stored or
+  published, is a list of `Val`s; a read passed to a contract call is a
+  `Val`;
+- an authorization entry whose invocation is lost is a hole;
+- a digest bound to a name is written as the bytes it holds
+  (`name.to_bytes()`) where it keys a map or is returned as a declared
+  `BytesN<32>`, as a digest written in place already was.
+
+A copy loop that takes its source address by a subtraction
+(`frame - (-64)`, which is how wasm-opt writes `frame + 64`) is read as
+one: aqua-rewards' `set_rewards_state` copies its event's topics from
+there.
+
+Two values in aqua-rewards' recovered code were wrong, not merely
+untyped, and are holes now: `gauge_schedule_reward` published a
+contract call's `Address` result as its event's topics, and
+`gauges_get_reward_info`, which returns a map of maps, stored a map
+into itself. The topics vector and the outer map the contract built
+are lost.
+
+Measured on the 24 mainnet contracts (14 change; of the 97 fixtures the
+two large real contracts `aquarius` and `blend` change, and no output of
+the 2234 test builds does):
+
+- **blend-pool-factory** `deploy`: the deployment, the record of the
+  pool's address, its lifetime extension, the event and the address
+  returned, as above.
+- **reflector** (both builds) `extend_asset_ttl`: the `burn` call on the
+  fee token and the write of the `expiration` list.
+- **soroswap router** and **phoenix**: a `swap` call on the pair or
+  pool. **aqua-amm** `estimate_swap` makes its call to the pool, and
+  `distribute_outstanding_reward` its `transfer_from`.
+  `init_standard_pool` calls the new pool's `initialize_all`, records
+  the pool, publishes `add_pool` and returns
+  `(hash_13.to_bytes(), deployed)`.
+- **aqua-rewards**: `set_rewards_state` and aqua-amm's
+  `pool_gauge_switch_token` publish their events once, with their
+  topics, where each stood in a `loop` on a hole. `commit_upgrade` ends
+  in `return;` after its event, and `gauge_schedule_reward` fails with
+  `Unauthorized` in its `else` only.
+- **ybx-claim**: a `loop` around its `dist_claim` event, which the
+  contract does not have, is gone.
+- Over the corpus: contract calls 270 → 311, events 143 → 157, storage
+  writes 841 → 890. `todo!("unknown value")` 6426 → 6929: the recovered
+  code has unknown values in it, where before there was no code and no
+  marker. All 24 contracts compile, as before.
+- Restoration over the corpus: 87.1% → 87.3%.
+- Equivalence gate: 0 divergences, as before. Matched cases that
+  publish an event: 344 → 368, in 16 → 17 functions; that write to the
+  ledger: 4081 → 4105, in 85 → 86 functions; that record an
+  authorization: 521 → 545, in 41 → 42 functions.
+- Cases that reach a hole: 22478 → 22602, in 230 → 229 functions; the
+  case ceiling is raised and the function ceiling lowered to those.
+  aqua-amm has fewer (87.2% → 88.4% of its cases match):
+  `pool_gauge_switch_token` publishes its event with no loop on a hole
+  around it, and `swap_chained` no longer declares a hole at its start.
+  aqua-rewards has more (88.9% → 86.0%): its recovered code has unknown
+  values, and a case that runs into one is counted here where it matched
+  before.
+
+**Still wrong.** Where the recovered code ends in the function's
+`return` and code before it branches out of the same arm, the `return`
+is not written, and the output runs on into what follows the `if`.
+ybx-claim's `claim` transfers the tokens, publishes `dist_claim` and
+then reads as failing with `AlreadyClaimedError`; reflector's
+`extend_asset_ttl` stores the new expiration and then reads as failing
+with `AssetMissing`; aqua-rewards' `apply_upgrade` makes its recovered
+`upgrade` calls and then reads as failing with `ValueNotInitialized`.
+Before this change ybx-claim's event stood in a `loop` that never
+ended, and the other two had none of that code.
+
+The value the pool factory's `deploy` stores under the pool's address is
+a hole.
+
+aqua-rewards' `gauge_schedule_reward` now declares the start time its
+recovered call and event read as `let mut var_8 = todo!(..)` at the top
+of the function, set under `if start_at.is_some()`. Every case of that
+function stops there, before its `require_auth`.
+
+aqua-amm's `swap_chained` sent its final `transfer` to `token_in`, the
+first hop's token; with the swap call in the loop recovered, the token
+is a hole. aqua-rewards' `claim_protocol_fees` named the token of its
+one `transfer` as `token_a`; it transfers two, and the token is a hole
+now.
+
 ### Fixed — a helper's code after an array fill was dropped where the helper is inlined (issue #68)
 
 aqua-rewards has a helper that reads the pool's fee and reserves and

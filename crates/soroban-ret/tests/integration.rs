@@ -1908,6 +1908,7 @@ fn aquarius_estimate_swap_recovers_first_index_of_unwrap() {
         }
     }
     let body = &after[..end];
+    let body = &squashed(body).replace(' ', "");
     assert!(
         body.contains("first_index_of(token_in.clone()).unwrap()")
             && body.contains("first_index_of(token_out.clone()).unwrap()"),
@@ -2313,7 +2314,9 @@ fn fixed_point_helper_calls_are_holes_not_loops() {
         decompile(pool).expect("blend-fixed-pool should decompile")
     };
     let loops = src.matches("while !todo!(").count();
-    assert!(loops <= 9, "{loops} loops over a hole");
+    // One of them stands in code after an array fill, dropped before
+    // issue #68.
+    assert!(loops <= 10, "{loops} loops over a hole");
     assert_in_fn(
         &src,
         "pub fn gulp",
@@ -3650,7 +3653,9 @@ fn each_value_of_a_reused_slot_gets_its_own_name() {
         init.contains("letcore_data=env.storage().instance().get::<_,CoreData>(&CoreDataKeys::CoreData).unwrap();"),
         "{init}"
     );
-    assert!(init.contains("vp=core_data.adm;"), "{init}");
+    // Nothing reads the slot after the admin field is put in it: that
+    // assignment is gone (issue #68).
+    assert!(!init.contains("vp=core_data.adm;"), "{init}");
     // The slot's own init was the KEY of that read — the lost default arm — and
     // is a hole, not a `CoreDataKeys` value (stage 4m6 through a bound read).
     assert!(!init.contains("letmutvp=CoreDataKeys::CoreData;"), "{init}");
@@ -5908,14 +5913,16 @@ fn sdk30_1_arithmetic_is_read_or_left_a_hole() {
 /// - `store_larger`: the guard's passing arm leaves the value block with the
 ///   small form, the object built after it. The guard is read, and the store
 ///   is not shown without it.
-/// - `sum_authed`: the body behind the joined type checks ends in a `return`
-///   the walk has no statement for, its failures in shared blocks after the
-///   `if`. Folding the checks away would leave those blocks as the end of
-///   every call, so the test stays unknown and the output says so.
+/// - `sum_authed`: the body behind the joined type checks ends in a
+///   `return`, its failures in shared blocks after the `if`. The `return`
+///   is written, with a hole for the sum (the arm's branches out are not
+///   traced, issue #68), so the checks fold away and the body stands where
+///   the `if` was. With no statement for the `return`, the test was kept
+///   unknown instead, the whole body under it (PR #280 review).
 #[test]
 fn sdk30_1_small_contract_layouts_keep_their_guards() {
     cov_mark::check!(two_exit_encode_arm_small_form_carried_out);
-    cov_mark::check!(joined_tag_checks_with_a_lost_exit_stay_unknown);
+    cov_mark::check!(arm_return_with_untraced_exits_is_a_hole);
     let src = decompile(include_bytes!(
         "../../../tests/fixtures/sdk30_1/test_encode_shapes.wasm"
     ))
@@ -5927,14 +5934,12 @@ fn sdk30_1_small_contract_layouts_keep_their_guards() {
          env.storage().instance().set(&symbol_short!(\"k\"), &a); }",
         "{src}"
     );
-    let sum = fn_body_squashed(&src, "sum_authed");
-    assert!(
-        sum.starts_with("{ if todo!(\"unknown value\") { a.require_auth(); b.require_auth();"),
-        "the body stays under an unknown test:\n{src}"
-    );
-    assert!(
-        !sum.ends_with("panic_with_error!(&env, Error::TooBig) }"),
-        "the function does not end in the guard's failure:\n{src}"
+    assert_eq!(
+        fn_body_squashed(&src, "sum_authed"),
+        "{ a.require_auth(); b.require_auth(); \
+         if c > d { panic_with_error!(&env, Error::TooBig); } \
+         todo!(\"unknown value\") }",
+        "{src}"
     );
 }
 
@@ -7401,9 +7406,11 @@ fn arb_bot_init_refuses_a_second_call() {
         ),
         "init refuses a second call:\n{src}"
     );
+    // The length the lift wrote a `Val` field into is read by nothing
+    // afterwards: the assignment is gone (issue #68), not a hole.
     assert!(
-        flat.contains(".0 .2;") && flat.contains("len = todo!(\"unknown value\");"),
-        "yeet reads tuple fields, and holes the conflated length:\n{src}"
+        flat.contains(".0 .2;") && !flat.contains("len = todo!"),
+        "yeet reads tuple fields, and assigns no conflated length:\n{src}"
     );
 }
 
@@ -7839,6 +7846,129 @@ fn aqua_rewards_tells_the_plane_after_a_fill_loop_in_a_helper() {
                 "env.current_contract_address().into_val(&env),",
                 "symbol_short!(\"standard\").into_val(&env),",
             ],
+        );
+    }
+}
+
+/// Issue #68: a fill loop whose body ends in a trap after its `if` was not
+/// unrolled, and everything in the loop's exit arm was dropped without a
+/// marker. Blend's pool factory lost the deployment of the pool, the
+/// record of its address and the event; the deployment is made once, and
+/// its address read where it is stored and published.
+#[test]
+fn blend_pool_factory_deploys_its_pool_once_and_records_it() {
+    cov_mark::check!(deployment_bound_where_it_is_made);
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/blend-pool-factory-CDSYOAVX.wasm");
+    let source = decompile(wasm).expect("decompilation failed");
+    assert_eq!(source.matches(".deploy_v2(").count(), 1, "{source}");
+    assert_in_fn(
+        &source,
+        "pub fn deploy(",
+        &[
+            ".deploy_v2(",
+            "IntoVal::<_, Val>::into_val(&(admin), &env),",
+            "IntoVal::<_, Val>::into_val(&(name), &env),",
+            "env.storage().persistent().set::<_, soroban_sdk::Val>(",
+            // PR #293 review: the address is moved by each reader that
+            // takes it by value, so every one but the last takes a copy;
+            // and the function returns it there, where it ran on into the
+            // `InvalidPoolInitArgs` failure after the `if`.
+            "&PoolFactoryDataKey::Contracts(deployed.clone()),",
+            "env.storage().persistent().extend_ttl(",
+            "env.events().publish(",
+            "return deployed;",
+        ],
+    );
+}
+
+/// PR #293 review: the code after a fill leaves by the function's `return`
+/// or by a branch out. Written in a block before the loop's trap, its arm
+/// read as never reaching what follows, and what it had put in its locals
+/// was lost there: aqua's `init_standard_pool` returned its payment token
+/// as the new pool's address. The pool's record is keyed by the digest of
+/// its parameters, and the digest is returned, as the bytes it holds.
+#[test]
+fn aqua_router_returns_the_pool_it_deployed() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/aqua-amm-CBQDHNBF.wasm");
+    let source = decompile(wasm).expect("decompilation failed");
+    assert_in_fn(
+        &source,
+        "pub fn init_standard_pool(",
+        &[
+            "let deployed = env",
+            "address: deployed.clone(),",
+            "(hash_13.to_bytes(), deployed)",
+        ],
+    );
+    assert!(!source.contains(", init_pool_payment_token)\n"), "{source}");
+}
+
+/// PR #293 review: aqua's `set_rewards_state` copies its event's topics
+/// from `frame - (-64)`, which is how wasm-opt writes `frame + 64`. The
+/// copy was not read, and the topics were a hole once the loop the event
+/// stood in was gone.
+#[test]
+fn aqua_rewards_set_rewards_state_names_its_event() {
+    cov_mark::check!(copy_loop_address_by_a_subtraction);
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm");
+    let source = decompile(wasm).expect("decompilation failed");
+    assert_in_fn(
+        &source,
+        "pub fn set_rewards_state(",
+        &[
+            "IntoVal::<_, Val>::into_val(&(Symbol::new(&env, \"set_rewards_state\")), &env),",
+            "IntoVal::<_, Val>::into_val(&(user), &env),",
+            "vec![&env, state],",
+        ],
+    );
+}
+
+/// Issue #68: the same dropped code in other contracts. Reflector burns
+/// the sponsor's fee and writes the asset's new expiration; the Soroswap
+/// router and Phoenix call `swap` on the pair or pool.
+#[test]
+fn code_after_a_fill_with_a_trap_is_kept() {
+    let reflector = include_bytes!("../../../benchmark-data/mainnet/reflector-CAFJZQWS.wasm");
+    let source = decompile(reflector).expect("decompilation failed");
+    assert_in_fn(
+        &source,
+        "pub fn extend_asset_ttl",
+        &[
+            "&symbol_short!(\"burn\"),",
+            "vec![&env, sponsor.into_val(&env), amount.into_val(&env)],",
+            ".get::<_, Vec<soroban_sdk::Val>>(&String::from_str(&env, \"expiration\"))",
+            ".set(&String::from_str(&env, \"expiration\"),",
+        ],
+    );
+    let phoenix = include_bytes!("../../../benchmark-data/mainnet/phoenix-amm-CCLZRD4E.wasm");
+    let source = decompile(phoenix).expect("decompilation failed");
+    assert!(
+        source
+            .contains("&query_for_pool_by_token_pair,\n                &symbol_short!(\"swap\"),"),
+        "{source}"
+    );
+    let router = include_bytes!("../../../benchmark-data/mainnet/soroswap-CAG5LRYQ.wasm");
+    let source = decompile(router).expect("decompilation failed");
+    assert_eq!(
+        source.matches("&symbol_short!(\"swap\"),").count(),
+        2,
+        "{source}"
+    );
+}
+
+/// Issue #68: aqua's pool deployed its share token twice in the output,
+/// once as a statement and once where the address is stored. It is made
+/// once.
+#[test]
+fn aqua_rewards_deploys_its_share_token_once() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm");
+    let source = decompile(wasm).expect("decompilation failed");
+    for f in ["initialize", "initialize_all"] {
+        let body = fn_body_squashed(&source, f);
+        assert_eq!(body.matches(".deploy_v2(").count(), 1, "{f}: {body}");
+        assert!(
+            body.contains("Symbol::new(&env, \"TokenShare\")], &deployed);"),
+            "{f}: {body}"
         );
     }
 }
@@ -8869,8 +8999,11 @@ fn a_constructor_deploy_is_deploy_v2() {
     // The fourth sat in a fill loop's exit arm, which the lift dropped
     // (issue #239).
     assert_eq!(src.matches(".deploy_v2(").count(), 4, "{src}");
+    // The deployment is bound where it is made (issue #68), and its salt
+    // is the digest the contract computes, read there.
     assert!(
-        src.contains(".with_address(env.current_contract_address(), "),
+        squashed(&src)
+            .contains(".with_address( env.current_contract_address(), env.crypto().sha256(&{"),
         "{src}"
     );
 }
@@ -8957,6 +9090,278 @@ fn a_folded_tag_guard_survives_the_host_call_rebuild() {
         "{body}"
     );
     assert!(body.contains("todo!("), "{body}");
+}
+
+/// Issue #68: band's `is_relayer` is the reads the lift recovered and a
+/// hole for its value. Its arm ends in the function's `return`, written as
+/// `return todo!()`; the reads before it are orphans to the optimizer, and
+/// a body left with only that `return` is rebuilt with them, as an emptied
+/// one is. It was never a read guessed from the function's name: the stage
+/// that made `persistent().get(&DataKey::Relayer(address)).unwrap()` of
+/// such a body is gone.
+#[test]
+fn a_body_of_only_an_unknown_return_keeps_its_reads() {
+    cov_mark::check!(body_of_only_an_unknown_return_is_rebuilt);
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/band-protocol-CCQXWMZV.wasm"
+    ))
+    .expect("band should decompile");
+    assert_eq!(
+        fn_body_squashed(&src, "is_relayer"),
+        "{ env.storage().instance().has(&DataKey::Admin); \
+         env.storage().instance().has(&DataKey::Relayer(address)); \
+         todo!(\"unknown value\") }",
+        "{src}"
+    );
+}
+
+/// Issue #68: an arm that ends in the function's own `return` says so. The
+/// walk has no statement for a `return` at the function's level, and
+/// declines to write one with the arm's value when a branch leaves the arm
+/// untraced; the paths that reach the arm's end then ran on into what
+/// follows the `if`. ybx-claim's `claim` transferred, published, and read as
+/// failing with `AlreadyClaimedError`; comet's swaps, deposits and
+/// withdrawals as failing with `ErrFreezeOnlyWithdrawals` or `ErrNotBound`.
+/// The value returned is a hole.
+#[test]
+fn an_arm_ending_in_the_functions_return_does_not_run_on() {
+    cov_mark::check!(arm_return_with_untraced_exits_is_a_hole);
+    let ybx = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/ybx-claim-contract-CBBM3WOK.wasm"
+    ))
+    .expect("ybx-claim should decompile");
+    assert!(
+        fn_body_squashed(&ybx, "claim").ends_with(
+            "return todo!(\"unknown value\"); } \
+             panic_with_error!(&env, ContractError::AlreadyClaimedError) }"
+        ),
+        "{ybx}"
+    );
+    let comet = squashed(
+        &decompile(include_bytes!(
+            "../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm"
+        ))
+        .expect("comet should decompile"),
+    );
+    for (failure, times) in [("ErrFreezeOnlyWithdrawals", 4), ("ErrNotBound", 2)] {
+        let ending = format!(
+            "return todo!(\"unknown value\"); }} panic_with_error!(&env, Error::{failure}) }}"
+        );
+        assert_eq!(comet.matches(&ending).count(), times, "{failure}");
+    }
+}
+
+/// PR #294 review: the `return` is written only where every branch out of
+/// the arm goes to a label that traps. `if a { br_if 0 (b); w(1); return
+/// 10 } w(2); 7` runs `w(2)` and returns `7` when `b` holds: the lift
+/// drops that branch, and a `return` at the arm's end would end that path
+/// there, with `w(2)` reading as run only when `a` does not hold. The arm
+/// keeps none, as a `()` function's does
+/// (`an_arm_that_branches_out_keeps_no_return`).
+#[test]
+fn a_value_arm_that_branches_to_live_code_keeps_no_return() {
+    cov_mark::check!(arm_return_left_out_where_a_branch_runs_on);
+    // The spec of `f(a: u64, b: u64) -> u64`, XDR.
+    let wat = r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\00\06")
+      (import "env" "w" (func $w (param i64)))
+      (func (export "f") (param $a i64) (param $b i64) (result i64)
+        (if (i64.ne (local.get $a) (i64.const 6)) (then
+          (br_if 0 (i64.ne (local.get $b) (i64.const 6)))
+          (call $w (i64.const 1))
+          (return (i64.const 2566))))
+        (call $w (i64.const 2))
+        (i64.const 1798)))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    assert!(!src.contains("return todo!"), "{src}");
+    assert!(
+        fn_body_squashed(&src, "f").ends_with("env.unknown().w(()); 7 }"),
+        "{src}"
+    );
+}
+
+/// The same arm with its branch to a trap: `block { if a { br_if 1 (b);
+/// w(1); return 10 } } unreachable`. Every path that reaches the arm's end
+/// returns, and the `return` is written, its value a hole.
+#[test]
+fn a_value_arm_that_branches_to_a_trap_returns_a_hole() {
+    cov_mark::check!(arm_return_with_untraced_exits_is_a_hole);
+    let wat = r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\00\06")
+      (import "env" "w" (func $w (param i64)))
+      (func (export "f") (param $a i64) (param $b i64) (result i64)
+        (block
+          (if (i64.ne (local.get $a) (i64.const 6)) (then
+            (br_if 1 (i64.ne (local.get $b) (i64.const 6)))
+            (call $w (i64.const 1))
+            (return (i64.const 2566)))))
+        (unreachable)))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    assert!(src.contains("return todo!(\"unknown value\");"), "{src}");
+}
+
+/// PR #294 review: a function whose success is `()` has no value to lose,
+/// and codegen writes its `Ok(())` at the function's end. A hole written
+/// at the arm's end would stop a call that succeeds.
+#[test]
+fn a_unit_result_arm_gets_no_hole_for_its_return() {
+    // The spec of `f(a: u64, b: u64) -> Result<(), Error>`, XDR.
+    let wat = r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\03\e9\00\00\03\ed\00\00\00\00\00\00\00\03")
+      (import "env" "w" (func $w (param i64)))
+      (func (export "f") (param $a i64) (param $b i64) (result i64)
+        (block
+          (if (i64.ne (local.get $a) (i64.const 6)) (then
+            (br_if 1 (i64.ne (local.get $b) (i64.const 6)))
+            (call $w (i64.const 1))
+            (return (i64.const 2)))))
+        (unreachable)))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    assert!(src.contains("-> Result<(), "), "{src}");
+    assert_eq!(
+        fn_body_squashed(&src, "f"),
+        "{ if a != 6 { env.unknown().w(true); } Ok(()) }",
+        "{src}"
+    );
+}
+
+/// PR #294 review: the parameters' joined type checks fold away only when
+/// the arm's `return` is a statement. Where it is left out because a
+/// branch of the arm reaches the code after the `if`, the test stays
+/// unknown and that code stays in the output: `if tags_ok { br_if 0 (a >
+/// 5); w(1); return 10 } w(2); 7` keeps `w(2)`.
+#[test]
+fn code_after_a_joined_type_check_stays_when_the_arm_branches_to_it() {
+    cov_mark::check!(joined_tag_checks_with_a_lost_exit_stay_unknown);
+    // The spec of `f(a: u32, b: u32) -> u32`, XDR.
+    let wat = r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\04\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\04\00\00\00\01\00\00\00\04")
+      (import "env" "w" (func $w (param i64)))
+      (func (export "f") (param $a i64) (param $b i64) (result i64)
+        (if (i32.eqz (i32.or
+              (i64.ne (i64.and (local.get $a) (i64.const 255)) (i64.const 4))
+              (i64.ne (i64.and (local.get $b) (i64.const 255)) (i64.const 4))))
+          (then
+            (br_if 0 (i64.gt_u (i64.shr_u (local.get $a) (i64.const 32)) (i64.const 5)))
+            (call $w (i64.const 1))
+            (return (i64.const 42949672964))))
+        (call $w (i64.const 2))
+        (i64.const 30064771076)))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    assert_eq!(
+        fn_body_squashed(&src, "f"),
+        "{ if todo!(\"unknown value\") { env.unknown().w(true); } env.unknown().w(()); 7 }",
+        "{src}"
+    );
+}
+
+/// Issue #68: an arm may end `..; block { ..; return } unreachable`, the
+/// function's `return` the last instruction of a block and every other way
+/// out of that block the trap after it. reflector's `extend_asset_ttl`
+/// stored the asset's new expiration there and read as failing with
+/// `AssetMissing`; aqua-rewards' `claim` as failing with `ClaimKilled`.
+/// The `return` is written, its value a hole.
+#[test]
+fn a_return_at_the_end_of_a_block_in_an_arm_is_written() {
+    cov_mark::check!(return_in_a_block_of_an_arm_is_a_hole);
+    let reflector = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/reflector-CAFJZQWS.wasm"
+    ))
+    .expect("reflector should decompile");
+    assert!(
+        fn_body_squashed(&reflector, "extend_asset_ttl").ends_with(
+            ".set(&String::from_str(&env, \"expiration\"), &var_1048595); \
+             return todo!(\"unknown value\"); } \
+             panic_with_error!(&env, Error::AssetMissing); } \
+             panic_with_error!(&env, Error::InvalidAmount) }"
+        ),
+        "{reflector}"
+    );
+    let aqua = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm"
+    ))
+    .expect("aqua-rewards should decompile");
+    assert!(
+        fn_body_squashed(&aqua, "claim").ends_with(
+            "return todo!(\"unknown value\"); } \
+             panic_with_error!(&env, GaugeError::ClaimKilled) }"
+        ),
+        "{aqua}"
+    );
+}
+
+/// The limits of that `return`, on small modules. `if a { block { br_if 0
+/// (b); w(1); return 10 } unreachable } w(2); 7`: the block's branch goes
+/// to the trap, and the `return` is written. With the branch to the `if`'s
+/// end instead (`br_if 1`), it lands on `w(2)`, which the lift reads as
+/// run after the arm's end: no `return`. And none for a `()` success.
+#[test]
+fn a_return_at_the_end_of_a_block_is_written_only_where_the_exits_trap() {
+    // `f(a: u64, b: u64)`, returning `u64` or `Result<(), Error>`, XDR.
+    let module = |returns: &str, label: u32, value: u64| {
+        format!(
+            r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01{returns}")
+      (import "env" "w" (func $w (param i64)))
+      (func (export "f") (param $a i64) (param $b i64) (result i64)
+        (if (i64.ne (local.get $a) (i64.const 6)) (then
+          (block
+            (br_if {label} (i64.ne (local.get $b) (i64.const 6)))
+            (call $w (i64.const 1))
+            (return (i64.const {value})))
+          (unreachable)))
+        (call $w (i64.const 2))
+        (i64.const {value})))"#
+        )
+    };
+    let lift = |wat: String| {
+        let wasm = wat::parse_str(&wat).expect("wat assembles");
+        decompile(&wasm).expect("decompile")
+    };
+    let u64_ret = r"\00\00\00\06";
+    let unit_result = r"\00\00\03\e9\00\00\03\ed\00\00\00\00\00\00\00\03";
+    let src = lift(module(u64_ret, 0, 2566));
+    assert!(src.contains("return todo!(\"unknown value\");"), "{src}");
+    let src = lift(module(u64_ret, 1, 2566));
+    assert!(!src.contains("return todo!"), "{src}");
+    let src = lift(module(unit_result, 0, 2));
+    assert!(
+        src.contains("-> Result<(), ") && !src.contains("return todo!"),
+        "{src}"
+    );
+}
+
+/// Issue #68: Blend backstop reads a user's balance with a default, an
+/// empty withdrawal queue. The stored queue's path branches past the
+/// default, and the walk, reading both in a row, took the new `Vec` for the
+/// queue: `dequeue_withdrawal` popped its entries off a vector it had just
+/// made. A collection made empty on one path, which a branch out of the
+/// block carried with another value, is unknown at the block's end.
+#[test]
+fn blend_backstop_does_not_pop_a_queue_it_just_made() {
+    cov_mark::check!(block_exit_empty_collection_is_one_paths);
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/blend-backstop-CAQQR5SW.wasm"
+    ))
+    .expect("blend-backstop should decompile");
+    let dequeue = fn_body_squashed(&src, "dequeue_withdrawal");
+    assert!(
+        !dequeue.contains("Vec::<Val>::new(&env)") && !dequeue.contains("vec.pop_back()"),
+        "{src}"
+    );
+    let queue = fn_body_squashed(&src, "queue_withdrawal");
+    assert!(
+        !queue.contains("Vec::<Val>::new(&env)")
+            && queue.ends_with(
+                "return todo!(\"unknown value\"); } \
+                 panic_with_error!(&env, BackstopError::BalanceError) }"
+            ),
+        "{src}"
+    );
 }
 
 /// A local bound once to a typed read of an `Address` and moved into two
@@ -9251,7 +9656,10 @@ fn a_reused_slot_is_a_new_binding_per_value() {
         body.contains("env.storage().persistent().get::<_, Val>(&vp).unwrap()"),
         "{body}"
     );
-    assert!(body.contains("let mut vp = env.crypto().sha256("), "{body}");
+    // The deployed pair has a name of its own (issue #68), so the digest's
+    // is assigned nothing more.
+    assert!(body.contains("let vp = env.crypto().sha256("), "{body}");
+    assert!(body.contains("let deployed = env"), "{body}");
     assert!(!body.contains("let vp = if vp."), "{body}");
     // The SDK's tag check on the value read is a hole, not `Tag::Error`,
     // which is not public SDK surface.
@@ -10128,7 +10536,7 @@ fn test_storage_key_with_an_integer_part_is_named() {
     // left `TotalPairs` there, which the output took for the extended key.
     let flat = squashed(&source);
     assert!(
-        flat.contains(".set(&DataKey::PairAddressesNIndexed(total_pairs), &vp);"),
+        flat.contains(".set(&DataKey::PairAddressesNIndexed(total_pairs), &deployed);"),
         "{flat}"
     );
     assert!(
@@ -10172,4 +10580,121 @@ fn test_loop_exit_on_a_decode_status_stays_conditional() {
             pair[1]
         );
     }
+}
+
+/// PR #295 review, on small modules of `f(a: u64, b: u64) -> u64`. Each is
+/// an `if` arm that ends `block { ..; return } unreachable`.
+fn lift_f_with_a_returning_block(body: &str) -> String {
+    let wat = format!(
+        r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\00\06")
+      (import "env" "w" (func $w (param i64)))
+      (import "l" "0" (func $has (param i64 i64) (result i64)))
+      (import "l" "1" (func $get (param i64 i64) (result i64)))
+      (func (export "f") (param $a i64) (param $b i64) (result i64) {body}))"#
+    );
+    let wasm = wat::parse_str(&wat).expect("wat assembles");
+    decompile(&wasm).expect("decompile")
+}
+
+/// The block returns the result of the arm's last call, and the `if` ends
+/// the function: the call read as the function's result, and still does.
+/// A hole for the `return` would discard it.
+#[test]
+fn a_returning_block_keeps_the_call_it_returns() {
+    cov_mark::check!(arm_return_takes_back_its_last_call);
+    let src = lift_f_with_a_returning_block(
+        r#"(if (i64.ne (local.get $a) (i64.const 6))
+          (then (call $w (i64.const 2)) (return (i64.const 1798)))
+          (else (block
+              (br_if 0 (i64.ne (call $has (local.get $b) (i64.const 1)) (i64.const 1)))
+              (return (call $get (local.get $b) (i64.const 1))))
+            (unreachable)))
+        (unreachable)"#,
+    );
+    assert!(
+        fn_body_squashed(&src, "f")
+            .ends_with("} else { env.storage().persistent().get(&b).unwrap() } }"),
+        "{src}"
+    );
+    assert!(!src.contains("todo!"), "{src}");
+}
+
+/// The lift read the block's test and wrote its `return` under it. What
+/// reaches the arm's end is the trap after the block: a `panic!()`, not a
+/// second `return`. The same with a call before the block and a storage
+/// test.
+#[test]
+fn a_returning_block_whose_return_is_written_ends_in_its_trap() {
+    cov_mark::check!(arm_end_after_a_written_return_is_the_trap);
+    let src = lift_f_with_a_returning_block(
+        r#"(if (i64.ne (local.get $a) (i64.const 6)) (then
+          (block
+            (br_if 0 (i64.ne (local.get $b) (i64.const 6)))
+            (return (i64.const 2566)))
+          (unreachable)))
+        (call $w (i64.const 2))
+        (i64.const 1798)"#,
+    );
+    assert!(
+        fn_body_squashed(&src, "f").starts_with(
+            "{ if a != 6 { if b == 6 { return 10; } panic!(); } env.unknown().w(()); 7 }"
+        ),
+        "{src}"
+    );
+    let src = lift_f_with_a_returning_block(
+        r#"(if (i64.ne (local.get $a) (i64.const 6)) (then
+          (call $w (i64.const 1))
+          (block
+            (br_if 0 (i64.ne (call $has (local.get $b) (i64.const 1)) (i64.const 1)))
+            (return (i64.const 2566)))
+          (unreachable)))
+        (call $w (i64.const 2))
+        (i64.const 1798)"#,
+    );
+    assert!(
+        fn_body_squashed(&src, "f").starts_with(
+            "{ if a != 6 { env.unknown().w(true); \
+             if env.storage().persistent().has(&b) { return 10; } panic!(); } \
+             env.unknown().w(()); 7 }"
+        ),
+        "{src}"
+    );
+}
+
+/// With a second `return` in the arm, a `return` statement at the arm's
+/// end cannot be told to be the block's: the arm is left as it was, with
+/// neither a trap nor a hole added. And where the block's `return` has no
+/// statement, it is the hole.
+#[test]
+fn a_returning_block_beside_another_return_gets_no_trap() {
+    let src = lift_f_with_a_returning_block(
+        r#"(if (i64.ne (local.get $a) (i64.const 6)) (then
+          (if (i64.ne (local.get $b) (i64.const 2566))
+            (then (call $w (i64.const 3)) (return (i64.const 1798))))
+          (block
+            (br_if 0 (i64.ne (local.get $b) (i64.const 6)))
+            (return (i64.const 2566)))
+          (unreachable)))
+        (call $w (i64.const 2))
+        (i64.const 1798)"#,
+    );
+    assert!(!src.contains("panic!()") && !src.contains("todo!"), "{src}");
+    let src = lift_f_with_a_returning_block(
+        r#"(if (i64.ne (local.get $a) (i64.const 6)) (then
+          (if (i64.ne (local.get $b) (i64.const 2566))
+            (then (call $w (i64.const 3)) (return (i64.const 1798))))
+          (block
+            (br_if 0 (i64.ne (call $has (local.get $b) (i64.const 1)) (i64.const 1)))
+            (call $w (i64.const 1))
+            (return (i64.const 2566)))
+          (unreachable)))
+        (call $w (i64.const 2))
+        (i64.const 1798)"#,
+    );
+    assert!(
+        fn_body_squashed(&src, "f")
+            .contains("env.unknown().w(true); return todo!(\"unknown value\"); }"),
+        "{src}"
+    );
 }

@@ -472,6 +472,13 @@ fn scan_expr(expr: &SorobanExpr, needs: &mut ImportNeeds) {
                 needs.into_val = true;
                 needs.val = true;
             }
+            // Constructor arguments render each as a `Val` (see
+            // `functions::constructor_args_written_out`).
+            if super::functions::constructor_args_written_out(method, args).is_some() {
+                needs.vec_macro = true;
+                needs.into_val = true;
+                needs.val = true;
+            }
             scan_expr(object, needs);
             for a in args {
                 scan_expr(a, needs);
@@ -528,6 +535,16 @@ fn scan_expr(expr: &SorobanExpr, needs: &mut ImportNeeds) {
             // annotation (`Vec<Address>`, `Map<Symbol, i128>`) names its
             // element types too (campaign stage 3b). A path-qualified
             // `soroban_sdk::Val` needs no import, but importing it is harmless.
+            // A value written as the `Val` it is, and a list of them
+            // (`functions::generate_val_elem`).
+            let as_val = target_type == "Val"
+                && !value.is_never_rooted()
+                && !matches!(value.as_ref(), SorobanExpr::StorageGet { .. });
+            let as_vals =
+                target_type == "Vec<Val>" && matches!(value.as_ref(), SorobanExpr::VecConstruct(_));
+            if as_val || as_vals {
+                needs.into_val = true;
+            }
             for token in target_type.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
                 match token {
                     "Val" => needs.val = true,
@@ -1118,6 +1135,37 @@ mod tests {
             target_type: "i64".into(),
         });
         assert!(out.contains("symbol_short"), "got: {out}");
+    }
+
+    #[test]
+    fn imports_a_value_written_as_a_val() {
+        let as_val = compute_with_expr(SorobanExpr::CastAs {
+            value: boxed(SorobanExpr::Param("x".into())),
+            target_type: "Val".into(),
+        });
+        assert!(
+            as_val.contains("IntoVal") && as_val.contains("Val"),
+            "{as_val}"
+        );
+        // An empty list typed `Vec<Val>` converts nothing.
+        let empty = compute_with_expr(SorobanExpr::CastAs {
+            value: boxed(SorobanExpr::CollectionNew("Vec".into())),
+            target_type: "Vec<Val>".into(),
+        });
+        assert!(!empty.contains("IntoVal"), "{empty}");
+        // Constructor arguments are written as `Val`s.
+        let deploy = compute_with_expr(SorobanExpr::MethodCall {
+            object: boxed(SorobanExpr::Param("d".into())),
+            method: "deploy_v2".into(),
+            args: vec![
+                SorobanExpr::Param("hash".into()),
+                SorobanExpr::VecConstruct(vec![SorobanExpr::Param("admin".into())]),
+            ],
+        });
+        assert!(
+            deploy.contains("IntoVal") && deploy.contains("vec"),
+            "{deploy}"
+        );
     }
 
     #[test]
