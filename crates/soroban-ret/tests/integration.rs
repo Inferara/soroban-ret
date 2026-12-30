@@ -10861,3 +10861,28 @@ fn a_loop_with_another_way_out_is_not_given_the_functions_end() {
     let src = decompile(&wasm).expect("decompile");
     assert!(!fn_body_squashed(&src, "f").contains("return 7"), "{src}");
 }
+
+/// aqua-rewards' `set_rewards_config` checks a new configuration twice: `if
+/// tps != 0 { if expired_at != stored { if now > expired_at { fail(PastTime)
+/// }; br 2 } fail(SameRewardsConfig) }`. The arm with the time check leaves
+/// past the sequence its `if` is in, and that branch was not followed: a
+/// new expiry ran on into `SameRewardsConfig`. The failure after the `if`
+/// is the guard, and the time check follows it (issue #68).
+#[test]
+fn aqua_rewards_checks_a_new_reward_expiry_for_the_same_and_for_the_past() {
+    cov_mark::check!(guard_before_an_arm_leaving_past);
+    let aqua = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm"
+    ))
+    .expect("aqua-rewards should decompile");
+    let flat = fn_body_squashed(&aqua, "set_rewards_config");
+    assert!(
+        flat.contains(
+            ".expired_at { panic_with_error!(&env, RewardsError::SameRewardsConfig); } \
+             if env.ledger().timestamp() > expired_at { \
+             panic_with_error!(&env, RewardsError::PastTimeNotAllowed); } }"
+        ),
+        "{flat}"
+    );
+    assert!(flat.contains("if expired_at == env"), "{flat}");
+}

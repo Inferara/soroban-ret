@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a new reward configuration read as always failing (issue #68)
+
+aqua-rewards' `set_rewards_config` refuses a configuration with the
+expiry already stored, and one whose expiry is in the past. It read as
+failing for every new expiry:
+
+```rust
+            if expired_at != /* the stored expiry */ {
+                if env.ledger().timestamp() > expired_at {
+                    panic_with_error!(&env, RewardsError::PastTimeNotAllowed);
+                }
+            }
+            panic_with_error!(&env, RewardsError::SameRewardsConfig);
+```
+
+The bytecode is `if expired_at != stored { if now > expired_at { fail };
+..; br 2 } fail(SameRewardsConfig)`: the arm with the time check leaves
+past the sequence its `if` is in, and never reaches the failure after
+it. That branch was not followed. With only a trap after the `if`, the
+trap is the guard and the arm follows it:
+
+```rust
+            if expired_at == /* the stored expiry */ {
+                panic_with_error!(&env, RewardsError::SameRewardsConfig);
+            }
+            if env.ledger().timestamp() > expired_at {
+                panic_with_error!(&env, RewardsError::PastTimeNotAllowed);
+            }
+```
+
+Taken only for an arm of straight-line code with a check of its own
+(`if c { trap }`), no call and no other branch, ending in the branch
+out. An arm without a check that carries a value out is a decode's
+small form, and one with a call decodes its result; both are read off
+their own shape and are left alone.
+
+One mainnet function changes; no other build of the 2331 swept does.
+
 ### Fixed — a loop that leaves for the code at the function's end read as running on into a failure (issue #68)
 
 aqua-rewards' `apply_upgrade` upgrades the token and every reward gauge,
