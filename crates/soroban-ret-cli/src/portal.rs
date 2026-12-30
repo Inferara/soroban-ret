@@ -99,17 +99,52 @@ impl Portal {
 }
 
 impl Finding {
+    pub fn title(&self) -> &str {
+        self.title.as_deref().unwrap_or("Untitled")
+    }
+
+    pub fn severity(&self) -> &str {
+        self.severity.as_deref().unwrap_or("-")
+    }
+
+    /// Whose code it was found in, or else who found it.
+    pub fn who(&self) -> String {
+        let name = |n: &Option<Named>| n.as_ref().and_then(|n| n.name.clone());
+        name(&self.protocol)
+            .or(name(&self.auditor))
+            .unwrap_or_else(|| "unknown protocol".into())
+    }
+
+    /// What is known besides the severity, in a few words each.
+    pub fn facts(&self) -> Vec<String> {
+        let name = |n: &Option<Named>| n.as_ref().and_then(|n| n.name.clone());
+        let day = (self.date.as_deref()).map(|d| d.split('T').next().unwrap_or(d).to_string());
+        let facts = [
+            name(&self.protocol),
+            name(&self.auditor).map(|a| format!("found by {a}")),
+            self.category.clone(),
+            day,
+        ];
+        let known = facts.into_iter().flatten();
+        known.filter(|fact| !fact.is_empty()).collect()
+    }
+
+    /// Where it can be read in full.
+    pub fn links(&self) -> Vec<(&'static str, String)> {
+        let links = [("Portal", &self.url), ("Source", &self.source_url)];
+        let known = links.into_iter();
+        known
+            .filter_map(|(label, link)| Some((label, link.clone().filter(|l| !l.is_empty())?)))
+            .collect()
+    }
+
+    pub fn description(&self) -> Option<&str> {
+        self.description.as_deref().filter(|d| !d.trim().is_empty())
+    }
+
     /// One line for a list of findings.
     pub fn summary(&self) -> String {
-        let name = |n: &Option<Named>| n.as_ref().and_then(|n| n.name.clone());
-        format!(
-            "{:<8} {} ({})",
-            self.severity.as_deref().unwrap_or("-"),
-            self.title.as_deref().unwrap_or("untitled"),
-            name(&self.protocol)
-                .or(name(&self.auditor))
-                .unwrap_or_else(|| "unknown protocol".into())
-        )
+        format!("{:<8} {} ({})", self.severity(), self.title(), self.who())
     }
 
     pub fn render(&self) -> String {

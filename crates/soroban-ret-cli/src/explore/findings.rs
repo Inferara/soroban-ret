@@ -1,0 +1,129 @@
+//! How audit findings from the Security Portal are drawn: a list with a
+//! colored severity, and one finding with its Markdown laid out.
+
+use super::markdown::Layout;
+use crate::portal::Finding;
+use ratatui::style::{Color, Style, Stylize};
+use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr;
+
+/// A severity as a label of fixed width, in its color.
+fn severity(name: &str) -> Span<'static> {
+    let label = format!(" {:<8} ", name.to_lowercase());
+    let style = match name.to_lowercase().as_str() {
+        "critical" => Style::new().fg(Color::Red).bold().reversed(),
+        "high" => Style::new().fg(Color::Red).bold(),
+        "medium" => Style::new().fg(Color::Yellow).bold(),
+        "low" => Style::new().fg(Color::Green),
+        _ => Style::new().dim(),
+    };
+    Span::styled(label, style)
+}
+
+fn clip(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    for c in text.chars() {
+        if out.width() + 2 > width {
+            break;
+        }
+        out.push(c);
+    }
+    out.trim_end().to_string() + "…"
+}
+
+/// A row of the list: severity, title, and whose code it is in at the right.
+pub fn row(finding: &Finding, width: usize, who_width: usize) -> Line<'static> {
+    let who = clip(&finding.who(), who_width);
+    let room = width.saturating_sub(10 + 2 + who_width + 2);
+    let title = clip(finding.title(), room);
+    let gap = room.saturating_sub(title.width()) + 2;
+    Line::from(vec![
+        severity(finding.severity()),
+        Span::from(" "),
+        Span::from(title),
+        Span::from(" ".repeat(gap)),
+        Span::from(format!("{who:<who_width$}")).cyan(),
+        // To the edge, so that the chosen row is marked over its whole width.
+        Span::from(" ".repeat(width.saturating_sub(10 + 1 + room + 2 + who_width))),
+    ])
+}
+
+/// The width of the column that names the protocol.
+pub fn who_width(findings: &[Finding], width: usize) -> usize {
+    let longest = findings.iter().map(|f| f.who().width()).max().unwrap_or(0);
+    longest.min(width / 4).max(8)
+}
+
+/// One finding, as lines of at most `width` columns.
+pub fn detail(finding: &Finding, width: usize) -> Vec<Line<'static>> {
+    let layout = Layout {
+        width,
+        functions: &[],
+    };
+    let mut lines: Vec<Line> = (layout.plain(finding.title(), Style::new().bold()))
+        .into_iter()
+        .map(|row| row.line)
+        .collect();
+    lines.push(Line::default());
+    let mut facts = vec![severity(finding.severity())];
+    for fact in finding.facts() {
+        facts.push(Span::from("  ·  ").dim());
+        facts.push(Span::from(fact));
+    }
+    lines.push(Line::from(facts));
+    for (label, link) in finding.links() {
+        lines.push(Line::from(vec![
+            Span::from(format!(" {label:<9} ")).dim(),
+            Span::from(clip(&link, width.saturating_sub(11))).cyan(),
+        ]));
+    }
+    lines.push(Line::from("─".repeat(width)).dim());
+    let text = finding.description().unwrap_or("No description.");
+    lines.extend(layout.markdown(text).into_iter().map(|row| row.line));
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::portal::tests::{DETAIL, PAGE};
+
+    fn text(line: &Line) -> String {
+        line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn a_row_keeps_the_protocol_when_the_title_is_long() {
+        let page: crate::portal::Page = serde_json::from_str(PAGE).unwrap();
+        let finding = &page.items.unwrap()[0];
+        let line = row(finding, 60, 8);
+        assert_eq!(
+            text(&line).trim_end(),
+            format!(" high      Anyone can drain{}Pool", " ".repeat(24))
+        );
+        assert_eq!(line.spans[0].style.fg, Some(Color::Red));
+        let narrow = text(&row(finding, 34, 8));
+        assert!(
+            narrow.contains("Anyone can…") && narrow.contains("Pool"),
+            "{narrow}"
+        );
+        assert!(narrow.width() <= 34);
+    }
+
+    #[test]
+    fn a_finding_has_its_markdown_laid_out() {
+        let finding: Finding = serde_json::from_str(DETAIL).unwrap();
+        let lines: Vec<String> = detail(&finding, 60).iter().map(text).collect();
+        assert_eq!(lines[0], "Anyone can drain");
+        assert!(lines[2].starts_with(" high "), "{lines:?}");
+        // The stars that make text bold are not shown.
+        assert!(
+            lines.iter().any(|l| l.contains("No auth check.")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().all(|l| l.width() <= 60), "{lines:?}");
+    }
+}

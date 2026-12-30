@@ -198,6 +198,8 @@ pub struct Popup {
     pub scroll: u16,
     /// Findings to choose from, shown in place of the text.
     pub findings: Vec<portal::Finding>,
+    /// The finding that is shown, in place of the text.
+    pub finding: Option<portal::Finding>,
     /// Places in the code to choose from, and how each is shown.
     pub places: Vec<(Focus, names::Place)>,
     pub rows: Vec<String>,
@@ -1876,6 +1878,7 @@ impl App {
             text,
             scroll: 0,
             findings: Vec::new(),
+            finding: None,
             places: Vec::new(),
             rows: Vec::new(),
             sources: Vec::new(),
@@ -1996,6 +1999,9 @@ impl App {
                     "Finding, from the Stellar Security Portal",
                     finding.render(),
                 );
+                if let Some(popup) = &mut self.popup {
+                    popup.finding = Some(*finding);
+                }
             }
             Err(error) => self.message = Some(error),
         }
@@ -2988,7 +2994,12 @@ mod tests {
         let request = app.portal_request.take().unwrap();
         app.update(findings(request.number));
         let screen = press(&mut app, &mut terminal, "\n");
-        assert!(screen.contains("Anyone can drain (Pool)"), "{screen}");
+        assert!(screen.contains(" high      Anyone can drain"), "{screen}");
+        assert!(
+            screen
+                .lines()
+                .any(|l| l.contains("Anyone can drain") && l.contains("Pool"))
+        );
         let request = app.portal_request.take().unwrap();
         assert!(matches!(request.question, PortalQuestion::Finding(7)));
         app.update(Update::Portal {
@@ -2996,7 +3007,8 @@ mod tests {
             answer: Ok(PortalAnswer::Finding(serde_json::from_str(DETAIL).unwrap())),
         });
         let screen = press(&mut app, &mut terminal, "j");
-        assert!(screen.contains("No **auth** check."), "{screen}");
+        assert!(screen.contains("No auth check."), "{screen}");
+        assert!(screen.contains("found by Firm"), "{screen}");
         let screen = press(&mut app, &mut terminal, "\x1b");
         assert!(screen.contains("Findings for \"auth\""), "{screen}");
         press(&mut app, &mut terminal, "\x1b");

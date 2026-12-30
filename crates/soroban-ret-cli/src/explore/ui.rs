@@ -3,6 +3,7 @@
 
 use super::app::{App, Focus, OVERVIEW_WIDTH, Pane, Popup, State};
 use super::chat_ui::{self, About};
+use super::findings;
 use super::help;
 use super::rust_doc::{RustDoc, TokenKind};
 use super::storage_map;
@@ -747,7 +748,8 @@ pub fn wat_spans(line: &str) -> Vec<Span<'_>> {
 
 fn draw_choices(frame: &mut Frame, popup: &mut Popup) {
     let screen = frame.area();
-    let width = 110.min(screen.width);
+    let width = if popup.findings.is_empty() { 110 } else { 140 };
+    let width = width.min(screen.width);
     let height = (popup.rows.len() as u16 + 2).min(screen.height);
     let area = Rect {
         x: (screen.width - width) / 2,
@@ -758,11 +760,16 @@ fn draw_choices(frame: &mut Frame, popup: &mut Popup) {
     let rows = usize::from(height.saturating_sub(2));
     let top = (popup.selected + 1).saturating_sub(rows);
     (popup.area, popup.top) = (area, top);
+    let inside = usize::from(width.saturating_sub(3));
+    let who = findings::who_width(&popup.findings, inside);
     let lines: Vec<Line> = (popup.rows.iter().enumerate())
         .skip(top)
         .take(rows)
         .map(|(i, row)| {
-            let line = Line::from(format!(" {:<1$}", row, usize::from(width)));
+            let line = match popup.findings.get(i) {
+                Some(finding) => findings::row(finding, inside, who),
+                None => Line::from(format!(" {:<1$}", row, usize::from(width))),
+            };
             line.style(if i == popup.selected {
                 cursor_style(true)
             } else {
@@ -786,13 +793,24 @@ fn draw_popup(frame: &mut Frame, popup: &mut Popup) {
     if popup.help {
         return help::draw(frame, popup);
     }
-    let width = if popup.wide {
-        OVERVIEW_WIDTH as u16 + 3
-    } else {
-        80
+    let width = match (&popup.finding, popup.wide) {
+        (Some(_), _) => 110,
+        (None, true) => OVERVIEW_WIDTH as u16 + 3,
+        (None, false) => 80,
     };
     let width = width.min(screen.width);
-    let lines = help::styled(&popup.text, false, usize::from(width.saturating_sub(2)));
+    let lines = match &popup.finding {
+        // Laid out to fit, with a margin on both sides.
+        Some(finding) => {
+            let lines = findings::detail(finding, usize::from(width.saturating_sub(4)));
+            let indent = |mut line: Line<'static>| {
+                line.spans.insert(0, Span::from(" "));
+                line
+            };
+            lines.into_iter().map(indent).collect()
+        }
+        None => help::styled(&popup.text, false, usize::from(width.saturating_sub(2))),
+    };
     let text = Paragraph::new(lines).wrap(Wrap { trim: false });
     let rows = text.line_count(width.saturating_sub(2)) as u16;
     let height = rows.saturating_add(2).min(screen.height);

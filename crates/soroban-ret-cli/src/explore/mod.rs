@@ -7,6 +7,7 @@ mod chat;
 mod chat_ui;
 mod command;
 pub mod facts;
+mod findings;
 mod help;
 pub mod link;
 mod markdown;

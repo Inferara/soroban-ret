@@ -22,6 +22,8 @@ publishes events, calls other contracts or can replace the contract's code.
 `s` shows the storage map: every entry by kind, joined by lines to the functions
 that write it and those that read it; Enter goes to the code.
 `K` on a line of bytecode says in plain words what the line does.
+Audit findings are drawn with their severity in color, the protocol in a column
+of its own, and a finding's Markdown and Rust code laid out and highlighted.
 `:portal key` asks for the Security Portal API key inside the explorer and
 saves it; `:portal off` removes it.
 `:raven` turns Stellar Raven's MCP server on for the chat and signs in through
