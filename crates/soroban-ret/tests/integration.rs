@@ -10870,7 +10870,7 @@ fn a_loop_with_another_way_out_is_not_given_the_functions_end() {
 /// is the guard, and the time check follows it (issue #68).
 #[test]
 fn aqua_rewards_checks_a_new_reward_expiry_for_the_same_and_for_the_past() {
-    cov_mark::check!(guard_before_an_arm_leaving_past);
+    cov_mark::check!(guard_before_an_arm_leaving_for_the_end);
     let aqua = decompile(include_bytes!(
         "../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm"
     ))
@@ -10885,4 +10885,43 @@ fn aqua_rewards_checks_a_new_reward_expiry_for_the_same_and_for_the_past() {
         "{flat}"
     );
     assert!(flat.contains("if expired_at == env"), "{flat}");
+}
+
+/// `f(a: u64, b: u64) -> u64` on a small module, with `body` as its code.
+fn lift_f_of_two_u64(body: &str) -> String {
+    let wat = format!(
+        r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\00\06")
+      (import "env" "w" (func $w (param i64)))
+      (import "x" "5" (func $fail (param i64) (result i64)))
+      (func (export "f") (param $a i64) (param $b i64) (result i64)
+        {body}))"#
+    );
+    let wasm = wat::parse_str(&wat).expect("wat assembles");
+    decompile(&wasm).expect("decompile")
+}
+
+/// PR #298 review: an arm that leaves past the block its `if` is in skips
+/// the code after that block. It is not the shape rewritten (the outer
+/// construct is a block, not an `if`), and is left as it was: the write of
+/// key 5 would otherwise be shown on a path that skips it.
+#[test]
+fn an_arm_that_leaves_past_a_block_is_left_as_it_was() {
+    cov_mark::check_count!(guard_before_an_arm_leaving_for_the_end, 0);
+    let src = lift_f_of_two_u64(
+        r#"(block
+          (block
+            (br_if 0 (i64.eq (local.get $a) (i64.const 6)))
+            (if (i64.ne (local.get $b) (i64.const 7)) (then
+              (if (i64.gt_u (local.get $a) (local.get $b)) (then
+                (drop (call $fail (i64.const 4294967299))) (unreachable)))
+              (br 2)))
+            (drop (call $fail (i64.const 8589934595))) (unreachable))
+          (call $w (i64.const 5)))
+        (call $w (i64.const 9))
+        (i64.const 2)"#,
+    );
+    let body = fn_body_squashed(&src, "f");
+    assert!(body.contains("if b != 7 {"), "{src}");
+    assert!(!body.contains("if b == 7 {"), "{src}");
 }

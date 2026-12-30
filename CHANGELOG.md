@@ -22,11 +22,12 @@ failing for every new expiry:
             panic_with_error!(&env, RewardsError::SameRewardsConfig);
 ```
 
-The bytecode is `if expired_at != stored { if now > expired_at { fail };
-..; br 2 } fail(SameRewardsConfig)`: the arm with the time check leaves
-past the sequence its `if` is in, and never reaches the failure after
-it. That branch was not followed. With only a trap after the `if`, the
-trap is the guard and the arm follows it:
+The bytecode is `if tps != 0 { if expired_at != stored { if now >
+expired_at { fail }; ..; br 2 } fail(SameRewardsConfig) } rest`: the arm
+with the time check leaves for the end of the sequence the outer `if` is
+in. It never reaches the failure after it, and never runs `rest`. That
+branch was not followed. The failure is now the arm's guard, and `rest`
+the outer `if`'s `else`:
 
 ```rust
             if expired_at == /* the stored expiry */ {
@@ -38,8 +39,10 @@ trap is the guard and the arm follows it:
 ```
 
 Taken only for an arm of straight-line code with a check of its own
-(`if c { trap }`), no call and no other branch, ending in the branch
-out. An arm without a check that carries a value out is a decode's
+(`if c { trap }`), no call and no other branch, whose last instruction
+leaves for the end of the outer `if`'s sequence. An arm that leaves for
+anywhere else skips code that would be shown as running, and is left as
+it was. An arm without a check that carries a value out is a decode's
 small form, and one with a call decodes its result; both are read off
 their own shape and are left alone.
 
