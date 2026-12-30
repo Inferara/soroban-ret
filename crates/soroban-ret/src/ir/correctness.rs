@@ -2622,6 +2622,185 @@ fn var_name_of(expr: &SorobanExpr) -> Option<String> {
     }
 }
 
+/// A storage key a variable holds is read as the key, where the variable
+/// is then given something else.
+///
+/// The wasm local holds a key and then the value read under it (issue #68:
+/// aqua-rewards asks its page cache with the key in a local, and writes the
+/// page found into the same local). The lift binds the key, and where an
+/// `if` gives the local another value it binds the name again, `let mut v
+/// = v`, for the arms to assign. One variable cannot be both, and each pass
+/// counting the readers of the first binding stops at the second.
+///
+/// The key is a list of symbols, holes, literals and parameters: it is the
+/// same value wherever it is written. Every read of the variable that the
+/// first binding reaches is written as the key; so is every read the second
+/// reaches before the variable is assigned, where it is assigned a value
+/// that is not a key, and the second binding then starts as a hole (a path
+/// that assigns nothing would read the key there). Assigned only keys, the
+/// second binding starts as the key.
+pub fn keys_read_where_their_variable_held_them(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    fn fixed(e: &SorobanExpr) -> bool {
+        match e {
+            SorobanExpr::SymbolLiteral(_)
+            | SorobanExpr::Param(_)
+            | SorobanExpr::BoolLiteral(_)
+            | SorobanExpr::U32Literal(_)
+            | SorobanExpr::I32Literal(_)
+            | SorobanExpr::U64Literal(_)
+            | SorobanExpr::I64Literal(_) => true,
+            SorobanExpr::CastAs { value, .. } | SorobanExpr::ValConvert { value, .. } => {
+                fixed(value)
+            }
+            e => e.is_never_rooted(),
+        }
+    }
+    fn is_key(e: &SorobanExpr) -> bool {
+        matches!(e, SorobanExpr::VecConstruct(items)
+            if matches!(items.first(), Some(SorobanExpr::SymbolLiteral(_)))
+                && items.iter().all(fixed))
+    }
+    fn read_as(e: SorobanExpr, idx: u32, key: &SorobanExpr) -> SorobanExpr {
+        match e {
+            SorobanExpr::Local(i) if i == idx => key.clone(),
+            other => map_subexprs(other, &|x| read_as(x, idx, key)),
+        }
+    }
+    /// `st` binds or assigns `name`, at any depth.
+    fn writes(st: &SorobanStmt, name: &str) -> bool {
+        let mut hit = false;
+        for_each_stmt(std::slice::from_ref(st), &mut |s| {
+            hit |= matches!(s,
+                SorobanStmt::Let { name: n, .. } | SorobanStmt::Assign { target: n, .. }
+                    if n == name);
+        });
+        hit
+    }
+    /// `st`, which does not write the variable, with its reads as the key.
+    fn all_reads(st: SorobanStmt, idx: u32, key: &SorobanExpr) -> SorobanStmt {
+        map_bodies(vec![st], &|b| {
+            map_exprs_in_stmts(b, &|e| read_as(e, idx, key))
+        })
+        .pop()
+        .expect("one statement in, one out")
+    }
+    /// Rewrites the reads `list` makes before the variable is written.
+    /// False once it may have been.
+    fn until_written(list: &mut [SorobanStmt], name: &str, idx: u32, key: &SorobanExpr) -> bool {
+        for st in list.iter_mut() {
+            let taken = std::mem::replace(st, SorobanStmt::Break);
+            match taken {
+                SorobanStmt::Let {
+                    name: n,
+                    mutable,
+                    value,
+                } if n == name => {
+                    *st = SorobanStmt::Let {
+                        name: n,
+                        mutable,
+                        value: read_as(value, idx, key),
+                    };
+                    return false;
+                }
+                SorobanStmt::Assign { target, value } if target == name => {
+                    *st = SorobanStmt::Assign {
+                        target,
+                        value: read_as(value, idx, key),
+                    };
+                    return false;
+                }
+                SorobanStmt::If {
+                    condition,
+                    mut then_body,
+                    mut else_body,
+                } => {
+                    let condition = read_as(condition, idx, key);
+                    let a = until_written(&mut then_body, name, idx, key);
+                    let b = until_written(&mut else_body, name, idx, key);
+                    *st = SorobanStmt::If {
+                        condition,
+                        then_body,
+                        else_body,
+                    };
+                    if !(a && b) {
+                        return false;
+                    }
+                }
+                other if writes(&other, name) => {
+                    // A loop or a `match` writing it: a read there may come
+                    // after the write.
+                    *st = other;
+                    return false;
+                }
+                other => *st = all_reads(other, idx, key),
+            }
+        }
+        true
+    }
+    map_bodies(stmts, &|mut body| {
+        let mut i = 0;
+        while i < body.len() {
+            let SorobanStmt::Let {
+                name,
+                mutable: false,
+                value: key,
+            } = &body[i]
+            else {
+                i += 1;
+                continue;
+            };
+            let Some(idx) = name
+                .strip_prefix("var_")
+                .and_then(|n| n.parse::<u32>().ok())
+            else {
+                i += 1;
+                continue;
+            };
+            if !is_key(key) {
+                i += 1;
+                continue;
+            }
+            let (name, key) = (name.clone(), key.clone());
+            // The next write of the name, at this level and reading only it.
+            let Some(at) = body[i + 1..].iter().position(|s| writes(s, &name)) else {
+                i += 1;
+                continue;
+            };
+            let at = i + 1 + at;
+            if !matches!(&body[at], SorobanStmt::Let { name: n, mutable: true, value }
+                if *n == name && *value == SorobanExpr::Local(idx))
+            {
+                i += 1;
+                continue;
+            }
+            cov_mark::hit!(key_read_where_its_variable_held_it);
+            for st in &mut body[i + 1..at] {
+                let taken = std::mem::replace(st, SorobanStmt::Break);
+                *st = all_reads(taken, idx, &key);
+            }
+            let mut another = false;
+            for_each_stmt(&body[at + 1..], &mut |s| {
+                another |= matches!(s, SorobanStmt::Assign { target, value }
+                    if *target == name && !is_key(value));
+            });
+            if let SorobanStmt::Let { value, .. } = &mut body[at] {
+                *value = if another {
+                    SorobanExpr::UnknownVal
+                } else {
+                    key.clone()
+                };
+            }
+            if another {
+                let mut rest = body.split_off(at + 1);
+                until_written(&mut rest, &name, idx, &key);
+                body.append(&mut rest);
+            }
+            i = at + 1;
+        }
+        body
+    })
+}
+
 /// Each expression a body ends in as its value: a tail `Expr`, and the
 /// tails of a final `if`, `match` or block, at any depth.
 fn for_each_tail_expr(stmts: &[SorobanStmt], f: &mut dyn FnMut(&SorobanExpr)) {
@@ -2737,6 +2916,11 @@ pub fn key_lists_keying_a_collection_are_vals(stmts: Vec<SorobanStmt>) -> Vec<So
     fn root(e: &SorobanExpr) -> Option<String> {
         var_name_of(chain_start(e))
     }
+    /// `e` is a new map with entries: `Map::new(&env).set(a, b)`.
+    fn made_here(e: &SorobanExpr) -> bool {
+        matches!(chain_start(e), SorobanExpr::CollectionNew(c) if c == "Map")
+            && matches!(e, SorobanExpr::MethodCall { .. })
+    }
     fn walk(e: &SorobanExpr, f: &mut dyn FnMut(&SorobanExpr)) {
         f(e);
         for_each_subexpr(e, &mut |c| walk(c, f));
@@ -2753,6 +2937,7 @@ pub fn key_lists_keying_a_collection_are_vals(stmts: Vec<SorobanStmt>) -> Vec<So
     let mut other: HashSet<String> = HashSet::new();
     let mut declared: HashSet<String> = HashSet::new();
     let mut made: Vec<(String, String)> = Vec::new();
+    let (mut keyed_made, mut other_made) = (HashSet::new(), HashSet::new());
     for_each_stmt(&stmts, &mut |s| {
         let mut note = |e: &SorobanExpr| {
             walk(e, &mut |x| {
@@ -2791,6 +2976,28 @@ pub fn key_lists_keying_a_collection_are_vals(stmts: Vec<SorobanStmt>) -> Vec<So
                 {
                     made.push((name.clone(), from));
                 }
+                // A map made with its first entries: they are the name's.
+                let mut link = value;
+                while made_here(value)
+                    && let SorobanExpr::MethodCall {
+                        object,
+                        method,
+                        args,
+                    } = link
+                {
+                    if is_keyed(method, args.len()) {
+                        match arg_kind(&args[0], &bound) {
+                            Some(Key::Payload) => {
+                                keyed_made.insert(name.clone());
+                            }
+                            Some(Key::Other) => {
+                                other_made.insert(name.clone());
+                            }
+                            Some(Key::Symbols) | None => {}
+                        }
+                    }
+                    link = object;
+                }
             }
             SorobanStmt::Return(Some(e)) => {
                 note(e);
@@ -2807,6 +3014,8 @@ pub fn key_lists_keying_a_collection_are_vals(stmts: Vec<SorobanStmt>) -> Vec<So
         }
     });
     for_each_tail_expr(&stmts, &mut |e| declared.extend(root(e)));
+    keyed.extend(keyed_made);
+    other.extend(other_made);
     if keyed.is_empty() {
         return stmts;
     }
@@ -2870,6 +3079,70 @@ pub fn key_lists_keying_a_collection_are_vals(stmts: Vec<SorobanStmt>) -> Vec<So
         other,
         declared,
     };
+    /// The keys of a map made with its entries and bound to `name`.
+    fn made_keys(e: SorobanExpr, name: &str, names: &Names) -> SorobanExpr {
+        let SorobanExpr::MethodCall {
+            object,
+            method,
+            mut args,
+        } = e
+        else {
+            return e;
+        };
+        let object = Box::new(made_keys(*object, name, names));
+        if is_keyed(&method, args.len())
+            && let Some(kind) = arg_kind(&args[0], &names.bound)
+        {
+            let key = std::mem::replace(&mut args[0], SorobanExpr::UnknownVal);
+            args[0] = match kind {
+                Key::Payload if names.other.contains(name) => SorobanExpr::UnknownVal,
+                Key::Payload | Key::Symbols if !names.other.contains(name) => {
+                    cov_mark::hit!(key_of_a_map_made_with_its_entries_is_a_val);
+                    if list_kind(&key).is_some() {
+                        annotate_with(annotate_with(key, "Vec<Val>"), "Val")
+                    } else {
+                        annotate_with(key, "Val")
+                    }
+                }
+                _ => key,
+            };
+        }
+        SorobanExpr::MethodCall {
+            object,
+            method,
+            args,
+        }
+    }
+    let stmts = map_bodies(stmts, &|body| {
+        body.into_iter()
+            .map(|st| match st {
+                SorobanStmt::Let {
+                    name,
+                    mutable,
+                    value,
+                } if made_here(&value)
+                    && names.keyed.contains(&name)
+                    && !names.declared.contains(&name) =>
+                {
+                    let value = made_keys(value, &name, &names);
+                    SorobanStmt::Let {
+                        name,
+                        mutable,
+                        value,
+                    }
+                }
+                SorobanStmt::Assign { target, value }
+                    if made_here(&value)
+                        && names.keyed.contains(&target)
+                        && !names.declared.contains(&target) =>
+                {
+                    let value = made_keys(value, &target, &names);
+                    SorobanStmt::Assign { target, value }
+                }
+                st => st,
+            })
+            .collect()
+    });
     map_exprs_in_stmts(stmts, &|e| go(e, &names))
 }
 
@@ -4993,6 +5266,12 @@ fn reads_go_nowhere(scope: &[SorobanStmt], name: &str) -> bool {
 /// key, or none at all? A map made from it (`let n = name.set(k, v)`) has its
 /// key type, so its uses count too.
 fn only_hole_keys(scope: &[SorobanStmt], name: &str) -> bool {
+    // A hole, or a key written as a `Val`
+    // ([`key_lists_keying_a_collection_are_vals`]): no key type but `Val`.
+    fn hole_or_val(k: &SorobanExpr) -> bool {
+        k.is_never_rooted()
+            || matches!(k, SorobanExpr::CastAs { target_type, .. } if target_type == "Val")
+    }
     // The map a value is, or is made from by `set`s of hole keys.
     fn made_from(e: &SorobanExpr) -> Option<String> {
         match e {
@@ -5000,7 +5279,7 @@ fn only_hole_keys(scope: &[SorobanStmt], name: &str) -> bool {
                 object,
                 method,
                 args,
-            } if (method == "set" && matches!(args.as_slice(), [k, _] if k.is_never_rooted()))
+            } if (method == "set" && matches!(args.as_slice(), [k, _] if hole_or_val(k)))
                 || (method == "clone" && args.is_empty()) =>
             {
                 made_from(object)
@@ -5026,7 +5305,7 @@ fn only_hole_keys(scope: &[SorobanStmt], name: &str) -> bool {
             && set_args_ok(object, names)
         {
             let keyed = matches!(method.as_str(), "contains_key" | "get" | "get_unchecked")
-                && matches!(args.as_slice(), [k] if k.is_never_rooted());
+                && matches!(args.as_slice(), [k] if hole_or_val(k) && uses_ok(k, names));
             return keyed || (matches!(method.as_str(), "len" | "is_empty") && args.is_empty());
         }
         let mut ok = true;
@@ -5535,16 +5814,13 @@ pub fn drop_assignments_nothing_reads(
         ) || matches!(e, SorobanExpr::FieldAccess { object, .. } if plain(object))
     }
     /// A read that takes its type from the name it is assigned to: a
-    /// storage read, or a collection's element under a key that is a hole.
-    /// The element read stops at the hole: with a key it would trap where
-    /// the element is missing, which a discarded `get` does not.
+    /// storage read, or a collection's element.
     fn is_a_read(e: &SorobanExpr) -> bool {
         !e.is_never_rooted()
             && match e {
                 SorobanExpr::StorageGet { .. } => true,
                 SorobanExpr::MethodCall { method, args, .. } => {
-                    matches!(method.as_str(), "get" | "get_unchecked")
-                        && matches!(args.as_slice(), [k] if k.is_never_rooted())
+                    matches!(method.as_str(), "get" | "get_unchecked") && args.len() == 1
                 }
                 _ => false,
             }
@@ -5555,9 +5831,28 @@ pub fn drop_assignments_nothing_reads(
         match e {
             SorobanExpr::MethodCall {
                 object,
-                method,
+                mut method,
                 args,
             } => {
+                // Assigned, an element read under a key traps where the
+                // element is missing ([`unchecked_element_reads`]); a
+                // discarded `get` does not. Under a hole it stops there.
+                if method == "get" && !args[0].is_never_rooted() {
+                    cov_mark::hit!(unread_element_read_still_traps);
+                    method = "get_unchecked".into();
+                }
+                // A new map's key is then a `Val` too.
+                let mut args = args;
+                if matches!(&*object, SorobanExpr::CollectionNew(c) if c == "Map")
+                    && !args[0].is_never_rooted()
+                {
+                    let key = std::mem::replace(&mut args[0], SorobanExpr::UnknownVal);
+                    args[0] = if matches!(key, SorobanExpr::VecConstruct(_)) {
+                        annotate_with(annotate_with(key, "Vec<Val>"), "Val")
+                    } else {
+                        annotate_with(key, "Val")
+                    };
+                }
                 let object = match *object {
                     SorobanExpr::CollectionNew(c) => {
                         let ty = if c == "Map" {
@@ -5812,6 +6107,32 @@ pub fn drop_assignments_nothing_reads(
         } = st
         {
             kept.insert(name.clone());
+        }
+    });
+    // An element read assigned to a name some use of which is an `Option`
+    // stays assigned: there the read is the SDK's `get`, which does not
+    // trap, and the statement would ([`unchecked_element_reads`]).
+    let mut options = HashSet::new();
+    let mut aliases = Vec::new();
+    collect_option_uses(&stmts, &mut options, &mut aliases);
+    tail_value_names(&stmts, &mut options);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (b, a) in &aliases {
+            if options.contains(b) && options.insert(a.clone()) {
+                changed = true;
+            }
+        }
+    }
+    for_each_stmt(&stmts, &mut |st| {
+        if let SorobanStmt::Assign { target, value } = st
+            && options.contains(target)
+            && matches!(value, SorobanExpr::MethodCall { method, args, .. }
+                if method == "get" && matches!(args.as_slice(), [k] if !k.is_never_rooted()))
+        {
+            cov_mark::hit!(element_read_into_an_option_stays_assigned);
+            kept.insert(target.clone());
         }
     });
     go(stmts, &HashSet::new(), &kept, false, returns, None).0
@@ -12379,8 +12700,8 @@ mod tests {
             None,
         );
         assert!(!assigned(&out), "{out:?}");
-        // Under a key it traps where the element is missing, which the
-        // read as a statement would not: left assigned.
+        // Under a key it traps where the element is missing, and so does
+        // the statement ([`an_unread_element_read_still_traps`]).
         let out = drop_assignments_nothing_reads(
             vec![
                 start(),
@@ -12389,7 +12710,8 @@ mod tests {
             ],
             None,
         );
-        assert!(assigned(&out), "{out:?}");
+        assert!(!assigned(&out), "{out:?}");
+        assert!(format!("{out:?}").contains("get_unchecked"), "{out:?}");
         // The last statement of a function that returns a value.
         let out = drop_assignments_nothing_reads(
             vec![start(), assign(read())],
@@ -12582,6 +12904,288 @@ mod tests {
         // that returns one (PR #299 review): at the end of an `if` too.
         let out = type_scoped_collections(vec![made(), has()]);
         assert!(format!("{:?}", out[0]).contains("Map<Val, _>"), "{out:?}");
+    }
+
+    /// Issue #68: a variable that holds a storage key and is then given the
+    /// value read under it is read as the key while it holds it.
+    #[test]
+    fn a_key_is_read_where_its_variable_held_it() {
+        let key = || {
+            SorobanExpr::VecConstruct(vec![
+                SorobanExpr::SymbolLiteral("Page".into()),
+                SorobanExpr::UnknownVal,
+                issue68_param("n"),
+            ])
+        };
+        let v = || SorobanExpr::Local(7);
+        let cache = || SorobanExpr::NamedLocal("cache".into());
+        let bind = |value: SorobanExpr| SorobanStmt::Let {
+            name: "var_7".into(),
+            mutable: false,
+            value,
+        };
+        let again = || SorobanStmt::Let {
+            name: "var_7".into(),
+            mutable: true,
+            value: v(),
+        };
+        let asked = || SorobanStmt::Expr(issue68_call(cache(), "contains_key", vec![v()]));
+        let found = |value: SorobanExpr| SorobanStmt::If {
+            condition: issue68_call(cache(), "contains_key", vec![v()]),
+            then_body: vec![
+                SorobanStmt::Expr(issue68_call(cache(), "len", vec![v()])),
+                SorobanStmt::Assign {
+                    target: "var_7".into(),
+                    value,
+                },
+                SorobanStmt::Expr(v()),
+            ],
+            else_body: vec![SorobanStmt::Expr(v())],
+        };
+        let page = || issue68_call(cache(), "get", vec![v()]);
+        let after = || SorobanStmt::Expr(issue68_call(v(), "len", vec![]));
+        let reads = |out: &[SorobanStmt]| format!("{out:?}").matches("Local(7)").count();
+        let keys = |out: &[SorobanStmt]| {
+            format!("{out:?}")
+                .matches("SymbolLiteral(\"Page\")")
+                .count()
+        };
+        let lists = || vec![bind(key()), asked(), again(), found(page()), after()];
+        {
+            cov_mark::check!(key_read_where_its_variable_held_it);
+            let out = keys_read_where_their_variable_held_them(lists());
+            // The second binding starts as a hole, and what reads the
+            // variable after it was assigned still reads it: in the arm,
+            // and after the `if`.
+            assert!(
+                matches!(&out[2], SorobanStmt::Let { value, mutable: true, .. }
+                    if *value == SorobanExpr::UnknownVal),
+                "{out:?}"
+            );
+            assert_eq!(reads(&out), 2, "{out:?}");
+            // The first binding, the question, the test, the arm's first
+            // read and the assigned read, and the other arm's read.
+            assert_eq!(keys(&out), 6, "{out:?}");
+        }
+        // Given only keys, it starts as the key and is read as it is.
+        let out = keys_read_where_their_variable_held_them(vec![
+            bind(key()),
+            asked(),
+            again(),
+            found(key()),
+            after(),
+        ]);
+        assert!(
+            matches!(&out[2], SorobanStmt::Let { value, .. } if *value == key()),
+            "{out:?}"
+        );
+        assert_eq!(reads(&out), 5, "{out:?}");
+        // A loop that assigns it: a read there may come after.
+        let looped = SorobanStmt::Loop {
+            body: vec![found(page()), SorobanStmt::Break],
+        };
+        let out =
+            keys_read_where_their_variable_held_them(vec![bind(key()), again(), looped, after()]);
+        assert_eq!(reads(&out), 6, "{out:?}");
+        // Untouched: a key with a part that may change, a value that is no
+        // key, a second binding that is not of the first alone, and a
+        // write in between.
+        let moving = SorobanExpr::VecConstruct(vec![
+            SorobanExpr::SymbolLiteral("Page".into()),
+            SorobanExpr::Local(3),
+        ]);
+        for first in [bind(moving), bind(issue68_param("n"))] {
+            let list = vec![first, asked(), again(), found(page()), after()];
+            assert_eq!(
+                format!(
+                    "{:?}",
+                    keys_read_where_their_variable_held_them(list.clone())
+                ),
+                format!("{list:?}")
+            );
+        }
+        let other = SorobanStmt::Let {
+            name: "var_7".into(),
+            mutable: true,
+            value: issue68_call(v(), "clone", vec![]),
+        };
+        let list = vec![bind(key()), asked(), other, found(page()), after()];
+        assert_eq!(
+            format!(
+                "{:?}",
+                keys_read_where_their_variable_held_them(list.clone())
+            ),
+            format!("{list:?}")
+        );
+        let written = SorobanStmt::If {
+            condition: issue68_param("c"),
+            then_body: vec![SorobanStmt::Assign {
+                target: "var_7".into(),
+                value: issue68_param("n"),
+            }],
+            else_body: vec![],
+        };
+        let list = vec![bind(key()), written, again(), found(page()), after()];
+        assert_eq!(
+            format!(
+                "{:?}",
+                keys_read_where_their_variable_held_them(list.clone())
+            ),
+            format!("{list:?}")
+        );
+    }
+
+    /// Issue #68: an element read under a key, assigned to a name nothing
+    /// reads, is a statement that traps where the element is missing as
+    /// the assignment did; of a new map, its key is a `Val` as the map's.
+    #[test]
+    fn an_unread_element_read_still_traps() {
+        let key = || {
+            SorobanExpr::VecConstruct(vec![
+                SorobanExpr::SymbolLiteral("Page".into()),
+                issue68_param("n"),
+            ])
+        };
+        let assign = |on: SorobanExpr, k: SorobanExpr| SorobanStmt::Assign {
+            target: "var_1".into(),
+            value: issue68_call(on, "get", vec![k]),
+        };
+        let list = |st: SorobanStmt| {
+            vec![
+                SorobanStmt::Let {
+                    name: "var_1".into(),
+                    mutable: true,
+                    value: SorobanExpr::UnknownVal,
+                },
+                st,
+                SorobanStmt::Return(None),
+            ]
+        };
+        let cache = || SorobanExpr::NamedLocal("cache".into());
+        {
+            cov_mark::check!(unread_element_read_still_traps);
+            let out = drop_assignments_nothing_reads(list(assign(cache(), key())), None);
+            assert!(
+                matches!(&out[1], SorobanStmt::Expr(SorobanExpr::MethodCall { method, args, .. })
+                    if method == "get_unchecked" && args[0] == key()),
+                "{out:?}"
+            );
+        }
+        // A name read as an `Option` elsewhere holds what the SDK's `get`
+        // gives, which does not trap: the assignment stays.
+        {
+            cov_mark::check!(element_read_into_an_option_stays_assigned);
+            let mut body = list(assign(cache(), key()));
+            body.insert(
+                2,
+                SorobanStmt::Assign {
+                    target: "var_1".into(),
+                    value: issue68_call(cache(), "get", vec![issue68_param("k")]),
+                },
+            );
+            body.insert(
+                3,
+                SorobanStmt::Expr(issue68_call(SorobanExpr::Local(1), "is_some", vec![])),
+            );
+            let out = drop_assignments_nothing_reads(body, None);
+            assert!(
+                matches!(&out[1], SorobanStmt::Assign { target, .. } if target == "var_1"),
+                "{out:?}"
+            );
+        }
+        // Under a hole it stops at the hole.
+        let out =
+            drop_assignments_nothing_reads(list(assign(cache(), SorobanExpr::UnknownVal)), None);
+        assert!(
+            matches!(&out[1], SorobanStmt::Expr(SorobanExpr::MethodCall { method, .. })
+                if method == "get"),
+            "{out:?}"
+        );
+        let new = SorobanExpr::CollectionNew("Map".into());
+        let out = drop_assignments_nothing_reads(list(assign(new, key())), None);
+        let text = format!("{:?}", out[1]);
+        assert!(text.contains("Map<Val, Val>"), "{text}");
+        assert!(text.contains("target_type: \"Vec<Val>\""), "{text}");
+    }
+
+    /// Issue #68: a map bound with its first entries has the key type its
+    /// later entries have.
+    #[test]
+    fn a_map_made_with_its_entries_has_val_keys() {
+        let key = || {
+            SorobanExpr::VecConstruct(vec![
+                SorobanExpr::SymbolLiteral("Page".into()),
+                issue68_param("n"),
+            ])
+        };
+        let new = || SorobanExpr::CollectionNew("Map".into());
+        let made = |k: SorobanExpr| SorobanStmt::Let {
+            name: "var_2".into(),
+            mutable: true,
+            value: issue68_call(new(), "set", vec![k, issue68_param("v")]),
+        };
+        let set = |k: SorobanExpr| {
+            SorobanStmt::Expr(issue68_call(
+                SorobanExpr::Local(2),
+                "set",
+                vec![k, issue68_param("v")],
+            ))
+        };
+        let vals = |st: &SorobanStmt| format!("{st:?}").matches("target_type: \"Val\"").count();
+        let end = || SorobanStmt::Return(None);
+        {
+            cov_mark::check!(key_of_a_map_made_with_its_entries_is_a_val);
+            let out = key_lists_keying_a_collection_are_vals(vec![made(key()), set(key()), end()]);
+            assert_eq!((vals(&out[0]), vals(&out[1])), (1, 1), "{out:?}");
+        }
+        // Made with the key alone.
+        let out = key_lists_keying_a_collection_are_vals(vec![made(key()), end()]);
+        assert_eq!(vals(&out[0]), 1, "{out:?}");
+        // Keyed by something else as well, its key is a hole.
+        let out = key_lists_keying_a_collection_are_vals(vec![
+            made(key()),
+            set(issue68_param("k")),
+            end(),
+        ]);
+        assert!(
+            matches!(&out[0], SorobanStmt::Let { value: SorobanExpr::MethodCall { args, .. }, .. }
+                if args[0] == SorobanExpr::UnknownVal),
+            "{out:?}"
+        );
+        // One the function returns keeps its declared keys.
+        let out = key_lists_keying_a_collection_are_vals(vec![
+            made(key()),
+            SorobanStmt::Return(Some(SorobanExpr::Local(2))),
+        ]);
+        assert_eq!(vals(&out[0]), 0, "{out:?}");
+    }
+
+    /// Issue #68: a map keyed only by keys written as a `Val`, its elements
+    /// read as statements, holds `Val`s under `Val`s.
+    #[test]
+    fn a_map_keyed_by_vals_whose_reads_go_nowhere_holds_vals() {
+        let map = || SorobanExpr::NamedLocal("map".into());
+        let key = || annotate_with(issue68_param("k"), "Val");
+        let made = || SorobanStmt::Let {
+            name: "map".into(),
+            mutable: false,
+            value: SorobanExpr::CollectionNew("Map".into()),
+        };
+        let has = |k: SorobanExpr| SorobanStmt::If {
+            condition: issue68_call(map(), "contains_key", vec![k.clone()]),
+            then_body: vec![SorobanStmt::Expr(issue68_call(
+                map(),
+                "get_unchecked",
+                vec![k],
+            ))],
+            else_body: vec![],
+        };
+        let end = || SorobanStmt::Return(None);
+        let out = type_scoped_collections(vec![made(), has(key()), end()]);
+        assert!(format!("{:?}", out[0]).contains("Map<Val, Val>"), "{out:?}");
+        // A key of another type gives the map's.
+        let out = type_scoped_collections(vec![made(), has(issue68_param("k")), end()]);
+        assert!(!format!("{:?}", out[0]).contains("Map<Val"), "{out:?}");
     }
 
     /// Issue #68: a storage key that keys a collection is one `Val` there.

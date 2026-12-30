@@ -994,6 +994,16 @@ struct LiftContext<'a> {
     prev_local_get: Option<u32>,
     /// Whether the previous instruction lifted here pushed a constant.
     prev_was_const: bool,
+    /// The instruction being lifted is a store of the constant the
+    /// instruction before it pushed.
+    literal_store: bool,
+    /// The slots this pass of the innermost loop around this walk stored a
+    /// literal constant into, on the way to here, each with the store's
+    /// place in `slot_write_log`. A child context starts from a copy, so a
+    /// store in one `if` arm never marks the slot for the code after the
+    /// `if`. A later entry of the log for the slot ends the mark, whichever
+    /// context made it (see [`Self::slot_holds_this_passes_literal`]).
+    pass_literal_slots: Rc<HashMap<(u32, i32), usize>>,
     /// What this pass of the innermost loop body being lifted copied into a
     /// local, on the way to here: `true` for a constant or a value of this
     /// pass, `false` for a value that may be the first pass's (a copy of a
@@ -1184,6 +1194,8 @@ impl<'a> LiftContext<'a> {
             loop_outer_ends: Rc::new(Vec::new()),
             prev_local_get: None,
             prev_was_const: false,
+            literal_store: false,
+            pass_literal_slots: Rc::default(),
             loop_pass_writes: Rc::default(),
             slot_write_log: Rc::new(RefCell::new(Vec::new())),
             loop_pass_wpos: 0,
@@ -1256,6 +1268,8 @@ impl<'a> LiftContext<'a> {
             loop_outer_ends: Rc::clone(&self.loop_outer_ends),
             prev_local_get: None,
             prev_was_const: false,
+            literal_store: false,
+            pass_literal_slots: Rc::clone(&self.pass_literal_slots),
             loop_pass_writes: Rc::clone(&self.loop_pass_writes),
             slot_write_log: Rc::clone(&self.slot_write_log),
             loop_pass_wpos: self.loop_pass_wpos,
@@ -1468,6 +1482,7 @@ impl<'a> LiftContext<'a> {
         let mut work = self.child_context();
         // The body is walked once for every pass, without `loop_depth`.
         work.in_caller_loop = true;
+        work.pass_literal_slots = Rc::default();
         let mut lets: Vec<SorobanStmt> = Vec::new();
         let mut promoted: Vec<(u32, u32)> = Vec::new();
         for l in &written {
@@ -1703,6 +1718,7 @@ impl<'a> LiftContext<'a> {
             }
             let mut work = this.child_context();
             work.in_caller_loop = true;
+            work.pass_literal_slots = Rc::default();
             let mut lets: Vec<SorobanStmt> = Vec::new();
             let mut promoted: Vec<(u32, u32)> = Vec::new();
             for l in &written {
@@ -2228,6 +2244,14 @@ impl<'a> LiftContext<'a> {
             // After this store the slot holds a value this path produced
             // itself, so any join taint is lifted.
             self.slot_taints.borrow_mut().remove(&(id, slot));
+            if self.loop_depth > 0 || self.in_caller_loop {
+                if self.literal_store && matches!(value, StackVal::I32(_) | StackVal::I64(_)) {
+                    let at = self.slot_write_log.borrow().len() - 1;
+                    Rc::make_mut(&mut self.pass_literal_slots).insert((id, slot), at);
+                } else if self.pass_literal_slots.contains_key(&(id, slot)) {
+                    Rc::make_mut(&mut self.pass_literal_slots).remove(&(id, slot));
+                }
+            }
         }
         self.slot_defs
             .borrow_mut()
@@ -2363,11 +2387,28 @@ impl<'a> LiftContext<'a> {
         let src = self
             .prev_wide_load
             .filter(|&(sid, s)| sid != id || (s - base).abs() >= 8);
+        // The word's own store, the log's last entry.
+        let word_at = self.slot_write_log.borrow().len().checked_sub(1);
+        let mut narrowed = false;
         for k in 1..8 {
             let copied =
                 src.and_then(|(sid, s)| self.frame_slots.borrow().get(&(sid, s + k)).cloned());
             match copied {
                 Some(v) => {
+                    // The value logged for the word is the source's low
+                    // slot, which ends where its first inner slot begins:
+                    // the log says so, or the key fold would take the
+                    // inner slot's store for one that overwrote it.
+                    if !narrowed
+                        && let Some(at) = word_at
+                        && let Some(w) = self.slot_write_log.borrow_mut().get_mut(at)
+                        && w.key == (id, base)
+                        && w.width == 8
+                    {
+                        cov_mark::hit!(word_copy_logs_the_low_slot_at_its_width);
+                        w.width = k as u32;
+                    }
+                    narrowed = true;
                     cov_mark::hit!(word_copy_carries_inner_slot);
                     self.store_frame_slot(id, base + k, v, 8 - k as u32);
                 }
@@ -3874,7 +3915,7 @@ impl<'a> LiftContext<'a> {
             self.next_frame_id.clone(),
             self.slot_write_log.clone(),
             false,
-            self.loop_depth > 0 || self.in_caller_loop,
+            self.caller_loop_for_a_helper(),
         );
         let Some((stmts, Some(SorobanExpr::StructConstruct { type_name, fields }))) =
             inlined.content
@@ -6574,7 +6615,7 @@ impl<'a> LiftContext<'a> {
     /// can't be bounded (a loop-indexed address, or a callee whose writes
     /// through the argument the scan can't follow).
     fn opaque_call_frame_args(&self, target: u32, args: &[StackVal]) -> Vec<OpaqueFrameArg> {
-        if self.inline_depth < MAX_INLINE_CALL_DEPTH {
+        if self.inline_depth < MAX_INLINE_CALL_DEPTH || only_copies(self.wasm_module, target) {
             return Vec::new();
         }
         args.iter()
@@ -7992,6 +8033,7 @@ impl<'a> LiftContext<'a> {
         sim.loop_label_depth = 0;
         sim.loop_outer_ends = Rc::new(Vec::new());
         sim.loop_pass_writes = Rc::default();
+        sim.pass_literal_slots = Rc::default();
         sim.lift_structured_loop(body);
         // A speculative run's observations are not facts about the body.
         STORED_TYPES.with(|t| t.borrow_mut().truncate(stored_mark));
@@ -8461,6 +8503,7 @@ impl<'a> LiftContext<'a> {
         sim.loop_label_depth = 0;
         sim.loop_outer_ends = Rc::new(Vec::new());
         sim.loop_pass_writes = Rc::default();
+        sim.pass_literal_slots = Rc::default();
         sim.lift_structured_loop(body);
         // A speculative run's observations are not facts about the body.
         STORED_TYPES.with(|t| t.borrow_mut().truncate(stored_mark));
@@ -8498,6 +8541,20 @@ impl<'a> LiftContext<'a> {
         } else {
             instr as *const _ as usize
         };
+        {
+            use crate::wasm::ir::WasmInstr as WI;
+            self.literal_store = self.prev_was_const
+                && matches!(
+                    instr,
+                    WI::I32Store(_)
+                        | WI::I64Store(_)
+                        | WI::I32Store8(_)
+                        | WI::I32Store16(_)
+                        | WI::I64Store8(_)
+                        | WI::I64Store16(_)
+                        | WI::I64Store32(_)
+                );
+        }
         self.loop_entry_store_hole(instr);
         self.drop_the_statement_of_a_len_a_compare_reads(instr);
         if self.two_lengths_compared_through_xor(instr) {
@@ -10352,7 +10409,9 @@ impl<'a> LiftContext<'a> {
                             // degrading the tag to `UnknownVal` (which discards the
                             // match and renders `todo!("unknown value")`).
                             handled
-                        } else if self.inline_depth < MAX_INLINE_CALL_DEPTH {
+                        } else if self.inline_depth < MAX_INLINE_CALL_DEPTH
+                            || only_copies(self.wasm_module, *target_idx)
+                        {
                             // Observe a fallible storage-get helper before inlining
                             // loses its error code + value to a husk; the recorded
                             // info rebuilds `.ok_or(..)` in `lift_function_body`.
@@ -10400,7 +10459,7 @@ impl<'a> LiftContext<'a> {
                                 Rc::clone(&self.next_frame_id),
                                 Rc::clone(&self.slot_write_log),
                                 self.exact_function,
-                                self.loop_depth > 0 || self.in_caller_loop,
+                                self.caller_loop_for_a_helper(),
                             );
                             INDEX_DOMAINS.with(|d| d.replace(outer));
                             // Always propagate memory stores from inlined calls — helper
@@ -13024,6 +13083,72 @@ impl<'a> LiftContext<'a> {
     /// directions it reports, `v & MASK` compares exactly as `v` does (the
     /// answer is decided by the high half), and the mark is what lets the
     /// render read the compare in the `u32` domain.
+    /// What a helper inlined here starts from when this walk is inside a
+    /// loop: the slots this pass stored a literal into (see
+    /// `pass_literal_slots`). `None` outside a loop.
+    fn caller_loop_for_a_helper(&self) -> Option<Rc<HashMap<(u32, i32), usize>>> {
+        (self.loop_depth > 0 || self.in_caller_loop).then(|| Rc::clone(&self.pass_literal_slots))
+    }
+
+    /// Whether a switch's selector, computed by `pre`, is a constant this
+    /// pass of the loop made: `load(slot)`, less or plus a constant, of a
+    /// slot whose last store is a literal constant stored in this pass on
+    /// the way to here.
+    ///
+    /// In a loop a constant the walk knows may be the first pass's (see
+    /// [`Self::try_recognize_match`]). A literal stored in this pass, on
+    /// every path to the switch, with no store to the slot since, is the
+    /// same constant on every pass.
+    fn selector_is_this_passes_literal(
+        &self,
+        pre: &[&super::structurize::StructuredBlock],
+    ) -> bool {
+        use super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::WasmInstr as WI;
+        let (ptr, off) = match pre {
+            [
+                SB::Instruction(WI::LocalGet(p)),
+                SB::Instruction(WI::I32Load(off)),
+            ]
+            | [
+                SB::Instruction(WI::LocalGet(p)),
+                SB::Instruction(WI::I32Load(off)),
+                SB::Instruction(WI::I32Const(_)),
+                SB::Instruction(WI::I32Sub | WI::I32Add),
+            ] => (*p, *off),
+            _ => return false,
+        };
+        let Some(StackVal::FrameSlot(id, base)) = self.locals.get(ptr as usize) else {
+            return false;
+        };
+        if !base.is_static() {
+            return false;
+        }
+        let Some(slot) = frame_slot_key(base.base, off) else {
+            return false;
+        };
+        let key = (*id, slot);
+        let Some(&at) = self.pass_literal_slots.get(&key) else {
+            return false;
+        };
+        if self.slot_taints.borrow().contains_key(&key) {
+            return false;
+        }
+        let log = self.slot_write_log.borrow();
+        let Some(w) = log.get(at) else {
+            return false;
+        };
+        let stands = w.key == key
+            && w.width == 4
+            && !w.untaken
+            && log[at + 1..].iter().all(|l| l.key != key || l.untaken)
+            && self.frame_slots.borrow().get(&key) == Some(&w.new);
+        if stands {
+            cov_mark::hit!(constant_switch_on_this_passes_literal);
+        }
+        stands
+    }
+
     /// A storage key written to a local that an `if` merged is the local's
     /// new value, and the lost result of a call written there leaves the
     /// local unknown.
@@ -14606,6 +14731,7 @@ impl<'a> LiftContext<'a> {
                         c.loop_outer_ends = Rc::new(loop_outer_ends(body));
                         c.loop_pass_writes = this.inner_loop_pass_writes(body);
                         c.loop_pass_wpos = this.slot_write_log.borrow().len();
+                        c.pass_literal_slots = Rc::default();
                         c.relay_index = relay_index;
                         c
                     });
@@ -18350,7 +18476,9 @@ impl<'a> LiftContext<'a> {
             _ => None,
         }
         .filter(|&t| {
-            if self.loop_depth > 0 || self.in_caller_loop {
+            if (self.loop_depth > 0 || self.in_caller_loop)
+                && !self.selector_is_this_passes_literal(&pre_br_instrs)
+            {
                 cov_mark::hit!(constant_switch_in_a_loop_walks_every_arm);
                 return false;
             }
@@ -19807,6 +19935,7 @@ impl<'a> LiftContext<'a> {
                         c.loop_outer_ends = Rc::new(loop_outer_ends(body));
                         c.loop_pass_writes = this.inner_loop_pass_writes(body);
                         c.loop_pass_wpos = this.slot_write_log.borrow().len();
+                        c.pass_literal_slots = Rc::default();
                         c
                     });
                     let mut inner_stmts = inner_ctx.stmts;
@@ -22297,7 +22426,7 @@ fn lift_inline_call(
         next_frame_id,
         slot_write_log,
         false,
-        false,
+        None,
     )
 }
 
@@ -22364,7 +22493,7 @@ fn lift_inline_call_in(
     next_frame_id: Rc<RefCell<u32>>,
     slot_write_log: Rc<RefCell<SlotWriteLog>>,
     exact: bool,
-    in_caller_loop: bool,
+    caller_loop: Option<Rc<HashMap<(u32, i32), usize>>>,
 ) -> InlineResult {
     let func = match wasm_module.get_function(target_idx) {
         Some(f) => f,
@@ -22412,7 +22541,7 @@ fn lift_inline_call_in(
     // Defence in depth: the only current call-site already gates on the
     // depth, but a future caller could forget. Bail out cleanly rather than
     // recursing past the bound.
-    if inline_depth >= MAX_INLINE_CALL_DEPTH {
+    if inline_depth >= MAX_INLINE_CALL_DEPTH && !only_copies(wasm_module, target_idx) {
         return InlineResult {
             content: None,
             memory_stores: Vec::new(),
@@ -22420,7 +22549,8 @@ fn lift_inline_call_in(
         };
     }
     ctx.inline_depth = inline_depth + 1;
-    ctx.in_caller_loop = in_caller_loop;
+    ctx.in_caller_loop = caller_loop.is_some();
+    ctx.pass_literal_slots = caller_loop.unwrap_or_default();
     ctx.func_index = Some(target_idx);
     ctx.frame_slots = frame_slots;
     ctx.next_frame_id = next_frame_id;
@@ -23409,6 +23539,42 @@ fn remap_bindings_in_stackval(
         }
         _ => {}
     }
+}
+
+/// Whether function `func` only copies: it is defined in the module, calls
+/// nothing, has no loop, and computes nothing but addresses and a switch's
+/// selector (constants, loads, stores, `i32.add` / `i32.sub`). Such a
+/// helper is followed past [`MAX_INLINE_CALL_DEPTH`], which bounds how deep
+/// calls are followed: its walk ends in it, and what it stores is what it
+/// loaded.
+fn only_copies(module: &WasmModule, func: u32) -> bool {
+    use crate::wasm::ir::WasmInstr as W;
+    module.imports.get_by_index(func).is_none()
+        && module.get_function(func).is_some_and(|f| {
+            f.body.iter().all(|i| {
+                matches!(
+                    i,
+                    W::LocalGet(_)
+                        | W::LocalSet(_)
+                        | W::LocalTee(_)
+                        | W::I32Const(_)
+                        | W::I64Const(_)
+                        | W::I32Load(_)
+                        | W::I64Load(_)
+                        | W::I32Store(_)
+                        | W::I64Store(_)
+                        | W::I32Add
+                        | W::I32Sub
+                        | W::Block { .. }
+                        | W::End
+                        | W::Br(_)
+                        | W::BrIf(_)
+                        | W::BrTable { .. }
+                        | W::Return
+                        | W::Unreachable
+                )
+            })
+        })
 }
 
 /// A frame address handed to a call the lift doesn't follow: the frame and
@@ -51993,7 +52159,6 @@ mod tests {
         let wasm = include_bytes!("../../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm");
         cov_mark::check!(frame_descriptor_key_integer_part_unknown);
         cov_mark::check!(merged_local_takes_a_named_key);
-        cov_mark::check!(merged_local_takes_a_lost_call_result);
         let source = crate::decompile(wasm).expect("decompiles");
         let flat: String = source.split_whitespace().collect::<Vec<_>>().join(" ");
         let key = |name: &str| {
@@ -52053,13 +52218,41 @@ mod tests {
     }
 
     /// A switch on a constant inside a loop, or inside a helper inlined
-    /// from a loop body, is walked arm after arm on one frame as before: the
-    /// constant may be the first pass's (aqua-rewards has both).
+    /// from a loop body, is walked arm after arm on one frame: the constant
+    /// may be the first pass's. Here it is a local set before the loop.
     #[test]
     fn a_constant_switch_in_a_loop_is_not_fixed_to_one_arm() {
-        let wasm = include_bytes!("../../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm");
+        let wasm = wat::parse_str(
+            r#"(module
+                (memory 1)
+                (func (param i32) (local i32)
+                    i32.const 1 local.set 1
+                    loop
+                        block
+                            block
+                                block
+                                    local.get 1
+                                    br_table 0 1 2
+                                end
+                                nop
+                                br 1
+                            end
+                            nop
+                            br 0
+                        end
+                        local.get 0
+                        br_if 0
+                    end))"#,
+        )
+        .expect("wat parses");
+        let m = WasmModule::parse(&wasm).expect("module parses");
+        let seq = super::super::structurize::structurize(&m.get_function(0).unwrap().body);
+        let reg = empty_registry();
+        let rt = None;
+        let locals = vec![StackVal::WasmParam(0), StackVal::I32(0)];
+        let mut ctx = LiftContext::new(&m, &reg, &[], &rt, locals, 1);
         cov_mark::check!(constant_switch_in_a_loop_walks_every_arm);
-        crate::decompile(wasm).expect("decompiles");
+        ctx.lift_structured(&seq);
     }
 
     /// Issue #68: soroswap's factory copies the key record
@@ -64141,6 +64334,139 @@ mod tests {
             written(StackVal::I32(4), false, false),
             StackVal::LetBinding(7)
         );
+        // The lost result of the call that just ran leaves the local
+        // unknown; an unknown value that is not one leaves it merged.
+        assert_eq!(
+            written(StackVal::Unknown, false, false),
+            StackVal::LetBinding(7)
+        );
+        let mut ctx = LiftContext::new(&m, &reg, &[], &rt, vec![StackVal::LetBinding(7); 2], 0);
+        ctx.top_is_last_call = true;
+        cov_mark::check!(merged_local_takes_a_lost_call_result);
+        assert!(ctx.merged_local_takes_a_key_or_a_lost_result(1, &StackVal::Unknown));
+        assert_eq!(ctx.locals[1], StackVal::Unknown);
+    }
+
+    /// Issue #68: a helper that only copies is followed past the depth
+    /// limit (aqua-rewards clones its `DataKey` there, and the clone's
+    /// source frame went unknown with the call). One that calls, loops or
+    /// computes is not: a 128-bit multiply is as free of calls.
+    #[test]
+    fn only_a_helper_that_copies_is_followed_past_the_depth_limit() {
+        let wasm = wat::parse_str(
+            r#"(module
+                (import "x" "y" (func (param i64) (result i64)))
+                (memory 1)
+                (func (param i32 i32)
+                    block
+                        block
+                            local.get 1 i32.load i32.const 1 i32.sub
+                            br_table 0 1
+                        end
+                        local.get 0 local.get 1 i64.load offset=8 i64.store offset=8
+                    end
+                    local.get 0 local.get 1 i32.load i32.store)
+                (func (param i32 i32)
+                    local.get 0 local.get 1 i64.load call 0 i64.store)
+                (func (param i32 i32)
+                    loop
+                        local.get 0 local.get 1 i64.load i64.store
+                        local.get 0 i32.const 8 i32.add local.tee 0
+                        br_if 0
+                    end)
+                (func (param i32 i32)
+                    local.get 0 local.get 1 i64.load i64.const 3 i64.mul i64.store)
+                (func (param i32 i32)
+                    local.get 0 local.get 1 call 1))"#,
+        )
+        .expect("wat parses");
+        let m = WasmModule::parse(&wasm).expect("module parses");
+        assert!(only_copies(&m, 1));
+        // The import, a host call, a loop, a multiply, a call of the copy.
+        for f in [0, 2, 3, 4, 5] {
+            assert!(!only_copies(&m, f), "function {f}");
+        }
+    }
+
+    /// Issue #68: in a loop a switch folds on its selector only where the
+    /// selector is a literal this pass stored and nothing has stored to the
+    /// slot since (aqua-rewards' setter writes its key's tag and clones the
+    /// key in a caller's loop).
+    #[test]
+    fn a_switch_in_a_loop_folds_only_on_a_literal_this_pass_stored() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::WasmInstr as WI;
+        let m = vec_iter_module();
+        let reg = empty_registry();
+        let rt = None;
+        let pre = [
+            SB::Instruction(WI::LocalGet(0)),
+            SB::Instruction(WI::I32Load(8)),
+            SB::Instruction(WI::I32Const(1)),
+            SB::Instruction(WI::I32Sub),
+        ];
+        let pre: Vec<&SB> = pre.iter().collect();
+        // `(in a loop, the store is of a literal, its width)`, then what
+        // follows the store.
+        let stands = |in_loop: bool, literal: bool, width: u32, then: &dyn Fn(&mut LiftContext)| {
+            let frame = StackVal::FrameSlot(1, SlotOffset::at(16));
+            let mut ctx = LiftContext::new(&m, &reg, &[], &rt, vec![frame], 0);
+            ctx.loop_depth = u32::from(in_loop);
+            ctx.literal_store = literal;
+            ctx.store_frame_slot(1, 24, StackVal::I32(4), width);
+            then(&mut ctx);
+            ctx.selector_is_this_passes_literal(&pre)
+        };
+        {
+            cov_mark::check!(constant_switch_on_this_passes_literal);
+            assert!(stands(true, true, 4, &|_| {}));
+        }
+        // Outside a loop nothing is marked: the fold there needs no mark.
+        assert!(!stands(false, true, 4, &|_| {}));
+        // A computed value that is a constant here, and a wider store.
+        assert!(!stands(true, false, 4, &|_| {}));
+        assert!(!stands(true, true, 8, &|_| {}));
+        // A later store of anything else, by this walk or by another that
+        // shares the log (an `if` arm, a helper).
+        assert!(!stands(true, true, 4, &|ctx| {
+            ctx.literal_store = false;
+            ctx.store_frame_slot(1, 24, StackVal::Unknown, 4);
+        }));
+        assert!(!stands(true, true, 4, &|ctx| {
+            let key = (1, 24);
+            ctx.slot_write_log.borrow_mut().push(SlotWrite {
+                key,
+                prev: None,
+                new: StackVal::I32(4),
+                width: 4,
+                depth: 1,
+                at: 0,
+                untaken: false,
+            });
+        }));
+        // The slot no longer holds it (a call the walk does not follow).
+        assert!(!stands(true, true, 4, &|ctx| {
+            ctx.frame_slots
+                .borrow_mut()
+                .insert((1, 24), StackVal::Unknown);
+        }));
+        // A new pass of a loop starts with no mark.
+        assert!(!stands(true, true, 4, &|ctx| {
+            ctx.pass_literal_slots = Rc::default();
+        }));
+        // Another selector: a different slot, and one that is not a load.
+        let other = [
+            SB::Instruction(WI::LocalGet(0)),
+            SB::Instruction(WI::I32Load(12)),
+        ];
+        let frame = StackVal::FrameSlot(1, SlotOffset::at(16));
+        let mut ctx = LiftContext::new(&m, &reg, &[], &rt, vec![frame], 0);
+        ctx.loop_depth = 1;
+        ctx.literal_store = true;
+        ctx.store_frame_slot(1, 24, StackVal::I32(4), 4);
+        assert!(!ctx.selector_is_this_passes_literal(&other.iter().collect::<Vec<_>>()));
+        let not_a_load = [SB::Instruction(WI::LocalGet(0))];
+        assert!(!ctx.selector_is_this_passes_literal(&not_a_load.iter().collect::<Vec<_>>()));
     }
 
     #[test]

@@ -10862,6 +10862,54 @@ fn a_loop_with_another_way_out_is_not_given_the_functions_end() {
     assert!(!fn_body_squashed(&src, "f").contains("return 7"), "{src}");
 }
 
+/// Issue #68: aqua-rewards writes a reward page from a helper five calls
+/// deep, in a loop of its caller. The helper stores the key's variant in
+/// its frame, copies the key with a routine that switches on the variant,
+/// and builds the storage key from the copy. At that depth the copy was a
+/// call the lift did not follow, which left the frame unknown, and the
+/// page was written and read under a hole.
+///
+/// Every page is now stored and read under its named key, and looked up
+/// in the cache under it; the variable that holds the key and then the
+/// page is read as the key while it holds it.
+#[test]
+fn aqua_rewards_writes_a_reward_page_under_its_key() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm");
+    cov_mark::check!(constant_switch_on_this_passes_literal);
+    cov_mark::check!(word_copy_logs_the_low_slot_at_its_width);
+    cov_mark::check!(key_read_where_its_variable_held_it);
+    cov_mark::check!(unread_element_read_still_traps);
+    cov_mark::check!(key_of_a_map_made_with_its_entries_is_a_val);
+    let src = decompile(wasm).expect("decompile");
+    let tight: String = src.split_whitespace().collect();
+    // No page is written or read under a hole.
+    for lost in [
+        r#".persistent().set::<soroban_sdk::Val,_>(todo!("unknownvalue")"#,
+        r#".persistent().get::<soroban_sdk::Val,Val>(todo!("unknownvalue")"#,
+        r#".persistent().has(todo!("unknownvalue")"#,
+    ] {
+        assert!(!tight.contains(lost), "`{lost}` in:\n{src}");
+    }
+    let body: String = fn_body_squashed(&src, "adjust_total_accumulated_reward")
+        .split_whitespace()
+        .collect();
+    let key = r#"vec![&env,Symbol::new(&env,"RewardInvDataV2"),todo!("unknownvalue"),todo!("unknownvalue"),]"#;
+    for call in [
+        format!(".contains_key({key})"),
+        format!(".persistent().has(&{key})"),
+        format!(".persistent().set(&{key},"),
+    ] {
+        assert!(body.contains(&call), "no `{call}` in:\n{body}");
+    }
+    // The cached page is read, where it is there, though nothing reads it.
+    assert!(
+        body.contains(".get_unchecked(IntoVal::<_,Val>::into_val(&vec![&env,"),
+        "{body}"
+    );
+    // The variable is not asked for as its own key.
+    assert!(!tight.contains(".contains_key(var_"), "{src}");
+}
+
 /// Issue #68: aqua-rewards reads a page of its reward history under
 /// `RewardInvDataV2(pow, page)`: it tests the key with `has`, reads it with
 /// `get`, extends it, and writes the page back, all through one helper that
