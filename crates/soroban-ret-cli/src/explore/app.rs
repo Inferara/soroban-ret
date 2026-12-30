@@ -3016,7 +3016,7 @@ mod tests {
         for width in [60, 80, 200] {
             let line = hints(&mut app, width);
             assert!(line.contains(" Enter  go to bytecode"), "{line}");
-            assert!(line.contains(" ?  help   :q  quit"), "{line}");
+            assert!(line.contains(" ?  help"), "{line}");
         }
     }
 
