@@ -119,6 +119,7 @@ fn last_rows(chat: &Chat, about: &About, width: usize) -> Vec<Row> {
     let layout = markdown::Layout {
         width,
         functions: &[],
+        places: true,
     };
     let mut rows = Vec::new();
     if let Some((_, since)) = &chat.running {
@@ -307,6 +308,7 @@ impl Transcript {
         let layout = markdown::Layout {
             width,
             functions: &self.functions,
+            places: true,
         };
         for (i, entry) in entries.iter().enumerate() {
             let steps = matches!(entry, Entry::Steps(_));
@@ -485,6 +487,7 @@ mod tests {
             let layout = markdown::Layout {
                 width: 30,
                 functions: &[],
+                places: true,
             };
             let rows = lay_out_steps(&steps(count), Look { live, all_steps }, layout);
             rows.iter().map(|r| r.line.to_string()).collect()

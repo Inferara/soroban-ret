@@ -62,6 +62,7 @@ pub fn detail(finding: &Finding, width: usize) -> Vec<Line<'static>> {
     let layout = Layout {
         width,
         functions: &[],
+        places: false,
     };
     let mut lines: Vec<Line> = (layout.plain(finding.title(), Style::new().bold()))
         .into_iter()
@@ -129,6 +130,28 @@ mod tests {
             "{lines:?}"
         );
         assert!(lines.iter().all(|l| l.width() <= 60), "{lines:?}");
+
+        // An address written as two links in a row is shown once, whole, and
+        // a line number in it is not taken for a place in this contract.
+        let address = "https://github.com/org/repo/blob/main/contracts-v2/pool/src/submit.rs#L89";
+        let body = format!(
+            "See [https://github.com/org/repo/blob/main/contracts]({address})[v2/pool/src/submit.rs#L89]({address}) and [the report](https://example.org/r)."
+        );
+        let split = DETAIL.replace("No **auth** check.", &body);
+        let finding: Finding = serde_json::from_str(&split).unwrap();
+        let rows = detail(&finding, 140);
+        let lines: Vec<String> = rows.iter().map(text).collect();
+        let at = lines.iter().position(|l| l.starts_with("See ")).unwrap();
+        assert_eq!(
+            lines[at],
+            format!("See {address} and the report (https://example.org/r).")
+        );
+        let underlined = |s: &Span| {
+            s.style
+                .add_modifier
+                .contains(ratatui::style::Modifier::UNDERLINED)
+        };
+        assert!(!rows[at].spans.iter().any(underlined));
 
         // A link longer than the window goes on below, whole.
         let link = format!(

@@ -46,6 +46,15 @@ impl Row {
 }
 
 const CODE: Color = Color::Green;
+const LINK: Color = Color::Cyan;
+
+/// A link that `text` starts with, as its text, its address and what follows.
+fn link(text: &str) -> Option<(String, &str, &str)> {
+    let (title, rest) = text.strip_prefix('[')?.split_once("](")?;
+    let (address, rest) = rest.split_once(')')?;
+    (address.starts_with("http") && !title.contains('['))
+        .then(|| (title.to_string(), address, rest))
+}
 
 /// Lays out text for a pane of some width.
 #[derive(Clone, Copy)]
@@ -53,6 +62,9 @@ pub struct Layout<'a> {
     pub width: usize,
     /// The contract's functions, which are links where they stand as `code`.
     pub functions: &'a [String],
+    /// Whether places in the code that the text names, such as `Rust line
+    /// 12`, are links. They are not in text that is about other code.
+    pub places: bool,
 }
 
 impl Layout<'_> {
@@ -172,7 +184,11 @@ impl Layout<'_> {
     /// Text that is wrapped, with links to the places it names.
     fn flow(self, mut spans: Vec<Span<'static>>, indent: usize) -> Vec<Row> {
         let chars: Vec<char> = spans.iter().flat_map(|s| s.content.chars()).collect();
-        let mut links = mention::find(&chars);
+        let mut links = if self.places {
+            mention::find(&chars)
+        } else {
+            Vec::new()
+        };
         let mut at = 0;
         for span in &spans {
             let end = at + span.content.chars().count();
@@ -341,7 +357,7 @@ fn inline(text: &str, style: Style) -> Vec<Span<'static>> {
     let mut plain = String::new();
     while let Some(at) = rest.find(['`', '*', '[']) {
         let before = rest[..at].chars().next_back().or(plain.chars().next_back());
-        let (here, after) = (&rest[at..], &rest[at + 1..]);
+        let here = &rest[at..];
         let closed = |mark: &str| {
             let inner = here.strip_prefix(mark)?;
             let end = inner.find(mark).filter(|end| *end > 0)?;
@@ -362,15 +378,22 @@ fn inline(text: &str, style: Style) -> Vec<Span<'static>> {
                 })
                 .map(|(inner, rest)| (inline(inner, style.italic()), rest))
         } else {
-            let link = after.split_once("](").and_then(|(title, rest)| {
-                let (address, rest) = rest.split_once(')')?;
-                (address.starts_with("http") && !title.contains('['))
-                    .then_some((title, address, rest))
-            });
-            link.map(|(title, address, rest)| {
-                let mut spans = inline(title, style);
-                if title != address {
-                    spans.push(Span::styled(format!(" ({address})"), style.dim()));
+            link(here).map(|(mut title, address, mut rest)| {
+                // A long address is sometimes written as several links in a
+                // row, each with a piece of it as its text.
+                while let Some((more, _, after)) =
+                    link(rest).filter(|(_, again, _)| *again == address)
+                {
+                    title += &more;
+                    rest = after;
+                }
+                let mut spans = Vec::new();
+                if title.starts_with("http") || title == address {
+                    // The text is the address or a part of it: once is enough.
+                    spans.push(Span::styled(address.to_string(), style.fg(LINK)));
+                } else {
+                    spans.extend(inline(&title, style));
+                    spans.push(Span::styled(format!(" ({address})"), style.fg(LINK)));
                 }
                 (spans, rest)
             })
@@ -482,7 +505,12 @@ mod tests {
 
     fn lay_out(text: &str, width: usize) -> Vec<Row> {
         let functions = &["transfer".to_string()];
-        let rows = Layout { width, functions }.markdown(text);
+        let rows = Layout {
+            width,
+            functions,
+            places: true,
+        }
+        .markdown(text);
         assert!(rows.iter().all(|r| r.line.width() <= width), "{rows:?}");
         rows
     }
@@ -585,6 +613,7 @@ mod tests {
                 let layout = Layout {
                     width,
                     functions: &[],
+                    places: true,
                 };
                 layout.markdown(&answer[..at]);
             }
