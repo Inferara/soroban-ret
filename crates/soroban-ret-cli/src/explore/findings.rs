@@ -75,10 +75,14 @@ pub fn detail(finding: &Finding, width: usize) -> Vec<Line<'static>> {
     }
     lines.push(Line::from(facts));
     for (label, link) in finding.links() {
-        lines.push(Line::from(vec![
-            Span::from(format!(" {label:<9} ")).dim(),
-            Span::from(clip(&link, width.saturating_sub(11))).cyan(),
-        ]));
+        // All of it, over as many rows as it takes, so that it can be copied.
+        let rows = layout.narrower(11).plain(&link, Style::new().cyan());
+        for (i, row) in rows.into_iter().enumerate() {
+            let label = if i == 0 { label } else { "" };
+            let mut spans = vec![Span::from(format!(" {label:<9} ")).dim()];
+            spans.extend(row.line.spans);
+            lines.push(Line::from(spans));
+        }
     }
     lines.push(Line::from("─".repeat(width)).dim());
     let text = finding.description().unwrap_or("No description.");
@@ -124,6 +128,22 @@ mod tests {
             lines.iter().any(|l| l.contains("No auth check.")),
             "{lines:?}"
         );
+        assert!(lines.iter().all(|l| l.width() <= 60), "{lines:?}");
+
+        // A link longer than the window goes on below, whole.
+        let link = format!(
+            "https://example.org/{}/report.pdf#page=7",
+            "audits/".repeat(20)
+        );
+        let long = DETAIL.replace("\"sourceUrl\":null", &format!("\"sourceUrl\":\"{link}\""));
+        let finding: Finding = serde_json::from_str(&long).unwrap();
+        let lines: Vec<String> = detail(&finding, 60).iter().map(text).collect();
+        let from = lines.iter().position(|l| l.starts_with(" Source")).unwrap();
+        let shown: String = (lines[from..].iter())
+            .take_while(|l| !l.starts_with('─'))
+            .map(|l| l[11..].trim_end())
+            .collect();
+        assert_eq!(shown, link);
         assert!(lines.iter().all(|l| l.width() <= 60), "{lines:?}");
     }
 }
