@@ -50,15 +50,23 @@ TAIL and a `return` after it, which is the same code:
                     panic_with_error!(&env, StorageError::ValueNotInitialized);
 ```
 
-Only where it is exact for the walk: the loop cannot fall through, is
-not inside another loop, and is the last thing in its sequence; TAIL has
+The copy sits in a block that says it ends the function, and the walk
+writes its `return` wherever that block is: a bare `return` gets a
+statement only at the end of some arms, and in a `block` another branch
+skips the success path would have run on into the code after it.
+
+Only in a function that returns a value, and only where it is exact for
+the walk: the loop cannot fall through, is not inside another loop, is
+the last thing in its sequence, and has no other way out than the branch
+to A (the walk may read another as the loop's end); TAIL has
 no trap, no `return` and no branch out of itself (comet's `init` leaves
 its loop for a TAIL that is only a trap: a failure, left as it was); and
 TAIL reads no local the loop writes, because the walk may read a loop's
 body once and a local as it stood before the loop (measured without
 this: aqua-rewards' `gauges_get_reward_info` returned the map its loop
-fills as an empty one). Where no branch to A is left, TAIL at the
-function's end is dead and is dropped. A `return` of a tuple nested in
+fills as an empty one). A fill loop in the copy is unrolled only from a
+counter nothing before TAIL has written. Where no branch to A is left,
+TAIL at the function's end is dead and is dropped. A `return` of a tuple nested in
 an arm is now written as a tuple, as the one at a function's end is.
 
 **What changed in the output**

@@ -10788,3 +10788,76 @@ fn a_loop_that_leaves_for_the_functions_end_is_left_where_it_is_not_exact() {
     let src = lift_f_with_a_loop_that_leaves_for_the_tail("", "(unreachable)");
     assert!(!fn_body_squashed(&src, "f").contains("return"), "{src}");
 }
+
+/// PR #296 review: the loop sits in a `block` that another branch skips,
+/// `block A { block { br_if 0 (a == 6); loop { br_if A (has(b)); w(1); br
+/// 0 } unreachable } w(3); fail(3) } w(2); c`. The walk gives a bare
+/// `return` at the end of that inner block no statement, so the copy of
+/// the function's last code says itself that it returns. For `a != 6` the
+/// function returns 7; it read as running on into the failure.
+#[test]
+fn a_loop_that_leaves_for_the_functions_end_returns_from_an_inner_block() {
+    cov_mark::check!(function_end_copy_returns);
+    let wat = r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\00\06")
+      (import "env" "w" (func $w (param i64)))
+      (import "l" "0" (func $has (param i64 i64) (result i64)))
+      (import "x" "5" (func $fail (param i64) (result i64)))
+      (import "l" "_" (func $put (param i64 i64 i64) (result i64)))
+      (func (export "f") (param $a i64) (param $b i64) (result i64)
+        (block
+          (block
+            (br_if 0 (i64.eq (local.get $a) (i64.const 6)))
+            (loop
+              (br_if 2 (i64.eq (call $has (local.get $b) (i64.const 1)) (i64.const 1)))
+              (call $w (i64.const 1))
+              (br 0))
+            (unreachable))
+          (drop (call $put (i64.const 4) (i64.const 4) (i64.const 1)))
+          (drop (call $fail (i64.const 12884901891)))
+          (unreachable))
+        (drop (call $put (i64.const 4294967300) (i64.const 4) (i64.const 1)))
+        (i64.const 1798)))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+
+    let src = decompile(&wasm).expect("decompile");
+    assert_eq!(
+        fn_body_squashed(&src, "f"),
+        "{ if a != 6 { while !env.storage().persistent().has(&b) { env.unknown().w(true); } \
+         env.storage().persistent().set(&1, &0u32); return 7; } \
+         env.storage().persistent().set(&0, &0u32); \
+         panic_with_error!(&env, soroban_sdk::Error::from_contract_error(3)) }",
+        "{src}"
+    );
+}
+
+/// PR #296 review: a branch out of the loop to another label than the
+/// block the function's last code follows. The walk may read it as the
+/// loop's end, and the copy after the loop would then run on that path
+/// too: the loop is left as it was.
+#[test]
+fn a_loop_with_another_way_out_is_not_given_the_functions_end() {
+    let wat = r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\00\06")
+      (import "env" "w" (func $w (param i64)))
+      (import "l" "0" (func $has (param i64 i64) (result i64)))
+      (import "x" "5" (func $fail (param i64) (result i64)))
+      (func (export "f") (param $a i64) (param $b i64) (result i64)
+        (block
+          (block
+            (if (i64.ne (local.get $a) (i64.const 6)) (then
+              (loop
+                (br_if 3 (i64.eq (call $has (local.get $b) (i64.const 1)) (i64.const 1)))
+                (br_if 2 (i64.eq (call $has (local.get $a) (i64.const 1)) (i64.const 1)))
+                (call $w (i64.const 1))
+                (br 0))
+              (unreachable))))
+          (call $w (i64.const 3))
+          (return (i64.const 2566))
+          (unreachable))
+        (call $w (i64.const 2))
+        (i64.const 1798)))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    assert!(!fn_body_squashed(&src, "f").contains("return 7"), "{src}");
+}
