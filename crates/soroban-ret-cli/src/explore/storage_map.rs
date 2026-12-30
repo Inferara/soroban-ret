@@ -1,6 +1,7 @@
 //! The storage map: every entry in the middle, with the code that writes the
 //! chosen one on its left and the code that reads it on its right.
 
+use super::findings::clip;
 use super::link::Durability;
 use super::storage::{self, Access, Use};
 use super::theme;
@@ -307,18 +308,8 @@ impl Map {
     }
 }
 
-fn clip(text: &str, width: usize) -> String {
-    if text.chars().count() <= width {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(width.saturating_sub(1)).collect();
-    out.push('…');
-    out
-}
-
-/// The line that joins rows `from` to the row `to`, drawn at `x` with its
-/// branches reaching `sides` cells to the left and right. `inward` is the side
-/// the single row is on: true for the right.
+/// The line that joins the rows `from` to the row `to`, drawn down column `x`.
+/// `inward_right` says which side the single row is on: true for the right.
 fn join(buffer: &mut Buffer, x: u16, from: &[u16], to: u16, inward_right: bool, style: Style) {
     let (Some(&first), Some(&last)) = (from.iter().min(), from.iter().max()) else {
         return;
@@ -418,6 +409,16 @@ pub fn draw(frame: &mut Frame, map: &mut Map, cursor: fn(bool) -> Style) {
     let room = inner.width.saturating_sub(left + right + 2 * GAP + 2);
     // No wider than its longest line, so that the lines across stay short.
     let middle = room.min((longest_key.max(42) + 20) as u16);
+    if middle < 16 {
+        let note = "Make the window wider to see the map";
+        buffer.set_string(
+            inner.x + 1,
+            inner.y + 1,
+            clip(note, inner.width.into()),
+            Style::new(),
+        );
+        return;
+    }
     let left_x = inner.x + 1 + (room - middle) / 2;
     let middle_x = left_x + left + GAP;
     let right_x = middle_x + middle + GAP;
@@ -579,7 +580,7 @@ pub fn draw(frame: &mut Frame, map: &mut Map, cursor: fn(bool) -> Style) {
     }
 
     let legend = inner.bottom() - 2;
-    if body.bottom() <= legend && middle >= 44 {
+    if middle >= 44 {
         buffer.set_string(middle_x, legend, "■", Style::new().fg(WRITE));
         buffer.set_string(
             middle_x + 2,

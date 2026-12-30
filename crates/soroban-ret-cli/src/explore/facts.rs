@@ -97,11 +97,7 @@ impl Facts {
         }
         if !self.writes.is_empty() {
             let kinds: Vec<&str> = (self.writes.iter().flatten())
-                .map(|kind| match kind {
-                    Durability::Temporary => "temporary",
-                    Durability::Persistent => "persistent",
-                    Durability::Instance => "instance",
-                })
+                .map(|kind| super::storage::kind_name(*kind))
                 .collect();
             // A helper that is given the kind does not show which it writes.
             let hidden = self.writes.contains(&None);

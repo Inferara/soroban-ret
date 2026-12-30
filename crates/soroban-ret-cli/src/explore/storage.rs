@@ -112,9 +112,13 @@ fn read(code: &str) -> Option<(Durability, Access, &str)> {
 
 /// Where a value ends: at a comma, semicolon or bracket that is not inside it.
 fn end_of_value(code: &str) -> Option<usize> {
-    let mut depth = 0;
+    let (mut depth, mut text, mut before) = (0, false, ' ');
     code.find(|c| {
+        let last = std::mem::replace(&mut before, c);
         match c {
+            // Text may hold any of these marks.
+            '"' if last != '\\' => text = !text,
+            _ if text => {}
             '(' | '[' | '{' => depth += 1,
             ')' | ']' | '}' if depth == 0 => return true,
             ')' | ']' | '}' => depth -= 1,
@@ -201,6 +205,9 @@ fn named(key: &str) -> String {
     if key.is_empty() {
         return String::new();
     }
+    if key == "()" {
+        return key.into();
+    }
     // A key of several parts is named by its first: the others are values,
     // which differ from one use to the next.
     for (open, close) in [("vec![", ']'), ("(", ')')] {
@@ -208,14 +215,11 @@ fn named(key: &str) -> String {
         let Some(parts) = inside.map(parts) else {
             continue;
         };
-        let Some(first) = parts.iter().find(|part| **part != "&env") else {
+        let Some(at) = parts.iter().position(|part| *part != "&env") else {
             continue;
         };
-        let more = if parts.last() == Some(first) {
-            ""
-        } else {
-            ", .."
-        };
+        let first = &parts[at];
+        let more = if at + 1 == parts.len() { "" } else { ", .." };
         let first = value(first);
         if first.contains("todo!") {
             return UNKNOWN.into();
@@ -407,5 +411,25 @@ mod tests {
         let expected =
             expected.map(|(key, kind, access, line)| (key.to_string(), kind, access, line));
         assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn marks_inside_text_do_not_end_a_key() {
+        let code = "impl C {
+    pub fn put(env: Env, a: Address) {
+        env.storage().instance().set(&String::from_str(&env, \"a)b, c\"), &a);
+        env.storage().instance().set(&(KEY, KEY), &a);
+        env.storage().instance().set(&(), &a);
+    }
+}";
+        let keys: Vec<String> = uses(&RustDoc::new(code.into()))
+            .into_iter()
+            .map(|u| u.key)
+            .collect();
+        assert_eq!(keys.len(), 3, "{keys:?}");
+        assert!(keys.contains(&"\"a)b, c\"".to_string()), "{keys:?}");
+        assert!(keys.contains(&"()".to_string()), "{keys:?}");
+        // Two parts that read the same are still two parts.
+        assert!(keys.contains(&"(KEY, ..)".to_string()), "{keys:?}");
     }
 }

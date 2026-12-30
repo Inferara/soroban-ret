@@ -435,11 +435,12 @@ impl App {
         self.select(&place.function);
         // Scrolled to the cursor once the height of the list is known.
         self.functions.top = 0;
+        let wrap = self.wrap;
         let put = |pane: &mut Pane, spot: &Spot, lines: Range<usize>| {
             let last = lines.end.saturating_sub(1);
             pane.cursor = lines.start.saturating_add(spot.line).min(last);
             pane.top = pane.cursor.saturating_sub(spot.above);
-            pane.left = spot.left;
+            pane.left = if wrap { 0 } else { spot.left };
         };
         let rust = match &place.rust_function {
             Some(name) => self.rust_lines(name),
@@ -653,13 +654,16 @@ impl App {
 
     pub fn key(&mut self, key: KeyEvent) {
         self.message = None;
+        // A `g` waits for the very next key only.
+        let going = std::mem::take(&mut self.going);
         if let Some(secret) = self.secret.take() {
             return self.secret_key(key, secret);
         }
-        if key.code == KeyCode::F(1) && self.popup.is_none() {
+        let typing = self.search.typing || self.prompt.line.is_some();
+        if key.code == KeyCode::F(1) && self.popup.is_none() && !typing {
             return self.show_help();
         }
-        if key.code == KeyCode::Esc && self.waiting.take().is_some() {
+        if key.code == KeyCode::Esc && !typing && self.waiting.take().is_some() {
             return;
         }
         let elsewhere = self.search.typing
@@ -674,13 +678,14 @@ impl App {
                 KeyCode::Char('c') if self.search.typing => self.search = Search::default(),
                 KeyCode::Char('c') if self.prompt.line.is_some() => self.prompt.line = None,
                 KeyCode::Char('c') => self.quit = true,
-                _ if self.search.typing || self.prompt.line.is_some() => {}
+                _ if typing || self.popup.is_some() || self.storage_map.is_some() => {}
                 KeyCode::Char('d') => self.move_cursor(|p| p.cursor + p.page() / 2),
                 KeyCode::Char('u') => {
                     self.move_cursor(|p| p.cursor.saturating_sub(p.page() / 2));
                 }
                 KeyCode::Char('o') => self.go_back(),
-                KeyCode::Char(']') => self.go_to_definition(),
+                // Most terminals send Ctrl+] as Ctrl+5.
+                KeyCode::Char(']' | '5') => self.go_to_definition(),
                 _ => {}
             }
             return;
@@ -698,7 +703,7 @@ impl App {
             let outcome = map.key(key.code);
             return self.storage_map_did(outcome);
         }
-        if std::mem::take(&mut self.going) {
+        if going {
             match key.code {
                 KeyCode::Char('g') => return self.move_cursor(|_| 0),
                 KeyCode::Char('d') => return self.go_to_definition(),
@@ -828,7 +833,7 @@ impl App {
         let rust = |line: usize| (Focus::Rust, line);
         let found = match &mention {
             Mention::Steps => {
-                self.chat.all_steps = !self.chat.all_steps;
+                self.chat.show_all_steps(!self.chat.all_steps);
                 return;
             }
             Mention::Question(question) => {
@@ -1293,11 +1298,17 @@ impl App {
                 self.message = Some("Nothing on the other side is matched to this line".into());
             }
             from => {
+                // The other side may have been moved since it last followed.
+                let lines = self.target().map(|t| t.lines.clone()).unwrap_or_default();
                 self.leave_from_here();
-                self.go_to(match from {
-                    Focus::Rust => Focus::Wat,
-                    _ => Focus::Rust,
-                });
+                let (to, other) = match from {
+                    Focus::Rust => (Focus::Wat, &mut self.wat),
+                    _ => (Focus::Rust, &mut self.rust),
+                };
+                if let (false, Some(first)) = (lines.contains(&other.cursor), lines.first()) {
+                    other.show(*first);
+                }
+                self.go_to(to);
             }
         }
     }
@@ -1335,6 +1346,9 @@ impl App {
                 self.go_to(Focus::Rust);
                 self.rust.show(line);
                 self.follow();
+            }
+            None if matches!(self.state, State::Failed(_)) => {
+                self.message = Some("Decompiling failed, so there are no bodies to look in".into());
             }
             None => self.message = Some("Nothing is missing: this contract has no todo!()".into()),
         }
@@ -1380,8 +1394,10 @@ impl App {
                     KeyCode::Up => self.prompt.recalled.saturating_sub(1),
                     _ => (self.prompt.recalled + 1).min(last),
                 };
-                self.prompt.recalled = to;
-                line = self.prompt.history.get(to).cloned().unwrap_or_default();
+                if to != self.prompt.recalled {
+                    self.prompt.recalled = to;
+                    line = self.prompt.history.get(to).cloned().unwrap_or_default();
+                }
             }
             KeyCode::Char(c) => line.push(c),
             _ => {}
@@ -1544,7 +1560,10 @@ impl App {
         }
         let uses = self.storage();
         if uses.is_empty() {
-            self.message = Some("The decompiled Rust does not use storage".into());
+            self.message = Some(match self.state {
+                State::Failed(_) => "Decompiling failed, so storage cannot be listed".into(),
+                _ => "The decompiled Rust does not use storage".into(),
+            });
             return;
         }
         self.storage_map = Some(storage_map::Map::new(uses));
@@ -1995,10 +2014,8 @@ impl App {
             }
             Ok(PortalAnswer::Finding(finding)) => {
                 self.findings = self.popup.take();
-                self.show_popup(
-                    "Finding, from the Stellar Security Portal",
-                    finding.render(),
-                );
+                // It is drawn from the finding itself, not from a text.
+                self.show_popup("Finding, from the Stellar Security Portal", String::new());
                 if let Some(popup) = &mut self.popup {
                     popup.finding = Some(*finding);
                 }
@@ -2352,7 +2369,6 @@ impl App {
             _ => return,
         };
         self.message = None;
-        self.popup = None;
         self.focus = focus;
         self.leave_chat();
         if step == 0 {
@@ -3613,5 +3629,44 @@ mod tests {
                 terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn enter_lands_on_the_match_wherever_the_other_side_was_left() {
+        let (mut app, mut terminal) = explore("test_auth");
+        press(&mut app, &mut terminal, "\n/for_args\n");
+        let matched = app.wat.cursor;
+        // The bytecode is moved away without the Rust following it.
+        app.wat.cursor = 0;
+        press(&mut app, &mut terminal, "\n");
+        assert_eq!((app.focus, app.wat.cursor), (Focus::Wat, matched));
+    }
+
+    #[test]
+    fn keys_meant_for_one_thing_do_not_reach_another() {
+        let (mut app, mut terminal) = explore("test_auth");
+        let control = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        // Help does not open over a command being typed, and an arrow with
+        // nothing to recall leaves the command as it is.
+        press(&mut app, &mut terminal, ":fn");
+        app.key(KeyCode::F(1).into());
+        app.key(KeyCode::Up.into());
+        app.key(KeyCode::Down.into());
+        assert!(app.popup.is_none());
+        assert_eq!(app.prompt.line.as_deref(), Some("fn"));
+        press(&mut app, &mut terminal, "\x1b\n");
+        // Nothing moves behind a box that is open.
+        let at = (app.focus, app.rust.cursor);
+        press(&mut app, &mut terminal, "?");
+        app.key(control('d'));
+        app.key(control('o'));
+        assert!(app.popup.is_some());
+        assert_eq!((app.focus, app.rust.cursor), at);
+        press(&mut app, &mut terminal, "\x1b");
+        // A `g` waits for the next key only.
+        press(&mut app, &mut terminal, "g");
+        app.key(control('d'));
+        press(&mut app, &mut terminal, "r");
+        assert!(app.popup.is_none());
     }
 }

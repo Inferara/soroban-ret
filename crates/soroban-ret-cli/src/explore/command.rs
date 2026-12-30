@@ -106,6 +106,11 @@ const PANES: [(&str, Focus); 3] = [
     ("rust", Focus::Rust),
 ];
 
+/// Like the panes, the chat can be named by its first letters.
+fn is_chat(name: &str) -> bool {
+    !name.is_empty() && CHAT.starts_with(name)
+}
+
 fn pane(name: &str) -> Result<Focus, String> {
     let found = PANES
         .iter()
@@ -155,9 +160,9 @@ pub fn parse(line: &str) -> Result<Option<Command>, String> {
             let (_, choice) = found.ok_or("Name the colors: auto, dark, light or terminal")?;
             Command::Colors(*choice)
         }
-        ("show", CHAT) => Command::Chat(true),
-        ("hide", CHAT) => Command::Chat(false),
-        ("only", CHAT) => Command::OnlyChat,
+        ("show", name) if is_chat(name) => Command::Chat(true),
+        ("hide", name) if is_chat(name) => Command::Chat(false),
+        ("only", name) if is_chat(name) => Command::OnlyChat,
         ("show", _) => Command::Show(pane(argument)?),
         ("hide", _) => Command::Hide(pane(argument)?),
         ("only", _) => Command::Only(pane(argument)?),
@@ -295,5 +300,14 @@ mod tests {
         assert_eq!(run("hide f").unwrap(), "hide functions");
         assert_eq!(run("fn x"), None);
         assert_eq!(run("def a").unwrap(), "def admin");
+    }
+
+    #[test]
+    fn the_chat_is_named_by_its_first_letters_like_a_pane() {
+        let ok = |line: &str| parse(line).unwrap().unwrap();
+        assert_eq!(ok("hide ch"), Command::Chat(false));
+        assert_eq!(ok("show c"), Command::Chat(true));
+        assert_eq!(ok("only chat"), Command::OnlyChat);
+        assert!(parse("hide").is_err());
     }
 }

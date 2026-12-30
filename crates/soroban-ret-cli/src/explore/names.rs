@@ -161,7 +161,7 @@ impl Names {
                 ty: None,
                 place: Place {
                     line: n,
-                    columns: column..column + number.len(),
+                    columns: column..column + number.chars().count(),
                 },
                 lines: function.map_or(n..n + 1, |f| f.lines.clone()),
                 uses: Vec::new(),
@@ -180,7 +180,7 @@ impl Names {
             let words = words(line);
             let place = |column: usize, word: &str| Place {
                 line: n,
-                columns: column..column + word.len(),
+                columns: column..column + word.chars().count(),
             };
             let starts = doc
                 .functions

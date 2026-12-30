@@ -5,11 +5,11 @@ use super::markdown::Layout;
 use crate::portal::Finding;
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// A severity as a label of fixed width, in its color.
 fn severity(name: &str) -> Span<'static> {
-    let label = format!(" {:<8} ", name.to_lowercase());
+    let label = format!(" {:<8} ", clip(&name.to_lowercase(), 8));
     let style = match name.to_lowercase().as_str() {
         "critical" => Style::new().fg(Color::Red).bold().reversed(),
         "high" => Style::new().fg(Color::Red).bold(),
@@ -20,13 +20,17 @@ fn severity(name: &str) -> Span<'static> {
     Span::styled(label, style)
 }
 
-fn clip(text: &str, width: usize) -> String {
+/// `text` in at most `width` columns, with a mark where it was cut.
+pub fn clip(text: &str, width: usize) -> String {
     if text.width() <= width {
         return text.to_string();
     }
+    if width == 0 {
+        return String::new();
+    }
     let mut out = String::new();
     for c in text.chars() {
-        if out.width() + 2 > width {
+        if out.width() + c.width().unwrap_or(0) + 1 > width {
             break;
         }
         out.push(c);
@@ -45,7 +49,11 @@ pub fn row(finding: &Finding, width: usize, who_width: usize) -> Line<'static> {
         Span::from(" "),
         Span::from(title),
         Span::from(" ".repeat(gap)),
-        Span::from(format!("{who:<who_width$}")).cyan(),
+        Span::from(format!(
+            "{who}{}",
+            " ".repeat(who_width.saturating_sub(who.width()))
+        ))
+        .cyan(),
         // To the edge, so that the chosen row is marked over its whole width.
         Span::from(" ".repeat(width.saturating_sub(10 + 1 + room + 2 + who_width))),
     ])

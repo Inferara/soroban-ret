@@ -179,23 +179,16 @@ fn main() {
     // No logger for these: its lines would be written over the screen, or fill
     // the client's log.
     let done = match &cli.command {
-        Some(Command::Tui { input, .. }) if input.is_given() => {
+        Some(Command::Tui { input, .. }) => {
             let another = |source, say: input::Say| input.with(source).open_saying(say);
-            Some(
-                input
-                    .open()
-                    .and_then(|contract| explore::run(contract, another)),
-            )
+            // Without a contract, one is chosen from a list first.
+            let first = if input.is_given() {
+                input.open()
+            } else {
+                rex::pick().and_then(|source| input.with(source).open())
+            };
+            Some(first.and_then(|contract| explore::run(contract, another)))
         }
-        Some(Command::Tui { input, .. }) => Some(
-            rex::pick()
-                .and_then(|source| input.with(source).open())
-                .and_then(|contract| {
-                    explore::run(contract, |source, say: input::Say| {
-                        input.with(source).open_saying(say)
-                    })
-                }),
-        ),
         Some(Command::PortalKey) => Some(config::save_portal_key()),
         Some(Command::RexSetup) => Some(rex::set_up()),
         Some(Command::Contracts { folder }) => Some(rex::list(folder.as_deref())),

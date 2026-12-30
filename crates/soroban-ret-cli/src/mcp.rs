@@ -68,7 +68,8 @@ pub fn run(known: Option<&Path>) -> Result<(), String> {
 struct ContractArgs {
     /// Path of a .wasm file, or the address (C...) of a deployed contract
     contract: String,
-    /// Needed for an address: "mainnet" or "testnet"
+    /// For an address: "mainnet" or "testnet". Without it, mainnet is asked
+    /// first and then testnet
     network: Option<NetworkArg>,
 }
 

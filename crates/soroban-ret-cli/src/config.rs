@@ -1,8 +1,8 @@
 //! The user's Security Portal API key: from the environment, or from a file
 //! that `soroban-ret portal-key` writes.
 
-use std::io::{IsTerminal, Write};
-use std::path::PathBuf;
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
 
 pub const PORTAL_KEY_VARIABLE: &str = "SOROBAN_RET_PORTAL_KEY";
 
@@ -11,11 +11,10 @@ fn key_file() -> Option<PathBuf> {
 }
 
 pub fn portal_key() -> Option<String> {
-    std::env::var(PORTAL_KEY_VARIABLE)
-        .ok()
-        .or_else(|| std::fs::read_to_string(key_file()?).ok())
-        .map(|key| key.trim().to_string())
-        .filter(|key| !key.is_empty())
+    let usable = |key: String| Some(key.trim().to_string()).filter(|key| !key.is_empty());
+    // A variable that is set to nothing does not hide the saved key.
+    (std::env::var(PORTAL_KEY_VARIABLE).ok().and_then(usable))
+        .or_else(|| usable(std::fs::read_to_string(key_file()?).ok()?))
 }
 
 /// Forget the saved key. `Ok(false)` when there was none.
@@ -53,7 +52,7 @@ pub fn set_raven(on: bool) -> Result<(), String> {
 /// Whether the key comes from the environment, which a saved one never
 /// overrides.
 pub fn portal_key_is_set() -> bool {
-    std::env::var(PORTAL_KEY_VARIABLE).is_ok()
+    std::env::var(PORTAL_KEY_VARIABLE).is_ok_and(|key| !key.trim().is_empty())
 }
 
 /// Ask for the key and keep it where only this user can read it.
@@ -84,17 +83,8 @@ pub fn store_portal_key(key: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn write_private(path: &PathBuf, text: &str) -> std::io::Result<()> {
-    if let Some(folder) = path.parent() {
-        std::fs::create_dir_all(folder)?;
-    }
-    // A new file, so that an old one's looser permissions do not carry over.
-    if path.exists() {
-        std::fs::remove_file(path)?;
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(path)?.write_all(text.as_bytes())
+/// A new file takes the place of the old one, so that an old one's looser
+/// permissions do not carry over, and a failure leaves the old one whole.
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    crate::explore::view::write(path, text.as_bytes())
 }

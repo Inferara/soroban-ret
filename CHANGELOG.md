@@ -39,7 +39,7 @@ Without a contract named, `soroban-ret tui` offers those built in the project
 and those opened before. Every command also takes a contract address, or a
 link to the contract on a block explorer; without `--network`, mainnet is tried
 first and then testnet. The download is checked against the hash the contract
-points to, and kept in `~/.soroban-ret` until the contract is upgraded.
+points to, and kept in `~/.soroban-ret`, so it is downloaded again only after the contract is upgraded.
 
 ### Added — an MCP server for coding agents
 

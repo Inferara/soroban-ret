@@ -16,6 +16,7 @@ use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use soroban_ret::FnStatus;
 use std::ops::Range;
 use std::time::Duration;
+use unicode_width::UnicodeWidthChar;
 
 pub const HELP: &str = " The decompiled Rust and the contract's bytecode are shown side by side.
  Move in one, and the other scrolls to the matching code.
@@ -535,6 +536,7 @@ fn draw_code(frame: &mut Frame, app: &mut App, side: Focus) {
     }
     lines.truncate(height);
     drawn.truncate(height);
+    starts.truncate(height);
     let pane = match side {
         Focus::Wat => &mut app.wat,
         _ => &mut app.rust,
@@ -592,19 +594,30 @@ fn wrap(text: &str, width: usize, max_rows: usize, breaks: &[char]) -> Wrapped {
     let mut rows = Vec::new();
     let mut start = 0;
     let mut room = width.max(1);
-    while chars.len() - start > room {
+    // How many characters from `start` fit in `room` columns: a wide one, as
+    // in Chinese text, takes two.
+    let fit = |start: usize, room: usize| {
+        let mut used = 0;
+        let fitting = chars[start..].iter().take_while(|c| {
+            used += c.width().unwrap_or(0);
+            used <= room
+        });
+        fitting.count()
+    };
+    while start + fit(start, room) < chars.len() {
         // The mark for a cut line needs a column of its own.
         if rows.len() + 1 == max_rows {
-            rows.push(start..start + room - 1);
+            rows.push(start..start + fit(start, room - 1));
             return Wrapped {
                 indent,
                 rows,
                 cut: true,
             };
         }
-        let end = start + room;
+        // A row takes one character at least, whatever its width.
+        let end = start + fit(start, room).max(1);
         // Not in the first half: a lone short word would waste the row.
-        let at = (start + room / 2 + 1..=end)
+        let at = (start + (end - start) / 2 + 1..=end)
             .rev()
             .find(|at| {
                 let separates = breaks.contains(&chars[at - 1]);
@@ -750,7 +763,8 @@ fn draw_choices(frame: &mut Frame, popup: &mut Popup) {
     let screen = frame.area();
     let width = if popup.findings.is_empty() { 110 } else { 140 };
     let width = width.min(screen.width);
-    let height = (popup.rows.len() as u16 + 2).min(screen.height);
+    let rows = popup.rows.len().min(usize::from(screen.height));
+    let height = (rows as u16 + 2).min(screen.height);
     let area = Rect {
         x: (screen.width - width) / 2,
         y: (screen.height - height) / 2,
@@ -863,5 +877,16 @@ mod tests {
         let long = "x".repeat(1000);
         assert_eq!(wrap(&long, 10, 3, CODE_BREAKS).rows.len(), 3);
         assert!(wrap(&long, 10, 3, CODE_BREAKS).cut);
+    }
+
+    #[test]
+    fn wide_characters_take_two_columns_of_a_row() {
+        // Ten columns hold five of these, not ten.
+        let text = "代币余额不足代币余额不足";
+        let wrapped = rows(text, 10, 9);
+        assert_eq!(wrapped, ["代币余额不", "足代币余", "额不足"]);
+        assert_eq!(wrapped.concat(), text);
+        // A row always takes a character, however narrow it is.
+        assert_eq!(rows("代币", 1, 9).concat(), "代币");
     }
 }

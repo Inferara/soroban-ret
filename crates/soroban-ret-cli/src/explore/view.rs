@@ -9,6 +9,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Contracts whose place is remembered, the latest first.
 const MAX_PLACES: usize = 200;
@@ -80,7 +81,10 @@ pub fn write(file: &Path, content: &[u8]) -> std::io::Result<()> {
     if let Some(folder) = file.parent() {
         std::fs::create_dir_all(folder)?;
     }
-    let new = file.with_extension(format!("{}.new", std::process::id()));
+    // Two threads of one program may write at once, as an agent's tools do.
+    static WRITES: AtomicUsize = AtomicUsize::new(0);
+    let (process, write) = (std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed));
+    let new = file.with_extension(format!("{process}-{write}.new"));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -128,7 +132,14 @@ impl View {
     /// The saved view, or the usual one if there is none that can be read.
     pub fn load(file: &Path) -> Self {
         let text = std::fs::read_to_string(file).unwrap_or_default();
-        let view: View = serde_json::from_str(&text).unwrap_or_default();
+        let view: View = serde_json::from_str(&text).unwrap_or_else(|_| {
+            // Written by a later version, perhaps: it is saved over next, so
+            // keep what it remembered beside it.
+            if !text.trim().is_empty() {
+                let _ = std::fs::write(file.with_extension("json.unread"), &text);
+            }
+            View::default()
+        });
         if view.shown.contains(&true) {
             view
         } else {

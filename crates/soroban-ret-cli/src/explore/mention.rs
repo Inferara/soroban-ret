@@ -54,9 +54,11 @@ pub fn find(text: &[char]) -> Vec<(Range<usize>, Mention)> {
                 numbers(text, from)
             }
             "line" | "lines" | "function" | "functions" => numbers(text, from),
-            // As in L12.
+            // As in L12: with a capital, and not as part of an address.
             _ => match word.strip_prefix('l').map(str::parse) {
-                Some(Ok(line)) => vec![(at..end, line)],
+                Some(Ok(line)) if text[at] == 'L' && !after_mark(text, at) => {
+                    vec![(at..end, line)]
+                }
                 _ => Vec::new(),
             },
         };
@@ -87,6 +89,13 @@ pub fn find(text: &[char]) -> Vec<(Range<usize>, Mention)> {
         }
     }
     found
+}
+
+/// Whether what stands before `at` joins it to something else, as in
+/// `lib.rs#L12` or `zk-L2`.
+fn after_mark(text: &[char], at: usize) -> bool {
+    at.checked_sub(1)
+        .is_some_and(|before| matches!(text[before], '#' | '/' | '-' | '.' | ':'))
 }
 
 fn is_word(c: char) -> bool {
@@ -171,5 +180,13 @@ mod tests {
             []
         );
         assert_eq!(find("line 99999999999999"), []);
+    }
+
+    #[test]
+    fn an_address_or_a_word_is_not_a_place() {
+        let text = "See https://github.com/a/b/blob/main/src/lib.rs#L120-L140, local l5 and zk-L2.";
+        assert_eq!(find(&text.chars().collect::<Vec<_>>()), []);
+        let found = find(&"It is at L12.".chars().collect::<Vec<_>>());
+        assert_eq!(found, [(9..12, Mention::Rust(11))]);
     }
 }

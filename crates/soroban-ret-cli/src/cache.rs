@@ -1,9 +1,9 @@
 //! Contracts downloaded before, kept in `~/.soroban-ret`: their code by its
 //! hash, and which code each address had when it was last looked up.
 
+use crate::explore::view::write;
 use crate::input::{Network, verify};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use stellar_xdr::{Hash, ScAddress};
 
 pub struct Cache {
@@ -58,14 +58,4 @@ impl Cache {
             None => Ok(()),
         }
     }
-}
-
-/// Write a file and rename it into place, so that nobody reads half of it.
-fn write(file: &Path, content: &[u8]) -> std::io::Result<()> {
-    if let Some(folder) = file.parent() {
-        std::fs::create_dir_all(folder)?;
-    }
-    let new = file.with_extension(format!("{}.new", std::process::id()));
-    std::fs::File::create(&new)?.write_all(content)?;
-    std::fs::rename(&new, file)
 }

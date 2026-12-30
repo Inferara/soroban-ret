@@ -208,9 +208,18 @@ impl Chat {
         (self.turn, running)
     }
 
+    /// Show every step, or fold them. The places are then counted anew.
+    pub fn show_all_steps(&mut self, all: bool) {
+        self.all_steps = all;
+        self.picked = None;
+    }
+
     /// Forget the conversation.
     pub fn clear(&mut self) {
-        self.end();
+        // What it says from here on is not shown, so it must not go on.
+        if let Some((running, _)) = self.running.take() {
+            running.stop_soon();
+        }
         self.turn += 1;
         self.said = Conversation {
             agent: self.said.agent,
@@ -483,13 +492,16 @@ impl Chat {
                 }
             }
             KeyCode::Char('j') if control => self.input.insert("\n"),
-            KeyCode::Char('u') if control => self.input = Input::default(),
+            KeyCode::Char('u') if control => {
+                self.input = Input::default();
+                self.recalled = None;
+            }
             KeyCode::Char('w') if control => self.input.delete_word(),
             KeyCode::Char('a') if control => self.input.cursor = 0,
             KeyCode::Char('e') if control => self.input.cursor = usize::MAX,
             KeyCode::Char('n') if control => return self.pick(true),
             KeyCode::Char('p') if control => return self.pick(false),
-            KeyCode::Char('o') if control => self.all_steps = !self.all_steps,
+            KeyCode::Char('o') if control => self.show_all_steps(!self.all_steps),
             KeyCode::Char('f') if control => self.large = !self.large,
             KeyCode::Char('y') if control => return Action::Copy,
             KeyCode::Char(_) if control => {}

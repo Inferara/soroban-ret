@@ -723,9 +723,10 @@ fn run_turn(turn: &Turn, running: &Running, report: &impl Fn(Event)) -> Result<(
         let mut session = turn.session.clone();
         let (mut model, mut settled) = (None, false);
         let mut looked = Instant::now();
-        let lines = stdout.map(|s| BufReader::new(s).lines());
+        // One line that is not text must not end the answer.
+        let lines = stdout.map(|s| BufReader::new(s).split(b'\n'));
         for line in lines.into_iter().flatten().map_while(Result::ok) {
-            for event in agent.read(&line, &mut texts) {
+            for event in agent.read(&String::from_utf8_lossy(&line), &mut texts) {
                 said |= matches!(event, Event::Failed(_) | Event::Text(_));
                 if let Event::Session(name) = &event {
                     session = Some(name.clone());
@@ -748,6 +749,10 @@ fn run_turn(turn: &Turn, running: &Running, report: &impl Fn(Event)) -> Result<(
                     }
                 }
             }
+        }
+        // A run that ends at once is over before the answer about the account.
+        if let Some(Ok(Ok(Some(account)))) = account.take().map(|asked| asked.join()) {
+            report(Event::Account(account));
         }
         let child = (running.0.lock())
             .unwrap_or_else(PoisonError::into_inner)

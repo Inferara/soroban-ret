@@ -93,6 +93,8 @@ impl Portal {
             (429, Some(seconds)) => {
                 format!("The Security Portal's call limit is reached: try again in {seconds}s")
             }
+            (429, None) => "The Security Portal's call limit is reached: try again later".into(),
+            (code, _) if detail.is_empty() => format!("The Security Portal answered {code}"),
             (code, _) => format!("The Security Portal answered {code}: {detail}"),
         })
     }
@@ -146,30 +148,6 @@ impl Finding {
     pub fn summary(&self) -> String {
         format!("{:<8} {} ({})", self.severity(), self.title(), self.who())
     }
-
-    pub fn render(&self) -> String {
-        let name = |n: &Option<Named>| n.as_ref().and_then(|n| n.name.clone());
-        let day = self
-            .date
-            .as_deref()
-            .map(|d| d.split('T').next().unwrap_or(d));
-        let facts = [
-            ("Severity", self.severity.clone()),
-            ("Status", self.category.clone()),
-            ("Protocol", name(&self.protocol)),
-            ("Auditor", name(&self.auditor)),
-            ("Date", day.map(String::from)),
-            ("Portal", self.url.clone()),
-            ("Source", self.source_url.clone()),
-        ];
-        let mut out = format!("{}\n\n", self.title.as_deref().unwrap_or("Untitled"));
-        for (label, value) in facts {
-            if let Some(value) = value.filter(|v| !v.is_empty()) {
-                out += &format!("{label:<9} {value}\n");
-            }
-        }
-        out + "\n" + self.description.as_deref().unwrap_or("No description.")
-    }
 }
 
 #[cfg(test)]
@@ -221,8 +199,9 @@ pub mod tests {
         let page = portal.search("missing auth & more").unwrap();
         let found = &page.items.unwrap()[0];
         assert_eq!(found.summary(), "high     Anyone can drain (Pool)");
-        let text = portal.finding(found.id).unwrap().render();
-        assert!(text.contains("Auditor   Firm") && text.contains("No **auth** check."));
+        let finding = portal.finding(found.id).unwrap();
+        assert!(finding.facts().contains(&"found by Firm".to_string()));
+        assert_eq!(finding.description(), Some("No **auth** check."));
 
         let requests = requests.join().unwrap();
         let line = requests[0].lines().next().unwrap();

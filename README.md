@@ -296,12 +296,12 @@ codex mcp add soroban-ret -- soroban-ret mcp
 |---|---|
 | `contract_overview` | SDK version, standard interfaces, and each function's recovery status |
 | `read_rust` | Decompiled Rust with line numbers and the bytecode lines it was matched to |
-| `read_bytecode` | One function's bytecode, helpers included, and the Rust lines it was matched to |
+| `read_bytecode` | The bytecode of one function, which may be a helper, and the Rust lines it was matched to |
 | `list_holes` | What could not be recovered, by function |
 | `explain_host_function` | What a host function does, by name |
 
 The others take the path of a `.wasm` file, or a contract address with its network.
-The server only reads. A call waits up to 20 seconds for a large contract, then
+The server changes nothing but its own saved copies in `~/.soroban-ret`. A call waits up to 20 seconds for a large contract, then
 says that it is still decompiling. The server runs the binary it was started
 with, so reconnect it after rebuilding `soroban-ret`.
 

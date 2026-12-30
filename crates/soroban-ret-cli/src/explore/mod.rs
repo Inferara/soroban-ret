@@ -18,7 +18,7 @@ mod storage;
 mod storage_map;
 mod theme;
 mod ui;
-mod view;
+pub mod view;
 pub mod wat_doc;
 mod wat_words;
 
@@ -33,7 +33,7 @@ use link::Links;
 use ratatui::crossterm::clipboard::CopyToClipboard;
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyEventKind,
+    Event, KeyEventKind, MouseEvent, MouseEventKind,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{EnterAlternateScreen, enable_raw_mode};
@@ -135,7 +135,7 @@ fn session(
     let hash: String = (Sha256::digest(&contract.wasm).iter())
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    let folder = view::folder().unwrap_or_else(|| std::env::temp_dir().join("soroban-ret"));
+    let folder = folder();
     let view_file = folder.join("view.json");
     // Conversations with agents run in this folder, and are kept in it.
     let chats = folder.join("chats");
@@ -215,10 +215,14 @@ fn session(
     result
 }
 
+/// Where the view and the conversations are kept.
+fn folder() -> std::path::PathBuf {
+    view::folder().unwrap_or_else(|| std::env::temp_dir().join("soroban-ret"))
+}
+
 /// What was opened in the explorer lately, the latest first.
 pub fn recent_contracts() -> Vec<Source> {
-    let folder = view::folder().unwrap_or_default();
-    View::load(&folder.join("view.json")).recent
+    View::load(&folder().join("view.json")).recent
 }
 
 /// Ask the Security Portal without holding up the screen.
@@ -264,15 +268,15 @@ fn converse(app: &mut App, mut request: ChatRequest, updates: Sender<Update>) {
     });
 }
 
-/// Give the terminal to an agent, and take it back when the user leaves it.
-fn run_agent(
+/// Leave the explorer's screen for something that uses the terminal itself,
+/// and come back when it is done.
+fn outside<T>(
     terminal: &mut ratatui::DefaultTerminal,
-    app: &mut App,
-    (agent, session): (Agent, String),
-) -> Result<(), String> {
+    run: impl FnOnce() -> T,
+) -> Result<T, String> {
     let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
     ratatui::restore();
-    let result = agent::open(agent, &session, &app.agent_setup);
+    let result = run();
     enable_raw_mode().map_err(|e| e.to_string())?;
     execute!(
         stdout(),
@@ -282,6 +286,16 @@ fn run_agent(
     )
     .map_err(|e| e.to_string())?;
     terminal.clear().map_err(|e| e.to_string())?;
+    Ok(result)
+}
+
+/// Give the terminal to an agent, and take it back when the user leaves it.
+fn run_agent(
+    terminal: &mut ratatui::DefaultTerminal,
+    app: &mut App,
+    (agent, session): (Agent, String),
+) -> Result<(), String> {
+    let result = outside(terminal, || agent::open(agent, &session, &app.agent_setup))?;
     app.message = Some(match result {
         Ok(()) => format!("Back from {}", agent.name()),
         Err(error) => error,
@@ -318,23 +332,14 @@ fn turn_raven(
         app.raven_done(on, Ok(agent.unwrap_or(Agent::Claude)));
         return Ok(());
     }
-    let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
-    ratatui::restore();
-    println!(
-        "Signing in to Stellar Raven. In Claude Code, choose {} in the list, then Authenticate; \
-         afterwards leave with /exit. Codex opens the browser by itself.\n",
-        agent::RAVEN_NAME
-    );
-    let result = agent::sign_in_raven(agent, &app.agent_setup);
-    enable_raw_mode().map_err(|e| e.to_string())?;
-    execute!(
-        stdout(),
-        EnterAlternateScreen,
-        EnableMouseCapture,
-        EnableBracketedPaste
-    )
-    .map_err(|e| e.to_string())?;
-    terminal.clear().map_err(|e| e.to_string())?;
+    let result = outside(terminal, || {
+        println!(
+            "Signing in to Stellar Raven. In Claude Code, choose {} in the list, then \
+             Authenticate; afterwards leave with /exit. Codex opens the browser by itself.\n",
+            agent::RAVEN_NAME
+        );
+        agent::sign_in_raven(agent, &app.agent_setup)
+    })?;
     app.raven_done(on, result);
     Ok(())
 }
@@ -357,20 +362,25 @@ pub fn decompile(
                 report(Update::Signatures(RustDoc::new(result.source)));
             }
             options.spec_only = false;
-            report(match soroban_ret::decompile_with_options(&wasm, &options) {
-                Ok(result) => {
-                    let rust = RustDoc::new(result.source);
-                    let links = Links::new(&rust, &wat);
-                    Update::Done(Box::new(Decompiled {
-                        rust,
-                        links,
-                        recovery: result.recovery,
-                        sdk_version: result.sdk_version,
-                        interfaces: result.standard_interfaces,
-                    }))
+            // Whatever goes wrong, the explorer must not wait for ever.
+            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                match soroban_ret::decompile_with_options(&wasm, &options) {
+                    Ok(result) => {
+                        let rust = RustDoc::new(result.source);
+                        let links = Links::new(&rust, &wat);
+                        Update::Done(Box::new(Decompiled {
+                            rust,
+                            links,
+                            recovery: result.recovery,
+                            sdk_version: result.sdk_version,
+                            interfaces: result.standard_interfaces,
+                        }))
+                    }
+                    Err(e) => Update::Failed(e.to_string()),
                 }
-                Err(e) => Update::Failed(e.to_string()),
-            });
+            }));
+            let failed = |_| Update::Failed("an internal error in soroban-ret".into());
+            report(done.unwrap_or_else(failed));
         })
         .map(|_| ())
         .map_err(|e| e.to_string())
@@ -447,11 +457,16 @@ fn event_loop(
         if !event::poll(wait).map_err(|e| e.to_string())? {
             continue;
         }
-        changed.get_or_insert_with(Instant::now);
         // Take everything that is waiting, so that a held key or a fast scroll
         // does not lag behind the drawing.
         loop {
-            match event::read().map_err(|e| e.to_string())? {
+            let event = event::read().map_err(|e| e.to_string())?;
+            // The mouse only passing over changes nothing that is kept.
+            let moved = |mouse: &MouseEvent| mouse.kind == MouseEventKind::Moved;
+            if !matches!(&event, Event::Mouse(mouse) if moved(mouse)) {
+                changed.get_or_insert_with(Instant::now);
+            }
+            match event {
                 Event::Key(key) if key.kind != KeyEventKind::Release => app.key(key),
                 Event::Mouse(mouse) => app.mouse(mouse),
                 Event::Paste(text) => app.paste(&text),

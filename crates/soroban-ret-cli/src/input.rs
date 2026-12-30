@@ -170,6 +170,31 @@ fn address(input: &Path) -> Option<ScAddress> {
     (matches!(address, ScAddress::Contract(_)) && !input.exists()).then_some(address)
 }
 
+/// No contract's code is larger, and a file without an end is never read.
+const LARGEST_FILE: u64 = 64 * 1024 * 1024;
+
+fn read(input: &Path) -> Result<Vec<u8>, String> {
+    let named = input.display();
+    match std::fs::metadata(input) {
+        Ok(file) if !file.is_file() => Err(format!("Error reading {named}: it is not a file")),
+        Ok(file) if file.len() > LARGEST_FILE => Err(format!(
+            "Error reading {named}: it is too large to be a contract"
+        )),
+        // What looks like an address but is not one was most likely mistyped.
+        Err(_) if looks_like_address(input) => Err(format!(
+            "{named} is not a contract address: check it for a mistyped character \
+             (a contract's address starts with C)"
+        )),
+        _ => std::fs::read(input).map_err(|e| format!("Error reading {named}: {e}")),
+    }
+}
+
+fn looks_like_address(input: &Path) -> bool {
+    input.to_str().is_some_and(|text| {
+        text.len() == 56 && text.bytes().all(|b| matches!(b, b'A'..=b'Z' | b'2'..=b'7'))
+    })
+}
+
 /// Read the file, or get the contract's code as it is on the network now. An
 /// existing file always wins, so a file that happens to be named like an
 /// address still opens.
@@ -192,6 +217,8 @@ pub fn load(
         };
         let cache = Cache::new();
         let last = places.len() - 1;
+        // A network that did not answer, while the next is still to be asked.
+        let mut unreachable: Option<String> = None;
         for (n, deployed) in places.iter().enumerate() {
             let ask = |key: &LedgerKey, missing: &str| ledger_entry(&deployed.url, key, missing);
             let known = (cache.as_ref().zip(deployed.network))
@@ -215,6 +242,14 @@ pub fn load(
                     say(&format!("It is not on {}.", deployed.network_name), false);
                     continue;
                 }
+                // A copy saved from the next network may still do.
+                (Err(Failure::Unreachable(e)), None) if n < last => {
+                    unreachable = Some(e);
+                    continue;
+                }
+                (Err(Failure::Answer(e)), _) if e == NO_CONTRACT && unreachable.is_some() => {
+                    return Err(unreachable.unwrap_or(e));
+                }
                 (Err(Failure::Answer(e)), _) if e == NO_CONTRACT && last > 0 => {
                     return Err(format!(
                         "No contract with this address exists on mainnet or testnet, or its \
@@ -222,13 +257,14 @@ pub fn load(
                         input.display()
                     ));
                 }
-                (Err(Failure::Unreachable(e) | Failure::Answer(e)), _) => return Err(e),
+                (Err(Failure::Unreachable(e) | Failure::Answer(e)), _) => {
+                    return Err(unreachable.unwrap_or(e));
+                }
             };
             return Ok(deployed.contract(input, wasm));
         }
     }
-    let wasm =
-        std::fs::read(input).map_err(|e| format!("Error reading {}: {e}", input.display()))?;
+    let wasm = read(input)?;
     Ok(Contract {
         name: input.display().to_string(),
         source: std::path::absolute(input)
@@ -549,5 +585,21 @@ mod tests {
         assert!(cache.last(Network::Mainnet, &address).is_none());
         ledger.online = true;
         assert!(matches!(get(&ledger), (Ok(wasm), 2) if wasm == b"new"));
+    }
+
+    #[test]
+    fn a_mistyped_address_is_not_called_a_missing_file() {
+        // The last character is changed, so the checksum is wrong.
+        let mistyped = Path::new("CAFJZQWSED6YAWZU3GWRTOCNPPCGBN32L7QV43XX5LZLFTK6JLN34DLA");
+        let error = read(mistyped).unwrap_err();
+        assert!(error.contains("is not a contract address"), "{error}");
+        let error = read(Path::new("no-such-file.wasm")).unwrap_err();
+        assert!(
+            error.starts_with("Error reading no-such-file.wasm"),
+            "{error}"
+        );
+        // A folder, or anything else without an end, is never read.
+        let error = read(&std::env::temp_dir()).unwrap_err();
+        assert!(error.ends_with("it is not a file"), "{error}");
     }
 }

@@ -113,7 +113,9 @@ fn header(op: &str, code: &str) -> Option<String> {
         while let Some(at) = code.find(open) {
             let rest = &code[at + open.len()..];
             let end = rest.find(')').unwrap_or(rest.len());
-            found.extend(rest[..end].split_whitespace());
+            let words = rest[..end].split_whitespace();
+            // A name that was kept is not a type.
+            found.extend(words.filter(|word| !word.starts_with('$')));
             code = &rest[end..];
         }
         found
@@ -204,7 +206,9 @@ fn local(doc: &WatDoc, line: usize, index: &str) -> String {
         let head = doc.lines.get(f.lines.start)?;
         let mut count = 0;
         for part in head.split("(param ").skip(1) {
-            count += part.split(')').next()?.split_whitespace().count();
+            let words = part.split(')').next()?.split_whitespace();
+            // A name that was kept is not one more argument.
+            count += words.filter(|word| !word.starts_with('$')).count();
         }
         Some(count)
     });

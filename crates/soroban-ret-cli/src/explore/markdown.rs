@@ -51,7 +51,20 @@ const LINK: Color = Color::Cyan;
 /// A link that `text` starts with, as its text, its address and what follows.
 fn link(text: &str) -> Option<(String, &str, &str)> {
     let (title, rest) = text.strip_prefix('[')?.split_once("](")?;
-    let (address, rest) = rest.split_once(')')?;
+    // An address may hold brackets of its own, as in `Foo_(bar)`.
+    let mut depth = 0;
+    let end = rest.char_indices().find_map(|(at, c)| {
+        match c {
+            '(' => depth += 1,
+            ')' if depth == 0 => return Some(at),
+            ')' => depth -= 1,
+            _ => {}
+        }
+        None
+    })?;
+    let (address, rest) = (&rest[..end], &rest[end + 1..]);
+    // A title for the link may follow the address.
+    let address = address.split_whitespace().next()?;
     (address.starts_with("http") && !title.contains('['))
         .then(|| (title.to_string(), address, rest))
 }
@@ -97,7 +110,10 @@ impl Layout<'_> {
             at += 1;
             let body = line.trim_start();
             let leading = line.len() - body.len();
-            if let Some(language) = body.strip_prefix("```") {
+            let fence = body
+                .strip_prefix("```")
+                .filter(|language| !language.contains('`'));
+            if let Some(language) = fence {
                 let end = (source[at..].iter()).position(|l| l.trim_start().starts_with("```"));
                 let end = end.map_or(source.len(), |n| at + n);
                 // Inside a list, the block is indented as a whole.
@@ -201,6 +217,15 @@ impl Layout<'_> {
             }
             at = end;
         }
+        // An address is not about this contract, whatever it has in it.
+        let mut at = 0;
+        for span in &spans {
+            let end = at + span.content.chars().count();
+            if span.style.fg == Some(LINK) {
+                links.retain(|(l, _)| !(l.start < end && at < l.end));
+            }
+            at = end;
+        }
         links.sort_by_key(|(range, _)| range.start);
         if !links.is_empty() {
             spans = underline(spans, &links);
@@ -210,7 +235,7 @@ impl Layout<'_> {
 
     fn table(self, table: &[Vec<&str>]) -> Vec<Row> {
         const GAP: usize = 3;
-        let columns = table[0].len();
+        let columns = table.iter().map(Vec::len).max().unwrap_or(0);
         let natural = |column: usize| {
             let cells = table.iter().filter_map(|row| row.get(column));
             let widths = cells.map(|cell| {
@@ -269,9 +294,16 @@ impl Layout<'_> {
             if n > 1 {
                 rows.push(Row::default());
             }
-            for (title, cell) in table[0].iter().zip(line) {
-                let mut spans = inline(title, Style::new().bold());
-                spans.push(Span::from(": "));
+            for (column, cell) in line.iter().enumerate() {
+                // A row may have more cells than there are titles.
+                let mut spans = match table[0].get(column) {
+                    Some(title) => {
+                        let mut spans = inline(title, Style::new().bold());
+                        spans.push(Span::from(": "));
+                        spans
+                    }
+                    None => Vec::new(),
+                };
                 spans.extend(inline(cell, Style::new()));
                 rows.extend(self.flow(spans, 2));
             }
@@ -620,5 +652,40 @@ mod tests {
                 layout.markdown(&answer[..at]);
             }
         }
+    }
+
+    #[test]
+    fn an_address_keeps_its_brackets_and_names_no_place() {
+        let rows = lay_out(
+            "[Foo](https://en.wikipedia.org/wiki/Foo_(bar)) and more",
+            60,
+        );
+        assert_eq!(
+            text(&rows),
+            ["Foo (https://en.wikipedia.org/wiki/Foo_(bar)) and more"]
+        );
+        // Line 120 of another file is not line 120 of this contract.
+        let rows = lay_out(
+            "[the code](https://example.org/lib.rs#L120) is at Rust line 3",
+            80,
+        );
+        let places: Vec<_> = rows.iter().flat_map(|row| &row.links).collect();
+        assert_eq!(places.len(), 1, "{places:?}");
+        assert_eq!(places[0].1, Mention::Rust(2));
+    }
+
+    #[test]
+    fn a_table_shows_cells_that_have_no_title() {
+        let table = "| a | b |\n|---|---|\n| 1 | u32 | None |";
+        assert!(text(&lay_out(table, 40)).join(" ").contains("None"));
+        // Also as a list, where it is too narrow for columns.
+        assert!(text(&lay_out(table, 12)).join(" ").contains("None"));
+    }
+
+    #[test]
+    fn code_fenced_on_one_line_does_not_swallow_what_follows() {
+        let rows = text(&lay_out("```let x = 1;```\nplain words", 40));
+        assert!(rows[0].contains("let x = 1;"), "{rows:?}");
+        assert_eq!(rows[1], "plain words");
     }
 }
