@@ -472,6 +472,27 @@ pub fn lift_functions(
     contract
 }
 
+/// Whether `value`, one item of a list built from memory, cannot be a
+/// field of type `field`: a text constant in a field that is not text, a
+/// symbol constant in one that is not a symbol. `Some(x)` is stored as
+/// `x` itself, so an `Option` field is read as what it holds; a `Val`
+/// field holds anything. Any other value says nothing.
+fn a_constant_rules_out_the_field(value: &SorobanExpr, field: &ScSpecTypeDef) -> bool {
+    let mut field = field;
+    while let ScSpecTypeDef::Option(inner) = field {
+        field = inner.value_type.as_ref();
+    }
+    match value {
+        SorobanExpr::StringLiteral(_) => {
+            !matches!(field, ScSpecTypeDef::String | ScSpecTypeDef::Val)
+        }
+        SorobanExpr::SymbolLiteral(_) => {
+            !matches!(field, ScSpecTypeDef::Symbol | ScSpecTypeDef::Val)
+        }
+        _ => false,
+    }
+}
+
 /// Generate type definitions from the type registry.
 fn generate_types(
     registry: &TypeRegistry,
@@ -20235,7 +20256,7 @@ impl<'a> LiftContext<'a> {
         }
 
         // Check registry for a tuple struct with matching arity
-        if let Some(type_name) = self.find_tuple_struct_by_arity(count) {
+        if let Some(type_name) = self.find_tuple_struct_by_arity(count, &values) {
             let fields: Vec<(String, SorobanExpr)> = values
                 .into_iter()
                 .enumerate()
@@ -20318,10 +20339,24 @@ impl<'a> LiftContext<'a> {
         None
     }
 
-    /// Find a tuple struct with all-numeric field names and matching arity.
-    fn find_tuple_struct_by_arity(&self, count: u32) -> Option<String> {
+    /// Find a tuple struct with all-numeric field names and matching arity,
+    /// none of whose fields `values` rules out: a text or symbol constant
+    /// is not a field of another type. A pair of event topics has the
+    /// arity of any two-field tuple struct (soroswap's factory: `("SoroswapFactory",
+    /// "init")` was named `Pair`, a struct of two addresses, and its
+    /// fields then read as holes).
+    fn find_tuple_struct_by_arity(&self, count: u32, values: &[SorobanExpr]) -> Option<String> {
         for (name, spec) in &self.registry.structs {
             if spec.fields.len() != count as usize {
+                continue;
+            }
+            if spec
+                .fields
+                .iter()
+                .zip(values)
+                .any(|(f, v)| a_constant_rules_out_the_field(v, &f.type_))
+            {
+                cov_mark::hit!(tuple_struct_ruled_out_by_a_constant);
                 continue;
             }
             let all_numeric = spec.fields.iter().all(|f| {
@@ -22102,6 +22137,13 @@ fn lift_inline_call_in(
         super::restructure::return_after_the_guard(&mut structured);
     } else if func_type.results.is_empty() {
         super::restructure::nest_block_exits(&mut structured);
+    }
+    // rustc's rotated `[CONST; N]` fill here too: an inlined helper keeps
+    // the rest of its code in the fill's exit arm as a function lifted on
+    // its own does, and the walk lost it with the loop (issue #68: aqua's
+    // `update_plane`, its call to the pools plane).
+    if super::restructure::unroll_fill_loops(&mut structured, num_wasm_params) > 0 {
+        cov_mark::hit!(fill_loop_unrolled_in_an_inlined_helper);
     }
     // Counted loops with a call are left to the walk here: it reads the SDK's
     // own (a map or an iterator's encode) off their shape.
@@ -50212,6 +50254,54 @@ mod tests {
     //! for narrow unit tests of attacker-surface helpers so future regressions
     //! land here first.
     use super::*;
+
+    /// A text or symbol constant is not a field of another type, so a list
+    /// that holds one is not that tuple struct. `Some(x)` is stored as `x`
+    /// itself: the constant is a value of an `Option` of its type too (PR
+    /// #292 review: `Tagged(Option<Symbol>, u32)` built with
+    /// `Some(symbol_short!("hello"))` printed as a plain list).
+    #[test]
+    fn a_constant_is_a_value_of_an_option_of_its_type() {
+        let option = |t: ScSpecTypeDef| {
+            ScSpecTypeDef::Option(Box::new(stellar_xdr::ScSpecTypeOption {
+                value_type: Box::new(t),
+            }))
+        };
+        let symbol = SorobanExpr::SymbolLiteral("hello".into());
+        let text = SorobanExpr::StringLiteral("a text".into());
+        for (value, own, other) in [
+            (&symbol, ScSpecTypeDef::Symbol, ScSpecTypeDef::String),
+            (&text, ScSpecTypeDef::String, ScSpecTypeDef::Symbol),
+        ] {
+            assert!(!a_constant_rules_out_the_field(value, &own));
+            assert!(!a_constant_rules_out_the_field(value, &option(own.clone())));
+            assert!(!a_constant_rules_out_the_field(value, &option(option(own))));
+            assert!(!a_constant_rules_out_the_field(value, &ScSpecTypeDef::Val));
+            assert!(!a_constant_rules_out_the_field(
+                value,
+                &option(ScSpecTypeDef::Val)
+            ));
+            assert!(a_constant_rules_out_the_field(value, &other));
+            assert!(a_constant_rules_out_the_field(value, &option(other)));
+            assert!(a_constant_rules_out_the_field(
+                value,
+                &ScSpecTypeDef::Address
+            ));
+            assert!(a_constant_rules_out_the_field(
+                value,
+                &option(ScSpecTypeDef::U32)
+            ));
+        }
+        // A value that is not a constant says nothing.
+        assert!(!a_constant_rules_out_the_field(
+            &SorobanExpr::UnknownVal,
+            &ScSpecTypeDef::Address
+        ));
+        assert!(!a_constant_rules_out_the_field(
+            &SorobanExpr::Local(3),
+            &ScSpecTypeDef::U32
+        ));
+    }
 
     /// The two exits of an optimized `i128` encode carry one value: the
     /// whole value on the object exit, the small form of its low half on the

@@ -9834,6 +9834,10 @@ fn fix_named_local_in_expr(expr: &mut SorobanExpr, pairs: &[(String, String)]) {
 /// Resolve unbound `NamedLocal("var_N")` and `Local(N)` in event publish data
 /// to matching function parameters. When the event data references an unresolved
 /// body local, check if any unused function parameter could provide the value.
+///
+/// A name the body binds is not unbound: it is the value bound to it (PR
+/// #292 review: a list of two storage reads kept as `let var_3 = vec![..]`
+/// in front of a write was published as the function's `n`).
 fn resolve_event_data_params(
     stmts: &mut [SorobanStmt],
     params: &[crate::ir::high_level_ir::FnParam],
@@ -9842,22 +9846,57 @@ fn resolve_event_data_params(
     if params.is_empty() {
         return;
     }
+    let mut bound = std::collections::HashSet::new();
+    collect_bound_names(stmts, &mut bound);
+    resolve_event_data_params_in(stmts, params, param_local_base, &bound);
+}
 
-    // Collect param names that are used in the function body (excluding event data)
-    let mut used_params: std::collections::HashSet<String> = std::collections::HashSet::new();
-    collect_param_uses(stmts, &mut used_params);
+/// Every name a `let`, an assignment or a `for` in `stmts` binds, at any
+/// depth.
+fn collect_bound_names(stmts: &[SorobanStmt], bound: &mut std::collections::HashSet<String>) {
+    for stmt in stmts {
+        match stmt {
+            SorobanStmt::Let { name, .. } => {
+                bound.insert(name.clone());
+            }
+            SorobanStmt::Assign { target, .. } => {
+                bound.insert(target.clone());
+            }
+            SorobanStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_bound_names(then_body, bound);
+                collect_bound_names(else_body, bound);
+            }
+            SorobanStmt::Match { arms, .. } => {
+                for arm in arms {
+                    collect_bound_names(&arm.body, bound);
+                }
+            }
+            SorobanStmt::Loop { body } | SorobanStmt::Block(body) => {
+                collect_bound_names(body, bound)
+            }
+            SorobanStmt::For { var, body, .. } => {
+                bound.insert(var.clone());
+                collect_bound_names(body, bound);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn resolve_event_data_params_in(
+    stmts: &mut [SorobanStmt],
+    params: &[crate::ir::high_level_ir::FnParam],
+    param_local_base: u32,
+    bound: &std::collections::HashSet<String>,
+) {
     for stmt in stmts.iter_mut() {
         match stmt {
             SorobanStmt::Expr(SorobanExpr::PublishEvent { topics, data, .. }) => {
-                resolve_var_to_param(
-                    data,
-                    params,
-                    &used_params,
-                    topics,
-                    param_local_base,
-                    true,
-                    true,
-                );
+                resolve_var_to_param(data, params, bound, topics, param_local_base, true, true);
             }
             SorobanStmt::Expr(SorobanExpr::MethodCall {
                 method,
@@ -9868,7 +9907,7 @@ fn resolve_event_data_params(
                 resolve_var_to_param(
                     object,
                     params,
-                    &used_params,
+                    bound,
                     &sibling_topics,
                     param_local_base,
                     true,
@@ -9880,12 +9919,12 @@ fn resolve_event_data_params(
                 else_body,
                 ..
             } => {
-                resolve_event_data_params(then_body, params, param_local_base);
-                resolve_event_data_params(else_body, params, param_local_base);
+                resolve_event_data_params_in(then_body, params, param_local_base, bound);
+                resolve_event_data_params_in(else_body, params, param_local_base, bound);
             }
             SorobanStmt::Match { arms, .. } => {
                 for arm in arms.iter_mut() {
-                    resolve_event_data_params(&mut arm.body, params, param_local_base);
+                    resolve_event_data_params_in(&mut arm.body, params, param_local_base, bound);
                 }
             }
             _ => {}
@@ -9940,7 +9979,7 @@ fn is_unresolved_event_value(expr: &SorobanExpr) -> bool {
 fn resolve_var_to_param(
     expr: &mut SorobanExpr,
     params: &[crate::ir::high_level_ir::FnParam],
-    _used_params: &std::collections::HashSet<String>,
+    bound: &std::collections::HashSet<String>,
     topics: &[SorobanExpr],
     param_local_base: u32,
     allow_index_fallback: bool,
@@ -9951,7 +9990,7 @@ fn resolve_var_to_param(
         resolve_var_to_param(
             inner,
             params,
-            _used_params,
+            bound,
             topics,
             param_local_base,
             allow_index_fallback,
@@ -9971,6 +10010,10 @@ fn resolve_var_to_param(
         _ => None,
     };
     if made.is_some_and(|n| n >= crate::pattern::lifter::PROTO_BINDING_BASE) {
+        return;
+    }
+    if is_bound_in_the_body(expr, bound) {
+        cov_mark::hit!(bound_event_data_is_not_a_parameter);
         return;
     }
 
@@ -10038,6 +10081,7 @@ fn resolve_var_to_param(
             for (field_name, value) in fields.iter_mut() {
                 if allow_candidate_fallback
                     && is_unresolved_event_value(value)
+                    && !is_bound_in_the_body(value, bound)
                     && !topic_param_names.contains(field_name)
                     && params.iter().any(|param| param.name == *field_name)
                 {
@@ -10049,7 +10093,7 @@ fn resolve_var_to_param(
                         resolve_var_to_param(
                             value,
                             params,
-                            _used_params,
+                            bound,
                             topics,
                             param_local_base,
                             false,
@@ -10060,7 +10104,7 @@ fn resolve_var_to_param(
                         resolve_var_to_param(
                             value,
                             params,
-                            _used_params,
+                            bound,
                             topics,
                             param_local_base,
                             allow_index_fallback,
@@ -10074,7 +10118,7 @@ fn resolve_var_to_param(
             resolve_var_to_param(
                 object,
                 params,
-                _used_params,
+                bound,
                 topics,
                 param_local_base,
                 allow_index_fallback,
@@ -10084,7 +10128,7 @@ fn resolve_var_to_param(
                 resolve_var_to_param(
                     arg,
                     params,
-                    _used_params,
+                    bound,
                     topics,
                     param_local_base,
                     allow_index_fallback,
@@ -10096,63 +10140,15 @@ fn resolve_var_to_param(
     }
 }
 
-fn collect_param_uses(stmts: &[SorobanStmt], used: &mut std::collections::HashSet<String>) {
-    for stmt in stmts {
-        match stmt {
-            SorobanStmt::Expr(expr) | SorobanStmt::Return(Some(expr)) => {
-                collect_param_uses_expr(expr, used);
-            }
-            SorobanStmt::Let { value, .. } | SorobanStmt::Assign { value, .. } => {
-                collect_param_uses_expr(value, used);
-            }
-            SorobanStmt::If {
-                condition,
-                then_body,
-                else_body,
-            } => {
-                collect_param_uses_expr(condition, used);
-                collect_param_uses(then_body, used);
-                collect_param_uses(else_body, used);
-            }
-            _ => {}
-        }
-    }
-}
-
-fn collect_param_uses_expr(expr: &SorobanExpr, used: &mut std::collections::HashSet<String>) {
-    if let SorobanExpr::Param(name) = expr {
-        used.insert(name.clone());
-    }
-    // Simple recursion for common cases
+/// Whether `expr` (through its conversions) is a name the body binds.
+fn is_bound_in_the_body(expr: &SorobanExpr, bound: &std::collections::HashSet<String>) -> bool {
     match expr {
-        SorobanExpr::RequireAuth(inner) | SorobanExpr::Not(inner) => {
-            collect_param_uses_expr(inner, used);
+        SorobanExpr::Local(n) => bound.contains(&format!("var_{n}")),
+        SorobanExpr::NamedLocal(name) => bound.contains(name),
+        SorobanExpr::ValConvert { value, .. } | SorobanExpr::CastAs { value, .. } => {
+            is_bound_in_the_body(value, bound)
         }
-        SorobanExpr::Add(a, b)
-        | SorobanExpr::Sub(a, b)
-        | SorobanExpr::Eq(a, b)
-        | SorobanExpr::Lt(a, b) => {
-            collect_param_uses_expr(a, used);
-            collect_param_uses_expr(b, used);
-        }
-        SorobanExpr::FieldAccess { object, .. } => {
-            collect_param_uses_expr(object, used);
-        }
-        SorobanExpr::StorageSet { key, value, .. } => {
-            collect_param_uses_expr(key, used);
-            collect_param_uses_expr(value, used);
-        }
-        SorobanExpr::EnumConstruct { fields, .. } => {
-            for v in fields {
-                collect_param_uses_expr(v, used);
-            }
-        }
-        SorobanExpr::StructConstruct { fields, .. } => {
-            for (_, v) in fields {
-                collect_param_uses_expr(v, used);
-            }
-        }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -11880,6 +11876,64 @@ mod tests {
             SorobanStmt::Return(Some(SorobanExpr::Param(name))) => assert_eq!(name, "b"),
             other => panic!("unexpected stmt shape: {other:?}"),
         }
+    }
+
+    /// Event data that names a variable the body binds is that variable
+    /// (PR #292 review: a list of two reads, bound in front of a write, was
+    /// published as the function's `n`). Unbound, it is still guessed.
+    #[test]
+    fn event_data_bound_in_the_body_is_not_a_parameter() {
+        let read = |key: &str| SorobanExpr::StorageGet {
+            storage_type: StorageType::Instance,
+            key: Box::new(SorobanExpr::SymbolLiteral(key.into())),
+            unwrap: true,
+            on_missing: None,
+        };
+        let list = SorobanStmt::Let {
+            name: "var_3".into(),
+            mutable: false,
+            value: SorobanExpr::VecConstruct(vec![read("A"), read("B")]),
+        };
+        let publish = || {
+            SorobanStmt::Expr(SorobanExpr::PublishEvent {
+                event_name: None,
+                topics: vec![SorobanExpr::SymbolLiteral("sync".into())],
+                data: Box::new(SorobanExpr::Local(3)),
+            })
+        };
+        let params = vec![crate::ir::high_level_ir::FnParam {
+            name: "n".to_string(),
+            type_def: ScSpecTypeDef::U32,
+        }];
+        let data_of = |body: &[SorobanStmt]| match body.last() {
+            Some(SorobanStmt::Expr(SorobanExpr::PublishEvent { data, .. })) => {
+                format!("{data:?}")
+            }
+            other => panic!("{other:?}"),
+        };
+
+        let mut body = vec![list.clone(), publish()];
+        {
+            cov_mark::check!(bound_event_data_is_not_a_parameter);
+            resolve_event_data_params(&mut body, &params, 1);
+        }
+        assert_eq!(data_of(&body), "Local(3)");
+
+        // Bound in an arm, published after it.
+        let mut body = vec![
+            SorobanStmt::If {
+                condition: SorobanExpr::Param("n".into()),
+                then_body: vec![list],
+                else_body: vec![],
+            },
+            publish(),
+        ];
+        resolve_event_data_params(&mut body, &params, 1);
+        assert_eq!(data_of(&body), "Local(3)");
+
+        let mut body = vec![publish()];
+        resolve_event_data_params(&mut body, &params, 1);
+        assert_eq!(data_of(&body), "Param(\"n\")");
     }
 
     #[test]

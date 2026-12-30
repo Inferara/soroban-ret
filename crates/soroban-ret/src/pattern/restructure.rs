@@ -688,10 +688,11 @@ fn unroll_fill(body: &[StructuredBlock], c0: i64, c: u32) -> Option<Vec<Structur
 fn fill_step(fill: &[StructuredBlock], c: u32) -> Option<(u32, i32, i64, u32, i32)> {
     use StructuredBlock::Instruction as I;
     use WasmInstr as W;
-    // `buf` may be the frame's base itself.
+    // `buf` may be the frame's base itself, added to the counter in either
+    // order.
     if let [
-        I(W::LocalGet(b)),
-        I(W::LocalGet(g1)),
+        I(W::LocalGet(x)),
+        I(W::LocalGet(y)),
         I(W::I32Add),
         I(W::I64Const(k)),
         I(W::I64Store(o)),
@@ -701,6 +702,7 @@ fn fill_step(fill: &[StructuredBlock], c: u32) -> Option<(u32, i32, i64, u32, i3
         I(W::LocalSet(g3)),
     ] = fill
     {
+        let (b, g1) = if *y == c { (x, y) } else { (y, x) };
         return ([*g1, *g2, *g3].iter().all(|l| *l == c) && *b != c)
             .then_some((*b, 0, *k, *o, *step));
     }
@@ -4504,6 +4506,37 @@ mod tests {
             body: fill(vec![]),
         }];
         assert_eq!(unroll_fill_loops(&mut looped, 3), 0);
+    }
+
+    /// aqua's `update_plane`: the store's address adds the buffer to the
+    /// counter, `c + b`, where the other builds add the counter to the
+    /// buffer. The same fill; unread, the code in its exit arm (the call
+    /// to the pools plane) was lost with the loop.
+    #[test]
+    fn a_fill_s_counter_may_come_before_its_buffer() {
+        let lp = || WasmInstr::Loop {
+            block_type: BlockType::Empty,
+        };
+        let iff = || WasmInstr::If {
+            block_type: BlockType::Empty,
+        };
+        let mut code = vec![I32Const(0), LocalSet(5), lp()];
+        code.extend([LocalGet(5), I32Const(16), I32Eq, iff(), Call(9), Else]);
+        code.extend([LocalGet(5), LocalGet(3), I32Add, I64Const(2), I64Store(0)]);
+        code.extend([LocalGet(5), I32Const(8), I32Add, LocalSet(5), Br(1)]);
+        code.extend([End, End]);
+        let mut body = structurize(&code);
+        assert_eq!(unroll_fill_loops(&mut body, 100), 1);
+        let text = format!("{body:?}");
+        assert!(text.contains("Call(9)"), "the rest: {body:?}");
+        assert!(!text.contains("Loop"), "no loop left: {body:?}");
+        // The counter is not its own buffer.
+        let mut code = vec![I32Const(0), LocalSet(5), lp()];
+        code.extend([LocalGet(5), I32Const(16), I32Eq, iff(), Call(9), Else]);
+        code.extend([LocalGet(5), LocalGet(5), I32Add, I64Const(2), I64Store(0)]);
+        code.extend([LocalGet(5), I32Const(8), I32Add, LocalSet(5), Br(1)]);
+        code.extend([End, End]);
+        assert_eq!(unroll_fill_loops(&mut structurize(&code), 100), 0);
     }
 
     #[test]
