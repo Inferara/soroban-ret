@@ -9259,6 +9259,82 @@ fn code_after_a_joined_type_check_stays_when_the_arm_branches_to_it() {
     );
 }
 
+/// Issue #68: an arm may end `..; block { ..; return } unreachable`, the
+/// function's `return` the last instruction of a block and every other way
+/// out of that block the trap after it. reflector's `extend_asset_ttl`
+/// stored the asset's new expiration there and read as failing with
+/// `AssetMissing`; aqua-rewards' `claim` as failing with `ClaimKilled`.
+/// The `return` is written, its value a hole.
+#[test]
+fn a_return_at_the_end_of_a_block_in_an_arm_is_written() {
+    cov_mark::check!(return_in_a_block_of_an_arm_is_a_hole);
+    let reflector = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/reflector-CAFJZQWS.wasm"
+    ))
+    .expect("reflector should decompile");
+    assert!(
+        fn_body_squashed(&reflector, "extend_asset_ttl").ends_with(
+            ".set(&String::from_str(&env, \"expiration\"), &var_1048595); \
+             return todo!(\"unknown value\"); } \
+             panic_with_error!(&env, Error::AssetMissing); } \
+             panic_with_error!(&env, Error::InvalidAmount) }"
+        ),
+        "{reflector}"
+    );
+    let aqua = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm"
+    ))
+    .expect("aqua-rewards should decompile");
+    assert!(
+        fn_body_squashed(&aqua, "claim").ends_with(
+            "return todo!(\"unknown value\"); } \
+             panic_with_error!(&env, GaugeError::ClaimKilled) }"
+        ),
+        "{aqua}"
+    );
+}
+
+/// The limits of that `return`, on small modules. `if a { block { br_if 0
+/// (b); w(1); return 10 } unreachable } w(2); 7`: the block's branch goes
+/// to the trap, and the `return` is written. With the branch to the `if`'s
+/// end instead (`br_if 1`), it lands on `w(2)`, which the lift reads as
+/// run after the arm's end: no `return`. And none for a `()` success.
+#[test]
+fn a_return_at_the_end_of_a_block_is_written_only_where_the_exits_trap() {
+    // `f(a: u64, b: u64)`, returning `u64` or `Result<(), Error>`, XDR.
+    let module = |returns: &str, label: u32, value: u64| {
+        format!(
+            r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01{returns}")
+      (import "env" "w" (func $w (param i64)))
+      (func (export "f") (param $a i64) (param $b i64) (result i64)
+        (if (i64.ne (local.get $a) (i64.const 6)) (then
+          (block
+            (br_if {label} (i64.ne (local.get $b) (i64.const 6)))
+            (call $w (i64.const 1))
+            (return (i64.const {value})))
+          (unreachable)))
+        (call $w (i64.const 2))
+        (i64.const {value})))"#
+        )
+    };
+    let lift = |wat: String| {
+        let wasm = wat::parse_str(&wat).expect("wat assembles");
+        decompile(&wasm).expect("decompile")
+    };
+    let u64_ret = r"\00\00\00\06";
+    let unit_result = r"\00\00\03\e9\00\00\03\ed\00\00\00\00\00\00\00\03";
+    let src = lift(module(u64_ret, 0, 2566));
+    assert!(src.contains("return todo!(\"unknown value\");"), "{src}");
+    let src = lift(module(u64_ret, 1, 2566));
+    assert!(!src.contains("return todo!"), "{src}");
+    let src = lift(module(unit_result, 0, 2));
+    assert!(
+        src.contains("-> Result<(), ") && !src.contains("return todo!"),
+        "{src}"
+    );
+}
+
 /// Issue #68: Blend backstop reads a user's balance with a default, an
 /// empty withdrawal queue. The stored queue's path branches past the
 /// default, and the walk, reading both in a row, took the new `Vec` for the

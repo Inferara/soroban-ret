@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a function ran on into a failure when its `return` ends a block inside an `if` (issue #68)
+
+reflector's `extend_asset_ttl` burns the sponsor's fee, stores the
+asset's new expiration and returns it. It read as storing the expiration
+and then failing:
+
+```rust
+                env.storage()
+                    .instance()
+                    .set(&String::from_str(&env, "expiration"), &var_1048595);
+            }
+            panic_with_error!(&env, Error::AssetMissing);
+```
+
+The arm of that `if` ends `..; block { ..; return } unreachable`: the
+function's `return` is the last instruction of a block, and every other
+way out of the block is the trap after it. An arm's `return` was written
+only where it is the arm's own last instruction, so this one had no
+statement, and the paths that reach it ran on into what follows the
+`if`. It is written now, under the conditions of an arm's own `return`:
+every branch out of the arm goes to a label that only traps, and the
+function returns a value. That value is a hole.
+
+```rust
+                    .set(&String::from_str(&env, "expiration"), &var_1048595);
+                return todo!("unknown value");
+            }
+            panic_with_error!(&env, Error::AssetMissing);
+```
+
+**What changed in the output**
+
+- **reflector** (both builds) `extend_asset_ttl`: as above.
+- **aqua-rewards** `claim` returns after its last read instead of
+  failing with `ClaimKilled`.
+- No fixture and no test build changes.
+- Over the corpus: `todo!("unknown value")` 6943 → 6946, the three
+  `return`s. Restoration: 87.3%, as before.
+- Equivalence gate: 0 divergences, and the same counts as before
+  (22350 cases reach a hole, in 229 functions): an earlier hole stops
+  these three functions in every case the gate runs.
+
+**Still wrong.** The value these functions return is a hole.
+aqua-rewards' `apply_upgrade` still runs on into
+`ValueNotInitialized`: its `return` is lost another way. A function
+whose success is `()` and whose arm has this shape still runs on into
+the code after the `if`.
+
 ### Fixed — a function ran on into an unrelated failure after its own `return`, and a queue was popped off a list just made (issue #68)
 
 ybx-claim's `claim` transfers the tokens, publishes `dist_claim`, and

@@ -12187,6 +12187,32 @@ impl<'a> LiftContext<'a> {
             arm_stmts.push(SorobanStmt::Return(Some(SorobanExpr::Void)));
             return true;
         }
+        // An arm that ends `..; block { ..; return } unreachable`: the
+        // `return` is the block's last instruction, not the arm's, and
+        // every other way out of the block ends at the trap after it. The
+        // paths that reach the `return` leave the function there too, and
+        // with no statement for it they ran on into what follows the `if`
+        // (issue #68: reflector's `extend_asset_ttl` stored the new
+        // expiration and read as failing with `AssetMissing`). The value
+        // is a hole, and the `return` is written under the same two
+        // conditions as below: every branch out of the arm goes to a label
+        // that traps, and the function returns a value.
+        if self.inline_depth == 0
+            && returns_a_value(self.return_type)
+            && ends_in_a_block_that_returns(arm)
+            && !arm_stmts.last().is_some_and(is_terminator_stmt)
+        {
+            let only_to_traps = ARM_TRAP_LABELS.with(|t| {
+                t.borrow()
+                    .get(&(arm.as_ptr() as usize))
+                    .is_some_and(|labels| !leaves_arm_but_to_trap(arm, 0, labels))
+            });
+            if only_to_traps {
+                cov_mark::hit!(return_in_a_block_of_an_arm_is_a_hole);
+                arm_stmts.push(SorobanStmt::Return(Some(SorobanExpr::UnknownVal)));
+            }
+            return false;
+        }
         // Outside an exact `if`, the generic lift drops a branch out of the
         // arm without a trace: an arm with one may not reach its `return`
         // at all (band's `is_relayer` traps first when it has no admin). The
@@ -12210,15 +12236,8 @@ impl<'a> LiftContext<'a> {
             // return 10 } set(k2); 7`). And only where a value is
             // returned: a `()` success has none to lose, and codegen
             // writes its `Ok(())` at the function's end.
-            let returns_a_value = match self.return_type {
-                None | Some(ScSpecTypeDef::Void) => false,
-                Some(ScSpecTypeDef::Result(r)) => {
-                    !crate::codegen::module::is_unit_ok_type(&r.ok_type)
-                }
-                Some(_) => true,
-            };
             if self.inline_depth == 0
-                && returns_a_value
+                && returns_a_value(self.return_type)
                 && matches!(
                     arm.last(),
                     Some(super::structurize::StructuredBlock::Instruction(
@@ -44154,6 +44173,34 @@ fn is_symbol_builder(module: &WasmModule, func_idx: u32) -> bool {
             && ft.results.as_slice() == [WasmType::I64]
     }) && func_reaches_symbol_encoder(module, func_idx, 0)
         || is_symbol_from_lm_builder(module, func_idx)
+}
+
+/// Does a function of this declared return type return a value its body
+/// writes? Not one that returns nothing, nor a `Result` whose success is
+/// `()`: codegen writes that `Ok(())` at the function's end.
+fn returns_a_value(return_type: &Option<ScSpecTypeDef>) -> bool {
+    match return_type {
+        None | Some(ScSpecTypeDef::Void) => false,
+        Some(ScSpecTypeDef::Result(r)) => !crate::codegen::module::is_unit_ok_type(&r.ok_type),
+        Some(_) => true,
+    }
+}
+
+/// `seq` ends `block { ..; return } unreachable`, the block's last
+/// instruction the function's own `return` (through further blocks of the
+/// same form).
+fn ends_in_a_block_that_returns(seq: &[super::structurize::StructuredBlock]) -> bool {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as W;
+    let [
+        ..,
+        SB::Block { body, .. },
+        SB::Instruction(W::Unreachable) | SB::SafetyNetUnreachable,
+    ] = seq
+    else {
+        return false;
+    };
+    matches!(body.last(), Some(SB::Instruction(W::Return))) || ends_in_a_block_that_returns(body)
 }
 
 /// As [`branch_escapes`], except a `br_if` that is the trap on a failed
