@@ -7,6 +7,84 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a loop that leaves for the code at the function's end read as running on into a failure (issue #68)
+
+aqua-rewards' `apply_upgrade` upgrades the token and every reward gauge,
+publishes an `apply_upgrade` event with the two new code hashes and
+returns them. It read as upgrading the gauges and then failing, with no
+event and no result:
+
+```rust
+                        while !todo!("unknown value") {
+                            env.invoke_contract::<soroban_sdk::Val>(..);
+                        }
+                        reward_gauges_map.values();
+                    }
+                    panic_with_error!(&env, StorageError::ValueNotInitialized);
+```
+
+The function body is `block A { ..; unreachable } TAIL`: the event and
+the `return` are TAIL, at the function's end, and the loop over the
+gauges leaves by a branch to A from seven levels down. The walk does not
+follow such a branch: it read the loop, then what follows the loop's own
+`if`, which is another path's failure.
+
+The loop now gets a block of its own for that branch, with a copy of
+TAIL and a `return` after it, which is the same code:
+
+```text
+..; loop { ..; br_if A; ..; br 0 }; unreachable
+..; block { loop { ..; br_if 0'; ..; br 0 }; unreachable }; TAIL; return
+```
+
+```rust
+                        while !todo!("unknown value") {
+                            env.invoke_contract::<soroban_sdk::Val>(..);
+                        }
+                        env.events().publish(
+                            (Symbol::new(&env, "apply_upgrade"),),
+                            vec![&env, /* FutureWASM */, /* TokenFutureWASM */],
+                        );
+                        return (/* FutureWASM */, /* TokenFutureWASM */);
+                    }
+                    panic_with_error!(&env, StorageError::ValueNotInitialized);
+```
+
+The copy sits in a block that says it ends the function, and the walk
+writes its `return` wherever that block is: a bare `return` gets a
+statement only at the end of some arms, and in a `block` another branch
+skips the success path would have run on into the code after it.
+
+Only in a function that returns a value, and only where it is exact for
+the walk: the loop cannot fall through, is not inside another loop, is
+the last thing in its sequence, and has no other way out than the branch
+to A (the walk may read another as the loop's end); TAIL has
+no trap, no `return` and no branch out of itself (comet's `init` leaves
+its loop for a TAIL that is only a trap: a failure, left as it was); and
+TAIL reads no local the loop writes, because the walk may read a loop's
+body once and a local as it stood before the loop (measured without
+this: aqua-rewards' `gauges_get_reward_info` returned the map its loop
+fills as an empty one). A fill loop in the copy is unrolled only from a
+counter nothing before TAIL has written. Where no branch to A is left,
+TAIL at the function's end is dead and is dropped. A `return` of a tuple nested in
+an arm is now written as a tuple, as the one at a function's end is.
+
+**What changed in the output**
+
+- **aqua-rewards** `apply_upgrade`: as above. No other mainnet function,
+  no fixture and no test build changes.
+- Equivalence gate: 0 divergences, and the same counts as before
+  (22350 cases reach a hole, in 229 functions): an earlier hole stops
+  `apply_upgrade` in every case the gate runs. Restoration: 87.3%, as
+  before.
+
+**Still wrong.** The loop over the gauges keeps its holes (its test, the
+gauge it calls, the argument), and the event's data and the returned
+pair are written as reads of the two stored hashes, not as the values
+read earlier. A loop that leaves for the function's end from inside
+another loop, or whose last code reads a local it writes, is read as
+before.
+
 ### Fixed — a function ran on into a failure when its `return` ends a block inside an `if` (issue #68)
 
 reflector's `extend_asset_ttl` burns the sponsor's fee, stores the

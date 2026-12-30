@@ -8486,11 +8486,36 @@ fn convert_vec_to_tuple_return(stmts: &mut [SorobanStmt], expected_elements: usi
     // Convert every explicit `return vec![..]` — the return is not always the last
     // statement (a trailing dead `panic!()` from the WASM `unreachable` can follow
     // it), so scan rather than only checking the tail.
-    for stmt in stmts.iter_mut() {
-        if let SorobanStmt::Return(Some(expr)) = stmt {
-            convert_vec_expr_to_tuple(expr, expected_elements);
+    // A `return` may also sit in an arm or after a loop in one (issue #68:
+    // aqua-rewards' `apply_upgrade` returns its pair of hashes where its loop
+    // over the gauges ends).
+    fn returns_in(stmts: &mut [SorobanStmt], expected_elements: usize) {
+        for stmt in stmts.iter_mut() {
+            match stmt {
+                SorobanStmt::Return(Some(expr)) => {
+                    convert_vec_expr_to_tuple(expr, expected_elements)
+                }
+                SorobanStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    returns_in(then_body, expected_elements);
+                    returns_in(else_body, expected_elements);
+                }
+                SorobanStmt::Match { arms, .. } => {
+                    for arm in arms {
+                        returns_in(&mut arm.body, expected_elements);
+                    }
+                }
+                SorobanStmt::Loop { body }
+                | SorobanStmt::Block(body)
+                | SorobanStmt::For { body, .. } => returns_in(body, expected_elements),
+                _ => {}
+            }
         }
     }
+    returns_in(stmts, expected_elements);
     // Also handle a tail-position implicit return (`vec![..]` as the last expr).
     if let Some(SorobanStmt::Expr(expr)) = stmts.last_mut() {
         convert_vec_expr_to_tuple(expr, expected_elements);
