@@ -12193,6 +12193,52 @@ impl<'a> LiftContext<'a> {
         // one branch allowed is the trap on a failed decode of a call the
         // lift typed, which the typed call makes itself.
         if !exact && escaping_branches_untraced(arm, 0) {
+            // The arm still ends in the function's `return` on the paths
+            // that reach its end, and with no statement there they run on
+            // into what follows the `if` (issue #68: ybx-claim's `claim`
+            // transferred, published, and then read as failing with
+            // `AlreadyClaimedError`). What it returns is not known here:
+            // the paths that left may not have been through the code that
+            // made the value on the stack. A hole says so.
+            //
+            // Only where every branch out of the arm goes to a label that
+            // traps, as for a `()` function above. One that lands on code
+            // which runs and goes on is a path the lift reads as reaching
+            // the arm's end: a `return` there would end it, and the code
+            // it really runs, after the `if`, would read as skipped (PR
+            // #294 review: `if has(k1) { if a > 5 { br_if 0 }; set(k1);
+            // return 10 } set(k2); 7`). And only where a value is
+            // returned: a `()` success has none to lose, and codegen
+            // writes its `Ok(())` at the function's end.
+            let returns_a_value = match self.return_type {
+                None | Some(ScSpecTypeDef::Void) => false,
+                Some(ScSpecTypeDef::Result(r)) => {
+                    !crate::codegen::module::is_unit_ok_type(&r.ok_type)
+                }
+                Some(_) => true,
+            };
+            if self.inline_depth == 0
+                && returns_a_value
+                && matches!(
+                    arm.last(),
+                    Some(super::structurize::StructuredBlock::Instruction(
+                        crate::wasm::ir::WasmInstr::Return
+                    ))
+                )
+                && !arm_stmts.last().is_some_and(is_terminator_stmt)
+            {
+                let only_to_traps = ARM_TRAP_LABELS.with(|t| {
+                    t.borrow()
+                        .get(&(arm.as_ptr() as usize))
+                        .is_some_and(|labels| !leaves_arm_but_to_trap(arm, 0, labels))
+                });
+                if only_to_traps {
+                    cov_mark::hit!(arm_return_with_untraced_exits_is_a_hole);
+                    arm_stmts.push(SorobanStmt::Return(Some(SorobanExpr::UnknownVal)));
+                } else {
+                    cov_mark::hit!(arm_return_left_out_where_a_branch_runs_on);
+                }
+            }
             return false;
         }
         if self.inline_depth != 0
@@ -16864,7 +16910,9 @@ impl<'a> LiftContext<'a> {
     /// `get(k).unwrap_or(0)` off the branch that skips the read), but a
     /// constant is one path's, and taken as the join it folds every test of
     /// it (blend-backstop's `Option` tag set to `0` on a `br` path and `1`
-    /// on the fall-through, read as always `Some`).
+    /// on the fall-through, read as always `Some`). A collection made empty
+    /// counts as one ([`is_path_constant`]): it is the default of a read
+    /// whose stored value took the branch.
     #[inline(never)]
     fn close_block_exits(&mut self, opened: Vec<usize>) {
         // The block's own branches are forgotten here: addresses are reused
@@ -16891,6 +16939,11 @@ impl<'a> LiftContext<'a> {
                     && cur != v
                 {
                     cov_mark::hit!(block_exit_local_differs);
+                    if matches!(cur, StackVal::HostCallResult(e)
+                        if matches!(**e, SorobanExpr::CollectionNew(_)))
+                    {
+                        cov_mark::hit!(block_exit_empty_collection_is_one_paths);
+                    }
                     *cur = StackVal::Unknown;
                     // Unknown but not stale: a later guard that tests it
                     // keeps a hole for its condition (PR #197 review).
@@ -28829,10 +28882,17 @@ fn byte_ranges_overlap(a: u32, aw: u32, b: u32, bw: u32) -> bool {
 /// (the SDK's enum encoder picks its variant's name in an `if`, and the walk
 /// reaching the join with one arm's name built every element as that
 /// variant, issue #149: lightecho's `Asset::Stellar` for an `Other` too).
+/// Or a collection made empty: the default of a read whose other path, the
+/// stored value, branched past it (issue #68: Blend backstop's
+/// `dequeue_withdrawal` popped its entries off a new `Vec`, where the
+/// contract pops the user's stored queue).
 fn is_path_constant(v: &StackVal) -> bool {
     match v {
         StackVal::I32(_) | StackVal::I64(_) => true,
-        StackVal::HostCallResult(e) => matches!(**e, SorobanExpr::SymbolLiteral(_)),
+        StackVal::HostCallResult(e) => matches!(
+            **e,
+            SorobanExpr::SymbolLiteral(_) | SorobanExpr::CollectionNew(_)
+        ),
         _ => false,
     }
 }

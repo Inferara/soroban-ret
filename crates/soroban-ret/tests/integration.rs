@@ -5913,14 +5913,16 @@ fn sdk30_1_arithmetic_is_read_or_left_a_hole() {
 /// - `store_larger`: the guard's passing arm leaves the value block with the
 ///   small form, the object built after it. The guard is read, and the store
 ///   is not shown without it.
-/// - `sum_authed`: the body behind the joined type checks ends in a `return`
-///   the walk has no statement for, its failures in shared blocks after the
-///   `if`. Folding the checks away would leave those blocks as the end of
-///   every call, so the test stays unknown and the output says so.
+/// - `sum_authed`: the body behind the joined type checks ends in a
+///   `return`, its failures in shared blocks after the `if`. The `return`
+///   is written, with a hole for the sum (the arm's branches out are not
+///   traced, issue #68), so the checks fold away and the body stands where
+///   the `if` was. With no statement for the `return`, the test was kept
+///   unknown instead, the whole body under it (PR #280 review).
 #[test]
 fn sdk30_1_small_contract_layouts_keep_their_guards() {
     cov_mark::check!(two_exit_encode_arm_small_form_carried_out);
-    cov_mark::check!(joined_tag_checks_with_a_lost_exit_stay_unknown);
+    cov_mark::check!(arm_return_with_untraced_exits_is_a_hole);
     let src = decompile(include_bytes!(
         "../../../tests/fixtures/sdk30_1/test_encode_shapes.wasm"
     ))
@@ -5932,14 +5934,12 @@ fn sdk30_1_small_contract_layouts_keep_their_guards() {
          env.storage().instance().set(&symbol_short!(\"k\"), &a); }",
         "{src}"
     );
-    let sum = fn_body_squashed(&src, "sum_authed");
-    assert!(
-        sum.starts_with("{ if todo!(\"unknown value\") { a.require_auth(); b.require_auth();"),
-        "the body stays under an unknown test:\n{src}"
-    );
-    assert!(
-        !sum.ends_with("panic_with_error!(&env, Error::TooBig) }"),
-        "the function does not end in the guard's failure:\n{src}"
+    assert_eq!(
+        fn_body_squashed(&src, "sum_authed"),
+        "{ a.require_auth(); b.require_auth(); \
+         if c > d { panic_with_error!(&env, Error::TooBig); } \
+         todo!(\"unknown value\") }",
+        "{src}"
     );
 }
 
@@ -9090,6 +9090,202 @@ fn a_folded_tag_guard_survives_the_host_call_rebuild() {
         "{body}"
     );
     assert!(body.contains("todo!("), "{body}");
+}
+
+/// Issue #68: band's `is_relayer` is the reads the lift recovered and a
+/// hole for its value. Its arm ends in the function's `return`, written as
+/// `return todo!()`; the reads before it are orphans to the optimizer, and
+/// a body left with only that `return` is rebuilt with them, as an emptied
+/// one is. It was never a read guessed from the function's name: the stage
+/// that made `persistent().get(&DataKey::Relayer(address)).unwrap()` of
+/// such a body is gone.
+#[test]
+fn a_body_of_only_an_unknown_return_keeps_its_reads() {
+    cov_mark::check!(body_of_only_an_unknown_return_is_rebuilt);
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/band-protocol-CCQXWMZV.wasm"
+    ))
+    .expect("band should decompile");
+    assert_eq!(
+        fn_body_squashed(&src, "is_relayer"),
+        "{ env.storage().instance().has(&DataKey::Admin); \
+         env.storage().instance().has(&DataKey::Relayer(address)); \
+         todo!(\"unknown value\") }",
+        "{src}"
+    );
+}
+
+/// Issue #68: an arm that ends in the function's own `return` says so. The
+/// walk has no statement for a `return` at the function's level, and
+/// declines to write one with the arm's value when a branch leaves the arm
+/// untraced; the paths that reach the arm's end then ran on into what
+/// follows the `if`. ybx-claim's `claim` transferred, published, and read as
+/// failing with `AlreadyClaimedError`; comet's swaps, deposits and
+/// withdrawals as failing with `ErrFreezeOnlyWithdrawals` or `ErrNotBound`.
+/// The value returned is a hole.
+#[test]
+fn an_arm_ending_in_the_functions_return_does_not_run_on() {
+    cov_mark::check!(arm_return_with_untraced_exits_is_a_hole);
+    let ybx = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/ybx-claim-contract-CBBM3WOK.wasm"
+    ))
+    .expect("ybx-claim should decompile");
+    assert!(
+        fn_body_squashed(&ybx, "claim").ends_with(
+            "return todo!(\"unknown value\"); } \
+             panic_with_error!(&env, ContractError::AlreadyClaimedError) }"
+        ),
+        "{ybx}"
+    );
+    let comet = squashed(
+        &decompile(include_bytes!(
+            "../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm"
+        ))
+        .expect("comet should decompile"),
+    );
+    for (failure, times) in [("ErrFreezeOnlyWithdrawals", 4), ("ErrNotBound", 2)] {
+        let ending = format!(
+            "return todo!(\"unknown value\"); }} panic_with_error!(&env, Error::{failure}) }}"
+        );
+        assert_eq!(comet.matches(&ending).count(), times, "{failure}");
+    }
+}
+
+/// PR #294 review: the `return` is written only where every branch out of
+/// the arm goes to a label that traps. `if a { br_if 0 (b); w(1); return
+/// 10 } w(2); 7` runs `w(2)` and returns `7` when `b` holds: the lift
+/// drops that branch, and a `return` at the arm's end would end that path
+/// there, with `w(2)` reading as run only when `a` does not hold. The arm
+/// keeps none, as a `()` function's does
+/// (`an_arm_that_branches_out_keeps_no_return`).
+#[test]
+fn a_value_arm_that_branches_to_live_code_keeps_no_return() {
+    cov_mark::check!(arm_return_left_out_where_a_branch_runs_on);
+    // The spec of `f(a: u64, b: u64) -> u64`, XDR.
+    let wat = r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\00\06")
+      (import "env" "w" (func $w (param i64)))
+      (func (export "f") (param $a i64) (param $b i64) (result i64)
+        (if (i64.ne (local.get $a) (i64.const 6)) (then
+          (br_if 0 (i64.ne (local.get $b) (i64.const 6)))
+          (call $w (i64.const 1))
+          (return (i64.const 2566))))
+        (call $w (i64.const 2))
+        (i64.const 1798)))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    assert!(!src.contains("return todo!"), "{src}");
+    assert!(
+        fn_body_squashed(&src, "f").ends_with("env.unknown().w(()); 7 }"),
+        "{src}"
+    );
+}
+
+/// The same arm with its branch to a trap: `block { if a { br_if 1 (b);
+/// w(1); return 10 } } unreachable`. Every path that reaches the arm's end
+/// returns, and the `return` is written, its value a hole.
+#[test]
+fn a_value_arm_that_branches_to_a_trap_returns_a_hole() {
+    cov_mark::check!(arm_return_with_untraced_exits_is_a_hole);
+    let wat = r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\00\06")
+      (import "env" "w" (func $w (param i64)))
+      (func (export "f") (param $a i64) (param $b i64) (result i64)
+        (block
+          (if (i64.ne (local.get $a) (i64.const 6)) (then
+            (br_if 1 (i64.ne (local.get $b) (i64.const 6)))
+            (call $w (i64.const 1))
+            (return (i64.const 2566)))))
+        (unreachable)))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    assert!(src.contains("return todo!(\"unknown value\");"), "{src}");
+}
+
+/// PR #294 review: a function whose success is `()` has no value to lose,
+/// and codegen writes its `Ok(())` at the function's end. A hole written
+/// at the arm's end would stop a call that succeeds.
+#[test]
+fn a_unit_result_arm_gets_no_hole_for_its_return() {
+    // The spec of `f(a: u64, b: u64) -> Result<(), Error>`, XDR.
+    let wat = r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\03\e9\00\00\03\ed\00\00\00\00\00\00\00\03")
+      (import "env" "w" (func $w (param i64)))
+      (func (export "f") (param $a i64) (param $b i64) (result i64)
+        (block
+          (if (i64.ne (local.get $a) (i64.const 6)) (then
+            (br_if 1 (i64.ne (local.get $b) (i64.const 6)))
+            (call $w (i64.const 1))
+            (return (i64.const 2)))))
+        (unreachable)))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    assert!(src.contains("-> Result<(), "), "{src}");
+    assert_eq!(
+        fn_body_squashed(&src, "f"),
+        "{ if a != 6 { env.unknown().w(true); } Ok(()) }",
+        "{src}"
+    );
+}
+
+/// PR #294 review: the parameters' joined type checks fold away only when
+/// the arm's `return` is a statement. Where it is left out because a
+/// branch of the arm reaches the code after the `if`, the test stays
+/// unknown and that code stays in the output: `if tags_ok { br_if 0 (a >
+/// 5); w(1); return 10 } w(2); 7` keeps `w(2)`.
+#[test]
+fn code_after_a_joined_type_check_stays_when_the_arm_branches_to_it() {
+    cov_mark::check!(joined_tag_checks_with_a_lost_exit_stay_unknown);
+    // The spec of `f(a: u32, b: u32) -> u32`, XDR.
+    let wat = r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\04\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\04\00\00\00\01\00\00\00\04")
+      (import "env" "w" (func $w (param i64)))
+      (func (export "f") (param $a i64) (param $b i64) (result i64)
+        (if (i32.eqz (i32.or
+              (i64.ne (i64.and (local.get $a) (i64.const 255)) (i64.const 4))
+              (i64.ne (i64.and (local.get $b) (i64.const 255)) (i64.const 4))))
+          (then
+            (br_if 0 (i64.gt_u (i64.shr_u (local.get $a) (i64.const 32)) (i64.const 5)))
+            (call $w (i64.const 1))
+            (return (i64.const 42949672964))))
+        (call $w (i64.const 2))
+        (i64.const 30064771076)))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    assert_eq!(
+        fn_body_squashed(&src, "f"),
+        "{ if todo!(\"unknown value\") { env.unknown().w(true); } env.unknown().w(()); 7 }",
+        "{src}"
+    );
+}
+
+/// Issue #68: Blend backstop reads a user's balance with a default, an
+/// empty withdrawal queue. The stored queue's path branches past the
+/// default, and the walk, reading both in a row, took the new `Vec` for the
+/// queue: `dequeue_withdrawal` popped its entries off a vector it had just
+/// made. A collection made empty on one path, which a branch out of the
+/// block carried with another value, is unknown at the block's end.
+#[test]
+fn blend_backstop_does_not_pop_a_queue_it_just_made() {
+    cov_mark::check!(block_exit_empty_collection_is_one_paths);
+    let src = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/blend-backstop-CAQQR5SW.wasm"
+    ))
+    .expect("blend-backstop should decompile");
+    let dequeue = fn_body_squashed(&src, "dequeue_withdrawal");
+    assert!(
+        !dequeue.contains("Vec::<Val>::new(&env)") && !dequeue.contains("vec.pop_back()"),
+        "{src}"
+    );
+    let queue = fn_body_squashed(&src, "queue_withdrawal");
+    assert!(
+        !queue.contains("Vec::<Val>::new(&env)")
+            && queue.ends_with(
+                "return todo!(\"unknown value\"); } \
+                 panic_with_error!(&env, BackstopError::BalanceError) }"
+            ),
+        "{src}"
+    );
 }
 
 /// A local bound once to a typed read of an `Address` and moved into two

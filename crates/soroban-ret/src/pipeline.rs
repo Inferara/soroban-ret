@@ -325,10 +325,22 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         // When optimization empties a function body that had host calls,
         // re-optimize preserving orphan host calls so users see
         // env.module().function() calls instead of todo!().
-        if func.body.is_empty()
+        //
+        // A body left with nothing but `return todo!()` is emptied too: the
+        // lift wrote the function's own `return` at the end of an arm whose
+        // other exits it does not trace, and the reads before it went as
+        // orphans (issue #68: band's `is_relayer` again).
+        if (func.body.is_empty()
+            || matches!(
+                func.body.as_slice(),
+                [SorobanStmt::Return(Some(SorobanExpr::UnknownVal))]
+            ))
             && func.had_host_calls
             && let Some(stmts) = pre_opt_body
         {
+            if !func.body.is_empty() {
+                cov_mark::hit!(body_of_only_an_unknown_return_is_rebuilt);
+            }
             // The saved body predates the pre-optimisation rewrites; a
             // tautological tag guard folded there must be folded here too, or
             // the guard it cleared comes back (band `is_relayer`, issue #66).
@@ -336,8 +348,7 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
             // would read as the returned value. It is not known to be: the
             // lift lost what emptied the body (band traps first when it has
             // no admin), so a value-returning function keeps an honest hole,
-            // added after stage 4t (which would read the hole as a broken
-            // getter to guess from the function's name).
+            // added further down.
             let before = format!("{stmts:?}");
             let stmts = fold_tautological_tag_guards(stmts, &func.params);
             // (A unit return, `()` or `Result<(), E>`, has no value to lose.)
@@ -969,13 +980,15 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         }
         log::trace!("Pipeline pass: stage_4s recover_map_unpack_getter");
 
-        // Stage 4t: Recover broken struct getter bodies.
+        // There is no stage 4t. It wrote a function whose body was a hole
+        // as a read guessed from its name: `is_relayer(address)` as
+        // `persistent().get(&DataKey::Relayer(address)).unwrap()`, where
+        // band's reads its instance storage with `has`. A name is not what
+        // the bytecode does (issue #68).
         for func in &mut contract_module.functions {
-            recover_broken_struct_getter(func, &registry);
-        }
-        log::trace!("Pipeline pass: stage_4t recover_broken_struct_getter");
-        for func in &mut contract_module.functions {
-            if folded_rebuilds.contains(&func.name) {
+            if folded_rebuilds.contains(&func.name)
+                && !matches!(func.body.last(), Some(SorobanStmt::Return(_)))
+            {
                 cov_mark::hit!(folded_rebuild_keeps_value_hole);
                 func.body
                     .push(SorobanStmt::Return(Some(SorobanExpr::UnknownVal)));
@@ -9366,143 +9379,6 @@ fn recover_map_unpack_getter(
         cov_mark::hit!(stage_4s_getter_recovered);
         func.body = vec![SorobanStmt::Return(Some(field_expr))];
         func.takes_env = true;
-    }
-}
-
-// Stage 4t: Recover broken struct getter bodies
-// ---------------------------------------------------------------------------
-
-/// Recover getter functions whose bodies are broken (contain unresolved vars or
-/// empty/todo). When a DataKey union variant matches the return type or function
-/// name, synthesize the storage read.
-fn recover_broken_struct_getter(
-    func: &mut crate::ir::high_level_ir::ContractFn,
-    registry: &TypeRegistry,
-) {
-    // Must have a return type
-    let ret_type = match &func.return_type {
-        Some(t) => t.clone(),
-        None => return,
-    };
-
-    // Body must be broken: contains Local(N), NamedLocal("var_N"), todo, or is empty
-    let body_is_broken = func.body.is_empty()
-        || func.body.iter().any(stmt_has_unresolved_var)
-        || func.body.iter().any(|s| {
-            matches!(
-                s,
-                SorobanStmt::Expr(SorobanExpr::UnknownVal)
-                    | SorobanStmt::Return(Some(SorobanExpr::UnknownVal))
-            )
-        });
-    if !body_is_broken {
-        return;
-    }
-
-    // The return type name (for struct matching) or the function name (for field matching)
-    let ret_name = registry.resolve_type_name(&ret_type);
-
-    // Look for a DataKey union with a variant matching the return type or function name
-    use stellar_xdr::ScSpecUdtUnionCaseV0;
-    for (union_name, spec) in &registry.unions {
-        for case in spec.cases.iter() {
-            match case {
-                ScSpecUdtUnionCaseV0::VoidV0(v) => {
-                    if let Ok(variant_name) = v.name.to_utf8_string() {
-                        // Void variant: match by return type name (e.g., Offer → DataKey::Offer)
-                        if ret_name.as_deref() == Some(&variant_name) && func.params.is_empty() {
-                            let key_expr = SorobanExpr::EnumConstruct {
-                                type_name: union_name.clone(),
-                                variant: variant_name,
-                                fields: vec![],
-                            };
-                            let get_expr = SorobanExpr::StorageGet {
-                                storage_type: StorageType::Instance,
-                                key: Box::new(key_expr),
-                                unwrap: true,
-                                on_missing: None,
-                            };
-                            cov_mark::hit!(stage_4t_broken_getter_recovered);
-                            func.body = vec![SorobanStmt::Return(Some(get_expr))];
-                            func.takes_env = true;
-                            return;
-                        }
-                    }
-                }
-                ScSpecUdtUnionCaseV0::TupleV0(t) => {
-                    if let Ok(variant_name) = t.name.to_utf8_string() {
-                        // Data-carrying variant: match when func has exactly 1 non-env param
-                        // whose type matches the variant's data type, and the function name
-                        // contains the variant name (case-insensitive).
-                        // E.g., balance_shares(user: Address) → DataKey::Shares(Address)
-                        if func.params.len() == 1
-                            && t.type_.len() == 1
-                            && func.params[0].type_def == t.type_[0]
-                            && func
-                                .name
-                                .to_lowercase()
-                                .contains(&variant_name.to_lowercase())
-                        {
-                            let key_expr = SorobanExpr::EnumConstruct {
-                                type_name: union_name.clone(),
-                                variant: variant_name,
-                                fields: vec![SorobanExpr::Param(func.params[0].name.clone())],
-                            };
-                            let get_expr = SorobanExpr::StorageGet {
-                                storage_type: StorageType::Persistent,
-                                key: Box::new(key_expr),
-                                unwrap: true,
-                                on_missing: None,
-                            };
-                            cov_mark::hit!(stage_4t_broken_getter_recovered);
-                            func.body = vec![SorobanStmt::Return(Some(get_expr))];
-                            func.takes_env = true;
-                            return;
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Check if a statement contains unresolved variables (Local(N) or var_N).
-fn stmt_has_unresolved_var(stmt: &SorobanStmt) -> bool {
-    match stmt {
-        SorobanStmt::Expr(e) | SorobanStmt::Return(Some(e)) => expr_has_unresolved_var(e),
-        SorobanStmt::Let { value, .. } | SorobanStmt::Assign { value, .. } => {
-            expr_has_unresolved_var(value)
-        }
-        SorobanStmt::If {
-            condition,
-            then_body,
-            else_body,
-        } => {
-            expr_has_unresolved_var(condition)
-                || then_body.iter().any(stmt_has_unresolved_var)
-                || else_body.iter().any(stmt_has_unresolved_var)
-        }
-        SorobanStmt::Match { scrutinee, arms } => {
-            expr_has_unresolved_var(scrutinee)
-                || arms
-                    .iter()
-                    .any(|a| a.body.iter().any(stmt_has_unresolved_var))
-        }
-        SorobanStmt::Loop { body } | SorobanStmt::Block(body) => {
-            body.iter().any(stmt_has_unresolved_var)
-        }
-        _ => false,
-    }
-}
-
-fn expr_has_unresolved_var(expr: &SorobanExpr) -> bool {
-    match expr {
-        SorobanExpr::Local(_) => true,
-        SorobanExpr::NamedLocal(n) if n.starts_with("var_") => true,
-        SorobanExpr::VecConstruct(elems) | SorobanExpr::TupleConstruct(elems) => {
-            elems.iter().any(expr_has_unresolved_var)
-        }
-        _ => false,
     }
 }
 
