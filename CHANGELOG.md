@@ -51,7 +51,9 @@ that must have run in this pass:
   branch skips it on the way to the switch;
 - the slot is in a frame made in this pass, so no local the loop moves
   points at it;
-- nothing has stored to the slot since.
+- no address in that frame was computed from anything but a literal: a
+  loop counter passed to the helper is known at its first value only;
+- no loop has been walked and nothing has stored to the slot since.
 
 **A word copied whole was logged at eight bytes.** The copy moves the
 variant and the field packed next to it as one word. The log of stores

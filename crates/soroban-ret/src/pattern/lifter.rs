@@ -7,7 +7,7 @@
 ///
 /// For Phase 1-2: produces spec-only output (signatures without bodies).
 /// Function body lifting will be enhanced in Phase 3.
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -1016,6 +1016,18 @@ struct LiftContext<'a> {
     /// what the helper calls. A store inside a block may be branched over
     /// (PR #300 review).
     unconditional_stores: Rc<HashSet<usize>>,
+    /// The frames some address in which was computed from anything but a
+    /// literal: a local, an argument, a loop index. Such a value may be
+    /// the first pass's, so the walk does not know which slot of the frame
+    /// the address is, on any pass but the first (PR #300 review). Shared
+    /// by every context of a walk and the helpers inlined in its loops.
+    computed_frames: Rc<RefCell<HashSet<u32>>>,
+    /// How many loop passes the walk has begun, in any context, and the
+    /// count `pass_literal_slots` was last marked at. A loop walked since a
+    /// mark may have stored to the slot through a pointer it moves, which
+    /// the walk logs at the pointer's first address only.
+    loops_begun: Rc<Cell<u32>>,
+    marks_at_loops: u32,
     /// What this pass of the innermost loop body being lifted copied into a
     /// local, on the way to here: `true` for a constant or a value of this
     /// pass, `false` for a value that may be the first pass's (a copy of a
@@ -1210,6 +1222,9 @@ impl<'a> LiftContext<'a> {
             pass_literal_slots: Rc::default(),
             pass_first_frame: u32::MAX,
             unconditional_stores: Rc::default(),
+            computed_frames: Rc::default(),
+            loops_begun: Rc::default(),
+            marks_at_loops: 0,
             loop_pass_writes: Rc::default(),
             slot_write_log: Rc::new(RefCell::new(Vec::new())),
             loop_pass_wpos: 0,
@@ -1286,6 +1301,9 @@ impl<'a> LiftContext<'a> {
             pass_literal_slots: Rc::clone(&self.pass_literal_slots),
             pass_first_frame: self.pass_first_frame,
             unconditional_stores: Rc::clone(&self.unconditional_stores),
+            computed_frames: Rc::clone(&self.computed_frames),
+            loops_begun: Rc::clone(&self.loops_begun),
+            marks_at_loops: self.marks_at_loops,
             loop_pass_writes: Rc::clone(&self.loop_pass_writes),
             slot_write_log: Rc::clone(&self.slot_write_log),
             loop_pass_wpos: self.loop_pass_wpos,
@@ -2265,8 +2283,13 @@ impl<'a> LiftContext<'a> {
                     && matches!(value, StackVal::I32(_) | StackVal::I64(_))
                     && id >= self.pass_first_frame
                     && self.unconditional_stores.contains(&self.cur_instr)
+                    && !self.computed_frames.borrow().contains(&id)
                 {
                     let at = self.slot_write_log.borrow().len() - 1;
+                    if self.marks_at_loops != self.loops_begun.get() {
+                        self.pass_literal_slots = Rc::default();
+                        self.marks_at_loops = self.loops_begun.get();
+                    }
                     Rc::make_mut(&mut self.pass_literal_slots).insert((id, slot), at);
                 } else if self.pass_literal_slots.contains_key(&(id, slot)) {
                     Rc::make_mut(&mut self.pass_literal_slots).remove(&(id, slot));
@@ -10868,10 +10891,14 @@ impl<'a> LiftContext<'a> {
                     }
                     // FrameSlot + constant offset
                     (StackVal::FrameSlot(id, base), StackVal::I32(delta)) => {
+                        if !self.prev_was_const {
+                            self.computed_frames.borrow_mut().insert(*id);
+                        }
                         self.stack
                             .push(StackVal::FrameSlot(*id, base.shift(*delta)));
                     }
                     (StackVal::I32(delta), StackVal::FrameSlot(id, base)) => {
+                        self.computed_frames.borrow_mut().insert(*id);
                         self.stack
                             .push(StackVal::FrameSlot(*id, base.shift(*delta)));
                     }
@@ -10881,6 +10908,7 @@ impl<'a> LiftContext<'a> {
                     (StackVal::FrameSlot(id, base), other)
                         if base.is_static() && affine_index_term(other).is_some() =>
                     {
+                        self.computed_frames.borrow_mut().insert(*id);
                         let term = affine_index_term(other);
                         self.stack.push(StackVal::FrameSlot(
                             *id,
@@ -10893,6 +10921,7 @@ impl<'a> LiftContext<'a> {
                     (other, StackVal::FrameSlot(id, base))
                         if base.is_static() && affine_index_term(other).is_some() =>
                     {
+                        self.computed_frames.borrow_mut().insert(*id);
                         let term = affine_index_term(other);
                         self.stack.push(StackVal::FrameSlot(
                             *id,
@@ -10926,10 +10955,14 @@ impl<'a> LiftContext<'a> {
                     }
                     // FrameSlot arithmetic
                     (StackVal::FrameSlot(id, base), StackVal::I32(delta)) => {
+                        if !self.prev_was_const {
+                            self.computed_frames.borrow_mut().insert(*id);
+                        }
                         self.stack
                             .push(StackVal::FrameSlot(*id, base.shift(-*delta)));
                     }
                     (StackVal::I32(delta), StackVal::FrameSlot(id, base)) => {
+                        self.computed_frames.borrow_mut().insert(*id);
                         self.stack.push(StackVal::FrameSlot(
                             *id,
                             SlotOffset {
@@ -13110,6 +13143,9 @@ impl<'a> LiftContext<'a> {
         (self.loop_depth > 0 || self.in_caller_loop).then(|| LoopPass {
             literal_slots: Rc::clone(&self.pass_literal_slots),
             first_frame: self.pass_first_frame,
+            computed_frames: Rc::clone(&self.computed_frames),
+            loops_begun: Rc::clone(&self.loops_begun),
+            marks_at_loops: self.marks_at_loops,
         })
     }
 
@@ -13118,6 +13154,8 @@ impl<'a> LiftContext<'a> {
     fn start_loop_pass(&mut self) {
         self.pass_literal_slots = Rc::default();
         self.pass_first_frame = *self.next_frame_id.borrow();
+        self.loops_begun.set(self.loops_begun.get() + 1);
+        self.marks_at_loops = self.loops_begun.get();
     }
 
     /// Whether a switch's selector, computed by `pre`, is a constant this
@@ -13158,7 +13196,10 @@ impl<'a> LiftContext<'a> {
             return false;
         };
         let key = (*id, slot);
-        if *id < self.pass_first_frame {
+        if *id < self.pass_first_frame
+            || self.marks_at_loops != self.loops_begun.get()
+            || self.computed_frames.borrow().contains(id)
+        {
             return false;
         }
         let Some(&at) = self.pass_literal_slots.get(&key) else {
@@ -22586,6 +22627,9 @@ fn lift_inline_call_in(
     if let Some(pass) = caller_loop {
         ctx.pass_literal_slots = pass.literal_slots;
         ctx.pass_first_frame = pass.first_frame;
+        ctx.computed_frames = pass.computed_frames;
+        ctx.loops_begun = pass.loops_begun;
+        ctx.marks_at_loops = pass.marks_at_loops;
     }
     ctx.func_index = Some(target_idx);
     ctx.frame_slots = frame_slots;
@@ -23586,6 +23630,11 @@ struct LoopPass {
     literal_slots: Rc<HashMap<(u32, i32), usize>>,
     /// See `LiftContext::pass_first_frame`.
     first_frame: u32,
+    /// See `LiftContext::computed_frames`.
+    computed_frames: Rc<RefCell<HashSet<u32>>>,
+    /// See `LiftContext::loops_begun`.
+    loops_begun: Rc<Cell<u32>>,
+    marks_at_loops: u32,
 }
 
 /// The stores at the top level of a function's body, by address.
@@ -64508,6 +64557,21 @@ mod tests {
         // local the loop moves may point somewhere else in the next pass.
         assert!(!stands(&|ctx| ctx.pass_first_frame = 2));
         assert!(!after(&|ctx| ctx.pass_first_frame = 2));
+        // An address in the frame computed from anything but a literal (PR
+        // #300 review): the walk knows its first-pass value only, so not
+        // which slot a store through it, or the selector's load, is at.
+        assert!(!stands(&|ctx| {
+            ctx.computed_frames.borrow_mut().insert(1);
+        }));
+        assert!(!after(&|ctx| {
+            ctx.computed_frames.borrow_mut().insert(1);
+        }));
+        assert!(after(&|ctx| {
+            ctx.computed_frames.borrow_mut().insert(2);
+        }));
+        // A loop walked since the store, in any context: it may have
+        // stored to the slot through a pointer it moves.
+        assert!(!after(&|ctx| ctx.loops_begun.set(1)));
         // A later store of anything else, by this walk or by another that
         // shares the log (an `if` arm, a helper).
         assert!(!after(&|ctx| {
@@ -64561,6 +64625,71 @@ mod tests {
         assert!(!ctx.selector_is_this_passes_literal(&pre));
         ctx.store_frame_slot(1, 24, StackVal::I32(4), 4);
         assert!(!ctx.selector_is_this_passes_literal(&pre));
+    }
+
+    /// PR #300 review: a helper called in a loop stores two literals in
+    /// its frame and switches on the one a pointer names. Where the pointer
+    /// is the frame plus a literal, the switch folds; where it is the frame
+    /// plus the caller's loop counter, the counter the walk knows is the
+    /// first pass's, and every arm is walked.
+    #[test]
+    fn a_switch_on_a_slot_the_loop_counter_picks_is_not_folded() {
+        let module = |pointer: &str| {
+            let wat = format!(
+                r#"(module
+                (memory 1)
+                (global $sp (mut i32) (i32.const 1048576))
+                (func $helper (param $i i32) (param $out i32) (local $f i32) (local $p i32)
+                    global.get $sp i32.const 16 i32.sub local.tee $f global.set $sp
+                    local.get $f i32.const 0 i32.store
+                    local.get $f i32.const 1 i32.store offset=8
+                    {pointer}
+                    local.set $p
+                    block
+                        block
+                            block
+                                local.get $p
+                                i32.load
+                                br_table 0 1 2
+                            end
+                            local.get $out i32.const 222 i32.store
+                            br 1
+                        end
+                        local.get $out i32.const 333 i32.store
+                    end
+                    local.get $f i32.const 16 i32.add global.set $sp)
+                (func (param i32) (local $i i32) (local $f i32)
+                    global.get $sp i32.const 16 i32.sub local.tee $f global.set $sp
+                    loop
+                        local.get $i local.get $f call $helper
+                        local.get $i i32.const 1 i32.add local.tee $i
+                        local.get 0 i32.lt_u
+                        br_if 0
+                    end))"#
+            );
+            WasmModule::parse(&wat::parse_str(wat).expect("wat parses")).expect("module parses")
+        };
+        let lift = |m: &WasmModule| {
+            let seq = super::super::structurize::structurize(&m.get_function(1).unwrap().body);
+            let reg = empty_registry();
+            let rt = None;
+            let locals = vec![StackVal::WasmParam(0), StackVal::I32(0), StackVal::I32(0)];
+            let mut ctx = LiftContext::new(m, &reg, &[], &rt, locals, 1);
+            ctx.lift_structured(&seq);
+        };
+        {
+            cov_mark::check!(constant_switch_on_this_passes_literal);
+            lift(&module("local.get $f i32.const 8 i32.add"));
+        }
+        for pointer in [
+            "local.get $f local.get $i i32.const 3 i32.shl i32.add",
+            "local.get $i i32.const 3 i32.shl local.get $f i32.add",
+            "local.get $f local.get $i i32.add",
+        ] {
+            cov_mark::check_count!(constant_switch_on_this_passes_literal, 0);
+            cov_mark::check!(constant_switch_in_a_loop_walks_every_arm);
+            lift(&module(pointer));
+        }
     }
 
     /// PR #300 review: only a store at the top level of a helper's body
