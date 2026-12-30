@@ -21353,6 +21353,9 @@ fn lift_function_body_once(
             eprintln!("[RESTRUCT] func {func_index} {o:?}");
         }
     }
+    // A loop that leaves for the code at the function's end runs that code
+    // and returns: written after the loop, where the walk reads it.
+    end_loops_that_leave_for_the_tail(&mut structured, num_wasm_params);
     if let Ok(want) = std::env::var("DBG_STRUCT")
         && (want.is_empty() || want == func_index.to_string())
     {
@@ -44248,6 +44251,260 @@ fn returns_a_value(return_type: &Option<ScSpecTypeDef>) -> bool {
         Some(ScSpecTypeDef::Result(r)) => !crate::codegen::module::is_unit_ok_type(&r.ok_type),
         Some(_) => true,
     }
+}
+
+/// The function body ends `block A { ..; unreachable } TAIL`: A's end is
+/// reached only by a branch to it, and TAIL runs to the function's end, so a
+/// branch to A runs TAIL and returns. The walk does not follow one out of a
+/// loop deep in A: it reads the loop, then whatever follows the loop's own
+/// `if`, which is some other path (issue #68: aqua-rewards' `apply_upgrade`
+/// upgrades every gauge in a loop that leaves for the function's end, where
+/// the `apply_upgrade` event is published and the two hashes are returned;
+/// it read as upgrading the gauges and failing with `ValueNotInitialized`,
+/// the event and the result lost).
+///
+/// Such a loop gets a block of its own for that branch, with a copy of TAIL
+/// and a `return` after it:
+///
+/// ```text
+/// ..; loop { ..; br_if A; ..; br 0 }; unreachable
+/// ..; block { loop { ..; br_if 0'; ..; br 0 }; unreachable }; TAIL; return
+/// ```
+///
+/// which is the same code: every branch to A in the loop goes to the new
+/// block, a branch further out than the loop passes one more label, and
+/// TAIL holds no branch out of itself. Only a loop that cannot fall
+/// through and is not inside another loop, the last thing in its sequence
+/// before the trap that marks it. And only where TAIL reads no local the
+/// loop writes: the walk may read a loop's body once, and a local the loop
+/// changes would be read after it as it stood before (the map a loop
+/// fills, returned empty). A fill loop in TAIL is unrolled in the copy
+/// ([`restructure::unroll_fill_loops`] leaves the one after a block
+/// alone). Where no branch to A is left, TAIL at the function's end is
+/// dead and is dropped. Returns how many loops it ended.
+fn end_loops_that_leave_for_the_tail(
+    seq: &mut Vec<super::structurize::StructuredBlock>,
+    params: u32,
+) -> usize {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::{BlockType, WasmInstr as WI};
+    let Some(at) = seq.iter().rposition(|b| matches!(b, SB::Block { .. })) else {
+        return 0;
+    };
+    let (head, tail) = seq.split_at_mut(at + 1);
+    let Some(SB::Block { block_type, body }) = head.last_mut() else {
+        return 0;
+    };
+    if !matches!(block_type, BlockType::Empty)
+        || !matches!(
+            body.last(),
+            Some(SB::Instruction(WI::Unreachable) | SB::SafetyNetUnreachable)
+        )
+        || tail.is_empty()
+        || branch_escapes(tail, 0)
+        // TAIL must run to the function's end: with a trap in it the
+        // branch may be a failure (comet's `init`, whose TAIL is only the
+        // trap), and a `return` of its own is not at the function's end.
+        || count_instrs(tail, &|i| matches!(i, WI::Return | WI::Unreachable)) > 0
+        || count_blocks(tail, &|b| matches!(b, SB::SafetyNetUnreachable)) > 0
+    {
+        return 0;
+    }
+    // Does `seq`, at nesting `depth` under the loop whose label `a` names
+    // block A, branch to A? `None`: a branch table or raw marker.
+    fn leaves_for(seq: &[SB], depth: u32, a: u32) -> Option<bool> {
+        let mut any = false;
+        for b in seq {
+            match b {
+                SB::Instruction(WI::Br(k) | WI::BrIf(k)) => any |= *k == depth + a,
+                SB::Instruction(
+                    WI::BrTable { .. } | WI::Block { .. } | WI::Loop { .. } | WI::If { .. },
+                ) => return None,
+                SB::Block { body, .. } | SB::Loop { body, .. } => {
+                    any |= leaves_for(body, depth + 1, a)?
+                }
+                SB::IfElse {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    any |= leaves_for(then_body, depth + 1, a)?;
+                    any |= leaves_for(else_body, depth + 1, a)?;
+                }
+                _ => {}
+            }
+        }
+        Some(any)
+    }
+    // Inside the loop: a branch to A goes to the new block (label
+    // `depth + 1`), one further out than the loop passes one more label.
+    fn retarget(seq: &mut [SB], depth: u32, a: u32) {
+        for b in seq {
+            match b {
+                SB::Instruction(WI::Br(k) | WI::BrIf(k)) => {
+                    if *k == depth + a {
+                        *k = depth + 1;
+                    } else if *k > depth {
+                        *k += 1;
+                    }
+                }
+                SB::Block { body, .. } | SB::Loop { body, .. } => retarget(body, depth + 1, a),
+                SB::IfElse {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    retarget(then_body, depth + 1, a);
+                    retarget(else_body, depth + 1, a);
+                }
+                _ => {}
+            }
+        }
+    }
+    // The locals `seq` writes, at any depth.
+    fn writes(seq: &[SB], out: &mut std::collections::HashSet<u32>) {
+        for b in seq {
+            match b {
+                SB::Instruction(WI::LocalSet(l) | WI::LocalTee(l)) => {
+                    out.insert(*l);
+                }
+                SB::Block { body, .. } | SB::Loop { body, .. } => writes(body, out),
+                SB::IfElse {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    writes(then_body, out);
+                    writes(else_body, out);
+                }
+                _ => {}
+            }
+        }
+    }
+    // The locals `seq` may read before it has written them on every path:
+    // a write counts for what follows it in its own sequence, and in the
+    // structures nested after it.
+    fn entry_reads(
+        seq: &[SB],
+        written: &mut std::collections::HashSet<u32>,
+        out: &mut std::collections::HashSet<u32>,
+    ) {
+        for b in seq {
+            match b {
+                SB::Instruction(WI::LocalGet(l)) => {
+                    if !written.contains(l) {
+                        out.insert(*l);
+                    }
+                }
+                SB::Instruction(WI::LocalSet(l)) => {
+                    written.insert(*l);
+                }
+                SB::Instruction(WI::LocalTee(l)) => {
+                    written.insert(*l);
+                }
+                SB::Block { body, .. } | SB::Loop { body, .. } => {
+                    entry_reads(body, &mut written.clone(), out)
+                }
+                SB::IfElse {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    entry_reads(then_body, &mut written.clone(), out);
+                    entry_reads(else_body, &mut written.clone(), out);
+                }
+                _ => {}
+            }
+        }
+    }
+    // `a`: the label of block A seen from `seq`'s own instructions.
+    fn walk(
+        seq: &mut Vec<SB>,
+        a: u32,
+        tail: &[SB],
+        reads: &std::collections::HashSet<u32>,
+    ) -> usize {
+        let mut n = 0;
+        let mut i = 0;
+        while i < seq.len() {
+            let ends = matches!(
+                seq.get(i + 1),
+                Some(SB::Instruction(WI::Unreachable) | SB::SafetyNetUnreachable)
+            ) && i + 2 == seq.len();
+            match &mut seq[i] {
+                SB::Loop { block_type, body } => {
+                    // Label `a + 1` inside the loop's body names A.
+                    if ends
+                        && matches!(block_type, BlockType::Empty)
+                        && leaves_for(body, 0, a + 1) == Some(true)
+                        && {
+                            let mut w = std::collections::HashSet::new();
+                            writes(body, &mut w);
+                            w.is_disjoint(reads)
+                        }
+                    {
+                        retarget(body, 0, a + 1);
+                        let the_loop = seq.remove(i);
+                        let trap = seq.remove(i);
+                        seq.push(SB::Block {
+                            block_type: BlockType::Empty,
+                            body: vec![the_loop, trap],
+                        });
+                        seq.extend(tail.iter().cloned());
+                        seq.push(SB::Instruction(WI::Return));
+                        cov_mark::hit!(loop_that_leaves_for_the_tail_is_ended);
+                        return n + 1;
+                    }
+                }
+                SB::Block { body, .. } => n += walk(body, a + 1, tail, reads),
+                SB::IfElse {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    n += walk(then_body, a + 1, tail, reads);
+                    n += walk(else_body, a + 1, tail, reads);
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        n
+    }
+    let mut tail = tail.to_vec();
+    super::restructure::unroll_fill_loops(&mut tail, params);
+    let mut reads = std::collections::HashSet::new();
+    entry_reads(&tail, &mut std::collections::HashSet::new(), &mut reads);
+    let n = walk(body, 0, &tail, &reads);
+    // With no branch to A left, nothing reaches TAIL at the function's end:
+    // A's own end is a trap. Left there it reads as run after that trap.
+    if n > 0 && leaves_for(body, 0, 0) == Some(false) {
+        cov_mark::hit!(tail_no_branch_reaches_is_dropped);
+        seq.truncate(at + 1);
+    }
+    n
+}
+
+/// How many blocks of `seq`, nested ones included, `pred` takes.
+fn count_blocks(
+    seq: &[super::structurize::StructuredBlock],
+    pred: &dyn Fn(&super::structurize::StructuredBlock) -> bool,
+) -> usize {
+    use super::structurize::StructuredBlock as SB;
+    seq.iter()
+        .map(|b| {
+            usize::from(pred(b))
+                + match b {
+                    SB::Block { body, .. } | SB::Loop { body, .. } => count_blocks(body, pred),
+                    SB::IfElse {
+                        then_body,
+                        else_body,
+                        ..
+                    } => count_blocks(then_body, pred) + count_blocks(else_body, pred),
+                    _ => 0,
+                }
+        })
+        .sum()
 }
 
 /// How many instructions of `seq`, nested ones included, `pred` takes.

@@ -10698,3 +10698,93 @@ fn a_returning_block_beside_another_return_gets_no_trap() {
         "{src}"
     );
 }
+
+/// Issue #68: aqua-rewards' `apply_upgrade` upgrades every gauge in a loop
+/// that leaves for the code at the function's end, where the
+/// `apply_upgrade` event is published and the two hashes are returned. The
+/// loop's exit was not followed, and the function read as upgrading the
+/// gauges and failing with `ValueNotInitialized`, the event and the result
+/// lost. That code is written after the loop, with its `return`.
+#[test]
+fn aqua_rewards_apply_upgrade_publishes_and_returns_after_its_loop() {
+    cov_mark::check!(loop_that_leaves_for_the_tail_is_ended);
+    let aqua = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm"
+    ))
+    .expect("aqua-rewards should decompile");
+    assert_in_fn(
+        &aqua,
+        "apply_upgrade",
+        &[
+            "&symbol_short!(\"upgrade\"),",
+            "env.events().publish(",
+            "(Symbol::new(&env, \"apply_upgrade\"),),",
+            "return (",
+            ".get(&vec![&env, Symbol::new(&env, \"FutureWASM\")])",
+            ".get(&vec![&env, Symbol::new(&env, \"TokenFutureWASM\")])",
+            "panic_with_error!(&env, StorageError::ValueNotInitialized);",
+        ],
+    );
+}
+
+/// The shape on small modules of `f(a: u64, b: u64) -> u64`: `block A { if
+/// a != 6 { loop { br_if A (has(b)); w(1); br 0 } unreachable } fail(3) }
+/// TAIL`.
+fn lift_f_with_a_loop_that_leaves_for_the_tail(in_loop: &str, tail: &str) -> String {
+    let wat = format!(
+        r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\00\06")
+      (import "env" "w" (func $w (param i64)))
+      (import "l" "0" (func $has (param i64 i64) (result i64)))
+      (import "x" "5" (func $fail (param i64) (result i64)))
+      (func (export "f") (param $a i64) (param $b i64) (result i64)
+        (local $c i64)
+        (local.set $c (i64.const 1798))
+        (block
+          (if (i64.ne (local.get $a) (i64.const 6)) (then
+            (loop
+              (br_if 2 (i64.eq (call $has (local.get $b) (i64.const 1)) (i64.const 1)))
+              (call $w (i64.const 1))
+              {in_loop}
+              (br 0))
+            (unreachable)))
+          (drop (call $fail (i64.const 12884901891)))
+          (unreachable))
+        {tail}))"#
+    );
+    let wasm = wat::parse_str(&wat).expect("wat assembles");
+    decompile(&wasm).expect("decompile")
+}
+
+/// The loop's exit runs the function's last code and returns: `w(2)` and
+/// the `return` follow the loop. No branch to the block is left, so that
+/// code at the function's end is dead and is dropped: the path that skips
+/// the `if` ends in its failure.
+#[test]
+fn a_loop_that_leaves_for_the_functions_end_runs_it_and_returns() {
+    cov_mark::check!(loop_that_leaves_for_the_tail_is_ended);
+    cov_mark::check!(tail_no_branch_reaches_is_dropped);
+    let src =
+        lift_f_with_a_loop_that_leaves_for_the_tail("", "(call $w (i64.const 2)) (local.get $c)");
+    assert_eq!(
+        fn_body_squashed(&src, "f"),
+        "{ if a != 6 { while !env.storage().persistent().has(&b) { env.unknown().w(true); } \
+         env.unknown().w(()); return 7; } \
+         panic_with_error!(&env, soroban_sdk::Error::from_contract_error(3)) }",
+        "{src}"
+    );
+}
+
+/// Not where the last code reads a local the loop writes (the walk may
+/// read the loop's body once, and the local as it stood before it), and
+/// not where the last code is a trap: the branch is then a failure.
+#[test]
+fn a_loop_that_leaves_for_the_functions_end_is_left_where_it_is_not_exact() {
+    let src = lift_f_with_a_loop_that_leaves_for_the_tail(
+        "(local.set $c (i64.const 2566))",
+        "(call $w (i64.const 2)) (local.get $c)",
+    );
+    assert!(!fn_body_squashed(&src, "f").contains("return"), "{src}");
+    let src = lift_f_with_a_loop_that_leaves_for_the_tail("", "(unreachable)");
+    assert!(!fn_body_squashed(&src, "f").contains("return"), "{src}");
+}
