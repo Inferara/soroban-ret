@@ -909,6 +909,10 @@ struct LiftContext<'a> {
     /// these locals because the phi-merge already captured per-arm values.
     /// Set by `try_recognize_match` after phi-merge fires, cleared by `lift_structured`.
     phi_protected_locals: Vec<u32>,
+    /// The locals among `phi_protected_locals` that a `br_table` merged (or
+    /// a guard block's symbol loop): the code after such a merge is walked
+    /// arm after arm, and a write there may be any arm's.
+    table_merged_locals: Vec<u32>,
     /// Locals this context bound under their own name (`let var_N`): where
     /// the name was bound before this context, the new `let` is the name's
     /// value only to the end of this context's block.
@@ -1163,6 +1167,7 @@ impl<'a> LiftContext<'a> {
             enum_match_scrutinee: None,
             enum_match_counter: Rc::new(RefCell::new(HashMap::new())),
             phi_protected_locals: Vec::new(),
+            table_merged_locals: Vec::new(),
             rebound_bindings: Vec::new(),
             lost_bindings: Vec::new(),
             loop_carried_locals: Vec::new(),
@@ -1233,6 +1238,7 @@ impl<'a> LiftContext<'a> {
             enum_match_scrutinee: self.enum_match_scrutinee.clone(),
             enum_match_counter: Rc::clone(&self.enum_match_counter),
             phi_protected_locals: Vec::new(),
+            table_merged_locals: Vec::new(),
             rebound_bindings: Vec::new(),
             lost_bindings: Vec::new(),
             loop_carried_locals: self.loop_carried_locals.clone(),
@@ -6538,16 +6544,12 @@ impl<'a> LiftContext<'a> {
                             };
                             cov_mark::hit!(frame_descriptor_key_integer_part);
                             if ex.is_never_rooted() {
-                                // Not recovered: the key stays one hole. A
-                                // key named around an unknown integer is
-                                // more than the output can carry yet: the
-                                // slot the key sits in is reused for the
-                                // value read under it, and a variable
-                                // holding first a known key and then that
-                                // value does not type (aqua-rewards and the
-                                // blend pools stopped compiling).
+                                // Not recovered: a hole in its place. The
+                                // variant is proven whatever the integer
+                                // is (the run never read it), so the key
+                                // is named around the hole.
                                 cov_mark::hit!(frame_descriptor_key_integer_part_unknown);
-                                return None;
+                                SorobanExpr::UnknownVal
                             } else if has_it {
                                 ex
                             } else {
@@ -8729,7 +8731,9 @@ impl<'a> LiftContext<'a> {
                 // (udt::add's `a + b`), so let it write through.
                 if self.phi_protected_locals.contains(idx) && !stack_val_references_letbinding(&val)
                 {
-                    self.assign_fresh_call_to_merged_local(*idx, &val, false);
+                    if !self.merged_local_takes_a_key_or_a_lost_result(*idx, &val) {
+                        self.assign_fresh_call_to_merged_local(*idx, &val, false);
+                    }
                     return;
                 }
                 // Loop-carried locals: emit `var_idx = <value>` so the loop body
@@ -8841,6 +8845,9 @@ impl<'a> LiftContext<'a> {
                         .unwrap_or(false)
                 {
                     let val = self.stack.last().cloned().unwrap_or(StackVal::Unknown);
+                    if self.merged_local_takes_a_key_or_a_lost_result(*idx, &val) {
+                        return;
+                    }
                     if self.assign_fresh_call_to_merged_local(*idx, &val, true)
                         && let Some(top) = self.stack.last_mut()
                     {
@@ -13017,6 +13024,95 @@ impl<'a> LiftContext<'a> {
     /// directions it reports, `v & MASK` compares exactly as `v` does (the
     /// answer is decided by the high half), and the mark is what lets the
     /// render read the compare in the `u32` domain.
+    /// A storage key written to a local that an `if` merged is the local's
+    /// new value, and the lost result of a call written there leaves the
+    /// local unknown.
+    ///
+    /// Both are writes [`Self::assign_fresh_call_to_merged_local`] does not
+    /// take: neither is a host call that just ran as a statement. Skipped,
+    /// the local went on reading as the merged variable, or as a hole where
+    /// the key was known (issue #68: aqua-rewards reads a reward page with
+    /// `has(key)` and then `get(key)` out of one local, which an earlier
+    /// `if` had merged with the page found in a cache; the `has` took the
+    /// key off the stack, and the `get` read the local: a hole, or the
+    /// cached page as its own key).
+    ///
+    /// The key is no call at all. The key evaluator built it from the
+    /// variant's name and the caller's values, it does nothing where it
+    /// stands, and reading the local again writes the same key. A result
+    /// the walk lost is whatever the call returned, which is not what the
+    /// local held: a hole.
+    ///
+    /// The local holds the key as it is written, not a name bound to it,
+    /// so a later read of the local writes the key again where it stands.
+    /// That is the same key only where every part of it is the same value
+    /// there: a constant, a hole, or a parameter. A part that names a
+    /// variable (a page counter a loop goes on to add to) or reads
+    /// something (a stored value, the ledger) may be another value by then
+    /// (PR #299 review). Such a key is not taken, and the local is left
+    /// unknown: it holds the key, which is not what it was merged as.
+    ///
+    /// The merged variable keeps its value and its name: nothing is
+    /// assigned to it, and whatever holds its name still reads what it held.
+    ///
+    /// Not for a local a `br_table` merged (`table_merged_locals`): the
+    /// code after it is walked arm after arm, and the value written last is
+    /// the last arm's, not the one the taken arm wrote. Nor for a local a
+    /// loop carries, whose writes are assignments.
+    fn merged_local_takes_a_key_or_a_lost_result(&mut self, idx: u32, val: &StackVal) -> bool {
+        if self.table_merged_locals.contains(&idx) || self.loop_carried_locals.contains(&idx) {
+            return false;
+        }
+        /// The same value wherever it is written.
+        fn fixed(e: &SorobanExpr) -> bool {
+            match e {
+                SorobanExpr::SymbolLiteral(_)
+                | SorobanExpr::U32Literal(_)
+                | SorobanExpr::I32Literal(_)
+                | SorobanExpr::U64Literal(_)
+                | SorobanExpr::I64Literal(_)
+                | SorobanExpr::BoolLiteral(_)
+                | SorobanExpr::Param(_) => true,
+                SorobanExpr::CastAs { value, .. } => fixed(value),
+                e => e.is_never_rooted(),
+            }
+        }
+        let key = match val {
+            StackVal::HostCallResult(e) => match &**e {
+                SorobanExpr::VecConstruct(items)
+                    if matches!(items.first(), Some(SorobanExpr::SymbolLiteral(_))) =>
+                {
+                    Some(items.iter().all(fixed))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        // The value on top is the result of the call that just ran.
+        let lost = matches!(val, StackVal::Unknown) && self.top_is_last_call;
+        if key.is_none() && !lost {
+            return false;
+        }
+        let Some(local) = self.locals.get_mut(idx as usize) else {
+            return false;
+        };
+        *local = match key {
+            Some(true) => {
+                cov_mark::hit!(merged_local_takes_a_named_key);
+                val.clone()
+            }
+            Some(false) => {
+                cov_mark::hit!(merged_local_is_unknown_after_a_key_that_may_change);
+                StackVal::Unknown
+            }
+            None => {
+                cov_mark::hit!(merged_local_takes_a_lost_call_result);
+                StackVal::Unknown
+            }
+        };
+        true
+    }
+
     /// A write to a merged local (see `phi_protected_locals`) is skipped:
     /// the code after a merge recomputes the arms' values, and the last
     /// arm's would overwrite the merge. A host call that just ran as its own
@@ -14571,6 +14667,7 @@ impl<'a> LiftContext<'a> {
                                 && matches!(expr.as_ref(), SorobanExpr::SymbolLiteral(_))
                             {
                                 self.phi_protected_locals.push(idx as u32);
+                                self.table_merged_locals.push(idx as u32);
                             }
                         }
                     }
@@ -18826,6 +18923,7 @@ impl<'a> LiftContext<'a> {
             // the LetBinding, causing the return expression to reference
             // the wrong variable.
             self.phi_protected_locals.push(phi_idx as u32);
+            self.table_merged_locals.push(phi_idx as u32);
         }
 
         // Filter out empty-body arms (unrecoverable case bodies). An sret/Result
@@ -51884,16 +51982,33 @@ mod tests {
         assert!(!source.contains("= true;"), "{source}");
     }
 
-    /// Issue #68: a key whose integer part is not recovered stays one hole
-    /// (aqua-rewards' `RewardInvDataV2(u32, u64)`): the slot the key sits in
-    /// is reused for the value read under it, and a variable holding first
-    /// a known key and then that value does not type.
+    /// Issue #68: a key whose integer part is not recovered is named around
+    /// the hole (aqua-rewards' `RewardInvDataV2(u32, u64)`): the variant is
+    /// proven whatever the integers are. And the read under a key is under
+    /// that key: the helper tests `has(key)` and reads `get(key)` out of one
+    /// local, which an earlier `if` had merged, and the write of the key to
+    /// it was skipped.
     #[test]
-    fn a_key_with_an_unknown_integer_part_stays_a_hole() {
+    fn a_key_with_an_unknown_integer_part_is_named_around_the_hole() {
         let wasm = include_bytes!("../../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm");
         cov_mark::check!(frame_descriptor_key_integer_part_unknown);
+        cov_mark::check!(merged_local_takes_a_named_key);
+        cov_mark::check!(merged_local_takes_a_lost_call_result);
         let source = crate::decompile(wasm).expect("decompiles");
-        assert!(!source.contains("RewardInvData"));
+        let flat: String = source.split_whitespace().collect::<Vec<_>>().join(" ");
+        let key = |name: &str| {
+            format!(
+                "&vec![ &env, Symbol::new(&env, \"{name}\"), todo!(\"unknown value\"), todo!(\"unknown value\"), ]"
+            )
+        };
+        let v2 = key("RewardInvDataV2");
+        assert!(flat.contains(&format!(".persistent().has({v2})")));
+        for key in [v2, key("RewardInvData")] {
+            assert!(flat.contains(&format!(".persistent() .get::<_, Val>({key})")));
+        }
+        // Where the key was not recovered, the read is under a hole: not
+        // under the variable the local was merged into.
+        assert!(!flat.contains(".get::<_, Val>(&var_"));
     }
 
     /// A switch arm runs alone when it ends in a branch out of the switch
@@ -63971,6 +64086,61 @@ mod tests {
             SB::Instruction(WI::Unreachable),
         ];
         assert!(ctx.loop_trap_tail(&loads).is_none());
+    }
+
+    /// PR #299 review: the local holds the key as it is written, so only a
+    /// key that is the same wherever it is written is taken. One with a
+    /// part that names a variable leaves the local unknown: neither the
+    /// key around a value that may have changed, nor what it was merged as.
+    #[test]
+    fn a_merged_local_takes_a_key_only_if_it_cannot_change() {
+        let m = vec_iter_module();
+        let reg = empty_registry();
+        let rt = None;
+        let key = |part: SorobanExpr| {
+            StackVal::HostCallResult(Shared::new(SorobanExpr::VecConstruct(vec![
+                SorobanExpr::SymbolLiteral("Page".into()),
+                part,
+            ])))
+        };
+        let written = |val: StackVal, table: bool, carried: bool| {
+            let merged = StackVal::LetBinding(7);
+            let mut ctx = LiftContext::new(&m, &reg, &[], &rt, vec![merged.clone(); 2], 0);
+            if table {
+                ctx.table_merged_locals.push(1);
+            }
+            if carried {
+                ctx.loop_carried_locals.push(1);
+            }
+            let taken = ctx.merged_local_takes_a_key_or_a_lost_result(1, &val);
+            assert_eq!(taken, ctx.locals[1] != merged);
+            ctx.locals[1].clone()
+        };
+        for part in [
+            SorobanExpr::U32Literal(1),
+            SorobanExpr::UnknownVal,
+            SorobanExpr::Param("page".into()),
+        ] {
+            cov_mark::check!(merged_local_takes_a_named_key);
+            assert_eq!(written(key(part.clone()), false, false), key(part));
+        }
+        for part in [
+            SorobanExpr::Local(3),
+            SorobanExpr::NamedLocal("page".into()),
+            SorobanExpr::LedgerTimestamp,
+        ] {
+            cov_mark::check!(merged_local_is_unknown_after_a_key_that_may_change);
+            assert_eq!(written(key(part), false, false), StackVal::Unknown);
+        }
+        // Not a local a `br_table` merged, nor one a loop carries.
+        let fixed = key(SorobanExpr::U32Literal(1));
+        assert_eq!(written(fixed.clone(), true, false), StackVal::LetBinding(7));
+        assert_eq!(written(fixed, false, true), StackVal::LetBinding(7));
+        // Nor any other value.
+        assert_eq!(
+            written(StackVal::I32(4), false, false),
+            StackVal::LetBinding(7)
+        );
     }
 
     #[test]

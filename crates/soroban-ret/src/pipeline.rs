@@ -1135,6 +1135,7 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
             crate::ir::correctness::hole_returned_lists_of_holes(body, func.return_type.is_some());
         let body = annotate_uninferable_gets(body, body_supplies_tail);
         let body = annotate_uninferable_collections(body);
+        let body = crate::ir::correctness::key_lists_keying_a_collection_are_vals(body);
         // A digest returned where the function declares `BytesN<N>` (or a
         // tuple element so declared) is a `Hash<N>` to coerce, as stage 4m3
         // does for construct fields (issue #66). Here, on the finished body,
