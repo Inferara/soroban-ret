@@ -56,13 +56,14 @@ slot the helper stored to, or that a call inside it left unknown, kept
 its variable's value from before the call: a sum a loop carried was
 stored after a helper had overwritten it. After any followed call such a
 variable is now assigned a hole, and the caller drops its loop-indexed
-entries of a frame a call inside the helper left unknown. One pair is
+entries of a frame a call inside the helper left unknown. Only the
+caller's own view is touched: what the helper stored after such a call
+is still the slot's value. One pair is
 left alone: the capacity and pointer of a proven `RawVec` populate loop,
 which its grow helper writes and the proof answers for. The stale value
 was already there for helpers within the depth limit; following helpers
-past it reached calls that were holes before (PR #302 review). Over the 24
-mainnet contracts only the names of hole variables in the Blend pools
-change.
+past it reached calls that were holes before (PR #302 review). The
+output of the 24 mainnet contracts does not change.
 
 Storage calls with no key at all, over the 24 mainnet contracts: 102 →
 56. Each Blend pool 25 → 2: its 23 keyless reads and tests are gone, and

@@ -6751,92 +6751,6 @@ impl<'a> LiftContext<'a> {
     #[inline(never)]
     fn clobber_frame(&mut self, id: u32, range: Option<(i32, i32)>) {
         FRAME_CLOBBERS.with(|r| r.borrow_mut().push((id, range)));
-        self.clobber_frame_here(id, range);
-    }
-
-    /// Where the frame writes of a call about to be followed start: the
-    /// length of the shared write log and of the record of unfollowed
-    /// calls' ranges ([`Self::frame_writes_of_a_followed_call`]).
-    fn frame_writes_mark(&self) -> (usize, usize) {
-        (
-            self.slot_write_log.borrow().len(),
-            FRAME_CLOBBERS.with(|r| r.borrow().len()),
-        )
-    }
-
-    /// What a followed call did to frames this context keeps its own view
-    /// of, since `mark` ([`Self::frame_writes_mark`]). The helper's walk
-    /// has its own context: it shares the slot map and the write log, but
-    /// not the variables this one's loops carry slots in, nor its
-    /// loop-indexed entries. Left as they were, a load after the call
-    /// reads the variable's value from before it (PR #302 review: a sum a
-    /// loop carried, stored after a helper overwrote its slot).
-    ///
-    /// Every range a call inside the helper left unknown is left unknown
-    /// here as well ([`Self::clobber_frame_here`]), and every other carried
-    /// slot the helper stored to is assigned a hole: the helper's value is
-    /// in its own terms, not this function's. One pair is left alone, the
-    /// capacity and pointer of a proven `RawVec` populate loop
-    /// ([`Self::populate_pair`]).
-    fn frame_writes_of_a_followed_call(&mut self, mark: (usize, usize)) {
-        let clobbers: Vec<OpaqueFrameArg> =
-            FRAME_CLOBBERS.with(|r| r.borrow().get(mark.1..).unwrap_or_default().to_vec());
-        let mut written: Vec<(u32, i32)> = self
-            .slot_write_log
-            .borrow()
-            .get(mark.0..)
-            .unwrap_or_default()
-            .iter()
-            .filter(|w| !w.untaken && self.promoted_slots.contains_key(&w.key))
-            .map(|w| w.key)
-            // A proven populate loop's capacity and pointer are its grow
-            // helper's to write: the proof covers them, and the variable
-            // is read by the grow check alone.
-            .filter(|key| {
-                let pair = self
-                    .populate_pair
-                    .is_some_and(|(id, cap, ptr)| key.0 == id && (key.1 == cap || key.1 == ptr));
-                if pair {
-                    cov_mark::hit!(populate_pair_written_by_its_grow_helper_is_kept);
-                }
-                !pair
-            })
-            .collect();
-        written.sort_unstable();
-        written.dedup();
-        if !clobbers.is_empty() {
-            cov_mark::hit!(followed_call_frame_clobber_applied_in_the_caller);
-        }
-        for (id, range) in clobbers {
-            self.clobber_frame_here(id, range);
-        }
-        // What the ranges above covered has its hole already: the write
-        // log's last entry for it is this context's.
-        let mut vars: Vec<u32> = written
-            .into_iter()
-            .filter(|key| {
-                self.slot_write_log
-                    .borrow()
-                    .iter()
-                    .rev()
-                    .find(|w| w.key == *key)
-                    .is_none_or(|w| w.depth != self.inline_depth || w.new != StackVal::Unknown)
-            })
-            .filter_map(|key| self.promoted_slots.get(&key).copied())
-            .collect();
-        vars.sort_unstable();
-        vars.dedup();
-        for var in vars {
-            cov_mark::hit!(carried_slot_written_by_a_followed_call_is_unknown);
-            self.stmts.push(SorobanStmt::Assign {
-                target: format!("var_{var}"),
-                value: SorobanExpr::UnknownVal,
-            });
-        }
-    }
-
-    /// [`Self::clobber_frame`] for this context alone, with no record made.
-    fn clobber_frame_here(&mut self, id: u32, range: Option<(i32, i32)>) {
         // A slot is up to 8 bytes: one starting below `lo` overlaps the
         // range from `lo - 7` on.
         let hit = |sid: u32, off: i32| {
@@ -6918,6 +6832,106 @@ impl<'a> LiftContext<'a> {
         let mut journal = self.slot_defs.borrow_mut();
         for key in keys {
             journal.entry(key).or_default().push(StackVal::Unknown);
+        }
+    }
+
+    /// Where the frame writes of a call about to be followed start: the
+    /// length of the shared write log and of the record of unfollowed
+    /// calls' ranges ([`Self::frame_writes_of_a_followed_call`]).
+    fn frame_writes_mark(&self) -> (usize, usize) {
+        (
+            self.slot_write_log.borrow().len(),
+            FRAME_CLOBBERS.with(|r| r.borrow().len()),
+        )
+    }
+
+    /// What a followed call did to frames this context keeps its own view
+    /// of, since `mark` ([`Self::frame_writes_mark`]). The helper's walk
+    /// has its own context: it shares the slot map and the write log, but
+    /// not the variables this one's loops carry slots in, nor its
+    /// loop-indexed entries. Left as they were, a load after the call
+    /// reads the variable's value from before it (PR #302 review: a sum a
+    /// loop carried, stored after a helper overwrote its slot).
+    ///
+    /// Only what this context keeps for itself is touched. For every range
+    /// a call inside the helper left unknown: its loop-indexed entries of
+    /// that frame go, its carried variables in the range are assigned a
+    /// hole, and its own store journal takes the unknown. Every other
+    /// carried slot the helper stored to is assigned a hole as well: the
+    /// helper's value is in its own terms, not this function's. One pair
+    /// is left alone there, the capacity and pointer of a proven `RawVec`
+    /// populate loop ([`Self::populate_pair`]).
+    ///
+    /// The shared slot map and write log stay as the helper left them. It
+    /// applied the unknown where the call was, and what it stored to the
+    /// range after that is the value (PR #302 review: `call $write; store
+    /// 5` read as a hole when the range was cleared again here).
+    fn frame_writes_of_a_followed_call(&mut self, mark: (usize, usize)) {
+        let clobbers: Vec<OpaqueFrameArg> =
+            FRAME_CLOBBERS.with(|r| r.borrow().get(mark.1..).unwrap_or_default().to_vec());
+        let mut written: Vec<(u32, i32)> = self
+            .slot_write_log
+            .borrow()
+            .get(mark.0..)
+            .unwrap_or_default()
+            .iter()
+            .filter(|w| !w.untaken && self.promoted_slots.contains_key(&w.key))
+            .map(|w| w.key)
+            // A proven populate loop's capacity and pointer are its grow
+            // helper's to write: the proof covers them, and the variable
+            // is read by the grow check alone.
+            .filter(|key| {
+                let pair = self
+                    .populate_pair
+                    .is_some_and(|(id, cap, ptr)| key.0 == id && (key.1 == cap || key.1 == ptr));
+                if pair {
+                    cov_mark::hit!(populate_pair_written_by_its_grow_helper_is_kept);
+                }
+                !pair
+            })
+            .collect();
+        written.sort_unstable();
+        written.dedup();
+        let mut vars: Vec<u32> = written
+            .iter()
+            .filter_map(|key| self.promoted_slots.get(key).copied())
+            .collect();
+        if !vars.is_empty() {
+            cov_mark::hit!(carried_slot_written_by_a_followed_call_is_unknown);
+        }
+        if !clobbers.is_empty() {
+            cov_mark::hit!(followed_call_frame_clobber_applied_in_the_caller);
+        }
+        for (id, range) in clobbers {
+            // As in `clobber_frame`: a slot is up to 8 bytes.
+            let hit = |sid: u32, off: i32| {
+                sid == id && range.is_none_or(|(lo, hi)| off > lo.saturating_sub(8) && off < hi)
+            };
+            self.dynamic_slots
+                .borrow_mut()
+                .retain(|&(sid, _, _), _| sid != id);
+            vars.extend(
+                self.promoted_slots
+                    .iter()
+                    .filter(|&(&(sid, off), _)| hit(sid, off))
+                    .map(|(_, &var)| var),
+            );
+            for (_, defs) in self
+                .slot_defs
+                .borrow_mut()
+                .iter_mut()
+                .filter(|(key, _)| hit(key.0, key.1))
+            {
+                defs.push(StackVal::Unknown);
+            }
+        }
+        vars.sort_unstable();
+        vars.dedup();
+        for var in vars {
+            self.stmts.push(SorobanStmt::Assign {
+                target: format!("var_{var}"),
+                value: SorobanExpr::UnknownVal,
+            });
         }
     }
 
@@ -68202,5 +68216,48 @@ mod tests {
         cov_mark::check_count!(carried_slot_written_by_a_followed_call_is_unknown, 0);
         let source = crate::decompile(wasm).expect("decompiles");
         assert!(!source.contains("todo!("), "{source}");
+    }
+
+    /// PR #302 review: what a followed helper stores after a call in it the
+    /// lift does not follow is the slot's value. The caller's step after
+    /// the helper touches its own view alone; clearing the shared slot map
+    /// again there read the stored 5 as a hole.
+    #[test]
+    fn a_value_a_followed_helper_stores_after_its_unfollowed_call_is_kept() {
+        let wasm = wat::parse_str(
+            r#"(module
+                (import "x" "3" (func $seq (result i64)))
+                (import "l" "_" (func $put (param i64 i64 i64) (result i64)))
+                (memory 1)
+                (global $sp (mut i32) (i32.const 1048576))
+                (func $write (param i32)
+                    local.get 0 call $seq i64.store)
+                (func $h (param i32)
+                    local.get 0 call $write
+                    local.get 0 i64.const 21474836484 i64.store)
+                (func $caller (local $f i32)
+                    global.get $sp i32.const 16 i32.sub local.tee $f global.set $sp
+                    local.get $f i32.const 8 i32.add call $h
+                    i64.const 14
+                    local.get $f i64.load offset=8
+                    i64.const 1
+                    call $put drop
+                    local.get $f i32.const 16 i32.add global.set $sp))"#,
+        )
+        .expect("wat parses");
+        let m = WasmModule::parse(&wasm).expect("module parses");
+        let seq = super::super::structurize::structurize(&m.get_function(4).unwrap().body);
+        let reg = empty_registry();
+        let rt = None;
+        let mut ctx = LiftContext::new(&m, &reg, &[], &rt, vec![StackVal::I32(0)], 0);
+        // `$h` is followed, `$write` in it is one call too deep.
+        ctx.inline_depth = MAX_INLINE_CALL_DEPTH - 1;
+        cov_mark::check!(followed_call_frame_clobber_applied_in_the_caller);
+        ctx.lift_structured(&seq);
+        assert_eq!(
+            format!("{:?}", ctx.stmts),
+            "[Expr(StorageSet { storage_type: Persistent, key: I64Literal(14), \
+             value: U32Literal(5) })]"
+        );
     }
 }
