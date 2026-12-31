@@ -10958,3 +10958,154 @@ fn an_arm_that_carries_a_value_out_is_left_as_it_was() {
     assert!(body.contains("&9, &env"), "{src}");
     assert!(body.contains("(&5, todo!("), "{src}");
 }
+
+/// Issue #68: aqua-rewards writes a reward page from a helper five calls
+/// deep, in a loop of its caller. The helper stores the key's variant in
+/// its frame, copies the key with a routine that switches on the variant,
+/// and builds the storage key from the copy. At that depth the copy was a
+/// call the lift did not follow, which left the frame unknown, and the
+/// page was written and read under a hole.
+///
+/// Every page is now stored and read under its named key, and looked up
+/// in the cache under it; the variable that holds the key and then the
+/// page is read as the key while it holds it.
+#[test]
+fn aqua_rewards_writes_a_reward_page_under_its_key() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm");
+    cov_mark::check!(constant_switch_on_the_tag_its_caller_stored);
+    cov_mark::check!(word_copy_logs_the_low_slot_at_its_width);
+    cov_mark::check!(key_read_where_its_variable_held_it);
+    cov_mark::check!(unread_element_read_still_traps);
+    cov_mark::check!(key_of_a_map_made_with_its_entries_is_a_val);
+    let src = decompile(wasm).expect("decompile");
+    let tight: String = src.split_whitespace().collect();
+    // No page is written or read under a hole.
+    for lost in [
+        r#".persistent().set::<soroban_sdk::Val,_>(todo!("unknownvalue")"#,
+        r#".persistent().get::<soroban_sdk::Val,Val>(todo!("unknownvalue")"#,
+        r#".persistent().has(todo!("unknownvalue")"#,
+    ] {
+        assert!(!tight.contains(lost), "`{lost}` in:\n{src}");
+    }
+    let body: String = fn_body_squashed(&src, "adjust_total_accumulated_reward")
+        .split_whitespace()
+        .collect();
+    let key = r#"vec![&env,Symbol::new(&env,"RewardInvDataV2"),todo!("unknownvalue"),todo!("unknownvalue"),]"#;
+    for call in [
+        format!(".contains_key({key})"),
+        format!(".persistent().has(&{key})"),
+        format!(".persistent().set(&{key},"),
+    ] {
+        assert!(body.contains(&call), "no `{call}` in:\n{body}");
+    }
+    // The cached page is read, where it is there, though nothing reads it.
+    assert!(
+        body.contains(".get_unchecked(IntoVal::<_,Val>::into_val(&vec![&env,"),
+        "{body}"
+    );
+    // The variable is not asked for as its own key.
+    assert!(!tight.contains(".contains_key(var_"), "{src}");
+}
+
+/// Issue #68: aqua-rewards reads a page of its reward history under
+/// `RewardInvDataV2(pow, page)`: it tests the key with `has`, reads it with
+/// `get`, extends it, and writes the page back, all through one helper that
+/// keeps the key in a local an earlier `if` had merged. The two integers
+/// come out of loops the lift loses, so they are holes; the variant is
+/// proven whatever they are. Before, the whole key was a hole, or the
+/// merged variable (the page found in the cache) was passed as its own key.
+#[test]
+fn aqua_rewards_reads_a_reward_page_under_the_key_it_tests() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm");
+    cov_mark::check!(key_list_keying_a_collection_is_a_val);
+    cov_mark::check!(key_list_keying_a_collection_of_other_keys_is_a_hole);
+    cov_mark::check!(read_into_a_name_nothing_reads_is_a_statement);
+    let src = decompile(wasm).expect("decompile");
+    let tight = |name: &str| -> String {
+        fn_body_squashed(&src, name)
+            .split_whitespace()
+            .collect::<String>()
+    };
+    let body = tight("get_total_configured_reward");
+    let key = r#"&vec![&env,Symbol::new(&env,"RewardInvDataV2"),todo!("unknownvalue"),todo!("unknownvalue"),]"#;
+    for call in [
+        format!(".persistent().has({key})"),
+        format!(".persistent().get::<_,Val>({key}).unwrap()"),
+        format!(".persistent().extend_ttl({key},"),
+        format!(".persistent().set({key},"),
+    ] {
+        assert!(body.contains(&call), "no `{call}` in:\n{body}");
+    }
+    // The page is kept in a cache under the same key, one `Val` there.
+    assert!(
+        body.contains(
+            r#".set(IntoVal::<_,Val>::into_val(&vec![&env,IntoVal::<_,Val>::into_val(&(Symbol::new(&env,"RewardInvDataV2")),&env),"#
+        ),
+        "{body}"
+    );
+    // No read is keyed by the variable the local was merged into.
+    assert!(!src.contains(".get::<_, Val>(&var_"), "{src}");
+    // `get_rewards_info` builds its `Map<Symbol, i128>` result next to the
+    // cache, and the lift takes one map for the other: the key list keys
+    // no map of symbols.
+    let info = tight("get_rewards_info");
+    assert!(info.contains(r#"map.set(symbol_short!("tps"),"#), "{info}");
+    assert!(
+        !info.contains(".set(IntoVal::<_,Val>::into_val(&vec!["),
+        "{info}"
+    );
+}
+
+/// Issue #68: the Blend pool keys a reserve's emission data by an index the
+/// lift loses. The key is `EmisData` around the hole, not a hole.
+#[test]
+fn blend_pool_names_the_emission_key_around_its_index() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/blend-fixed-pool-CAJJZSGM.wasm");
+    cov_mark::check!(frame_descriptor_key_integer_part_unknown);
+    let src = decompile(wasm).expect("decompile");
+    let tight: String = src.split_whitespace().collect();
+    let key = r#"&PoolDataKey::EmisData(todo!("unknownvalue"))"#;
+    assert!(
+        tight.contains(&format!(".persistent().has({key})")),
+        "{src}"
+    );
+    assert!(
+        tight.contains(&format!(".persistent().extend_ttl({key},")),
+        "{src}"
+    );
+}
+
+/// Issue #68: a binding read by the `let` that takes its name again was
+/// dropped as unread, and the read left a hole. aqua-rewards'
+/// `get_total_configured_reward` reads the reward config's expiry and
+/// then clamps it: `let mut t = config.expired_at; if now < t { t = .. }`.
+#[test]
+fn aqua_rewards_reads_the_expiry_it_clamps() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm");
+    let src = soroban_ret::decompile(wasm).expect("decompile");
+    let body = fn_body_squashed(&src, "get_total_configured_reward");
+    assert!(
+        body.contains(
+            "let mut expired_at = pool_reward_config.expired_at; \
+             if env.ledger().timestamp() < expired_at {"
+        ),
+        "{body}"
+    );
+}
+
+/// fxdao-oracle's `price` counts a customer's request: the stored quota's
+/// `current`, read once more where it is stored, plus one (a hole before).
+#[test]
+fn fxdao_oracle_counts_the_request_it_serves() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/fxdao-oracle-CB5OTV4G.wasm");
+    let src = soroban_ret::decompile(wasm).expect("decompile");
+    let body = fn_body_squashed(&src, "price");
+    assert!(
+        body.contains(
+            "&CustomerQuota { current: env .storage() .temporary() \
+             .get::<_, CustomerQuota>(&CustomersKeys::Quota(caller.clone())) \
+             .unwrap() .current + 1,"
+        ),
+        "{body}"
+    );
+}

@@ -48,6 +48,235 @@ their own shape and are left alone.
 
 One mainnet function changes; no other build of the 2331 swept does.
 
+### Fixed — a reward page written and read under a hole, five calls deep (issue #68)
+
+aqua-rewards writes a page of its reward history from a helper five
+calls below the entry point, in a loop of its caller. The page's key was
+lost there, in 30 writes and 16 reads:
+
+```rust
+            env.storage().persistent().set::<soroban_sdk::Val, _>(todo!("unknown value"), &var_1048658);
+```
+
+Each is now under the key the contract builds, with holes for the two
+integers the lift does not recover:
+
+```rust
+            env.storage().persistent().set(
+                &vec![&env, Symbol::new(&env, "RewardInvDataV2"), todo!("unknown value"), todo!("unknown value")],
+                &var_1048658,
+            );
+```
+
+Storage calls with no key at all in aqua-rewards: 47 → 1. Its holes go
+from 2247 to 2340, since each key found is written around two.
+
+Three causes, in the lift:
+
+**A helper past the depth limit was a call the lift did not follow.**
+Calls are followed five deep. The helper stores the key's variant in its
+frame and copies the key with the enum's `Clone`; at that depth the copy
+was not followed, and a call that is not followed leaves every frame it
+is handed unknown. A helper that only copies (loads, stores, address
+arithmetic, a switch; no call, no loop) is now followed past the limit:
+its walk ends in it. A helper that computes is not: a 128-bit multiply
+calls nothing either, and following it made Blend's pools worse.
+
+**A switch in a loop was walked arm after arm.** The copy switches on
+the variant. In a loop, or in a helper inlined from one, a constant
+selector is not trusted: it may be the first pass's, and so may any
+address or branch the walk settled on one. It is now where the code
+itself proves it, on every pass:
+
+- the caller stores a literal through a local, then stores only other
+  fields through the same local, pushes the call's arguments (the
+  local, a constant, or a local plus a constant), and calls;
+- nothing else stands between that store and the call: no branch, no
+  call, no store through another address, no write to the local;
+- the callee opens with the switch, on the word it loads at that
+  address, before anything else runs.
+
+The proof is read from the functions' own instructions, not from the
+copy the walk lifts (which is specialized to the constants passed in),
+and a function is trusted only if every call of it in the caller is
+proven. What the walk knows of the frame is not asked.
+
+**A word copied whole was logged at eight bytes.** The copy moves the
+variant and the field packed next to it as one word. The log of stores
+the key evaluator reads then held the low slot at the word's width, and
+took the inner slot's store for one that overwrote it.
+
+And in the output, where the keys now arrive:
+
+- **A variable that holds a key and then the value read under it is read
+  as the key while it holds it.** The contract asks its page cache with
+  the key in a local and writes the page found into the same local. The
+  lift binds the key and, where an `if` gives the local another value,
+  binds the name again for the arms to assign; each pass counting the
+  first binding's readers stopped at the second, which was left reading
+  itself. Where the key is one that cannot change (symbols, holes,
+  literals, parameters), its reads are written as the key, and the
+  variable starts as a hole.
+- **An element read assigned to a name nothing reads is a statement that
+  still traps.** `v = map.get(key)` traps where the element is missing;
+  discarded, it is written `map.get_unchecked(key);`. Only of a new
+  collection or a parameter: the name may be all that types any other.
+  A name read as an `Option` elsewhere keeps its assignment.
+- **A map bound with its first entry** (`Map::new(&env).set(key, page)`)
+  has the key type its later entries have, and a map keyed only by keys
+  written as a `Val` holds `Val`s where nothing reads an element.
+
+### Fixed — the CLI's work runs on 8 MiB of stack on every platform
+
+The lifter recurses as deep as a contract's blocks nest and its calls are
+followed. The main thread has 8 MiB of stack on Linux and macOS and 1 MiB
+on Windows, where a debug build of `soroban-ret --info` overflowed on the
+`test_udt` fixture. The same build needs more than 900 KiB on Linux
+before this change too. The work now runs on a thread with 8 MiB.
+
+### Fixed — a storage key whose variant is known and whose integers are not read as nothing, or as the value stored under it (issue #68)
+
+aqua-rewards keeps its reward history in pages under
+`RewardInvDataV2(pow, page)`. A page is looked up in a cache, then
+tested, read, extended and written back under that key. The two integers
+come out of loops the lift loses. The key was lost with them, and one of
+its reads was keyed by the page found in the cache:
+
+```rust
+        if env.storage().persistent().has::<soroban_sdk::Val>(todo!("unknown value")) {
+            env.storage().persistent().get::<_, Val>(&var_1048694).unwrap();
+            env.storage().persistent().extend_ttl::<soroban_sdk::Val>(todo!("unknown value"), ..);
+```
+
+It is now the key the contract builds, with holes for the two integers:
+
+```rust
+        if env.storage().persistent().has(&vec![
+            &env,
+            Symbol::new(&env, "RewardInvDataV2"),
+            todo!("unknown value"),
+            todo!("unknown value"),
+        ]) {
+            env.storage().persistent().get::<_, Val>(&vec![&env, Symbol::new(&env, "RewardInvDataV2"), ..]).unwrap();
+            env.storage().persistent().extend_ttl(&vec![&env, Symbol::new(&env, "RewardInvDataV2"), ..], ..);
+```
+
+Two causes.
+
+**The key evaluator gave up on a key with an unknown integer.** It runs
+the contract's key constructor on what the caller wrote to the key's
+frame. The variant is the frame's first word, a constant; an integer
+field it could not trace made the whole key unknown. The variant does
+not depend on the integer: the key is now built around a hole.
+
+**A local an `if` had merged kept its merged value.** The helper holds
+the page from the cache and, later, the key in one local. Once an
+`if`/`else` joins a local, later writes to it are taken only from a host
+call that has just run; any other write was skipped, so the local went
+on reading as the merged variable. Two more writes are now taken:
+
+- a named storage key, which is no call: the evaluator built it from the
+  variant's name and the caller's values, and reading the local again
+  writes the same key. Only a key every part of which is a constant, a
+  hole or a parameter: one that names a variable or reads something may
+  be another key by the time the local is read, and leaves the local
+  unknown;
+- the lost result of a call that has just run, which leaves the local
+  unknown. This is what turns the read keyed by the cached page into a
+  read under a hole where the key is not recovered.
+
+Not for a local a `br_table` merged (the code after it is walked arm
+after arm, and the value written last is the last arm's), nor for one a
+loop carries.
+
+Three follow-ups keep the output compiling and say no more than is
+known:
+
+- A read assigned to a name nothing reads afterwards is the read alone.
+  With the key named, the page read inside the `if` is assigned to the
+  merged variable and never used; the assignment gave it a type the read
+  does not have. The pass that drops dead assignments now follows a name
+  through loops (the rest of the pass, the next pass up to its first
+  assignment, the code after the loop, `break` and `continue`), and an
+  assignment ends the life of the value above it. Only for a storage
+  read, or an element read under a hole key.
+- A key list that keys a collection (the cache is a `Map` of pages by
+  key) is one `Val` there: `IntoVal::<_, Val>::into_val(&vec![..], &env)`.
+  Where the same collection is also asked for another kind of key (in
+  `get_rewards_info` the lift takes the cache and the function's
+  `Map<Symbol, i128>` result for one variable), which key it was asked
+  for is not known: a hole. A list of symbols alone is a key only next
+  to a key with a payload, and a collection whose type is declared (a
+  parameter, or the one the function returns) is left as it is.
+- A map only asked whether a key is there, whose element reads are
+  statements, is a `Map<Val, Val>`. Not one read where the function
+  ends, which may be the value it returns.
+
+Measured on the 24 mainnet contracts, three change:
+
+- aqua-rewards: storage calls with no key at all 160 → 47, reads keyed
+  by a variable that holds something else 83 → 0. `RewardInvDataV2` is
+  named at 252 places and `RewardInvData` at 46 (0 and 0 before). The 47
+  left are 30 writes, 16 page reads and one instance read, in loops
+  where the constructor's variant switch is walked arm after arm.
+  `todo!("unknown value")` rises 1921 → 2247: a key that was one hole is
+  a name around two.
+- blend-fixed-pool and blend-yieldblox-pool: `PoolDataKey::EmisData(..)`
+  named at 18 places each around the reserve index, and the value read
+  under it is named `emis_data`.
+
+All three compile as before. No other build in the 2,331-build sweep
+changes.
+
+### Fixed — a value read by the `let` that takes its name again was a hole (issue #68)
+
+aqua-rewards' reward getters read the reward config's expiry and clamp
+it to the current time. The read was lost, and the test with it:
+
+```rust
+        let mut var_1048699 = todo!("unknown value");
+        if todo!("unknown value") {
+            var_1048699 = todo!("unknown value");
+```
+
+now reads
+
+```rust
+        let mut expired_at = pool_reward_config.expired_at;
+        if env.ledger().timestamp() < expired_at {
+            expired_at = todo!("unknown value");
+```
+
+The walk binds a wasm local each time it is set, so a local set from its
+own value gives `let v = a; let v = f(v);`. The optimizer counted a
+binding's uses up to the next `let` of its name, and the read in that
+`let`'s own value was not among them: the first binding was dropped as
+unread, and the read was written as a hole (issue #80: left in place it
+named whatever else took the local's name).
+
+The read is counted now. Where it is the binding's only use, the `let`
+always makes it (it is not in one arm of a select), and the value is the
+same there as where it was bound (nothing it reads is assigned or stored
+in between, and it makes no call), the value goes into the read. It is
+still a hole everywhere else: where the first value is a hole or a call
+on one, where the value cannot move, and where a nested scope binds or
+assigns the name between the two. The first binding is never kept for
+the second to read: the passes that follow do not allow for two live
+bindings of one name.
+
+fxdao-oracle's `price` counts the request it serves: it stores the
+caller's quota with `current: <the stored quota's current> + 1`, a hole
+before.
+
+Two things this showed at a function's end, both now followed by
+`todo!("decompiled return value")` in a function that returns a value:
+a binding (phoenix's `simulate_swap` ends in the `symbol` call it
+binds), and a collection's mutator on a variable, which gives `()` in
+the SDK (`v.push_back(x)`).
+
+Four mainnet contracts change (aqua-rewards, fxdao-oracle, phoenix-amm,
+lightecho), none for the worse; no other build of the 2331 swept does.
+
 ### Fixed — a loop that leaves for the code at the function's end read as running on into a failure (issue #68)
 
 aqua-rewards' `apply_upgrade` upgrades the token and every reward gauge,
