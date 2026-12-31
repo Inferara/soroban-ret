@@ -58,7 +58,10 @@ stored after a helper had overwritten it. After any followed call such a
 variable is now assigned a hole, and the caller drops its loop-indexed
 entries of a frame a call inside the helper left unknown. Only the
 caller's own view is touched: what the helper stored after such a call
-is still the slot's value. One pair is
+is still the slot's value. That unknown is also logged as a write of the
+caller's, so the join after an `if` sees it: with the helper called in
+one arm and a store to the same slot in the other, the slot read as the
+other arm's value on both paths. One pair is
 left alone: the capacity and pointer of a proven `RawVec` populate loop,
 which its grow helper writes and the proof answers for. The stale value
 was already there for helpers within the depth limit; following helpers
