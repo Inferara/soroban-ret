@@ -6951,7 +6951,7 @@ impl<'a> LiftContext<'a> {
     ///
     /// A store of this context's own lifts the slot's join taint: the path
     /// made the value itself. A call's write does the same where `callee`
-    /// makes it on every call ([`runs_straight_through`]); a helper that
+    /// makes it on every call ([`stores_on_every_path_what_it_made`]); a helper that
     /// stores under a test of its own leaves the taint, and the read a
     /// hole (PR #304 review).
     fn log_the_writes_of_a_followed_call(&mut self, mark: (usize, usize, u32), callee: u32) {
@@ -6978,7 +6978,7 @@ impl<'a> LiftContext<'a> {
             return;
         }
         cov_mark::hit!(followed_call_write_logged_at_the_callers_depth);
-        let every_call = runs_straight_through(self.wasm_module, callee, 0);
+        let every_call = stores_on_every_path_what_it_made(self.wasm_module, callee, 0);
         for (key, prev, width) in per_key {
             let new = self
                 .frame_slots
@@ -24214,11 +24214,21 @@ fn only_forwards(module: &WasmModule, func: u32) -> bool {
         })
 }
 
-/// Whether `func` runs the same instructions on every call that returns:
-/// no block, loop, `if` or branch in it, nor in a function it calls, to
-/// four calls deep. Every store such a helper makes, it makes on every
-/// path.
-fn runs_straight_through(module: &WasmModule, func: u32, depth: u32) -> bool {
+/// Whether every store `func` makes is one it makes on every call that
+/// returns, of a value that is no one path's:
+///
+/// - no block, loop, `if` or branch in it, so it runs the same
+///   instructions each time;
+/// - no load from memory. A helper's context has its own taint map, so
+///   a value it loads from its caller's slot reads as certain there even
+///   where the caller holds it for one path only; stored back, it would
+///   lift the caller's taint (PR #304 review: `*p = *p`, and
+///   `*p = select(seq, *p, n)`, a test without a branch);
+/// - no `select`, which can also pick the address stored to;
+/// - no operator the lift does not model, a bulk memory copy among them;
+/// - the same for each function of the module it calls, to four calls
+///   deep.
+fn stores_on_every_path_what_it_made(module: &WasmModule, func: u32, depth: u32) -> bool {
     use crate::wasm::ir::WasmInstr as W;
     depth < 4
         && func >= module.num_imported_functions
@@ -24231,11 +24241,25 @@ fn runs_straight_through(module: &WasmModule, func: u32, depth: u32) -> bool {
                 | W::Br(_)
                 | W::BrIf(_)
                 | W::BrTable { .. }
-                | W::Return => false,
+                | W::Return
+                | W::I32Load(_)
+                | W::I64Load(_)
+                | W::I32Load8S(_)
+                | W::I32Load8U(_)
+                | W::I32Load16S(_)
+                | W::I32Load16U(_)
+                | W::I64Load8S(_)
+                | W::I64Load8U(_)
+                | W::I64Load16S(_)
+                | W::I64Load16U(_)
+                | W::I64Load32S(_)
+                | W::I64Load32U(_)
+                | W::Select
+                | W::Unknown(_) => false,
                 W::End => at + 1 == f.body.len(),
                 W::Call(c) => {
                     *c < module.num_imported_functions
-                        || runs_straight_through(module, *c, depth + 1)
+                        || stores_on_every_path_what_it_made(module, *c, depth + 1)
                 }
                 _ => true,
             })
@@ -68521,7 +68545,9 @@ mod tests {
 
     /// What `$caller` stores with `$put`, lifted with `$write` followed:
     /// `$write` stores the ledger sequence through the pointer it is given,
-    /// and `$maybe` does where its second argument is not 0.
+    /// and `$maybe` does where its second argument is not 0. `$same` stores
+    /// back what the slot holds, and `$sel` is `$maybe` with a `select` for
+    /// its test.
     /// `body` is the code between the frame's setup and the read of the
     /// slot at offset 8.
     fn stored_after(body: &str) -> String {
@@ -68543,7 +68569,13 @@ mod tests {
                     local.get $f i32.const 16 i32.add global.set $sp)
                 (func $maybe (param i32 i32)
                     local.get 1
-                    if local.get 0 call $seq i64.store end))"#
+                    if local.get 0 call $seq i64.store end)
+                (func $same (param i32)
+                    local.get 0 local.get 0 i64.load i64.store)
+                (func $sel (param i32 i32)
+                    local.get 0
+                    call $seq local.get 0 i64.load local.get 1 select
+                    i64.store))"#
         );
         let wasm = wat::parse_str(wat).expect("wat parses");
         let m = WasmModule::parse(&wasm).expect("module parses");
@@ -68699,8 +68731,25 @@ mod tests {
         );
     }
 
+    /// PR #304 review: a helper with no branch that stores back what it
+    /// loaded from the slot stores one path's value where the slot held
+    /// one. It leaves the taint, and the read a hole: the slot holds 7
+    /// where `c` does not hold (nor `n`, for the `select`).
     #[test]
-    fn only_a_helper_with_no_branch_runs_straight_through() {
+    fn a_followed_helper_that_stores_back_what_it_loaded_leaves_an_earlier_taint() {
+        cov_mark::check_count!(followed_call_write_on_every_path_lifts_the_taint, 0);
+        let p = "local.get $f i32.const 8 i32.add";
+        for body in [
+            format!("{STORE_7} local.get $c if {STORE_5} end {p} call $same"),
+            format!("{STORE_7} local.get $c if {CALL_WRITE} end {p} call $same"),
+            format!("{STORE_7} local.get $c if {CALL_WRITE} end {p} local.get $n call $sel"),
+        ] {
+            assert_eq!(stored_after(&body), "UnknownVal", "{body}");
+        }
+    }
+
+    #[test]
+    fn only_a_helper_with_no_branch_and_no_load_stores_on_every_path_what_it_made() {
         let wasm = wat::parse_str(
             r#"(module
                 (import "x" "3" (func $seq (result i64)))
@@ -68712,12 +68761,24 @@ mod tests {
                 (func $fwd_maybe (param i32) local.get 0 i32.const 1 call $maybe)
                 (func $early (param i32)
                     local.get 0 i32.eqz br_if 0
-                    local.get 0 call $seq i64.store))"#,
+                    local.get 0 call $seq i64.store)
+                (func $same (param i32)
+                    local.get 0 local.get 0 i64.load i64.store)
+                (func $fwd_same (param i32) local.get 0 call $same)
+                (func $pick (param i32 i32 i32)
+                    local.get 0 local.get 1 local.get 2 select
+                    call $seq i64.store))"#,
         )
         .expect("wat parses");
         let m = WasmModule::parse(&wasm).expect("module parses");
-        let straight: Vec<bool> = (0..6).map(|f| runs_straight_through(&m, f, 0)).collect();
-        // The import, `$write`, `$fwd`, `$maybe`, `$fwd_maybe`, `$early`.
-        assert_eq!(straight, [false, true, true, false, false, false]);
+        let sure: Vec<bool> = (0..9)
+            .map(|f| stores_on_every_path_what_it_made(&m, f, 0))
+            .collect();
+        // The import, `$write`, `$fwd`, `$maybe`, `$fwd_maybe`, `$early`,
+        // `$same`, `$fwd_same`, `$pick`.
+        assert_eq!(
+            sure,
+            [false, true, true, false, false, false, false, false, false]
+        );
     }
 }
