@@ -28,7 +28,7 @@ integers the lift does not recover:
 ```
 
 Storage calls with no key at all in aqua-rewards: 47 → 1. Its holes go
-from 2253 to 2346, since each key found is written around two.
+from 2247 to 2340, since each key found is written around two.
 
 Three causes, in the lift:
 
