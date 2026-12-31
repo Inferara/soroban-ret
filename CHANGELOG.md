@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a slot a helper wrote in one arm of an `if` read as the other arm's value (issue #303)
+
+A helper that is given the address of a slot in its caller's stack frame
+stores to that slot. With the helper called in one arm of an `if` and a
+store to the same slot in the other, the code after the `if` read the
+other arm's value on both paths, with no hole to mark it:
+
+```rust
+// the contract stores the ledger sequence where `c` holds, 5 where not
+env.storage().persistent().set(&14, &5);
+```
+
+The join after an `if` reads what each arm wrote from a log, and counts
+only the stores made at its own call depth, so that a helper's stores to
+its own frame are not taken for the arm's. A store through a pointer
+into the caller's frame was left out with them. After a followed call,
+each slot of a frame the caller already had that the call wrote is now
+logged for the caller as well. The join then sees it:
+
+- with a store in the other arm, the slot is `if c { .. } else { .. }`
+  of the two values;
+- where the slot held a value before the `if` and only the helper's arm
+  wrote it, the read after the `if` is a hole, as for a store of the
+  arm's own. It read as the helper's value on both paths;
+- where the slot held nothing before the `if`, the read is kept. The
+  other path has no value of its own there: a getter fills a struct
+  where the entry exists, and the read is past the other path's trap.
+  Without this, two right reads in fxdao-liquidity-locking-pool would
+  have become holes.
+
+The same holds for a loop: a slot a helper writes in the body holds one
+pass's value after it.
+
+Over the 24 mainnet contracts one changes. In soroswap's `swap` loops
+the pair address passed to two calls was
+`env.deployer().with_address(factory, sha256(<two holes>)).deployed_address()`,
+a value one arm's helper left over an earlier one, and is now a hole. Its
+count of holes goes 206 → 204, since the address held two itself. No
+wrong value of this kind was seen in a mainnet contract; the case was
+found on a hand-written module in review.
+
+Not changed: a slot only the `else` arm writes still reads as that arm's
+value after the `if`, for a helper's store as for the arm's own.
+
 ### Fixed — a read six calls deep lost its key, and the `extend_ttl` before it was missing (issue #68)
 
 Each Blend pool reads a reserve as `extend_ttl(&key, ..); get(&key)`. In
