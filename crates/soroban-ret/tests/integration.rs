@@ -10861,3 +10861,38 @@ fn a_loop_with_another_way_out_is_not_given_the_functions_end() {
     let src = decompile(&wasm).expect("decompile");
     assert!(!fn_body_squashed(&src, "f").contains("return 7"), "{src}");
 }
+
+/// Issue #68: a binding read by the `let` that takes its name again was
+/// dropped as unread, and the read left a hole. aqua-rewards'
+/// `get_total_configured_reward` reads the reward config's expiry and
+/// then clamps it: `let mut t = config.expired_at; if now < t { t = .. }`.
+#[test]
+fn aqua_rewards_reads_the_expiry_it_clamps() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm");
+    let src = soroban_ret::decompile(wasm).expect("decompile");
+    let body = fn_body_squashed(&src, "get_total_configured_reward");
+    assert!(
+        body.contains(
+            "let mut expired_at = pool_reward_config.expired_at; \
+             if env.ledger().timestamp() < expired_at {"
+        ),
+        "{body}"
+    );
+}
+
+/// fxdao-oracle's `price` counts a customer's request: the stored quota's
+/// `current`, read once more where it is stored, plus one (a hole before).
+#[test]
+fn fxdao_oracle_counts_the_request_it_serves() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/fxdao-oracle-CB5OTV4G.wasm");
+    let src = soroban_ret::decompile(wasm).expect("decompile");
+    let body = fn_body_squashed(&src, "price");
+    assert!(
+        body.contains(
+            "&CustomerQuota { current: env .storage() .temporary() \
+             .get::<_, CustomerQuota>(&CustomersKeys::Quota(caller.clone())) \
+             .unwrap() .current + 1,"
+        ),
+        "{body}"
+    );
+}
