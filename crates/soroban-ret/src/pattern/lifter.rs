@@ -6555,6 +6555,21 @@ impl<'a> LiftContext<'a> {
                             let bad_bool = matches!(tag, 0 | 1) && *v != tag as i64;
                             if bad_bool || !matches!(tag, 0 | 1 | 4..=14) {
                                 SorobanExpr::UnknownVal
+                            } else if tag == 10 {
+                                // A small `u128`: 56 bits above the tag.
+                                cov_mark::hit!(key_part_small_128_bit_constant);
+                                SorobanExpr::U128Literal(u128::from((*v as u64) >> 8))
+                            } else if tag == 11 {
+                                // A small `i128`: the same bits, signed.
+                                cov_mark::hit!(key_part_small_128_bit_constant);
+                                SorobanExpr::I128Literal(i128::from(*v >> 8))
+                            } else if matches!(tag, 8 | 9 | 12 | 13) {
+                                // A small `Timepoint`, `Duration`, `U256`
+                                // or `I256`: the output has no literal for
+                                // one, and the word itself is not its value
+                                // (`7 << 8 | tag`).
+                                cov_mark::hit!(key_part_constant_with_no_literal_is_unknown);
+                                SorobanExpr::UnknownVal
                             } else {
                                 let ex = stack_val_to_expr(
                                     &StackVal::I64(*v),
@@ -6636,6 +6651,16 @@ impl<'a> LiftContext<'a> {
                                     SorobanExpr::UnknownVal
                                 }
                                 Some((type_name, spec)) => {
+                                    // In a loop the walk holds one pass's
+                                    // value for the record's slot. A field
+                                    // that is the list's element at a
+                                    // constant index, `all.get_unchecked(0)`,
+                                    // would name the first pass's key for
+                                    // every pass (PR #301 review). An
+                                    // element the lift bound for the loop
+                                    // (`pool_addresses_elem`) is each
+                                    // pass's own.
+                                    let in_loop = self.loop_depth > 0 || self.in_caller_loop;
                                     let fields = fields
                                         .iter()
                                         .map(|(name, v)| {
@@ -6650,6 +6675,16 @@ impl<'a> LiftContext<'a> {
                                                     cov_mark::hit!(key_struct_field_unknown);
                                                     SorobanExpr::UnknownVal
                                                 });
+                                            let value = if in_loop
+                                                && reads_an_element_at_a_constant_index(&value)
+                                            {
+                                                cov_mark::hit!(
+                                                    key_struct_field_of_one_pass_is_unknown
+                                                );
+                                                SorobanExpr::UnknownVal
+                                            } else {
+                                                value
+                                            };
                                             (name.clone(), value)
                                         })
                                         .collect();
@@ -15935,7 +15970,6 @@ impl<'a> LiftContext<'a> {
         }
         self.check_call_stores();
         self.settle_value_block_join(&mut pending_join);
-        keep_missing_key_holes_before_their_read(&mut self.stmts);
     }
 
     /// The value on entry of each local `body` writes, other than the
@@ -23633,6 +23667,26 @@ fn struct_with_fields<'r>(
     });
     let one = found.next()?;
     found.next().is_none().then_some(one)
+}
+
+/// Whether `e` reads a list's element at a constant index, `all.get(0)`.
+/// In a loop over the list that is the element of the pass the walk made,
+/// the first, where a later pass reads its own.
+fn reads_an_element_at_a_constant_index(e: &SorobanExpr) -> bool {
+    let here = matches!(e, SorobanExpr::MethodCall { method, args, .. }
+    if matches!(method.as_str(), "get" | "get_unchecked" | "try_get" | "try_get_unchecked")
+        && matches!(
+            args.as_slice(),
+            [SorobanExpr::U32Literal(_)
+                | SorobanExpr::I32Literal(_)
+                | SorobanExpr::U64Literal(_)
+                | SorobanExpr::I64Literal(_)]
+        ));
+    let mut below = false;
+    crate::ir::correctness::for_each_subexpr(e, &mut |c| {
+        below |= reads_an_element_at_a_constant_index(c)
+    });
+    here || below
 }
 
 /// Whether a value the key evaluator found can be a field declared `ty`: an
@@ -43346,29 +43400,6 @@ fn reaches_collection_update(stmts: &[SorobanStmt], l: u32) -> bool {
 }
 
 /// Is any part of `e` a value the lift lost (`todo!()`)?
-/// A hole for the arm of a missing key ([`missing_key_arm_that_leaves`])
-/// stays only where the walk went on to read that key at once with a read
-/// that traps without it, `get(k).unwrap()`: that trap is what the dropped
-/// arm made wrong. Where the code after reads the key as an `Option`, or
-/// not at all, the output claims nothing for a missing key that the hole
-/// would take back (aqua-rewards reads `RewardBoostToken` as an `Option`
-/// and tests it).
-fn keep_missing_key_holes_before_their_read(stmts: &mut Vec<SorobanStmt>) {
-    use crate::ir::optimizer::{missing_key_hole_of, stmt_unwraps_matching_get_at_once};
-    for j in (0..stmts.len()).rev() {
-        let Some((st, key)) = missing_key_hole_of(&stmts[j]) else {
-            continue;
-        };
-        let read_next = stmts
-            .get(j + 1)
-            .is_some_and(|next| stmt_unwraps_matching_get_at_once(next, st, key));
-        if !read_next {
-            cov_mark::hit!(missing_key_hole_with_no_read_after_dropped);
-            stmts.remove(j);
-        }
-    }
-}
-
 /// An `if` on whether a key is stored, nothing of whose arms the lift
 /// kept, where the arm for a missing key ends in a branch past the code
 /// that follows: `if !has(k) { v = 0; br out } v = get(k) ..`. The walk
@@ -43377,6 +43408,9 @@ fn keep_missing_key_holes_before_their_read(stmts: &mut Vec<SorobanStmt>) {
 /// contract went on with a default (comet's token reads an allowance so; an
 /// owner who never approved anyone has allowance 0). What the arm leads to
 /// is not in the output, so it is a hole: `if !has(k) { return todo!() }`.
+/// The hole stays only where a read of the key that traps without it comes
+/// right after, which is judged once the whole function is lifted
+/// (`drop_missing_key_holes_with_no_read`).
 ///
 /// `condition` is the host's `has(k)`, as it is or tested against a
 /// constant, under any number of `!`; the key holds no hole.
@@ -67650,68 +67684,147 @@ mod tests {
         assert_eq!(hole(&holed, &leaves, &[]), None);
     }
 
-    /// The hole stays only right before a read of its key that traps
-    /// without it.
+    /// A small constant in a key is its value where the output has a
+    /// literal for it, and a hole where it has none: the word itself, `7 <<
+    /// 8 | tag`, is neither (PR #301 review: `AmtKey { amt: 1803, .. }` for
+    /// an `i128` field holding 7).
     #[test]
-    fn a_missing_key_hole_stays_only_before_its_read() {
-        let key = || Box::new(SorobanExpr::Param("k".into()));
-        let st = StorageType::Temporary;
-        let hole = || crate::ir::optimizer::missing_key_hole(st, key());
-        let get = |st, key, unwrap| {
-            SorobanStmt::Expr(SorobanExpr::StorageGet {
-                storage_type: st,
-                key,
-                unwrap,
-                on_missing: None,
+    fn a_small_constant_key_part_is_its_value_or_a_hole() {
+        let m = frame_descriptor_module();
+        let reg = empty_registry();
+        let rt = None;
+        let ctx = LiftContext::new(&m, &reg, &[], &rt, vec![], 0);
+        let head = DkVal::I64(encode_symbol_small("Key").unwrap());
+        let part = |raw: i64| match ctx
+            .dk_result_to_key_expr(&DkVal::VecVal(vec![head.clone(), DkVal::I64(raw)]), &[])
+        {
+            Some(SorobanExpr::VecConstruct(p)) => p[1].clone(),
+            other => panic!("{other:?}"),
+        };
+        {
+            cov_mark::check_count!(key_part_small_128_bit_constant, 4);
+            assert!(matches!(part((7 << 8) | 10), SorobanExpr::U128Literal(7)));
+            assert!(matches!(part((7 << 8) | 11), SorobanExpr::I128Literal(7)));
+            assert!(matches!(part((-7 << 8) | 11), SorobanExpr::I128Literal(-7)));
+            // All 56 bits of a small `u128`.
+            assert!(matches!(
+                part(-256 | 10),
+                SorobanExpr::U128Literal(0x00ff_ffff_ffff_ffff)
+            ));
+        }
+        for tag in [8, 9, 12, 13] {
+            cov_mark::check!(key_part_constant_with_no_literal_is_unknown);
+            let got = part((7 << 8) | tag);
+            assert!(matches!(got, SorobanExpr::UnknownVal), "{tag}: {got:?}");
+        }
+        // The forms read before are read as before.
+        assert!(matches!(part((7 << 32) | 4), SorobanExpr::U32Literal(7)));
+        assert!(matches!(part((7 << 32) | 5), SorobanExpr::I32Literal(7)));
+        assert!(matches!(part((7 << 8) | 6), SorobanExpr::U64Literal(7)));
+        assert!(matches!(part((7 << 8) | 7), SorobanExpr::I64Literal(7)));
+    }
+
+    /// In a loop, a struct key's field that reads a list's element at a
+    /// constant index is a hole: the walk made the first pass, and a later
+    /// pass reads its own element (PR #301 review). An element the lift
+    /// bound for the loop, a parameter, and any field outside a loop stay.
+    #[test]
+    fn a_struct_key_field_of_the_first_pass_is_a_hole_in_a_loop() {
+        use stellar_xdr::{ScSpecUdtStructFieldV0, ScSpecUdtStructV0, StringM, VecM};
+        let m = frame_descriptor_module();
+        let mut reg = empty_registry();
+        let fields: Vec<ScSpecUdtStructFieldV0> = ["from", "spender"]
+            .into_iter()
+            .map(|f| ScSpecUdtStructFieldV0 {
+                doc: StringM::default(),
+                name: f.try_into().unwrap(),
+                type_: ScSpecTypeDef::Address,
+            })
+            .collect();
+        reg.structs.insert(
+            "AllowKey".into(),
+            ScSpecUdtStructV0 {
+                doc: StringM::default(),
+                lib: StringM::default(),
+                name: "AllowKey".try_into().unwrap(),
+                fields: VecM::try_from(fields).unwrap(),
+            },
+        );
+        let rt = None;
+        let mut ctx = LiftContext::new(&m, &reg, &[], &rt, vec![], 0);
+        let val = |e: SorobanExpr| StackVal::HostCallResult(Shared::new(e));
+        let element = |index: SorobanExpr| {
+            val(SorobanExpr::MethodCall {
+                object: Box::new(SorobanExpr::Param("all".into())),
+                method: "get".into(),
+                args: vec![index],
             })
         };
-        let mut kept = vec![
-            hole(),
-            SorobanStmt::Let {
-                name: "v".into(),
-                mutable: false,
-                value: SorobanExpr::CastAs {
-                    value: Box::new(SorobanExpr::StorageGet {
-                        storage_type: st,
-                        key: key(),
-                        unwrap: true,
-                        on_missing: None,
-                    }),
-                    target_type: "Val".into(),
+        let key = DkVal::VecVal(vec![
+            DkVal::I64(encode_symbol_small("Allow").unwrap()),
+            DkVal::MapVal(vec![
+                ("from".to_string(), DkVal::Arg(0)),
+                ("spender".to_string(), DkVal::Arg(1)),
+            ]),
+        ]);
+        let fields = |ctx: &LiftContext, from: StackVal| {
+            let args = [from, val(SorobanExpr::Param("other".into()))];
+            match ctx.dk_result_to_key_expr(&key, &args) {
+                Some(SorobanExpr::VecConstruct(p)) => match &p[1] {
+                    SorobanExpr::StructConstruct { fields, .. } => {
+                        (fields[0].1.clone(), fields[1].1.clone())
+                    }
+                    other => panic!("{other:?}"),
                 },
-            },
-        ];
-        let want = format!("{kept:?}");
+                other => panic!("{other:?}"),
+            }
+        };
+        let hole = |e: &SorobanExpr| matches!(e, SorobanExpr::UnknownVal);
+        let first = || element(SorobanExpr::U32Literal(0));
+        // Outside a loop the element at 0 is the element at 0.
         {
-            cov_mark::check_count!(missing_key_hole_with_no_read_after_dropped, 0);
-            keep_missing_key_holes_before_their_read(&mut kept);
+            cov_mark::check_count!(key_struct_field_of_one_pass_is_unknown, 0);
+            let (from, spender) = fields(&ctx, first());
+            assert!(!hole(&from) && !hole(&spender), "{from:?} {spender:?}");
         }
-        assert_eq!(format!("{kept:?}"), want);
-        let other_key = || Box::new(SorobanExpr::Param("other".into()));
-        for after in [
-            // Read as an `Option`.
-            vec![get(st, key(), false)],
-            // Another key, another kind of storage.
-            vec![get(st, other_key(), true)],
-            vec![get(StorageType::Persistent, key(), true)],
-            // Not at once.
-            vec![
-                SorobanStmt::Expr(SorobanExpr::LedgerSequence),
-                get(st, key(), true),
-            ],
-            // Under a test of its own.
-            vec![SorobanStmt::If {
-                condition: SorobanExpr::Param("flag".into()),
-                then_body: vec![get(st, key(), true)],
-                else_body: vec![],
-            }],
-            vec![],
-        ] {
-            let mut stmts = vec![hole()];
-            stmts.extend(after.clone());
-            cov_mark::check!(missing_key_hole_with_no_read_after_dropped);
-            keep_missing_key_holes_before_their_read(&mut stmts);
-            assert_eq!(format!("{stmts:?}"), format!("{after:?}"));
+        for in_caller_loop in [false, true] {
+            ctx.loop_depth = u32::from(!in_caller_loop);
+            ctx.in_caller_loop = in_caller_loop;
+            {
+                cov_mark::check!(key_struct_field_of_one_pass_is_unknown);
+                let (from, spender) = fields(&ctx, first());
+                assert!(hole(&from) && !hole(&spender), "{from:?} {spender:?}");
+            }
+            cov_mark::check_count!(key_struct_field_of_one_pass_is_unknown, 0);
+            // The loop's own element, bound by the lift.
+            let (from, _) = fields(&ctx, val(SorobanExpr::NamedLocal("all_elem".into())));
+            assert!(matches!(&from, SorobanExpr::NamedLocal(n) if n == "all_elem"));
+            // An index that is not a constant.
+            let (from, _) = fields(&ctx, element(SorobanExpr::NamedLocal("i".into())));
+            assert!(!hole(&from), "{from:?}");
         }
+    }
+
+    /// A hole for a missing key is not judged while the function is still
+    /// being lifted: a nested block that ends before the read is lifted
+    /// leaves it in place (PR #301 review).
+    #[test]
+    fn a_missing_key_hole_outlives_a_nested_block() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::{BlockType, WasmInstr as WI};
+        let m = frame_descriptor_module();
+        let reg = empty_registry();
+        let rt = None;
+        let mut ctx = LiftContext::new(&m, &reg, &[], &rt, vec![], 0);
+        let hole = crate::ir::optimizer::missing_key_hole(
+            StorageType::Temporary,
+            Box::new(SorobanExpr::Param("k".into())),
+        );
+        ctx.stmts.push(hole.clone());
+        ctx.lift_structured(&[SB::Block {
+            block_type: BlockType::Empty,
+            body: vec![SB::Instruction(WI::Nop)],
+        }]);
+        assert_eq!(format!("{:?}", ctx.stmts), format!("{:?}", vec![hole]));
     }
 }

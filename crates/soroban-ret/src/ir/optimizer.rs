@@ -675,6 +675,75 @@ pub(crate) fn missing_key_hole_of(stmt: &SorobanStmt) -> Option<(&StorageType, &
     .then_some((storage_type, key.as_ref()))
 }
 
+/// A hole for the arm of a missing key ([`missing_key_hole`]) stays only
+/// where the lift went on to read that key at once with a read that traps
+/// without it, `get(k).unwrap()`: that trap is what the dropped arm made
+/// wrong. Where the code after reads the key as an `Option`, or not at all,
+/// the output claims nothing for a missing key that the hole would take
+/// back (aqua-rewards reads `RewardBoostToken` as an `Option` and tests
+/// it).
+///
+/// Run once on a function's body as the lift left it, in every nested
+/// sequence. Judged while lifting, a hole was taken for one with no read
+/// after it whenever a nested block ended before the read was lifted
+/// (PR #301 review).
+pub(crate) fn drop_missing_key_holes_with_no_read(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    let mut out: Vec<SorobanStmt> = Vec::with_capacity(stmts.len());
+    let mut iter = stmts.into_iter().peekable();
+    while let Some(stmt) = iter.next() {
+        if let Some((st, key)) = missing_key_hole_of(&stmt) {
+            let read_next = iter
+                .peek()
+                .is_some_and(|next| stmt_unwraps_matching_get_at_once(next, st, key));
+            if !read_next {
+                cov_mark::hit!(missing_key_hole_with_no_read_after_dropped);
+                continue;
+            }
+            out.push(stmt);
+            continue;
+        }
+        let r = drop_missing_key_holes_with_no_read;
+        out.push(match stmt {
+            SorobanStmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => SorobanStmt::If {
+                condition,
+                then_body: r(then_body),
+                else_body: r(else_body),
+            },
+            SorobanStmt::Match { scrutinee, arms } => SorobanStmt::Match {
+                scrutinee,
+                arms: arms
+                    .into_iter()
+                    .map(|arm| MatchArm {
+                        pattern: arm.pattern,
+                        body: r(arm.body),
+                    })
+                    .collect(),
+            },
+            SorobanStmt::Loop { body } => SorobanStmt::Loop { body: r(body) },
+            SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body,
+            } => SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body: r(body),
+            },
+            SorobanStmt::Block(body) => SorobanStmt::Block(r(body)),
+            other => other,
+        });
+    }
+    out
+}
+
 /// Whether `stmt` evaluates, before any branch of its own, a `get` of the
 /// key that traps where the key is missing (`get(k).unwrap()`): its value,
 /// or an `if`'s condition. A read in an `if`'s arm may be under a test of
@@ -16396,5 +16465,98 @@ mod typed_call_dedup_tests {
             format!("{:?}", &out[1..]).contains("unwrap: true"),
             "{out:?}"
         );
+    }
+
+    /// The hole stays only right before a read of its key that traps
+    /// without it.
+    #[test]
+    fn a_missing_key_hole_stays_only_before_its_read() {
+        let key = || Box::new(SorobanExpr::Param("k".into()));
+        let st = StorageType::Temporary;
+        let hole = || missing_key_hole(st, key());
+        let get = |st, key, unwrap| {
+            SorobanStmt::Expr(SorobanExpr::StorageGet {
+                storage_type: st,
+                key,
+                unwrap,
+                on_missing: None,
+            })
+        };
+        let kept = vec![
+            hole(),
+            SorobanStmt::Let {
+                name: "v".into(),
+                mutable: false,
+                value: SorobanExpr::CastAs {
+                    value: Box::new(SorobanExpr::StorageGet {
+                        storage_type: st,
+                        key: key(),
+                        unwrap: true,
+                        on_missing: None,
+                    }),
+                    target_type: "Val".into(),
+                },
+            },
+        ];
+        let want = format!("{kept:?}");
+        let kept = {
+            cov_mark::check_count!(missing_key_hole_with_no_read_after_dropped, 0);
+            drop_missing_key_holes_with_no_read(kept)
+        };
+        assert_eq!(format!("{kept:?}"), want);
+        // In a nested sequence too.
+        let nested = |body: Vec<SorobanStmt>| {
+            vec![SorobanStmt::Loop {
+                body: vec![SorobanStmt::If {
+                    condition: SorobanExpr::Param("flag".into()),
+                    then_body: body,
+                    else_body: vec![],
+                }],
+            }]
+        };
+        let inner = vec![hole(), get(st, key(), true)];
+        assert_eq!(
+            format!(
+                "{:?}",
+                drop_missing_key_holes_with_no_read(nested(inner.clone()))
+            ),
+            format!("{:?}", nested(inner))
+        );
+        {
+            cov_mark::check!(missing_key_hole_with_no_read_after_dropped);
+            assert_eq!(
+                format!(
+                    "{:?}",
+                    drop_missing_key_holes_with_no_read(nested(vec![hole()]))
+                ),
+                format!("{:?}", nested(vec![]))
+            );
+        }
+        let other_key = || Box::new(SorobanExpr::Param("other".into()));
+        for after in [
+            // Read as an `Option`.
+            vec![get(st, key(), false)],
+            // Another key, another kind of storage.
+            vec![get(st, other_key(), true)],
+            vec![get(StorageType::Persistent, key(), true)],
+            // Not at once.
+            vec![
+                SorobanStmt::Expr(SorobanExpr::LedgerSequence),
+                get(st, key(), true),
+            ],
+            // Under a test of its own.
+            vec![SorobanStmt::If {
+                condition: SorobanExpr::Param("flag".into()),
+                then_body: vec![get(st, key(), true)],
+                else_body: vec![],
+            }],
+            vec![],
+        ] {
+            let mut stmts = vec![hole()];
+            stmts.extend(after.clone());
+            cov_mark::check!(missing_key_hole_with_no_read_after_dropped);
+            let stmts = drop_missing_key_holes_with_no_read(stmts);
+            assert_eq!(format!("{stmts:?}"), format!("{after:?}"));
+        }
     }
 }

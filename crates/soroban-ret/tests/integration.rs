@@ -11205,3 +11205,29 @@ fn a_read_after_a_dropped_test_of_its_key_has_a_hole_for_a_missing_key() {
         "{body}"
     );
 }
+
+/// Issue #68, PR #301 review: a struct key with a constant `i128` field.
+/// The SDK stores the small `Val` `7 << 8 | 11` in the key's record, and
+/// the key came out as `AmtKey { amt: 1803, .. }`, which names another
+/// storage entry.
+#[test]
+fn a_constant_i128_field_of_a_struct_key_is_its_value() {
+    let wasm = include_bytes!("../../../tests/fixtures/sdk30_1/test_struct_key.wasm");
+    let src = decompile(wasm).expect("decompile");
+    let body: String = fn_body_squashed(&src, "has_seven")
+        .split_whitespace()
+        .collect();
+    assert_eq!(
+        body, "{env.storage().temporary().has(&K::Amt(AmtKey{amt:7,user}))}",
+        "{src}"
+    );
+    assert!(!src.contains("1803"), "{src}");
+    // The key built for each element of a list names its variant; the
+    // struct is a hole there, and never the first pass's element.
+    let body: String = fn_body_squashed(&src, "sweep").split_whitespace().collect();
+    assert!(
+        body.contains(r#".remove(&K::Allow(todo!("unknownvalue")));"#),
+        "{src}"
+    );
+    assert!(!body.contains("AllowKey{from:all.get"), "{src}");
+}

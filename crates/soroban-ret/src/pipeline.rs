@@ -195,6 +195,10 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
     // is a hole (see below).
     let mut folded_rebuilds: std::collections::HashSet<String> = Default::default();
     for func in &mut contract_module.functions {
+        // A hole for a missing key stays only before the read it stands for.
+        func.body = crate::ir::optimizer::drop_missing_key_holes_with_no_read(std::mem::take(
+            &mut func.body,
+        ));
         // The lift lost the value of a function whose body ends by binding a
         // proven typed read nobody uses (issue #66: reflector's
         // `history_retention_period` returns `Some(p / 1000)` for a nonzero

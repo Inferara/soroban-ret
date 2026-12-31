@@ -64,6 +64,14 @@ the encoder made for a `u32` field, a constant `Val` of another type) is
 a hole in the struct. A tuple struct is never matched: the SDK encodes
 one as a `Vec`.
 
+A small constant in a key is written as its value: `AmtKey { amt: 7, .. }`
+for an `i128` field holding 7, which first came out as the bits of its
+`Val`, `1803`. A small constant `Timepoint`, `Duration`, `U256` or `I256`,
+for which the output has no literal, is a hole. In a loop, a field that
+reads a list's element at a constant index is a hole too: the walk makes
+one pass, and `all.get_unchecked(0)` would name the first pass's key for
+every pass. An element the lift bound for the loop stays.
+
 **Four wrong or uncompilable results this uncovered, each closed:**
 
 - *A key field shown as half of a token amount.* blend-backstop's
@@ -113,7 +121,9 @@ Not recovered: 25 reads in each Blend pool, where the walk does not know
 which variant the key record holds, and a struct field that is itself a
 struct (a hole in the struct). Not detected: a field's value is what the
 walk holds for the record's slot, as for every other key payload, so a
-stale value of the field's own type would be printed. An `if` the lift
+stale value of the field's own type would be printed (the loop rule
+above covers a struct's fields only; a plain payload in a loop is as
+before). An `if` the lift
 drops is given a hole only in the one shape above: a test of anything
 other than a stored key, or an arm for a present key that leaves, is
 dropped as before.

@@ -1,0 +1,40 @@
+# Source for the `tests/fixtures/sdk30_1/test_struct_key.wasm` fixture
+# (issue #68).
+#
+# Storage keys whose payload is a struct: one with a constant `i128` field
+# (the SDK stores the small `Val` `7 << 8 | 11` in the key's record), one
+# built for each element of a list in a loop, and one read with a default
+# where the key is missing. `bal_key` names the key types in a signature:
+# stellar-cli 30 drops from the spec every type no exported function
+# mentions, and a struct key is named by its declared struct.
+#
+# Built with soroban-sdk 30.1.0 under the release profile of a `stellar
+# contract init` project, then `wasm-opt -O3`
+# (`WASM_OPT=wasm-opt scripts/build-fixtures-sdk.sh 30.1.0 struct_key`).
+# In this layout the key encoder is a function of its own, which is what
+# the decompiler runs to read the key. Standalone (`[workspace]`) so it is
+# not pulled into the main cargo workspace.
+[package]
+name = "test_struct_key"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = "=26.0.1"
+
+[profile.release]
+opt-level = "z"
+overflow-checks = true
+debug = 0
+strip = "symbols"
+debug-assertions = false
+panic = "abort"
+codegen-units = 1
+lto = true
+
+[workspace]
