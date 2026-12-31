@@ -29,8 +29,8 @@ It is now the key the contract builds:
         }
 ```
 
-Storage calls with no key at all, over the 24 mainnet contracts: 179 →
-87. blend-backstop 31 → 0, each Blend pool 52 → 25, comet 5 → 0,
+Storage calls with no key at all, over the 24 mainnet contracts: 224 →
+102. blend-backstop 51 → 0, each Blend pool 55 → 25, comet 9 → 0,
 fxdao-vault 2 → 0. Holes: blend-backstop 229 → 188, each Blend pool
 1510 → 1493, comet 421 → 403, fxdao-vault 14 → 12; aqua-rewards gains 9
 (below). All 24 still compile.
