@@ -296,6 +296,9 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
                     | Some(SorobanStmt::If { .. })
             )
             && !stmt_holds_a_value(func.body.last());
+        func.body = crate::ir::correctness::keys_read_where_their_variable_held_them(
+            std::mem::take(&mut func.body),
+        );
         let optimized = optimize_stmts(std::mem::take(&mut func.body));
         func.body = optimized;
         if value_lost

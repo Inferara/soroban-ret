@@ -131,7 +131,28 @@ fn render_report(wasm: &[u8], result: &soroban_ret::DecompileResult) -> Option<S
     ))
 }
 
+/// The stack the work runs on, on every platform.
+const STACK_BYTES: usize = 8 * 1024 * 1024;
+
+/// Runs the tool on a thread with [`STACK_BYTES`] of stack.
+///
+/// The lifter recurses as deep as a contract's blocks nest and its calls
+/// are followed, and a debug build's frames are large. The main thread has
+/// 8 MiB on Linux and macOS and 1 MiB on Windows, where a debug build
+/// overflowed on a test fixture.
 fn main() {
+    let work = std::thread::Builder::new()
+        .name("soroban-ret".into())
+        .stack_size(STACK_BYTES)
+        .spawn(run)
+        .expect("start the worker thread");
+    if work.join().is_err() {
+        // The panic's message is already on stderr.
+        std::process::exit(101);
+    }
+}
+
+fn run() {
     let cli = Cli::parse();
 
     if cli.verbose {

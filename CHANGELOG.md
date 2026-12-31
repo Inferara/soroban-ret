@@ -7,6 +7,92 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a reward page written and read under a hole, five calls deep (issue #68)
+
+aqua-rewards writes a page of its reward history from a helper five
+calls below the entry point, in a loop of its caller. The page's key was
+lost there, in 30 writes and 16 reads:
+
+```rust
+            env.storage().persistent().set::<soroban_sdk::Val, _>(todo!("unknown value"), &var_1048658);
+```
+
+Each is now under the key the contract builds, with holes for the two
+integers the lift does not recover:
+
+```rust
+            env.storage().persistent().set(
+                &vec![&env, Symbol::new(&env, "RewardInvDataV2"), todo!("unknown value"), todo!("unknown value")],
+                &var_1048658,
+            );
+```
+
+Storage calls with no key at all in aqua-rewards: 47 → 1. Its holes go
+from 2247 to 2340, since each key found is written around two.
+
+Three causes, in the lift:
+
+**A helper past the depth limit was a call the lift did not follow.**
+Calls are followed five deep. The helper stores the key's variant in its
+frame and copies the key with the enum's `Clone`; at that depth the copy
+was not followed, and a call that is not followed leaves every frame it
+is handed unknown. A helper that only copies (loads, stores, address
+arithmetic, a switch; no call, no loop) is now followed past the limit:
+its walk ends in it. A helper that computes is not: a 128-bit multiply
+calls nothing either, and following it made Blend's pools worse.
+
+**A switch in a loop was walked arm after arm.** The copy switches on
+the variant. In a loop, or in a helper inlined from one, a constant
+selector is not trusted: it may be the first pass's, and so may any
+address or branch the walk settled on one. It is now where the code
+itself proves it, on every pass:
+
+- the caller stores a literal through a local, then stores only other
+  fields through the same local, pushes the call's arguments (the
+  local, a constant, or a local plus a constant), and calls;
+- nothing else stands between that store and the call: no branch, no
+  call, no store through another address, no write to the local;
+- the callee opens with the switch, on the word it loads at that
+  address, before anything else runs.
+
+The proof is read from the functions' own instructions, not from the
+copy the walk lifts (which is specialized to the constants passed in),
+and a function is trusted only if every call of it in the caller is
+proven. What the walk knows of the frame is not asked.
+
+**A word copied whole was logged at eight bytes.** The copy moves the
+variant and the field packed next to it as one word. The log of stores
+the key evaluator reads then held the low slot at the word's width, and
+took the inner slot's store for one that overwrote it.
+
+And in the output, where the keys now arrive:
+
+- **A variable that holds a key and then the value read under it is read
+  as the key while it holds it.** The contract asks its page cache with
+  the key in a local and writes the page found into the same local. The
+  lift binds the key and, where an `if` gives the local another value,
+  binds the name again for the arms to assign; each pass counting the
+  first binding's readers stopped at the second, which was left reading
+  itself. Where the key is one that cannot change (symbols, holes,
+  literals, parameters), its reads are written as the key, and the
+  variable starts as a hole.
+- **An element read assigned to a name nothing reads is a statement that
+  still traps.** `v = map.get(key)` traps where the element is missing;
+  discarded, it is written `map.get_unchecked(key);`. Only of a new
+  collection or a parameter: the name may be all that types any other.
+  A name read as an `Option` elsewhere keeps its assignment.
+- **A map bound with its first entry** (`Map::new(&env).set(key, page)`)
+  has the key type its later entries have, and a map keyed only by keys
+  written as a `Val` holds `Val`s where nothing reads an element.
+
+### Fixed — the CLI's work runs on 8 MiB of stack on every platform
+
+The lifter recurses as deep as a contract's blocks nest and its calls are
+followed. The main thread has 8 MiB of stack on Linux and macOS and 1 MiB
+on Windows, where a debug build of `soroban-ret --info` overflowed on the
+`test_udt` fixture. The same build needs more than 900 KiB on Linux
+before this change too. The work now runs on a thread with 8 MiB.
+
 ### Fixed — a storage key whose variant is known and whose integers are not read as nothing, or as the value stored under it (issue #68)
 
 aqua-rewards keeps its reward history in pages under
