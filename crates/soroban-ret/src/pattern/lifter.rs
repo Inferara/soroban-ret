@@ -6964,13 +6964,11 @@ impl<'a> LiftContext<'a> {
             .get(mark.0..)
             .unwrap_or_default()
         {
-            // A frame made during the call is the helper's own; a promoted
-            // slot has its variable, assigned above.
-            if w.untaken
-                || w.key.0 >= mark.2
-                || !in_a_range(w.key)
-                || self.promoted_slots.contains_key(&w.key)
-            {
+            // A frame made during the call is the helper's own. A slot
+            // this context promoted is logged like any other: its variable
+            // is this arm's, and the context that joins the arms reads the
+            // slot (PR #302 review).
+            if w.untaken || w.key.0 >= mark.2 || !in_a_range(w.key) {
                 continue;
             }
             match per_key.iter_mut().find(|(k, _, _)| *k == w.key) {
@@ -68380,6 +68378,77 @@ mod tests {
             "Expr(StorageSet { storage_type: Persistent, key: I64Literal(14), \
              value: Select { cond: Ne(Param(\"c\"), I32Literal(0)), then_val: UnknownVal, \
              else_val: U32Literal(5) } })"
+        );
+    }
+
+    /// PR #302 review: as the test above, with a loop in the calling arm
+    /// that carries the slot in a variable. The variable is the arm's; the
+    /// context that joins the arms reads the slot, so the unknown is
+    /// logged for a promoted slot too.
+    #[test]
+    fn an_arm_that_carries_the_slot_and_calls_a_followed_helper_wrote_it() {
+        let wasm = wat::parse_str(
+            r#"(module
+                (import "x" "3" (func $seq (result i64)))
+                (import "l" "_" (func $put (param i64 i64 i64) (result i64)))
+                (memory 1)
+                (global $sp (mut i32) (i32.const 1048576))
+                (func $write (param i32)
+                    local.get 0 call $seq i64.store)
+                (func $fwd (param i32) local.get 0 call $write)
+                (func $caller (param $c i32) (param $n i32) (local $f i32) (local $i i32)
+                    global.get $sp i32.const 16 i32.sub local.tee $f global.set $sp
+                    local.get $f i64.const 0 i64.store offset=8
+                    local.get $c
+                    if
+                        loop
+                            local.get $f
+                            local.get $f i64.load offset=8
+                            local.get $i i64.extend_i32_u
+                            i64.add
+                            i64.store offset=8
+                            local.get $i i32.const 1 i32.add local.set $i
+                            local.get $i local.get $n i32.lt_u
+                            br_if 0
+                        end
+                        local.get $f i32.const 8 i32.add call $fwd
+                    else
+                        local.get $f i64.const 21474836484 i64.store offset=8
+                    end
+                    i64.const 14
+                    local.get $f i64.load offset=8
+                    i64.const 1
+                    call $put drop
+                    local.get $f i32.const 16 i32.add global.set $sp))"#,
+        )
+        .expect("wat parses");
+        let m = WasmModule::parse(&wasm).expect("module parses");
+        let seq = super::super::structurize::structurize(&m.get_function(4).unwrap().body);
+        let reg = empty_registry();
+        let rt = None;
+        let mut ctx = LiftContext::new(
+            &m,
+            &reg,
+            &[],
+            &rt,
+            vec![
+                StackVal::Param("c".into()),
+                StackVal::Param("n".into()),
+                StackVal::I32(0),
+                StackVal::I32(0),
+            ],
+            2,
+        );
+        // `$fwd` is followed, `$write` in it is not.
+        ctx.inline_depth = MAX_INLINE_CALL_DEPTH;
+        ctx.lift_structured(&seq);
+        let stored = format!("{:?}", ctx.stmts.last().unwrap());
+        assert!(
+            stored.ends_with(
+                "value: Select { cond: Ne(Param(\"c\"), I32Literal(0)), then_val: UnknownVal, \
+                 else_val: U32Literal(5) } })"
+            ),
+            "{stored}"
         );
     }
 }
