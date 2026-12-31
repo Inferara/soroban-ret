@@ -101,6 +101,55 @@ Measured on the 24 mainnet contracts, three change:
 All three compile as before. No other build in the 2,331-build sweep
 changes.
 
+### Fixed — a value read by the `let` that takes its name again was a hole (issue #68)
+
+aqua-rewards' reward getters read the reward config's expiry and clamp
+it to the current time. The read was lost, and the test with it:
+
+```rust
+        let mut var_1048699 = todo!("unknown value");
+        if todo!("unknown value") {
+            var_1048699 = todo!("unknown value");
+```
+
+now reads
+
+```rust
+        let mut expired_at = pool_reward_config.expired_at;
+        if env.ledger().timestamp() < expired_at {
+            expired_at = todo!("unknown value");
+```
+
+The walk binds a wasm local each time it is set, so a local set from its
+own value gives `let v = a; let v = f(v);`. The optimizer counted a
+binding's uses up to the next `let` of its name, and the read in that
+`let`'s own value was not among them: the first binding was dropped as
+unread, and the read was written as a hole (issue #80: left in place it
+named whatever else took the local's name).
+
+The read is counted now. Where it is the binding's only use, the `let`
+always makes it (it is not in one arm of a select), and the value is the
+same there as where it was bound (nothing it reads is assigned or stored
+in between, and it makes no call), the value goes into the read. It is
+still a hole everywhere else: where the first value is a hole or a call
+on one, where the value cannot move, and where a nested scope binds or
+assigns the name between the two. The first binding is never kept for
+the second to read: the passes that follow do not allow for two live
+bindings of one name.
+
+fxdao-oracle's `price` counts the request it serves: it stores the
+caller's quota with `current: <the stored quota's current> + 1`, a hole
+before.
+
+Two things this showed at a function's end, both now followed by
+`todo!("decompiled return value")` in a function that returns a value:
+a binding (phoenix's `simulate_swap` ends in the `symbol` call it
+binds), and a collection's mutator on a variable, which gives `()` in
+the SDK (`v.push_back(x)`).
+
+Four mainnet contracts change (aqua-rewards, fxdao-oracle, phoenix-amm,
+lightecho), none for the worse; no other build of the 2331 swept does.
+
 ### Fixed — a loop that leaves for the code at the function's end read as running on into a failure (issue #68)
 
 aqua-rewards' `apply_upgrade` upgrades the token and every reward gauge,
