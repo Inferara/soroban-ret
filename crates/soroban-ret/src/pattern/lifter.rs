@@ -6869,7 +6869,7 @@ impl<'a> LiftContext<'a> {
     /// applied the unknown where the call was, and what it stored to the
     /// range after that is the value (PR #302 review: `call $write; store
     /// 5` read as a hole when the range was cleared again here).
-    fn frame_writes_of_a_followed_call(&mut self, mark: (usize, usize, u32)) {
+    fn frame_writes_of_a_followed_call(&mut self, mark: (usize, usize, u32), callee: u32) {
         let clobbers: Vec<OpaqueFrameArg> =
             FRAME_CLOBBERS.with(|r| r.borrow().get(mark.1..).unwrap_or_default().to_vec());
         let mut written: Vec<(u32, i32)> = self
@@ -6936,7 +6936,7 @@ impl<'a> LiftContext<'a> {
                 value: SorobanExpr::UnknownVal,
             });
         }
-        self.log_the_writes_of_a_followed_call(mark);
+        self.log_the_writes_of_a_followed_call(mark, callee);
     }
 
     /// The write log's entries carry the depth of the context that stored,
@@ -6948,7 +6948,13 @@ impl<'a> LiftContext<'a> {
     /// wrote is logged once more at this depth, from what it held before
     /// the call to what it holds now: the helper's value, or the unknown a
     /// call inside it left (PR #302 review).
-    fn log_the_writes_of_a_followed_call(&mut self, mark: (usize, usize, u32)) {
+    ///
+    /// A store of this context's own lifts the slot's join taint: the path
+    /// made the value itself. A call's write does the same where `callee`
+    /// makes it on every call ([`runs_straight_through`]); a helper that
+    /// stores under a test of its own leaves the taint, and the read a
+    /// hole (PR #304 review).
+    fn log_the_writes_of_a_followed_call(&mut self, mark: (usize, usize, u32), callee: u32) {
         let mut per_key: Vec<((u32, i32), Option<StackVal>, u32)> = Vec::new();
         for w in self
             .slot_write_log
@@ -6972,6 +6978,7 @@ impl<'a> LiftContext<'a> {
             return;
         }
         cov_mark::hit!(followed_call_write_logged_at_the_callers_depth);
+        let every_call = runs_straight_through(self.wasm_module, callee, 0);
         for (key, prev, width) in per_key {
             let new = self
                 .frame_slots
@@ -6989,6 +6996,9 @@ impl<'a> LiftContext<'a> {
                 untaken: false,
                 of_a_call: true,
             });
+            if every_call && self.slot_taints.borrow_mut().remove(&key).is_some() {
+                cov_mark::hit!(followed_call_write_on_every_path_lifts_the_taint);
+            }
         }
     }
 
@@ -9555,7 +9565,7 @@ impl<'a> LiftContext<'a> {
                     let opaque_frame_args = self.opaque_call_frame_args(*target_idx, &args);
                     // Set where the call is followed: what it wrote to
                     // frames is applied once its statements are in place.
-                    let mut followed_from: Option<(usize, usize, u32)> = None;
+                    let mut followed_from: Option<((usize, usize, u32), u32)> = None;
                     let did_inline = did_key_construct
                         || if let Some(handled) =
                             self.try_lower_result_encode(*target_idx, &args, num_results)
@@ -10712,7 +10722,7 @@ impl<'a> LiftContext<'a> {
                                 .unwrap_or_default();
                             let outer =
                                 INDEX_DOMAINS.with(|d| d.replace(self.index_domains.clone()));
-                            followed_from = Some(self.frame_writes_mark());
+                            followed_from = Some((self.frame_writes_mark(), *target_idx));
                             let mut inline_result = lift_inline_call_in(
                                 self.wasm_module,
                                 self.registry,
@@ -11079,8 +11089,8 @@ impl<'a> LiftContext<'a> {
                             false
                         };
 
-                    if let Some(mark) = followed_from {
-                        self.frame_writes_of_a_followed_call(mark);
+                    if let Some((mark, callee)) = followed_from {
+                        self.frame_writes_of_a_followed_call(mark, callee);
                     }
                     if !did_inline {
                         for _ in 0..num_results {
@@ -15460,7 +15470,12 @@ impl<'a> LiftContext<'a> {
                                 continue;
                             }
                             match per_key.iter_mut().find(|(pk, _, _, _)| *pk == w.key) {
-                                Some((_, _, last, _)) => *last = w.new.clone(),
+                                Some((_, _, last, fresh)) => {
+                                    *last = w.new.clone();
+                                    // A store of the arm's own is the arm's
+                                    // (PR #304 review).
+                                    *fresh &= w.of_a_call;
+                                }
                                 None => per_key.push((
                                     w.key,
                                     w.prev.clone(),
@@ -24196,6 +24211,34 @@ fn only_forwards(module: &WasmModule, func: u32) -> bool {
                     W::End => at + 1 == f.body.len(),
                     _ => false,
                 })
+        })
+}
+
+/// Whether `func` runs the same instructions on every call that returns:
+/// no block, loop, `if` or branch in it, nor in a function it calls, to
+/// four calls deep. Every store such a helper makes, it makes on every
+/// path.
+fn runs_straight_through(module: &WasmModule, func: u32, depth: u32) -> bool {
+    use crate::wasm::ir::WasmInstr as W;
+    depth < 4
+        && func >= module.num_imported_functions
+        && module.get_function(func).is_some_and(|f| {
+            f.body.iter().enumerate().all(|(at, i)| match i {
+                W::Block { .. }
+                | W::Loop { .. }
+                | W::If { .. }
+                | W::Else
+                | W::Br(_)
+                | W::BrIf(_)
+                | W::BrTable { .. }
+                | W::Return => false,
+                W::End => at + 1 == f.body.len(),
+                W::Call(c) => {
+                    *c < module.num_imported_functions
+                        || runs_straight_through(module, *c, depth + 1)
+                }
+                _ => true,
+            })
         })
 }
 
@@ -68278,7 +68321,7 @@ mod tests {
         helper.clobber_frame(0, None);
         assert_eq!(ctx.dynamic_slots.borrow().len(), 2);
         cov_mark::check!(followed_call_frame_clobber_applied_in_the_caller);
-        ctx.frame_writes_of_a_followed_call(mark);
+        ctx.frame_writes_of_a_followed_call(mark, 0);
         let left: Vec<u32> = ctx.dynamic_slots.borrow().keys().map(|k| k.0).collect();
         assert_eq!(left, [1]);
         // Nothing made before the mark is applied again.
@@ -68287,7 +68330,7 @@ mod tests {
             .insert((0, term, 0), StackVal::I64(7));
         let mark = ctx.frame_writes_mark();
         cov_mark::check_count!(followed_call_frame_clobber_applied_in_the_caller, 0);
-        ctx.frame_writes_of_a_followed_call(mark);
+        ctx.frame_writes_of_a_followed_call(mark, 0);
         assert_eq!(ctx.dynamic_slots.borrow().len(), 2);
         FRAME_CLOBBERS.with(|r| r.borrow_mut().clear());
     }
@@ -68477,7 +68520,8 @@ mod tests {
     }
 
     /// What `$caller` stores with `$put`, lifted with `$write` followed:
-    /// `$write` stores the ledger sequence through the pointer it is given.
+    /// `$write` stores the ledger sequence through the pointer it is given,
+    /// and `$maybe` does where its second argument is not 0.
     /// `body` is the code between the frame's setup and the read of the
     /// slot at offset 8.
     fn stored_after(body: &str) -> String {
@@ -68496,7 +68540,10 @@ mod tests {
                     local.get $f i64.load offset=8
                     i64.const 1
                     call $put drop
-                    local.get $f i32.const 16 i32.add global.set $sp))"#
+                    local.get $f i32.const 16 i32.add global.set $sp)
+                (func $maybe (param i32 i32)
+                    local.get 1
+                    if local.get 0 call $seq i64.store end))"#
         );
         let wasm = wat::parse_str(wat).expect("wat parses");
         let m = WasmModule::parse(&wasm).expect("module parses");
@@ -68589,5 +68636,88 @@ mod tests {
             )),
             "UnknownVal"
         );
+    }
+
+    /// PR #304 review: a slot a followed helper first wrote in an arm, and
+    /// the arm then stored to itself. The store is the arm's own, written
+    /// on its path alone, so the read after the `if` is a hole as it was
+    /// before; the helper's write before it does not make it both paths'.
+    #[test]
+    fn an_arms_own_store_after_a_followed_helpers_is_the_arms() {
+        assert_eq!(
+            stored_after(&format!("local.get $c if {CALL_WRITE} {STORE_7} end")),
+            "UnknownVal"
+        );
+        // Without the call, as before.
+        assert_eq!(
+            stored_after(&format!("local.get $c if {STORE_7} end")),
+            "UnknownVal"
+        );
+    }
+
+    /// PR #304 review: a store lifts the slot's join taint, and so does a
+    /// followed helper's write where the helper makes it on every call.
+    /// The value an earlier arm or loop left there on one path is then on
+    /// every path, and reads as itself.
+    #[test]
+    fn a_followed_helpers_write_on_every_path_lifts_an_earlier_taint() {
+        cov_mark::check!(followed_call_write_on_every_path_lifts_the_taint);
+        assert_eq!(
+            stored_after(&format!(
+                "{STORE_7} local.get $c if {CALL_WRITE} else {CALL_WRITE} end"
+            )),
+            "LedgerSequence"
+        );
+        assert_eq!(
+            stored_after(&format!(
+                "{STORE_7} local.get $c if {CALL_WRITE} end {CALL_WRITE}"
+            )),
+            "LedgerSequence"
+        );
+        let counted = "local.get $i i32.const 1 i32.add local.set $i \
+                       local.get $i local.get $n i32.lt_u br_if 0";
+        assert_eq!(
+            stored_after(&format!(
+                "{STORE_7} loop {CALL_WRITE} {counted} end {CALL_WRITE}"
+            )),
+            "LedgerSequence"
+        );
+    }
+
+    /// PR #304 review: a helper that stores under a test of its own does
+    /// not lift the taint. The slot holds 7 where neither `c` nor `n`
+    /// holds, so the read is a hole.
+    #[test]
+    fn a_followed_helpers_write_under_its_own_test_leaves_an_earlier_taint() {
+        cov_mark::check_count!(followed_call_write_on_every_path_lifts_the_taint, 0);
+        assert_eq!(
+            stored_after(&format!(
+                "{STORE_7} local.get $c if {CALL_WRITE} end \
+                 local.get $f i32.const 8 i32.add local.get $n call $maybe"
+            )),
+            "UnknownVal"
+        );
+    }
+
+    #[test]
+    fn only_a_helper_with_no_branch_runs_straight_through() {
+        let wasm = wat::parse_str(
+            r#"(module
+                (import "x" "3" (func $seq (result i64)))
+                (func $write (param i32) local.get 0 call $seq i64.store)
+                (func $fwd (param i32) local.get 0 call $write)
+                (func $maybe (param i32 i32)
+                    local.get 1
+                    if local.get 0 call $seq i64.store end)
+                (func $fwd_maybe (param i32) local.get 0 i32.const 1 call $maybe)
+                (func $early (param i32)
+                    local.get 0 i32.eqz br_if 0
+                    local.get 0 call $seq i64.store))"#,
+        )
+        .expect("wat parses");
+        let m = WasmModule::parse(&wasm).expect("module parses");
+        let straight: Vec<bool> = (0..6).map(|f| runs_straight_through(&m, f, 0)).collect();
+        // The import, `$write`, `$fwd`, `$maybe`, `$fwd_maybe`, `$early`.
+        assert_eq!(straight, [false, true, true, false, false, false]);
     }
 }

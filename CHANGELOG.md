@@ -40,6 +40,13 @@ logged for the caller as well. The join then sees it:
 The same holds for a loop: a slot a helper writes in the body holds one
 pass's value after it.
 
+Two things keep a helper's write in step with a store of the arm's own.
+A store the arm makes itself after the helper's is the arm's: the read
+after the `if` is a hole, as without the call. And a helper's write
+clears the mark an earlier `if` or loop left on the slot, as a store
+does, where the helper has no branch in it and so writes on every call;
+a helper that stores under a test of its own leaves the mark.
+
 Over the 24 mainnet contracts one changes. In soroswap's `swap` loops
 the pair address passed to two calls was
 `env.deployer().with_address(factory, sha256(<two holes>)).deployed_address()`,
