@@ -43,17 +43,19 @@ calls nothing either, and following it made Blend's pools worse.
 
 **A switch in a loop was walked arm after arm.** The copy switches on
 the variant. In a loop, or in a helper inlined from one, a constant
-selector is not trusted: it may be the first pass's. It is now, where
-the selector is a slot's load and the slot's last store is a literal
-that must have run in this pass:
+selector is not trusted: it may be the first pass's, and so may any
+address or branch the walk settled on one. It is now where the code
+itself proves it, on every pass:
 
-- the store is at the top level of a helper inlined in the loop, so no
-  branch skips it on the way to the switch;
-- the slot is in a frame made in this pass, so no local the loop moves
-  points at it;
-- no address in that frame was computed from anything but a literal: a
-  loop counter passed to the helper is known at its first value only;
-- no loop has been walked and nothing has stored to the slot since.
+- the caller stores a literal through a local, then stores only other
+  fields through the same local, pushes the call's arguments (the
+  local, a constant, or a local plus a constant), and calls;
+- nothing else stands between that store and the call: no branch, no
+  call, no store through another address, no write to the local;
+- the callee opens with the switch, on the word it loads at that
+  address, before anything else runs.
+
+What the walk knows of the frame is not asked.
 
 **A word copied whole was logged at eight bytes.** The copy moves the
 variant and the field packed next to it as one word. The log of stores

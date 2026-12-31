@@ -7,7 +7,7 @@
 ///
 /// For Phase 1-2: produces spec-only output (signatures without bodies).
 /// Function body lifting will be enhanced in Phase 3.
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -994,40 +994,14 @@ struct LiftContext<'a> {
     prev_local_get: Option<u32>,
     /// Whether the previous instruction lifted here pushed a constant.
     prev_was_const: bool,
-    /// The instruction being lifted is a store of the constant the
-    /// instruction before it pushed.
-    literal_store: bool,
-    /// The slots this pass of the innermost loop around this walk stored a
-    /// literal constant into, on the way to here, each with the store's
-    /// place in `slot_write_log`. A child context starts from a copy, so a
-    /// store in one `if` arm never marks the slot for the code after the
-    /// `if`. A later entry of the log for the slot ends the mark, whichever
-    /// context made it (see [`Self::slot_holds_this_passes_literal`]).
-    pass_literal_slots: Rc<HashMap<(u32, i32), usize>>,
-    /// The first frame made in this pass of the innermost loop around this
-    /// walk: the frame counter where the pass began, `u32::MAX` outside a
-    /// loop. A frame made since belongs to a call made in this pass, and
-    /// the walk has crossed no loop since it was made, so an address in it
-    /// is this pass's. An older frame's may be the first pass's: a local
-    /// the loop moves is read at its first value (PR #300 review).
-    pass_first_frame: u32,
-    /// The stores at the top level of the helper this context walks, by
-    /// address: each runs before anything after it in the helper, and in
-    /// what the helper calls. A store inside a block may be branched over
-    /// (PR #300 review).
-    unconditional_stores: Rc<HashSet<usize>>,
-    /// The frames some address in which was computed from anything but a
-    /// literal: a local, an argument, a loop index. Such a value may be
-    /// the first pass's, so the walk does not know which slot of the frame
-    /// the address is, on any pass but the first (PR #300 review). Shared
-    /// by every context of a walk and the helpers inlined in its loops.
-    computed_frames: Rc<RefCell<HashSet<u32>>>,
-    /// How many loop passes the walk has begun, in any context, and the
-    /// count `pass_literal_slots` was last marked at. A loop walked since a
-    /// mark may have stored to the slot through a pointer it moves, which
-    /// the walk logs at the pointer's first address only.
-    loops_begun: Rc<Cell<u32>>,
-    marks_at_loops: u32,
+    /// The calls in the body this context walks that hand their callee
+    /// the selector it switches on at once, by the call's address: the
+    /// callee and the selector (see [`calls_on_a_literal_selector`]). Only
+    /// filled where the body is a helper's inlined in a loop.
+    literal_selector_calls: Rc<HashMap<usize, (u32, i32)>>,
+    /// The switch this helper's body opens with, by the address of its
+    /// first instruction, and the selector its caller proved it reads.
+    entry_selector: Option<(usize, i32)>,
     /// What this pass of the innermost loop body being lifted copied into a
     /// local, on the way to here: `true` for a constant or a value of this
     /// pass, `false` for a value that may be the first pass's (a copy of a
@@ -1218,13 +1192,8 @@ impl<'a> LiftContext<'a> {
             loop_outer_ends: Rc::new(Vec::new()),
             prev_local_get: None,
             prev_was_const: false,
-            literal_store: false,
-            pass_literal_slots: Rc::default(),
-            pass_first_frame: u32::MAX,
-            unconditional_stores: Rc::default(),
-            computed_frames: Rc::default(),
-            loops_begun: Rc::default(),
-            marks_at_loops: 0,
+            literal_selector_calls: Rc::default(),
+            entry_selector: None,
             loop_pass_writes: Rc::default(),
             slot_write_log: Rc::new(RefCell::new(Vec::new())),
             loop_pass_wpos: 0,
@@ -1297,13 +1266,8 @@ impl<'a> LiftContext<'a> {
             loop_outer_ends: Rc::clone(&self.loop_outer_ends),
             prev_local_get: None,
             prev_was_const: false,
-            literal_store: false,
-            pass_literal_slots: Rc::clone(&self.pass_literal_slots),
-            pass_first_frame: self.pass_first_frame,
-            unconditional_stores: Rc::clone(&self.unconditional_stores),
-            computed_frames: Rc::clone(&self.computed_frames),
-            loops_begun: Rc::clone(&self.loops_begun),
-            marks_at_loops: self.marks_at_loops,
+            literal_selector_calls: Rc::clone(&self.literal_selector_calls),
+            entry_selector: self.entry_selector,
             loop_pass_writes: Rc::clone(&self.loop_pass_writes),
             slot_write_log: Rc::clone(&self.slot_write_log),
             loop_pass_wpos: self.loop_pass_wpos,
@@ -1516,7 +1480,6 @@ impl<'a> LiftContext<'a> {
         let mut work = self.child_context();
         // The body is walked once for every pass, without `loop_depth`.
         work.in_caller_loop = true;
-        work.start_loop_pass();
         let mut lets: Vec<SorobanStmt> = Vec::new();
         let mut promoted: Vec<(u32, u32)> = Vec::new();
         for l in &written {
@@ -1752,7 +1715,6 @@ impl<'a> LiftContext<'a> {
             }
             let mut work = this.child_context();
             work.in_caller_loop = true;
-            work.start_loop_pass();
             let mut lets: Vec<SorobanStmt> = Vec::new();
             let mut promoted: Vec<(u32, u32)> = Vec::new();
             for l in &written {
@@ -2278,23 +2240,6 @@ impl<'a> LiftContext<'a> {
             // After this store the slot holds a value this path produced
             // itself, so any join taint is lifted.
             self.slot_taints.borrow_mut().remove(&(id, slot));
-            if self.loop_depth > 0 || self.in_caller_loop {
-                if self.literal_store
-                    && matches!(value, StackVal::I32(_) | StackVal::I64(_))
-                    && id >= self.pass_first_frame
-                    && self.unconditional_stores.contains(&self.cur_instr)
-                    && !self.computed_frames.borrow().contains(&id)
-                {
-                    let at = self.slot_write_log.borrow().len() - 1;
-                    if self.marks_at_loops != self.loops_begun.get() {
-                        self.pass_literal_slots = Rc::default();
-                        self.marks_at_loops = self.loops_begun.get();
-                    }
-                    Rc::make_mut(&mut self.pass_literal_slots).insert((id, slot), at);
-                } else if self.pass_literal_slots.contains_key(&(id, slot)) {
-                    Rc::make_mut(&mut self.pass_literal_slots).remove(&(id, slot));
-                }
-            }
         }
         self.slot_defs
             .borrow_mut()
@@ -8076,7 +8021,6 @@ impl<'a> LiftContext<'a> {
         sim.loop_label_depth = 0;
         sim.loop_outer_ends = Rc::new(Vec::new());
         sim.loop_pass_writes = Rc::default();
-        sim.start_loop_pass();
         sim.lift_structured_loop(body);
         // A speculative run's observations are not facts about the body.
         STORED_TYPES.with(|t| t.borrow_mut().truncate(stored_mark));
@@ -8546,7 +8490,6 @@ impl<'a> LiftContext<'a> {
         sim.loop_label_depth = 0;
         sim.loop_outer_ends = Rc::new(Vec::new());
         sim.loop_pass_writes = Rc::default();
-        sim.start_loop_pass();
         sim.lift_structured_loop(body);
         // A speculative run's observations are not facts about the body.
         STORED_TYPES.with(|t| t.borrow_mut().truncate(stored_mark));
@@ -8584,20 +8527,6 @@ impl<'a> LiftContext<'a> {
         } else {
             instr as *const _ as usize
         };
-        {
-            use crate::wasm::ir::WasmInstr as WI;
-            self.literal_store = self.prev_was_const
-                && matches!(
-                    instr,
-                    WI::I32Store(_)
-                        | WI::I64Store(_)
-                        | WI::I32Store8(_)
-                        | WI::I32Store16(_)
-                        | WI::I64Store8(_)
-                        | WI::I64Store16(_)
-                        | WI::I64Store32(_)
-                );
-        }
         self.loop_entry_store_hole(instr);
         self.drop_the_statement_of_a_len_a_compare_reads(instr);
         if self.two_lengths_compared_through_xor(instr) {
@@ -10891,14 +10820,10 @@ impl<'a> LiftContext<'a> {
                     }
                     // FrameSlot + constant offset
                     (StackVal::FrameSlot(id, base), StackVal::I32(delta)) => {
-                        if !self.prev_was_const {
-                            self.computed_frames.borrow_mut().insert(*id);
-                        }
                         self.stack
                             .push(StackVal::FrameSlot(*id, base.shift(*delta)));
                     }
                     (StackVal::I32(delta), StackVal::FrameSlot(id, base)) => {
-                        self.computed_frames.borrow_mut().insert(*id);
                         self.stack
                             .push(StackVal::FrameSlot(*id, base.shift(*delta)));
                     }
@@ -10908,7 +10833,6 @@ impl<'a> LiftContext<'a> {
                     (StackVal::FrameSlot(id, base), other)
                         if base.is_static() && affine_index_term(other).is_some() =>
                     {
-                        self.computed_frames.borrow_mut().insert(*id);
                         let term = affine_index_term(other);
                         self.stack.push(StackVal::FrameSlot(
                             *id,
@@ -10921,7 +10845,6 @@ impl<'a> LiftContext<'a> {
                     (other, StackVal::FrameSlot(id, base))
                         if base.is_static() && affine_index_term(other).is_some() =>
                     {
-                        self.computed_frames.borrow_mut().insert(*id);
                         let term = affine_index_term(other);
                         self.stack.push(StackVal::FrameSlot(
                             *id,
@@ -10955,14 +10878,10 @@ impl<'a> LiftContext<'a> {
                     }
                     // FrameSlot arithmetic
                     (StackVal::FrameSlot(id, base), StackVal::I32(delta)) => {
-                        if !self.prev_was_const {
-                            self.computed_frames.borrow_mut().insert(*id);
-                        }
                         self.stack
                             .push(StackVal::FrameSlot(*id, base.shift(-*delta)));
                     }
                     (StackVal::I32(delta), StackVal::FrameSlot(id, base)) => {
-                        self.computed_frames.borrow_mut().insert(*id);
                         self.stack.push(StackVal::FrameSlot(
                             *id,
                             SlotOffset {
@@ -13137,88 +13056,39 @@ impl<'a> LiftContext<'a> {
     /// answer is decided by the high half), and the mark is what lets the
     /// render read the compare in the `u32` domain.
     /// What a helper inlined here starts from when this walk is inside a
-    /// loop: the slots this pass stored a literal into (see
-    /// `pass_literal_slots`). `None` outside a loop.
+    /// loop: the selector the call being lifted proves its callee switches
+    /// on (see [`calls_on_a_literal_selector`]). `None` outside a loop.
     fn caller_loop_for_a_helper(&self) -> Option<LoopPass> {
         (self.loop_depth > 0 || self.in_caller_loop).then(|| LoopPass {
-            literal_slots: Rc::clone(&self.pass_literal_slots),
-            first_frame: self.pass_first_frame,
-            computed_frames: Rc::clone(&self.computed_frames),
-            loops_begun: Rc::clone(&self.loops_begun),
-            marks_at_loops: self.marks_at_loops,
+            selector: self.literal_selector_calls.get(&self.cur_instr).copied(),
         })
     }
 
-    /// A pass of a loop body starts here: no slot holds a literal this
-    /// pass stored, and the frames made from now on are this pass's.
-    fn start_loop_pass(&mut self) {
-        self.pass_literal_slots = Rc::default();
-        self.pass_first_frame = *self.next_frame_id.borrow();
-        self.loops_begun.set(self.loops_begun.get() + 1);
-        self.marks_at_loops = self.loops_begun.get();
-    }
-
-    /// Whether a switch's selector, computed by `pre`, is a constant this
-    /// pass of the loop made: `load(slot)`, less or plus a constant, of a
-    /// slot whose last store is a literal constant stored in this pass on
-    /// the way to here.
+    /// Whether a switch in a loop, whose selector the walk knows as the
+    /// constant `selector`, reads that constant on every pass: it is the
+    /// switch this helper's body opens with (`pre` computes its selector),
+    /// and the call that brought the walk here proved the selector from the
+    /// caller's code.
     ///
     /// In a loop a constant the walk knows may be the first pass's (see
-    /// [`Self::try_recognize_match`]). A literal stored in this pass, on
-    /// every path to the switch, with no store to the slot since, is the
-    /// same constant on every pass.
-    fn selector_is_this_passes_literal(
+    /// [`Self::try_recognize_match`]), and so may every address and every
+    /// branch the walk settled on one. The proof asks the walk nothing: it
+    /// reads the caller's instructions up to the call and the callee's
+    /// first ones (PR #300 review).
+    fn selector_is_the_tag_the_caller_stored(
         &self,
         pre: &[&super::structurize::StructuredBlock],
+        selector: i32,
     ) -> bool {
         use super::structurize::StructuredBlock as SB;
-        use crate::wasm::ir::WasmInstr as WI;
-        let (ptr, off) = match pre {
-            [
-                SB::Instruction(WI::LocalGet(p)),
-                SB::Instruction(WI::I32Load(off)),
-            ]
-            | [
-                SB::Instruction(WI::LocalGet(p)),
-                SB::Instruction(WI::I32Load(off)),
-                SB::Instruction(WI::I32Const(_)),
-                SB::Instruction(WI::I32Sub | WI::I32Add),
-            ] => (*p, *off),
-            _ => return false,
-        };
-        let Some(StackVal::FrameSlot(id, base)) = self.locals.get(ptr as usize) else {
+        let Some((head, proven)) = self.entry_selector else {
             return false;
         };
-        if !base.is_static() {
-            return false;
-        }
-        let Some(slot) = frame_slot_key(base.base, off) else {
-            return false;
-        };
-        let key = (*id, slot);
-        if *id < self.pass_first_frame
-            || self.marks_at_loops != self.loops_begun.get()
-            || self.computed_frames.borrow().contains(id)
-        {
-            return false;
-        }
-        let Some(&at) = self.pass_literal_slots.get(&key) else {
-            return false;
-        };
-        if self.slot_taints.borrow().contains_key(&key) {
-            return false;
-        }
-        let log = self.slot_write_log.borrow();
-        let Some(w) = log.get(at) else {
-            return false;
-        };
-        let stands = w.key == key
-            && w.width == 4
-            && !w.untaken
-            && log[at + 1..].iter().all(|l| l.key != key || l.untaken)
-            && self.frame_slots.borrow().get(&key) == Some(&w.new);
+        let stands = proven == selector
+            && matches!(pre.first(), Some(SB::Instruction(i))
+                if i as *const crate::wasm::ir::WasmInstr as usize == head);
         if stands {
-            cov_mark::hit!(constant_switch_on_this_passes_literal);
+            cov_mark::hit!(constant_switch_on_the_tag_its_caller_stored);
         }
         stands
     }
@@ -14805,7 +14675,6 @@ impl<'a> LiftContext<'a> {
                         c.loop_outer_ends = Rc::new(loop_outer_ends(body));
                         c.loop_pass_writes = this.inner_loop_pass_writes(body);
                         c.loop_pass_wpos = this.slot_write_log.borrow().len();
-                        c.start_loop_pass();
                         c.relay_index = relay_index;
                         c
                     });
@@ -18551,7 +18420,8 @@ impl<'a> LiftContext<'a> {
         }
         .filter(|&t| {
             if (self.loop_depth > 0 || self.in_caller_loop)
-                && !self.selector_is_this_passes_literal(&pre_br_instrs)
+                && !matches!(&scrutinee_val, StackVal::I32(c)
+                    if self.selector_is_the_tag_the_caller_stored(&pre_br_instrs, *c))
             {
                 cov_mark::hit!(constant_switch_in_a_loop_walks_every_arm);
                 return false;
@@ -20009,7 +19879,6 @@ impl<'a> LiftContext<'a> {
                         c.loop_outer_ends = Rc::new(loop_outer_ends(body));
                         c.loop_pass_writes = this.inner_loop_pass_writes(body);
                         c.loop_pass_wpos = this.slot_write_log.borrow().len();
-                        c.start_loop_pass();
                         c
                     });
                     let mut inner_stmts = inner_ctx.stmts;
@@ -22624,13 +22493,9 @@ fn lift_inline_call_in(
     }
     ctx.inline_depth = inline_depth + 1;
     ctx.in_caller_loop = caller_loop.is_some();
-    if let Some(pass) = caller_loop {
-        ctx.pass_literal_slots = pass.literal_slots;
-        ctx.pass_first_frame = pass.first_frame;
-        ctx.computed_frames = pass.computed_frames;
-        ctx.loops_begun = pass.loops_begun;
-        ctx.marks_at_loops = pass.marks_at_loops;
-    }
+    let entry_selector = caller_loop
+        .and_then(|pass| pass.selector)
+        .and_then(|(callee, selector)| (callee == target_idx).then_some(selector));
     ctx.func_index = Some(target_idx);
     ctx.frame_slots = frame_slots;
     ctx.next_frame_id = next_frame_id;
@@ -22740,7 +22605,10 @@ fn lift_inline_call_in(
     // and another tree may reuse the addresses.
     let body_end = register_inline_body_arms(&structured);
     if ctx.in_caller_loop {
-        ctx.unconditional_stores = Rc::new(top_level_stores(&structured));
+        ctx.literal_selector_calls = Rc::new(calls_on_a_literal_selector(wasm_module, &structured));
+        ctx.entry_selector = entry_selector
+            .zip(head_instruction(&structured))
+            .map(|(s, h)| (h, s));
     }
     ctx.at_body_top = true;
     ctx.lift_structured(&structured);
@@ -23624,37 +23492,187 @@ fn remap_bindings_in_stackval(
     }
 }
 
-/// What a pass of a loop body hands a helper inlined in it.
+/// What a walk inside a loop hands a helper inlined in it.
 struct LoopPass {
-    /// See `LiftContext::pass_literal_slots`.
-    literal_slots: Rc<HashMap<(u32, i32), usize>>,
-    /// See `LiftContext::pass_first_frame`.
-    first_frame: u32,
-    /// See `LiftContext::computed_frames`.
-    computed_frames: Rc<RefCell<HashSet<u32>>>,
-    /// See `LiftContext::loops_begun`.
-    loops_begun: Rc<Cell<u32>>,
-    marks_at_loops: u32,
+    /// The callee and the selector the call proves it switches on at once
+    /// (see [`calls_on_a_literal_selector`]).
+    selector: Option<(u32, i32)>,
 }
 
-/// The stores at the top level of a function's body, by address.
-fn top_level_stores(body: &[super::structurize::StructuredBlock]) -> HashSet<usize> {
+/// The switch function `func` opens with: `br_table` on `load(param +
+/// offset)`, less or plus a constant, before anything else runs. The
+/// parameter, the offset, and what is added to the loaded word.
+fn head_switch(module: &WasmModule, func: u32) -> Option<(u32, u32, i32)> {
+    use crate::wasm::ir::WasmInstr as W;
+    if module.imports.get_by_index(func).is_some() {
+        return None;
+    }
+    let params = module.get_func_type(func)?.params.len() as u32;
+    let body = &module.get_function(func)?.body;
+    let opened = body
+        .iter()
+        .take_while(|i| matches!(i, W::Block { .. }))
+        .count();
+    let (param, offset, added, table) = match body.get(opened..)? {
+        [
+            W::LocalGet(p),
+            W::I32Load(o),
+            W::I32Const(c),
+            op @ (W::I32Sub | W::I32Add),
+            table,
+            ..,
+        ] => {
+            let added = if matches!(op, W::I32Sub) {
+                c.checked_neg()?
+            } else {
+                *c
+            };
+            (*p, *o, added, table)
+        }
+        [W::LocalGet(p), W::I32Load(o), table, ..] => (*p, *o, 0, table),
+        _ => return None,
+    };
+    (opened > 0 && param < params && matches!(table, W::BrTable { .. }))
+        .then_some((param, offset, added))
+}
+
+/// The address of the first instruction a body runs, through the blocks it
+/// opens with.
+fn head_instruction(body: &[super::structurize::StructuredBlock]) -> Option<usize> {
+    use super::structurize::StructuredBlock as SB;
+    match body.first()? {
+        SB::Instruction(i) => Some(i as *const crate::wasm::ir::WasmInstr as usize),
+        SB::Block { body, .. } => head_instruction(body),
+        _ => None,
+    }
+}
+
+/// The calls in `body` whose callee switches at once on a literal the
+/// caller has just stored, by the call's address: the callee, and the
+/// selector its switch reads.
+///
+/// Read from the instructions alone, so it holds on every execution of the
+/// call, in a loop or not, whatever the walk knows of the values:
+///
+/// ```text
+/// local.get F   i32.const L   i32.store o     ;; the tag
+/// (local.get F  <a local or a constant>  <store>)*   ;; other fields of F
+/// <one push for each argument>                ;; the selector's: F, or F + c
+/// call G        ;; G: br_table (i32.load o' (param)) .., o == c + o'
+/// ```
+///
+/// - Everything from the tag's store to the call is one run of plain
+///   instructions: no branch enters or leaves it.
+/// - The stores between are through `F` at offsets that do not overlap the
+///   tag's four bytes; an argument's push is a local, a constant, or a
+///   local plus a constant, and may copy itself to a local other than `F`.
+///   So nothing writes the tag, or `F`, before the call.
+/// - `G` loads the selector before anything else runs
+///   ([`head_switch`]), from `F + c + o'`: the address the tag was stored
+///   at. (The store did not trap, so `F + o` is in memory and `F + c` does
+///   not wrap.)
+fn calls_on_a_literal_selector(
+    module: &WasmModule,
+    body: &[super::structurize::StructuredBlock],
+) -> HashMap<usize, (u32, i32)> {
     use super::structurize::StructuredBlock as SB;
     use crate::wasm::ir::WasmInstr as W;
-    body.iter()
-        .filter_map(|b| match b {
-            SB::Instruction(
-                i @ (W::I32Store(_)
-                | W::I64Store(_)
-                | W::I32Store8(_)
-                | W::I32Store16(_)
-                | W::I64Store8(_)
-                | W::I64Store16(_)
-                | W::I64Store32(_)),
-            ) => Some(i as *const W as usize),
+    // One argument's push ending before `end`: where it starts, the local
+    // and constant it adds up (`None`: a constant), the local it copies to.
+    type Push = (usize, Option<(u32, u32)>, Option<u32>);
+    fn push(list: &[SB], end: usize) -> Option<Push> {
+        let at = |back: usize| match list.get(end.checked_sub(back)?)? {
+            SB::Instruction(i) => Some(i),
             _ => None,
-        })
-        .collect()
+        };
+        let (tee, end_back) = match at(1)? {
+            W::LocalTee(y) => (Some(*y), 1),
+            _ => (None, 0),
+        };
+        let at = |back: usize| at(back + end_back);
+        match (at(1)?, at(2), at(3)) {
+            (W::I32Add, Some(W::I32Const(c)), Some(W::LocalGet(x))) if *c >= 0 => {
+                Some((end - end_back - 3, Some((*x, *c as u32)), tee))
+            }
+            (W::LocalGet(x), _, _) => Some((end - end_back - 1, Some((*x, 0)), tee)),
+            (W::I32Const(_) | W::I64Const(_), _, _) if tee.is_none() => Some((end - 1, None, None)),
+            _ => None,
+        }
+    }
+    fn proven(module: &WasmModule, list: &[SB], call: usize, callee: u32) -> Option<i32> {
+        let (param, offset, added) = head_switch(module, callee)?;
+        let params = module.get_func_type(callee)?.params.len();
+        let mut end = call;
+        let mut selector = None;
+        let mut copied_to = Vec::new();
+        for p in (0..params).rev() {
+            let (start, value, tee) = push(list, end)?;
+            if p as u32 == param {
+                selector = value;
+            }
+            copied_to.extend(tee);
+            end = start;
+        }
+        let (frame, delta) = selector?;
+        if copied_to.contains(&frame) {
+            return None;
+        }
+        let tag_at = delta.checked_add(offset)?;
+        // The stores before the arguments, last first, up to the tag's.
+        loop {
+            let [
+                SB::Instruction(W::LocalGet(base)),
+                SB::Instruction(value),
+                SB::Instruction(store),
+            ] = list.get(end.checked_sub(3)?..end)?
+            else {
+                return None;
+            };
+            let (at, width) = match store {
+                W::I32Store8(o) | W::I64Store8(o) => (*o, 1u32),
+                W::I32Store16(o) | W::I64Store16(o) => (*o, 2),
+                W::I32Store(o) | W::I64Store32(o) => (*o, 4),
+                W::I64Store(o) => (*o, 8),
+                _ => return None,
+            };
+            if *base != frame {
+                return None;
+            }
+            match (store, value) {
+                (W::I32Store(_), W::I32Const(tag)) if at == tag_at => {
+                    return tag.checked_add(added);
+                }
+                (_, W::LocalGet(_) | W::I32Const(_) | W::I64Const(_))
+                    if at.checked_add(width)? <= tag_at || tag_at.checked_add(4)? <= at => {}
+                _ => return None,
+            }
+            end -= 3;
+        }
+    }
+    fn walk(module: &WasmModule, list: &[SB], out: &mut HashMap<usize, (u32, i32)>) {
+        for (at, block) in list.iter().enumerate() {
+            match block {
+                SB::Instruction(call @ W::Call(callee)) => {
+                    if let Some(selector) = proven(module, list, at, *callee) {
+                        out.insert(call as *const W as usize, (*callee, selector));
+                    }
+                }
+                SB::Block { body, .. } | SB::Loop { body, .. } => walk(module, body, out),
+                SB::IfElse {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    walk(module, then_body, out);
+                    walk(module, else_body, out);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    walk(module, body, &mut out);
+    out
 }
 
 /// Whether function `func` only copies: it is defined in the module, calls
@@ -64504,138 +64522,246 @@ mod tests {
         }
     }
 
-    /// Issue #68: in a loop a switch folds on its selector only where the
-    /// selector is a literal this pass stored and nothing has stored to the
-    /// slot since (aqua-rewards' setter writes its key's tag and clones the
-    /// key in a caller's loop).
+    /// Issue #68, PR #300 review: a call is proven to hand its callee the
+    /// selector it switches on from the instructions alone. The caller
+    /// stores a literal tag through a local, stores nothing over it, and
+    /// passes that local; the callee loads the tag before anything else
+    /// runs (aqua-rewards' setter writes its key's tag and clones the key).
     #[test]
-    fn a_switch_in_a_loop_folds_only_on_a_literal_this_pass_stored() {
-        use super::super::structurize::StructuredBlock as SB;
-        use crate::wasm::ir::WasmInstr as WI;
-        let m = vec_iter_module();
-        let reg = empty_registry();
-        let rt = None;
-        let pre = [
-            SB::Instruction(WI::LocalGet(0)),
-            SB::Instruction(WI::I32Load(8)),
-            SB::Instruction(WI::I32Const(1)),
-            SB::Instruction(WI::I32Sub),
-        ];
-        let pre: Vec<&SB> = pre.iter().collect();
-        // What is set up before the store (a literal, four bytes wide, at
-        // the top level of a helper inlined in a loop, into a frame made in
-        // this pass), then what follows it.
-        let stands_at =
-            |width: u32, before: &dyn Fn(&mut LiftContext), then: &dyn Fn(&mut LiftContext)| {
-                let frame = StackVal::FrameSlot(1, SlotOffset::at(16));
-                let mut ctx = LiftContext::new(&m, &reg, &[], &rt, vec![frame], 0);
-                ctx.in_caller_loop = true;
-                ctx.pass_first_frame = 1;
-                ctx.cur_instr = 7;
-                ctx.unconditional_stores = Rc::new(HashSet::from([7]));
-                ctx.literal_store = true;
-                before(&mut ctx);
-                ctx.store_frame_slot(1, 24, StackVal::I32(4), width);
-                then(&mut ctx);
-                ctx.selector_is_this_passes_literal(&pre)
-            };
-        let stands = |before: &dyn Fn(&mut LiftContext)| stands_at(4, before, &|_| {});
-        let after = |then: &dyn Fn(&mut LiftContext)| stands_at(4, &|_| {}, then);
-        {
-            cov_mark::check!(constant_switch_on_this_passes_literal);
-            assert!(stands(&|_| {}));
+    fn a_call_is_proven_to_hand_its_callee_the_tag_it_switches_on() {
+        let module = |callee: &str, caller: &str| {
+            let wat = format!(
+                r#"(module
+                (memory 1)
+                (global $sp (mut i32) (i32.const 1048576))
+                (func $g (param i32 i32) (local $l i32)
+                    {callee})
+                (func $nop)
+                (func $s (param i32 i64) (local $f i32) (local $x i32)
+                    global.get $sp i32.const 80 i32.sub local.tee $f global.set $sp
+                    {caller}))"#
+            );
+            WasmModule::parse(&wat::parse_str(wat).expect("wat parses")).expect("module parses")
+        };
+        // The key's clone: a switch on the tag, less one, as the first
+        // thing the function does.
+        let clone = "block block
+                local.get 1 i32.load i32.const 1 i32.sub
+                br_table 0 1
+            end
+            local.get 0 i32.const 0 i32.store
+            return
+            end
+            local.get 0 i32.const 1 i32.store";
+        let proven = |callee: &str, caller: &str| {
+            let m = module(callee, caller);
+            let body = super::super::structurize::structurize(&m.get_function(2).unwrap().body);
+            let calls = calls_on_a_literal_selector(&m, &body);
+            assert!(calls.len() <= 1);
+            calls.into_values().next()
+        };
+        // aqua-rewards' setter: the fields, the tag last, then the copy's
+        // address and the record's.
+        let args = "local.get $f i32.const 48 i32.add local.tee $x
+            local.get $f
+            call $g";
+        let setter = format!(
+            "local.get $f local.get 1 i64.store offset=8
+            local.get $f local.get 0 i32.store offset=4
+            local.get $f i32.const 4 i32.store
+            {args}"
+        );
+        assert_eq!(proven(clone, &setter), Some((0, 3)));
+        // The tag first, and the record further into the frame.
+        assert_eq!(
+            proven(
+                clone,
+                "local.get $f i32.const 7 i32.store offset=16
+                local.get $f local.get 0 i32.store offset=20
+                local.get $f local.get 1 i64.store offset=24
+                local.get $x
+                local.get $f i32.const 16 i32.add
+                call $g"
+            ),
+            Some((0, 6))
+        );
+        // What comes between the tag's store and the call, or in place of
+        // either.
+        let with = |tag: &str, between: &str| proven(clone, &format!("{tag}\n{between}\n{args}"));
+        let tag = "local.get $f i32.const 4 i32.store";
+        assert_eq!(with(tag, ""), Some((0, 3)));
+        for (why, tag, between) in [
+            (
+                "a store over the tag",
+                tag,
+                "local.get $f local.get 0 i32.store offset=2",
+            ),
+            (
+                "a wide store over the tag",
+                "local.get $f i32.const 4 i32.store offset=4",
+                "local.get $f local.get 1 i64.store",
+            ),
+            (
+                "a store through another local",
+                tag,
+                "local.get $x local.get 0 i32.store offset=8",
+            ),
+            (
+                "a store of a computed value",
+                tag,
+                "local.get $f local.get 0 i32.const 1 i32.add i32.store offset=8",
+            ),
+            ("a call", tag, "call $nop"),
+            ("a block", tag, "block nop end"),
+            (
+                "a tag that is no literal",
+                "local.get $f local.get 0 i32.store",
+                "",
+            ),
+            (
+                "a tag at another offset",
+                "local.get $f i32.const 4 i32.store offset=4",
+                "",
+            ),
+            ("a narrower tag", "local.get $f i32.const 4 i32.store8", ""),
+            ("a wider tag", "local.get $f i64.const 4 i64.store", ""),
+            ("no tag", "", ""),
+        ] {
+            assert_eq!(with(tag, between), None, "{why}");
         }
-        // Outside a loop nothing is marked: the fold there needs no mark.
-        assert!(!stands(&|ctx| ctx.in_caller_loop = false));
-        // A computed value that is a constant here, and a wider store.
-        assert!(!stands(&|ctx| ctx.literal_store = false));
-        assert!(!stands_at(8, &|_| {}, &|_| {}));
-        // A store inside a block, which a branch may skip (PR #300 review):
-        // only a store at the top level of the helper is taken.
-        assert!(!stands(&|ctx| ctx.cur_instr = 8));
-        // A frame older than this pass of the loop (PR #300 review): a
-        // local the loop moves may point somewhere else in the next pass.
-        assert!(!stands(&|ctx| ctx.pass_first_frame = 2));
-        assert!(!after(&|ctx| ctx.pass_first_frame = 2));
-        // An address in the frame computed from anything but a literal (PR
-        // #300 review): the walk knows its first-pass value only, so not
-        // which slot a store through it, or the selector's load, is at.
-        assert!(!stands(&|ctx| {
-            ctx.computed_frames.borrow_mut().insert(1);
-        }));
-        assert!(!after(&|ctx| {
-            ctx.computed_frames.borrow_mut().insert(1);
-        }));
-        assert!(after(&|ctx| {
-            ctx.computed_frames.borrow_mut().insert(2);
-        }));
-        // A loop walked since the store, in any context: it may have
-        // stored to the slot through a pointer it moves.
-        assert!(!after(&|ctx| ctx.loops_begun.set(1)));
-        // A later store of anything else, by this walk or by another that
-        // shares the log (an `if` arm, a helper).
-        assert!(!after(&|ctx| {
-            ctx.literal_store = false;
-            ctx.store_frame_slot(1, 24, StackVal::Unknown, 4);
-        }));
-        assert!(!after(&|ctx| {
-            let key = (1, 24);
-            ctx.slot_write_log.borrow_mut().push(SlotWrite {
-                key,
-                prev: None,
-                new: StackVal::I32(4),
-                width: 4,
-                depth: 1,
-                at: 0,
-                untaken: false,
-            });
-        }));
-        // The slot no longer holds it (a call the walk does not follow).
-        assert!(!after(&|ctx| {
-            ctx.frame_slots
-                .borrow_mut()
-                .insert((1, 24), StackVal::Unknown);
-        }));
-        // A new pass of a loop starts with no mark.
-        assert!(!after(&|ctx| {
-            ctx.pass_literal_slots = Rc::default();
-        }));
-        // Another selector: a different slot, and one that is not a load.
-        let other = [
-            SB::Instruction(WI::LocalGet(0)),
-            SB::Instruction(WI::I32Load(12)),
-        ];
-        let frame = StackVal::FrameSlot(1, SlotOffset::at(16));
-        let mut ctx = LiftContext::new(&m, &reg, &[], &rt, vec![frame], 0);
-        ctx.in_caller_loop = true;
-        ctx.pass_first_frame = 1;
-        ctx.cur_instr = 7;
-        ctx.unconditional_stores = Rc::new(HashSet::from([7]));
-        ctx.literal_store = true;
-        ctx.store_frame_slot(1, 24, StackVal::I32(4), 4);
-        assert!(!ctx.selector_is_this_passes_literal(&other.iter().collect::<Vec<_>>()));
-        let not_a_load = [SB::Instruction(WI::LocalGet(0))];
-        assert!(!ctx.selector_is_this_passes_literal(&not_a_load.iter().collect::<Vec<_>>()));
-        // The same slot through the first selector still stands.
-        assert!(ctx.selector_is_this_passes_literal(&pre));
-        // A pass of a loop starts with no mark, and with the frames made
-        // before it too old to take one.
-        *ctx.next_frame_id.borrow_mut() = 2;
-        ctx.start_loop_pass();
-        assert!(!ctx.selector_is_this_passes_literal(&pre));
-        ctx.store_frame_slot(1, 24, StackVal::I32(4), 4);
-        assert!(!ctx.selector_is_this_passes_literal(&pre));
+        // The arguments: the selector's is the local the tag went through.
+        for (why, args) in [
+            ("another local", "local.get $f local.get $x call $g"),
+            (
+                "a computed address",
+                "local.get $x local.get $f local.get 0 i32.add call $g",
+            ),
+            (
+                "the local moved by an argument",
+                "local.get $f i32.const 48 i32.add local.tee $f local.get $f call $g",
+            ),
+            (
+                "the local moved before the call",
+                "local.get $x local.set $f local.get $x local.get $f call $g",
+            ),
+        ] {
+            assert_eq!(proven(clone, &format!("{tag}\n{args}")), None, "{why}");
+        }
+        // The callee: the switch on the parameter's word is what it opens
+        // with.
+        let m = module(clone, &setter);
+        assert_eq!(head_switch(&m, 0), Some((1, 0, -1)));
+        assert_eq!(head_switch(&m, 1), None);
+        let opens_with = |head: &str| {
+            let callee = format!("block block {head} br_table 0 1 end end");
+            (
+                head_switch(&module(&callee, &setter), 0),
+                proven(&callee, &setter),
+            )
+        };
+        assert_eq!(
+            opens_with("local.get 1 i32.load"),
+            (Some((1, 0, 0)), Some((0, 4)))
+        );
+        assert_eq!(
+            opens_with("local.get 1 i32.load i32.const 2 i32.add"),
+            (Some((1, 0, 2)), Some((0, 6)))
+        );
+        // Another word of the record, which the tag was not stored at.
+        assert_eq!(
+            opens_with("local.get 1 i32.load offset=4"),
+            (Some((1, 4, 0)), None)
+        );
+        for (why, head) in [
+            (
+                "a store first",
+                "local.get 0 i32.const 9 i32.store local.get 1 i32.load",
+            ),
+            ("a local that is no parameter", "local.get $l i32.load"),
+            ("a narrower load", "local.get 1 i32.load8_u"),
+            ("the parameter itself", "local.get 1"),
+            ("a product", "local.get 1 i32.load i32.const 2 i32.mul"),
+        ] {
+            assert_eq!(opens_with(head), (None, None), "{why}");
+        }
+        // Not opened by a block: the switch is not the body's first thing.
+        let late = "local.get 0 i32.const 9 i32.store
+            block block local.get 1 i32.load br_table 0 1 end end";
+        assert_eq!(head_switch(&module(late, &setter), 0), None);
     }
 
-    /// PR #300 review: a helper called in a loop stores two literals in
-    /// its frame and switches on the one a pointer names. Where the pointer
-    /// is the frame plus a literal, the switch folds; where it is the frame
-    /// plus the caller's loop counter, the counter the walk knows is the
-    /// first pass's, and every arm is walked.
+    /// Issue #68, PR #300 review: in a loop a switch folds on a constant
+    /// only where its caller's code proves the constant. What the walk
+    /// knows of a frame's slots proves nothing there: a slot's address may
+    /// be picked by the loop counter, which the walk knows at its first
+    /// value only, through arithmetic, a `select` or a branch.
     #[test]
-    fn a_switch_on_a_slot_the_loop_counter_picks_is_not_folded() {
-        let module = |pointer: &str| {
-            let wat = format!(
+    fn a_switch_in_a_loop_folds_only_on_the_tag_its_caller_stored() {
+        let lift = |wat: String| {
+            let m = WasmModule::parse(&wat::parse_str(wat).expect("wat parses"))
+                .expect("module parses");
+            let last = m.num_imported_functions + m.functions.len() as u32 - 1;
+            let seq = super::super::structurize::structurize(&m.get_function(last).unwrap().body);
+            let reg = empty_registry();
+            let rt = None;
+            let locals = vec![StackVal::WasmParam(0), StackVal::I32(0), StackVal::I32(0)];
+            let mut ctx = LiftContext::new(&m, &reg, &[], &rt, locals, 1);
+            ctx.lift_structured(&seq);
+        };
+        // A helper stores a record's tag and hands the record to its copy,
+        // in a loop.
+        let copied = |tag: &str| {
+            format!(
+                r#"(module
+                (memory 1)
+                (global $sp (mut i32) (i32.const 1048576))
+                (func $copy (param i32 i32)
+                    block
+                        block
+                            block
+                                local.get 1 i32.load i32.const 1 i32.sub
+                                br_table 0 1 2
+                            end
+                            local.get 0 i32.const 222 i32.store
+                            return
+                        end
+                        local.get 0 i32.const 333 i32.store
+                        return
+                    end
+                    local.get 0 i32.const 444 i32.store)
+                (func $set (param $out i32) (param $v i32) (local $f i32)
+                    global.get $sp i32.const 16 i32.sub local.tee $f global.set $sp
+                    local.get $f local.get $v i32.store offset=4
+                    local.get $f {tag} i32.store
+                    local.get $out
+                    local.get $f
+                    call $copy
+                    local.get $f i32.const 16 i32.add global.set $sp)
+                (func (param i32) (local $i i32) (local $f i32)
+                    global.get $sp i32.const 16 i32.sub local.tee $f global.set $sp
+                    loop
+                        local.get $f local.get $i i32.const 2 i32.add call $set
+                        local.get $i i32.const 1 i32.add local.tee $i
+                        local.get 0 i32.lt_u
+                        br_if 0
+                    end))"#
+            )
+        };
+        {
+            cov_mark::check!(constant_switch_on_the_tag_its_caller_stored);
+            lift(copied("i32.const 2"));
+        }
+        {
+            // The tag made from the loop counter: a constant to the walk.
+            cov_mark::check_count!(constant_switch_on_the_tag_its_caller_stored, 0);
+            cov_mark::check!(constant_switch_in_a_loop_walks_every_arm);
+            lift(copied("local.get $v"));
+        }
+        // A helper that stores two literals in its own frame and switches
+        // on the one a pointer names. Whatever the pointer is made of, no
+        // caller's code proves the selector.
+        let picked = |pointer: &str| {
+            format!(
                 r#"(module
                 (memory 1)
                 (global $sp (mut i32) (i32.const 1048576))
@@ -64666,68 +64792,28 @@ mod tests {
                         local.get 0 i32.lt_u
                         br_if 0
                     end))"#
-            );
-            WasmModule::parse(&wat::parse_str(wat).expect("wat parses")).expect("module parses")
+            )
         };
-        let lift = |m: &WasmModule| {
-            let seq = super::super::structurize::structurize(&m.get_function(1).unwrap().body);
-            let reg = empty_registry();
-            let rt = None;
-            let locals = vec![StackVal::WasmParam(0), StackVal::I32(0), StackVal::I32(0)];
-            let mut ctx = LiftContext::new(m, &reg, &[], &rt, locals, 1);
-            ctx.lift_structured(&seq);
-        };
-        {
-            cov_mark::check!(constant_switch_on_this_passes_literal);
-            lift(&module("local.get $f i32.const 8 i32.add"));
-        }
         for pointer in [
+            "local.get $f i32.const 8 i32.add",
             "local.get $f local.get $i i32.const 3 i32.shl i32.add",
             "local.get $i i32.const 3 i32.shl local.get $f i32.add",
             "local.get $f local.get $i i32.add",
+            "local.get $f i32.const 8 i32.add local.get $f local.get $i select",
+            "local.get $f local.set $p
+             local.get $i if local.get $f i32.const 8 i32.add local.set $p end
+             local.get $p",
+            "local.get $f local.set $p
+             block
+                 local.get $i i32.eqz br_if 0
+                 local.get $f i32.const 8 i32.add local.set $p
+             end
+             local.get $p",
         ] {
-            cov_mark::check_count!(constant_switch_on_this_passes_literal, 0);
+            cov_mark::check_count!(constant_switch_on_the_tag_its_caller_stored, 0);
             cov_mark::check!(constant_switch_in_a_loop_walks_every_arm);
-            lift(&module(pointer));
+            lift(picked(pointer));
         }
-    }
-
-    /// PR #300 review: only a store at the top level of a helper's body
-    /// runs whenever the code after it does.
-    #[test]
-    fn only_a_top_level_store_is_unconditional() {
-        let wasm = wat::parse_str(
-            r#"(module
-                (memory 1)
-                (func (param i32 i32)
-                    local.get 0 i32.const 1 i32.store
-                    block
-                        local.get 1 br_if 0
-                        local.get 0 i32.const 2 i32.store offset=4
-                    end
-                    local.get 0 i64.const 3 i64.store offset=8))"#,
-        )
-        .expect("wat parses");
-        let m = WasmModule::parse(&wasm).expect("module parses");
-        let seq = super::super::structurize::structurize(&m.get_function(0).unwrap().body);
-        let stores = top_level_stores(&seq);
-        assert_eq!(stores.len(), 2);
-        let mut all = 0;
-        fn count(seq: &[super::super::structurize::StructuredBlock], all: &mut usize) {
-            use super::super::structurize::StructuredBlock as SB;
-            for b in seq {
-                match b {
-                    SB::Instruction(
-                        crate::wasm::ir::WasmInstr::I32Store(_)
-                        | crate::wasm::ir::WasmInstr::I64Store(_),
-                    ) => *all += 1,
-                    SB::Block { body, .. } | SB::Loop { body, .. } => count(body, all),
-                    _ => {}
-                }
-            }
-        }
-        count(&seq, &mut all);
-        assert_eq!(all, 3);
     }
 
     #[test]

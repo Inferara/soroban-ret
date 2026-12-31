@@ -10875,7 +10875,7 @@ fn a_loop_with_another_way_out_is_not_given_the_functions_end() {
 #[test]
 fn aqua_rewards_writes_a_reward_page_under_its_key() {
     let wasm = include_bytes!("../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm");
-    cov_mark::check!(constant_switch_on_this_passes_literal);
+    cov_mark::check!(constant_switch_on_the_tag_its_caller_stored);
     cov_mark::check!(word_copy_logs_the_low_slot_at_its_width);
     cov_mark::check!(key_read_where_its_variable_held_it);
     cov_mark::check!(unread_element_read_still_traps);
