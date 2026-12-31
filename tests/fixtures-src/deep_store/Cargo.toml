@@ -1,0 +1,31 @@
+# Source for the `tests/fixtures/sdk30_1/test_deep_store.wasm` fixture
+# (issue #68).
+#
+# Three functions that store their `i128` argument after a check. Built at
+# `opt-level = "z"` with no LTO and not passed through `wasm-opt`
+# (`WASM_OPT=wasm-opt WASM_OPT_LEVEL=-O0 scripts/build-fixtures-sdk.sh
+# 30.1.0 deep_store`): nothing of the SDK is inlined, so the argument's
+# encode sits six calls deep, behind helpers that only hand their arguments
+# on. Following such a helper where it returns a value wrote the store's
+# value as the result of the call before it; the value is a hole.
+# Standalone (`[workspace]`) so it is not pulled into the main cargo
+# workspace.
+[package]
+name = "test_deep_store"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = "=26.0.1"
+
+[profile.release]
+opt-level = "z"
+overflow-checks = true
+panic = "abort"
+
+[workspace]

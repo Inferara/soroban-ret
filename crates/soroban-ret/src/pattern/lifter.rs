@@ -6711,7 +6711,9 @@ impl<'a> LiftContext<'a> {
     /// can't be bounded (a loop-indexed address, or a callee whose writes
     /// through the argument the scan can't follow).
     fn opaque_call_frame_args(&self, target: u32, args: &[StackVal]) -> Vec<OpaqueFrameArg> {
-        if self.inline_depth < MAX_INLINE_CALL_DEPTH || only_copies(self.wasm_module, target) {
+        if self.inline_depth < MAX_INLINE_CALL_DEPTH
+            || followed_past_the_depth_limit(self.wasm_module, target, self.inline_depth)
+        {
             return Vec::new();
         }
         args.iter()
@@ -10494,8 +10496,17 @@ impl<'a> LiftContext<'a> {
                             // match and renders `todo!("unknown value")`).
                             handled
                         } else if self.inline_depth < MAX_INLINE_CALL_DEPTH
-                            || only_copies(self.wasm_module, *target_idx)
+                            || followed_past_the_depth_limit(
+                                self.wasm_module,
+                                *target_idx,
+                                self.inline_depth,
+                            )
                         {
+                            if self.inline_depth >= MAX_INLINE_CALL_DEPTH
+                                && !only_copies(self.wasm_module, *target_idx)
+                            {
+                                cov_mark::hit!(forwarding_helper_followed_past_the_depth_limit);
+                            }
                             // Observe a fallible storage-get helper before inlining
                             // loses its error code + value to a husk; the recorded
                             // info rebuilds `.ok_or(..)` in `lift_function_body`.
@@ -22626,7 +22637,9 @@ fn lift_inline_call_in(
     // Defence in depth: the only current call-site already gates on the
     // depth, but a future caller could forget. Bail out cleanly rather than
     // recursing past the bound.
-    if inline_depth >= MAX_INLINE_CALL_DEPTH && !only_copies(wasm_module, target_idx) {
+    if inline_depth >= MAX_INLINE_CALL_DEPTH
+        && !followed_past_the_depth_limit(wasm_module, target_idx, inline_depth)
+    {
         return InlineResult {
             content: None,
             memory_stores: Vec::new(),
@@ -23943,6 +23956,52 @@ fn only_copies(module: &WasmModule, func: u32) -> bool {
                 )
             })
         })
+}
+
+/// How many calls past [`MAX_INLINE_CALL_DEPTH`] a helper that only hands
+/// its arguments on is followed.
+const FORWARDING_CALLS_PAST_THE_LIMIT: u32 = 2;
+
+/// Whether function `func` only hands its arguments on: it is defined in
+/// the module, returns nothing, has no control flow, no local of its own
+/// it writes, and touches neither memory nor a global. All it does is in
+/// the calls it makes, with its arguments, constants and a `u32` packed as
+/// a `Val`.
+///
+/// One that returns a value is not taken. Its caller, five calls deep, may
+/// hold that value in a variable of its own that the output never
+/// declares; unfollowed, the value is unknown, which is what the output
+/// can say (`test_deep_store`: a store's value came out as the result of
+/// the call before it).
+fn only_forwards(module: &WasmModule, func: u32) -> bool {
+    use crate::wasm::ir::WasmInstr as W;
+    module.imports.get_by_index(func).is_none()
+        && module
+            .get_func_type(func)
+            .is_some_and(|t| t.results.is_empty())
+        && module.get_function(func).is_some_and(|f| {
+            f.body.len() <= 64
+                && f.body.iter().enumerate().all(|(at, i)| match i {
+                    W::LocalGet(_)
+                    | W::I32Const(_)
+                    | W::I64Const(_)
+                    | W::I64ExtendI32U
+                    | W::I64Shl
+                    | W::I64Or
+                    | W::Call(_)
+                    | W::Drop => true,
+                    W::End => at + 1 == f.body.len(),
+                    _ => false,
+                })
+        })
+}
+
+/// Whether a call to `func` made at `inline_depth`, at or past
+/// [`MAX_INLINE_CALL_DEPTH`], is followed all the same.
+fn followed_past_the_depth_limit(module: &WasmModule, func: u32, inline_depth: u32) -> bool {
+    only_copies(module, func)
+        || (inline_depth < MAX_INLINE_CALL_DEPTH + FORWARDING_CALLS_PAST_THE_LIMIT
+            && only_forwards(module, func))
 }
 
 /// A frame address handed to a call the lift doesn't follow: the frame and
@@ -67826,5 +67885,62 @@ mod tests {
             body: vec![SB::Instruction(WI::Nop)],
         }]);
         assert_eq!(format!("{:?}", ctx.stmts), format!("{:?}", vec![hole]));
+    }
+
+    /// Issue #68: a helper that only hands its arguments on is followed up
+    /// to two calls past the depth limit (the Blend pools extend a key's
+    /// lifetime through two of them before reading it, and the key's record
+    /// went unknown with the unfollowed call). One that writes a local,
+    /// touches memory or a global, branches, computes or returns a value
+    /// is not.
+    #[test]
+    fn only_a_helper_that_hands_its_arguments_on_is_followed_past_the_depth_limit() {
+        let wasm = wat::parse_str(
+            r#"(module
+                (import "x" "y" (func (param i64 i64) (result i64)))
+                (memory 1)
+                (global $sp (mut i32) (i32.const 1048576))
+                (func (param i32 i32)
+                    local.get 0 i64.const 1 local.get 1 call 2)
+                (func (param i32 i64 i32)
+                    local.get 0 i64.load
+                    local.get 2 i64.extend_i32_u i64.const 32 i64.shl i64.const 4 i64.or
+                    call 0 drop)
+                (func (param i32 i32)
+                    local.get 0 i32.const 8 i32.add local.get 1 call 1)
+                (func (param i32 i32)
+                    local.get 1 if local.get 0 local.get 1 call 1 end)
+                (func (param i32 i32)
+                    local.get 1 local.set 0 local.get 0 local.get 1 call 1)
+                (func (param i32 i32)
+                    global.get $sp local.get 1 call 1)
+                (func (param i32 i32)
+                    local.get 0 local.get 1 i32.store)
+                (func (param i32 i64 i64) (result i64)
+                    local.get 1 local.get 2 call 0))"#,
+        )
+        .expect("wat parses");
+        let m = WasmModule::parse(&wasm).expect("module parses");
+        assert!(only_forwards(&m, 1));
+        // The import; a load; an add; an `if`; a local written; a global
+        // read; a store; one that returns what it is handed back.
+        for f in [0, 2, 3, 4, 5, 6, 7, 8] {
+            assert!(!only_forwards(&m, f), "function {f}");
+        }
+        // Followed at the limit and one call past it, and no further.
+        for (depth, followed) in [
+            (MAX_INLINE_CALL_DEPTH, true),
+            (MAX_INLINE_CALL_DEPTH + 1, true),
+            (MAX_INLINE_CALL_DEPTH + 2, false),
+        ] {
+            assert_eq!(
+                followed_past_the_depth_limit(&m, 1, depth),
+                followed,
+                "{depth}"
+            );
+        }
+        // One that only copies is followed at any depth, as before; one
+        // that does neither at none.
+        assert!(!followed_past_the_depth_limit(&m, 2, MAX_INLINE_CALL_DEPTH));
     }
 }

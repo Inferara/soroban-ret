@@ -62,7 +62,7 @@ run `soroban-ret --info <fixture>` to read it back.
 | `test_contracttrait_path_super.wasm` | rs-soroban-sdk | Trait referenced via `super::` path |
 | `test_workspace_contract.wasm` | rs-soroban-sdk | Multi-crate workspace contract |
 | `sdk30/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the five fixtures-src contracts rebuilt with soroban-sdk 30.0.0 (see below) |
-| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and thirty-seven small contracts built only that way (see below) |
+| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and thirty-eight small contracts built only that way (see below) |
 
 ## Rebuilds with newer SDKs (`sdk30/`)
 
@@ -400,8 +400,16 @@ Two more whose check went missing from the output altogether
   (`a_constant_i128_field_of_a_struct_key_is_its_value`). `sweep` builds a
   key for each element of a list and `allowance` reads one with a default:
   both name the variant and leave the struct a hole.
+- `test_deep_store.wasm` (`tests/fixtures-src/deep_store`): three
+  functions that store their `i128` argument after a check, at `opt-level
+  = "z"` with no LTO and not passed through `wasm-opt`, so nothing of the
+  SDK is inlined and the argument's encode sits six calls deep. The
+  stored value is a hole, and never the result of the call before it
+  (`a_value_six_calls_deep_is_a_hole_not_the_call_before_it`). The check
+  before the store is not in the output either (issue #66); the hole
+  stops every run of these functions before that can matter.
 
-Sixteen of the thirty-seven carry holes, so the compile-back gate skips them
+Seventeen of the thirty-eight carry holes, so the compile-back gate skips them
 (not `test_bounded_store`, `test_flag_store`, `test_checked_flag`,
 `test_checked_len`, `test_u32_above`, `test_u32_at`, `test_u32_error`,
 `test_arm_u32`, `test_arm_i32`, `test_i32_at`, `test_i32_pick`,

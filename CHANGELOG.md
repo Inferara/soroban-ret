@@ -7,6 +7,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a read six calls deep lost its key, and the `extend_ttl` before it was missing (issue #68)
+
+Each Blend pool reads a reserve as `extend_ttl(&key, ..); get(&key)`. In
+the loop over a request's reserves that read is six calls deep, one past
+how deep calls are followed, and it came out as
+
+```rust
+                    env.storage()
+                        .persistent()
+                        .get::<soroban_sdk::Val, Val>(todo!("unknown value"))
+                        .unwrap();
+```
+
+The `extend_ttl` is two small helpers that only hand the key's address
+on. The first was the call not followed: its effect was missing from the
+output, and since it was given the address of the key's record, the
+record counted as overwritten and the read after it had no key. The read
+is now
+
+```rust
+                    env.storage().persistent().extend_ttl(
+                        &PoolDataKey::ResConfig(todo!("unknown value")),
+                        777600,
+                        794880,
+                    );
+                    env.storage()
+                        .persistent()
+                        .get::<_, Val>(&PoolDataKey::ResConfig(todo!("unknown value")))
+                        .unwrap();
+```
+
+A helper that only hands its arguments on is followed up to two calls
+past the limit. It returns nothing, has no control flow, writes no
+local, and touches neither memory nor a global: all it does is in the
+calls it makes, with its arguments, constants and a `u32` packed as a
+`Val`. What it calls is judged as any call at that depth is.
+
+One that returns a value is left unfollowed. Followed, it gave a wrong
+value in a build where nothing of the SDK is inlined: a function that
+stores its `i128` argument came out as `set(&f, &sequence)`, the result
+of the call before the store. The new fixture `test_deep_store` holds
+that value to a hole.
+
+Storage calls with no key at all, over the 24 mainnet contracts: 102 →
+56. Each Blend pool 25 → 2: its 23 keyless reads and tests are gone, and
+the two left are `extend_ttl` calls that were not in the output before.
+Calls that were missing and are now written: 33 `extend_ttl` in each
+Blend pool; in aqua-rewards 54 `extend_ttl` and 13 writes of the working
+supply where it is not stored yet. Holes: each Blend pool 1493 → 1529,
+aqua-rewards 2371 → 2447, nearly all of them the unknown parts of keys
+in the calls now written. All 24 still compile.
+
 ### Fixed — a storage key whose payload is a struct was a hole (issue #68)
 
 Blend's pool keys an auction by a struct, and its backstop keys a user's
