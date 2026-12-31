@@ -50,6 +50,20 @@ stores its `i128` argument came out as `set(&f, &sequence)`, the result
 of the call before the store. The new fixture `test_deep_store` holds
 that value to a hole.
 
+A followed helper is walked in a context of its own, which shares the
+frame but not the variables the caller's loops carry frame slots in. A
+slot the helper stored to, or that a call inside it left unknown, kept
+its variable's value from before the call: a sum a loop carried was
+stored after a helper had overwritten it. After any followed call such a
+variable is now assigned a hole, and the caller drops its loop-indexed
+entries of a frame a call inside the helper left unknown. One pair is
+left alone: the capacity and pointer of a proven `RawVec` populate loop,
+which its grow helper writes and the proof answers for. The stale value
+was already there for helpers within the depth limit; following helpers
+past it reached calls that were holes before (PR #302 review). Over the 24
+mainnet contracts only the names of hole variables in the Blend pools
+change.
+
 Storage calls with no key at all, over the 24 mainnet contracts: 102 →
 56. Each Blend pool 25 → 2: its 23 keyless reads and tests are gone, and
 the two left are `extend_ttl` calls that were not in the output before.
