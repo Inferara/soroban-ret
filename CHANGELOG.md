@@ -178,7 +178,7 @@ Measured on the 24 mainnet contracts, three change:
   named at 252 places and `RewardInvData` at 46 (0 and 0 before). The 47
   left are 30 writes, 16 page reads and one instance read, in loops
   where the constructor's variant switch is walked arm after arm.
-  `todo!("unknown value")` rises 1927 → 2253: a key that was one hole is
+  `todo!("unknown value")` rises 1921 → 2247: a key that was one hole is
   a name around two.
 - blend-fixed-pool and blend-yieldblox-pool: `PoolDataKey::EmisData(..)`
   named at 18 places each around the reserve index, and the value read
