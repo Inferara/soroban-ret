@@ -55,7 +55,10 @@ itself proves it, on every pass:
 - the callee opens with the switch, on the word it loads at that
   address, before anything else runs.
 
-What the walk knows of the frame is not asked.
+The proof is read from the functions' own instructions, not from the
+copy the walk lifts (which is specialized to the constants passed in),
+and a function is trusted only if every call of it in the caller is
+proven. What the walk knows of the frame is not asked.
 
 **A word copied whole was logged at eight bytes.** The copy moves the
 variant and the field packed next to it as one word. The log of stores

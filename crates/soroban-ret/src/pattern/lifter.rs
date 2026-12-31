@@ -994,14 +994,16 @@ struct LiftContext<'a> {
     prev_local_get: Option<u32>,
     /// Whether the previous instruction lifted here pushed a constant.
     prev_was_const: bool,
-    /// The calls in the body this context walks that hand their callee
-    /// the selector it switches on at once, by the call's address: the
-    /// callee and the selector (see [`calls_on_a_literal_selector`]). Only
-    /// filled where the body is a helper's inlined in a loop.
-    literal_selector_calls: Rc<HashMap<usize, (u32, i32)>>,
-    /// The switch this helper's body opens with, by the address of its
-    /// first instruction, and the selector its caller proved it reads.
-    entry_selector: Option<(usize, i32)>,
+    /// The functions the one this context walks hands, at every call, the
+    /// selector they switch on at once, with that selector (see
+    /// [`callees_handed_a_literal_selector`]). Only filled where the walk
+    /// is of a helper inlined in a loop.
+    literal_selector_callees: Rc<HashMap<u32, i32>>,
+    /// The function the instruction being lifted calls, if it is a call.
+    cur_call: Option<u32>,
+    /// The switch this helper's body opens with, and the selector its
+    /// caller's code proves it reads.
+    entry_selector: Option<EntrySelector>,
     /// What this pass of the innermost loop body being lifted copied into a
     /// local, on the way to here: `true` for a constant or a value of this
     /// pass, `false` for a value that may be the first pass's (a copy of a
@@ -1192,7 +1194,8 @@ impl<'a> LiftContext<'a> {
             loop_outer_ends: Rc::new(Vec::new()),
             prev_local_get: None,
             prev_was_const: false,
-            literal_selector_calls: Rc::default(),
+            literal_selector_callees: Rc::default(),
+            cur_call: None,
             entry_selector: None,
             loop_pass_writes: Rc::default(),
             slot_write_log: Rc::new(RefCell::new(Vec::new())),
@@ -1266,7 +1269,8 @@ impl<'a> LiftContext<'a> {
             loop_outer_ends: Rc::clone(&self.loop_outer_ends),
             prev_local_get: None,
             prev_was_const: false,
-            literal_selector_calls: Rc::clone(&self.literal_selector_calls),
+            literal_selector_callees: Rc::clone(&self.literal_selector_callees),
+            cur_call: None,
             entry_selector: self.entry_selector,
             loop_pass_writes: Rc::clone(&self.loop_pass_writes),
             slot_write_log: Rc::clone(&self.slot_write_log),
@@ -8527,6 +8531,10 @@ impl<'a> LiftContext<'a> {
         } else {
             instr as *const _ as usize
         };
+        self.cur_call = match instr {
+            crate::wasm::ir::WasmInstr::Call(callee) => Some(*callee),
+            _ => None,
+        };
         self.loop_entry_store_hole(instr);
         self.drop_the_statement_of_a_len_a_compare_reads(instr);
         if self.two_lengths_compared_through_xor(instr) {
@@ -13056,37 +13064,61 @@ impl<'a> LiftContext<'a> {
     /// answer is decided by the high half), and the mark is what lets the
     /// render read the compare in the `u32` domain.
     /// What a helper inlined here starts from when this walk is inside a
-    /// loop: the selector the call being lifted proves its callee switches
-    /// on (see [`calls_on_a_literal_selector`]). `None` outside a loop.
+    /// loop: the selector this function's code proves the function being
+    /// called switches on (see [`callees_handed_a_literal_selector`]).
+    /// `None` outside a loop.
     fn caller_loop_for_a_helper(&self) -> Option<LoopPass> {
         (self.loop_depth > 0 || self.in_caller_loop).then(|| LoopPass {
-            selector: self.literal_selector_calls.get(&self.cur_instr).copied(),
+            selector: self.cur_call.and_then(|callee| {
+                let selector = self.literal_selector_callees.get(&callee)?;
+                Some((callee, *selector))
+            }),
         })
     }
 
     /// Whether a switch in a loop, whose selector the walk knows as the
     /// constant `selector`, reads that constant on every pass: it is the
     /// switch this helper's body opens with (`pre` computes its selector),
-    /// and the call that brought the walk here proved the selector from the
-    /// caller's code.
+    /// and the caller's code proves the selector.
     ///
     /// In a loop a constant the walk knows may be the first pass's (see
     /// [`Self::try_recognize_match`]), and so may every address and every
     /// branch the walk settled on one. The proof asks the walk nothing: it
-    /// reads the caller's instructions up to the call and the callee's
-    /// first ones (PR #300 review).
+    /// reads the caller's instructions up to its calls and the callee's
+    /// first ones, as the contract has them (PR #300 review).
     fn selector_is_the_tag_the_caller_stored(
         &self,
         pre: &[&super::structurize::StructuredBlock],
         selector: i32,
     ) -> bool {
         use super::structurize::StructuredBlock as SB;
-        let Some((head, proven)) = self.entry_selector else {
+        use crate::wasm::ir::WasmInstr as WI;
+        let Some(entry) = self.entry_selector else {
             return false;
         };
-        let stands = proven == selector
-            && matches!(pre.first(), Some(SB::Instruction(i))
-                if i as *const crate::wasm::ir::WasmInstr as usize == head);
+        // The body's first instruction, and the selector as the callee's
+        // own code computes it.
+        let opens_the_body = matches!(pre.first(), Some(SB::Instruction(i))
+            if i as *const WI as usize == entry.head);
+        let computed = match pre {
+            [
+                SB::Instruction(WI::LocalGet(p)),
+                SB::Instruction(WI::I32Load(o)),
+            ] => Some((*p, *o, 0)),
+            [
+                SB::Instruction(WI::LocalGet(p)),
+                SB::Instruction(WI::I32Load(o)),
+                SB::Instruction(WI::I32Const(c)),
+                SB::Instruction(op @ (WI::I32Sub | WI::I32Add)),
+            ] => (if matches!(op, WI::I32Sub) {
+                c.checked_neg()
+            } else {
+                Some(*c)
+            })
+            .map(|added| (*p, *o, added)),
+            _ => None,
+        };
+        let stands = opens_the_body && computed == Some(entry.switch) && entry.selector == selector;
         if stands {
             cov_mark::hit!(constant_switch_on_the_tag_its_caller_stored);
         }
@@ -22605,10 +22637,18 @@ fn lift_inline_call_in(
     // and another tree may reuse the addresses.
     let body_end = register_inline_body_arms(&structured);
     if ctx.in_caller_loop {
-        ctx.literal_selector_calls = Rc::new(calls_on_a_literal_selector(wasm_module, &structured));
-        ctx.entry_selector = entry_selector
-            .zip(head_instruction(&structured))
-            .map(|(s, h)| (h, s));
+        // From the function's own instructions, not `structured`: that is
+        // specialized to the constants the walk passed in, which in a loop
+        // may be the first pass's (PR #300 review).
+        ctx.literal_selector_callees =
+            Rc::new(callees_handed_a_literal_selector(wasm_module, &func.body));
+        ctx.entry_selector = entry_selector.and_then(|selector| {
+            Some(EntrySelector {
+                head: head_instruction(&structured)?,
+                switch: head_switch(wasm_module, target_idx)?,
+                selector,
+            })
+        });
     }
     ctx.at_body_top = true;
     ctx.lift_structured(&structured);
@@ -23494,9 +23534,21 @@ fn remap_bindings_in_stackval(
 
 /// What a walk inside a loop hands a helper inlined in it.
 struct LoopPass {
-    /// The callee and the selector the call proves it switches on at once
-    /// (see [`calls_on_a_literal_selector`]).
+    /// The function being called and the selector the caller's code proves
+    /// it switches on at once (see [`callees_handed_a_literal_selector`]).
     selector: Option<(u32, i32)>,
+}
+
+/// See `LiftContext::entry_selector`.
+#[derive(Clone, Copy)]
+struct EntrySelector {
+    /// The address of the first instruction the body runs, in the tree
+    /// being lifted.
+    head: usize,
+    /// The switch the function opens with ([`head_switch`]).
+    switch: (u32, u32, i32),
+    /// The selector the caller's code proves it reads.
+    selector: i32,
 }
 
 /// The switch function `func` opens with: `br_table` on `load(param +
@@ -23547,12 +23599,13 @@ fn head_instruction(body: &[super::structurize::StructuredBlock]) -> Option<usiz
     }
 }
 
-/// The calls in `body` whose callee switches at once on a literal the
-/// caller has just stored, by the call's address: the callee, and the
+/// The functions `body` hands, at every call of them, the selector they
+/// switch on at once: a literal `body` has just stored. Each with the
 /// selector its switch reads.
 ///
-/// Read from the instructions alone, so it holds on every execution of the
-/// call, in a loop or not, whatever the walk knows of the values:
+/// `body` is a function's instructions as the contract has them. The proof
+/// is read from them alone, so it holds on every execution of the call, in
+/// a loop or not, whatever the walk knows of the values:
 ///
 /// ```text
 /// local.get F   i32.const L   i32.store o     ;; the tag
@@ -23562,7 +23615,8 @@ fn head_instruction(body: &[super::structurize::StructuredBlock]) -> Option<usiz
 /// ```
 ///
 /// - Everything from the tag's store to the call is one run of plain
-///   instructions: no branch enters or leaves it.
+///   instructions: no `block`, `if`, `else`, `end` or branch stands in it,
+///   so control neither enters nor leaves it.
 /// - The stores between are through `F` at offsets that do not overlap the
 ///   tag's four bytes; an argument's push is a local, a constant, or a
 ///   local plus a constant, and may copy itself to a local other than `F`.
@@ -23571,35 +23625,35 @@ fn head_instruction(body: &[super::structurize::StructuredBlock]) -> Option<usiz
 ///   ([`head_switch`]), from `F + c + o'`: the address the tag was stored
 ///   at. (The store did not trap, so `F + o` is in memory and `F + c` does
 ///   not wrap.)
-fn calls_on_a_literal_selector(
+///
+/// A function is listed only if every call of it in `body` is proven, with
+/// one selector: the walk lifts a rewritten copy of the body, in which a
+/// call is not told from another of the same function.
+fn callees_handed_a_literal_selector(
     module: &WasmModule,
-    body: &[super::structurize::StructuredBlock],
-) -> HashMap<usize, (u32, i32)> {
-    use super::structurize::StructuredBlock as SB;
+    body: &[crate::wasm::ir::WasmInstr],
+) -> HashMap<u32, i32> {
     use crate::wasm::ir::WasmInstr as W;
     // One argument's push ending before `end`: where it starts, the local
     // and constant it adds up (`None`: a constant), the local it copies to.
     type Push = (usize, Option<(u32, u32)>, Option<u32>);
-    fn push(list: &[SB], end: usize) -> Option<Push> {
-        let at = |back: usize| match list.get(end.checked_sub(back)?)? {
-            SB::Instruction(i) => Some(i),
-            _ => None,
+    fn push(list: &[W], end: usize) -> Option<Push> {
+        let at = |back: usize| list.get(end.checked_sub(back)?);
+        let (tee, end) = match at(1)? {
+            W::LocalTee(y) => (Some(*y), end - 1),
+            _ => (None, end),
         };
-        let (tee, end_back) = match at(1)? {
-            W::LocalTee(y) => (Some(*y), 1),
-            _ => (None, 0),
-        };
-        let at = |back: usize| at(back + end_back);
+        let at = |back: usize| list.get(end.checked_sub(back)?);
         match (at(1)?, at(2), at(3)) {
             (W::I32Add, Some(W::I32Const(c)), Some(W::LocalGet(x))) if *c >= 0 => {
-                Some((end - end_back - 3, Some((*x, *c as u32)), tee))
+                Some((end - 3, Some((*x, *c as u32)), tee))
             }
-            (W::LocalGet(x), _, _) => Some((end - end_back - 1, Some((*x, 0)), tee)),
+            (W::LocalGet(x), _, _) => Some((end - 1, Some((*x, 0)), tee)),
             (W::I32Const(_) | W::I64Const(_), _, _) if tee.is_none() => Some((end - 1, None, None)),
             _ => None,
         }
     }
-    fn proven(module: &WasmModule, list: &[SB], call: usize, callee: u32) -> Option<i32> {
+    fn proven(module: &WasmModule, list: &[W], call: usize, callee: u32) -> Option<i32> {
         let (param, offset, added) = head_switch(module, callee)?;
         let params = module.get_func_type(callee)?.params.len();
         let mut end = call;
@@ -23620,12 +23674,7 @@ fn calls_on_a_literal_selector(
         let tag_at = delta.checked_add(offset)?;
         // The stores before the arguments, last first, up to the tag's.
         loop {
-            let [
-                SB::Instruction(W::LocalGet(base)),
-                SB::Instruction(value),
-                SB::Instruction(store),
-            ] = list.get(end.checked_sub(3)?..end)?
-            else {
+            let [W::LocalGet(base), value, store] = list.get(end.checked_sub(3)?..end)? else {
                 return None;
             };
             let (at, width) = match store {
@@ -23649,30 +23698,24 @@ fn calls_on_a_literal_selector(
             end -= 3;
         }
     }
-    fn walk(module: &WasmModule, list: &[SB], out: &mut HashMap<usize, (u32, i32)>) {
-        for (at, block) in list.iter().enumerate() {
-            match block {
-                SB::Instruction(call @ W::Call(callee)) => {
-                    if let Some(selector) = proven(module, list, at, *callee) {
-                        out.insert(call as *const W as usize, (*callee, selector));
+    let mut found: HashMap<u32, Option<i32>> = HashMap::new();
+    for (at, instr) in body.iter().enumerate() {
+        if let W::Call(callee) = instr {
+            let selector = proven(module, body, at, *callee);
+            found
+                .entry(*callee)
+                .and_modify(|known| {
+                    if *known != selector {
+                        *known = None;
                     }
-                }
-                SB::Block { body, .. } | SB::Loop { body, .. } => walk(module, body, out),
-                SB::IfElse {
-                    then_body,
-                    else_body,
-                    ..
-                } => {
-                    walk(module, then_body, out);
-                    walk(module, else_body, out);
-                }
-                _ => {}
-            }
+                })
+                .or_insert(selector);
         }
     }
-    let mut out = HashMap::new();
-    walk(module, body, &mut out);
-    out
+    found
+        .into_iter()
+        .filter_map(|(callee, selector)| Some((callee, selector?)))
+        .collect()
 }
 
 /// Whether function `func` only copies: it is defined in the module, calls
@@ -64555,10 +64598,9 @@ mod tests {
             local.get 0 i32.const 1 i32.store";
         let proven = |callee: &str, caller: &str| {
             let m = module(callee, caller);
-            let body = super::super::structurize::structurize(&m.get_function(2).unwrap().body);
-            let calls = calls_on_a_literal_selector(&m, &body);
+            let calls = callees_handed_a_literal_selector(&m, &m.get_function(2).unwrap().body);
             assert!(calls.len() <= 1);
-            calls.into_values().next()
+            calls.into_iter().next()
         };
         // aqua-rewards' setter: the fields, the tag last, then the copy's
         // address and the record's.
@@ -64629,6 +64671,12 @@ mod tests {
         ] {
             assert_eq!(with(tag, between), None, "{why}");
         }
+        // Every call of the function is proven, with one selector: the
+        // walk does not tell one call from another.
+        let twice = |second: &str| proven(clone, &format!("{setter}\n{second}\n{args}"));
+        assert_eq!(twice(tag), Some((0, 3)));
+        assert_eq!(twice("local.get $f i32.const 5 i32.store"), None);
+        assert_eq!(twice("local.get $f local.get 0 i32.store"), None);
         // The arguments: the selector's is the local the tag went through.
         for (why, args) in [
             ("another local", "local.get $f local.get $x call $g"),
@@ -64732,7 +64780,7 @@ mod tests {
                 (func $set (param $out i32) (param $v i32) (local $f i32)
                     global.get $sp i32.const 16 i32.sub local.tee $f global.set $sp
                     local.get $f local.get $v i32.store offset=4
-                    local.get $f {tag} i32.store
+                    {tag}
                     local.get $out
                     local.get $f
                     call $copy
@@ -64749,13 +64797,30 @@ mod tests {
         };
         {
             cov_mark::check!(constant_switch_on_the_tag_its_caller_stored);
-            lift(copied("i32.const 2"));
+            lift(copied("local.get $f i32.const 2 i32.store"));
         }
         {
             // The tag made from the loop counter: a constant to the walk.
             cov_mark::check_count!(constant_switch_on_the_tag_its_caller_stored, 0);
             cov_mark::check!(constant_switch_in_a_loop_walks_every_arm);
-            lift(copied("local.get $v"));
+            lift(copied("local.get $f local.get $v i32.store"));
+        }
+        {
+            // A literal tag in each arm of an `if` on an argument the walk
+            // knows as a constant: the helper lifted is specialized to that
+            // constant and stores one tag, plainly, before the call. The
+            // helper's own code does not (PR #300 review).
+            cov_mark::check!(constant_param_if_resolved);
+            cov_mark::check_count!(constant_switch_on_the_tag_its_caller_stored, 0);
+            cov_mark::check!(constant_switch_in_a_loop_walks_every_arm);
+            lift(copied(
+                "local.get $v
+                if
+                    local.get $f i32.const 2 i32.store
+                else
+                    local.get $f i32.const 1 i32.store
+                end",
+            ));
         }
         // A helper that stores two literals in its own frame and switches
         // on the one a pointer names. Whatever the pointer is made of, no
