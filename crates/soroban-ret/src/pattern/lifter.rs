@@ -811,6 +811,10 @@ enum SlotTaintKind {
     /// surviving then-write observes a value from a path that provably did
     /// not fall through.
     DeadThen,
+    /// The mirror of `DeadThen` (issue #305): the ELSE arm terminated and
+    /// only it wrote the slot, so code after the `if` runs on the then
+    /// path, which never produced the value the shared map holds.
+    DeadElse,
     /// Set after a loop body lifts against the shared slot map: the map holds
     /// ONE-ITERATION values for every slot the body wrote — wrong for a loop
     /// that runs zero times (the slot holds its pre-loop value at runtime)
@@ -11964,6 +11968,7 @@ impl<'a> LiftContext<'a> {
                                         SlotTaintKind::CrossArm => "else-rbw",
                                         SlotTaintKind::Conditional => "cond-read",
                                         SlotTaintKind::DeadThen => "dead-then-read",
+                                        SlotTaintKind::DeadElse => "dead-else-read",
                                         SlotTaintKind::LoopVariant => "loop-variant-read",
                                     };
                                     let mut vdbg = format!("{v:?}");
@@ -15569,6 +15574,67 @@ impl<'a> LiftContext<'a> {
                             } else {
                                 t.kind = SlotTaintKind::Conditional;
                             }
+                        }
+                    }
+
+                    // The mirror of the taints above, for a slot only the
+                    // else arm wrote (issue #305). The shared map keeps the
+                    // else value, which the then path never produced: after
+                    // `x = 7; if c {} else { x = 5 }` a read of `x` was 5 on
+                    // both paths. Where the then arm falls through, a read
+                    // after the `if` that still sees the else value is a
+                    // hole. Where the then arm ended the call, only the
+                    // else path falls through and the value stands.
+                    //
+                    // Not for an `if` that yields a value. That value says
+                    // which arm ran, and the slot's reads are under a test
+                    // of it: an encoder leaves a status as the `if`'s value
+                    // and the payload in a slot on its `else` path, and the
+                    // payload is read where the status says it is there.
+                    if !matches!(block_type, crate::wasm::ir::BlockType::Value(_)) {
+                        let then_term = then_stmts.iter().any(is_terminator_stmt);
+                        let else_term = else_stmts.iter().any(is_terminator_stmt);
+                        // Key, what it held before the arm, what the arm
+                        // left, and whether a followed call first wrote it.
+                        type ArmWrite = ((u32, i32), Option<StackVal>, StackVal, bool);
+                        let mut per_key: Vec<ArmWrite> = Vec::new();
+                        for w in &self.slot_write_log.borrow()[else_wpos..else_end] {
+                            if w.depth != self.inline_depth || w.untaken {
+                                continue;
+                            }
+                            match per_key.iter_mut().find(|(pk, _, _, _)| *pk == w.key) {
+                                Some((_, _, last, fresh)) => {
+                                    *last = w.new.clone();
+                                    *fresh &= w.of_a_call;
+                                }
+                                None => per_key.push((
+                                    w.key,
+                                    w.prev.clone(),
+                                    w.new.clone(),
+                                    w.of_a_call && w.prev.is_none(),
+                                )),
+                            }
+                        }
+                        let mut taints = self.slot_taints.borrow_mut();
+                        for (k, prev, new, fresh) in per_key {
+                            // A write that puts back what the slot held, a
+                            // slot the then arm wrote as well (joined
+                            // below), and a slot a followed call first
+                            // wrote (as for the then arm) are left alone.
+                            if then_term
+                                || fresh
+                                || prev.as_ref() == Some(&new)
+                                || then_finals.iter().any(|(t, _, _)| *t == k)
+                            {
+                                continue;
+                            }
+                            cov_mark::hit!(else_only_slot_write_tainted);
+                            let kind = if else_term {
+                                SlotTaintKind::DeadElse
+                            } else {
+                                SlotTaintKind::Conditional
+                            };
+                            taints.insert(k, SlotTaint { kind, val: new });
                         }
                     }
 
@@ -68779,6 +68845,76 @@ mod tests {
         assert_eq!(
             sure,
             [false, true, true, false, false, false, false, false, false]
+        );
+    }
+
+    /// Issue #305: a slot only the `else` arm stores to holds that arm's
+    /// value in the shared map, which the then path never produced. Where
+    /// the then arm falls through, the read after the `if` is a hole, as
+    /// for a slot only the then arm wrote; it read as 5 on both paths.
+    #[test]
+    fn a_slot_only_the_else_arm_wrote_is_unknown_after_the_if() {
+        cov_mark::check!(else_only_slot_write_tainted);
+        for body in [
+            // The slot held 7 before, and holds it where `c` holds.
+            format!("{STORE_7} local.get $c if else {STORE_5} end"),
+            // It held nothing before.
+            format!("local.get $c if else {STORE_5} end"),
+            // The arm's write is a followed helper's.
+            format!("{STORE_7} local.get $c if else {CALL_WRITE} end"),
+            // The else arm ends the call: what follows runs where `c`
+            // holds, and the slot holds 7 there.
+            format!("{STORE_7} local.get $c if else {STORE_5} unreachable end"),
+        ] {
+            assert_eq!(stored_after(&body), "UnknownVal", "{body}");
+        }
+    }
+
+    /// Issue #305, what stays a value: a store on every path after the
+    /// `if`, and an `else` arm's store where the then arm ends the call,
+    /// so that only the else path reaches the read.
+    #[test]
+    fn a_slot_the_else_arm_wrote_is_read_where_every_path_has_its_value() {
+        assert_eq!(
+            stored_after(&format!(
+                "{STORE_7} local.get $c if else {STORE_5} end {STORE_5}"
+            )),
+            "U32Literal(5)"
+        );
+        cov_mark::check_count!(else_only_slot_write_tainted, 0);
+        assert_eq!(
+            stored_after(&format!(
+                "{STORE_7} local.get $c if unreachable else {STORE_5} end"
+            )),
+            "U32Literal(5)"
+        );
+    }
+
+    /// Issue #305, the mirror of the then arm's rule (issue #303): a slot
+    /// that held nothing before the `if`, first written by a followed
+    /// helper in the `else` arm, is still read after it.
+    #[test]
+    fn a_slot_a_followed_helper_first_wrote_in_the_else_arm_is_read_after_the_if() {
+        cov_mark::check_count!(else_only_slot_write_tainted, 0);
+        assert_eq!(
+            stored_after(&format!("local.get $c if else {CALL_WRITE} end")),
+            "LedgerSequence"
+        );
+    }
+
+    /// Issue #305, left as it was: an `if` that yields a value. The value
+    /// says which arm ran, and an encoder's payload slot, written on its
+    /// `else` path, is read under a test of it. So the slot is not marked,
+    /// and a read with no such test still sees the else arm's value.
+    #[test]
+    fn a_slot_the_else_arm_of_an_if_with_a_value_wrote_is_left_to_that_values_test() {
+        cov_mark::check_count!(else_only_slot_write_tainted, 0);
+        assert_eq!(
+            stored_after(&format!(
+                "{STORE_7} local.get $c if (result i64) i64.const 1 \
+                 else {STORE_5} i64.const 0 end drop"
+            )),
+            "U32Literal(5)"
         );
     }
 }
