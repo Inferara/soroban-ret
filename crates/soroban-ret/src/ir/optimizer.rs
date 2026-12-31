@@ -643,6 +643,70 @@ fn remove_orphan_has_before_get_stmt(stmt: SorobanStmt) -> SorobanStmt {
     }
 }
 
+/// `if !has(k) { return todo!() }`: what the contract does where `k` is
+/// missing is not known. The hole is under a `return` because a bare hole
+/// statement is an artifact the passes drop.
+pub(crate) fn missing_key_hole(storage_type: StorageType, key: Box<SorobanExpr>) -> SorobanStmt {
+    SorobanStmt::If {
+        condition: SorobanExpr::Not(Box::new(SorobanExpr::StorageHas { storage_type, key })),
+        then_body: vec![SorobanStmt::Return(Some(SorobanExpr::UnknownVal))],
+        else_body: vec![],
+    }
+}
+
+/// The storage kind and key of a [`missing_key_hole`].
+pub(crate) fn missing_key_hole_of(stmt: &SorobanStmt) -> Option<(&StorageType, &SorobanExpr)> {
+    let SorobanStmt::If {
+        condition: SorobanExpr::Not(has),
+        then_body,
+        else_body,
+    } = stmt
+    else {
+        return None;
+    };
+    let SorobanExpr::StorageHas { storage_type, key } = has.as_ref() else {
+        return None;
+    };
+    (else_body.is_empty()
+        && matches!(
+            then_body.as_slice(),
+            [SorobanStmt::Return(Some(SorobanExpr::UnknownVal))]
+        ))
+    .then_some((storage_type, key.as_ref()))
+}
+
+/// Whether `stmt` evaluates, before any branch of its own, a `get` of the
+/// key that traps where the key is missing (`get(k).unwrap()`): its value,
+/// or an `if`'s condition. A read in an `if`'s arm may be under a test of
+/// the key, and an `Option` or a defaulting read does not trap.
+pub(crate) fn stmt_unwraps_matching_get_at_once(
+    stmt: &SorobanStmt,
+    storage_type: &StorageType,
+    key: &SorobanExpr,
+) -> bool {
+    fn unwraps(expr: &SorobanExpr, st: &StorageType, key: &SorobanExpr) -> bool {
+        matches!(expr, SorobanExpr::StorageGet {
+            storage_type,
+            key: get_key,
+            unwrap: true,
+            on_missing: None,
+        } if storage_type == st && get_key.as_ref() == key)
+            || expr_children(expr)
+                .into_iter()
+                .any(|child| unwraps(child, st, key))
+    }
+    match stmt {
+        SorobanStmt::Let { value, .. } | SorobanStmt::Assign { value, .. } => {
+            unwraps(value, storage_type, key)
+        }
+        SorobanStmt::Return(Some(expr)) | SorobanStmt::Expr(expr) => {
+            unwraps(expr, storage_type, key)
+        }
+        SorobanStmt::If { condition, .. } => unwraps(condition, storage_type, key),
+        _ => false,
+    }
+}
+
 /// Check if a statement (or any expression within it) contains a `StorageGet`
 /// with the given storage type and key.
 fn stmt_contains_matching_get(
@@ -16223,5 +16287,114 @@ mod typed_call_dedup_tests {
         ];
         let out = format!("{:?}", remove_redundant_lets(stmts));
         assert_eq!(out.matches("balance").count(), 2, "{out}");
+    }
+
+    /// `if !has(k) { return todo!() }` is told from other guards, a read
+    /// that traps without its key from other reads, and the pair goes
+    /// through the passes as it is (issue #68, comet's allowance).
+    #[test]
+    fn a_missing_key_hole_goes_through_the_passes() {
+        let key = || Box::new(SorobanExpr::Param("k".into()));
+        let st = StorageType::Temporary;
+        let has = || SorobanExpr::StorageHas {
+            storage_type: st,
+            key: key(),
+        };
+        let hole_stmt = || SorobanStmt::Return(Some(SorobanExpr::UnknownVal));
+        let hole = missing_key_hole(st, key());
+        assert!(matches!(
+            missing_key_hole_of(&hole),
+            Some((StorageType::Temporary, SorobanExpr::Param(k))) if k == "k"
+        ));
+        for other in [
+            // The key is present.
+            SorobanStmt::If {
+                condition: has(),
+                then_body: vec![hole_stmt()],
+                else_body: vec![],
+            },
+            // A trap, an `else`, another statement.
+            SorobanStmt::If {
+                condition: SorobanExpr::Not(Box::new(has())),
+                then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+                else_body: vec![],
+            },
+            SorobanStmt::If {
+                condition: SorobanExpr::Not(Box::new(has())),
+                then_body: vec![hole_stmt()],
+                else_body: vec![hole_stmt()],
+            },
+            SorobanStmt::If {
+                condition: SorobanExpr::Not(Box::new(has())),
+                then_body: vec![SorobanStmt::Expr(SorobanExpr::LedgerSequence), hole_stmt()],
+                else_body: vec![],
+            },
+            // A test of something else.
+            SorobanStmt::If {
+                condition: SorobanExpr::Not(Box::new(SorobanExpr::Param("flag".into()))),
+                then_body: vec![hole_stmt()],
+                else_body: vec![],
+            },
+        ] {
+            assert!(missing_key_hole_of(&other).is_none(), "{other:?}");
+        }
+
+        let get = |unwrap| SorobanExpr::StorageGet {
+            storage_type: st,
+            key: key(),
+            unwrap,
+            on_missing: None,
+        };
+        let bind = |value| SorobanStmt::Let {
+            name: "v".into(),
+            mutable: false,
+            value,
+        };
+        let at_once = |s: &SorobanStmt| stmt_unwraps_matching_get_at_once(s, &st, &key());
+        assert!(at_once(&bind(get(true))));
+        assert!(at_once(&SorobanStmt::Expr(SorobanExpr::RequireAuth(
+            Box::new(get(true))
+        ))));
+        assert!(at_once(&SorobanStmt::Return(Some(get(true)))));
+        // Before the `if`'s own branch, not under it.
+        assert!(at_once(&SorobanStmt::If {
+            condition: SorobanExpr::Eq(Box::new(get(true)), Box::new(SorobanExpr::I64Literal(0))),
+            then_body: vec![],
+            else_body: vec![],
+        }));
+        assert!(!at_once(&SorobanStmt::If {
+            condition: SorobanExpr::Param("flag".into()),
+            then_body: vec![bind(get(true))],
+            else_body: vec![],
+        }));
+        // An `Option`, a default, another key or kind of storage.
+        assert!(!at_once(&bind(get(false))));
+        assert!(!at_once(&bind(SorobanExpr::StorageGet {
+            storage_type: st,
+            key: key(),
+            unwrap: true,
+            on_missing: Some(Box::new(SorobanExpr::I64Literal(0))),
+        })));
+        assert!(!stmt_unwraps_matching_get_at_once(
+            &bind(get(true)),
+            &StorageType::Persistent,
+            &key()
+        ));
+        assert!(!stmt_unwraps_matching_get_at_once(
+            &bind(get(true)),
+            &st,
+            &SorobanExpr::Param("other".into())
+        ));
+
+        let out = optimize_stmts(vec![
+            hole.clone(),
+            bind(get(true)),
+            SorobanStmt::Return(Some(SorobanExpr::NamedLocal("v".into()))),
+        ]);
+        assert_eq!(format!("{:?}", out[0]), format!("{hole:?}"), "{out:?}");
+        assert!(
+            format!("{:?}", &out[1..]).contains("unwrap: true"),
+            "{out:?}"
+        );
     }
 }

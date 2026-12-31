@@ -6522,8 +6522,20 @@ impl<'a> LiftContext<'a> {
             DkVal::VecVal(elems) => {
                 let (head, rest) = elems.split_first()?;
                 let mut out = vec![SorobanExpr::SymbolLiteral(sym_of(head)?)];
-                for e in rest {
-                    out.push(match e {
+                let part = |e: &DkVal| -> Option<SorobanExpr> {
+                    Some(match e {
+                        // Half of a 128-bit integer is no `Val`: the slot
+                        // was written with the part on a path the walk did
+                        // not follow, and what it holds from before is not
+                        // the part (blend-backstop's `claim` keys its second
+                        // loop's pool by a local the walk last saw holding
+                        // the high half of a token amount).
+                        DkVal::Arg(i)
+                            if matches!(args.get(*i), Some(StackVal::I128Limb { .. })) =>
+                        {
+                            cov_mark::hit!(key_part_that_is_half_an_integer_is_unknown);
+                            SorobanExpr::UnknownVal
+                        }
                         DkVal::Arg(i) => payload_or_hole(stack_val_to_expr(
                             args.get(*i)?,
                             self.params,
@@ -6565,6 +6577,14 @@ impl<'a> LiftContext<'a> {
                             arg,
                             form: form @ (ArgForm::U32Val | ArgForm::U64Val),
                         } => {
+                            // The high half of a 128-bit integer, written
+                            // as that integer cast down, would be its low
+                            // bits: a hole. The low half cast down is the
+                            // low half.
+                            if matches!(args.get(*arg), Some(StackVal::I128Limb { hi: true, .. })) {
+                                cov_mark::hit!(key_part_that_is_half_an_integer_is_unknown);
+                                return Some(SorobanExpr::UnknownVal);
+                            }
                             let ex = payload_or_hole(stack_val_to_expr(
                                 args.get(*arg)?,
                                 self.params,
@@ -6593,6 +6613,55 @@ impl<'a> LiftContext<'a> {
                             }
                         }
                         _ => return None,
+                    })
+                };
+                for e in rest {
+                    out.push(match e {
+                        // A struct payload: the declared struct with
+                        // exactly these fields, each a part like any
+                        // other. The variant is proven whatever the struct
+                        // holds, so what cannot be written is a hole in
+                        // its place: the payload where no one struct has
+                        // the fields, a field whose value is of another
+                        // kind than the field is declared.
+                        DkVal::LostMap => {
+                            cov_mark::hit!(key_struct_payload_unknown);
+                            SorobanExpr::UnknownVal
+                        }
+                        DkVal::MapVal(fields) => {
+                            let names: Vec<&str> = fields.iter().map(|(n, _)| n.as_str()).collect();
+                            match struct_with_fields(self.registry, &names) {
+                                None => {
+                                    cov_mark::hit!(key_struct_payload_unknown);
+                                    SorobanExpr::UnknownVal
+                                }
+                                Some((type_name, spec)) => {
+                                    let fields = fields
+                                        .iter()
+                                        .map(|(name, v)| {
+                                            let declared = spec.fields.iter().find(|f| {
+                                                f.name.to_utf8_string().ok().as_deref()
+                                                    == Some(name.as_str())
+                                            });
+                                            let value = declared
+                                                .filter(|f| struct_field_can_hold(&f.type_, v))
+                                                .and_then(|_| part(v))
+                                                .unwrap_or_else(|| {
+                                                    cov_mark::hit!(key_struct_field_unknown);
+                                                    SorobanExpr::UnknownVal
+                                                });
+                                            (name.clone(), value)
+                                        })
+                                        .collect();
+                                    cov_mark::hit!(frame_descriptor_key_struct_part);
+                                    SorobanExpr::StructConstruct {
+                                        type_name: type_name.clone(),
+                                        fields,
+                                    }
+                                }
+                            }
+                        }
+                        e => part(e)?,
                     });
                 }
                 Some(SorobanExpr::VecConstruct(out))
@@ -15853,6 +15922,12 @@ impl<'a> LiftContext<'a> {
                             then_body: then_stmts,
                             else_body: else_stmts,
                         });
+                    } else if i + 1 < blocks.len()
+                        && let Some(hole) =
+                            missing_key_arm_that_leaves(&condition, then_body, else_body)
+                    {
+                        cov_mark::hit!(missing_key_arm_that_leaves_is_a_hole);
+                        self.stmts.push(hole);
                     }
                 }
             }
@@ -15860,6 +15935,7 @@ impl<'a> LiftContext<'a> {
         }
         self.check_call_stores();
         self.settle_value_block_join(&mut pending_join);
+        keep_missing_key_holes_before_their_read(&mut self.stmts);
     }
 
     /// The value on entry of each local `body` writes, other than the
@@ -23532,6 +23608,67 @@ fn remap_bindings_in_stackval(
     }
 }
 
+/// The one declared struct whose fields are exactly `names` (in any
+/// order). `None` where no struct or more than one has them: the type a map
+/// of those names decodes to is then not known. A name that starts with a
+/// digit is a tuple struct's, which the SDK encodes as a `Vec`: no map is
+/// one.
+fn struct_with_fields<'r>(
+    registry: &'r TypeRegistry,
+    names: &[&str],
+) -> Option<(&'r String, &'r stellar_xdr::ScSpecUdtStructV0)> {
+    if names
+        .iter()
+        .any(|n| n.starts_with(|c: char| c.is_ascii_digit()))
+    {
+        return None;
+    }
+    let mut found = registry.structs.iter().filter(|(_, spec)| {
+        spec.fields.len() == names.len()
+            && spec.fields.iter().all(|f| {
+                f.name
+                    .to_utf8_string()
+                    .is_ok_and(|n| names.contains(&n.as_str()))
+            })
+    });
+    let one = found.next()?;
+    found.next().is_none().then_some(one)
+}
+
+/// Whether a value the key evaluator found can be a field declared `ty`: an
+/// integer the encoder made a `Val` of is of that integer type, and a
+/// constant `Val` carries the tag of its type. Written into a field of
+/// another type, a constant would be re-typed by the field (`0` a `u64`
+/// where the bytecode stores a `u32`). A payload passed through is not
+/// judged here.
+fn struct_field_can_hold(ty: &ScSpecTypeDef, v: &DkVal) -> bool {
+    use ScSpecTypeDef as T;
+    match v {
+        DkVal::ArgInt { form, .. } => match form {
+            ArgForm::U32Val => matches!(ty, T::U32),
+            ArgForm::U64Val => matches!(ty, T::U64),
+            _ => false,
+        },
+        DkVal::I64(raw) => match (*raw as u64) & 0xff {
+            0 | 1 => matches!(ty, T::Bool),
+            4 => matches!(ty, T::U32),
+            5 => matches!(ty, T::I32),
+            6 => matches!(ty, T::U64),
+            7 => matches!(ty, T::I64),
+            8 => matches!(ty, T::Timepoint),
+            9 => matches!(ty, T::Duration),
+            10 => matches!(ty, T::U128),
+            11 => matches!(ty, T::I128),
+            12 => matches!(ty, T::U256),
+            13 => matches!(ty, T::I256),
+            14 => matches!(ty, T::Symbol),
+            _ => false,
+        },
+        DkVal::SymObj(_) => matches!(ty, T::Symbol),
+        _ => true,
+    }
+}
+
 /// What a walk inside a loop hands a helper inlined in it.
 struct LoopPass {
     /// The function being called and the selector the caller's code proves
@@ -27490,6 +27627,14 @@ enum DkVal {
     SymObj(String),
     /// A `Vec` built via host `vec_new_from_linear_memory` from tracked slots.
     VecVal(Vec<DkVal>),
+    /// A struct: the `Map` host `map_new_from_linear_memory` builds from
+    /// field names in static data and values in tracked slots (issue #68:
+    /// Blend's `PoolDataKey::Auction(AuctionKey { auct_type, user })`).
+    MapVal(Vec<(String, DkVal)>),
+    /// A map `map_new_from_linear_memory` built that the run could not
+    /// read (names it cannot vouch for, a value slot it does not know): a
+    /// key part that is unknown. Nothing but a key's element accepts it.
+    LostMap,
     /// A symbolic runtime value (index into [`ProtoRun::nodes`]) — only ever
     /// produced in protocol mode (issue #67), see [`ProtoRun`].
     Sym(u32),
@@ -32646,6 +32791,74 @@ impl DkEval<'_> {
         }
     }
 
+    /// The struct `map_new_from_linear_memory(U32Val(keys), U32Val(vals),
+    /// U32Val(n))` builds: the keys are `n` string slices in static data,
+    /// the values `n` tracked frame slots. The host builds the map of each
+    /// name's symbol to its value, and traps on a name that is no symbol or
+    /// on names out of order, so valid names in order are exactly its
+    /// result. `None` where the run cannot read it.
+    fn struct_built(
+        &mut self,
+        count: &DkVal,
+        vals: &DkVal,
+        keys: &DkVal,
+    ) -> Option<Vec<(String, DkVal)>> {
+        let (count, keys) = (dk_i64(count)?, dk_i64(keys)?);
+        let DkVal::PtrU32Val { off, stage: 2 } = vals else {
+            return None;
+        };
+        if count & 0xFF != 4 || keys & 0xFF != 4 {
+            return None;
+        }
+        let (keys, n) = ((keys as u64 >> 32) as u32, (count as u64 >> 32) as i32);
+        if keys <= 1024 || n <= 0 || n > DK_MAX_VEC {
+            return None;
+        }
+        let names = self
+            .module
+            .data_sections
+            .read_string_slice_array(keys, n as u32)?;
+        // The slices, and the bytes each names.
+        let mut read = vec![(keys, keys.saturating_add(8 * n as u32))];
+        for i in 0..n as u32 {
+            let at = self
+                .module
+                .data_sections
+                .read_bytes(keys.checked_add(8 * i)?, 8)?;
+            let ptr = u32::from_le_bytes(at[..4].try_into().ok()?);
+            let len = u32::from_le_bytes(at[4..].try_into().ok()?);
+            read.push((ptr, ptr.saturating_add(len)));
+        }
+        // Bytes the module stores to at an address it names may hold other
+        // names by the time the encoder runs: not every caller of this run
+        // checks what it read, so the struct is refused here.
+        if static_bytes_stored_to(self.module, &read) {
+            cov_mark::hit!(dk_struct_field_names_may_change);
+            return None;
+        }
+        self.static_reads.extend(read);
+        let valid = |name: &String| {
+            !name.is_empty()
+                && name.len() <= 32
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        };
+        if names.len() != n as usize
+            || !names.iter().all(valid)
+            || !names.windows(2).all(|w| w[0] < w[1])
+        {
+            return None;
+        }
+        let mut fields = Vec::new();
+        for (i, name) in names.into_iter().enumerate() {
+            let (v, w) = self.mem.get(&(off.checked_add(8 * i as i32)?))?;
+            if *w != 8 {
+                return None;
+            }
+            fields.push((name, v.clone()));
+        }
+        Some(fields)
+    }
+
     /// Handle a `call` inside an interpreted body: classify `(ptr, len) -> Val`
     /// symbol/vec builders (computed from static data, never interpreted —
     /// the symbol encoder contains a loop), otherwise recursively interpret.
@@ -32679,6 +32892,29 @@ impl DkEval<'_> {
                     elems.push(v.clone());
                 }
                 stack.push(DkVal::VecVal(elems));
+                return Some(());
+            }
+            // `map_new_from_linear_memory(U32Val(keys), U32Val(vals),
+            // U32Val(n))` builds a map whatever it is given. One the run
+            // cannot read is a key part that is unknown: not a key the run
+            // gives up on, since lifted without the run the call's result
+            // is lost and the key reads as its bare variant (fxdao-vault's
+            // `VaultIndex`).
+            if self.proto.is_none()
+                && hf.module == HostModule::Map
+                && hf.name == "map_new_from_linear_memory"
+            {
+                let (count, vals, keys) = (stack.pop()?, stack.pop()?, stack.pop()?);
+                stack.push(match self.struct_built(&count, &vals, &keys) {
+                    Some(fields) => {
+                        cov_mark::hit!(dk_struct_built_from_linear_memory);
+                        DkVal::MapVal(fields)
+                    }
+                    None => {
+                        cov_mark::hit!(dk_struct_not_read);
+                        DkVal::LostMap
+                    }
+                });
                 return Some(());
             }
             // `symbol_new_from_linear_memory(U32Val(ptr), U32Val(len))` over
@@ -43110,6 +43346,90 @@ fn reaches_collection_update(stmts: &[SorobanStmt], l: u32) -> bool {
 }
 
 /// Is any part of `e` a value the lift lost (`todo!()`)?
+/// A hole for the arm of a missing key ([`missing_key_arm_that_leaves`])
+/// stays only where the walk went on to read that key at once with a read
+/// that traps without it, `get(k).unwrap()`: that trap is what the dropped
+/// arm made wrong. Where the code after reads the key as an `Option`, or
+/// not at all, the output claims nothing for a missing key that the hole
+/// would take back (aqua-rewards reads `RewardBoostToken` as an `Option`
+/// and tests it).
+fn keep_missing_key_holes_before_their_read(stmts: &mut Vec<SorobanStmt>) {
+    use crate::ir::optimizer::{missing_key_hole_of, stmt_unwraps_matching_get_at_once};
+    for j in (0..stmts.len()).rev() {
+        let Some((st, key)) = missing_key_hole_of(&stmts[j]) else {
+            continue;
+        };
+        let read_next = stmts
+            .get(j + 1)
+            .is_some_and(|next| stmt_unwraps_matching_get_at_once(next, st, key));
+        if !read_next {
+            cov_mark::hit!(missing_key_hole_with_no_read_after_dropped);
+            stmts.remove(j);
+        }
+    }
+}
+
+/// An `if` on whether a key is stored, nothing of whose arms the lift
+/// kept, where the arm for a missing key ends in a branch past the code
+/// that follows: `if !has(k) { v = 0; br out } v = get(k) ..`. The walk
+/// reads a branch as a no-op, so with the `if` dropped the code after ran
+/// for a missing key too, and its `get(k).unwrap()` trapped where the
+/// contract went on with a default (comet's token reads an allowance so; an
+/// owner who never approved anyone has allowance 0). What the arm leads to
+/// is not in the output, so it is a hole: `if !has(k) { return todo!() }`.
+///
+/// `condition` is the host's `has(k)`, as it is or tested against a
+/// constant, under any number of `!`; the key holds no hole.
+fn missing_key_arm_that_leaves(
+    condition: &SorobanExpr,
+    then_body: &[super::structurize::StructuredBlock],
+    else_body: &[super::structurize::StructuredBlock],
+) -> Option<SorobanStmt> {
+    use super::structurize::StructuredBlock as SB;
+    // The test's key, and whether the `then` arm is the one for a key
+    // that is present.
+    fn has_test(c: &SorobanExpr) -> Option<(StorageType, &SorobanExpr, bool)> {
+        let truth = |e: &SorobanExpr| match e {
+            SorobanExpr::I64Literal(v) => Some(*v != 0),
+            SorobanExpr::I32Literal(v) => Some(*v != 0),
+            SorobanExpr::U32Literal(v) => Some(*v != 0),
+            SorobanExpr::BoolLiteral(b) => Some(*b),
+            _ => None,
+        };
+        match c {
+            SorobanExpr::StorageHas { storage_type, key } => Some((*storage_type, key, true)),
+            SorobanExpr::Not(inner) => has_test(inner).map(|(st, k, present)| (st, k, !present)),
+            SorobanExpr::Eq(a, b) => {
+                let (st, k, present) = has_test(a)?;
+                Some((st, k, present == truth(b)?))
+            }
+            SorobanExpr::Ne(a, b) => {
+                let (st, k, present) = has_test(a)?;
+                Some((st, k, present != truth(b)?))
+            }
+            _ => None,
+        }
+    }
+    let (storage_type, key, then_is_present) = has_test(condition)?;
+    let missing_arm = if then_is_present {
+        else_body
+    } else {
+        then_body
+    };
+    // `br 0` in an arm is the end of its own `if`.
+    let leaves = matches!(
+        missing_arm.last(),
+        Some(SB::Instruction(crate::wasm::ir::WasmInstr::Br(k))) if *k >= 1
+    );
+    if !leaves || expr_has_hole(key) {
+        return None;
+    }
+    Some(crate::ir::optimizer::missing_key_hole(
+        storage_type,
+        Box::new(key.clone()),
+    ))
+}
+
 fn expr_has_hole(e: &SorobanExpr) -> bool {
     let mut below = false;
     crate::ir::correctness::for_each_subexpr(e, &mut |c| below |= expr_has_hole(c));
@@ -52444,6 +52764,416 @@ mod tests {
         cov_mark::check!(frame_descriptor_key_integer_part);
         let source = crate::decompile(wasm).expect("decompiles");
         assert!(source.contains("DataKey::PairAddressesNIndexed(total_pairs)"));
+    }
+
+    /// A module whose function 1 encodes the record it is given as the
+    /// struct `{ <first>, <second> }`: `map_new_from_linear_memory` over
+    /// the two string slices at 2100 and two frame slots, a `u32` and a
+    /// `Val` of the record.
+    fn struct_encoder_module(names: &str, slices: [(u32, u32); 2], call: &str) -> WasmModule {
+        let slices: String = slices
+            .iter()
+            .flat_map(|(ptr, len)| [ptr.to_le_bytes(), len.to_le_bytes()])
+            .flatten()
+            .map(|b| format!("\\{b:02x}"))
+            .collect();
+        let wat = format!(
+            r#"(module
+                (import "m" "9" (func (param i64 i64 i64) (result i64)))
+                (memory 1)
+                (data (i32.const 2000) "{names}")
+                (data (i32.const 2100) "{slices}")
+                (global (mut i32) (i32.const 1048576))
+                (func (;1;) (param i32) (result i64)
+                    (local i32)
+                    global.get 0 i32.const 16 i32.sub local.set 1
+                    local.get 1
+                    local.get 0 i64.load32_u offset=16
+                    i64.const 32 i64.shl i64.const 4 i64.or
+                    i64.store
+                    local.get 1
+                    local.get 0 i64.load offset=8
+                    i64.store offset=8
+                    {call}
+                    call 0))"#
+        );
+        WasmModule::parse(&wat::parse_str(wat).expect("wat parses")).expect("module parses")
+    }
+
+    /// The key evaluator's struct payload: `map_new_from_linear_memory`
+    /// over field names in static data and values in frame slots is the
+    /// struct of those fields. Names out of order, a name that is no
+    /// symbol, a count the slices do not cover, keys or values anywhere
+    /// else: out of model.
+    #[test]
+    fn dk_eval_builds_a_struct_from_its_field_names() {
+        // `U32Val(2100)`, the frame address as a `U32Val`, `U32Val(count)`.
+        let call = |keys: u32, count: u32| {
+            format!(
+                "i64.const {} local.get 1 i64.extend_i32_u i64.const 32 i64.shl \
+                 i64.const 4 i64.or i64.const {}",
+                (u64::from(keys) << 32) | 4,
+                (u64::from(count) << 32) | 4
+            )
+        };
+        let run = |m: &WasmModule, record: bool| {
+            let mut ev = DkEval {
+                module: m,
+                mem: HashMap::new(),
+                sp: DkVal::StackPtr(0),
+                steps: 0,
+                gap_zero: None,
+                limits: DkLimits::STANDARD,
+                proto: None,
+                static_reads: Vec::new(),
+                unlisted_static: false,
+            };
+            ev.store(8, DkVal::Arg(0), 8);
+            if record {
+                ev.store(16, DkVal::Arg(1), 4);
+            }
+            let got = ev.eval_call(1, vec![DkVal::StackPtr(0)], 0);
+            (got, ev.static_reads)
+        };
+        let good = [(2000, 9), (2009, 4)];
+        let m = struct_encoder_module("auct_typeuser", good, &call(2100, 2));
+        let (got, reads) = {
+            cov_mark::check!(dk_struct_built_from_linear_memory);
+            run(&m, true)
+        };
+        assert_eq!(
+            got,
+            Some(Some(DkVal::MapVal(vec![
+                (
+                    "auct_type".into(),
+                    DkVal::ArgInt {
+                        arg: 1,
+                        form: ArgForm::U32Val
+                    }
+                ),
+                ("user".into(), DkVal::Arg(0)),
+            ])))
+        );
+        // Every static byte the result rests on is listed: the slices and
+        // the names.
+        for range in [(2100, 2116), (2000, 2009), (2009, 2013)] {
+            assert!(reads.contains(&range), "{range:?} in {reads:?}");
+        }
+        // A map the run cannot read is still a map: a part that is
+        // unknown, not a run that gives up.
+        let refused = |m: WasmModule| {
+            cov_mark::check_count!(dk_struct_built_from_linear_memory, 0);
+            cov_mark::check!(dk_struct_not_read);
+            assert_eq!(run(&m, true).0, Some(Some(DkVal::LostMap)));
+        };
+        // The host traps on names out of order: no struct to name.
+        refused(struct_encoder_module(
+            "auct_typeuser",
+            [(2009, 4), (2000, 9)],
+            &call(2100, 2),
+        ));
+        // The same name twice.
+        refused(struct_encoder_module(
+            "auct_typeuser",
+            [(2009, 4), (2009, 4)],
+            &call(2100, 2),
+        ));
+        // A name that is no symbol.
+        refused(struct_encoder_module("auct-typeuser", good, &call(2100, 2)));
+        // An empty name.
+        refused(struct_encoder_module(
+            "auct_typeuser",
+            [(2000, 0), (2009, 4)],
+            &call(2100, 2),
+        ));
+        // More fields than slices in static data, and than slots written.
+        refused(struct_encoder_module("auct_typeuser", good, &call(2100, 3)));
+        // No field.
+        refused(struct_encoder_module("auct_typeuser", good, &call(2100, 0)));
+        // Keys in low memory, where no static data is.
+        refused(struct_encoder_module("auct_typeuser", good, &call(1000, 2)));
+        // Keys that are not a `U32Val`, a count that is not one.
+        refused(struct_encoder_module(
+            "auct_typeuser",
+            good,
+            "i64.const 2100 local.get 1 i64.extend_i32_u i64.const 32 i64.shl \
+             i64.const 4 i64.or i64.const 8589934596",
+        ));
+        refused(struct_encoder_module(
+            "auct_typeuser",
+            good,
+            "i64.const 9019431321604 local.get 1 i64.extend_i32_u i64.const 32 i64.shl \
+             i64.const 4 i64.or i64.const 2",
+        ));
+        // Values that are not in the frame.
+        refused(struct_encoder_module(
+            "auct_typeuser",
+            good,
+            "i64.const 9019431321604 i64.const 9019431321604 i64.const 8589934596",
+        ));
+        // A record cell the caller never filled: the run stops at the
+        // encoder's read of it, before any map is built.
+        let m = struct_encoder_module("auct_typeuser", good, &call(2100, 2));
+        assert_eq!(run(&m, false).0, None);
+        // A name of 33 bytes is no symbol; one of 32 is.
+        let long = |len: u32| {
+            struct_encoder_module(
+                &format!("{}user", "a".repeat(len as usize)),
+                [(2000, len), (2000 + len, 4)],
+                &call(2100, 2),
+            )
+        };
+        refused(long(33));
+        assert!(matches!(
+            run(&long(32), true).0,
+            Some(Some(DkVal::MapVal(_)))
+        ));
+        // A module that stores to a name, or to a slice, in another
+        // function (the text closes the encoder and opens it): the names
+        // the encoder finds there at run time are not known.
+        let storing = |at: u32| {
+            struct_encoder_module(
+                "auct_typeuser",
+                good,
+                &format!(
+                    "{} call 0) (func (result i64) i32.const {at} i32.const 0 i32.store8 \
+                     i64.const 0 i64.const 0 i64.const 0",
+                    call(2100, 2)
+                ),
+            )
+        };
+        for at in [2009, 2104] {
+            cov_mark::check!(dk_struct_field_names_may_change);
+            assert_eq!(run(&storing(at), true).0, Some(Some(DkVal::LostMap)));
+        }
+        // A store next to them changes nothing.
+        assert!(matches!(
+            run(&storing(2013), true).0,
+            Some(Some(DkVal::MapVal(_)))
+        ));
+    }
+
+    /// A key's parts, written from what the evaluator found: a struct is
+    /// the declared struct of its parts, a struct that cannot be named is a
+    /// hole under the variant, a field of another kind than it is declared
+    /// is a hole in the struct, and a part the walk holds as half of a
+    /// 128-bit integer is a hole (as a `Val` either half, as an integer
+    /// cast down the high half).
+    #[test]
+    fn a_key_part_is_written_from_what_the_evaluator_found() {
+        use stellar_xdr::{ScSpecUdtStructFieldV0, ScSpecUdtStructV0, StringM, VecM};
+        let m = frame_descriptor_module();
+        let mut reg = empty_registry();
+        let fields: Vec<ScSpecUdtStructFieldV0> = [
+            ("auct_type", ScSpecTypeDef::U32),
+            ("user", ScSpecTypeDef::Address),
+        ]
+        .into_iter()
+        .map(|(f, type_)| ScSpecUdtStructFieldV0 {
+            doc: StringM::default(),
+            name: f.try_into().unwrap(),
+            type_,
+        })
+        .collect();
+        reg.structs.insert(
+            "AuctionKey".into(),
+            ScSpecUdtStructV0 {
+                doc: StringM::default(),
+                lib: StringM::default(),
+                name: "AuctionKey".try_into().unwrap(),
+                fields: VecM::try_from(fields).unwrap(),
+            },
+        );
+        let rt = None;
+        let ctx = LiftContext::new(&m, &reg, &[], &rt, vec![], 0);
+        let named =
+            |n: &str| StackVal::HostCallResult(Shared::new(SorobanExpr::NamedLocal(n.into())));
+        let limb = |hi| StackVal::I128Limb {
+            value: Shared::new(named("amount")),
+            hi,
+        };
+        let head = DkVal::I64(encode_symbol_small("Key").unwrap());
+        let parts = |rest: Vec<DkVal>, args: &[StackVal]| {
+            let mut elems = vec![head.clone()];
+            elems.extend(rest);
+            match ctx.dk_result_to_key_expr(&DkVal::VecVal(elems), args) {
+                Some(SorobanExpr::VecConstruct(p)) => Some(p[1..].to_vec()),
+                None => None,
+                other => panic!("{other:?}"),
+            }
+        };
+        let int = |arg, form| DkVal::ArgInt { arg, form };
+        let record = |fields: &[(&str, DkVal)]| {
+            DkVal::MapVal(
+                fields
+                    .iter()
+                    .map(|(n, v)| (n.to_string(), v.clone()))
+                    .collect(),
+            )
+        };
+
+        // A struct: the declared one, each field its part.
+        let got = {
+            cov_mark::check!(frame_descriptor_key_struct_part);
+            parts(
+                vec![record(&[
+                    ("auct_type", int(0, ArgForm::U32Val)),
+                    ("user", DkVal::Arg(1)),
+                ])],
+                &[named("kind"), named("who")],
+            )
+            .expect("a key")
+        };
+        let [SorobanExpr::StructConstruct { type_name, fields }] = got.as_slice() else {
+            panic!("{got:?}");
+        };
+        assert_eq!(type_name, "AuctionKey");
+        assert!(
+            matches!(&fields[0], (n, SorobanExpr::CastAs { target_type, .. })
+            if n == "auct_type" && target_type == "u32")
+        );
+        assert!(matches!(&fields[1], (n, SorobanExpr::NamedLocal(who))
+            if n == "user" && who == "who"));
+        // Fields no one declared struct has, and a map the run could not
+        // read: the variant is proven, its payload is a hole.
+        let lost = |rest: Vec<DkVal>| {
+            cov_mark::check_count!(frame_descriptor_key_struct_part, 0);
+            cov_mark::check!(key_struct_payload_unknown);
+            let got = parts(rest, &[named("kind"), named("who")]).expect("a key");
+            assert!(
+                matches!(got.as_slice(), [SorobanExpr::UnknownVal]),
+                "{got:?}"
+            );
+        };
+        lost(vec![record(&[
+            ("owner", DkVal::Arg(0)),
+            ("user", DkVal::Arg(1)),
+        ])]);
+        lost(vec![record(&[("user", DkVal::Arg(1))])]);
+        lost(vec![DkVal::LostMap]);
+
+        // A field of another kind than it is declared is a hole in the
+        // struct; the other field stays.
+        let made = |auct: DkVal, user: DkVal| {
+            let got = parts(
+                vec![record(&[("auct_type", auct), ("user", user)])],
+                &[named("kind"), named("who")],
+            )
+            .expect("a key");
+            match got.as_slice() {
+                [SorobanExpr::StructConstruct { fields, .. }] => {
+                    (fields[0].1.clone(), fields[1].1.clone())
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        let hole = |e: &SorobanExpr| matches!(e, SorobanExpr::UnknownVal);
+        let u32_val = |n: i64| DkVal::I64((n << 32) | 4);
+        // A struct in a struct.
+        let (auct, user) = {
+            cov_mark::check!(key_struct_field_unknown);
+            made(int(0, ArgForm::U32Val), record(&[("user", DkVal::Arg(1))]))
+        };
+        assert!(!hole(&auct) && hole(&user), "{auct:?} {user:?}");
+        // A `u64` the encoder made, for a `u32` field.
+        let (auct, user) = made(int(0, ArgForm::U64Val), DkVal::Arg(1));
+        assert!(hole(&auct) && !hole(&user), "{auct:?} {user:?}");
+        // A constant: `U32Val(7)` is the `u32` field's and not the
+        // address's; a small `u64` and a symbol are not the `u32` field's.
+        let (auct, user) = made(u32_val(7), u32_val(7));
+        assert!(!hole(&auct) && hole(&user), "{auct:?} {user:?}");
+        let (auct, _) = made(DkVal::I64((7 << 8) | 6), DkVal::Arg(1));
+        assert!(hole(&auct), "{auct:?}");
+        let (auct, _) = made(DkVal::SymObj("a_long_symbol".into()), DkVal::Arg(1));
+        assert!(hole(&auct), "{auct:?}");
+
+        // Half of a 128-bit integer where a `Val` goes: a hole, in a key
+        // and in a struct's field.
+        for hi in [false, true] {
+            cov_mark::check_count!(key_part_that_is_half_an_integer_is_unknown, 2);
+            let got = parts(vec![DkVal::Arg(0)], &[limb(hi)]).expect("a key");
+            assert!(matches!(got[0], SorobanExpr::UnknownVal), "{got:?}");
+            let got = parts(
+                vec![record(&[
+                    ("auct_type", int(1, ArgForm::U32Val)),
+                    ("user", DkVal::Arg(0)),
+                ])],
+                &[limb(hi), named("kind")],
+            )
+            .expect("a key");
+            assert!(
+                matches!(&got[0], SorobanExpr::StructConstruct { fields, .. }
+                    if matches!(fields[1].1, SorobanExpr::UnknownVal)),
+                "{got:?}"
+            );
+        }
+        // Where an integer goes: the high half is a hole, the low half is
+        // the integer cast down.
+        let got = {
+            cov_mark::check!(key_part_that_is_half_an_integer_is_unknown);
+            parts(vec![int(0, ArgForm::U64Val)], &[limb(true)]).expect("a key")
+        };
+        assert!(matches!(got[0], SorobanExpr::UnknownVal), "{got:?}");
+        let got = {
+            cov_mark::check_count!(key_part_that_is_half_an_integer_is_unknown, 0);
+            parts(vec![int(0, ArgForm::U64Val)], &[limb(false)]).expect("a key")
+        };
+        assert!(
+            matches!(&got[0], SorobanExpr::CastAs { target_type, .. } if target_type == "u64"),
+            "{got:?}"
+        );
+        // A whole value is the part.
+        let got = parts(vec![DkVal::Arg(0)], &[named("who")]).expect("a key");
+        assert!(matches!(&got[0], SorobanExpr::NamedLocal(n) if n == "who"));
+    }
+
+    /// The struct a map of field names decodes to is the one declared
+    /// struct with exactly those fields: none, or two, and it is not known.
+    #[test]
+    fn a_struct_is_named_by_its_fields_only_when_one_has_them() {
+        use stellar_xdr::{ScSpecUdtStructFieldV0, ScSpecUdtStructV0, StringM, VecM};
+        let mut reg = empty_registry();
+        let mut declare = |name: &str, fields: &[&str]| {
+            let fields: Vec<ScSpecUdtStructFieldV0> = fields
+                .iter()
+                .map(|f| ScSpecUdtStructFieldV0 {
+                    doc: StringM::default(),
+                    name: (*f).try_into().unwrap(),
+                    type_: ScSpecTypeDef::U32,
+                })
+                .collect();
+            reg.structs.insert(
+                name.into(),
+                ScSpecUdtStructV0 {
+                    doc: StringM::default(),
+                    lib: StringM::default(),
+                    name: name.try_into().unwrap(),
+                    fields: VecM::try_from(fields).unwrap(),
+                },
+            );
+        };
+        declare("AuctionKey", &["auct_type", "user"]);
+        declare("Wide", &["auct_type", "user", "more"]);
+        declare("One", &["a", "b"]);
+        declare("Other", &["b", "a"]);
+        declare("Pair", &["0", "1"]);
+        declare("Mixed", &["a1", "b2"]);
+        let named = |names: &[&str]| struct_with_fields(&reg, names).map(|(n, _)| n.as_str());
+        assert_eq!(named(&["auct_type", "user"]), Some("AuctionKey"));
+        assert_eq!(named(&["user", "auct_type"]), Some("AuctionKey"));
+        // A tuple struct is encoded as a `Vec`: a map of `0` and `1` is
+        // not one. A digit elsewhere in a name is a field's.
+        assert_eq!(named(&["0", "1"]), None);
+        assert_eq!(named(&["a1", "b2"]), Some("Mixed"));
+        assert_eq!(named(&["auct_type", "more", "user"]), Some("Wide"));
+        // A subset, a superset, another name.
+        assert_eq!(named(&["user"]), None);
+        assert_eq!(named(&["auct_type", "user", "x"]), None);
+        assert_eq!(named(&["auct_type", "owner"]), None);
+        // One name twice is not the two fields.
+        assert_eq!(named(&["user", "user"]), None);
+        // Two structs with the same fields.
+        assert_eq!(named(&["a", "b"]), None);
     }
 
     /// The key evaluator's integer payloads: an argument's 4-byte cell read
@@ -66850,5 +67580,138 @@ mod tests {
         assert_eq!(pointer_write_extent(&m, 11, 0, 0), None);
         assert_eq!(pointer_write_extent(&m, 12, 0, 0), None);
         assert_eq!(pointer_write_extent(&m, 13, 0, 0), None);
+    }
+
+    /// The arm of a missing key that branches past the code after its `if`
+    /// is a hole, and nothing else is (comet's allowance read, issue #68).
+    #[test]
+    fn a_missing_key_arm_that_leaves_is_a_hole() {
+        use super::super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::WasmInstr as WI;
+        let key = || Box::new(SorobanExpr::Param("k".into()));
+        let has = || SorobanExpr::StorageHas {
+            storage_type: StorageType::Temporary,
+            key: key(),
+        };
+        let not = |e| SorobanExpr::Not(Box::new(e));
+        let is = |e, v| SorobanExpr::Eq(Box::new(e), Box::new(SorobanExpr::I64Literal(v)));
+        let leaves = vec![
+            SB::Instruction(WI::I64Const(0)),
+            SB::Instruction(WI::LocalSet(1)),
+            SB::Instruction(WI::Br(1)),
+        ];
+        let hole = |c: &SorobanExpr, t: &[SB], e: &[SB]| {
+            missing_key_arm_that_leaves(c, t, e).map(|s| format!("{s:?}"))
+        };
+        let want = Some(format!(
+            "{:?}",
+            crate::ir::optimizer::missing_key_hole(StorageType::Temporary, key())
+        ));
+        // `if !has(k) { ..; br out }`, however the test is written.
+        assert_eq!(hole(&not(has()), &leaves, &[]), want);
+        assert_eq!(hole(&is(has(), 0), &leaves, &[]), want);
+        assert_eq!(
+            hole(
+                &SorobanExpr::Ne(Box::new(has()), Box::new(SorobanExpr::I64Literal(1))),
+                &leaves,
+                &[]
+            ),
+            want
+        );
+        // `if has(k) {} else { ..; br out }`.
+        assert_eq!(hole(&has(), &[], &leaves), want);
+        assert_eq!(hole(&is(has(), 1), &[], &leaves), want);
+        assert_eq!(hole(&not(not(has())), &[], &leaves), want);
+        // The arm of a present key leaving says nothing of a missing one.
+        assert_eq!(hole(&has(), &leaves, &[]), None);
+        assert_eq!(hole(&not(has()), &[], &leaves), None);
+        // An arm that ends at its own `if` falls into the code after it.
+        assert_eq!(hole(&not(has()), &[SB::Instruction(WI::Br(0))], &[]), None);
+        assert_eq!(hole(&not(has()), &[SB::Instruction(WI::Nop)], &[]), None);
+        assert_eq!(hole(&not(has()), &[], &[]), None);
+        // A test of anything else, or against a value that is not a constant.
+        assert_eq!(
+            hole(&not(SorobanExpr::Param("flag".into())), &leaves, &[]),
+            None
+        );
+        assert_eq!(
+            hole(
+                &SorobanExpr::Eq(Box::new(has()), Box::new(SorobanExpr::Param("x".into()))),
+                &leaves,
+                &[]
+            ),
+            None
+        );
+        // A hole in the key: the read stops at it whatever is stored.
+        let holed = not(SorobanExpr::StorageHas {
+            storage_type: StorageType::Temporary,
+            key: Box::new(SorobanExpr::VecConstruct(vec![SorobanExpr::UnknownVal])),
+        });
+        assert_eq!(hole(&holed, &leaves, &[]), None);
+    }
+
+    /// The hole stays only right before a read of its key that traps
+    /// without it.
+    #[test]
+    fn a_missing_key_hole_stays_only_before_its_read() {
+        let key = || Box::new(SorobanExpr::Param("k".into()));
+        let st = StorageType::Temporary;
+        let hole = || crate::ir::optimizer::missing_key_hole(st, key());
+        let get = |st, key, unwrap| {
+            SorobanStmt::Expr(SorobanExpr::StorageGet {
+                storage_type: st,
+                key,
+                unwrap,
+                on_missing: None,
+            })
+        };
+        let mut kept = vec![
+            hole(),
+            SorobanStmt::Let {
+                name: "v".into(),
+                mutable: false,
+                value: SorobanExpr::CastAs {
+                    value: Box::new(SorobanExpr::StorageGet {
+                        storage_type: st,
+                        key: key(),
+                        unwrap: true,
+                        on_missing: None,
+                    }),
+                    target_type: "Val".into(),
+                },
+            },
+        ];
+        let want = format!("{kept:?}");
+        {
+            cov_mark::check_count!(missing_key_hole_with_no_read_after_dropped, 0);
+            keep_missing_key_holes_before_their_read(&mut kept);
+        }
+        assert_eq!(format!("{kept:?}"), want);
+        let other_key = || Box::new(SorobanExpr::Param("other".into()));
+        for after in [
+            // Read as an `Option`.
+            vec![get(st, key(), false)],
+            // Another key, another kind of storage.
+            vec![get(st, other_key(), true)],
+            vec![get(StorageType::Persistent, key(), true)],
+            // Not at once.
+            vec![
+                SorobanStmt::Expr(SorobanExpr::LedgerSequence),
+                get(st, key(), true),
+            ],
+            // Under a test of its own.
+            vec![SorobanStmt::If {
+                condition: SorobanExpr::Param("flag".into()),
+                then_body: vec![get(st, key(), true)],
+                else_body: vec![],
+            }],
+            vec![],
+        ] {
+            let mut stmts = vec![hole()];
+            stmts.extend(after.clone());
+            cov_mark::check!(missing_key_hole_with_no_read_after_dropped);
+            keep_missing_key_holes_before_their_read(&mut stmts);
+            assert_eq!(format!("{stmts:?}"), format!("{after:?}"));
+        }
     }
 }

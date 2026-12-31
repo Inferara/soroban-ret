@@ -7005,7 +7005,9 @@ pub fn hole_conditions_of_mid_block_traps(stmts: Vec<SorobanStmt>) -> Vec<Soroba
 /// `BytesN<32>` and `caller` is an `Address`; issue #66: soroban-domains)
 /// was given some other value: Rust would not have compiled the original
 /// otherwise, so the lifter traced the payload to the wrong slot. The
-/// payload is a hole.
+/// payload is a hole. So is a field of a declared struct given a parameter
+/// of another type than the field's (issue #68: a key's struct payload,
+/// `PoolDataKey::Auction(AuctionKey { auct_type, user })`).
 pub fn hole_mistyped_param_payloads(
     stmts: Vec<SorobanStmt>,
     params: &[FnParam],
@@ -7023,18 +7025,10 @@ fn hole_mistyped_param_payload(
     registry: &crate::spec::registry::TypeRegistry,
 ) -> SorobanExpr {
     let expr = map_subexprs(expr, &|e| hole_mistyped_param_payload(e, params, registry));
-    let SorobanExpr::EnumConstruct {
-        type_name,
-        variant,
-        mut fields,
-    } = expr
-    else {
-        return expr;
-    };
-    if let [field] = fields.as_mut_slice() {
-        // The value passed along under a conversion is the parameter all the
-        // same (blend's `ResData(min_collateral)`, an `i128` for an `Address`).
-        let mut passed: &SorobanExpr = field;
+    // The parameter a value is, passed along as it is: under a conversion
+    // it is the parameter all the same (blend's `ResData(min_collateral)`,
+    // an `i128` for an `Address`), and so is its clone.
+    let param_type = |mut passed: &SorobanExpr| -> Option<&ScSpecTypeDef> {
         while let SorobanExpr::ValConvert { value, .. } = passed {
             passed = value;
         }
@@ -7050,24 +7044,63 @@ fn hole_mistyped_param_payload(
             },
             _ => None,
         };
-        let param_ty = param
+        param
             .and_then(|p| params.iter().find(|fp| fp.name == *p))
             .map(|fp| &fp.type_def)
-            .filter(|t| !matches!(t, ScSpecTypeDef::Val));
+            .filter(|t| !matches!(t, ScSpecTypeDef::Val))
+    };
+    // An `Option<T>` given where `T` is taken is the `Some` value (the
+    // host encodes `Some(x)` as `x`): the right slot, missing only its
+    // unwrap (blend-backstop's `PoolBalance(to_remove)`).
+    let differ = |pt: &ScSpecTypeDef, vt: &ScSpecTypeDef| {
+        !matches!(pt, ScSpecTypeDef::Option(o) if *o.value_type == *vt)
+            && matches!(
+                (
+                    crate::pipeline::spec_type_to_string(pt),
+                    crate::pipeline::spec_type_to_string(vt),
+                ),
+                (Some(pt), Some(vt)) if pt != vt
+            )
+    };
+    let expr = match expr {
+        SorobanExpr::StructConstruct {
+            type_name,
+            mut fields,
+        } => {
+            if let Some(spec) = registry.structs.get(&type_name) {
+                for (name, value) in fields.iter_mut() {
+                    let declared = spec
+                        .fields
+                        .iter()
+                        .find(|f| f.name.to_utf8_string().ok().as_deref() == Some(name.as_str()))
+                        .map(|f| &f.type_)
+                        .filter(|t| !matches!(t, ScSpecTypeDef::Val));
+                    if let (Some(pt), Some(ft)) = (param_type(value), declared)
+                        && differ(pt, ft)
+                    {
+                        cov_mark::hit!(mistyped_param_struct_field_holed);
+                        *value = SorobanExpr::UnknownVal;
+                    }
+                }
+            }
+            return SorobanExpr::StructConstruct { type_name, fields };
+        }
+        other => other,
+    };
+    let SorobanExpr::EnumConstruct {
+        type_name,
+        variant,
+        mut fields,
+    } = expr
+    else {
+        return expr;
+    };
+    if let [field] = fields.as_mut_slice() {
         let payload_ty = registry
             .find_variant_data_type(&type_name, &variant)
             .filter(|t| !matches!(t, ScSpecTypeDef::Val));
-        // An `Option<T>` given where `T` is taken is the `Some` value (the
-        // host encodes `Some(x)` as `x`): the right slot, missing only its
-        // unwrap (blend-backstop's `PoolBalance(to_remove)`).
-        let some_of = |pt: &ScSpecTypeDef, vt: &ScSpecTypeDef| matches!(pt, ScSpecTypeDef::Option(o) if *o.value_type == *vt);
-        if let (Some(pt), Some(vt)) = (param_ty, payload_ty)
-            && !some_of(pt, &vt)
-            && let (Some(pt), Some(vt)) = (
-                crate::pipeline::spec_type_to_string(pt),
-                crate::pipeline::spec_type_to_string(&vt),
-            )
-            && pt != vt
+        if let (Some(pt), Some(vt)) = (param_type(field), payload_ty)
+            && differ(pt, &vt)
         {
             cov_mark::hit!(mistyped_param_payload_holed);
             *field = SorobanExpr::UnknownVal;
@@ -16684,6 +16717,84 @@ mod tests {
         assert!(matches!(payload(0), SorobanExpr::UnknownVal));
         assert!(matches!(payload(1), SorobanExpr::Param(_)));
         assert!(matches!(payload(2), SorobanExpr::Param(_)));
+    }
+
+    /// A field of a declared struct given a parameter of another type is a
+    /// hole; one of the field's type, its `Option`, a value that is no
+    /// parameter, and a field of a struct not declared are kept.
+    #[test]
+    fn a_param_of_another_type_as_a_struct_field_is_a_hole() {
+        use stellar_xdr::ScSpecTypeOption;
+        let registry = field_registry();
+        let params = vec![
+            FnParam {
+                name: "caller".into(),
+                type_def: ScSpecTypeDef::Address,
+            },
+            FnParam {
+                name: "id".into(),
+                type_def: ScSpecTypeDef::U32,
+            },
+            FnParam {
+                name: "maybe".into(),
+                type_def: ScSpecTypeDef::Option(Box::new(ScSpecTypeOption {
+                    value_type: Box::new(ScSpecTypeDef::U32),
+                })),
+            },
+            FnParam {
+                name: "any".into(),
+                type_def: ScSpecTypeDef::Val,
+            },
+        ];
+        let p = |n: &str| SorobanExpr::Param(n.into());
+        let made = |ty: &str, asset: SorobanExpr, total: SorobanExpr| {
+            SorobanStmt::Expr(SorobanExpr::StructConstruct {
+                type_name: ty.into(),
+                fields: vec![("asset".into(), asset), ("total".into(), total)],
+            })
+        };
+        let cloned = SorobanExpr::MethodCall {
+            object: Box::new(p("caller")),
+            method: "clone".into(),
+            args: vec![],
+        };
+        let converted = SorobanExpr::ValConvert {
+            value: Box::new(p("caller")),
+            target_type: "u32".into(),
+        };
+        let cast = SorobanExpr::CastAs {
+            value: Box::new(p("caller")),
+            target_type: "u32".into(),
+        };
+        let body = vec![
+            made("Pool", p("caller"), p("id")),
+            made("Pool", cloned, p("maybe")),
+            made("Pool", converted, p("any")),
+            made("Pool", cast, SorobanExpr::I32Literal(1)),
+            made("Undeclared", p("caller"), p("caller")),
+        ];
+        let out = {
+            cov_mark::check_count!(mistyped_param_struct_field_holed, 3);
+            hole_mistyped_param_payloads(body, &params, &registry)
+        };
+        let field = |i: usize, f: usize| match &out[i] {
+            SorobanStmt::Expr(SorobanExpr::StructConstruct { fields, .. }) => fields[f].1.clone(),
+            other => panic!("{other:?}"),
+        };
+        // An `Address` for a `u32`, as it is, cloned, or under a conversion.
+        assert!(matches!(field(0, 0), SorobanExpr::UnknownVal));
+        assert!(matches!(field(1, 0), SorobanExpr::UnknownVal));
+        assert!(matches!(field(2, 0), SorobanExpr::UnknownVal));
+        // A `u32`, its `Option`, a `Val`.
+        assert!(matches!(field(0, 1), SorobanExpr::Param(_)));
+        assert!(matches!(field(1, 1), SorobanExpr::Param(_)));
+        assert!(matches!(field(2, 1), SorobanExpr::Param(_)));
+        // A cast makes the field's type of it: kept. So is a literal.
+        assert!(matches!(field(3, 0), SorobanExpr::CastAs { .. }));
+        assert!(matches!(field(3, 1), SorobanExpr::I32Literal(1)));
+        // No declaration to check against.
+        assert!(matches!(field(4, 0), SorobanExpr::Param(_)));
+        assert!(matches!(field(4, 1), SorobanExpr::Param(_)));
     }
 
     /// A hole matched against integer literals gets a `_ => todo!()` arm.

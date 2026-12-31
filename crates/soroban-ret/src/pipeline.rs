@@ -1110,6 +1110,7 @@ pub fn run_to_ir(wasm: &[u8], options: &DecompileOptions) -> Result<DecompileIR,
         let body_supplies_tail = returns_value
             && !crate::codegen::module::codegen_synthesizes_tail(&func.return_type, &body);
         let body = stored_types.annotate(body);
+        let body = crate::ir::stored_types::tuples_pushed_to_typed_lists(body);
         let body = crate::ir::stored_types::hole_reads_returned_as_another_type(
             body,
             func.return_type.as_ref(),
@@ -8938,6 +8939,13 @@ fn strip_returns_in_void_fn(stmts: &mut Vec<SorobanStmt>) {
             }
             _ => {}
         }
+        // `if !has(k) { return todo!() }` is no leftover: the hole is all
+        // that is known of the path where the key is missing.
+        if crate::ir::optimizer::missing_key_hole_of(&stmts[i]).is_some() {
+            cov_mark::hit!(missing_key_hole_kept_in_a_void_function);
+            i += 1;
+            continue;
+        }
         // Recurse into nested bodies
         match &mut stmts[i] {
             SorobanStmt::If {
@@ -13277,5 +13285,28 @@ mod tests {
             else_body: call("i128"),
         }];
         assert_eq!(format!("{stmts:?}"), format!("{want:?}"));
+    }
+
+    /// `if !has(k) { return todo!() }` is kept in a function that returns
+    /// nothing; a leftover value return under another test is still dropped.
+    #[test]
+    fn a_missing_key_hole_stays_in_a_void_function() {
+        let key = || Box::new(SorobanExpr::Param("k".into()));
+        let hole = crate::ir::optimizer::missing_key_hole(StorageType::Temporary, key());
+        let leftover = SorobanStmt::If {
+            condition: SorobanExpr::Param("flag".into()),
+            then_body: vec![SorobanStmt::Return(Some(SorobanExpr::UnknownVal))],
+            else_body: vec![],
+        };
+        let mut stmts = vec![hole.clone(), leftover];
+        {
+            cov_mark::check!(missing_key_hole_kept_in_a_void_function);
+            strip_returns_in_void_fn(&mut stmts);
+        }
+        assert_eq!(format!("{:?}", stmts[0]), format!("{hole:?}"));
+        assert!(
+            matches!(&stmts[1], SorobanStmt::If { then_body, .. } if then_body.is_empty()),
+            "{stmts:?}"
+        );
     }
 }
