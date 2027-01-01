@@ -2093,7 +2093,53 @@ fn is_two_acting_arms(body: &[StructuredBlock], arms: ActingArms<'_>) -> bool {
     }
     body.iter().enumerate().any(|(at, b)| {
         matches!(b, SB::Block { block_type: BlockType::Empty, body: inner }
-            if jumps_to(inner, 1) && arms(inner, &body[at + 1..]))
+            if (jumps_to(inner, 1) || has_return(inner)) && arms(inner, &body[at + 1..]))
+    })
+}
+
+/// Whether a block inside a region's body, `depth` blocks deep, has the two
+/// arms of an `if` ([`is_two_acting_arms`]) and a branch to the region's own
+/// end. That block alone cannot be rewritten, as the branch joins outside
+/// it: the region with both can (issue #66: `if c { A; v } else { B; if d {
+/// Err } else { w } }`, whose error path skips the encoding of a value).
+fn holds_arms_that_leave_for_its_end(
+    body: &[StructuredBlock],
+    depth: u32,
+    arms: ActingArms<'_>,
+) -> bool {
+    use StructuredBlock as SB;
+    fn branches_to(seq: &[StructuredBlock], label: u32) -> bool {
+        seq.iter().any(|b| match b {
+            SB::Instruction(WasmInstr::Br(k) | WasmInstr::BrIf(k)) => *k == label,
+            SB::Block { body, .. } | SB::Loop { body, .. } => branches_to(body, label + 1),
+            SB::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => branches_to(then_body, label + 1) || branches_to(else_body, label + 1),
+            _ => false,
+        })
+    }
+    body.iter().any(|b| {
+        matches!(b, SB::Block { block_type: BlockType::Empty, body: inner }
+            if (is_two_acting_arms(inner, arms) && branches_to(inner, depth + 1))
+                || holds_arms_that_leave_for_its_end(inner, depth + 1, arms))
+    })
+}
+
+/// Whether `seq` has a `return`, at any depth: an arm that leaves the
+/// function where another jumps past the other arm.
+fn has_return(seq: &[StructuredBlock]) -> bool {
+    use StructuredBlock as SB;
+    seq.iter().any(|b| match b {
+        SB::Instruction(WasmInstr::Return) => true,
+        SB::Block { body, .. } | SB::Loop { body, .. } => has_return(body),
+        SB::IfElse {
+            then_body,
+            else_body,
+            ..
+        } => has_return(then_body) || has_return(else_body),
+        _ => false,
     })
 }
 
@@ -2228,10 +2274,11 @@ pub fn restructure_regions_with_locals(
                 && locals
                     .u32s
                     .is_some_and(|t| reads_only_proven_tests(rbody, &t) == Some(true));
-            let otherwise = locals
-                .acting_arms
-                .is_some_and(|arms| is_two_acting_arms(rbody, arms))
-                || calls_user_code(rbody, user_call)
+            let otherwise = locals.acting_arms.is_some_and(|arms| {
+                is_two_acting_arms(rbody, arms)
+                    || holds_arms_that_leave_for_its_end(rbody, 0, arms)
+                    || (has_return(rbody) && arms(rbody, info.after))
+            }) || calls_user_code(rbody, user_call)
                 || branches_on_user_bool(rbody, locals.bools)
                 || reads_local(rbody, locals.i128s)
                 || (has_escaping_loop(rbody) && calls_user_code(rbody, loop_call));
@@ -2614,6 +2661,8 @@ fn rewrite_guards(
 /// What [`restructure_regions`] knows about one `block`.
 struct BlockInfo<'a> {
     item: &'a StructuredBlock,
+    /// What follows it in its sequence.
+    after: &'a [StructuredBlock],
     /// The labels outside it, outermost first (as [`Builder::build`] sees
     /// them).
     labels: Vec<Label>,
@@ -2630,7 +2679,7 @@ fn collect_block_contexts<'a>(
     a: &Builder,
     out: &mut HashMap<*const StructuredBlock, BlockInfo<'a>>,
 ) {
-    for item in seq {
+    for (at, item) in seq.iter().enumerate() {
         match item {
             StructuredBlock::Block { body, .. } => {
                 let p: *const StructuredBlock = item;
@@ -2638,6 +2687,7 @@ fn collect_block_contexts<'a>(
                     p,
                     BlockInfo {
                         item,
+                        after: &seq[at + 1..],
                         labels: labels.clone(),
                         ancestors: ancestors.clone(),
                     },

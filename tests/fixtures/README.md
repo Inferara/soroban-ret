@@ -391,6 +391,17 @@ Two more whose check went missing from the output altogether
   store alone; they read `if a.len() != b.len()` and `if n >= 4 &&
   items.len() != 5`
   (`sdk30_1_check_that_branches_around_a_shared_panic_is_kept`). No hole.
+- `test_arm_exits.wasm` (`tests/fixtures-src/arm_exits`): `if .. else ..`
+  whose arms leave the function, nested, in a loop, and on joined tests, at
+  `opt-level = 3`, where the first arm returns from inside the block that
+  checks the arguments and the other comes after it
+  (`an_arm_that_returns_is_not_followed_by_the_other`).
+- `test_result_arms.wasm` (`tests/fixtures-src/result_arms`): a
+  `Result<u32, E>` whose arms return a value or an error through the SDK's
+  out-of-line encoding, and an arm that fails ahead of a store
+  (`a_result_is_encoded_by_its_status`). Neither is passed through
+  `wasm-opt`: `scripts/build-fixtures-sdk.sh 30.1.0 arm_exits result_arms`
+  with stellar-cli 30.0.1, which runs none.
 - `test_else_arms.wasm` (`tests/fixtures-src/else_arms`): ordinary `if ..
   else ..` on each kind of test a contract makes, errors returned ahead of a
   store, and the same `if` in a helper. Not passed through `wasm-opt`

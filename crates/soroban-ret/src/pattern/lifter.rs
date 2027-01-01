@@ -4899,6 +4899,9 @@ impl<'a> LiftContext<'a> {
         if let Some(h) = self.try_lower_result_val_encode(target_idx, args, num_results) {
             return Some(h);
         }
+        if let Some(h) = self.try_lower_result_u32_encode(target_idx, args, num_results) {
+            return Some(h);
+        }
         if num_results != 1
             || sdk_helper_kind(self.wasm_module, target_idx)? != SdkHelper::ResultI128Encode
         {
@@ -4925,6 +4928,53 @@ impl<'a> LiftContext<'a> {
                 self.stack.push(StackVal::Unknown);
             }
         }
+        Some(true)
+    }
+
+    /// The SDK's `Result<u32, E>` `IntoVal` `(status, value) -> Val`
+    /// ([`is_result_u32_encode`]): the value under a status of `0`, else the
+    /// error of that code. Walked, its `Ok` arm's `return` was the result
+    /// whatever the status, and a function returned `Ok(1)` where the
+    /// contract fails with its error 1 (issue #66). A status that is not
+    /// known leaves the result unknown.
+    #[inline(never)]
+    fn try_lower_result_u32_encode(
+        &mut self,
+        target_idx: u32,
+        args: &[StackVal],
+        num_results: usize,
+    ) -> Option<bool> {
+        let [status, value] = args else {
+            return None;
+        };
+        if num_results != 1 || !is_result_u32_encode(self.wasm_module, self.registry, target_idx) {
+            return None;
+        }
+        let failed = match as_i32_const(value) {
+            Some(code) if code > 0 => StackVal::I64((i64::from(code) << 32) | 3),
+            _ => StackVal::Unknown,
+        };
+        let result = match as_i32_const(status) {
+            // The walk reads the one arm that runs.
+            Some(0) => return None,
+            Some(_) => failed,
+            None if stack_val_contains_unknown(status) => StackVal::Unknown,
+            None => StackVal::Select {
+                cond: Shared::new(if bool_join_binding(status).is_some() {
+                    status.clone()
+                } else {
+                    StackVal::Compare(
+                        Shared::new(status.clone()),
+                        CmpOp::Ne,
+                        Shared::new(StackVal::I32(0)),
+                    )
+                }),
+                then_val: Shared::new(failed),
+                else_val: Shared::new(value.clone()),
+            },
+        };
+        cov_mark::hit!(result_u32_encode_by_its_status);
+        self.stack.push(result);
         Some(true)
     }
 
@@ -14903,7 +14953,6 @@ impl<'a> LiftContext<'a> {
                             // through `wasm-opt`). The value is a hole where
                             // it is not known.
                             if self.inline_depth == 0
-                                && returns_a_value(self.return_type)
                                 && !then_stmts.is_empty()
                                 && !then_stmts.iter().any(is_terminator_stmt)
                                 && matches!(
@@ -14916,19 +14965,29 @@ impl<'a> LiftContext<'a> {
                                 && acts_beyond_reads(self.wasm_module, &blocks[i + 1..])
                             {
                                 cov_mark::hit!(return_of_an_acting_arm_made_explicit);
-                                let value = body_ctx
-                                    .stack
-                                    .last()
-                                    .filter(|v| !stack_val_contains_unknown(v))
-                                    .map_or(SorobanExpr::UnknownVal, |v| {
-                                        stack_val_to_expr(
-                                            v,
-                                            self.params,
-                                            self.registry,
-                                            Some(&self.frame_slots.borrow()),
-                                        )
-                                    });
-                                then_stmts.push(SorobanStmt::Return(Some(value)));
+                                let value = || {
+                                    body_ctx
+                                        .stack
+                                        .last()
+                                        .filter(|v| !stack_val_contains_unknown(v))
+                                        .map_or(SorobanExpr::UnknownVal, |v| {
+                                            stack_val_to_expr(
+                                                v,
+                                                self.params,
+                                                self.registry,
+                                                Some(&self.frame_slots.borrow()),
+                                            )
+                                        })
+                                };
+                                // `Void` in a `()` function: the exit the later
+                                // passes keep (see `make_arm_return_explicit`).
+                                let returns_nothing =
+                                    matches!(self.return_type, None | Some(ScSpecTypeDef::Void));
+                                then_stmts.push(SorobanStmt::Return(Some(if returns_nothing {
+                                    SorobanExpr::Void
+                                } else {
+                                    value()
+                                })));
                             }
                             if let Some(ret) = preset_error {
                                 // `if c { return Err } <body>`: the body runs
@@ -22725,7 +22784,10 @@ fn lift_function_body_once(
         let plain_struct_invokes =
             STRUCT_INVOKE_BINDINGS.with(|m| std::mem::take(&mut *m.borrow_mut()));
         let plain_bools = BOOL_JOIN_BINDINGS.with(|m| std::mem::take(&mut *m.borrow_mut()));
-        let (kept, lost) = (effect_census(&ctx.stmts), effect_census(&plain.stmts));
+        let (kept, mut lost) = (effect_census(&ctx.stmts), effect_census(&plain.stmts));
+        // An error the walk of the original shape wrote twice, in its guard
+        // and again behind it, is one the rewritten body has once.
+        lost[5] -= errors_repeated_behind_their_guard(&plain.stmts);
         // A terminator with statements after it is cut there by dead-code
         // removal: an inlined helper's stray `panic!` that the guard
         // contexts of the original shape strip, but a rewritten arm keeps.
@@ -30646,6 +30708,78 @@ fn compares_objects(module: &WasmModule, f: u32) -> bool {
         Some(h) => h.module == HostModule::Context && h.name == "obj_cmp",
         None => function_calls_host_in_chain(module, f, HostModule::Context, "obj_cmp", 2),
     }
+}
+
+/// `idx` is the SDK's `Result<u32, E>` `IntoVal`, `(status: i32, value: i32)
+/// -> Val`: `value << 32 | 4` where `status & 1` is `0`, else the contract
+/// error of code `value`, `value << 32 | 3`. Found by running it: it is
+/// straight arithmetic on its two arguments under one test, which a few
+/// values of each tell from any other.
+///
+/// An error type with few codes is encoded by a pick among them, so only
+/// its declared codes are asked for: no other reaches the helper.
+fn is_result_u32_encode(module: &WasmModule, registry: &TypeRegistry, idx: u32) -> bool {
+    use crate::wasm::ir::{WasmInstr as W, WasmType as WT};
+    let (Some(func), Some(ft)) = (module.get_function(idx), module.get_func_type(idx)) else {
+        return false;
+    };
+    if ft.params[..] != [WT::I32, WT::I32]
+        || ft.results[..] != [WT::I64]
+        || func.body.len() > 32
+        || !func.body.iter().all(|i| {
+            matches!(
+                i,
+                W::LocalGet(_)
+                    | W::I32Const(_)
+                    | W::I64Const(_)
+                    | W::I32And
+                    | W::I32Eqz
+                    | W::I32Eq
+                    | W::I32Ne
+                    | W::I32Add
+                    | W::I64Add
+                    | W::I64Or
+                    | W::I64Shl
+                    | W::I64ExtendI32U
+                    | W::Block { .. }
+                    | W::If { .. }
+                    | W::Else
+                    | W::BrIf(0)
+                    | W::Return
+                    | W::Select
+                    | W::End
+            )
+        })
+    {
+        return false;
+    }
+    let run = |status: i32, value: u32| {
+        let mut ev = DkEval {
+            module,
+            mem: HashMap::new(),
+            sp: DkVal::StackPtr(0),
+            steps: 0,
+            gap_zero: None,
+            limits: DkLimits::STANDARD,
+            proto: None,
+            static_reads: Vec::new(),
+            unlisted_static: false,
+            objs: None,
+        };
+        match ev.eval_call(idx, vec![DkVal::I32(status), DkVal::I32(value as i32)], 0) {
+            Some(Some(DkVal::I64(v))) => Some(v as u64),
+            _ => None,
+        }
+    };
+    let encodes_value = |v: u32| run(0, v) == Some((u64::from(v) << 32) | 4);
+    let encodes_error = |c: u32| run(1, c) == Some((u64::from(c) << 32) | 3);
+    [0, 1, 2, 3, 77, 1 << 20, u32::MAX]
+        .into_iter()
+        .all(encodes_value)
+        && registry
+            .error_enums
+            .values()
+            .any(|e| !e.cases.is_empty() && e.cases.iter().all(|c| encodes_error(c.value)))
 }
 
 /// Whether the value `before` leaves on the stack is made of a comparison of
@@ -45553,12 +45687,17 @@ fn arm_local_calls_return(
 /// caller: it contains a `return`, or its top level runs to the end — no
 /// trap or branch there, every local call there can return, and it does not
 /// end in a nested construct (not analysed: answered `false`). Imports
-/// return. Conservative: an unproven function answers `false`.
+/// return, but for `fail_with_error`, which ends the call: a wrapper of it
+/// that `opt-level = 3` leaves with no `unreachable` never returns either
+/// (issue #66). Conservative: an unproven function answers `false`.
 fn fn_can_return(module: &WasmModule, f: u32, depth: u32) -> bool {
     use super::structurize::StructuredBlock as SB;
     use crate::wasm::ir::WasmInstr;
     let Some(func) = module.get_function(f) else {
-        return true;
+        return !module
+            .imports
+            .get_by_index(f)
+            .is_some_and(|h| h.module == HostModule::Context && h.name == "fail_with_error");
     };
     if depth > 8 {
         return false;
@@ -45830,6 +45969,19 @@ fn reconcile_exact_branch_locals(
         let id = fresh_join_binding();
         let name = format!("var_{id}");
         cov_mark::hit!(exact_join_local_merged);
+        // A test on one path and `0` or `1` on the other is a flag: a
+        // `bool` on both (issue #66: `var = 0` beside `var = n > 5`).
+        let test = |v: &StackVal| is_zero_one(v) || bool_join_binding(v).is_some();
+        let bit = |v: &StackVal| matches!(as_i32_const(v), Some(0 | 1));
+        let is_flag = a_changed
+            && b_changed
+            && ((test(x) && (test(y) || bit(y))) || (test(y) && bit(x)))
+            && !stack_val_contains_unknown(x)
+            && !stack_val_contains_unknown(y);
+        if is_flag {
+            cov_mark::hit!(exact_join_of_a_test_is_a_flag);
+            BOOL_JOIN_BINDINGS.with(|t| t.borrow_mut().insert(id));
+        }
         parent_stmts.push(SorobanStmt::Let {
             name: name.clone(),
             mutable: true,
@@ -45849,6 +46001,8 @@ fn reconcile_exact_branch_locals(
                     target: name.clone(),
                     value: if stack_val_contains_unknown(v) {
                         SorobanExpr::UnknownVal
+                    } else if let Some(c) = as_i32_const(v).filter(|_| is_flag) {
+                        SorobanExpr::BoolLiteral(c != 0)
                     } else {
                         expr(v)
                     },
@@ -48151,6 +48305,47 @@ fn holes(stmts: &[SorobanStmt]) -> usize {
         e
     });
     n.get()
+}
+
+/// The contract errors (at any depth) that stand alone in a statement list
+/// behind an `if` of the same list whose arm raises the same one: `if n > 3
+/// { fail(E) } set(w); fail(E)`. The walk left the second behind when it
+/// read the `if` from a shape that puts the call after it: no path of the
+/// function passes the check and then fails with its error (issue #66).
+fn errors_repeated_behind_their_guard(stmts: &[SorobanStmt]) -> usize {
+    let guards = |s: &SorobanStmt, e: &SorobanExpr| {
+        matches!(s, SorobanStmt::If { then_body, else_body, .. }
+        if else_body.is_empty()
+            && matches!(
+                then_body.as_slice(),
+                [SorobanStmt::Expr(SorobanExpr::PanicWithError(g))] if **g == *e
+            ))
+    };
+    let here = stmts
+        .iter()
+        .enumerate()
+        .filter(|(at, s)| {
+            matches!(s, SorobanStmt::Expr(SorobanExpr::PanicWithError(e))
+                if stmts[..*at].iter().any(|g| guards(g, e)))
+        })
+        .count();
+    here + stmts
+        .iter()
+        .map(|s| match s {
+            SorobanStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                errors_repeated_behind_their_guard(then_body)
+                    + errors_repeated_behind_their_guard(else_body)
+            }
+            SorobanStmt::Loop { body } | SorobanStmt::Block(body) => {
+                errors_repeated_behind_their_guard(body)
+            }
+            _ => 0,
+        })
+        .sum::<usize>()
 }
 
 /// Statement lists (at any depth) in which a terminator is followed by
@@ -52364,6 +52559,7 @@ fn select_expr(
             SorobanExpr::Select {
                 then_val, else_val, ..
             } => is_bool(then_val, params) && is_bool(else_val, params),
+            SorobanExpr::Local(id) => BOOL_JOIN_BINDINGS.with(|t| t.borrow().contains(id)),
             other => is_bool_typed(other),
         }
     }
@@ -54816,6 +55012,203 @@ mod tests {
             );
             assert!(helper.contains(&arms), "{helper}");
         }
+    }
+
+    /// A contract's functions, each body with the whitespace and the long
+    /// storage path taken out.
+    fn bodies_of(wasm: &[u8]) -> HashMap<String, String> {
+        let source = crate::decompile(wasm).expect("decompiles");
+        source
+            .split("    pub fn ")
+            .skip(1)
+            .map(|f| {
+                let name = f.split('(').next().expect("a name").to_string();
+                let body = &f[..f.find("\n    }").expect("its end")];
+                let body: String = body.split_whitespace().collect();
+                let body = body
+                    .replace("env.storage().persistent()", "P")
+                    .replace("&symbol_short!", "");
+                (name, body)
+            })
+            .collect()
+    }
+
+    /// Issue #66: arms that leave the function. At `opt-level = 3` the
+    /// first arm returns from inside the block that checks the arguments,
+    /// the other comes after it, and both ran.
+    #[test]
+    fn an_arm_that_returns_is_not_followed_by_the_other() {
+        let wasm = include_bytes!("../../../../tests/fixtures/sdk30_1/test_arm_exits.wasm");
+        cov_mark::check!(return_of_an_acting_arm_made_explicit);
+        let body = bodies_of(wasm);
+        let set = |k: &str, v: u32| format!("P.set((\"{k}\"),&{v}u32);");
+        let ends = |name: &str, want: String| {
+            let got = &body[name];
+            assert!(got.ends_with(&want), "{name}: {got}\nwant: {want}");
+        };
+        ends(
+            "value",
+            format!(
+                "{{if!P.has((\"w\")){{{}return7;}}{}n",
+                set("w", 2),
+                set("x", 1)
+            ),
+        );
+        ends(
+            "nested",
+            format!("ifn<=3{{{}return;}}{}", set("z", 2), set("x", 1)),
+        );
+        ends(
+            "early",
+            format!(
+                "{{ifP.has((\"w\")){{}}else{{P.set((\"w\"),&n);ifn!=4{{{}}}else{{{}}}}}",
+                set("z", 5),
+                set("x", 1)
+            ),
+        );
+        ends(
+            "flags",
+            format!("iff{{returnErr(ArmError::Flag);}}{}Ok(2)", set("x", 2)),
+        );
+        ends(
+            "four",
+            format!("{}return30;}}}}{}10", set("z", 3), set("w", 1)),
+        );
+        // `n > 3 && m > 4 || has(w)`: the first arm on each of its paths.
+        assert_eq!(
+            body["and_or"]
+                .matches(&format!("{}return;", set("w", 1)))
+                .count(),
+            3,
+            "{}",
+            body["and_or"]
+        );
+        ends("and_or", set("x", 2));
+        ends(
+            "panics",
+            format!(
+                "}}else{{ifn>3{{panic_with_error!(&env,ArmError::High);}}{}}}{}",
+                set("w", 2),
+                set("z", 3)
+            ),
+        );
+    }
+
+    /// Issue #66: the SDK's `(status, value)` encoding of a `Result<u32, E>`
+    /// gave the value whatever the status, `Ok(1)` for its error 1; and an
+    /// error was raised again behind the store its check guards.
+    #[test]
+    fn a_result_is_encoded_by_its_status() {
+        let wasm = include_bytes!("../../../../tests/fixtures/sdk30_1/test_result_arms.wasm");
+        cov_mark::check!(result_u32_encode_by_its_status);
+        cov_mark::check!(exact_join_of_a_test_is_a_flag);
+        let body = bodies_of(wasm);
+        let result = &body["result"];
+        assert!(
+            result.contains("=false;") && result.contains("=n>5;"),
+            "{result}"
+        );
+        let tail = &result[result.rfind("Ok(if").expect("a pick")..];
+        assert!(tail.contains("{todo!(\"unknownvalue\")}else{"), "{result}");
+        assert!(
+            body["third"].ends_with("ifn<4{Err(ArmError::Low)}else{Ok(1)}"),
+            "{}",
+            body["third"]
+        );
+        let panics = &body["panics"];
+        assert_eq!(panics.matches("panic_with_error!").count(), 1, "{panics}");
+        assert!(
+            panics.contains("ifn>3{panic_with_error!(&env,ArmError::High);}P.set((\"w\")"),
+            "{panics}"
+        );
+    }
+
+    /// The helper is known by what it computes: another shift, a value for
+    /// the error, or a call, and it is not the encoding.
+    #[test]
+    fn only_the_result_u32_encoding_is_one() {
+        // Its error type has the codes 1 and 2.
+        let registry = TypeRegistry::from_wasm(include_bytes!(
+            "../../../../tests/fixtures/sdk30_1/test_result_arms.wasm"
+        ))
+        .expect("registry");
+        let of = |ok: &str, err: &str| {
+            let wat = format!(
+                r#"(module
+                    (import "x" "3" (func $seq (result i64)))
+                    (func (param i32 i32) (result i64)
+                        block
+                            local.get 0 i32.const 1 i32.and br_if 0
+                            {ok} return
+                        end
+                        {err}))"#
+            );
+            let m = WasmModule::parse(&wat::parse_str(wat).expect("wat parses"))
+                .expect("module parses");
+            is_result_u32_encode(&m, &registry, 1)
+        };
+        let shifted = "local.get 1 i64.extend_i32_u i64.const 32 i64.shl";
+        let ok = format!("{shifted} i64.const 4 i64.or");
+        let err = "local.get 1 i32.const -1 i32.add i64.extend_i32_u i64.const 32 i64.shl
+                   i64.const 4294967299 i64.add";
+        // `value - 1`, shifted, plus error 1: the code itself.
+        assert!(of(&ok, &format!("{shifted} i64.const 3 i64.or")));
+        // A pick between the two errors there are, and one that misses one.
+        let pick = |second: i64| {
+            format!("i64.const 4294967299 i64.const {second} local.get 1 i32.const 1 i32.eq select")
+        };
+        assert!(of(&ok, &pick(8589934595)));
+        assert!(!of(&ok, &pick(12884901891)));
+        assert!(!of(&ok, &format!("{shifted} i64.const 4 i64.or")));
+        assert!(!of(&format!("{shifted} i64.const 5 i64.or"), err));
+        assert!(!of(&format!("call $seq drop {ok}"), err));
+    }
+
+    /// The error an `if` raised, standing again behind it, is counted; one
+    /// with no such guard, or another error's, is not.
+    #[test]
+    fn an_error_behind_its_own_guard_is_a_repeat() {
+        let fail = |code: u32| {
+            SorobanStmt::Expr(SorobanExpr::PanicWithError(Box::new(
+                SorobanExpr::ErrorFromCode(Box::new(SorobanExpr::U32Literal(code))),
+            )))
+        };
+        let guard = |code: u32| SorobanStmt::If {
+            condition: SorobanExpr::Param("c".into()),
+            then_body: vec![fail(code)],
+            else_body: vec![],
+        };
+        let work = || SorobanStmt::Expr(SorobanExpr::LedgerSequence);
+        let n = |stmts: Vec<SorobanStmt>| errors_repeated_behind_their_guard(&stmts);
+        assert_eq!(n(vec![guard(2), work(), fail(2)]), 1);
+        assert_eq!(n(vec![guard(2), fail(2), work()]), 1);
+        assert_eq!(n(vec![guard(2), work(), fail(3)]), 0);
+        assert_eq!(n(vec![work(), fail(2)]), 0);
+        assert_eq!(n(vec![fail(2), guard(2)]), 0);
+        // In an arm of its own.
+        let nested = SorobanStmt::If {
+            condition: SorobanExpr::Param("d".into()),
+            then_body: vec![work()],
+            else_body: vec![guard(2), work(), fail(2)],
+        };
+        assert_eq!(n(vec![nested]), 1);
+    }
+
+    /// A wrapper of `fail_with_error` never returns, with an `unreachable`
+    /// behind the call or not.
+    #[test]
+    fn a_wrapper_of_fail_with_error_does_not_return() {
+        let wat = r#"(module
+            (import "x" "5" (func $fail (param i64) (result i64)))
+            (import "x" "3" (func $seq (result i64)))
+            (func i64.const 4294967299 call $fail drop)
+            (func call $seq drop)
+            (func call 2))"#;
+        let m =
+            WasmModule::parse(&wat::parse_str(wat).expect("wat parses")).expect("module parses");
+        assert!(!fn_can_return(&m, 2, 0));
+        assert!(fn_can_return(&m, 3, 0));
+        assert!(!fn_can_return(&m, 4, 0));
     }
 
     /// `n - 1 == 0` is `n == 1`, and only for a parameter and a constant

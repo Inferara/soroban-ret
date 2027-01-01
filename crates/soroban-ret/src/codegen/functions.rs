@@ -1867,12 +1867,11 @@ pub fn generate_stmt_result_wrapped(stmt: &SorobanStmt) -> TokenStream {
             let e = generate_expr(expr);
             if is_error_like_expr(expr) {
                 quote! { return Err(#e); }
+            } else if matches!(expr, SorobanExpr::Void) {
+                quote! { return Ok(()); }
             } else if matches!(
                 expr,
-                SorobanExpr::Void
-                    | SorobanExpr::UnknownVal
-                    | SorobanExpr::CyclicSlot { .. }
-                    | SorobanExpr::Panic
+                SorobanExpr::UnknownVal | SorobanExpr::CyclicSlot { .. } | SorobanExpr::Panic
             ) {
                 quote! { return #e; }
             } else {
@@ -5179,11 +5178,11 @@ mod generate_stmt_tests {
     // -------- generate_stmt_result_wrapped with control flow --------
 
     #[test]
-    fn stmt_result_wrapped_void_return_passes_through() {
+    fn stmt_result_wrapped_void_return_is_ok_unit() {
         let stmt = SorobanStmt::Return(Some(SorobanExpr::Void));
         let out = collapse(&s(generate_stmt_result_wrapped(&stmt)));
-        // Void/UnknownVal/Panic skip Ok() wrapping.
-        assert_eq!(out, "return () ;");
+        // An early `return ();` does not compile in a `Result` function.
+        assert_eq!(out, "return Ok (()) ;");
     }
 
     #[test]

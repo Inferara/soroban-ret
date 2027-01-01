@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — an arm that leaves the function was followed by the other (issue #66)
+
+```rust
+// `if has(&w) { set(x, 1); n } else { set(w, 2); 7 }` at `opt-level = 3`: before
+env.storage().persistent().set(&symbol_short!("w"), &2u32);
+env.storage().persistent().set(&symbol_short!("x"), &1u32);
+n
+// after
+if !env.storage().persistent().has(&symbol_short!("w")) {
+    env.storage().persistent().set(&symbol_short!("w"), &2u32);
+    return 7;
+}
+env.storage().persistent().set(&symbol_short!("x"), &1u32);
+n
+```
+
+At `opt-level = 3` the block that checks the arguments is around the first
+arm, which returns from inside it, and the other arm comes after that
+block. Both ran, and the test was lost.
+
+- A `Result<u32, E>` encoded by the SDK's out-of-line helper keeps its
+  status. The function returned `Ok(1)` where the contract fails with its
+  error 1.
+- A contract error is no longer raised a second time behind the store its
+  check guards: `if n > 3 { panic_with_error!(..) } set(..)` always failed.
+- Blend's `set_reserve` checks the queued change is unlocked
+  (`InitNotUnlocked`) before it removes it and writes the reserve, as the
+  contract does, and adds the reserve to the list only where it is new.
+
 ### Fixed — an `if .. else ..` in a build without `wasm-opt` ran both arms (issue #66)
 
 ```rust
