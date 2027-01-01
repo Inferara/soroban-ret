@@ -6785,6 +6785,58 @@ impl<'a> LiftContext<'a> {
                                 }
                             }
                         }
+                        // A tuple-struct payload (`Pair(Address,
+                        // Address)` packs as a vector of its fields): the
+                        // struct the variant is declared to hold, each
+                        // field a part like any other.
+                        DkVal::VecVal(items) => {
+                            let variant = sym_of(head)?;
+                            match tuple_struct_payload(self.registry, &variant, items.len()) {
+                                // Not one: as before (a plain tuple payload
+                                // is read off the constructor another way).
+                                None => return None,
+                                Some((type_name, spec)) => {
+                                    let in_loop = self.loop_depth > 0 || self.in_caller_loop;
+                                    let fields = items
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(k, v)| {
+                                            let name = k.to_string();
+                                            let declared = spec.fields.iter().find(|f| {
+                                                f.name.to_utf8_string().ok().as_deref()
+                                                    == Some(name.as_str())
+                                            });
+                                            let value = declared
+                                                .filter(|f| struct_field_can_hold(&f.type_, v))
+                                                .and_then(|_| part(v))
+                                                .unwrap_or_else(|| {
+                                                    cov_mark::hit!(key_struct_field_unknown);
+                                                    SorobanExpr::UnknownVal
+                                                });
+                                            // As for a struct of named
+                                            // fields: one pass's element
+                                            // is not every pass's.
+                                            let value = if in_loop
+                                                && reads_an_element_at_a_constant_index(&value)
+                                            {
+                                                cov_mark::hit!(
+                                                    key_struct_field_of_one_pass_is_unknown
+                                                );
+                                                SorobanExpr::UnknownVal
+                                            } else {
+                                                value
+                                            };
+                                            (name, value)
+                                        })
+                                        .collect();
+                                    cov_mark::hit!(frame_descriptor_key_tuple_struct_part);
+                                    SorobanExpr::StructConstruct {
+                                        type_name: type_name.clone(),
+                                        fields,
+                                    }
+                                }
+                            }
+                        }
                         e => part(e)?,
                     });
                 }
@@ -15404,6 +15456,22 @@ impl<'a> LiftContext<'a> {
                 } => {
                     // Pop condition from stack
                     let cond_val = self.stack.pop().unwrap_or(StackVal::Unknown);
+                    // An `if` tests its operand against zero: a select of
+                    // constants there reads its own test back, as it does
+                    // compared with zero outright (issue #68: soroswap's
+                    // `Pair::new` branches on `a.cmp(&b)` as a byte, a
+                    // select over the host's comparison).
+                    let cond_val = if super::restructure::is_exact_if(block_type) {
+                        match fold_constant_select_compare(&cond_val, &StackVal::I32(0), true) {
+                            Some(test) => {
+                                cov_mark::hit!(if_on_a_select_read_as_its_test);
+                                test
+                            }
+                            None => cond_val,
+                        }
+                    } else {
+                        cond_val
+                    };
                     let literal_cond = LITERAL_COND_IFS
                         .with(|t| t.borrow().contains(&(then_body.as_ptr() as usize)));
 
@@ -15963,6 +16031,36 @@ impl<'a> LiftContext<'a> {
                         ] {
                             if let Some(v) = locals.get_mut(*i) {
                                 *was = Some(std::mem::replace(v, pre_locals[*i].clone()));
+                            }
+                        }
+                    }
+                    // A local the two arms leave different constants in,
+                    // under a test that reads the same wherever it is
+                    // evaluated: the local is that pick of the two, a value
+                    // with no statement of its own (issue #68: the status
+                    // `Pair::new` returns, `1` for two equal tokens, which
+                    // its caller tests; as a binding it was lost with the
+                    // helper's statements, and the caller's test with it).
+                    if super::restructure::is_exact_if(block_type)
+                        && !then_terminates
+                        && !else_terminates
+                        && is_entry_condition(&cond_val)
+                    {
+                        let n = then_ctx.locals.len().min(else_ctx.locals.len());
+                        for i in 0..n {
+                            let (tv, ev) = (then_ctx.locals[i].clone(), else_ctx.locals[i].clone());
+                            if tv != ev
+                                && matches!(tv, StackVal::I32(_) | StackVal::I64(_))
+                                && std::mem::discriminant(&tv) == std::mem::discriminant(&ev)
+                            {
+                                cov_mark::hit!(constants_under_an_entry_test_joined_as_a_pick);
+                                let v = StackVal::Select {
+                                    cond: Shared::new(cond_val.clone()),
+                                    then_val: Shared::new(tv),
+                                    else_val: Shared::new(ev),
+                                };
+                                then_ctx.locals[i] = v.clone();
+                                else_ctx.locals[i] = v;
                             }
                         }
                     }
@@ -23121,6 +23219,8 @@ fn lift_inline_call_in(
                     || (getter
                         && (checks_contract_storage(wasm_module, f)
                             || is_contract_data_read(wasm_module, f)))
+                    || (compares_objects(wasm_module, f)
+                        && compares_only_its_own_arguments(wasm_module, func, num_wasm_params))
             },
             &super::restructure::ParamLocals::default(),
             &|f| LOOP_REGIONS.with(|c| c.get()) && reads_contract_storage(wasm_module, f),
@@ -24075,6 +24175,45 @@ fn struct_with_fields<'r>(
     });
     let one = found.next()?;
     found.next().is_none().then_some(one)
+}
+
+/// The tuple struct of `n` fields that a union's variant `variant` is
+/// declared to hold as its one payload: `PairAddressesByTokens(Pair)` with
+/// `struct Pair(Address, Address)`. `None` where no union declares the
+/// variant so, or two declare it with different structs.
+fn tuple_struct_payload<'r>(
+    registry: &'r TypeRegistry,
+    variant: &str,
+    n: usize,
+) -> Option<(&'r String, &'r stellar_xdr::ScSpecUdtStructV0)> {
+    use stellar_xdr::ScSpecUdtUnionCaseV0;
+    let mut name: Option<String> = None;
+    for spec in registry.unions.values() {
+        for case in spec.cases.iter() {
+            let ScSpecUdtUnionCaseV0::TupleV0(c) = case else {
+                continue;
+            };
+            if c.name.to_utf8_string().ok().as_deref() != Some(variant) {
+                continue;
+            }
+            let [ScSpecTypeDef::Udt(u)] = c.type_.as_slice() else {
+                return None;
+            };
+            let this = u.name.to_utf8_string().ok()?;
+            if name.as_ref().is_some_and(|n| *n != this) {
+                return None;
+            }
+            name = Some(this);
+        }
+    }
+    let (type_name, spec) = registry.structs.get_key_value(&name?)?;
+    let positional = spec.fields.len() == n
+        && (0..n).all(|k| {
+            spec.fields
+                .iter()
+                .any(|f| f.name.to_utf8_string().ok().as_deref() == Some(k.to_string().as_str()))
+        });
+    positional.then_some((type_name, spec))
 }
 
 /// Whether `e` reads a list's element at a constant index, `all.get(0)`.
@@ -29962,6 +30101,51 @@ fn checks_contract_storage(module: &WasmModule, f: u32) -> bool {
             MAX_INLINE_CALL_DEPTH,
         ),
     }
+}
+
+/// `f` is a function of the module that calls the host's `obj_cmp`: the
+/// ordering helper `a.cmp(&b)` compiles to.
+fn compares_objects(module: &WasmModule, f: u32) -> bool {
+    module.imports.get_by_index(f).is_none()
+        && function_calls_host_in_chain(module, f, HostModule::Context, "obj_cmp", 1)
+}
+
+/// Every comparison of objects `func` makes ([`compares_objects`]) is of
+/// two of its own arguments, each still in the local it arrived in, and it
+/// has no loop: a helper that orders or tells apart two values it was
+/// given (soroswap's `Pair::new`).
+fn compares_only_its_own_arguments(
+    module: &WasmModule,
+    func: &crate::wasm::ir::WasmFunction,
+    num_params: u32,
+) -> bool {
+    use crate::wasm::ir::WasmInstr;
+    let body = &func.body;
+    if body.iter().any(|i| matches!(i, WasmInstr::Loop { .. })) {
+        return false;
+    }
+    let written = |l: u32| {
+        body.iter()
+            .any(|i| matches!(i, WasmInstr::LocalSet(x) | WasmInstr::LocalTee(x) if *x == l))
+    };
+    let mut any = false;
+    for (at, i) in body.iter().enumerate() {
+        let WasmInstr::Call(f) = i else { continue };
+        if !compares_objects(module, *f) {
+            continue;
+        }
+        let own = at >= 2
+            && matches!(
+                (&body[at - 2], &body[at - 1]),
+                (WasmInstr::LocalGet(a), WasmInstr::LocalGet(b))
+                    if *a < num_params && *b < num_params && !written(*a) && !written(*b)
+            );
+        if !own {
+            return false;
+        }
+        any = true;
+    }
+    any
 }
 
 /// Whether `f` is the host's `get_contract_data`: in a getter, a region that
@@ -51323,6 +51507,28 @@ fn select_expr(
     else_val: SorobanExpr,
     params: &[FnParam],
 ) -> SorobanExpr {
+    // A pick between two arguments or constants on the host's comparison of
+    // two values (`obj_cmp(a, b) < 0`) is a pick on the comparison written
+    // out, `a < b`: the call has no other form in the output, and left in
+    // the test it made the pick a hole (issue #68: the ordered pair of
+    // soroswap's `Pair::new`).
+    let plain = |e: &SorobanExpr| {
+        matches!(
+            e,
+            SorobanExpr::Param(_) | SorobanExpr::I32Literal(_) | SorobanExpr::I64Literal(_)
+        )
+    };
+    let cond = if expr_contains_unknown(&cond) && plain(&then_val) && plain(&else_val) {
+        let written = crate::ir::optimizer::fold_expr_standalone(cond.clone());
+        if expr_contains_unknown(&written) {
+            cond
+        } else {
+            cov_mark::hit!(pick_on_an_object_comparison_written_out);
+            written
+        }
+    } else {
+        cond
+    };
     // A condition with a lost operand selects nothing: which arm holds is as
     // unknown as the operand, so the value is one hole, not a conditional
     // around holes.
@@ -53671,6 +53877,133 @@ mod tests {
         assert!(!flat.contains(".unwrap().get_unchecked(2)"), "{source}");
     }
 
+    /// Issue #68: soroswap keys a pair by its two tokens in order,
+    /// `PairAddressesByTokens(Pair(min, max))`, which a helper of its own
+    /// builds, returning an error for two equal tokens. The key was a hole,
+    /// and the check was not in the output at all.
+    #[test]
+    fn two_tokens_put_in_order_by_a_helper_are_the_key() {
+        let wasm = include_bytes!("../../../../benchmark-data/mainnet/soroswap-CA4HEQTL.wasm");
+        cov_mark::check!(if_on_a_select_read_as_its_test);
+        cov_mark::check!(constants_under_an_entry_test_joined_as_a_pick);
+        cov_mark::check!(pick_on_an_object_comparison_written_out);
+        cov_mark::check!(frame_descriptor_key_tuple_struct_part);
+        cov_mark::check!(picked_handle_cloned);
+        let source = crate::decompile(wasm).expect("decompiles");
+        let at = source.find("pub fn pair_exists(").expect("the function");
+        let body = &source[at..];
+        let body = &body[..body.find("\n    }").expect("its end")];
+        let flat: String = body.split_whitespace().collect();
+        let check = "iftoken_a==token_b{returnErr(FactoryError::CreatePairIdenticalTokens);}";
+        let key = "has(&DataKey::PairAddressesByTokens(Pair(\
+                   iftoken_a>=token_b{token_b.clone()}else{token_a.clone()},\
+                   iftoken_a>=token_b{token_a.clone()}else{token_b.clone()},)))";
+        let check = flat.find(check).unwrap_or_else(|| panic!("{body}"));
+        let key = flat.find(key).unwrap_or_else(|| panic!("{body}"));
+        assert!(check < key, "{body}");
+    }
+
+    /// A helper's branches on a comparison of objects are kept only where
+    /// it compares two of its own arguments, as they arrived, and has no
+    /// loop: comet's 256-bit arithmetic compares what it computed.
+    #[test]
+    fn only_a_helper_comparing_its_own_arguments_qualifies() {
+        use crate::wasm::ir::WasmInstr as W;
+        let wasm = include_bytes!("../../../../benchmark-data/mainnet/soroswap-CA4HEQTL.wasm");
+        let base = WasmModule::parse(wasm).expect("module parses");
+        // `Pair::new(out, a, b)`, and the ordering helper it calls.
+        let (pair_new, ordering) = (30u32, 31u32);
+        assert!(compares_objects(&base, ordering));
+        // The host's function itself is not such a helper.
+        let host = (0..base.num_imported_functions)
+            .find(|f| {
+                base.imports
+                    .get_by_index(*f)
+                    .is_some_and(|h| h.name == "obj_cmp")
+            })
+            .expect("obj_cmp is imported");
+        assert!(!compares_objects(&base, host));
+        let local = (pair_new - base.num_imported_functions) as usize;
+        let qualifies = |edit: &dyn Fn(&mut Vec<W>, usize)| {
+            let mut m = WasmModule::parse(wasm).expect("module parses");
+            let f = &mut m.functions[local];
+            let call = f
+                .body
+                .iter()
+                .position(|i| matches!(i, W::Call(c) if *c == ordering))
+                .expect("the comparison");
+            edit(&mut f.body, call);
+            compares_only_its_own_arguments(&base, f, 3)
+        };
+        assert!(qualifies(&|_, _| {}));
+        // An operand that is a local of the helper's, not an argument.
+        assert!(!qualifies(&|b, at| b[at - 1] = W::LocalGet(3)));
+        // An argument written over.
+        assert!(!qualifies(&|b, _| {
+            b.splice(0..0, [W::I64Const(0), W::LocalSet(1)]);
+        }));
+        // An operand that is computed.
+        assert!(!qualifies(&|b, at| b[at - 1] = W::I64Const(0)));
+        // No comparison at all.
+        assert!(!qualifies(&|b, _| {
+            b.retain(|i| !matches!(i, W::Call(c) if *c == ordering));
+        }));
+        // A loop.
+        assert!(!qualifies(&|b, _| {
+            let block_type = crate::wasm::ir::BlockType::Empty;
+            b.splice(0..0, [W::Loop { block_type }, W::End]);
+        }));
+    }
+
+    /// The payload a union's variant is declared to hold names the tuple
+    /// struct: another variant, another number of fields, a struct of named
+    /// fields, or two unions that disagree, and it is not known.
+    #[test]
+    fn a_tuple_struct_payload_is_the_one_its_variant_declares() {
+        let wasm = include_bytes!("../../../../benchmark-data/mainnet/soroswap-CA4HEQTL.wasm");
+        let mut reg = TypeRegistry::from_wasm(wasm).expect("registry");
+        let named = |reg: &TypeRegistry, v: &str, n: usize| {
+            tuple_struct_payload(reg, v, n).map(|(name, _)| name.clone())
+        };
+        let by_tokens = "PairAddressesByTokens";
+        assert_eq!(named(&reg, by_tokens, 2).as_deref(), Some("Pair"));
+        assert_eq!(named(&reg, by_tokens, 3), None);
+        assert_eq!(named(&reg, "PairAddressesNIndexed", 1), None);
+        assert_eq!(named(&reg, "TotalPairs", 2), None);
+        assert_eq!(named(&reg, "NoSuchVariant", 2), None);
+        // A second union whose variant of that name holds something else.
+        let other = |ty: ScSpecTypeDef| {
+            use stellar_xdr::{
+                ScSpecUdtUnionCaseTupleV0, ScSpecUdtUnionCaseV0, ScSpecUdtUnionV0, StringM,
+            };
+            ScSpecUdtUnionV0 {
+                doc: StringM::default(),
+                lib: StringM::default(),
+                name: "Other".try_into().unwrap(),
+                cases: vec![ScSpecUdtUnionCaseV0::TupleV0(ScSpecUdtUnionCaseTupleV0 {
+                    doc: StringM::default(),
+                    name: by_tokens.try_into().unwrap(),
+                    type_: vec![ty].try_into().unwrap(),
+                })]
+                .try_into()
+                .unwrap(),
+            }
+        };
+        let udt = |name: &str| {
+            ScSpecTypeDef::Udt(stellar_xdr::ScSpecTypeUdt {
+                name: name.try_into().unwrap(),
+            })
+        };
+        reg.unions.insert("Other".into(), other(udt("Pair")));
+        assert_eq!(named(&reg, by_tokens, 2).as_deref(), Some("Pair"));
+        reg.unions
+            .insert("Other".into(), other(udt("NewPairEvent")));
+        assert_eq!(named(&reg, by_tokens, 2), None);
+        reg.unions
+            .insert("Other".into(), other(ScSpecTypeDef::Address));
+        assert_eq!(named(&reg, by_tokens, 2), None);
+    }
+
     /// Issue #68: reflector looks its `asset` argument up in the stored
     /// list, and goes on only where it is listed. With the argument known
     /// the lookup is real code, so its test must be too: `prices` tests the
@@ -53876,15 +54209,33 @@ mod tests {
         ctx.lift_structured(&seq);
     }
 
+    /// A switch on a tag its caller just stored, outside a loop, takes one
+    /// arm (issue #68): the frame after it is the one that arm leaves, not
+    /// the last arm's walked. aqua-rewards copies its key records so:
+    /// without the rule 30 of its writes and 38 of its lifetime extensions
+    /// have a key that is a hole.
+    #[test]
+    fn a_switch_on_a_constant_leaves_its_taken_arm_s_frame() {
+        let wasm = include_bytes!("../../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm");
+        cov_mark::check!(constant_switch_leaves_its_taken_arm_s_frame);
+        let source = crate::decompile(wasm).expect("decompiles");
+        let flat: String = source.split_whitespace().collect();
+        for lost in [
+            r#".set::<soroban_sdk::Val,_>(todo!("#,
+            r#".extend_ttl::<soroban_sdk::Val>(todo!("#,
+        ] {
+            assert_eq!(flat.matches(lost).count(), 0, "{lost}");
+        }
+        assert!(flat.contains(r#"extend_ttl(&vec![&env,Symbol::new(&env,"RewardInvDataV2"),"#));
+    }
+
     /// Issue #68: soroswap's factory copies the key record
     /// `PairAddressesNIndexed(n)` with the enum's `Clone`, a switch on the
-    /// record's tag, before it encodes the key. The tag is a constant the
-    /// caller just stored, so one arm runs: the copy is that arm's, and the
-    /// encoder's `u32` payload is the key's integer part.
+    /// record's tag, before it encodes the key. The key keeps its variant,
+    /// and the encoder's `u32` payload is the key's integer part.
     #[test]
     fn a_key_record_copied_by_a_switch_on_its_tag_keeps_its_tag() {
         let wasm = include_bytes!("../../../../benchmark-data/mainnet/soroswap-CA4HEQTL.wasm");
-        cov_mark::check!(constant_switch_leaves_its_taken_arm_s_frame);
         cov_mark::check!(frame_descriptor_key_integer_part);
         let source = crate::decompile(wasm).expect("decompiles");
         assert!(source.contains("DataKey::PairAddressesNIndexed(total_pairs)"));
