@@ -7,6 +7,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a contract error a function raises in one place only was dropped with its check (issue #66)
+
+```rust
+// aqua-rewards, `swap`: before
+    panic_with_error!(&env, LiquidityPoolValidationError::CannotSwapSameToken);
+}
+env.storage().instance().extend_ttl(2592000, 3110400);
+
+// after
+    panic_with_error!(&env, LiquidityPoolValidationError::CannotSwapSameToken);
+}
+if todo!("unknown value") {
+    panic_with_error!(&env, LiquidityPoolError::PoolSwapKilled);
+}
+env.storage().instance().extend_ttl(2592000, 3110400);
+```
+
+A `panic_with_error!` standing alone in a function's own statement list,
+with live code after it, is dropped as a stray: where the lift wrote a
+check elsewhere, its failing exit can be left behind a second time. But
+where the function raises that error nowhere else, the stray is the only
+trace of the check, and dropping it left a function that could no longer
+fail with that error at all: the pool's `swap` above went on with swaps
+killed.
+
+Such an error is now kept, under a hole for the condition the lift lost.
+An error the function also raises elsewhere is dropped as before, and so
+is a plain `panic!()`. "Raises" counts every way the function fails with
+the error: a `panic_with_error!`, an `Err(E)` it returns, and a storage
+read's `.ok_or(E)` or `.unwrap_or_else(|| panic_with_error!(..))`. A
+stray whose error code is itself lost is dropped too: it is evidence of
+no check. The kept check holds no value, so a read right before it is
+still bound to the local that uses it.
+
+Over the 24 mainnet contracts seven change, by 18 checks in all, each
+now a hole where there was nothing:
+
+| Contract | Function: error kept |
+| --- | --- |
+| aqua-rewards | `deposit`: `PoolDepositKilled`; `swap`, `swap_strict_receive`: `PoolSwapKilled` |
+| aqua-amm | `pool_gauge_schedule_reward`: `RewardDurationTooShort`; `swap_chained`: `PathIsEmpty` |
+| blend-backstop | `__constructor`: `BadRequest` |
+| blend-fixed-pool, blend-yieldblox-pool (each) | `accept_admin`, `queue_set_reserve`: `BadRequest`; `set_reserve`: `InitNotUnlocked`; `get_reserve`, `gulp`: `InternalError` |
+| reflector (both builds) | `set_price`: `AssetLimitExceeded` |
+
+Not changed: a stray error the function raises elsewhere too may still
+be a second check of its own, and a plain `panic!()` may be the
+contract's check or a conversion the SDK writes again. Neither can be
+told apart here.
+
 ### Fixed — a slot only the `else` arm of an `if` stored to read as that arm's value on both paths (issue #305)
 
 ```rust

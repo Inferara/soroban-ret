@@ -10,7 +10,7 @@
       "fn_clean": 42,
       "fn_partial": 32,
       "fn_logic_lost": 1,
-      "artifacts_total": 481,
+      "artifacts_total": 483,
       "wasm_size": 44514,
       "error": null
     },
@@ -22,7 +22,7 @@
       "fn_clean": 40,
       "fn_partial": 36,
       "fn_logic_lost": 0,
-      "artifacts_total": 3043,
+      "artifacts_total": 3046,
       "wasm_size": 54833,
       "error": null
     },
@@ -53,12 +53,12 @@
     {
       "file": "blend-backstop-CAQQR5SW.wasm",
       "entity": "Blend Backstop",
-      "restoration_pct": 93.0,
+      "restoration_pct": 92.7,
       "spec_functions": 17,
-      "fn_clean": 3,
-      "fn_partial": 13,
+      "fn_clean": 2,
+      "fn_partial": 14,
       "fn_logic_lost": 1,
-      "artifacts_total": 235,
+      "artifacts_total": 236,
       "wasm_size": 30772,
       "error": null
     },
@@ -77,12 +77,12 @@
     {
       "file": "blend-fixed-pool-CAJJZSGM.wasm",
       "entity": "Blend Fixed Pool",
-      "restoration_pct": 83.5,
+      "restoration_pct": 83.4,
       "spec_functions": 27,
       "fn_clean": 8,
       "fn_partial": 16,
       "fn_logic_lost": 3,
-      "artifacts_total": 1675,
+      "artifacts_total": 1680,
       "wasm_size": 57328,
       "error": null
     },
@@ -101,12 +101,12 @@
     {
       "file": "blend-yieldblox-pool-CCCCIQSD.wasm",
       "entity": "Blend Yieldblox Pool",
-      "restoration_pct": 83.5,
+      "restoration_pct": 83.4,
       "spec_functions": 27,
       "fn_clean": 8,
       "fn_partial": 16,
       "fn_logic_lost": 3,
-      "artifacts_total": 1675,
+      "artifacts_total": 1680,
       "wasm_size": 57328,
       "error": null
     },
@@ -202,7 +202,7 @@
       "fn_clean": 10,
       "fn_partial": 12,
       "fn_logic_lost": 1,
-      "artifacts_total": 167,
+      "artifacts_total": 168,
       "wasm_size": 19418,
       "error": null
     },
@@ -214,7 +214,7 @@
       "fn_clean": 10,
       "fn_partial": 12,
       "fn_logic_lost": 1,
-      "artifacts_total": 167,
+      "artifacts_total": 168,
       "wasm_size": 19418,
       "error": null
     },
