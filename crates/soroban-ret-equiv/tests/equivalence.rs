@@ -454,10 +454,11 @@ const EXECUTED_FN_FLOOR: usize = 616;
 /// at a hole, all in `twice`, whose error is not read for two equal
 /// addresses. Its other twelve functions match the contract in every case.
 ///
-/// 22534 with the `arm_exits` and `result_arms` fixtures (issue #66): 24 of
-/// 1352 cases stop at a hole in `each`, a loop over a list, and 112 of 424
-/// in `result` and `second`, whose error is not read.
-const HOLE_CASE_CEILING: usize = 22534;
+/// 22646 with the `arm_exits` and `result_arms` fixtures (issue #66): 24 of
+/// 1352 cases stop at a hole in `each`, a loop over a list, and 224 of 792
+/// in `result` and `second`, whose error is not read, and `by_helper`, whose
+/// helper's result is not.
+const HOLE_CASE_CEILING: usize = 22646;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -594,9 +595,9 @@ const HOLE_CASE_CEILING: usize = 22534;
 ///
 /// 235: `twice` of the `else_arms` fixture (issue #66).
 ///
-/// 238: `each` of the `arm_exits` fixture, and `result` and `second` of
-/// `result_arms` (issue #66).
-const HOLE_FN_CEILING: usize = 238;
+/// 239: `each` of the `arm_exits` fixture, and `result`, `second` and
+/// `by_helper` of `result_arms` (issue #66).
+const HOLE_FN_CEILING: usize = 239;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against

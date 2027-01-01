@@ -2317,6 +2317,49 @@ pub fn type_compared_gets_by_their_tag(stmts: Vec<SorobanStmt>) -> Vec<SorobanSt
         };
         is_bare_unwrapped_get(read).then(|| ((**read).clone(), ty))
     }
+    // The read with its type; a binding's `unwrap()` has it already.
+    fn with_type(read: SorobanExpr, ty: &str) -> SorobanExpr {
+        if is_bare_unwrapped_get(&read) {
+            annotate_with(read, ty)
+        } else {
+            read
+        }
+    }
+    // `let v = get::<_, u32>(&k)`, an `Option` read by `v.unwrap()`.
+    fn typed_option(s: &SorobanStmt) -> Option<(SorobanExpr, &'static str)> {
+        let SorobanStmt::Let {
+            name,
+            value: SorobanExpr::CastAs { value, target_type },
+            ..
+        } = s
+        else {
+            return None;
+        };
+        let id = name.strip_prefix("var_")?.parse().ok()?;
+        let ty = match target_type.as_str() {
+            "u32" => "u32",
+            "i32" => "i32",
+            _ => return None,
+        };
+        matches!(
+            **value,
+            SorobanExpr::StorageGet {
+                unwrap: false,
+                on_missing: None,
+                ..
+            }
+        )
+        .then(|| {
+            (
+                SorobanExpr::MethodCall {
+                    object: Box::new(SorobanExpr::Local(id)),
+                    method: "unwrap".to_string(),
+                    args: Vec::new(),
+                },
+                ty,
+            )
+        })
+    }
     fn typed(e: SorobanExpr, known: &Known) -> SorobanExpr {
         use SorobanExpr as E;
         let side = |e: Box<E>, other: &E| {
@@ -2327,7 +2370,7 @@ pub fn type_compared_gets_by_their_tag(stmts: Vec<SorobanStmt>) -> Vec<SorobanSt
             match known.iter().find(|(read, _)| number && *read == *e) {
                 Some((_, ty)) => {
                     cov_mark::hit!(compared_get_typed_by_its_tag);
-                    Box::new(annotate_with(*e, ty))
+                    Box::new(with_type(*e, ty))
                 }
                 None => e,
             }
@@ -2339,11 +2382,53 @@ pub fn type_compared_gets_by_their_tag(stmts: Vec<SorobanStmt>) -> Vec<SorobanSt
                 $op(a, b)
             }};
         }
+        let equal = matches!(e, E::Eq(..));
         match e {
             E::Gt(a, b) => both!(E::Gt, a, b),
             E::Ge(a, b) => both!(E::Ge, a, b),
             E::Lt(a, b) => both!(E::Lt, a, b),
             E::Le(a, b) => both!(E::Le, a, b),
+            // Equality is tested on the whole word, `n << 32` with the tag
+            // masked off: the constant goes back to `n` (PR #311 review: `==
+            // 8589934592` for `== 2`). Any other word is no `n`.
+            E::Eq(a, b) | E::Ne(a, b)
+                if (is_bare_unwrapped_get(&a) || known.iter().any(|(read, _)| *read == *a))
+                    && matches!(*b, E::I64Literal(v) if v as u64 > u64::from(u32::MAX)) =>
+            {
+                let E::I64Literal(v) = *b else {
+                    unreachable!("matched above")
+                };
+                let Some((_, ty)) = known.iter().find(|(read, _)| *read == *a) else {
+                    return E::UnknownVal;
+                };
+                if v as u64 & 0xFFFF_FFFF != 0 {
+                    return E::UnknownVal;
+                }
+                cov_mark::hit!(compared_get_word_decoded);
+                let n = (v as u64 >> 32) as u32;
+                let n = if *ty == "i32" {
+                    E::I32Literal(n as i32)
+                } else {
+                    E::U32Literal(n)
+                };
+                let a = Box::new(with_type(*a, ty));
+                if equal {
+                    E::Eq(a, Box::new(n))
+                } else {
+                    E::Ne(a, Box::new(n))
+                }
+            }
+            E::Eq(a, b) => both!(E::Eq, a, b),
+            E::Ne(a, b) => both!(E::Ne, a, b),
+            // `if get(&k).unwrap()` is the value tested against `0`.
+            e if known.iter().any(|(read, _)| *read == e) => {
+                let ty = known
+                    .iter()
+                    .find(|(read, _)| *read == e)
+                    .map_or("u32", |(_, ty)| *ty);
+                cov_mark::hit!(get_tested_as_a_number);
+                E::Ne(Box::new(with_type(e, ty)), Box::new(E::I32Literal(0)))
+            }
             E::Not(a) => E::Not(Box::new(typed(*a, known))),
             e => e,
         }
@@ -2364,7 +2449,7 @@ pub fn type_compared_gets_by_their_tag(stmts: Vec<SorobanStmt>) -> Vec<SorobanSt
                     let else_body = walk(else_body, &known);
                     // An arm may store the key.
                     if !then_body.is_empty() || !else_body.is_empty() {
-                        known.clear();
+                        known.retain(|(read, _)| !is_bare_unwrapped_get(read));
                     }
                     SorobanStmt::If {
                         condition,
@@ -2378,8 +2463,10 @@ pub fn type_compared_gets_by_their_tag(stmts: Vec<SorobanStmt>) -> Vec<SorobanSt
                         s,
                         SorobanStmt::Expr(SorobanExpr::StorageGet { .. }) | SorobanStmt::Let { .. }
                     ) {
-                        known.clear();
+                        // What a binding holds does not change.
+                        known.retain(|(read, _)| !is_bare_unwrapped_get(read));
                     }
+                    known.extend(typed_option(&s));
                     s
                 }
             })
@@ -18064,6 +18151,64 @@ mod tests {
             value: Box::new(SorobanExpr::U32Literal(1)),
         });
         assert_eq!(typed(vec![tag_check("U32Val"), store, compare()]), [""]);
+    }
+
+    /// PR #311 review: `==` tests the whole word, whose constant goes back to
+    /// the number, and a bare read as a test is one against `0`. A word that
+    /// is no number, or a read whose type is not proven, is a hole.
+    #[test]
+    fn a_get_tested_for_equality_is_a_number() {
+        let read = || {
+            Box::new(SorobanExpr::StorageGet {
+                storage_type: StorageType::Persistent,
+                key: Box::new(SorobanExpr::SymbolLiteral("z".into())),
+                unwrap: true,
+                on_missing: None,
+            })
+        };
+        let iff = |condition: SorobanExpr| SorobanStmt::If {
+            condition,
+            then_body: vec![],
+            else_body: vec![],
+        };
+        let after = |tag: Option<&str>, condition: SorobanExpr| {
+            let mut stmts = Vec::new();
+            if let Some(tag) = tag {
+                stmts.push(iff(SorobanExpr::Ne(
+                    Box::new(SorobanExpr::ValTag(read())),
+                    Box::new(SorobanExpr::ValTagName(tag.into())),
+                )));
+            }
+            stmts.push(iff(condition));
+            match type_compared_gets_by_their_tag(stmts).pop() {
+                Some(SorobanStmt::If { condition, .. }) => condition,
+                other => panic!("{other:?}"),
+            }
+        };
+        let word = |v: i64| SorobanExpr::Ne(read(), Box::new(SorobanExpr::I64Literal(v)));
+        {
+            cov_mark::check!(compared_get_word_decoded);
+            assert!(matches!(
+                after(Some("U32Val"), word(2 << 32)),
+                SorobanExpr::Ne(a, b)
+                    if matches!(*a, SorobanExpr::CastAs { ref target_type, .. } if target_type == "u32")
+                        && *b == SorobanExpr::U32Literal(2)
+            ));
+        }
+        assert!(matches!(
+            after(Some("I32Val"), word(-2i64 << 32)),
+            SorobanExpr::Ne(_, b) if *b == SorobanExpr::I32Literal(-2)
+        ));
+        assert_eq!(
+            after(Some("U32Val"), word((2 << 32) + 9)),
+            SorobanExpr::UnknownVal
+        );
+        assert_eq!(after(None, word(2 << 32)), SorobanExpr::UnknownVal);
+        cov_mark::check!(get_tested_as_a_number);
+        assert!(matches!(
+            after(Some("U32Val"), *read()),
+            SorobanExpr::Ne(_, b) if *b == SorobanExpr::I32Literal(0)
+        ));
     }
 
     /// Each pick of an ordered pair moves one of two handles the other pick

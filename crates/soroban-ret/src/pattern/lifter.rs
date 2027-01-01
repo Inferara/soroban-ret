@@ -11707,6 +11707,7 @@ impl<'a> LiftContext<'a> {
                 }
             }
             WasmInstr::I64Or => {
+                note_u32_val_of_a_join(&self.stack);
                 let b = self.stack.pop().unwrap_or(StackVal::Unknown);
                 let a = self.stack.pop().unwrap_or(StackVal::Unknown);
                 match (to_u64(&a), to_u64(&b)) {
@@ -14946,6 +14947,26 @@ impl<'a> LiftContext<'a> {
                                     then_stmts = vec![SorobanStmt::Return(Some(value))];
                                 }
                             }
+                            // `if c { store; if d { return v } panic!() }`
+                            // ahead of more code that acts: the trap at the
+                            // arm's end emits nothing at the top level, and
+                            // the code after ran where it traps (PR #311
+                            // review: the overflow check of `Ok(n + 1)`).
+                            if self.inline_depth == 0
+                                && !then_stmts.is_empty()
+                                && !then_stmts.last().is_some_and(is_terminator_stmt)
+                                && matches!(
+                                    post.last(),
+                                    Some(StructuredBlock::Instruction(
+                                        crate::wasm::ir::WasmInstr::Unreachable
+                                    ))
+                                )
+                                && acts_beyond_reads(self.wasm_module, post)
+                                && acts_beyond_reads(self.wasm_module, &blocks[i + 1..])
+                            {
+                                cov_mark::hit!(trap_of_an_acting_arm_made_explicit);
+                                then_stmts.push(SorobanStmt::Expr(SorobanExpr::Panic));
+                            }
                             // `if c { store; return v }` ahead of more code
                             // that acts: at the top level the `return` emits
                             // no statement, and the code after ran on this
@@ -14971,12 +14992,12 @@ impl<'a> LiftContext<'a> {
                                         .last()
                                         .filter(|v| !stack_val_contains_unknown(v))
                                         .map_or(SorobanExpr::UnknownVal, |v| {
-                                            stack_val_to_expr(
+                                            host_get_unwrapped(stack_val_to_expr(
                                                 v,
                                                 self.params,
                                                 self.registry,
                                                 Some(&self.frame_slots.borrow()),
-                                            )
+                                            ))
                                         })
                                 };
                                 // `Void` in a `()` function: the exit the later
@@ -22090,6 +22111,251 @@ fn lift_function_body_parts(
 
 /// [`lift_function_body_parts`], with the regions that may be rewritten
 /// already decided.
+/// A returned `n + (k << 32)`, a `U32Val` with `k` added in its encoded
+/// form, as the number it holds: `n + k`. Only a sum on a `u32` parameter.
+fn decode_returned_u32_sums(stmts: &mut [SorobanStmt], params: &[FnParam]) {
+    for s in stmts {
+        match s {
+            SorobanStmt::Return(Some(SorobanExpr::Add(a, b))) => {
+                if let SorobanExpr::I64Literal(k) = **b
+                    && k > 0
+                    && k & 0xFFFF_FFFF == 0
+                    && is_u32_expr(a, params)
+                {
+                    cov_mark::hit!(encoded_u32_sum_read_as_its_number);
+                    **b = SorobanExpr::U32Literal((k as u64 >> 32) as u32);
+                }
+            }
+            SorobanStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                decode_returned_u32_sums(then_body, params);
+                decode_returned_u32_sums(else_body, params);
+            }
+            SorobanStmt::Loop { body } | SorobanStmt::Block(body) => {
+                decode_returned_u32_sums(body, params)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `var << 32 | 4` about to be made of a variable two arms set: the variable
+/// is a `u32` ([`type_joined_u32_literals`]).
+fn note_u32_val_of_a_join(stack: &[StackVal]) {
+    let [.., a, b] = stack else {
+        return;
+    };
+    for (word, tag) in [(a, b), (b, a)] {
+        if to_u64(tag) == Some(TAG_U32)
+            && let StackVal::BinOp(x, BinOper::Shl, by) = word
+            && to_u64(by) == Some(32)
+            && let StackVal::LetBinding(id) = **x
+            && id > JOIN_BINDING_BASE
+        {
+            U32_VALUE_BINDINGS.with(|m| m.borrow_mut().insert(id));
+        }
+    }
+}
+
+/// A variable the contract encodes as a `u32` and two arms set to plain
+/// numbers has no type of its own in the output: stored, `7` was an `i32`
+/// (PR #311 review). Its constants are written as `u32`s.
+fn type_joined_u32_literals(stmts: &mut [SorobanStmt]) {
+    for s in stmts {
+        match s {
+            SorobanStmt::Assign { target, value } => {
+                let is_u32 = target
+                    .strip_prefix("var_")
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .is_some_and(|id| {
+                        id > JOIN_BINDING_BASE
+                            && U32_VALUE_BINDINGS.with(|m| m.borrow().contains(&id))
+                    });
+                if let SorobanExpr::I32Literal(n) = value
+                    && is_u32
+                {
+                    cov_mark::hit!(joined_u32_literal_typed);
+                    *value = SorobanExpr::CastAs {
+                        value: Box::new(SorobanExpr::U32Literal(*n as u32)),
+                        target_type: "u32".to_string(),
+                    };
+                }
+            }
+            SorobanStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                type_joined_u32_literals(then_body);
+                type_joined_u32_literals(else_body);
+            }
+            SorobanStmt::Loop { body } | SorobanStmt::Block(body) => type_joined_u32_literals(body),
+            _ => {}
+        }
+    }
+}
+
+/// A variable joined from two arms whose constants are `U32Val`s, `n << 32 |
+/// 4`, holds the numbers themselves (PR #311 review: `m.get(var)` of `var =
+/// 4294967300`). Only where the variable is not computed or compared with:
+/// there the word may be one.
+fn decode_joined_u32_vals(stmts: &mut [SorobanStmt]) {
+    use SorobanExpr as E;
+    let as_u32 = |e: &E| match e {
+        E::I64Literal(v) if *v as u64 & 0xFFFF_FFFF == 4 => Some((*v as u64 >> 32) as u32),
+        _ => None,
+    };
+    fn assigned(stmts: &[SorobanStmt], f: &mut dyn FnMut(&str, &E)) {
+        for s in stmts {
+            match s {
+                SorobanStmt::Assign { target, value } => f(target, value),
+                SorobanStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    assigned(then_body, f);
+                    assigned(else_body, f);
+                }
+                SorobanStmt::Loop { body } | SorobanStmt::Block(body) => assigned(body, f),
+                _ => {}
+            }
+        }
+    }
+    let mut vars: HashSet<u32> = HashSet::new();
+    assigned(stmts, &mut |target, value| {
+        if let Some(id) = target.strip_prefix("var_").and_then(|n| n.parse().ok())
+            && id > JOIN_BINDING_BASE
+            && as_u32(value).is_some_and(|n| n > 0)
+        {
+            vars.insert(id);
+        }
+    });
+    if vars.is_empty() {
+        return;
+    }
+    let computed = std::cell::RefCell::new(HashSet::new());
+    let _ = crate::ir::correctness::map_exprs_in_stmts(stmts.to_vec(), &|e| {
+        fn walk(e: &E, out: &std::cell::RefCell<HashSet<u32>>) {
+            if let E::Add(a, b)
+            | E::Sub(a, b)
+            | E::Mul(a, b)
+            | E::Div(a, b)
+            | E::Eq(a, b)
+            | E::Ne(a, b)
+            | E::Lt(a, b)
+            | E::Le(a, b)
+            | E::Gt(a, b)
+            | E::Ge(a, b) = e
+            {
+                for side in [a, b] {
+                    if let E::Local(id) = **side {
+                        out.borrow_mut().insert(id);
+                    }
+                }
+            }
+            let _ = crate::ir::correctness::map_subexprs(e.clone(), &|x| {
+                walk(&x, out);
+                x
+            });
+        }
+        walk(&e, &computed);
+        e
+    });
+    vars.retain(|id| !computed.borrow().contains(id));
+    fn decode(stmts: &mut [SorobanStmt], vars: &HashSet<u32>, as_u32: &dyn Fn(&E) -> Option<u32>) {
+        for s in stmts {
+            match s {
+                SorobanStmt::Assign { target, value } => {
+                    if target
+                        .strip_prefix("var_")
+                        .and_then(|n| n.parse().ok())
+                        .is_some_and(|id: u32| vars.contains(&id))
+                        && let Some(n) = as_u32(value)
+                    {
+                        cov_mark::hit!(joined_u32_val_decoded);
+                        *value = E::U32Literal(n);
+                    }
+                }
+                SorobanStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    decode(then_body, vars, as_u32);
+                    decode(else_body, vars, as_u32);
+                }
+                SorobanStmt::Loop { body } | SorobanStmt::Block(body) => decode(body, vars, as_u32),
+                _ => {}
+            }
+        }
+    }
+    decode(stmts, &vars, &as_u32);
+}
+
+/// A variable that is a storage key and is set to a constant on a path holds
+/// that constant's `Val`: a small symbol is the symbol, `var = 16142` the
+/// name `z`. A constant that is no symbol is a hole.
+fn decode_joined_symbol_keys(stmts: &mut [SorobanStmt], registry: &TypeRegistry) {
+    use SorobanExpr as E;
+    let keys = std::cell::RefCell::new(HashSet::new());
+    let _ = crate::ir::correctness::map_exprs_in_stmts(stmts.to_vec(), &|e| {
+        fn walk(e: &E, out: &std::cell::RefCell<HashSet<String>>) {
+            if let E::StorageGet { key, .. }
+            | E::StorageSet { key, .. }
+            | E::StorageHas { key, .. }
+            | E::StorageRemove { key, .. }
+            | E::StorageExtendTtl { key, .. } = e
+                && let E::Local(id) = **key
+                && id > JOIN_BINDING_BASE
+            {
+                out.borrow_mut().insert(format!("var_{id}"));
+            }
+            let _ = crate::ir::correctness::map_subexprs(e.clone(), &|x| {
+                walk(&x, out);
+                x
+            });
+        }
+        walk(&e, &keys);
+        e
+    });
+    let keys = keys.into_inner();
+    if keys.is_empty() {
+        return;
+    }
+    fn decode(stmts: &mut [SorobanStmt], keys: &HashSet<String>, registry: &TypeRegistry) {
+        for s in stmts {
+            match s {
+                SorobanStmt::Assign { target, value } if keys.contains(target) => {
+                    if let E::I64Literal(v) = value {
+                        cov_mark::hit!(joined_symbol_key_decoded);
+                        *value = match try_decode_val(*v, registry) {
+                            name @ E::SymbolLiteral(_) => name,
+                            _ => E::UnknownVal,
+                        };
+                    }
+                }
+                SorobanStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    decode(then_body, keys, registry);
+                    decode(else_body, keys, registry);
+                }
+                SorobanStmt::Loop { body } | SorobanStmt::Block(body) => {
+                    decode(body, keys, registry)
+                }
+                _ => {}
+            }
+        }
+    }
+    decode(stmts, &keys, registry);
+}
+
 /// In a function that returns a `Result`: a returned variable that some path
 /// sets to an error's `Val`, a number, is a hole. It holds `Err(..)` on one
 /// path and the encoded value on another, and `Ok(var)` is neither
@@ -22167,6 +22433,10 @@ fn lift_function_body_exactly(
     if matches!(return_type, Some(ScSpecTypeDef::Result(_))) {
         hole_returned_raw_results(&mut lifted.stmts, registry);
     }
+    decode_joined_u32_vals(&mut lifted.stmts);
+    decode_joined_symbol_keys(&mut lifted.stmts, registry);
+    type_joined_u32_literals(&mut lifted.stmts);
+    decode_returned_u32_sums(&mut lifted.stmts, params);
     // A decoded enum argument's discriminant or payload read by the body
     // itself (a `match` on the argument): the lifter does not model the parts
     // apart from the argument, and the code around such a read is lifted
@@ -23628,6 +23898,7 @@ fn lift_inline_call_in(
     if switch_as_tests {
         ctx.locals.push(StackVal::Unknown);
     }
+    let mut arms_written_as_an_if = false;
     if std::env::var("DBG_NORESTRUCT").is_err() {
         let o = super::restructure::restructure_regions_with_locals(
             &mut structured,
@@ -23662,6 +23933,7 @@ fn lift_inline_call_in(
                 are_acting_arms(wasm_module, a, b)
             }) > 0
         {
+            arms_written_as_an_if = true;
             cov_mark::hit!(helper_blocks_written_as_an_if_else);
         }
     }
@@ -23709,18 +23981,26 @@ fn lift_inline_call_in(
     // lift wrote into the CALLER's frame slots is one unrolled guess, not
     // its result (issue #74: the liquidity pool's integer square root
     // "returned" `0`). Forget those values.
-    if func
-        .body
-        .iter()
-        .any(|i| matches!(i, crate::wasm::ir::WasmInstr::Call(t) if *t == target_idx))
+    //
+    // Nor is what the arms of a helper's `if` left there one value, where
+    // that `if` is not rebuilt exactly: the walk keeps the last arm's (PR
+    // #311 review: `helper(..)?` lost its error).
+    if arms_written_as_an_if
+        || func
+            .body
+            .iter()
+            .any(|i| matches!(i, crate::wasm::ir::WasmInstr::Call(t) if *t == target_idx))
     {
         let keys: Vec<(u32, i32)> = ctx.slot_write_log.borrow()[log_start..]
             .iter()
             .filter(|w| w.key.0 < fid_start)
             .map(|w| w.key)
             .collect();
-        if !keys.is_empty() {
+        if !keys.is_empty() && !arms_written_as_an_if {
             cov_mark::hit!(recursive_inline_slot_writes_forgotten);
+        }
+        if !keys.is_empty() && arms_written_as_an_if {
+            cov_mark::hit!(result_of_a_helper_s_arms_is_unknown);
         }
         let mut slots = ctx.frame_slots.borrow_mut();
         for k in keys {
@@ -51616,13 +51896,26 @@ fn stack_val_to_expr_inner(
                         stack_val_to_arith_expr_inner(a, params, registry, frame_slots, visiting),
                         stack_val_to_arith_expr_inner(b, params, registry, frame_slots, visiting),
                     ),
-                    (_, StackVal::I64(v)) if is_val_threshold_constant(*v as u64) => {
+                    // A threshold is one of an order: equal to it, no `Val`
+                    // is (PR #311 review: `n + 1`'s overflow check, `n ==
+                    // u32::MAX`, read as `n == 0`). A constant on the other
+                    // side is left as it was: in a loop it is the first
+                    // pass's, and the test would fold on it.
+                    (x, StackVal::I64(v))
+                        if is_val_threshold_constant(*v as u64)
+                            && (!matches!(op, CmpOp::Eq | CmpOp::Ne)
+                                || matches!(x, StackVal::I64(_) | StackVal::I32(_))) =>
+                    {
                         let decoded = (*v as u64) >> 32;
                         let a_e =
                             stack_val_to_expr_inner(a, params, registry, frame_slots, visiting);
                         (a_e, SorobanExpr::I64Literal(decoded as i64))
                     }
-                    (StackVal::I64(v), _) if is_val_threshold_constant(*v as u64) => {
+                    (StackVal::I64(v), x)
+                        if is_val_threshold_constant(*v as u64)
+                            && (!matches!(op, CmpOp::Eq | CmpOp::Ne)
+                                || matches!(x, StackVal::I64(_) | StackVal::I32(_))) =>
+                    {
                         let decoded = (*v as u64) >> 32;
                         let b_e =
                             stack_val_to_expr_inner(b, params, registry, frame_slots, visiting);
@@ -55121,6 +55414,101 @@ mod tests {
             panics.contains("ifn>3{panic_with_error!(&env,ArmError::High);}P.set((\"w\")"),
             "{panics}"
         );
+    }
+
+    /// PR #311 review: what two arms leave for the code after them, each
+    /// written as the value it is or a hole.
+    #[test]
+    fn what_two_arms_pick_is_the_value_or_a_hole() {
+        let wasm = include_bytes!("../../../../tests/fixtures/sdk30_1/test_result_arms.wasm");
+        cov_mark::check!(joined_u32_val_decoded);
+        cov_mark::check!(joined_symbol_key_decoded);
+        cov_mark::check!(joined_u32_literal_typed);
+        cov_mark::check!(compared_get_word_decoded);
+        cov_mark::check!(trap_of_an_acting_arm_made_explicit);
+        cov_mark::check!(result_of_a_helper_s_arms_is_unknown);
+        let body = bodies_of(wasm);
+        let has = |name: &str, parts: &[&str]| {
+            let got = &body[name];
+            let mut from = 0;
+            for part in parts {
+                let at = got[from..]
+                    .find(part)
+                    .unwrap_or_else(|| panic!("{name}: {part}\n{got}"));
+                from += at + part.len();
+            }
+        };
+        // The index, not its `Val`.
+        has("element", &["=1;}else{", "=0;}m.get("]);
+        // The symbol, not its `Val`.
+        has(
+            "key",
+            &[
+                "=(\"z\");}else{"
+                    .replace("(\"z\")", "symbol_short!(\"z\")")
+                    .as_str(),
+                "symbol_short!(\"x\");}",
+            ],
+        );
+        // A stored `7` is a `u32`.
+        has("number", &["=7asu32;", "=8asu32;"]);
+        has("stored_two", &["P.get::<_,u32>((\"z\")).unwrap()!=2{"]);
+        // The overflow traps, and the other arm does not follow.
+        has(
+            "next",
+            &[
+                "ifn!=4294967295{returnOk(n+1);}panic!();}",
+                "Err(ArmError::High)",
+            ],
+        );
+        // The helper's effects, and a hole for its result.
+        has(
+            "by_helper",
+            &[
+                "ifP.has((\"w\")){P.set((\"x\"),&1u32);}else{P.set((\"w\"),&n);}",
+                "todo!(",
+            ],
+        );
+        assert!(
+            !body["by_helper"].contains("Ok(n)"),
+            "{}",
+            body["by_helper"]
+        );
+    }
+
+    /// `n + (1 << 32)` returned is `n + 1` for a `u32` parameter; another
+    /// sum, or another type, is as it is.
+    #[test]
+    fn a_returned_sum_of_an_encoded_u32_is_decoded() {
+        let params = [
+            FnParam {
+                name: "n".into(),
+                type_def: ScSpecTypeDef::U32,
+            },
+            FnParam {
+                name: "big".into(),
+                type_def: ScSpecTypeDef::U64,
+            },
+        ];
+        let of = |name: &str, k: i64| {
+            let sum = SorobanExpr::Add(
+                Box::new(SorobanExpr::Param(name.into())),
+                Box::new(SorobanExpr::I64Literal(k)),
+            );
+            let mut stmts = vec![SorobanStmt::Return(Some(sum))];
+            decode_returned_u32_sums(&mut stmts, &params);
+            match stmts.pop() {
+                Some(SorobanStmt::Return(Some(SorobanExpr::Add(_, k)))) => *k,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(of("n", 3 << 32), SorobanExpr::U32Literal(3));
+        assert_eq!(of("n", 5), SorobanExpr::I64Literal(5));
+        assert_eq!(
+            of("n", (3 << 32) + 1),
+            SorobanExpr::I64Literal((3 << 32) + 1)
+        );
+        assert_eq!(of("big", 3 << 32), SorobanExpr::I64Literal(3 << 32));
     }
 
     /// The helper is known by what it computes: another shift, a value for

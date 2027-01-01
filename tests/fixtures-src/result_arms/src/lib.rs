@@ -1,6 +1,6 @@
 #![no_std]
 use soroban_sdk::{
-    contract, contracterror, contractimpl, panic_with_error, symbol_short, Env, Symbol,
+    contract, contracterror, contractimpl, panic_with_error, symbol_short, Env, Symbol, Val, Vec,
 };
 
 #[contracterror]
@@ -21,6 +21,17 @@ fn put(env: &Env, key: &Symbol, v: u32) {
 
 fn has(env: &Env, key: &Symbol) -> bool {
     env.storage().persistent().has(key)
+}
+
+/// Its result goes through its caller's memory, each arm its own.
+#[inline(never)]
+fn checked(env: &Env, n: u32) -> Result<u32, ArmError> {
+    if has(env, &W) {
+        put(env, &X, 1);
+        return Err(ArmError::High);
+    }
+    put(env, &W, n);
+    Ok(n)
 }
 
 #[contract]
@@ -77,5 +88,64 @@ impl Arms {
             put(&env, &W, 2);
         }
         put(&env, &Z, 3);
+    }
+
+    pub fn by_helper(env: Env, n: u32) -> Result<u32, ArmError> {
+        let v = checked(&env, n)?;
+        put(&env, &Z, v);
+        Ok(v)
+    }
+
+    /// A stored number tested for equality.
+    pub fn stored_two(env: Env) {
+        let n: u32 = env.storage().persistent().get(&Z).unwrap_or(0);
+        if n == 2 {
+            put(&env, &W, 1);
+        } else {
+            put(&env, &X, 2);
+        }
+    }
+
+    /// Each arm picks an element, a key or a number for the code after it.
+    pub fn element(env: Env, m: Vec<Val>) -> Val {
+        if !has(&env, &W) {
+            put(&env, &X, 1);
+            return m.get_unchecked(0);
+        }
+        put(&env, &W, 2);
+        m.get_unchecked(1)
+    }
+
+    pub fn key(env: Env, n: u32) {
+        let k = if has(&env, &W) {
+            put(&env, &X, 5);
+            Z
+        } else {
+            put(&env, &W, 1);
+            X
+        };
+        put(&env, &k, n);
+    }
+
+    pub fn number(env: Env, n: u32) -> u32 {
+        let v = if has(&env, &W) {
+            put(&env, &X, 5);
+            7
+        } else {
+            put(&env, &W, n);
+            8
+        };
+        put(&env, &Z, v);
+        v
+    }
+
+    /// The sum traps where it overflows.
+    pub fn next(env: Env, n: u32) -> Result<u32, ArmError> {
+        if has(&env, &W) {
+            put(&env, &X, 5);
+            return Err(ArmError::High);
+        }
+        put(&env, &W, n);
+        Ok(n + 1)
     }
 }

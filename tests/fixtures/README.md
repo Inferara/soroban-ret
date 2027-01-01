@@ -398,8 +398,10 @@ Two more whose check went missing from the output altogether
   (`an_arm_that_returns_is_not_followed_by_the_other`).
 - `test_result_arms.wasm` (`tests/fixtures-src/result_arms`): a
   `Result<u32, E>` whose arms return a value or an error through the SDK's
-  out-of-line encoding, and an arm that fails ahead of a store
-  (`a_result_is_encoded_by_its_status`). Neither is passed through
+  out-of-line encoding, an arm that fails ahead of a store, and arms that
+  pick an element, a key or a number for the code after them
+  (`a_result_is_encoded_by_its_status`,
+  `what_two_arms_pick_is_the_value_or_a_hole`). Neither is passed through
   `wasm-opt`: `scripts/build-fixtures-sdk.sh 30.1.0 arm_exits result_arms`
   with stellar-cli 30.0.1, which runs none.
 - `test_else_arms.wasm` (`tests/fixtures-src/else_arms`): ordinary `if ..

@@ -32,6 +32,14 @@ block. Both ran, and the test was lost.
   error 1.
 - A contract error is no longer raised a second time behind the store its
   check guards: `if n > 3 { panic_with_error!(..) } set(..)` always failed.
+- What two arms leave for the code after them is the value it is: an index
+  or a key was written as its encoded word (`var = 4294967300`), and a
+  number stored later as an `i32`. What a helper's arms write to its
+  caller's memory is a hole, not the last arm's.
+- `n + 1` keeps its overflow check, `n == u32::MAX`, which read as
+  `n == 0`, and the trap at the end of an arm.
+- A stored number tested with `==` is compared with the number:
+  `== 8589934592` for `== 2`.
 - Blend's `set_reserve` checks the queued change is unlocked
   (`InitNotUnlocked`) before it removes it and writes the reserve, as the
   contract does, and adds the reserve to the list only where it is new.
