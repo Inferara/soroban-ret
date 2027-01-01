@@ -4061,9 +4061,8 @@ fn contract_call_value_is_read_through_one_binding() {
     assert!(refund.contains("balance.into_val(&env),"), "{refund}");
 
     // soroswap factory's `create_pair` calls the new pair's `initialize`
-    // once; its result check is a hole (it called `initialize` again). The
-    // tokens it passes are the sorted pair, holes until the sort is read
-    // back (see `a_sorted_pair_is_not_read_unsorted`).
+    // once (it called `initialize` again). The tokens it passes are the
+    // pair in order (see `a_sorted_pair_is_not_read_unsorted`).
     let factory = decompile(include_bytes!(
         "../../../benchmark-data/mainnet/soroswap-CA4HEQTL.wasm"
     ))
@@ -4071,8 +4070,17 @@ fn contract_call_value_is_read_through_one_binding() {
     let create_pair = body_of(&factory, "create_pair");
     assert_eq!(
         create_pair
-            .matches("self_addr.into_val(&env),todo!(\"unknownvalue\"),todo!(\"unknownvalue\")")
+            .matches(
+                "self_addr.into_val(&env),\
+                 (iftoken_a>=token_b{token_b.clone()}else{token_a.clone()}).into_val(&env),\
+                 (iftoken_a>=token_b{token_a.clone()}else{token_b.clone()}).into_val(&env)"
+            )
             .count(),
+        1,
+        "{create_pair}"
+    );
+    assert_eq!(
+        create_pair.matches("\"initialize\"").count(),
         1,
         "{create_pair}"
     );
@@ -4421,7 +4429,8 @@ fn an_unjoined_branch_local_is_unknown_after_the_if() {
 /// early. The early exit was no exit: the second write ran on every path,
 /// and every caller read the tokens unsorted (`sort_tokens` returned them
 /// as given; the pair address was derived from the unsorted salt). The
-/// slots are now unknown after the sort: holes, not the wrong order.
+/// salt is now the two in order, each a pick on the tokens' comparison
+/// (issue #68); `sort_tokens` itself is still a hole, not the wrong order.
 #[test]
 fn a_sorted_pair_is_not_read_unsorted() {
     let src = decompile(include_bytes!(
@@ -4432,6 +4441,14 @@ fn a_sorted_pair_is_not_read_unsorted() {
     assert!(!sort.contains("token_a, token_b"), "{sort}");
     let pair = body_after(&src, "pub fn router_pair_for(");
     assert!(!pair.contains("token_a.to_xdr"), "{pair}");
+    let pair: String = pair.split_whitespace().collect();
+    assert!(
+        pair.contains(
+            "append(&iftoken_a>=token_b{token_b.clone()}else{token_a.clone()}.to_xdr(&env),);\
+             bytes_acc.append(&iftoken_a>=token_b{token_a.clone()}else{token_b.clone()}.to_xdr(&env),);"
+        ),
+        "{pair}"
+    );
 
     let factory = decompile(include_bytes!(
         "../../../benchmark-data/mainnet/soroswap-CA4HEQTL.wasm"

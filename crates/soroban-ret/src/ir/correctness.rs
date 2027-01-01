@@ -7328,6 +7328,7 @@ pub fn clone_reused_move_params(stmts: Vec<SorobanStmt>, params: &[FnParam]) -> 
         return stmts;
     }
     let stmts = map_exprs_in_stmts(stmts, &|e| clone_elements_read_again(e, &eligible));
+    let stmts = map_exprs_in_stmts(stmts, &|e| clone_picked_handles(e, &eligible));
     let mut counts: HashMap<String, u32> = HashMap::new();
     for_each_expr_in_stmts(&stmts, &mut |e| {
         count_enum_field_params(e, &eligible, &mut counts)
@@ -7350,6 +7351,38 @@ pub fn clone_reused_move_params(stmts: Vec<SorobanStmt>, params: &[FnParam]) -> 
         return stmts;
     }
     map_exprs_in_stmts(stmts, &|e| clone_enum_field_params(e, &to_clone))
+}
+
+/// `if a >= b { b } else { a }` moves the handle it picks, and the other
+/// pick of the same two (`if a >= b { a } else { b }`, the pair in order)
+/// reads both again (E0382, issue #68: soroswap's token pair): each arm
+/// that is such a handle is a clone.
+fn clone_picked_handles(e: SorobanExpr, eligible: &HashSet<String>) -> SorobanExpr {
+    let e = map_subexprs(e, &|c| clone_picked_handles(c, eligible));
+    let SorobanExpr::Select {
+        cond,
+        then_val,
+        else_val,
+    } = e
+    else {
+        return e;
+    };
+    let clone = |arm: Box<SorobanExpr>| match var_name_of(&arm) {
+        Some(n) if eligible.contains(&n) => {
+            cov_mark::hit!(picked_handle_cloned);
+            Box::new(SorobanExpr::MethodCall {
+                object: arm,
+                method: "clone".to_string(),
+                args: vec![],
+            })
+        }
+        _ => arm,
+    };
+    SorobanExpr::Select {
+        cond,
+        then_val: clone(then_val),
+        else_val: clone(else_val),
+    }
 }
 
 /// `vec![&env, token, gauges.get(token)]` moves `token` into the vector before
@@ -17876,6 +17909,45 @@ mod tests {
             matches!(&out[0], SorobanStmt::Expr(SorobanExpr::Ne(..))),
             "a scalar comparison must survive: {out:?}"
         );
+    }
+
+    /// Each pick of an ordered pair moves one of two handles the other pick
+    /// reads (issue #68): both arms are clones. A number is copied, and a
+    /// handle only the test reads is not moved.
+    #[test]
+    fn a_handle_picked_by_an_if_is_cloned() {
+        let p = |n: &str| Box::new(SorobanExpr::Param(n.into()));
+        let pick = SorobanStmt::Expr(SorobanExpr::Select {
+            cond: Box::new(SorobanExpr::Ge(p("a"), p("b"))),
+            then_val: p("b"),
+            else_val: p("n"),
+        });
+        cov_mark::check_count!(picked_handle_cloned, 1);
+        let out = clone_reused_move_params(
+            vec![pick],
+            &[
+                addr_param("a"),
+                addr_param("b"),
+                FnParam {
+                    name: "n".into(),
+                    type_def: ScSpecTypeDef::U32,
+                },
+            ],
+        );
+        let [
+            SorobanStmt::Expr(SorobanExpr::Select {
+                cond,
+                then_val,
+                else_val,
+            }),
+        ] = out.as_slice()
+        else {
+            panic!("{out:?}");
+        };
+        assert!(matches!(&**cond, SorobanExpr::Ge(a, b)
+            if matches!(**a, SorobanExpr::Param(_)) && matches!(**b, SorobanExpr::Param(_))));
+        assert!(matches!(&**then_val, SorobanExpr::MethodCall { method, .. } if method == "clone"));
+        assert!(matches!(&**else_val, SorobanExpr::Param(n) if n == "n"));
     }
 
     #[test]

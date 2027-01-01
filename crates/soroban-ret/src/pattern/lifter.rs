@@ -6027,6 +6027,39 @@ impl<'a> LiftContext<'a> {
         Some(true)
     }
 
+    /// Whether an arm that ends in a jump does nothing but set locals, in
+    /// the body of a function that returns a `Result`: what it jumps with is
+    /// what the function returns there, `Err(..)` by the SDK's layout. In an
+    /// inlined helper, or with a store, it leaves a value its caller or the
+    /// code after reads, and nothing is missing (PR #309 review).
+    fn only_picks_a_result(&self, arm: &[super::structurize::StructuredBlock]) -> bool {
+        use super::structurize::StructuredBlock as B;
+        use crate::wasm::ir::WasmInstr as W;
+        self.inline_depth == 0
+            && matches!(self.return_type, Some(ScSpecTypeDef::Result(_)))
+            && arm
+                .iter()
+                .any(|b| matches!(b, B::Instruction(W::LocalSet(_) | W::LocalTee(_))))
+            && arm.iter().all(|b| {
+                matches!(
+                    b,
+                    B::Instruction(
+                        W::LocalSet(_)
+                            | W::LocalTee(_)
+                            | W::LocalGet(_)
+                            | W::I32Const(_)
+                            | W::I64Const(_)
+                            | W::I32Load(_)
+                            | W::I64Load(_)
+                            | W::I32Eq
+                            | W::I32Eqz
+                            | W::Select
+                            | W::Br(_)
+                    )
+                )
+            })
+    }
+
     /// Observe a fallible storage-get helper call (see
     /// [`detect_fallible_storage_get_helper`]) and record the FIRST one in the
     /// top-level function for `lift_function_body` to rebuild as
@@ -6778,6 +6811,58 @@ impl<'a> LiftContext<'a> {
                                         })
                                         .collect();
                                     cov_mark::hit!(frame_descriptor_key_struct_part);
+                                    SorobanExpr::StructConstruct {
+                                        type_name: type_name.clone(),
+                                        fields,
+                                    }
+                                }
+                            }
+                        }
+                        // A tuple-struct payload (`Pair(Address,
+                        // Address)` packs as a vector of its fields): the
+                        // struct the variant is declared to hold, each
+                        // field a part like any other.
+                        DkVal::VecVal(items) => {
+                            let variant = sym_of(head)?;
+                            match tuple_struct_payload(self.registry, &variant, items.len()) {
+                                // Not one: as before (a plain tuple payload
+                                // is read off the constructor another way).
+                                None => return None,
+                                Some((type_name, spec)) => {
+                                    let in_loop = self.loop_depth > 0 || self.in_caller_loop;
+                                    let fields = items
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(k, v)| {
+                                            let name = k.to_string();
+                                            let declared = spec.fields.iter().find(|f| {
+                                                f.name.to_utf8_string().ok().as_deref()
+                                                    == Some(name.as_str())
+                                            });
+                                            let value = declared
+                                                .filter(|f| struct_field_can_hold(&f.type_, v))
+                                                .and_then(|_| part(v))
+                                                .unwrap_or_else(|| {
+                                                    cov_mark::hit!(key_struct_field_unknown);
+                                                    SorobanExpr::UnknownVal
+                                                });
+                                            // As for a struct of named
+                                            // fields: one pass's element
+                                            // is not every pass's.
+                                            let value = if in_loop
+                                                && reads_an_element_at_a_constant_index(&value)
+                                            {
+                                                cov_mark::hit!(
+                                                    key_struct_field_of_one_pass_is_unknown
+                                                );
+                                                SorobanExpr::UnknownVal
+                                            } else {
+                                                value
+                                            };
+                                            (name, value)
+                                        })
+                                        .collect();
+                                    cov_mark::hit!(frame_descriptor_key_tuple_struct_part);
                                     SorobanExpr::StructConstruct {
                                         type_name: type_name.clone(),
                                         fields,
@@ -14803,12 +14888,36 @@ impl<'a> LiftContext<'a> {
                                     else_body: Vec::new(),
                                 });
                                 self.stmts.extend(then_stmts);
-                            } else if !then_stmts.is_empty() {
-                                self.stmts.push(SorobanStmt::If {
-                                    condition: negated,
-                                    then_body: then_stmts,
-                                    else_body: Vec::new(),
-                                });
+                            } else {
+                                // A path of a comparison of two objects that
+                                // is not in the output is a hole: what
+                                // follows the block where the body jumps
+                                // past it, or the body where all it does is
+                                // jump (PR #309 review).
+                                // Judged on the body as it is now: its
+                                // `return` may have been written just above
+                                // (`if a == b { return Err(..) }`).
+                                let mut else_body = Vec::new();
+                                if !then_stmts.iter().any(is_terminator_stmt)
+                                    && is_comparison_of_objects(&cond_val)
+                                    && leaves_past_the_rest(post, i + 1 < blocks.len())
+                                    && (!then_stmts.is_empty() || self.only_picks_a_result(post))
+                                {
+                                    cov_mark::hit!(path_of_a_compared_pair_is_a_hole_block);
+                                    let hole = SorobanStmt::Return(Some(SorobanExpr::UnknownVal));
+                                    if then_stmts.is_empty() {
+                                        then_stmts.push(hole);
+                                    } else {
+                                        else_body.push(hole);
+                                    }
+                                }
+                                if !then_stmts.is_empty() {
+                                    self.stmts.push(SorobanStmt::If {
+                                        condition: negated,
+                                        then_body: then_stmts,
+                                        else_body,
+                                    });
+                                }
                             }
                         }
                     } else {
@@ -15404,6 +15513,22 @@ impl<'a> LiftContext<'a> {
                 } => {
                     // Pop condition from stack
                     let cond_val = self.stack.pop().unwrap_or(StackVal::Unknown);
+                    // An `if` tests its operand against zero: a select of
+                    // constants there reads its own test back, as it does
+                    // compared with zero outright (issue #68: soroswap's
+                    // `Pair::new` branches on `a.cmp(&b)` as a byte, a
+                    // select over the host's comparison).
+                    let cond_val = if super::restructure::is_exact_if(block_type) {
+                        match fold_constant_select_compare(&cond_val, &StackVal::I32(0), true) {
+                            Some(test) => {
+                                cov_mark::hit!(if_on_a_select_read_as_its_test);
+                                test
+                            }
+                            None => cond_val,
+                        }
+                    } else {
+                        cond_val
+                    };
                     let literal_cond = LITERAL_COND_IFS
                         .with(|t| t.borrow().contains(&(then_body.as_ptr() as usize)));
 
@@ -15966,6 +16091,38 @@ impl<'a> LiftContext<'a> {
                             }
                         }
                     }
+                    // A local the two arms leave different constants in,
+                    // under a test that reads the same wherever it is
+                    // evaluated: the local is that pick of the two, a value
+                    // with no statement of its own (issue #68: the status
+                    // `Pair::new` returns, `1` for two equal tokens, which
+                    // its caller tests; as a binding it was lost with the
+                    // helper's statements, and the caller's test with it).
+                    if super::restructure::is_exact_if(block_type)
+                        && !then_terminates
+                        && !else_terminates
+                        && is_entry_condition(&cond_val)
+                    {
+                        let n = then_ctx.locals.len().min(else_ctx.locals.len());
+                        for i in 0..n {
+                            let (tv, ev) = (then_ctx.locals[i].clone(), else_ctx.locals[i].clone());
+                            if tv != ev
+                                // Not an `i64`: written out of the pick it
+                                // would be read as a `Val`, `300` as `0`
+                                // (PR #309 review).
+                                && matches!((&tv, &ev), (StackVal::I32(_), StackVal::I32(_)))
+                            {
+                                cov_mark::hit!(constants_under_an_entry_test_joined_as_a_pick);
+                                let v = StackVal::Select {
+                                    cond: Shared::new(cond_val.clone()),
+                                    then_val: Shared::new(tv),
+                                    else_val: Shared::new(ev),
+                                };
+                                then_ctx.locals[i] = v.clone();
+                                else_ctx.locals[i] = v;
+                            }
+                        }
+                    }
                     if !(then_terminates && else_terminates) {
                         reconcile_branch_locals(
                             &mut self.locals,
@@ -16353,6 +16510,66 @@ impl<'a> LiftContext<'a> {
                         self.stmts.extend(live);
                         i += 1;
                         continue;
+                    }
+
+                    // An `if` on a comparison of two objects with a path that
+                    // is in neither arm's statements (PR #309 review).
+                    if !then_stmts.iter().chain(&else_stmts).any(is_terminator_stmt)
+                        && is_comparison_of_objects(&cond_val)
+                        && (then_stmts.is_empty() || else_stmts.is_empty())
+                    {
+                        let hole = || SorobanStmt::Return(Some(SorobanExpr::UnknownVal));
+                        if else_body.is_empty()
+                            && leaves_past_the_rest(then_body, i + 1 < blocks.len())
+                            && (!then_stmts.is_empty() || self.only_picks_a_result(then_body))
+                        {
+                            // The arm jumps past what follows the `if`, so
+                            // that is the other path's (see
+                            // `leaves_past_the_rest`). An arm that only
+                            // jumps is itself the path not written.
+                            cov_mark::hit!(path_of_a_compared_pair_is_a_hole_if);
+                            if then_stmts.is_empty() {
+                                then_stmts.push(hole());
+                            } else {
+                                else_stmts.push(hole());
+                            }
+                        } else if matches!(self.return_type, Some(ScSpecTypeDef::Result(_)))
+                            && self.inline_depth == 0
+                        {
+                            // One arm leaves `Ok(())` in the local the
+                            // function returns, and the other, which writes
+                            // nothing else, what it fails with.
+                            let fails = |arm: &[StackVal], other: &[StackVal]| {
+                                arm.iter()
+                                    .zip(other)
+                                    .find(|(a, o)| {
+                                        **o == StackVal::I64(2) && **a != StackVal::I64(2)
+                                    })
+                                    .map(|(a, _)| {
+                                        if is_contract_error_const(a) {
+                                            SorobanStmt::Return(Some(stack_val_to_expr(
+                                                a,
+                                                self.params,
+                                                self.registry,
+                                                None,
+                                            )))
+                                        } else {
+                                            hole()
+                                        }
+                                    })
+                            };
+                            if else_stmts.is_empty()
+                                && let Some(fail) = fails(&else_ctx.locals, &then_ctx.locals)
+                            {
+                                cov_mark::hit!(failing_arm_of_a_compared_pair_returns);
+                                else_stmts.push(fail);
+                            } else if then_stmts.is_empty()
+                                && let Some(fail) = fails(&then_ctx.locals, &else_ctx.locals)
+                            {
+                                cov_mark::hit!(failing_arm_of_a_compared_pair_returns);
+                                then_stmts.push(fail);
+                            }
+                        }
                     }
 
                     // Only emit If when there's meaningful content
@@ -23121,6 +23338,8 @@ fn lift_inline_call_in(
                     || (getter
                         && (checks_contract_storage(wasm_module, f)
                             || is_contract_data_read(wasm_module, f)))
+                    || (compares_objects(wasm_module, f)
+                        && compares_only_its_own_arguments(wasm_module, func, num_wasm_params))
             },
             &super::restructure::ParamLocals::default(),
             &|f| LOOP_REGIONS.with(|c| c.get()) && reads_contract_storage(wasm_module, f),
@@ -24075,6 +24294,45 @@ fn struct_with_fields<'r>(
     });
     let one = found.next()?;
     found.next().is_none().then_some(one)
+}
+
+/// The tuple struct of `n` fields that a union's variant `variant` is
+/// declared to hold as its one payload: `PairAddressesByTokens(Pair)` with
+/// `struct Pair(Address, Address)`. `None` where no union declares the
+/// variant so, or two declare it with different structs.
+fn tuple_struct_payload<'r>(
+    registry: &'r TypeRegistry,
+    variant: &str,
+    n: usize,
+) -> Option<(&'r String, &'r stellar_xdr::ScSpecUdtStructV0)> {
+    use stellar_xdr::ScSpecUdtUnionCaseV0;
+    let mut name: Option<String> = None;
+    for spec in registry.unions.values() {
+        for case in spec.cases.iter() {
+            let ScSpecUdtUnionCaseV0::TupleV0(c) = case else {
+                continue;
+            };
+            if c.name.to_utf8_string().ok().as_deref() != Some(variant) {
+                continue;
+            }
+            let [ScSpecTypeDef::Udt(u)] = c.type_.as_slice() else {
+                return None;
+            };
+            let this = u.name.to_utf8_string().ok()?;
+            if name.as_ref().is_some_and(|n| *n != this) {
+                return None;
+            }
+            name = Some(this);
+        }
+    }
+    let (type_name, spec) = registry.structs.get_key_value(&name?)?;
+    let positional = spec.fields.len() == n
+        && (0..n).all(|k| {
+            spec.fields
+                .iter()
+                .any(|f| f.name.to_utf8_string().ok().as_deref() == Some(k.to_string().as_str()))
+        });
+    positional.then_some((type_name, spec))
 }
 
 /// Whether `e` reads a list's element at a constant index, `all.get(0)`.
@@ -29962,6 +30220,51 @@ fn checks_contract_storage(module: &WasmModule, f: u32) -> bool {
             MAX_INLINE_CALL_DEPTH,
         ),
     }
+}
+
+/// `f` is a function of the module that calls the host's `obj_cmp`: the
+/// ordering helper `a.cmp(&b)` compiles to.
+fn compares_objects(module: &WasmModule, f: u32) -> bool {
+    module.imports.get_by_index(f).is_none()
+        && function_calls_host_in_chain(module, f, HostModule::Context, "obj_cmp", 1)
+}
+
+/// Every comparison of objects `func` makes ([`compares_objects`]) is of
+/// two of its own arguments, each still in the local it arrived in, and it
+/// has no loop: a helper that orders or tells apart two values it was
+/// given (soroswap's `Pair::new`).
+fn compares_only_its_own_arguments(
+    module: &WasmModule,
+    func: &crate::wasm::ir::WasmFunction,
+    num_params: u32,
+) -> bool {
+    use crate::wasm::ir::WasmInstr;
+    let body = &func.body;
+    if body.iter().any(|i| matches!(i, WasmInstr::Loop { .. })) {
+        return false;
+    }
+    let written = |l: u32| {
+        body.iter()
+            .any(|i| matches!(i, WasmInstr::LocalSet(x) | WasmInstr::LocalTee(x) if *x == l))
+    };
+    let mut any = false;
+    for (at, i) in body.iter().enumerate() {
+        let WasmInstr::Call(f) = i else { continue };
+        if !compares_objects(module, *f) {
+            continue;
+        }
+        let own = at >= 2
+            && matches!(
+                (&body[at - 2], &body[at - 1]),
+                (WasmInstr::LocalGet(a), WasmInstr::LocalGet(b))
+                    if *a < num_params && *b < num_params && !written(*a) && !written(*b)
+            );
+        if !own {
+            return false;
+        }
+        any = true;
+    }
+    any
 }
 
 /// Whether `f` is the host's `get_contract_data`: in a getter, a region that
@@ -41787,6 +42090,48 @@ fn never_falls_through(body: &[super::structurize::StructuredBlock]) -> bool {
     }
 }
 
+/// Whether an arm never reaches what follows the block or `if` it is the
+/// arm of: it ends in a `br` past that code (`rest_follows` in the same
+/// sequence, or the branch goes further out than it), a `return` or an
+/// `unreachable`. What follows runs on the other path only. Where it is the code that returns a helper's error (`rank(a, b)?`
+/// in a `Result<(), E>` function), its value is not read, and a one-armed
+/// `if` would fall through to `Ok(())` where the contract fails (PR #309
+/// review): that path is a hole.
+fn leaves_past_the_rest(arm: &[super::structurize::StructuredBlock], rest_follows: bool) -> bool {
+    use super::structurize::StructuredBlock as B;
+    use crate::wasm::ir::WasmInstr as W;
+    match arm.last() {
+        Some(B::Instruction(W::Br(k))) => *k > 1 || (*k == 1 && rest_follows),
+        _ => never_falls_through(arm),
+    }
+}
+
+/// Whether `v` is the host's comparison of two values tested against a
+/// constant, `obj_cmp(a, b) != 0`: the output's `a != b`. Or the status a
+/// helper returns for it, a pick of two constants on that test.
+fn is_comparison_of_objects(v: &StackVal) -> bool {
+    let compared = |v: &StackVal| {
+        matches!(v, StackVal::HostCallResult(e)
+            if matches!(&**e, SorobanExpr::RawHostCall { function, .. } if function == "obj_cmp"))
+    };
+    match v {
+        StackVal::Eqz(a) => compared(a) || is_comparison_of_objects(a),
+        StackVal::Compare(a, _, b) => {
+            compared(a) || compared(b) || is_comparison_of_objects(a) || is_comparison_of_objects(b)
+        }
+        StackVal::Select {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            as_i32_const(then_val).is_some()
+                && as_i32_const(else_val).is_some()
+                && is_comparison_of_objects(cond)
+        }
+        _ => false,
+    }
+}
+
 /// Lift-time address of an instruction lifted from a copy of the body (a
 /// block [`super::restructure::rewrite_loop_block`] rewrote): no
 /// instruction's (they are aligned).
@@ -51323,6 +51668,28 @@ fn select_expr(
     else_val: SorobanExpr,
     params: &[FnParam],
 ) -> SorobanExpr {
+    // A pick between two arguments or constants on the host's comparison of
+    // two values (`obj_cmp(a, b) < 0`) is a pick on the comparison written
+    // out, `a < b`: the call has no other form in the output, and left in
+    // the test it made the pick a hole (issue #68: the ordered pair of
+    // soroswap's `Pair::new`).
+    let plain = |e: &SorobanExpr| {
+        matches!(
+            e,
+            SorobanExpr::Param(_) | SorobanExpr::I32Literal(_) | SorobanExpr::I64Literal(_)
+        )
+    };
+    let cond = if expr_contains_unknown(&cond) && plain(&then_val) && plain(&else_val) {
+        let written = crate::ir::optimizer::fold_expr_standalone(cond.clone());
+        if expr_contains_unknown(&written) {
+            cond
+        } else {
+            cov_mark::hit!(pick_on_an_object_comparison_written_out);
+            written
+        }
+    } else {
+        cond
+    };
     // A condition with a lost operand selects nothing: which arm holds is as
     // unknown as the operand, so the value is one hole, not a conditional
     // around holes.
@@ -53671,6 +54038,316 @@ mod tests {
         assert!(!flat.contains(".unwrap().get_unchecked(2)"), "{source}");
     }
 
+    /// Issue #68: soroswap keys a pair by its two tokens in order,
+    /// `PairAddressesByTokens(Pair(min, max))`, which a helper of its own
+    /// builds, returning an error for two equal tokens. The key was a hole,
+    /// and the check was not in the output at all.
+    #[test]
+    fn two_tokens_put_in_order_by_a_helper_are_the_key() {
+        let wasm = include_bytes!("../../../../benchmark-data/mainnet/soroswap-CA4HEQTL.wasm");
+        cov_mark::check!(if_on_a_select_read_as_its_test);
+        cov_mark::check!(constants_under_an_entry_test_joined_as_a_pick);
+        cov_mark::check!(pick_on_an_object_comparison_written_out);
+        cov_mark::check!(frame_descriptor_key_tuple_struct_part);
+        cov_mark::check!(picked_handle_cloned);
+        let source = crate::decompile(wasm).expect("decompiles");
+        let at = source.find("pub fn pair_exists(").expect("the function");
+        let body = &source[at..];
+        let body = &body[..body.find("\n    }").expect("its end")];
+        let flat: String = body.split_whitespace().collect();
+        let check = "iftoken_a==token_b{returnErr(FactoryError::CreatePairIdenticalTokens);}";
+        let key = "has(&DataKey::PairAddressesByTokens(Pair(\
+                   iftoken_a>=token_b{token_b.clone()}else{token_a.clone()},\
+                   iftoken_a>=token_b{token_a.clone()}else{token_b.clone()},)))";
+        let check = flat.find(check).unwrap_or_else(|| panic!("{body}"));
+        let key = flat.find(key).unwrap_or_else(|| panic!("{body}"));
+        assert!(check < key, "{body}");
+    }
+
+    /// A helper's branches on a comparison of objects are kept only where
+    /// it compares two of its own arguments, as they arrived, and has no
+    /// loop: comet's 256-bit arithmetic compares what it computed.
+    #[test]
+    fn only_a_helper_comparing_its_own_arguments_qualifies() {
+        use crate::wasm::ir::WasmInstr as W;
+        let wasm = include_bytes!("../../../../benchmark-data/mainnet/soroswap-CA4HEQTL.wasm");
+        let base = WasmModule::parse(wasm).expect("module parses");
+        // `Pair::new(out, a, b)`, and the ordering helper it calls.
+        let (pair_new, ordering) = (30u32, 31u32);
+        assert!(compares_objects(&base, ordering));
+        // The host's function itself is not such a helper.
+        let host = (0..base.num_imported_functions)
+            .find(|f| {
+                base.imports
+                    .get_by_index(*f)
+                    .is_some_and(|h| h.name == "obj_cmp")
+            })
+            .expect("obj_cmp is imported");
+        assert!(!compares_objects(&base, host));
+        let local = (pair_new - base.num_imported_functions) as usize;
+        let qualifies = |edit: &dyn Fn(&mut Vec<W>, usize)| {
+            let mut m = WasmModule::parse(wasm).expect("module parses");
+            let f = &mut m.functions[local];
+            let call = f
+                .body
+                .iter()
+                .position(|i| matches!(i, W::Call(c) if *c == ordering))
+                .expect("the comparison");
+            edit(&mut f.body, call);
+            compares_only_its_own_arguments(&base, f, 3)
+        };
+        assert!(qualifies(&|_, _| {}));
+        // An operand that is a local of the helper's, not an argument.
+        assert!(!qualifies(&|b, at| b[at - 1] = W::LocalGet(3)));
+        // An argument written over.
+        assert!(!qualifies(&|b, _| {
+            b.splice(0..0, [W::I64Const(0), W::LocalSet(1)]);
+        }));
+        // An operand that is computed.
+        assert!(!qualifies(&|b, at| b[at - 1] = W::I64Const(0)));
+        // No comparison at all.
+        assert!(!qualifies(&|b, _| {
+            b.retain(|i| !matches!(i, W::Call(c) if *c == ordering));
+        }));
+        // A loop.
+        assert!(!qualifies(&|b, _| {
+            let block_type = crate::wasm::ir::BlockType::Empty;
+            b.splice(0..0, [W::Loop { block_type }, W::End]);
+        }));
+    }
+
+    /// A contract function `(a, b) -> Result<(), Error>` that calls
+    /// `$rank(out, a, b)`, a helper that compares the two and leaves
+    /// `status` in `out[0]` as its local `$s`: `1` where they are equal.
+    /// `caller` is the function's code after the call, `$put` a store.
+    fn lift_caller_of_a_comparison(ty: &str, status: [&str; 2], caller: &str) -> Vec<SorobanStmt> {
+        lift_caller_of_a_comparison_by("$order", ty, status, caller)
+    }
+
+    /// The same with the comparison made by `compare`: `$order` calls the
+    /// host's, `$outer` calls `$order`, which is too deep for the helper's
+    /// branches to be kept.
+    fn lift_caller_of_a_comparison_by(
+        compare: &str,
+        ty: &str,
+        status: [&str; 2],
+        caller: &str,
+    ) -> Vec<SorobanStmt> {
+        let [equal, other] = status;
+        let wat = format!(
+            r#"(module
+                (import "x" "0" (func $cmp (param i64 i64) (result i64)))
+                (import "l" "_" (func $put (param i64 i64 i64) (result i64)))
+                (memory 1)
+                (global $sp (mut i32) (i32.const 1048576))
+                (func $order (param i64 i64) (result i32)
+                    local.get 0 local.get 1 call $cmp local.tee 1
+                    i64.const 0 i64.gt_s
+                    local.get 1 i64.const 0 i64.lt_s
+                    i32.sub)
+                (func $rank (param $o i32) (param $a i64) (param $b i64) (local $s {ty})
+                    block
+                        block
+                            local.get $a local.get $b call {compare}
+                            i32.const 255 i32.and i32.eqz br_if 0
+                            local.get $o i64.const 7 i64.store offset=8
+                            {ty}.const {other} local.set $s
+                            br 1
+                        end
+                        {ty}.const {equal} local.set $s
+                        local.get $o i32.const 1 i32.store offset=4
+                    end
+                    local.get $o local.get $s {ty}.store)
+                (func $outer (param i64 i64) (result i32)
+                    local.get 0 local.get 1 call $order)
+                (func (param $a i64) (param $b i64) (result i64) (local $f i32)
+                    global.get $sp i32.const 16 i32.sub local.tee $f global.set $sp
+                    local.get $f local.get $a local.get $b call $rank
+                    {caller}
+                    local.get $f i32.const 16 i32.add global.set $sp
+                    local.get $a))"#
+        );
+        let m =
+            WasmModule::parse(&wat::parse_str(wat).expect("wat parses")).expect("module parses");
+        let params = ["a", "b"].map(|name| FnParam {
+            name: name.into(),
+            type_def: ScSpecTypeDef::Address,
+        });
+        let unit_or_error = ScSpecTypeDef::Result(Box::new(stellar_xdr::ScSpecTypeResult {
+            ok_type: Box::new(ScSpecTypeDef::Void),
+            error_type: Box::new(ScSpecTypeDef::Error),
+        }));
+        lift_function_body(&m, &empty_registry(), 5, &params, &Some(unit_or_error)).stmts
+    }
+
+    const PUT_W: &str = "i64.const 15374 i64.const 4294967300 i64.const 1 call $put drop";
+
+    /// PR #309 review: `rank(a, b)?` in a `Result<(), E>` function. The
+    /// code that returns the helper's error was not written, and with the
+    /// comparison known the function was `if a != b { .. } Ok(())`: success
+    /// where the contract fails. That path returns the error, or a hole.
+    #[test]
+    fn the_error_path_of_a_compared_pair_is_not_a_success() {
+        // The one statement before the function's own `return` is an `if`
+        // that stores in one arm and only returns in the other: what.
+        let other_path = |stmts: &[SorobanStmt]| -> Option<SorobanExpr> {
+            let SorobanStmt::If {
+                then_body,
+                else_body,
+                ..
+            } = stmts.first()?
+            else {
+                return None;
+            };
+            let stores = |arm: &[SorobanStmt]| {
+                matches!(arm, [SorobanStmt::Expr(SorobanExpr::StorageSet { .. }), ..])
+            };
+            match (then_body.as_slice(), else_body.as_slice()) {
+                (arm, [SorobanStmt::Return(Some(e))]) | ([SorobanStmt::Return(Some(e))], arm)
+                    if stores(arm) =>
+                {
+                    Some(e.clone())
+                }
+                // An arm that returns is a guard ahead of the other.
+                ([SorobanStmt::Return(Some(e))], []) if stores(&stmts[1..]) => Some(e.clone()),
+                _ => None,
+            }
+        };
+        let status = "local.get $f i32.load";
+        let error = "i64.const 4294967299 local.set $a";
+        let ok = format!("{PUT_W} i64.const 2 local.set $a");
+        for caller in [
+            format!("block block {status} br_if 0 {ok} br 1 end {error} end"),
+            format!("block block {status} i32.eqz br_if 0 {error} br 1 end {ok} end"),
+            format!("block {status} i32.eqz if {ok} br 1 end {error} end"),
+            format!("block {status} if {error} br 1 end {ok} end"),
+            format!("{status} if {error} else {ok} end"),
+        ] {
+            let stmts = lift_caller_of_a_comparison("i32", ["1", "0"], &caller);
+            let path = other_path(&stmts).unwrap_or_else(|| panic!("{caller}\n{stmts:?}"));
+            assert!(
+                matches!(path, SorobanExpr::UnknownVal) || format!("{path:?}").contains("Error"),
+                "{caller}\n{stmts:?}"
+            );
+        }
+        // `if a == b { return Err(..) } ..`, written in the function itself:
+        // the arm returns, so the code after it stays (PR #309 review).
+        let stmts = lift_caller_of_a_comparison(
+            "i32",
+            ["1", "0"],
+            &format!(
+                "block {status} i32.eqz br_if 0
+                     local.get $f i32.const 16 i32.add global.set $sp
+                     i64.const 8589934595 return
+                 end {PUT_W} i64.const 2 local.set $a"
+            ),
+        );
+        assert!(
+            !matches!(&stmts[0], SorobanStmt::If { else_body, .. } if !else_body.is_empty()),
+            "{stmts:?}"
+        );
+        assert!(
+            stmts[1..]
+                .iter()
+                .any(|s| matches!(s, SorobanStmt::Expr(SorobanExpr::StorageSet { .. }))),
+            "{stmts:?}"
+        );
+        // What follows runs on both paths: `if rank(a, b).is_ok() { .. }`.
+        let stmts = lift_caller_of_a_comparison(
+            "i32",
+            ["1", "0"],
+            &format!("block local.get $f i32.load br_if 0 {PUT_W} end {PUT_W}"),
+        );
+        assert!(
+            matches!(stmts.as_slice(), [
+                SorobanStmt::If { else_body, .. },
+                SorobanStmt::Expr(SorobanExpr::StorageSet { .. }),
+                ..
+            ] if else_body.is_empty()),
+            "{stmts:?}"
+        );
+    }
+
+    /// A helper's arm that only stores its status is not a path the output
+    /// misses: with the helper's branches not kept, a hole for it stood on
+    /// the wrong side of the test, `if a != b { return todo!() }`.
+    #[test]
+    fn a_helper_s_own_arm_with_no_statement_is_no_hole() {
+        let caller = format!(
+            "block block local.get $f i32.load br_if 0 {PUT_W} i64.const 2 local.set $a br 1 end
+                 i64.const 4294967299 local.set $a end"
+        );
+        cov_mark::check_count!(path_of_a_compared_pair_is_a_hole_block, 0);
+        let stmts = lift_caller_of_a_comparison_by("$outer", "i32", ["1", "0"], &caller);
+        assert!(
+            !format!("{stmts:?}").contains("Return(Some(UnknownVal))"),
+            "{stmts:?}"
+        );
+    }
+
+    /// PR #309 review: an `i64` a helper picks on a comparison is no status.
+    /// Written out of the pick it would be read as a `Val`, `300` as `0`.
+    #[test]
+    fn only_an_i32_status_is_joined_as_a_pick() {
+        let store = "i64.const 15374 local.get $f i64.load i64.const 1 call $put drop";
+        {
+            cov_mark::check!(constants_under_an_entry_test_joined_as_a_pick);
+            lift_caller_of_a_comparison("i32", ["300", "5"], "");
+        }
+        cov_mark::check_count!(constants_under_an_entry_test_joined_as_a_pick, 0);
+        let stmts = lift_caller_of_a_comparison("i64", ["300", "5"], store);
+        assert!(!format!("{stmts:?}").contains("Select"), "{stmts:?}");
+    }
+
+    /// The payload a union's variant is declared to hold names the tuple
+    /// struct: another variant, another number of fields, a struct of named
+    /// fields, or two unions that disagree, and it is not known.
+    #[test]
+    fn a_tuple_struct_payload_is_the_one_its_variant_declares() {
+        let wasm = include_bytes!("../../../../benchmark-data/mainnet/soroswap-CA4HEQTL.wasm");
+        let mut reg = TypeRegistry::from_wasm(wasm).expect("registry");
+        let named = |reg: &TypeRegistry, v: &str, n: usize| {
+            tuple_struct_payload(reg, v, n).map(|(name, _)| name.clone())
+        };
+        let by_tokens = "PairAddressesByTokens";
+        assert_eq!(named(&reg, by_tokens, 2).as_deref(), Some("Pair"));
+        assert_eq!(named(&reg, by_tokens, 3), None);
+        assert_eq!(named(&reg, "PairAddressesNIndexed", 1), None);
+        assert_eq!(named(&reg, "TotalPairs", 2), None);
+        assert_eq!(named(&reg, "NoSuchVariant", 2), None);
+        // A second union whose variant of that name holds something else.
+        let other = |ty: ScSpecTypeDef| {
+            use stellar_xdr::{
+                ScSpecUdtUnionCaseTupleV0, ScSpecUdtUnionCaseV0, ScSpecUdtUnionV0, StringM,
+            };
+            ScSpecUdtUnionV0 {
+                doc: StringM::default(),
+                lib: StringM::default(),
+                name: "Other".try_into().unwrap(),
+                cases: vec![ScSpecUdtUnionCaseV0::TupleV0(ScSpecUdtUnionCaseTupleV0 {
+                    doc: StringM::default(),
+                    name: by_tokens.try_into().unwrap(),
+                    type_: vec![ty].try_into().unwrap(),
+                })]
+                .try_into()
+                .unwrap(),
+            }
+        };
+        let udt = |name: &str| {
+            ScSpecTypeDef::Udt(stellar_xdr::ScSpecTypeUdt {
+                name: name.try_into().unwrap(),
+            })
+        };
+        reg.unions.insert("Other".into(), other(udt("Pair")));
+        assert_eq!(named(&reg, by_tokens, 2).as_deref(), Some("Pair"));
+        reg.unions
+            .insert("Other".into(), other(udt("NewPairEvent")));
+        assert_eq!(named(&reg, by_tokens, 2), None);
+        reg.unions
+            .insert("Other".into(), other(ScSpecTypeDef::Address));
+        assert_eq!(named(&reg, by_tokens, 2), None);
+    }
+
     /// Issue #68: reflector looks its `asset` argument up in the stored
     /// list, and goes on only where it is listed. With the argument known
     /// the lookup is real code, so its test must be too: `prices` tests the
@@ -53876,15 +54553,33 @@ mod tests {
         ctx.lift_structured(&seq);
     }
 
+    /// A switch on a tag its caller just stored, outside a loop, takes one
+    /// arm (issue #68): the frame after it is the one that arm leaves, not
+    /// the last arm's walked. aqua-rewards copies its key records so:
+    /// without the rule 30 of its writes and 38 of its lifetime extensions
+    /// have a key that is a hole.
+    #[test]
+    fn a_switch_on_a_constant_leaves_its_taken_arm_s_frame() {
+        let wasm = include_bytes!("../../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm");
+        cov_mark::check!(constant_switch_leaves_its_taken_arm_s_frame);
+        let source = crate::decompile(wasm).expect("decompiles");
+        let flat: String = source.split_whitespace().collect();
+        for lost in [
+            r#".set::<soroban_sdk::Val,_>(todo!("#,
+            r#".extend_ttl::<soroban_sdk::Val>(todo!("#,
+        ] {
+            assert_eq!(flat.matches(lost).count(), 0, "{lost}");
+        }
+        assert!(flat.contains(r#"extend_ttl(&vec![&env,Symbol::new(&env,"RewardInvDataV2"),"#));
+    }
+
     /// Issue #68: soroswap's factory copies the key record
     /// `PairAddressesNIndexed(n)` with the enum's `Clone`, a switch on the
-    /// record's tag, before it encodes the key. The tag is a constant the
-    /// caller just stored, so one arm runs: the copy is that arm's, and the
-    /// encoder's `u32` payload is the key's integer part.
+    /// record's tag, before it encodes the key. The key keeps its variant,
+    /// and the encoder's `u32` payload is the key's integer part.
     #[test]
     fn a_key_record_copied_by_a_switch_on_its_tag_keeps_its_tag() {
         let wasm = include_bytes!("../../../../benchmark-data/mainnet/soroswap-CA4HEQTL.wasm");
-        cov_mark::check!(constant_switch_leaves_its_taken_arm_s_frame);
         cov_mark::check!(frame_descriptor_key_integer_part);
         let source = crate::decompile(wasm).expect("decompiles");
         assert!(source.contains("DataKey::PairAddressesNIndexed(total_pairs)"));

@@ -7,6 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — two tokens a helper puts in order are the storage key they make (issue #68)
+
+```rust
+// soroswap-factory, `pair_exists(env, token_a, token_b)`: before, the whole tail
+todo!("unknown value")
+// after
+if token_a == token_b {
+    return Err(FactoryError::CreatePairIdenticalTokens);
+}
+Ok(env
+    .storage()
+    .persistent()
+    .has(&DataKey::PairAddressesByTokens(Pair(
+        if token_a >= token_b { token_b.clone() } else { token_a.clone() },
+        if token_a >= token_b { token_a.clone() } else { token_b.clone() },
+    ))))
+```
+
+soroswap stores a pair under its two tokens in order. One helper,
+`Pair::new`, compares them, returns an error for two equal tokens, and
+otherwise hands back the two in order. Its branches were not read as
+branches, so the key was a hole, and `pair_exists` and `get_pair` did
+not have the check for equal tokens at all.
+
+- A helper with no loop that compares two of its own arguments, as they
+  arrived, keeps its branches. What it returns is then a pick between two
+  values on that comparison, and the comparison is written out
+  (`token_a == token_b`).
+- A key whose variant is declared to hold a tuple struct is written with
+  that struct, `PairAddressesByTokens(Pair(..))`.
+- An address picked by an `if` expression is a clone, so that the same
+  two can be picked from again.
+- Where a caller's path for the helper's error is not read, it is a hole
+  (`else { return todo!(..) }`), or the error where that is known: with
+  the comparison written out, the function would otherwise go on to
+  `Ok(())`. A returned pick of an error and a value is written as
+  `if c { Err(..) } else { Ok(..) }`.
+
+`create_pair` also extended the lifetime of `DataKey::TotalPairs` where
+the contract extends the pair's own record; that key is now the pair's.
+
+soroswap-factory has no storage call with a lost key where it had 7, and
+9 holes where it had 25. soroswap-router, which puts two tokens in order
+the same way, has 201 holes, from 223. Over the 24 mainnet contracts, 37
+of 5044 storage calls have a lost key, down from 44 of 5043.
+
+Run against the original, soroswap-factory matches it in 48.4% of 632
+cases, up from 29.4%, with no divergence on any contract.
+
 ### Added — an enum argument decoded by a helper of the contract's own is the argument (issue #68)
 
 ```rust

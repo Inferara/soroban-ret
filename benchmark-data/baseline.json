@@ -1,6 +1,6 @@
 {
   "corpus": "benchmark-data/mainnet",
-  "overall_restoration": 88.4,
+  "overall_restoration": 88.9,
   "contracts": [
     {
       "file": "aqua-amm-CBQDHNBF.wasm",
@@ -233,24 +233,24 @@
     {
       "file": "soroswap-CA4HEQTL.wasm",
       "entity": "Soroswap",
-      "restoration_pct": 92.7,
+      "restoration_pct": 99.1,
       "spec_functions": 12,
-      "fn_clean": 7,
-      "fn_partial": 5,
+      "fn_clean": 8,
+      "fn_partial": 4,
       "fn_logic_lost": 0,
-      "artifacts_total": 28,
+      "artifacts_total": 12,
       "wasm_size": 9894,
       "error": null
     },
     {
       "file": "soroswap-CAG5LRYQ.wasm",
       "entity": "Soroswap",
-      "restoration_pct": 51.7,
+      "restoration_pct": 55.5,
       "spec_functions": 20,
       "fn_clean": 1,
-      "fn_partial": 9,
-      "fn_logic_lost": 10,
-      "artifacts_total": 238,
+      "fn_partial": 11,
+      "fn_logic_lost": 8,
+      "artifacts_total": 216,
       "wasm_size": 34253,
       "error": null
     },

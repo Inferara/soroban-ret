@@ -427,7 +427,22 @@ pub(crate) fn tail_is_unit(stmt: &SorobanStmt) -> bool {
                 // check() } else { panic!() }` is `()` (issue #66: comet's
                 // `decimals`, once its getter's missing-key trap was the
                 // `else`).
-                let (tu, eu) = (stmts_tail_is_unit(then_body), stmts_tail_is_unit(else_body));
+                // An arm that ends in a call it does not return, beside one
+                // that returns a hole: the call is a statement, its value
+                // dropped, and the function's was lost (PR #309:
+                // soroswap-router's `router_pair_for` derives the pair's
+                // address in the arm).
+                let dropped = |arm: &[SorobanStmt], other: &[SorobanStmt]| {
+                    matches!(
+                        other.last(),
+                        Some(SorobanStmt::Return(Some(SorobanExpr::UnknownVal)))
+                    ) && matches!(arm.last(), Some(SorobanStmt::Expr(_)))
+                        && !stmts_tail_diverges(arm)
+                };
+                let (tu, eu) = (
+                    stmts_tail_is_unit(then_body) || dropped(then_body, else_body),
+                    stmts_tail_is_unit(else_body) || dropped(else_body, then_body),
+                );
                 (tu || stmts_tail_diverges(then_body))
                     && (eu || stmts_tail_diverges(else_body))
                     && (tu || eu)

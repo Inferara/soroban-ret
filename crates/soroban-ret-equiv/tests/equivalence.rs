@@ -439,7 +439,13 @@ const EXECUTED_FN_FLOOR: usize = 616;
 /// for an asset that is not listed fails or returns `None` as the
 /// contract does. soroban-domains stays at 19.0% of 2352: its recovered
 /// keys are read in functions whose cases still stop at a hole first.
-const HOLE_CASE_CEILING: usize = 22230;
+///
+/// 22110 with the two tokens soroswap's `Pair::new` puts in order read as
+/// the storage key they make (issue #68), measured at 22101.
+/// soroswap-factory goes from 29.4% of its 632 cases matching to 48.4%:
+/// two equal tokens fail with `CreatePairIdenticalTokens` as the contract
+/// does, and `pair_exists` reaches no hole.
+const HOLE_CASE_CEILING: usize = 22110;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -569,7 +575,9 @@ const HOLE_CASE_CEILING: usize = 22230;
 /// one case that gets that far stops there: 22343 cases in all, within
 /// [`HOLE_CASE_CEILING`]. The other seventeen checks kept the same way
 /// stand in functions that already reached a hole.
-const HOLE_FN_CEILING: usize = 233;
+///
+/// 232: soroswap-factory's `pair_exists` reaches none (issue #68).
+const HOLE_FN_CEILING: usize = 232;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against
