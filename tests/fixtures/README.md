@@ -62,7 +62,7 @@ run `soroban-ret --info <fixture>` to read it back.
 | `test_contracttrait_path_super.wasm` | rs-soroban-sdk | Trait referenced via `super::` path |
 | `test_workspace_contract.wasm` | rs-soroban-sdk | Multi-crate workspace contract |
 | `sdk30/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the five fixtures-src contracts rebuilt with soroban-sdk 30.0.0 (see below) |
-| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and thirty-six small contracts built only that way (see below) |
+| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and thirty-seven small contracts built only that way (see below) |
 
 ## Rebuilds with newer SDKs (`sdk30/`)
 
@@ -391,8 +391,17 @@ Two more whose check went missing from the output altogether
   store alone; they read `if a.len() != b.len()` and `if n >= 4 &&
   items.len() != 5`
   (`sdk30_1_check_that_branches_around_a_shared_panic_is_kept`). No hole.
+- `test_struct_key.wasm` (`tests/fixtures-src/struct_key`): storage keys
+  whose payload is a struct (issue #68), under the `stellar contract init`
+  release profile and `wasm-opt -O3`, where the key encoder is a function
+  of its own. `has_seven` keys by a struct with a constant `i128` field and
+  reads `has(&K::Amt(AmtKey { amt: 7, user }))`; the constant came out as
+  the bits of its small `Val`, `1803`
+  (`a_constant_i128_field_of_a_struct_key_is_its_value`). `sweep` builds a
+  key for each element of a list and `allowance` reads one with a default:
+  both name the variant and leave the struct a hole.
 
-Fifteen of the thirty-six carry holes, so the compile-back gate skips them
+Sixteen of the thirty-seven carry holes, so the compile-back gate skips them
 (not `test_bounded_store`, `test_flag_store`, `test_checked_flag`,
 `test_checked_len`, `test_u32_above`, `test_u32_at`, `test_u32_error`,
 `test_arm_u32`, `test_arm_i32`, `test_i32_at`, `test_i32_pick`,

@@ -7,6 +7,127 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a storage key whose payload is a struct was a hole (issue #68)
+
+Blend's pool keys an auction by a struct, and its backstop keys a user's
+balance by one. Every such key was lost:
+
+```rust
+        if !env.storage().temporary().has::<soroban_sdk::Val>(todo!("unknown value")) {
+            panic_with_error!(&env, PoolError::BadRequest);
+        }
+```
+
+It is now the key the contract builds:
+
+```rust
+        if !env.storage().temporary().has(&PoolDataKey::Auction(AuctionKey {
+            auct_type: auction_type as u32,
+            user: user.clone(),
+        })) {
+            panic_with_error!(&env, PoolError::BadRequest);
+        }
+```
+
+Storage calls with no key at all, over the 24 mainnet contracts: 224 →
+102. blend-backstop 51 → 0, each Blend pool 55 → 25, comet 9 → 0,
+fxdao-vault 2 → 0. Holes: blend-backstop 229 → 188, each Blend pool
+1510 → 1493, comet 421 → 403, fxdao-vault 14 → 12; aqua-rewards gains 9
+(below). All 24 still compile.
+Of 2331 other test builds one changes, a copy of blend-backstop.
+
+fxdao-vault read its vault index under the bare symbol `VaultIndex`, a
+key the contract never uses. It reads it under
+`VaultsDataKeys::VaultIndex(VaultIndexKey { denomination, user })`.
+
+**The cause.** The SDK encodes a struct as a map: the caller stores the
+key's variant and the struct's fields in a record, and the encoder calls
+`map_new_from_linear_memory` over the field names, which are string
+slices in static data, and the values, which it has put in its frame.
+The evaluator that runs a key encoder's bytecode knew the call that
+builds a `Vec` and not this one, so it gave up on the whole key.
+
+It now follows the call. The names must be valid symbols in strictly
+ascending order, as the host requires (it traps otherwise), and the
+values must be frame slots the run filled. The names are refused where
+the module has a store to their bytes at an address it names as a
+constant; a store through a computed address or a bulk memory operation
+is not seen (the bytes are the field names of a Rust struct, which Rust
+code does not write). The struct is the one declared struct with exactly
+those field names.
+
+Where the map cannot be read, or none or two declared structs have the
+names, the variant is still proven and its payload is a hole
+(`Auction(todo!())`), not the bare variant the lift printed before. A
+field whose value is of another kind than the field is declared (a `u64`
+the encoder made for a `u32` field, a constant `Val` of another type) is
+a hole in the struct. A tuple struct is never matched: the SDK encodes
+one as a `Vec`.
+
+A small constant in a key is written as its value: `AmtKey { amt: 7, .. }`
+for an `i128` field holding 7, which first came out as the bits of its
+`Val`, `1803`. A small constant `Timepoint`, `Duration`, `U256` or `I256`,
+for which the output has no literal, is a hole. In a loop, a field that
+reads a list's element at a constant index is a hole too: the walk makes
+one pass, and `all.get_unchecked(0)` would name the first pass's key for
+every pass. An element the lift bound for the loop stays.
+
+**Four wrong or uncompilable results this uncovered, each closed:**
+
+- *A key field shown as half of a token amount.* blend-backstop's
+  `claim` walks a list of pools; the walk last saw the slot of the
+  loop's pool hold the high half of an `i128`. Half an integer is no
+  `Val`, so a key part that is one is a hole. Before this change the
+  whole key was a hole there.
+- *A struct field given a parameter of another type.* The existing rule
+  for an enum payload (a parameter of another declared type was traced
+  to the wrong slot, so it is a hole) now covers a field of a declared
+  struct.
+- *A pair pushed onto a list of pairs.* With every persistent write in
+  blend-backstop keyed, the list `drop` reads is typed by its write,
+  `Vec<(Address, i128)>`, and the `vec![..]` of two parts pushed onto it
+  no longer compiled. The SDK encodes a tuple as the `Vec` of its parts:
+  a list of as many parts as the tuple has, pushed onto a typed list of
+  tuples, is written as the tuple.
+- *A read that trapped where the contract answers 0.* comet's token
+  reads an allowance as `if !has(k) { 0 } else { get(k) }`. The lift
+  drops an `if` it keeps nothing of and reads the arm's branch out as a
+  no-op, so the read after it ran for a missing key too, as
+  `get(k).unwrap()`. While the key was a hole, the hole stopped the
+  function first. With the key recovered, `allowance` trapped for an
+  owner who never approved anyone, where the contract answers 0: 373
+  cases of the equivalence gate, in `allowance`, `burn_from` and
+  `transfer_from`. Such an `if` on whether a key is stored, whose arm
+  for a missing key branches past the code after it, now leaves a hole
+  for that arm in front of a read of the key that traps without it:
+
+  ```rust
+          if !env.storage().temporary().has(&DataKeyToken::Allowance(AllowanceDataKey {
+              from: from.clone(),
+              spender: spender.clone(),
+          })) {
+              return todo!("unknown value");
+          }
+  ```
+
+  The gate is back to no divergence; those cases stop at the hole.
+  aqua-rewards reads a user's reward data the same way, and 9 of its
+  reads get the hole. A test that branches to a trap is another shape
+  (band's admin check, `if !has(Admin) { trap }`): its read keeps its
+  `unwrap` and gets no hole. Nor does a read the output already has as
+  an `Option` (aqua-rewards' boost token).
+
+Not recovered: 25 reads in each Blend pool, where the walk does not know
+which variant the key record holds, and a struct field that is itself a
+struct (a hole in the struct). Not detected: a field's value is what the
+walk holds for the record's slot, as for every other key payload, so a
+stale value of the field's own type would be printed (the loop rule
+above covers a struct's fields only; a plain payload in a loop is as
+before). An `if` the lift
+drops is given a hole only in the one shape above: a test of anything
+other than a stored key, or an arm for a present key that leaves, is
+dropped as before.
+
 ### Fixed — a reward page written and read under a hole, five calls deep (issue #68)
 
 aqua-rewards writes a page of its reward history from a helper five

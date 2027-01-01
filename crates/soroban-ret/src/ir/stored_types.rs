@@ -454,6 +454,80 @@ fn read_value_type(e: &SorobanExpr) -> Option<String> {
     }
 }
 
+/// How many parts the tuple a `Vec<(A, B, ..)>` holds has (`(A,)` has
+/// one). `None` for a list of anything else.
+fn tuple_element_parts(ty: &str) -> Option<usize> {
+    let inner = ty.strip_prefix("Vec<(")?.strip_suffix(")>")?;
+    // `filled`: the part being read has something in it.
+    let (mut depth, mut parts, mut filled) = (0i32, 0usize, false);
+    for c in inner.chars() {
+        match c {
+            '<' | '(' => depth += 1,
+            '>' | ')' => depth -= 1,
+            ',' if depth == 0 => {
+                if !filled {
+                    return None;
+                }
+                parts += 1;
+                filled = false;
+                continue;
+            }
+            _ => {}
+        }
+        if depth < 0 {
+            return None;
+        }
+        filled |= !c.is_whitespace();
+    }
+    let parts = parts + usize::from(filled);
+    (depth == 0 && parts > 0).then_some(parts)
+}
+
+/// A list of parts pushed onto a stored list of tuples is the tuple of
+/// those parts: the SDK encodes a tuple as the `Vec` of its parts, and the
+/// lifter reads that `Vec` being built (blend-backstop's `drop` pushes
+/// `(e.current_contract_address(), backfilled)` onto its
+/// `Vec<(Address, i128)>`). Written as a `vec![..]` it does not compile
+/// against the list's type; as a tuple it does, or fails to compile where a
+/// part is of another type than the list's.
+pub fn tuples_pushed_to_typed_lists(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    let lets = single_lets(&stmts);
+    map_exprs_in_stmts(stmts, &|e| tuple_pushed(e, &lets))
+}
+
+fn tuple_pushed(e: SorobanExpr, lets: &HashMap<String, SorobanExpr>) -> SorobanExpr {
+    let e = map_subexprs(e, &|x| tuple_pushed(x, lets));
+    let SorobanExpr::MethodCall {
+        object,
+        method,
+        args,
+    } = e
+    else {
+        return e;
+    };
+    let list = var_name(&object)
+        .and_then(|n| lets.get(&n))
+        .unwrap_or(&object);
+    let parts = read_value_type(list)
+        .as_deref()
+        .and_then(tuple_element_parts);
+    let args = match (method.as_str(), <[SorobanExpr; 1]>::try_from(args)) {
+        ("push_back" | "push_front", Ok([SorobanExpr::VecConstruct(items)]))
+            if parts == Some(items.len()) && items.len() > 1 =>
+        {
+            cov_mark::hit!(tuple_pushed_to_a_typed_list);
+            vec![SorobanExpr::TupleConstruct(items)]
+        }
+        (_, Ok(one)) => one.into(),
+        (_, Err(args)) => args,
+    };
+    SorobanExpr::MethodCall {
+        object,
+        method,
+        args,
+    }
+}
+
 /// The value type `V` of `Map<K, V>`, at the top level of the type.
 fn map_value_type(ty: &str) -> Option<&str> {
     let inner = ty.strip_prefix("Map<")?.strip_suffix('>')?;
@@ -1880,6 +1954,98 @@ mod tests {
             })),
         );
         assert_eq!(format!("{kept:?}"), format!("{body:?}"));
+    }
+
+    /// A list of parts pushed onto a typed list of tuples of as many parts
+    /// is the tuple; onto anything else it stays the list it was.
+    #[test]
+    fn a_list_pushed_to_a_typed_list_of_tuples_is_a_tuple() {
+        assert_eq!(tuple_element_parts("Vec<(Address, i128)>"), Some(2));
+        assert_eq!(
+            tuple_element_parts("Vec<(Map<u32, (u32, u32)>, Vec<u32>, i128)>"),
+            Some(3)
+        );
+        // One part, as the type is written and with the comma Rust wants.
+        assert_eq!(tuple_element_parts("Vec<(Address)>"), Some(1));
+        assert_eq!(tuple_element_parts("Vec<(Address,)>"), Some(1));
+        assert_eq!(tuple_element_parts("Vec<(Address, i128,)>"), Some(2));
+        assert_eq!(tuple_element_parts("Vec<(, Address)>"), None);
+        assert_eq!(tuple_element_parts("Vec<(Address>)>"), None);
+        assert_eq!(tuple_element_parts("Vec<Address>"), None);
+        assert_eq!(tuple_element_parts("Vec<()>"), None);
+        assert_eq!(tuple_element_parts("Map<u32, (Address, i128)>"), None);
+        assert_eq!(tuple_element_parts("Option<Vec<(Address, i128)>>"), None);
+
+        let read = |ty: &str, unwrap: bool| SorobanExpr::CastAs {
+            value: Box::new(SorobanExpr::StorageGet {
+                storage_type: StorageType::Instance,
+                key: Box::new(key("List")),
+                unwrap,
+                on_missing: None,
+            }),
+            target_type: ty.into(),
+        };
+        let parts =
+            |n: i32| SorobanExpr::VecConstruct((0..n).map(SorobanExpr::I32Literal).collect());
+        let push = |object: SorobanExpr, method: &str, arg: SorobanExpr| {
+            SorobanStmt::Expr(SorobanExpr::MethodCall {
+                object: Box::new(object),
+                method: method.into(),
+                args: vec![arg],
+            })
+        };
+        let pushed = |s: &SorobanStmt| match s {
+            SorobanStmt::Expr(SorobanExpr::MethodCall { args, .. }) => args[0].clone(),
+            other => panic!("{other:?}"),
+        };
+        let pairs = "Vec<(Address, i128)>";
+        let local = |n: &str| SorobanExpr::NamedLocal(n.into());
+        let body = vec![
+            SorobanStmt::Let {
+                name: "list".into(),
+                mutable: true,
+                value: read(pairs, true),
+            },
+            SorobanStmt::Let {
+                name: "twice".into(),
+                mutable: true,
+                value: read(pairs, true),
+            },
+            SorobanStmt::Let {
+                name: "twice".into(),
+                mutable: true,
+                value: read("Vec<u32>", true),
+            },
+            push(read(pairs, true), "push_back", parts(2)),
+            push(local("list"), "push_front", parts(2)),
+            // Another count of parts, another method, a list of no tuples,
+            // a read not unwrapped, a name bound twice, a value that is no
+            // list of parts.
+            push(read(pairs, true), "push_back", parts(3)),
+            push(read(pairs, true), "contains", parts(2)),
+            push(read("Vec<Vec<u32>>", true), "push_back", parts(2)),
+            push(read(pairs, false), "push_back", parts(2)),
+            push(local("twice"), "push_back", parts(2)),
+            push(read(pairs, true), "push_back", SorobanExpr::I32Literal(7)),
+        ];
+        let out = {
+            cov_mark::check_count!(tuple_pushed_to_a_typed_list, 2);
+            tuples_pushed_to_typed_lists(body)
+        };
+        for i in [3, 4] {
+            assert!(
+                matches!(pushed(&out[i]), SorobanExpr::TupleConstruct(p) if p.len() == 2),
+                "{:?}",
+                out[i]
+            );
+        }
+        for kept in &out[5..10] {
+            assert!(
+                matches!(pushed(kept), SorobanExpr::VecConstruct(_)),
+                "{kept:?}"
+            );
+        }
+        assert!(matches!(pushed(&out[10]), SorobanExpr::I32Literal(7)));
     }
 
     #[test]
