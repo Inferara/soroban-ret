@@ -6027,6 +6027,39 @@ impl<'a> LiftContext<'a> {
         Some(true)
     }
 
+    /// Whether an arm that ends in a jump does nothing but set locals, in
+    /// the body of a function that returns a `Result`: what it jumps with is
+    /// what the function returns there, `Err(..)` by the SDK's layout. In an
+    /// inlined helper, or with a store, it leaves a value its caller or the
+    /// code after reads, and nothing is missing (PR #309 review).
+    fn only_picks_a_result(&self, arm: &[super::structurize::StructuredBlock]) -> bool {
+        use super::structurize::StructuredBlock as B;
+        use crate::wasm::ir::WasmInstr as W;
+        self.inline_depth == 0
+            && matches!(self.return_type, Some(ScSpecTypeDef::Result(_)))
+            && arm
+                .iter()
+                .any(|b| matches!(b, B::Instruction(W::LocalSet(_) | W::LocalTee(_))))
+            && arm.iter().all(|b| {
+                matches!(
+                    b,
+                    B::Instruction(
+                        W::LocalSet(_)
+                            | W::LocalTee(_)
+                            | W::LocalGet(_)
+                            | W::I32Const(_)
+                            | W::I64Const(_)
+                            | W::I32Load(_)
+                            | W::I64Load(_)
+                            | W::I32Eq
+                            | W::I32Eqz
+                            | W::Select
+                            | W::Br(_)
+                    )
+                )
+            })
+    }
+
     /// Observe a fallible storage-get helper call (see
     /// [`detect_fallible_storage_get_helper`]) and record the FIRST one in the
     /// top-level function for `lift_function_body` to rebuild as
@@ -14861,10 +14894,14 @@ impl<'a> LiftContext<'a> {
                                 // follows the block where the body jumps
                                 // past it, or the body where all it does is
                                 // jump (PR #309 review).
+                                // Judged on the body as it is now: its
+                                // `return` may have been written just above
+                                // (`if a == b { return Err(..) }`).
                                 let mut else_body = Vec::new();
-                                if !body_terminates
+                                if !then_stmts.iter().any(is_terminator_stmt)
                                     && is_comparison_of_objects(&cond_val)
                                     && leaves_past_the_rest(post, i + 1 < blocks.len())
+                                    && (!then_stmts.is_empty() || self.only_picks_a_result(post))
                                 {
                                     cov_mark::hit!(path_of_a_compared_pair_is_a_hole_block);
                                     let hole = SorobanStmt::Return(Some(SorobanExpr::UnknownVal));
@@ -16477,14 +16514,14 @@ impl<'a> LiftContext<'a> {
 
                     // An `if` on a comparison of two objects with a path that
                     // is in neither arm's statements (PR #309 review).
-                    if !then_terminates
-                        && !else_terminates
+                    if !then_stmts.iter().chain(&else_stmts).any(is_terminator_stmt)
                         && is_comparison_of_objects(&cond_val)
                         && (then_stmts.is_empty() || else_stmts.is_empty())
                     {
                         let hole = || SorobanStmt::Return(Some(SorobanExpr::UnknownVal));
                         if else_body.is_empty()
                             && leaves_past_the_rest(then_body, i + 1 < blocks.len())
+                            && (!then_stmts.is_empty() || self.only_picks_a_result(then_body))
                         {
                             // The arm jumps past what follows the `if`, so
                             // that is the other path's (see
@@ -54084,6 +54121,18 @@ mod tests {
     /// `status` in `out[0]` as its local `$s`: `1` where they are equal.
     /// `caller` is the function's code after the call, `$put` a store.
     fn lift_caller_of_a_comparison(ty: &str, status: [&str; 2], caller: &str) -> Vec<SorobanStmt> {
+        lift_caller_of_a_comparison_by("$order", ty, status, caller)
+    }
+
+    /// The same with the comparison made by `compare`: `$order` calls the
+    /// host's, `$outer` calls `$order`, which is too deep for the helper's
+    /// branches to be kept.
+    fn lift_caller_of_a_comparison_by(
+        compare: &str,
+        ty: &str,
+        status: [&str; 2],
+        caller: &str,
+    ) -> Vec<SorobanStmt> {
         let [equal, other] = status;
         let wat = format!(
             r#"(module
@@ -54099,7 +54148,7 @@ mod tests {
                 (func $rank (param $o i32) (param $a i64) (param $b i64) (local $s {ty})
                     block
                         block
-                            local.get $a local.get $b call $order
+                            local.get $a local.get $b call {compare}
                             i32.const 255 i32.and i32.eqz br_if 0
                             local.get $o i64.const 7 i64.store offset=8
                             {ty}.const {other} local.set $s
@@ -54109,6 +54158,8 @@ mod tests {
                         local.get $o i32.const 1 i32.store offset=4
                     end
                     local.get $o local.get $s {ty}.store)
+                (func $outer (param i64 i64) (result i32)
+                    local.get 0 local.get 1 call $order)
                 (func (param $a i64) (param $b i64) (result i64) (local $f i32)
                     global.get $sp i32.const 16 i32.sub local.tee $f global.set $sp
                     local.get $f local.get $a local.get $b call $rank
@@ -54126,7 +54177,7 @@ mod tests {
             ok_type: Box::new(ScSpecTypeDef::Void),
             error_type: Box::new(ScSpecTypeDef::Error),
         }));
-        lift_function_body(&m, &empty_registry(), 4, &params, &Some(unit_or_error)).stmts
+        lift_function_body(&m, &empty_registry(), 5, &params, &Some(unit_or_error)).stmts
     }
 
     const PUT_W: &str = "i64.const 15374 i64.const 4294967300 i64.const 1 call $put drop";
@@ -54179,6 +54230,28 @@ mod tests {
                 "{caller}\n{stmts:?}"
             );
         }
+        // `if a == b { return Err(..) } ..`, written in the function itself:
+        // the arm returns, so the code after it stays (PR #309 review).
+        let stmts = lift_caller_of_a_comparison(
+            "i32",
+            ["1", "0"],
+            &format!(
+                "block {status} i32.eqz br_if 0
+                     local.get $f i32.const 16 i32.add global.set $sp
+                     i64.const 8589934595 return
+                 end {PUT_W} i64.const 2 local.set $a"
+            ),
+        );
+        assert!(
+            !matches!(&stmts[0], SorobanStmt::If { else_body, .. } if !else_body.is_empty()),
+            "{stmts:?}"
+        );
+        assert!(
+            stmts[1..]
+                .iter()
+                .any(|s| matches!(s, SorobanStmt::Expr(SorobanExpr::StorageSet { .. }))),
+            "{stmts:?}"
+        );
         // What follows runs on both paths: `if rank(a, b).is_ok() { .. }`.
         let stmts = lift_caller_of_a_comparison(
             "i32",
@@ -54191,6 +54264,23 @@ mod tests {
                 SorobanStmt::Expr(SorobanExpr::StorageSet { .. }),
                 ..
             ] if else_body.is_empty()),
+            "{stmts:?}"
+        );
+    }
+
+    /// A helper's arm that only stores its status is not a path the output
+    /// misses: with the helper's branches not kept, a hole for it stood on
+    /// the wrong side of the test, `if a != b { return todo!() }`.
+    #[test]
+    fn a_helper_s_own_arm_with_no_statement_is_no_hole() {
+        let caller = format!(
+            "block block local.get $f i32.load br_if 0 {PUT_W} i64.const 2 local.set $a br 1 end
+                 i64.const 4294967299 local.set $a end"
+        );
+        cov_mark::check_count!(path_of_a_compared_pair_is_a_hole_block, 0);
+        let stmts = lift_caller_of_a_comparison_by("$outer", "i32", ["1", "0"], &caller);
+        assert!(
+            !format!("{stmts:?}").contains("Return(Some(UnknownVal))"),
             "{stmts:?}"
         );
     }
