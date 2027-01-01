@@ -7,6 +7,130 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a slot a helper wrote in one arm of an `if` read as the other arm's value (issue #303)
+
+A helper that is given the address of a slot in its caller's stack frame
+stores to that slot. With the helper called in one arm of an `if` and a
+store to the same slot in the other, the code after the `if` read the
+other arm's value on both paths, with no hole to mark it:
+
+```rust
+// the contract stores the ledger sequence where `c` holds, 5 where not
+env.storage().persistent().set(&14, &5);
+```
+
+The join after an `if` reads what each arm wrote from a log, and counts
+only the stores made at its own call depth, so that a helper's stores to
+its own frame are not taken for the arm's. A store through a pointer
+into the caller's frame was left out with them. After a followed call,
+each slot of a frame the caller already had that the call wrote is now
+logged for the caller as well. The join then sees it:
+
+- with a store in the other arm, the slot is `if c { .. } else { .. }`
+  of the two values;
+- where the slot held a value before the `if` and only the helper's arm
+  wrote it, the read after the `if` is a hole, as for a store of the
+  arm's own. It read as the helper's value on both paths;
+- where the slot held nothing before the `if`, the read is kept. The
+  other path has no value of its own there: a getter fills a struct
+  where the entry exists, and the read is past the other path's trap.
+  Without this, two right reads in fxdao-liquidity-locking-pool would
+  have become holes.
+
+The same holds for a loop: a slot a helper writes in the body holds one
+pass's value after it.
+
+Two things keep a helper's write in step with a store of the arm's own.
+A store the arm makes itself after the helper's is the arm's: the read
+after the `if` is a hole, as without the call. And a helper's write
+clears the mark an earlier `if` or loop left on the slot, as a store
+does, where the helper has no branch in it and so writes on every call,
+and loads nothing from memory, so what it stores is no one path's value;
+a helper that stores under a test of its own, or stores back what it
+read from the slot, leaves the mark.
+
+Over the 24 mainnet contracts one changes. In soroswap's `swap` loops
+the pair address passed to two calls was
+`env.deployer().with_address(factory, sha256(<two holes>)).deployed_address()`,
+a value one arm's helper left over an earlier one, and is now a hole. Its
+count of holes goes 206 → 204, since the address held two itself. No
+wrong value of this kind was seen in a mainnet contract; the case was
+found on a hand-written module in review.
+
+Not changed: a slot only the `else` arm writes still reads as that arm's
+value after the `if`, for a helper's store as for the arm's own.
+
+### Fixed — a read six calls deep lost its key, and the `extend_ttl` before it was missing (issue #68)
+
+Each Blend pool reads a reserve as `extend_ttl(&key, ..); get(&key)`. In
+the loop over a request's reserves that read is six calls deep, one past
+how deep calls are followed, and it came out as
+
+```rust
+                    env.storage()
+                        .persistent()
+                        .get::<soroban_sdk::Val, Val>(todo!("unknown value"))
+                        .unwrap();
+```
+
+The `extend_ttl` is two small helpers that only hand the key's address
+on. The first was the call not followed: its effect was missing from the
+output, and since it was given the address of the key's record, the
+record counted as overwritten and the read after it had no key. The read
+is now
+
+```rust
+                    env.storage().persistent().extend_ttl(
+                        &PoolDataKey::ResConfig(todo!("unknown value")),
+                        777600,
+                        794880,
+                    );
+                    env.storage()
+                        .persistent()
+                        .get::<_, Val>(&PoolDataKey::ResConfig(todo!("unknown value")))
+                        .unwrap();
+```
+
+A helper that only hands its arguments on is followed up to two calls
+past the limit. It returns nothing, has no control flow, writes no
+local, and touches neither memory nor a global: all it does is in the
+calls it makes, with its arguments, constants and a `u32` packed as a
+`Val`. What it calls is judged as any call at that depth is.
+
+One that returns a value is left unfollowed. Followed, it gave a wrong
+value in a build where nothing of the SDK is inlined: a function that
+stores its `i128` argument came out as `set(&f, &sequence)`, the result
+of the call before the store. The new fixture `test_deep_store` holds
+that value to a hole.
+
+A followed helper is walked in a context of its own, which shares the
+frame but not the variables the caller's loops carry frame slots in. A
+slot the helper stored to, or that a call inside it left unknown, kept
+its variable's value from before the call: a sum a loop carried was
+stored after a helper had overwritten it. After any followed call such a
+variable is now assigned a hole, and the caller drops its loop-indexed
+entries of a frame a call inside the helper left unknown. Only the
+caller's own view is touched: what the helper stored after such a call
+is still the slot's value. That unknown is also logged as a write of the
+caller's, so the join after an `if` sees it: with the helper called in
+one arm and a store to the same slot in the other, the slot read as the
+other arm's value on both paths. A slot the calling arm's own loop
+carries is logged too: its variable is that arm's alone. One pair is
+left alone: the capacity and pointer of a proven `RawVec` populate loop,
+which its grow helper writes and the proof answers for. The stale value
+was already there for helpers within the depth limit; following helpers
+past it reached calls that were holes before (PR #302 review). The
+output of the 24 mainnet contracts does not change.
+
+Storage calls with no key at all, over the 24 mainnet contracts: 102 →
+56. Each Blend pool 25 → 2: its 23 keyless reads and tests are gone, and
+the two left are `extend_ttl` calls that were not in the output before.
+Calls that were missing and are now written: 33 `extend_ttl` in each
+Blend pool; in aqua-rewards 54 `extend_ttl` and 13 writes of the working
+supply where it is not stored yet. Holes: each Blend pool 1493 → 1529,
+aqua-rewards 2371 → 2447, nearly all of them the unknown parts of keys
+in the calls now written. All 24 still compile.
+
 ### Fixed — a storage key whose payload is a struct was a hole (issue #68)
 
 Blend's pool keys an auction by a struct, and its backstop keys a user's

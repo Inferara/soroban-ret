@@ -935,6 +935,11 @@ struct LiftContext<'a> {
     /// of degrading to a self-referential `UnknownVal`. The index is allocated by
     /// extending `locals`, so it never collides with a real WASM local.
     promoted_slots: HashMap<(u32, i32), u32>,
+    /// Set while the body of a proven `RawVec` populate loop is lifted
+    /// ([`RelayProtocol`]): the buffer's frame and the offsets of its
+    /// capacity and pointer. The grow helper the loop calls writes that
+    /// pair, and the proof already answers for it.
+    populate_pair: Option<(u32, i32, i32)>,
     /// Frame writes through a *dynamic* (loop-indexed) offset `base + coeff*i`,
     /// which a single static `(frame_id, offset)` key cannot represent. Keyed by
     /// `(frame_id, term, static_base)` so a later load with the *same* symbolic
@@ -1182,6 +1187,7 @@ impl<'a> LiftContext<'a> {
             lost_bindings: Vec::new(),
             loop_carried_locals: Vec::new(),
             promoted_slots: HashMap::new(),
+            populate_pair: None,
             dynamic_slots: Rc::new(RefCell::new(HashMap::new())),
             guard_block_depth: 0,
             child_depth: 0,
@@ -1256,6 +1262,7 @@ impl<'a> LiftContext<'a> {
             lost_bindings: Vec::new(),
             loop_carried_locals: self.loop_carried_locals.clone(),
             promoted_slots: self.promoted_slots.clone(),
+            populate_pair: self.populate_pair,
             dynamic_slots: Rc::clone(&self.dynamic_slots),
             guard_block_depth: self.guard_block_depth,
             child_depth: self.child_depth + 1,
@@ -2240,6 +2247,7 @@ impl<'a> LiftContext<'a> {
                 depth: self.inline_depth,
                 at: self.cur_instr,
                 untaken: false,
+                of_a_call: false,
             });
             // After this store the slot holds a value this path produced
             // itself, so any join taint is lifted.
@@ -6711,7 +6719,9 @@ impl<'a> LiftContext<'a> {
     /// can't be bounded (a loop-indexed address, or a callee whose writes
     /// through the argument the scan can't follow).
     fn opaque_call_frame_args(&self, target: u32, args: &[StackVal]) -> Vec<OpaqueFrameArg> {
-        if self.inline_depth < MAX_INLINE_CALL_DEPTH || only_copies(self.wasm_module, target) {
+        if self.inline_depth < MAX_INLINE_CALL_DEPTH
+            || followed_past_the_depth_limit(self.wasm_module, target, self.inline_depth)
+        {
             return Vec::new();
         }
         args.iter()
@@ -6741,6 +6751,7 @@ impl<'a> LiftContext<'a> {
     /// variable a slot was promoted to, which is assigned a hole.
     #[inline(never)]
     fn clobber_frame(&mut self, id: u32, range: Option<(i32, i32)>) {
+        FRAME_CLOBBERS.with(|r| r.borrow_mut().push((id, range)));
         // A slot is up to 8 bytes: one starting below `lo` overlaps the
         // range from `lo - 7` on.
         let hit = |sid: u32, off: i32| {
@@ -6815,6 +6826,7 @@ impl<'a> LiftContext<'a> {
                 // The call's: it is the write.
                 at: self.cur_instr,
                 untaken: false,
+                of_a_call: false,
             });
             GUARD_HOLED_SLOTS.with(|r| r.borrow_mut().insert(key));
             self.slot_taints.borrow_mut().remove(&key);
@@ -6822,6 +6834,171 @@ impl<'a> LiftContext<'a> {
         let mut journal = self.slot_defs.borrow_mut();
         for key in keys {
             journal.entry(key).or_default().push(StackVal::Unknown);
+        }
+    }
+
+    /// Where the frame writes of a call about to be followed start: the
+    /// length of the shared write log and of the record of unfollowed
+    /// calls' ranges ([`Self::frame_writes_of_a_followed_call`]).
+    fn frame_writes_mark(&self) -> (usize, usize, u32) {
+        (
+            self.slot_write_log.borrow().len(),
+            FRAME_CLOBBERS.with(|r| r.borrow().len()),
+            *self.next_frame_id.borrow(),
+        )
+    }
+
+    /// What a followed call did to frames this context keeps its own view
+    /// of, since `mark` ([`Self::frame_writes_mark`]). The helper's walk
+    /// has its own context: it shares the slot map and the write log, but
+    /// not the variables this one's loops carry slots in, nor its
+    /// loop-indexed entries. Left as they were, a load after the call
+    /// reads the variable's value from before it (PR #302 review: a sum a
+    /// loop carried, stored after a helper overwrote its slot).
+    ///
+    /// Only what this context keeps for itself is touched. For every range
+    /// a call inside the helper left unknown: its loop-indexed entries of
+    /// that frame go, its carried variables in the range are assigned a
+    /// hole, and its own store journal takes the unknown. Every other
+    /// carried slot the helper stored to is assigned a hole as well: the
+    /// helper's value is in its own terms, not this function's. One pair
+    /// is left alone there, the capacity and pointer of a proven `RawVec`
+    /// populate loop ([`Self::populate_pair`]).
+    ///
+    /// The shared slot map and write log stay as the helper left them. It
+    /// applied the unknown where the call was, and what it stored to the
+    /// range after that is the value (PR #302 review: `call $write; store
+    /// 5` read as a hole when the range was cleared again here).
+    fn frame_writes_of_a_followed_call(&mut self, mark: (usize, usize, u32), callee: u32) {
+        let clobbers: Vec<OpaqueFrameArg> =
+            FRAME_CLOBBERS.with(|r| r.borrow().get(mark.1..).unwrap_or_default().to_vec());
+        let mut written: Vec<(u32, i32)> = self
+            .slot_write_log
+            .borrow()
+            .get(mark.0..)
+            .unwrap_or_default()
+            .iter()
+            .filter(|w| !w.untaken && self.promoted_slots.contains_key(&w.key))
+            .map(|w| w.key)
+            // A proven populate loop's capacity and pointer are its grow
+            // helper's to write: the proof covers them, and the variable
+            // is read by the grow check alone.
+            .filter(|key| {
+                let pair = self
+                    .populate_pair
+                    .is_some_and(|(id, cap, ptr)| key.0 == id && (key.1 == cap || key.1 == ptr));
+                if pair {
+                    cov_mark::hit!(populate_pair_written_by_its_grow_helper_is_kept);
+                }
+                !pair
+            })
+            .collect();
+        written.sort_unstable();
+        written.dedup();
+        let mut vars: Vec<u32> = written
+            .iter()
+            .filter_map(|key| self.promoted_slots.get(key).copied())
+            .collect();
+        if !vars.is_empty() {
+            cov_mark::hit!(carried_slot_written_by_a_followed_call_is_unknown);
+        }
+        if !clobbers.is_empty() {
+            cov_mark::hit!(followed_call_frame_clobber_applied_in_the_caller);
+        }
+        for (id, range) in clobbers {
+            // As in `clobber_frame`: a slot is up to 8 bytes.
+            let hit = |sid: u32, off: i32| {
+                sid == id && range.is_none_or(|(lo, hi)| off > lo.saturating_sub(8) && off < hi)
+            };
+            self.dynamic_slots
+                .borrow_mut()
+                .retain(|&(sid, _, _), _| sid != id);
+            vars.extend(
+                self.promoted_slots
+                    .iter()
+                    .filter(|&(&(sid, off), _)| hit(sid, off))
+                    .map(|(_, &var)| var),
+            );
+            for (_, defs) in self
+                .slot_defs
+                .borrow_mut()
+                .iter_mut()
+                .filter(|(key, _)| hit(key.0, key.1))
+            {
+                defs.push(StackVal::Unknown);
+            }
+        }
+        vars.sort_unstable();
+        vars.dedup();
+        for var in vars {
+            self.stmts.push(SorobanStmt::Assign {
+                target: format!("var_{var}"),
+                value: SorobanExpr::UnknownVal,
+            });
+        }
+        self.log_the_writes_of_a_followed_call(mark, callee);
+    }
+
+    /// The write log's entries carry the depth of the context that stored,
+    /// and an `if` join or a loop reads only those of its own depth: a
+    /// helper's stores to its own frame are not its caller's arm writes.
+    /// Its stores to a frame the caller already had are (issue #303: the
+    /// join after `if c { helper(&slot) } else { slot = 5 }` saw no write
+    /// in the first arm and read 5 on both paths). Each such slot the call
+    /// wrote is logged once more at this depth, from what it held before
+    /// the call to what it holds now: the helper's value, or the unknown a
+    /// call inside it left (PR #302 review).
+    ///
+    /// A store of this context's own lifts the slot's join taint: the path
+    /// made the value itself. A call's write does the same where `callee`
+    /// makes it on every call ([`stores_on_every_path_what_it_made`]); a helper that
+    /// stores under a test of its own leaves the taint, and the read a
+    /// hole (PR #304 review).
+    fn log_the_writes_of_a_followed_call(&mut self, mark: (usize, usize, u32), callee: u32) {
+        let mut per_key: Vec<((u32, i32), Option<StackVal>, u32)> = Vec::new();
+        for w in self
+            .slot_write_log
+            .borrow()
+            .get(mark.0..)
+            .unwrap_or_default()
+        {
+            // A frame made during the call is the helper's own. A slot
+            // this context promoted is logged like any other: its variable
+            // is this arm's, and the context that joins the arms reads the
+            // slot (PR #302 review).
+            if w.untaken || w.key.0 >= mark.2 {
+                continue;
+            }
+            match per_key.iter_mut().find(|(k, _, _)| *k == w.key) {
+                Some((_, _, width)) => *width = w.width,
+                None => per_key.push((w.key, w.prev.clone(), w.width)),
+            }
+        }
+        if per_key.is_empty() {
+            return;
+        }
+        cov_mark::hit!(followed_call_write_logged_at_the_callers_depth);
+        let every_call = stores_on_every_path_what_it_made(self.wasm_module, callee, 0);
+        for (key, prev, width) in per_key {
+            let new = self
+                .frame_slots
+                .borrow()
+                .get(&key)
+                .cloned()
+                .unwrap_or(StackVal::Unknown);
+            self.slot_write_log.borrow_mut().push(SlotWrite {
+                key,
+                prev,
+                new,
+                width,
+                depth: self.inline_depth,
+                at: self.cur_instr,
+                untaken: false,
+                of_a_call: true,
+            });
+            if every_call && self.slot_taints.borrow_mut().remove(&key).is_some() {
+                cov_mark::hit!(followed_call_write_on_every_path_lifts_the_taint);
+            }
         }
     }
 
@@ -9386,6 +9563,9 @@ impl<'a> LiftContext<'a> {
                     // A call past the inline depth limit runs unseen: what it
                     // writes through a pointer into this frame is not known.
                     let opaque_frame_args = self.opaque_call_frame_args(*target_idx, &args);
+                    // Set where the call is followed: what it wrote to
+                    // frames is applied once its statements are in place.
+                    let mut followed_from: Option<((usize, usize, u32), u32)> = None;
                     let did_inline = did_key_construct
                         || if let Some(handled) =
                             self.try_lower_result_encode(*target_idx, &args, num_results)
@@ -10494,8 +10674,17 @@ impl<'a> LiftContext<'a> {
                             // match and renders `todo!("unknown value")`).
                             handled
                         } else if self.inline_depth < MAX_INLINE_CALL_DEPTH
-                            || only_copies(self.wasm_module, *target_idx)
+                            || followed_past_the_depth_limit(
+                                self.wasm_module,
+                                *target_idx,
+                                self.inline_depth,
+                            )
                         {
+                            if self.inline_depth >= MAX_INLINE_CALL_DEPTH
+                                && !only_copies(self.wasm_module, *target_idx)
+                            {
+                                cov_mark::hit!(forwarding_helper_followed_past_the_depth_limit);
+                            }
                             // Observe a fallible storage-get helper before inlining
                             // loses its error code + value to a husk; the recorded
                             // info rebuilds `.ok_or(..)` in `lift_function_body`.
@@ -10533,6 +10722,7 @@ impl<'a> LiftContext<'a> {
                                 .unwrap_or_default();
                             let outer =
                                 INDEX_DOMAINS.with(|d| d.replace(self.index_domains.clone()));
+                            followed_from = Some((self.frame_writes_mark(), *target_idx));
                             let mut inline_result = lift_inline_call_in(
                                 self.wasm_module,
                                 self.registry,
@@ -10899,6 +11089,9 @@ impl<'a> LiftContext<'a> {
                             false
                         };
 
+                    if let Some((mark, callee)) = followed_from {
+                        self.frame_writes_of_a_followed_call(mark, callee);
+                    }
                     if !did_inline {
                         for _ in 0..num_results {
                             self.stack.push(StackVal::Unknown);
@@ -13013,6 +13206,7 @@ impl<'a> LiftContext<'a> {
                 depth: self.inline_depth,
                 at: 0,
                 untaken: false,
+                of_a_call: false,
             });
         }
     }
@@ -14629,6 +14823,10 @@ impl<'a> LiftContext<'a> {
                     } else {
                         None
                     };
+                    let outer_populate_pair = self.populate_pair;
+                    if let Some(p) = &populate_proto {
+                        self.populate_pair = Some((p.frame_id, p.cap_off, p.ptr_off));
+                    }
 
                     // Step 1 — local accumulators, only in side-effect-free
                     // counted loops. The genuine-accumulator gate (not a pure
@@ -15071,6 +15269,7 @@ impl<'a> LiftContext<'a> {
                         self.push_loop(body, loop_stmts);
                     }
                     // The trap after the loop is in its body now.
+                    self.populate_pair = outer_populate_pair;
                     if tail_moved {
                         break;
                     }
@@ -15260,24 +15459,52 @@ impl<'a> LiftContext<'a> {
                     // read observing them is sound — and are dropped here.
                     let then_writes: Vec<((u32, i32), StackVal)> = {
                         let log = self.slot_write_log.borrow();
-                        let mut per_key: Vec<((u32, i32), Option<StackVal>, StackVal)> = Vec::new();
+                        // Key, what it held before the `if`, what the arm
+                        // left, and whether a followed call first wrote it.
+                        type ArmWrite = ((u32, i32), Option<StackVal>, StackVal, bool);
+                        let mut per_key: Vec<ArmWrite> = Vec::new();
                         for w in &log[pre_wpos..] {
                             // Same-depth entries only: an inlined helper's
                             // internal stores are not this join's arm writes.
                             if w.depth != self.inline_depth {
                                 continue;
                             }
-                            match per_key.iter_mut().find(|(pk, _, _)| *pk == w.key) {
-                                Some((_, _, last)) => *last = w.new.clone(),
-                                None => per_key.push((w.key, w.prev.clone(), w.new.clone())),
+                            match per_key.iter_mut().find(|(pk, _, _, _)| *pk == w.key) {
+                                Some((_, _, last, fresh)) => {
+                                    *last = w.new.clone();
+                                    // A store of the arm's own is the arm's
+                                    // (PR #304 review).
+                                    *fresh &= w.of_a_call;
+                                }
+                                None => per_key.push((
+                                    w.key,
+                                    w.prev.clone(),
+                                    w.new.clone(),
+                                    w.of_a_call && w.prev.is_none(),
+                                )),
                             }
                         }
                         per_key
                             .into_iter()
-                            .filter(|(_, first_prev, last_new)| {
+                            .filter(|(_, first_prev, last_new, fresh)| {
+                                // A slot that held nothing before the `if`
+                                // and that a followed call in this arm was
+                                // the first to write: the other path has no
+                                // value of its own to read there, so a read
+                                // after the `if` is this arm's (a struct a
+                                // getter fills where the entry exists, read
+                                // past the trap on the other path). Its
+                                // writes were not seen here before issue
+                                // #303, and this keeps those reads.
+                                if *fresh {
+                                    cov_mark::hit!(
+                                        slot_a_followed_call_first_wrote_is_not_one_path
+                                    );
+                                    return false;
+                                }
                                 first_prev.as_ref() != Some(last_new)
                             })
-                            .map(|(k, _, last_new)| (k, last_new))
+                            .map(|(k, _, last_new, _)| (k, last_new))
                             .collect()
                     };
 
@@ -15465,6 +15692,7 @@ impl<'a> LiftContext<'a> {
                                     depth: self.inline_depth,
                                     at: 0,
                                     untaken: false,
+                                    of_a_call: false,
                                 });
                                 slots.insert(*k, v);
                             }
@@ -21823,6 +22051,7 @@ fn lift_function_body_once(
         niche_proof_arms(&structured, &mut t);
     });
     GUARD_HOLED_SLOTS.with(|r| r.borrow_mut().clear());
+    FRAME_CLOBBERS.with(|r| r.borrow_mut().clear());
     SLOT_EXIT_ARMS.with(|r| {
         let mut r = r.borrow_mut();
         *r = SlotExitArms::default();
@@ -22626,7 +22855,9 @@ fn lift_inline_call_in(
     // Defence in depth: the only current call-site already gates on the
     // depth, but a future caller could forget. Bail out cleanly rather than
     // recursing past the bound.
-    if inline_depth >= MAX_INLINE_CALL_DEPTH && !only_copies(wasm_module, target_idx) {
+    if inline_depth >= MAX_INLINE_CALL_DEPTH
+        && !followed_past_the_depth_limit(wasm_module, target_idx, inline_depth)
+    {
         return InlineResult {
             content: None,
             memory_stores: Vec::new(),
@@ -23943,6 +24174,104 @@ fn only_copies(module: &WasmModule, func: u32) -> bool {
                 )
             })
         })
+}
+
+/// How many calls past [`MAX_INLINE_CALL_DEPTH`] a helper that only hands
+/// its arguments on is followed.
+const FORWARDING_CALLS_PAST_THE_LIMIT: u32 = 2;
+
+/// Whether function `func` only hands its arguments on: it is defined in
+/// the module, returns nothing, has no control flow, no local of its own
+/// it writes, and touches neither memory nor a global. All it does is in
+/// the calls it makes, with its arguments, constants and a `u32` packed as
+/// a `Val`.
+///
+/// One that returns a value is not taken. Its caller, five calls deep, may
+/// hold that value in a variable of its own that the output never
+/// declares; unfollowed, the value is unknown, which is what the output
+/// can say (`test_deep_store`: a store's value came out as the result of
+/// the call before it).
+fn only_forwards(module: &WasmModule, func: u32) -> bool {
+    use crate::wasm::ir::WasmInstr as W;
+    module.imports.get_by_index(func).is_none()
+        && module
+            .get_func_type(func)
+            .is_some_and(|t| t.results.is_empty())
+        && module.get_function(func).is_some_and(|f| {
+            f.body.len() <= 64
+                && f.body.iter().enumerate().all(|(at, i)| match i {
+                    W::LocalGet(_)
+                    | W::I32Const(_)
+                    | W::I64Const(_)
+                    | W::I64ExtendI32U
+                    | W::I64Shl
+                    | W::I64Or
+                    | W::Call(_)
+                    | W::Drop => true,
+                    W::End => at + 1 == f.body.len(),
+                    _ => false,
+                })
+        })
+}
+
+/// Whether every store `func` makes is one it makes on every call that
+/// returns, of a value that is no one path's:
+///
+/// - no block, loop, `if` or branch in it, so it runs the same
+///   instructions each time;
+/// - no load from memory. A helper's context has its own taint map, so
+///   a value it loads from its caller's slot reads as certain there even
+///   where the caller holds it for one path only; stored back, it would
+///   lift the caller's taint (PR #304 review: `*p = *p`, and
+///   `*p = select(seq, *p, n)`, a test without a branch);
+/// - no `select`, which can also pick the address stored to;
+/// - no operator the lift does not model, a bulk memory copy among them;
+/// - the same for each function of the module it calls, to four calls
+///   deep.
+fn stores_on_every_path_what_it_made(module: &WasmModule, func: u32, depth: u32) -> bool {
+    use crate::wasm::ir::WasmInstr as W;
+    depth < 4
+        && func >= module.num_imported_functions
+        && module.get_function(func).is_some_and(|f| {
+            f.body.iter().enumerate().all(|(at, i)| match i {
+                W::Block { .. }
+                | W::Loop { .. }
+                | W::If { .. }
+                | W::Else
+                | W::Br(_)
+                | W::BrIf(_)
+                | W::BrTable { .. }
+                | W::Return
+                | W::I32Load(_)
+                | W::I64Load(_)
+                | W::I32Load8S(_)
+                | W::I32Load8U(_)
+                | W::I32Load16S(_)
+                | W::I32Load16U(_)
+                | W::I64Load8S(_)
+                | W::I64Load8U(_)
+                | W::I64Load16S(_)
+                | W::I64Load16U(_)
+                | W::I64Load32S(_)
+                | W::I64Load32U(_)
+                | W::Select
+                | W::Unknown(_) => false,
+                W::End => at + 1 == f.body.len(),
+                W::Call(c) => {
+                    *c < module.num_imported_functions
+                        || stores_on_every_path_what_it_made(module, *c, depth + 1)
+                }
+                _ => true,
+            })
+        })
+}
+
+/// Whether a call to `func` made at `inline_depth`, at or past
+/// [`MAX_INLINE_CALL_DEPTH`], is followed all the same.
+fn followed_past_the_depth_limit(module: &WasmModule, func: u32, inline_depth: u32) -> bool {
+    only_copies(module, func)
+        || (inline_depth < MAX_INLINE_CALL_DEPTH + FORWARDING_CALLS_PAST_THE_LIMIT
+            && only_forwards(module, func))
 }
 
 /// A frame address handed to a call the lift doesn't follow: the frame and
@@ -40964,6 +41293,11 @@ thread_local! {
     /// block's exits joined (`slot_exit_arms_at`), a call the lift does not
     /// follow (`clobber_frame`).
     static GUARD_HOLED_SLOTS: RefCell<HashSet<(u32, i32)>> = RefCell::new(HashSet::new());
+    /// Every frame range a call the lift does not follow left unknown in
+    /// the function being lifted, in order (`clobber_frame`). A caller
+    /// that followed the helper the call sits in reads what was added
+    /// while it did (`frame_writes_of_a_followed_call`).
+    static FRAME_CLOBBERS: RefCell<Vec<OpaqueFrameArg>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Whether `key` is a slot left unknown as one of several values
@@ -48884,6 +49218,10 @@ struct SlotWrite {
     /// Made by the walk of a switch arm its constant selector does not take
     /// (see [`LiftContext::try_recognize_match`]): a store that never runs.
     untaken: bool,
+    /// Logged for a followed call, at its caller's depth: what the call
+    /// left in a slot of a frame the caller already had
+    /// ([`LiftContext::log_the_writes_of_a_followed_call`]).
+    of_a_call: bool,
 }
 
 /// Type alias for the ordered static-slot write log.
@@ -67433,6 +67771,7 @@ mod tests {
                 depth: 0,
                 at,
                 untaken: false,
+                of_a_call: false,
             };
             ctx.slot_write_log.borrow_mut().push(write(first_write_at));
             ctx.slot_read_log.borrow_mut().push((key, 1, 0x200));
@@ -67461,6 +67800,7 @@ mod tests {
             depth: 0,
             at: UNCLASSIFIED_AT,
             untaken: false,
+            of_a_call: false,
         });
         assert_eq!(ctx.loop_carried_stale_slots(&classes, 0, 0), vec![key]);
     }
@@ -67826,5 +68166,619 @@ mod tests {
             body: vec![SB::Instruction(WI::Nop)],
         }]);
         assert_eq!(format!("{:?}", ctx.stmts), format!("{:?}", vec![hole]));
+    }
+
+    /// Issue #68: a helper that only hands its arguments on is followed up
+    /// to two calls past the depth limit (the Blend pools extend a key's
+    /// lifetime through two of them before reading it, and the key's record
+    /// went unknown with the unfollowed call). One that writes a local,
+    /// touches memory or a global, branches, computes or returns a value
+    /// is not.
+    #[test]
+    fn only_a_helper_that_hands_its_arguments_on_is_followed_past_the_depth_limit() {
+        let wasm = wat::parse_str(
+            r#"(module
+                (import "x" "y" (func (param i64 i64) (result i64)))
+                (memory 1)
+                (global $sp (mut i32) (i32.const 1048576))
+                (func (param i32 i32)
+                    local.get 0 i64.const 1 local.get 1 call 2)
+                (func (param i32 i64 i32)
+                    local.get 0 i64.load
+                    local.get 2 i64.extend_i32_u i64.const 32 i64.shl i64.const 4 i64.or
+                    call 0 drop)
+                (func (param i32 i32)
+                    local.get 0 i32.const 8 i32.add local.get 1 call 1)
+                (func (param i32 i32)
+                    local.get 1 if local.get 0 local.get 1 call 1 end)
+                (func (param i32 i32)
+                    local.get 1 local.set 0 local.get 0 local.get 1 call 1)
+                (func (param i32 i32)
+                    global.get $sp local.get 1 call 1)
+                (func (param i32 i32)
+                    local.get 0 local.get 1 i32.store)
+                (func (param i32 i64 i64) (result i64)
+                    local.get 1 local.get 2 call 0))"#,
+        )
+        .expect("wat parses");
+        let m = WasmModule::parse(&wasm).expect("module parses");
+        assert!(only_forwards(&m, 1));
+        // The import; a load; an add; an `if`; a local written; a global
+        // read; a store; one that returns what it is handed back.
+        for f in [0, 2, 3, 4, 5, 6, 7, 8] {
+            assert!(!only_forwards(&m, f), "function {f}");
+        }
+        // Followed at the limit and one call past it, and no further.
+        for (depth, followed) in [
+            (MAX_INLINE_CALL_DEPTH, true),
+            (MAX_INLINE_CALL_DEPTH + 1, true),
+            (MAX_INLINE_CALL_DEPTH + 2, false),
+        ] {
+            assert_eq!(
+                followed_past_the_depth_limit(&m, 1, depth),
+                followed,
+                "{depth}"
+            );
+        }
+        // One that only copies is followed at any depth, as before; one
+        // that does neither at none.
+        assert!(!followed_past_the_depth_limit(&m, 2, MAX_INLINE_CALL_DEPTH));
+    }
+
+    /// PR #302 review: a sum a loop carries in a frame slot is kept in a
+    /// variable of the function's own. A helper followed from there has a
+    /// context of its own, which knows nothing of that variable: when it
+    /// overwrote the slot, or a call inside it the lift does not follow
+    /// did, the load after the call read the sum from before it. The
+    /// variable is assigned a hole after the call, at either depth; a
+    /// helper that only reads the slot leaves it.
+    #[test]
+    fn a_carried_slot_a_followed_helper_overwrites_is_unknown_after_the_call() {
+        let module = |helper: &str| {
+            let wat = format!(
+                r#"(module
+                (import "x" "3" (func $seq (result i64)))
+                (import "l" "_" (func $put (param i64 i64 i64) (result i64)))
+                (memory 1)
+                (global $sp (mut i32) (i32.const 1048576))
+                (func $write (param i32)
+                    local.get 0 call $seq i64.store)
+                (func $fwd (param i32)
+                    local.get 0 call $write)
+                (func $read (param i32)
+                    i64.const 14 local.get 0 i64.load i64.const 1 call $put drop)
+                (func $sum (param $n i32) (local $f i32) (local $i i32)
+                    global.get $sp i32.const 16 i32.sub local.tee $f global.set $sp
+                    local.get $f i64.const 0 i64.store offset=8
+                    loop
+                        local.get $f
+                        local.get $f i64.load offset=8
+                        local.get $i i64.extend_i32_u
+                        i64.add
+                        i64.store offset=8
+                        local.get $i i32.const 1 i32.add local.set $i
+                        local.get $i local.get $n i32.lt_u
+                        br_if 0
+                    end
+                    local.get $f i32.const 8 i32.add call {helper}
+                    i64.const 14
+                    local.get $f i64.load offset=8
+                    i64.const 1
+                    call $put drop
+                    local.get $f i32.const 16 i32.add global.set $sp))"#
+            );
+            WasmModule::parse(&wat::parse_str(wat).expect("wat parses")).expect("module parses")
+        };
+        let reg = empty_registry();
+        let rt = None;
+        // The statements after the loop, as text.
+        let after_the_loop = |m: &WasmModule, inline_depth: u32| {
+            let seq = super::super::structurize::structurize(&m.get_function(5).unwrap().body);
+            let locals = vec![StackVal::WasmParam(0), StackVal::I32(0), StackVal::I32(0)];
+            let mut ctx = LiftContext::new(m, &reg, &[], &rt, locals, 1);
+            ctx.inline_depth = inline_depth;
+            ctx.lift_structured(&seq);
+            let at = ctx
+                .stmts
+                .iter()
+                .position(|s| matches!(s, SorobanStmt::Loop { .. }))
+                .expect("the loop is lifted");
+            // The sum is carried in `var_3`.
+            assert!(matches!(
+                &ctx.stmts[at - 1],
+                SorobanStmt::Let { name, mutable: true, .. } if name == "var_3"
+            ));
+            format!("{:?}", &ctx.stmts[at + 1..])
+        };
+        let hole = r#"Assign { target: "var_3", value: UnknownVal }"#;
+        let stored =
+            "StorageSet { storage_type: Persistent, key: I64Literal(14), value: Local(3) }";
+        let m = module("$fwd");
+        {
+            // Past the limit: `$fwd` is followed, `$write` in it is not.
+            cov_mark::check!(followed_call_frame_clobber_applied_in_the_caller);
+            let after = after_the_loop(&m, MAX_INLINE_CALL_DEPTH);
+            assert_eq!(after, format!("[{hole}, Expr({stored})]"));
+        }
+        {
+            // Within it: both are followed, and `$write` stores to the slot.
+            cov_mark::check!(carried_slot_written_by_a_followed_call_is_unknown);
+            let after = after_the_loop(&m, 2);
+            assert_eq!(
+                after,
+                format!("[Expr(LedgerSequence), {hole}, Expr({stored})]")
+            );
+        }
+        // A helper that reads the slot and writes nothing: the sum stays.
+        let m = module("$read");
+        cov_mark::check_count!(followed_call_frame_clobber_applied_in_the_caller, 0);
+        cov_mark::check_count!(carried_slot_written_by_a_followed_call_is_unknown, 0);
+        let after = after_the_loop(&m, 2);
+        assert_eq!(after, format!("[Expr({stored}), Expr({stored})]"));
+    }
+
+    /// A range a call inside a followed helper left unknown is left
+    /// unknown in the caller's own view as well: its loop-indexed entries
+    /// of that frame go, as they do when the caller makes the call itself
+    /// (PR #302 review). Another frame's stay.
+    #[test]
+    fn a_followed_helpers_unfollowed_call_drops_the_callers_indexed_entries() {
+        let m = frame_descriptor_module();
+        let reg = empty_registry();
+        let rt = None;
+        let mut ctx = LiftContext::new(&m, &reg, &[], &rt, vec![], 0);
+        let term = SymTerm {
+            index_local: 1,
+            coeff: 8,
+        };
+        for frame in [0, 1] {
+            ctx.dynamic_slots
+                .borrow_mut()
+                .insert((frame, term, 0), StackVal::I64(7));
+        }
+        FRAME_CLOBBERS.with(|r| r.borrow_mut().clear());
+        let mark = ctx.frame_writes_mark();
+        // What the helper's own context does at the unfollowed call.
+        let mut helper = LiftContext::new(&m, &reg, &[], &rt, vec![], 0);
+        helper.frame_slots = Rc::clone(&ctx.frame_slots);
+        helper.slot_write_log = Rc::clone(&ctx.slot_write_log);
+        helper.clobber_frame(0, None);
+        assert_eq!(ctx.dynamic_slots.borrow().len(), 2);
+        cov_mark::check!(followed_call_frame_clobber_applied_in_the_caller);
+        ctx.frame_writes_of_a_followed_call(mark, 0);
+        let left: Vec<u32> = ctx.dynamic_slots.borrow().keys().map(|k| k.0).collect();
+        assert_eq!(left, [1]);
+        // Nothing made before the mark is applied again.
+        ctx.dynamic_slots
+            .borrow_mut()
+            .insert((0, term, 0), StackVal::I64(7));
+        let mark = ctx.frame_writes_mark();
+        cov_mark::check_count!(followed_call_frame_clobber_applied_in_the_caller, 0);
+        ctx.frame_writes_of_a_followed_call(mark, 0);
+        assert_eq!(ctx.dynamic_slots.borrow().len(), 2);
+        FRAME_CLOBBERS.with(|r| r.borrow_mut().clear());
+    }
+
+    /// The capacity of a proven `RawVec` populate loop is carried in a
+    /// variable, and the grow helper the loop follows writes it. The proof
+    /// answers for that pair, so the variable gets no hole after the call:
+    /// `num_list` stays fully read (PR #302 review, the rule for carried
+    /// slots a followed helper writes).
+    #[test]
+    fn a_populate_loops_capacity_written_by_its_grow_helper_gets_no_hole() {
+        let wasm = include_bytes!("../../../../tests/fixtures/test_alloc.wasm");
+        cov_mark::check!(populate_pair_written_by_its_grow_helper_is_kept);
+        cov_mark::check_count!(carried_slot_written_by_a_followed_call_is_unknown, 0);
+        let source = crate::decompile(wasm).expect("decompiles");
+        assert!(!source.contains("todo!("), "{source}");
+    }
+
+    /// PR #302 review: what a followed helper stores after a call in it the
+    /// lift does not follow is the slot's value. The caller's step after
+    /// the helper touches its own view alone; clearing the shared slot map
+    /// again there read the stored 5 as a hole.
+    #[test]
+    fn a_value_a_followed_helper_stores_after_its_unfollowed_call_is_kept() {
+        let wasm = wat::parse_str(
+            r#"(module
+                (import "x" "3" (func $seq (result i64)))
+                (import "l" "_" (func $put (param i64 i64 i64) (result i64)))
+                (memory 1)
+                (global $sp (mut i32) (i32.const 1048576))
+                (func $write (param i32)
+                    local.get 0 call $seq i64.store)
+                (func $h (param i32)
+                    local.get 0 call $write
+                    local.get 0 i64.const 21474836484 i64.store)
+                (func $caller (local $f i32)
+                    global.get $sp i32.const 16 i32.sub local.tee $f global.set $sp
+                    local.get $f i32.const 8 i32.add call $h
+                    i64.const 14
+                    local.get $f i64.load offset=8
+                    i64.const 1
+                    call $put drop
+                    local.get $f i32.const 16 i32.add global.set $sp))"#,
+        )
+        .expect("wat parses");
+        let m = WasmModule::parse(&wasm).expect("module parses");
+        let seq = super::super::structurize::structurize(&m.get_function(4).unwrap().body);
+        let reg = empty_registry();
+        let rt = None;
+        let mut ctx = LiftContext::new(&m, &reg, &[], &rt, vec![StackVal::I32(0)], 0);
+        // `$h` is followed, `$write` in it is one call too deep.
+        ctx.inline_depth = MAX_INLINE_CALL_DEPTH - 1;
+        cov_mark::check!(followed_call_frame_clobber_applied_in_the_caller);
+        ctx.lift_structured(&seq);
+        assert_eq!(
+            format!("{:?}", ctx.stmts),
+            "[Expr(StorageSet { storage_type: Persistent, key: I64Literal(14), \
+             value: U32Literal(5) })]"
+        );
+    }
+
+    /// PR #302 review: an `if` whose one arm calls a followed helper with a
+    /// call in it the lift does not follow, and whose other arm stores to
+    /// the same slot. The join after it reads each arm's writes at the
+    /// caller's own depth, so the helper's unknown is logged there too:
+    /// the slot is a hole after the `if`, not the other arm's 5.
+    #[test]
+    fn an_arm_that_calls_a_followed_helper_wrote_the_slot_at_the_join() {
+        let wasm = wat::parse_str(
+            r#"(module
+                (import "x" "3" (func $seq (result i64)))
+                (import "l" "_" (func $put (param i64 i64 i64) (result i64)))
+                (memory 1)
+                (global $sp (mut i32) (i32.const 1048576))
+                (func $write (param i32)
+                    local.get 0 call $seq i64.store)
+                (func $fwd (param i32) local.get 0 call $write)
+                (func $caller (param $c i32) (local $f i32)
+                    global.get $sp i32.const 16 i32.sub local.tee $f global.set $sp
+                    local.get $f i64.const 30064771076 i64.store offset=8
+                    local.get $c
+                    if
+                        local.get $f i32.const 8 i32.add call $fwd
+                    else
+                        local.get $f i64.const 21474836484 i64.store offset=8
+                    end
+                    i64.const 14
+                    local.get $f i64.load offset=8
+                    i64.const 1
+                    call $put drop
+                    local.get $f i32.const 16 i32.add global.set $sp))"#,
+        )
+        .expect("wat parses");
+        let m = WasmModule::parse(&wasm).expect("module parses");
+        let seq = super::super::structurize::structurize(&m.get_function(4).unwrap().body);
+        let reg = empty_registry();
+        let rt = None;
+        let mut ctx = LiftContext::new(
+            &m,
+            &reg,
+            &[],
+            &rt,
+            vec![StackVal::Param("c".into()), StackVal::I32(0)],
+            1,
+        );
+        // `$fwd` is followed, `$write` in it is not.
+        ctx.inline_depth = MAX_INLINE_CALL_DEPTH;
+        cov_mark::check!(followed_call_write_logged_at_the_callers_depth);
+        ctx.lift_structured(&seq);
+        assert_eq!(
+            format!("{:?}", ctx.stmts.last().unwrap()),
+            "Expr(StorageSet { storage_type: Persistent, key: I64Literal(14), \
+             value: Select { cond: Ne(Param(\"c\"), I32Literal(0)), then_val: UnknownVal, \
+             else_val: U32Literal(5) } })"
+        );
+    }
+
+    /// PR #302 review: as the test above, with a loop in the calling arm
+    /// that carries the slot in a variable. The variable is the arm's; the
+    /// context that joins the arms reads the slot, so the unknown is
+    /// logged for a promoted slot too.
+    #[test]
+    fn an_arm_that_carries_the_slot_and_calls_a_followed_helper_wrote_it() {
+        let wasm = wat::parse_str(
+            r#"(module
+                (import "x" "3" (func $seq (result i64)))
+                (import "l" "_" (func $put (param i64 i64 i64) (result i64)))
+                (memory 1)
+                (global $sp (mut i32) (i32.const 1048576))
+                (func $write (param i32)
+                    local.get 0 call $seq i64.store)
+                (func $fwd (param i32) local.get 0 call $write)
+                (func $caller (param $c i32) (param $n i32) (local $f i32) (local $i i32)
+                    global.get $sp i32.const 16 i32.sub local.tee $f global.set $sp
+                    local.get $f i64.const 0 i64.store offset=8
+                    local.get $c
+                    if
+                        loop
+                            local.get $f
+                            local.get $f i64.load offset=8
+                            local.get $i i64.extend_i32_u
+                            i64.add
+                            i64.store offset=8
+                            local.get $i i32.const 1 i32.add local.set $i
+                            local.get $i local.get $n i32.lt_u
+                            br_if 0
+                        end
+                        local.get $f i32.const 8 i32.add call $fwd
+                    else
+                        local.get $f i64.const 21474836484 i64.store offset=8
+                    end
+                    i64.const 14
+                    local.get $f i64.load offset=8
+                    i64.const 1
+                    call $put drop
+                    local.get $f i32.const 16 i32.add global.set $sp))"#,
+        )
+        .expect("wat parses");
+        let m = WasmModule::parse(&wasm).expect("module parses");
+        let seq = super::super::structurize::structurize(&m.get_function(4).unwrap().body);
+        let reg = empty_registry();
+        let rt = None;
+        let mut ctx = LiftContext::new(
+            &m,
+            &reg,
+            &[],
+            &rt,
+            vec![
+                StackVal::Param("c".into()),
+                StackVal::Param("n".into()),
+                StackVal::I32(0),
+                StackVal::I32(0),
+            ],
+            2,
+        );
+        // `$fwd` is followed, `$write` in it is not.
+        ctx.inline_depth = MAX_INLINE_CALL_DEPTH;
+        ctx.lift_structured(&seq);
+        let stored = format!("{:?}", ctx.stmts.last().unwrap());
+        assert!(
+            stored.ends_with(
+                "value: Select { cond: Ne(Param(\"c\"), I32Literal(0)), then_val: UnknownVal, \
+                 else_val: U32Literal(5) } })"
+            ),
+            "{stored}"
+        );
+    }
+
+    /// What `$caller` stores with `$put`, lifted with `$write` followed:
+    /// `$write` stores the ledger sequence through the pointer it is given,
+    /// and `$maybe` does where its second argument is not 0. `$same` stores
+    /// back what the slot holds, and `$sel` is `$maybe` with a `select` for
+    /// its test.
+    /// `body` is the code between the frame's setup and the read of the
+    /// slot at offset 8.
+    fn stored_after(body: &str) -> String {
+        let wat = format!(
+            r#"(module
+                (import "x" "3" (func $seq (result i64)))
+                (import "l" "_" (func $put (param i64 i64 i64) (result i64)))
+                (memory 1)
+                (global $sp (mut i32) (i32.const 1048576))
+                (func $write (param i32)
+                    local.get 0 call $seq i64.store)
+                (func $caller (param $c i32) (param $n i32) (local $f i32) (local $i i32)
+                    global.get $sp i32.const 16 i32.sub local.tee $f global.set $sp
+                    {body}
+                    i64.const 14
+                    local.get $f i64.load offset=8
+                    i64.const 1
+                    call $put drop
+                    local.get $f i32.const 16 i32.add global.set $sp)
+                (func $maybe (param i32 i32)
+                    local.get 1
+                    if local.get 0 call $seq i64.store end)
+                (func $same (param i32)
+                    local.get 0 local.get 0 i64.load i64.store)
+                (func $sel (param i32 i32)
+                    local.get 0
+                    call $seq local.get 0 i64.load local.get 1 select
+                    i64.store))"#
+        );
+        let wasm = wat::parse_str(wat).expect("wat parses");
+        let m = WasmModule::parse(&wasm).expect("module parses");
+        let seq = super::super::structurize::structurize(&m.get_function(3).unwrap().body);
+        let reg = empty_registry();
+        let rt = None;
+        let mut ctx = LiftContext::new(
+            &m,
+            &reg,
+            &[],
+            &rt,
+            vec![
+                StackVal::Param("c".into()),
+                StackVal::Param("n".into()),
+                StackVal::I32(0),
+                StackVal::I32(0),
+            ],
+            2,
+        );
+        ctx.lift_structured(&seq);
+        match ctx.stmts.last() {
+            Some(SorobanStmt::Expr(SorobanExpr::StorageSet { value, .. })) => format!("{value:?}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    const CALL_WRITE: &str = "local.get $f i32.const 8 i32.add call $write";
+    const STORE_5: &str = "local.get $f i64.const 21474836484 i64.store offset=8";
+    const STORE_7: &str = "local.get $f i64.const 30064771076 i64.store offset=8";
+
+    /// Issue #303: a followed helper's store to its caller's slot is the
+    /// calling arm's write at the join. With a store in the other arm the
+    /// slot is one value or the other by the test; it read as the other
+    /// arm's 5 on both paths.
+    #[test]
+    fn a_slot_a_followed_helper_wrote_in_one_arm_is_joined_with_the_other_arms() {
+        cov_mark::check!(followed_call_write_logged_at_the_callers_depth);
+        assert_eq!(
+            stored_after(&format!("local.get $c if {CALL_WRITE} else {STORE_5} end")),
+            "Select { cond: Ne(Param(\"c\"), I32Literal(0)), then_val: LedgerSequence, \
+             else_val: U32Literal(5) }"
+        );
+        assert_eq!(
+            stored_after(&format!("local.get $c if {STORE_5} else {CALL_WRITE} end")),
+            "Select { cond: Ne(Param(\"c\"), I32Literal(0)), then_val: U32Literal(5), \
+             else_val: LedgerSequence }"
+        );
+    }
+
+    /// Issue #303: a value the slot held before the `if`, overwritten by a
+    /// followed helper in one arm, is not the helper's on the other path.
+    /// As for a store of the arm's own, the read after the `if` is a hole;
+    /// it read as the ledger sequence on both paths.
+    #[test]
+    fn a_value_a_followed_helper_overwrote_in_one_arm_is_unknown_after_the_if() {
+        cov_mark::check!(join_tainted_read_poisoned);
+        assert_eq!(
+            stored_after(&format!("{STORE_7} local.get $c if {CALL_WRITE} end")),
+            "UnknownVal"
+        );
+    }
+
+    /// Issue #303: a slot that held nothing before the `if`, first written
+    /// by a followed helper in one arm, is still read after it. The other
+    /// path has no value of its own there (a getter fills a struct where
+    /// the entry exists, and the read is past the other path's trap).
+    #[test]
+    fn a_slot_a_followed_helper_first_wrote_in_one_arm_is_read_after_the_if() {
+        cov_mark::check!(slot_a_followed_call_first_wrote_is_not_one_path);
+        assert_eq!(
+            stored_after(&format!("local.get $c if {CALL_WRITE} end")),
+            "LedgerSequence"
+        );
+    }
+
+    /// Issue #303, the loop side: a slot a followed helper writes in a loop
+    /// body holds one pass's value after it, as for a store of the body's
+    /// own, and a value from before the loop is not read as that.
+    #[test]
+    fn a_value_a_followed_helper_overwrote_in_a_loop_is_unknown_after_it() {
+        let counted = "local.get $i i32.const 1 i32.add local.set $i \
+                       local.get $i local.get $n i32.lt_u br_if 0";
+        assert_eq!(
+            stored_after(&format!("{STORE_7} loop {CALL_WRITE} {counted} end")),
+            "UnknownVal"
+        );
+        assert_eq!(
+            stored_after(&format!(
+                "{STORE_7} loop local.get $f call $seq i64.store offset=8 {counted} end"
+            )),
+            "UnknownVal"
+        );
+    }
+
+    /// PR #304 review: a slot a followed helper first wrote in an arm, and
+    /// the arm then stored to itself. The store is the arm's own, written
+    /// on its path alone, so the read after the `if` is a hole as it was
+    /// before; the helper's write before it does not make it both paths'.
+    #[test]
+    fn an_arms_own_store_after_a_followed_helpers_is_the_arms() {
+        assert_eq!(
+            stored_after(&format!("local.get $c if {CALL_WRITE} {STORE_7} end")),
+            "UnknownVal"
+        );
+        // Without the call, as before.
+        assert_eq!(
+            stored_after(&format!("local.get $c if {STORE_7} end")),
+            "UnknownVal"
+        );
+    }
+
+    /// PR #304 review: a store lifts the slot's join taint, and so does a
+    /// followed helper's write where the helper makes it on every call.
+    /// The value an earlier arm or loop left there on one path is then on
+    /// every path, and reads as itself.
+    #[test]
+    fn a_followed_helpers_write_on_every_path_lifts_an_earlier_taint() {
+        cov_mark::check!(followed_call_write_on_every_path_lifts_the_taint);
+        assert_eq!(
+            stored_after(&format!(
+                "{STORE_7} local.get $c if {CALL_WRITE} else {CALL_WRITE} end"
+            )),
+            "LedgerSequence"
+        );
+        assert_eq!(
+            stored_after(&format!(
+                "{STORE_7} local.get $c if {CALL_WRITE} end {CALL_WRITE}"
+            )),
+            "LedgerSequence"
+        );
+        let counted = "local.get $i i32.const 1 i32.add local.set $i \
+                       local.get $i local.get $n i32.lt_u br_if 0";
+        assert_eq!(
+            stored_after(&format!(
+                "{STORE_7} loop {CALL_WRITE} {counted} end {CALL_WRITE}"
+            )),
+            "LedgerSequence"
+        );
+    }
+
+    /// PR #304 review: a helper that stores under a test of its own does
+    /// not lift the taint. The slot holds 7 where neither `c` nor `n`
+    /// holds, so the read is a hole.
+    #[test]
+    fn a_followed_helpers_write_under_its_own_test_leaves_an_earlier_taint() {
+        cov_mark::check_count!(followed_call_write_on_every_path_lifts_the_taint, 0);
+        assert_eq!(
+            stored_after(&format!(
+                "{STORE_7} local.get $c if {CALL_WRITE} end \
+                 local.get $f i32.const 8 i32.add local.get $n call $maybe"
+            )),
+            "UnknownVal"
+        );
+    }
+
+    /// PR #304 review: a helper with no branch that stores back what it
+    /// loaded from the slot stores one path's value where the slot held
+    /// one. It leaves the taint, and the read a hole: the slot holds 7
+    /// where `c` does not hold (nor `n`, for the `select`).
+    #[test]
+    fn a_followed_helper_that_stores_back_what_it_loaded_leaves_an_earlier_taint() {
+        cov_mark::check_count!(followed_call_write_on_every_path_lifts_the_taint, 0);
+        let p = "local.get $f i32.const 8 i32.add";
+        for body in [
+            format!("{STORE_7} local.get $c if {STORE_5} end {p} call $same"),
+            format!("{STORE_7} local.get $c if {CALL_WRITE} end {p} call $same"),
+            format!("{STORE_7} local.get $c if {CALL_WRITE} end {p} local.get $n call $sel"),
+        ] {
+            assert_eq!(stored_after(&body), "UnknownVal", "{body}");
+        }
+    }
+
+    #[test]
+    fn only_a_helper_with_no_branch_and_no_load_stores_on_every_path_what_it_made() {
+        let wasm = wat::parse_str(
+            r#"(module
+                (import "x" "3" (func $seq (result i64)))
+                (func $write (param i32) local.get 0 call $seq i64.store)
+                (func $fwd (param i32) local.get 0 call $write)
+                (func $maybe (param i32 i32)
+                    local.get 1
+                    if local.get 0 call $seq i64.store end)
+                (func $fwd_maybe (param i32) local.get 0 i32.const 1 call $maybe)
+                (func $early (param i32)
+                    local.get 0 i32.eqz br_if 0
+                    local.get 0 call $seq i64.store)
+                (func $same (param i32)
+                    local.get 0 local.get 0 i64.load i64.store)
+                (func $fwd_same (param i32) local.get 0 call $same)
+                (func $pick (param i32 i32 i32)
+                    local.get 0 local.get 1 local.get 2 select
+                    call $seq i64.store))"#,
+        )
+        .expect("wat parses");
+        let m = WasmModule::parse(&wasm).expect("module parses");
+        let sure: Vec<bool> = (0..9)
+            .map(|f| stores_on_every_path_what_it_made(&m, f, 0))
+            .collect();
+        // The import, `$write`, `$fwd`, `$maybe`, `$fwd_maybe`, `$early`,
+        // `$same`, `$fwd_same`, `$pick`.
+        assert_eq!(
+            sure,
+            [false, true, true, false, false, false, false, false, false]
+        );
     }
 }

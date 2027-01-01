@@ -11231,3 +11231,61 @@ fn a_constant_i128_field_of_a_struct_key_is_its_value() {
     );
     assert!(!body.contains("AllowKey{from:all.get"), "{src}");
 }
+
+/// Issue #68: each Blend pool reads a reserve as `extend_ttl(&key, ..);
+/// get(&key)`, and the `extend_ttl` is two helpers that only hand the key's
+/// address on. Six calls deep, in the loop over a request's reserves, the
+/// first of them was not followed: its `extend_ttl` was missing from the
+/// output, and the key's record counted as overwritten, so the read after
+/// it had no key at all.
+#[test]
+fn a_blend_pool_reserve_read_six_calls_deep_keeps_its_key() {
+    for wasm in [
+        &include_bytes!("../../../benchmark-data/mainnet/blend-fixed-pool-CAJJZSGM.wasm")[..],
+        &include_bytes!("../../../benchmark-data/mainnet/blend-yieldblox-pool-CCCCIQSD.wasm")[..],
+    ] {
+        let src = decompile(wasm).expect("decompile");
+        let tight: String = src.split_whitespace().collect();
+        // No read or test is left without a key.
+        for call in ["get", "has"] {
+            assert!(
+                !tight.contains(&format!(".persistent().{call}::<soroban_sdk::Val")),
+                "{call}: {src}"
+            );
+        }
+        let body: String = fn_body_squashed(&src, "submit")
+            .split_whitespace()
+            .collect();
+        for variant in ["ResConfig", "ResData"] {
+            let key = format!(r#"&PoolDataKey::{variant}(todo!("unknownvalue"))"#);
+            let extend = format!(".persistent().extend_ttl({key},777600,794880,);");
+            let read = format!(".persistent().get::<_,Val>({key})");
+            let at = body
+                .find(&extend)
+                .unwrap_or_else(|| panic!("{variant}: {src}"));
+            assert!(body[at..].contains(&read), "{variant}: {src}");
+        }
+    }
+}
+
+/// Issue #68: a helper that only hands its arguments on is followed past
+/// the depth limit only where it returns nothing. In this build the
+/// `i128` argument's encode sits six calls deep behind helpers that return
+/// a value; following those wrote the store's value as the result of the
+/// call before it (`set(&f, &sequence)` for `set(&f, &a)`). The value is a
+/// hole.
+#[test]
+fn a_value_six_calls_deep_is_a_hole_not_the_call_before_it() {
+    let wasm = include_bytes!("../../../tests/fixtures/sdk30_1/test_deep_store.wasm");
+    let src = decompile(wasm).expect("decompile");
+    for f in ["h1", "h2", "h3"] {
+        let body: String = fn_body_squashed(&src, f).split_whitespace().collect();
+        assert!(
+            body.ends_with(
+                r#".persistent().set::<_,soroban_sdk::Val>(&f,todo!("unknownvalue"));}"#
+            ),
+            "{f}: {src}"
+        );
+        assert!(!body.contains("let"), "{f}: {src}");
+    }
+}

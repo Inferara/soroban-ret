@@ -551,7 +551,11 @@ const HOLE_CASE_CEILING: usize = 22350;
 /// 229: aqua-amm's `pool_gauge_switch_token` and aqua-rewards'
 /// `claim_protocol_fees` reach none; aqua-rewards'
 /// `gauge_schedule_reward` reaches one at its start (issue #68).
-const HOLE_FN_CEILING: usize = 229;
+///
+/// 232: `h1`, `h2` and `h3` in `deep_store`, each storing a value the
+/// output leaves a hole (issue #68). The four functions of `struct_key`
+/// that reach a hole brought the count from 225 to the 229 above.
+const HOLE_FN_CEILING: usize = 232;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against
