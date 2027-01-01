@@ -39,13 +39,17 @@ not have the check for equal tokens at all.
   that struct, `PairAddressesByTokens(Pair(..))`.
 - An address picked by an `if` expression is a clone, so that the same
   two can be picked from again.
+- Where a caller's path for the helper's error is not read, it is a hole
+  (`else { return todo!(..) }`), or the error where that is known: with
+  the comparison written out, the function would otherwise go on to
+  `Ok(())`.
 
 `create_pair` also extended the lifetime of `DataKey::TotalPairs` where
 the contract extends the pair's own record; that key is now the pair's.
 
 soroswap-factory has no storage call with a lost key where it had 7, and
-8 holes where it had 25. soroswap-router, which puts two tokens in order
-the same way, has 197 holes, from 223. Over the 24 mainnet contracts, 37
+9 holes where it had 25. soroswap-router, which puts two tokens in order
+the same way, has 202 holes, from 223. Over the 24 mainnet contracts, 37
 of 5044 storage calls have a lost key, down from 44 of 5043.
 
 Run against the original, soroswap-factory matches it in 48.4% of 632

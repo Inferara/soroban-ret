@@ -14855,12 +14855,32 @@ impl<'a> LiftContext<'a> {
                                     else_body: Vec::new(),
                                 });
                                 self.stmts.extend(then_stmts);
-                            } else if !then_stmts.is_empty() {
-                                self.stmts.push(SorobanStmt::If {
-                                    condition: negated,
-                                    then_body: then_stmts,
-                                    else_body: Vec::new(),
-                                });
+                            } else {
+                                // A path of a comparison of two objects that
+                                // is not in the output is a hole: what
+                                // follows the block where the body jumps
+                                // past it, or the body where all it does is
+                                // jump (PR #309 review).
+                                let mut else_body = Vec::new();
+                                if !body_terminates
+                                    && is_comparison_of_objects(&cond_val)
+                                    && leaves_past_the_rest(post, i + 1 < blocks.len())
+                                {
+                                    cov_mark::hit!(path_of_a_compared_pair_is_a_hole_block);
+                                    let hole = SorobanStmt::Return(Some(SorobanExpr::UnknownVal));
+                                    if then_stmts.is_empty() {
+                                        then_stmts.push(hole);
+                                    } else {
+                                        else_body.push(hole);
+                                    }
+                                }
+                                if !then_stmts.is_empty() {
+                                    self.stmts.push(SorobanStmt::If {
+                                        condition: negated,
+                                        then_body: then_stmts,
+                                        else_body,
+                                    });
+                                }
                             }
                         }
                     } else {
@@ -16050,8 +16070,10 @@ impl<'a> LiftContext<'a> {
                         for i in 0..n {
                             let (tv, ev) = (then_ctx.locals[i].clone(), else_ctx.locals[i].clone());
                             if tv != ev
-                                && matches!(tv, StackVal::I32(_) | StackVal::I64(_))
-                                && std::mem::discriminant(&tv) == std::mem::discriminant(&ev)
+                                // Not an `i64`: written out of the pick it
+                                // would be read as a `Val`, `300` as `0`
+                                // (PR #309 review).
+                                && matches!((&tv, &ev), (StackVal::I32(_), StackVal::I32(_)))
                             {
                                 cov_mark::hit!(constants_under_an_entry_test_joined_as_a_pick);
                                 let v = StackVal::Select {
@@ -16451,6 +16473,66 @@ impl<'a> LiftContext<'a> {
                         self.stmts.extend(live);
                         i += 1;
                         continue;
+                    }
+
+                    // An `if` on a comparison of two objects with a path that
+                    // is in neither arm's statements (PR #309 review).
+                    if !then_terminates
+                        && !else_terminates
+                        && is_comparison_of_objects(&cond_val)
+                        && (then_stmts.is_empty() || else_stmts.is_empty())
+                    {
+                        let hole = || SorobanStmt::Return(Some(SorobanExpr::UnknownVal));
+                        if else_body.is_empty()
+                            && leaves_past_the_rest(then_body, i + 1 < blocks.len())
+                        {
+                            // The arm jumps past what follows the `if`, so
+                            // that is the other path's (see
+                            // `leaves_past_the_rest`). An arm that only
+                            // jumps is itself the path not written.
+                            cov_mark::hit!(path_of_a_compared_pair_is_a_hole_if);
+                            if then_stmts.is_empty() {
+                                then_stmts.push(hole());
+                            } else {
+                                else_stmts.push(hole());
+                            }
+                        } else if matches!(self.return_type, Some(ScSpecTypeDef::Result(_)))
+                            && self.inline_depth == 0
+                        {
+                            // One arm leaves `Ok(())` in the local the
+                            // function returns, and the other, which writes
+                            // nothing else, what it fails with.
+                            let fails = |arm: &[StackVal], other: &[StackVal]| {
+                                arm.iter()
+                                    .zip(other)
+                                    .find(|(a, o)| {
+                                        **o == StackVal::I64(2) && **a != StackVal::I64(2)
+                                    })
+                                    .map(|(a, _)| {
+                                        if is_contract_error_const(a) {
+                                            SorobanStmt::Return(Some(stack_val_to_expr(
+                                                a,
+                                                self.params,
+                                                self.registry,
+                                                None,
+                                            )))
+                                        } else {
+                                            hole()
+                                        }
+                                    })
+                            };
+                            if else_stmts.is_empty()
+                                && let Some(fail) = fails(&else_ctx.locals, &then_ctx.locals)
+                            {
+                                cov_mark::hit!(failing_arm_of_a_compared_pair_returns);
+                                else_stmts.push(fail);
+                            } else if then_stmts.is_empty()
+                                && let Some(fail) = fails(&then_ctx.locals, &else_ctx.locals)
+                            {
+                                cov_mark::hit!(failing_arm_of_a_compared_pair_returns);
+                                then_stmts.push(fail);
+                            }
+                        }
                     }
 
                     // Only emit If when there's meaningful content
@@ -41971,6 +42053,48 @@ fn never_falls_through(body: &[super::structurize::StructuredBlock]) -> bool {
     }
 }
 
+/// Whether an arm never reaches what follows the block or `if` it is the
+/// arm of: it ends in a `br` past that code (`rest_follows` in the same
+/// sequence, or the branch goes further out than it), a `return` or an
+/// `unreachable`. What follows runs on the other path only. Where it is the code that returns a helper's error (`rank(a, b)?`
+/// in a `Result<(), E>` function), its value is not read, and a one-armed
+/// `if` would fall through to `Ok(())` where the contract fails (PR #309
+/// review): that path is a hole.
+fn leaves_past_the_rest(arm: &[super::structurize::StructuredBlock], rest_follows: bool) -> bool {
+    use super::structurize::StructuredBlock as B;
+    use crate::wasm::ir::WasmInstr as W;
+    match arm.last() {
+        Some(B::Instruction(W::Br(k))) => *k > 1 || (*k == 1 && rest_follows),
+        _ => never_falls_through(arm),
+    }
+}
+
+/// Whether `v` is the host's comparison of two values tested against a
+/// constant, `obj_cmp(a, b) != 0`: the output's `a != b`. Or the status a
+/// helper returns for it, a pick of two constants on that test.
+fn is_comparison_of_objects(v: &StackVal) -> bool {
+    let compared = |v: &StackVal| {
+        matches!(v, StackVal::HostCallResult(e)
+            if matches!(&**e, SorobanExpr::RawHostCall { function, .. } if function == "obj_cmp"))
+    };
+    match v {
+        StackVal::Eqz(a) => compared(a) || is_comparison_of_objects(a),
+        StackVal::Compare(a, _, b) => {
+            compared(a) || compared(b) || is_comparison_of_objects(a) || is_comparison_of_objects(b)
+        }
+        StackVal::Select {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            as_i32_const(then_val).is_some()
+                && as_i32_const(else_val).is_some()
+                && is_comparison_of_objects(cond)
+        }
+        _ => false,
+    }
+}
+
 /// Lift-time address of an instruction lifted from a copy of the body (a
 /// block [`super::restructure::rewrite_loop_block`] rewrote): no
 /// instruction's (they are aligned).
@@ -53953,6 +54077,136 @@ mod tests {
             let block_type = crate::wasm::ir::BlockType::Empty;
             b.splice(0..0, [W::Loop { block_type }, W::End]);
         }));
+    }
+
+    /// A contract function `(a, b) -> Result<(), Error>` that calls
+    /// `$rank(out, a, b)`, a helper that compares the two and leaves
+    /// `status` in `out[0]` as its local `$s`: `1` where they are equal.
+    /// `caller` is the function's code after the call, `$put` a store.
+    fn lift_caller_of_a_comparison(ty: &str, status: [&str; 2], caller: &str) -> Vec<SorobanStmt> {
+        let [equal, other] = status;
+        let wat = format!(
+            r#"(module
+                (import "x" "0" (func $cmp (param i64 i64) (result i64)))
+                (import "l" "_" (func $put (param i64 i64 i64) (result i64)))
+                (memory 1)
+                (global $sp (mut i32) (i32.const 1048576))
+                (func $order (param i64 i64) (result i32)
+                    local.get 0 local.get 1 call $cmp local.tee 1
+                    i64.const 0 i64.gt_s
+                    local.get 1 i64.const 0 i64.lt_s
+                    i32.sub)
+                (func $rank (param $o i32) (param $a i64) (param $b i64) (local $s {ty})
+                    block
+                        block
+                            local.get $a local.get $b call $order
+                            i32.const 255 i32.and i32.eqz br_if 0
+                            local.get $o i64.const 7 i64.store offset=8
+                            {ty}.const {other} local.set $s
+                            br 1
+                        end
+                        {ty}.const {equal} local.set $s
+                        local.get $o i32.const 1 i32.store offset=4
+                    end
+                    local.get $o local.get $s {ty}.store)
+                (func (param $a i64) (param $b i64) (result i64) (local $f i32)
+                    global.get $sp i32.const 16 i32.sub local.tee $f global.set $sp
+                    local.get $f local.get $a local.get $b call $rank
+                    {caller}
+                    local.get $f i32.const 16 i32.add global.set $sp
+                    local.get $a))"#
+        );
+        let m =
+            WasmModule::parse(&wat::parse_str(wat).expect("wat parses")).expect("module parses");
+        let params = ["a", "b"].map(|name| FnParam {
+            name: name.into(),
+            type_def: ScSpecTypeDef::Address,
+        });
+        let unit_or_error = ScSpecTypeDef::Result(Box::new(stellar_xdr::ScSpecTypeResult {
+            ok_type: Box::new(ScSpecTypeDef::Void),
+            error_type: Box::new(ScSpecTypeDef::Error),
+        }));
+        lift_function_body(&m, &empty_registry(), 4, &params, &Some(unit_or_error)).stmts
+    }
+
+    const PUT_W: &str = "i64.const 15374 i64.const 4294967300 i64.const 1 call $put drop";
+
+    /// PR #309 review: `rank(a, b)?` in a `Result<(), E>` function. The
+    /// code that returns the helper's error was not written, and with the
+    /// comparison known the function was `if a != b { .. } Ok(())`: success
+    /// where the contract fails. That path returns the error, or a hole.
+    #[test]
+    fn the_error_path_of_a_compared_pair_is_not_a_success() {
+        // The one statement before the function's own `return` is an `if`
+        // that stores in one arm and only returns in the other: what.
+        let other_path = |stmts: &[SorobanStmt]| -> Option<SorobanExpr> {
+            let SorobanStmt::If {
+                then_body,
+                else_body,
+                ..
+            } = stmts.first()?
+            else {
+                return None;
+            };
+            let stores = |arm: &[SorobanStmt]| {
+                matches!(arm, [SorobanStmt::Expr(SorobanExpr::StorageSet { .. }), ..])
+            };
+            match (then_body.as_slice(), else_body.as_slice()) {
+                (arm, [SorobanStmt::Return(Some(e))]) | ([SorobanStmt::Return(Some(e))], arm)
+                    if stores(arm) =>
+                {
+                    Some(e.clone())
+                }
+                // An arm that returns is a guard ahead of the other.
+                ([SorobanStmt::Return(Some(e))], []) if stores(&stmts[1..]) => Some(e.clone()),
+                _ => None,
+            }
+        };
+        let status = "local.get $f i32.load";
+        let error = "i64.const 4294967299 local.set $a";
+        let ok = format!("{PUT_W} i64.const 2 local.set $a");
+        for caller in [
+            format!("block block {status} br_if 0 {ok} br 1 end {error} end"),
+            format!("block block {status} i32.eqz br_if 0 {error} br 1 end {ok} end"),
+            format!("block {status} i32.eqz if {ok} br 1 end {error} end"),
+            format!("block {status} if {error} br 1 end {ok} end"),
+            format!("{status} if {error} else {ok} end"),
+        ] {
+            let stmts = lift_caller_of_a_comparison("i32", ["1", "0"], &caller);
+            let path = other_path(&stmts).unwrap_or_else(|| panic!("{caller}\n{stmts:?}"));
+            assert!(
+                matches!(path, SorobanExpr::UnknownVal) || format!("{path:?}").contains("Error"),
+                "{caller}\n{stmts:?}"
+            );
+        }
+        // What follows runs on both paths: `if rank(a, b).is_ok() { .. }`.
+        let stmts = lift_caller_of_a_comparison(
+            "i32",
+            ["1", "0"],
+            &format!("block local.get $f i32.load br_if 0 {PUT_W} end {PUT_W}"),
+        );
+        assert!(
+            matches!(stmts.as_slice(), [
+                SorobanStmt::If { else_body, .. },
+                SorobanStmt::Expr(SorobanExpr::StorageSet { .. }),
+                ..
+            ] if else_body.is_empty()),
+            "{stmts:?}"
+        );
+    }
+
+    /// PR #309 review: an `i64` a helper picks on a comparison is no status.
+    /// Written out of the pick it would be read as a `Val`, `300` as `0`.
+    #[test]
+    fn only_an_i32_status_is_joined_as_a_pick() {
+        let store = "i64.const 15374 local.get $f i64.load i64.const 1 call $put drop";
+        {
+            cov_mark::check!(constants_under_an_entry_test_joined_as_a_pick);
+            lift_caller_of_a_comparison("i32", ["300", "5"], "");
+        }
+        cov_mark::check_count!(constants_under_an_entry_test_joined_as_a_pick, 0);
+        let stmts = lift_caller_of_a_comparison("i64", ["300", "5"], store);
+        assert!(!format!("{stmts:?}").contains("Select"), "{stmts:?}");
     }
 
     /// The payload a union's variant is declared to hold names the tuple
