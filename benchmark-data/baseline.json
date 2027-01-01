@@ -1,6 +1,6 @@
 {
   "corpus": "benchmark-data/mainnet",
-  "overall_restoration": 88.1,
+  "overall_restoration": 88.4,
   "contracts": [
     {
       "file": "aqua-amm-CBQDHNBF.wasm",
@@ -10,7 +10,7 @@
       "fn_clean": 42,
       "fn_partial": 32,
       "fn_logic_lost": 1,
-      "artifacts_total": 483,
+      "artifacts_total": 482,
       "wasm_size": 44514,
       "error": null
     },
@@ -197,36 +197,36 @@
     {
       "file": "reflector-CAFJZQWS.wasm",
       "entity": "Reflector",
-      "restoration_pct": 83.0,
+      "restoration_pct": 85.5,
       "spec_functions": 23,
       "fn_clean": 10,
       "fn_partial": 12,
       "fn_logic_lost": 1,
-      "artifacts_total": 168,
+      "artifacts_total": 176,
       "wasm_size": 19418,
       "error": null
     },
     {
       "file": "reflector-CALI2BYU.wasm",
       "entity": "Reflector",
-      "restoration_pct": 83.0,
+      "restoration_pct": 85.5,
       "spec_functions": 23,
       "fn_clean": 10,
       "fn_partial": 12,
       "fn_logic_lost": 1,
-      "artifacts_total": 168,
+      "artifacts_total": 176,
       "wasm_size": 19418,
       "error": null
     },
     {
       "file": "soroban-domains-CATRNPHY.wasm",
       "entity": "Soroban Domains",
-      "restoration_pct": 83.2,
+      "restoration_pct": 86.0,
       "spec_functions": 15,
       "fn_clean": 1,
       "fn_partial": 14,
       "fn_logic_lost": 0,
-      "artifacts_total": 321,
+      "artifacts_total": 269,
       "wasm_size": 20215,
       "error": null
     },

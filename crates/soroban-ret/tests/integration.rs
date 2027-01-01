@@ -7798,7 +7798,7 @@ fn reflector_prices_does_not_return_the_timestamp() {
     );
     assert!(
         flat.contains(
-            "if todo!(\"unknown value\") { return todo!(\"unknown value\"); } let vec = Vec::new(&env);"
+            "if todo!(\"unknown value\") { return todo!(\"unknown value\"); } let vec = Vec::<Val>::new(&env);"
         ),
         "prices keeps its early exit as a hole:\n{src}"
     );
@@ -9276,7 +9276,7 @@ fn a_return_at_the_end_of_a_block_in_an_arm_is_written() {
     .expect("reflector should decompile");
     assert!(
         fn_body_squashed(&reflector, "extend_asset_ttl").ends_with(
-            ".set(&String::from_str(&env, \"expiration\"), &var_1048595); \
+            ".set(&String::from_str(&env, \"expiration\"), &var_1048590); \
              return todo!(\"unknown value\"); } \
              panic_with_error!(&env, Error::AssetMissing); } \
              panic_with_error!(&env, Error::InvalidAmount) }"
@@ -9572,17 +9572,17 @@ fn a_returned_digest_is_converted_to_its_declared_bytes() {
 /// A hole searched for in a read typed `Vec<T>` is typed `T` (issue #66):
 /// reflector's `first_index_of(todo!())` on its `Vec<Asset>` of assets
 /// left the SDK's `impl Borrow<Asset>` parameter to fall back to `()`
-/// (E0277).
+/// (E0277). Those searches now have their argument (issue #68: the
+/// contract decodes `asset` in a helper of its own), so the typed hole is
+/// checked on the expression itself, in the code generator's tests; here,
+/// that no search is for an untyped hole.
 #[test]
 fn a_hole_searched_for_in_a_typed_vec_is_typed() {
     let src = decompile(include_bytes!(
         "../../../benchmark-data/mainnet/reflector-CALI2BYU.wasm"
     ))
     .expect("reflector should decompile");
-    assert!(
-        src.contains(".first_index_of(todo!(\"unknown value\") as Asset)"),
-        "{src}"
-    );
+    assert!(src.contains(".first_index_of(asset.clone())"), "{src}");
     assert!(
         !src.contains(".first_index_of(todo!(\"unknown value\"))"),
         "{src}"

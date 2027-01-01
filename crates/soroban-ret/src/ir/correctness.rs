@@ -3292,6 +3292,167 @@ fn type_free_collection_type(value: &SorobanExpr) -> Option<&'static str> {
     }
 }
 
+/// `v.first_index_of(x).unwrap()` right before an `if` on whether that
+/// index was found is moved under the test.
+///
+/// The lift names the index of a decoded `first_index_of` result
+/// `.unwrap()` and binds it where the contract loads it, which may be
+/// ahead of the contract's own test for "not found". The contract makes no
+/// call there: bound first, the `.unwrap()` trapped where the contract
+/// goes on to its test (reflector's `expires` raises `AssetMissing` for an
+/// asset that is not listed, and `extend_asset_ttl` likewise).
+///
+/// A discarded `.unwrap()` is dropped: the `if` decides what "not found"
+/// does. A bound one moves to the start of the arm where the index was
+/// found, or after the `if` where the other arm leaves and the found arm
+/// is empty (an arm with statements may change the list the lookup reads,
+/// and the lookup would then run on the changed list). It stays where it
+/// is otherwise, and when the name is read where the index may not be
+/// there.
+pub fn bind_a_found_index_under_its_test(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    /// The `first_index_of` call `e` unwraps.
+    fn unwrapped(e: &SorobanExpr) -> Option<&SorobanExpr> {
+        match e {
+            SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            } if method == "unwrap"
+                && args.is_empty()
+                && matches!(&**object, SorobanExpr::MethodCall { method, .. }
+                    if method == "first_index_of") =>
+            {
+                Some(object)
+            }
+            _ => None,
+        }
+    }
+    /// Whether `cond` holds exactly when `option` is `Some` (`true`) or
+    /// exactly when it is `None` (`false`).
+    fn tests(cond: &SorobanExpr, option: &SorobanExpr) -> Option<bool> {
+        match cond {
+            SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            } if args.is_empty() && **object == *option => match method.as_str() {
+                "is_some" => Some(true),
+                "is_none" => Some(false),
+                _ => None,
+            },
+            SorobanExpr::Not(inner) => tests(inner, option).map(|found| !found),
+            SorobanExpr::Select {
+                cond,
+                then_val,
+                else_val,
+            } => match (&**then_val, &**else_val) {
+                (SorobanExpr::I32Literal(1), SorobanExpr::I32Literal(0)) => tests(cond, option),
+                (SorobanExpr::I32Literal(0), SorobanExpr::I32Literal(1)) => {
+                    tests(cond, option).map(|found| !found)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    fn leaves(list: &[SorobanStmt]) -> bool {
+        list.iter().any(|s| {
+            matches!(
+                s,
+                SorobanStmt::Return(_)
+                    | SorobanStmt::Break
+                    | SorobanStmt::Continue
+                    | SorobanStmt::Expr(SorobanExpr::Panic | SorobanExpr::PanicWithError(_))
+            )
+        })
+    }
+    map_bodies(stmts, &|list| {
+        let mut out: Vec<SorobanStmt> = Vec::with_capacity(list.len());
+        let mut rest = list.into_iter().peekable();
+        while let Some(stmt) = rest.next() {
+            let (value, name) = match &stmt {
+                SorobanStmt::Expr(e) => (e, None),
+                SorobanStmt::Let {
+                    name,
+                    mutable: false,
+                    value,
+                } => (value, Some(name.clone())),
+                _ => {
+                    out.push(stmt);
+                    continue;
+                }
+            };
+            let found = unwrapped(value).and_then(|option| match rest.peek() {
+                Some(SorobanStmt::If { condition, .. }) => tests(condition, option),
+                _ => None,
+            });
+            let Some(found) = found else {
+                out.push(stmt);
+                continue;
+            };
+            let Some(name) = name else {
+                cov_mark::hit!(discarded_index_unwrap_before_its_test_dropped);
+                continue;
+            };
+            let Some(SorobanStmt::If {
+                condition,
+                mut then_body,
+                mut else_body,
+            }) = rest.next()
+            else {
+                unreachable!("peeked an if");
+            };
+            let after: Vec<SorobanStmt> = rest.by_ref().collect();
+            let reads = |list: &[SorobanStmt]| collect_referenced_names(list).contains(&name);
+            let (found_arm, other_arm) = if found {
+                (&mut then_body, &else_body)
+            } else {
+                (&mut else_body, &then_body)
+            };
+            let read_after = reads(&after);
+            let place = if reads(other_arm) {
+                0
+            } else if !read_after {
+                1
+            } else if leaves(other_arm) && found_arm.is_empty() {
+                2
+            } else {
+                0
+            };
+            match place {
+                1 => {
+                    cov_mark::hit!(index_unwrap_bound_under_its_test);
+                    found_arm.insert(0, stmt);
+                    out.push(SorobanStmt::If {
+                        condition,
+                        then_body,
+                        else_body,
+                    });
+                }
+                2 => {
+                    cov_mark::hit!(index_unwrap_bound_after_its_test);
+                    out.push(SorobanStmt::If {
+                        condition,
+                        then_body,
+                        else_body,
+                    });
+                    out.push(stmt);
+                }
+                _ => {
+                    out.push(stmt);
+                    out.push(SorobanStmt::If {
+                        condition,
+                        then_body,
+                        else_body,
+                    });
+                }
+            }
+            rest = after.into_iter().peekable();
+        }
+        out
+    })
+}
+
 /// Applies `f` to every body in `stmts`, innermost first, and to `stmts`.
 fn map_bodies(
     stmts: Vec<SorobanStmt>,
@@ -12662,6 +12823,132 @@ mod tests {
     /// compile). Read anywhere else, its type is that reader's to fix.
     fn dbg68<T: std::fmt::Debug>(t: &T) -> String {
         format!("{t:?}")
+    }
+
+    /// Issue #68: the lift's `.unwrap()` of a `first_index_of` result,
+    /// right before the `if` on whether the index was found, goes under
+    /// that test; it stays where its name is read on the other path.
+    #[test]
+    fn an_index_unwrap_right_before_its_test_is_bound_under_it() {
+        let option = || SorobanExpr::MethodCall {
+            object: Box::new(SorobanExpr::Param("list".into())),
+            method: "first_index_of".into(),
+            args: vec![SorobanExpr::Param("asset".into())],
+        };
+        let call = |method: &str, object: SorobanExpr| SorobanExpr::MethodCall {
+            object: Box::new(object),
+            method: method.into(),
+            args: vec![],
+        };
+        let bind = || issue68_let(7, false, call("unwrap", option()));
+        let read = || SorobanStmt::Expr(SorobanExpr::RequireAuth(Box::new(SorobanExpr::Local(7))));
+        let fail = || {
+            SorobanStmt::Expr(SorobanExpr::PanicWithError(Box::new(
+                SorobanExpr::U32Literal(2),
+            )))
+        };
+        let test = |condition, then_body, else_body| SorobanStmt::If {
+            condition,
+            then_body,
+            else_body,
+        };
+        let run = |list: Vec<SorobanStmt>| dbg68(&bind_a_found_index_under_its_test(list));
+        // Found in the then arm: bound at its start.
+        {
+            cov_mark::check!(index_unwrap_bound_under_its_test);
+            assert_eq!(
+                run(vec![
+                    bind(),
+                    test(call("is_some", option()), vec![read()], vec![]),
+                    fail(),
+                ]),
+                dbg68(&vec![
+                    test(call("is_some", option()), vec![bind(), read()], vec![]),
+                    fail(),
+                ])
+            );
+        }
+        // The same test as the lift leaves it, and negated: the else arm.
+        let as_lifted = || SorobanExpr::Select {
+            cond: Box::new(call("is_none", option())),
+            then_val: Box::new(SorobanExpr::I32Literal(1)),
+            else_val: Box::new(SorobanExpr::I32Literal(0)),
+        };
+        assert_eq!(
+            run(vec![bind(), test(as_lifted(), vec![fail()], vec![read()])]),
+            dbg68(&vec![test(as_lifted(), vec![fail()], vec![bind(), read()])])
+        );
+        // "Not found" leaves, and the name is read after the `if`.
+        {
+            cov_mark::check!(index_unwrap_bound_after_its_test);
+            assert_eq!(
+                run(vec![
+                    bind(),
+                    test(call("is_none", option()), vec![fail()], vec![]),
+                    read(),
+                ]),
+                dbg68(&vec![
+                    test(call("is_none", option()), vec![fail()], vec![]),
+                    bind(),
+                    read(),
+                ])
+            );
+        }
+        // Discarded: the `if` decides what "not found" does.
+        {
+            cov_mark::check!(discarded_index_unwrap_before_its_test_dropped);
+            assert_eq!(
+                run(vec![
+                    SorobanStmt::Expr(call("unwrap", option())),
+                    test(call("is_none", option()), vec![fail()], vec![]),
+                ]),
+                dbg68(&vec![test(call("is_none", option()), vec![fail()], vec![])])
+            );
+        }
+        // Left as they are: the name read where the index may be missing
+        // (in the other arm; after an `if` whose other arm falls through),
+        // a test of another lookup, and a statement in between.
+        let other = || SorobanExpr::MethodCall {
+            object: Box::new(SorobanExpr::Param("list".into())),
+            method: "first_index_of".into(),
+            args: vec![SorobanExpr::Param("base".into())],
+        };
+        for kept in [
+            vec![
+                bind(),
+                test(call("is_some", option()), vec![], vec![read()]),
+            ],
+            // The found arm has a statement of its own, which may change
+            // the list: the lookup is not moved past it.
+            vec![
+                bind(),
+                test(
+                    call("is_none", option()),
+                    vec![fail()],
+                    vec![SorobanStmt::Expr(SorobanExpr::MethodCall {
+                        object: Box::new(SorobanExpr::Param("list".into())),
+                        method: "push_front".into(),
+                        args: vec![SorobanExpr::Param("base".into())],
+                    })],
+                ),
+                read(),
+            ],
+            vec![
+                bind(),
+                test(call("is_none", option()), vec![], vec![]),
+                read(),
+            ],
+            vec![bind(), test(call("is_some", other()), vec![read()], vec![])],
+            vec![
+                bind(),
+                fail(),
+                test(call("is_some", option()), vec![read()], vec![]),
+            ],
+        ] {
+            cov_mark::check_count!(index_unwrap_bound_under_its_test, 0);
+            cov_mark::check_count!(index_unwrap_bound_after_its_test, 0);
+            assert_eq!(run(kept.clone()), dbg68(&kept));
+        }
     }
 
     fn issue68_read(key: &str) -> SorobanExpr {

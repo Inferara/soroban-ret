@@ -2745,6 +2745,7 @@ impl<'a> LiftContext<'a> {
             proto: None,
             static_reads: Vec::new(),
             unlisted_static: false,
+            objs: None,
         };
         if dk.run_instrs(&frag, &mut dk_locals, 0, 0).is_none() {
             if *DBG_LOOPGATE {
@@ -3966,6 +3967,56 @@ impl<'a> LiftContext<'a> {
         Some(true)
     }
 
+    /// A call to the SDK's out-of-line decode of a `contracttype` enum
+    /// ARGUMENT `p`, `(out, p)`, proven by [`union_decoder_proven`]: its
+    /// output pair is `p`'s own discriminant and payload, seeded with the
+    /// markers [`Self::try_absorb_enum_param_decode`] seeds for the inlined
+    /// decode (issue #68: soroban-domains' `RecordKeys`). Lifted instead,
+    /// the decode's `match` on the variant symbol read as the contract's own
+    /// logic, and the key built from its parts was lost.
+    ///
+    /// The parameter's type is the export's own (inlined helpers see the
+    /// export's arguments by name).
+    fn try_absorb_enum_decode_call(&mut self, target: u32, args: &[StackVal]) -> Option<bool> {
+        if !ENUM_ARG_DECODE.with(|c| c.get()) || target < self.wasm_module.num_imported_functions {
+            return None;
+        }
+        let [StackVal::FrameSlot(id, base), StackVal::Param(param)] = args else {
+            return None;
+        };
+        if !base.is_static() {
+            return None;
+        }
+        let union_name = FUNCTION_PARAMS.with(|ps| {
+            ps.borrow().iter().find_map(|p| match &p.type_def {
+                ScSpecTypeDef::Udt(u) if &p.name == param => u.name.to_utf8_string().ok(),
+                _ => None,
+            })
+        })?;
+        let spec = self.registry.unions.get(&union_name)?;
+        if !union_decoder_proven(self.wasm_module, target, spec) {
+            return None;
+        }
+        let mark = |m: &str| {
+            StackVal::HostCallResult(Shared::new(SorobanExpr::MethodCall {
+                object: Box::new(SorobanExpr::Param(param.clone())),
+                method: m.to_string(),
+                args: Vec::new(),
+            }))
+        };
+        // Through `store_frame_slot`, logged: an `if` whose arm alone
+        // makes the call joins these writes with what the other path left
+        // in the slots (PR #308 review: inserted directly, the markers
+        // stood after the `if` as if both paths had decoded the argument).
+        self.store_frame_slot(*id, base.base, mark(ENUM_DISC_MARK), 8);
+        self.store_frame_slot(*id, base.base + 8, mark(ENUM_PAYLOAD_MARK), 8);
+        self.note_slot_written((*id, base.base));
+        self.note_slot_written((*id, base.base + 8));
+        ABSORBED_ENUM_ARGS.with(|m| m.borrow_mut().insert(param.clone(), union_name));
+        cov_mark::hit!(enum_decode_call_absorbed);
+        Some(true)
+    }
+
     /// Lower a call to a proven SDK `Vec` iterator `next`
     /// ([`classify_vec_iter_next`]) whose iterator state is known: the
     /// iterator's index slot holds a constant `k` and its vector slot a value.
@@ -4121,15 +4172,36 @@ impl<'a> LiftContext<'a> {
         if !out_base.is_static() || !it_base.is_static() {
             return None;
         }
-        let next = proto_summarize(self.wasm_module, target)
-            .as_deref()
-            .and_then(classify_vec_iter_next)?;
+        // A `next` that tests exhaustion with `>=u` (soroban-domains'
+        // build) is the same `next`: read with that compare where the
+        // plain reading does not classify it.
+        let classify = |ge_u: bool| {
+            PROTO_GE_U.with(|c| c.set(ge_u));
+            let summary = proto_summarize(self.wasm_module, target);
+            PROTO_GE_U.with(|c| c.set(false));
+            summary.as_deref().and_then(classify_vec_iter_next)
+        };
+        let (next, by_ge_u) = match classify(false) {
+            Some(next) => (next, false),
+            None => (classify(true)?, true),
+        };
         let vec_key = (*it_id, it_base.base + next.vec_off as i32);
         let idx_key = (*it_id, it_base.base + next.idx_off as i32);
         let (vec, idx) = {
             let slots = self.frame_slots.borrow();
             (slots.get(&vec_key)?.clone(), slots.get(&idx_key)?.clone())
         };
+        // Over the function's own argument such a `next` is left to the
+        // inlined walk, as before: that is the decode of an enum argument
+        // in the function's body, which is read from the walk's shape
+        // (`try_absorb_enum_param_decode`).
+        if by_ge_u && matches!(vec, StackVal::Param(_)) {
+            cov_mark::hit!(ge_u_next_over_an_argument_left_inlined);
+            return None;
+        }
+        if by_ge_u {
+            cov_mark::hit!(ge_u_next_lowered_at_a_known_index);
+        }
         // Any other state: the overflow trap is still unreachable (`idx <u
         // len <= u32::MAX`), but which element is read is not known.
         let written_this_pass = |ctx: &Self| {
@@ -4988,6 +5060,7 @@ impl<'a> LiftContext<'a> {
             proto: None,
             static_reads: Vec::new(),
             unlisted_static: false,
+            objs: None,
         };
         let opaque: Vec<DkVal> = (0..args.len()).map(DkVal::Arg).collect();
         let DkVal::VecVal(items) = ev.eval_call(target, opaque.clone(), 0)?? else {
@@ -5379,6 +5452,7 @@ impl<'a> LiftContext<'a> {
             proto: None,
             static_reads: Vec::new(),
             unlisted_static: false,
+            objs: None,
         };
         let built =
             match ev.eval_call(target_idx, vec![DkVal::I32(*ptr), DkVal::I32(*len)], 0)?? {
@@ -6209,6 +6283,7 @@ impl<'a> LiftContext<'a> {
             proto: None,
             static_reads: Vec::new(),
             unlisted_static: false,
+            objs: None,
         };
         let Some(Some(result)) = ev.eval_call(target_idx, vec![DkVal::StackPtr(DESC_BASE)], 0)
         else {
@@ -6383,6 +6458,7 @@ impl<'a> LiftContext<'a> {
             proto: None,
             static_reads: Vec::new(),
             unlisted_static: false,
+            objs: None,
         };
         ev.eval_call(target_idx, dk_args, 0)?
     }
@@ -6490,6 +6566,7 @@ impl<'a> LiftContext<'a> {
             proto: None,
             static_reads: Vec::new(),
             unlisted_static: false,
+            objs: None,
         };
         let result = ev.eval_call(target_idx, vec![DkVal::I32(variant)], 0)??;
         if ev.unlisted_static || static_bytes_stored_to(self.wasm_module, &ev.static_reads) {
@@ -9071,6 +9148,7 @@ impl<'a> LiftContext<'a> {
                 if *idx >= self.num_wasm_params
                     && let StackVal::HostCallResult(ref expr) = val
                     && !is_option_part_read(expr)
+                    && !is_enum_arg_part(expr)
                 {
                     // A value computed from this local's current binding,
                     // held elsewhere, still reads it: a second `let var_N`
@@ -10577,6 +10655,13 @@ impl<'a> LiftContext<'a> {
                             // argument's payload, the same for every
                             // variant (issue #73).
                             handled
+                        } else if let Some(handled) =
+                            self.try_absorb_enum_decode_call(*target_idx, &args)
+                        {
+                            // The SDK's out-of-line decode of a
+                            // `contracttype` enum argument, proven by
+                            // execution (issue #68).
+                            handled
                         } else if let Some(handled) = self
                             .try_lower_iter_next_call(*target_idx, &args)
                             .or_else(|| self.try_lower_iter_next_at_known_index(*target_idx, &args))
@@ -11248,6 +11333,10 @@ impl<'a> LiftContext<'a> {
                     self.stack.push(t);
                     return;
                 }
+                if enum_disc_never_equals(self.registry, &a, &b) {
+                    self.stack.push(StackVal::I32(0));
+                    return;
+                }
                 let (a, b) = self.forget_try_invoke_tags(a, b);
                 if let Some(f) = self.fold_limb_zero_compare(&a, &b) {
                     self.stack.push(f);
@@ -11274,6 +11363,12 @@ impl<'a> LiftContext<'a> {
                     && let Some(t) = self.try_call_status_test(&a, &b, true)
                 {
                     self.stack.push(t);
+                    return;
+                }
+                if matches!(instr, WasmInstr::I64Ne)
+                    && enum_disc_never_equals(self.registry, &a, &b)
+                {
+                    self.stack.push(StackVal::I32(1));
                     return;
                 }
                 let (a, b) = self.forget_try_invoke_tags(a, b);
@@ -11649,6 +11744,19 @@ impl<'a> LiftContext<'a> {
                     // writes exactly 0 or 1 there (issue #73, reflector's
                     // `decimals`).
                     (_, Some(1)) if is_option_getter_disc(&a) => self.stack.push(a),
+                    // `x & 1` of one of the constants 0 and 1 picked by a test:
+                    // the mask changes neither. Left unknown, the test read
+                    // as one that always passes (reflector's `prices` tests
+                    // the tag of a decoded `first_index_of` result this way,
+                    // and went on past "not listed").
+                    (_, Some(1)) if is_zero_or_one_select(&a) => {
+                        cov_mark::hit!(zero_or_one_select_masked_with_one);
+                        self.stack.push(a)
+                    }
+                    (Some(1), _) if is_zero_or_one_select(&b) => {
+                        cov_mark::hit!(zero_or_one_select_masked_with_one);
+                        self.stack.push(b)
+                    }
                     // A number a name was mapped to is its own low byte.
                     (_, Some(0xFF))
                         if self
@@ -24973,6 +25081,7 @@ fn descriptor_key_from_ptr(module: &WasmModule, target_idx: u32, ptr: i32) -> Op
             proto: None,
             static_reads: Vec::new(),
             unlisted_static: false,
+            objs: None,
         };
         let key =
             dk_result_to_const_key(&ev.eval_call(target_idx, vec![DkVal::I32(ptr)], 0)??)?;
@@ -24998,6 +25107,7 @@ fn descriptor_key_from_ptr(module: &WasmModule, target_idx: u32, ptr: i32) -> Op
         proto: None,
         static_reads: Vec::new(),
         unlisted_static: false,
+        objs: None,
     };
     if let Some(Some(result)) = ev.eval_call(target_idx, vec![DkVal::I32(ptr)], 0)
         && let Some(key) = dk_result_to_const_key(&result)
@@ -26036,6 +26146,7 @@ fn eval_constant_export(
         proto: None,
         static_reads: Vec::new(),
         unlisted_static: false,
+        objs: None,
     };
     let Some(Some(DkVal::I64(raw))) = ev.run_instrs(&func.body, &mut locals, 1, 0) else {
         return None;
@@ -28111,6 +28222,20 @@ enum DkVal {
         arg: usize,
         form: ArgForm,
     },
+    /// A `Val` of which only the tag byte is known (decode proofs, see
+    /// [`union_decoder_proven`]): it stands for EVERY value of its type with
+    /// that tag. `v & 0xFF` gives the tag; it may be stored, loaded, passed
+    /// and handed to a modeled host query of object `id`. Any other
+    /// operation bails, so a proof never depends on the rest of its bits.
+    Opaque {
+        tag: u8,
+        id: u32,
+    },
+    /// `i32.wrap_i64` of an [`DkVal::Opaque`]: only `& 0xFF` (the tag) is
+    /// defined on it.
+    Opaque32 {
+        tag: u8,
+    },
 }
 
 /// How far an argument is on its way to the `Val` of an integer.
@@ -28708,6 +28833,12 @@ fn option_reencode(cond: &StackVal, val1: &StackVal, val2: &StackVal) -> Option<
         .then(|| StackVal::HostCallResult(Shared::new(value)))
 }
 
+/// One of the constants 0 and 1, picked by a test.
+fn is_zero_or_one_select(v: &StackVal) -> bool {
+    matches!(v, StackVal::Select { then_val, else_val, .. }
+        if matches!(**then_val, StackVal::I32(0 | 1)) && matches!(**else_val, StackVal::I32(0 | 1)))
+}
+
 fn is_option_part_read(e: &SorobanExpr) -> bool {
     match e {
         // A field of the value: `var_N.unwrap().f` (a struct `Option`).
@@ -29110,6 +29241,7 @@ fn proto_enumerate_in(
             }),
             static_reads: Vec::new(),
             unlisted_static: false,
+            objs: None,
         };
         let result = ev.eval_call(func_idx, args.to_vec(), 0);
         let run = ev.proto.take()?;
@@ -29182,6 +29314,7 @@ pub(crate) fn missing_key_default(
         proto: Some(ProtoRun::default()),
         static_reads: Vec::new(),
         unlisted_static: false,
+        objs: None,
     };
     let Some(Some(DkVal::I64(val))) = ev.eval_call(func_idx, args, 0) else {
         return None;
@@ -30603,6 +30736,7 @@ fn static_symbol(module: &WasmModule, f: u32, ptr: i32, len: i32) -> Option<Stri
         proto: None,
         static_reads: Vec::new(),
         unlisted_static: false,
+        objs: None,
     };
     let built = match ev.eval_call(f, vec![DkVal::I32(ptr), DkVal::I32(len)], 0)?? {
         DkVal::I64(raw) => crate::wasm::data::DataSection::decode_symbol_val(raw as u64)?,
@@ -30709,6 +30843,7 @@ fn union_encoder_proven(
             proto: None,
             static_reads: Vec::new(),
             unlisted_static: false,
+            objs: None,
         };
         let want = if has_data {
             vec![DkVal::I64(sym), DkVal::Arg(0)]
@@ -32525,6 +32660,202 @@ fn dk_i64(v: &DkVal) -> Option<i64> {
     }
 }
 
+/// The operations defined on an opaque `Val` ([`DkVal::Opaque`]): its tag
+/// byte, `v & 0xFF` directly or after `i32.wrap_i64`. `true` = done here;
+/// `false` = interpret as usual, where an opaque operand bails (the
+/// concrete accessors refuse it).
+fn dk_opaque_op(ins: &crate::wasm::ir::WasmInstr, stack: &mut Vec<DkVal>) -> bool {
+    use crate::wasm::ir::WasmInstr as WI;
+    let n = stack.len();
+    let tag = match (ins, stack.as_slice()) {
+        (WI::I64And, [.., DkVal::Opaque { tag, .. }, DkVal::I64(0xFF)])
+        | (WI::I64And, [.., DkVal::I64(0xFF), DkVal::Opaque { tag, .. }]) => {
+            DkVal::I64(i64::from(*tag))
+        }
+        (WI::I32And, [.., DkVal::Opaque32 { tag }, DkVal::I32(0xFF)])
+        | (WI::I32And, [.., DkVal::I32(0xFF), DkVal::Opaque32 { tag }]) => {
+            DkVal::I32(i32::from(*tag))
+        }
+        (WI::I32WrapI64, [.., DkVal::Opaque { tag, .. }]) => {
+            let t = *tag;
+            stack[n - 1] = DkVal::Opaque32 { tag: t };
+            return true;
+        }
+        _ => return false,
+    };
+    stack.truncate(n - 2);
+    stack.push(tag);
+    true
+}
+
+/// The tag classes a payload of `ty` can arrive in, each with the host
+/// object a decode may ask about: the value of every class is passed to a
+/// decode proof as a [`DkVal::Opaque`], which stands for every value of that
+/// class. `None` = a type whose decode does not hand the `Val` through
+/// unchanged (numbers, structs): not provable this way.
+fn opaque_payload_classes(ty: &ScSpecTypeDef) -> Option<Vec<(u8, DkObj)>> {
+    Some(match ty {
+        ScSpecTypeDef::Address => vec![(77, DkObj::Other)],
+        ScSpecTypeDef::BytesN(b) => vec![(72, DkObj::Bytes(Some(b.n)))],
+        ScSpecTypeDef::Bytes => vec![(72, DkObj::Bytes(None))],
+        ScSpecTypeDef::String => vec![(73, DkObj::Other)],
+        // A symbol of up to 9 characters is always small, a longer one an
+        // object.
+        ScSpecTypeDef::Symbol => vec![(14, DkObj::Other), (74, DkObj::Other)],
+        ScSpecTypeDef::Vec(_) => vec![(75, DkObj::Other)],
+        ScSpecTypeDef::Map(_) => vec![(76, DkObj::Other)],
+        _ => return None,
+    })
+}
+
+/// `func_idx` is the SDK's `TryFromVal` of union `spec`, called out of line
+/// as `(out: i32, v: i64)`: for EVERY well-formed value of the union it
+/// writes the variant's index to `out[0..8]` and, for a variant with a
+/// payload, the payload `Val` itself to `out[8..16]` (issue #68:
+/// soroban-domains' `RecordKeys`).
+///
+/// Proven by execution, once per variant and per tag class of its payload
+/// ([`opaque_payload_classes`]): the argument is a `Vec` object of the
+/// variant's symbol (small up to 9 characters, else an object) and an
+/// opaque payload, the host's queries on them modeled exactly
+/// ([`DkEval::objs_host_call`]). An opaque value bails on anything but its
+/// tag, so each run covers every value of its class. A variant with more
+/// than one payload field, or a payload of another type, is not proven.
+///
+/// Those two cells are all it may write on the caller's side: a helper
+/// that also stores something else through `out` is not the plain decoder,
+/// and the call is followed like any other (PR #308 review: absorbed, its
+/// third write was dropped and the caller read the slot's old value).
+fn union_decoder_proven(
+    module: &WasmModule,
+    func_idx: u32,
+    spec: &stellar_xdr::ScSpecUdtUnionV0,
+) -> bool {
+    use crate::wasm::ir::WasmType as WT;
+    use stellar_xdr::ScSpecUdtUnionCaseV0;
+    const OUT: i32 = 64;
+    let Some(ft) = module.get_func_type(func_idx) else {
+        return false;
+    };
+    if ft.params[..] != [WT::I32, WT::I64] || !ft.results.is_empty() || spec.cases.is_empty() {
+        return false;
+    }
+    spec.cases.iter().enumerate().all(|(k, case)| {
+        let (name, payload) = match case {
+            ScSpecUdtUnionCaseV0::VoidV0(c) => (c.name.to_utf8_string().ok(), None),
+            ScSpecUdtUnionCaseV0::TupleV0(c) => {
+                let [ty] = c.type_.as_slice() else {
+                    return false;
+                };
+                (c.name.to_utf8_string().ok(), Some(ty))
+            }
+        };
+        let Some(name) = name else {
+            return false;
+        };
+        let classes = match payload {
+            None => vec![None],
+            Some(ty) => match opaque_payload_classes(ty) {
+                Some(c) => c.into_iter().map(Some).collect(),
+                None => return false,
+            },
+        };
+        classes.into_iter().all(|class| {
+            // Object 0: the argument; 1: the payload; 2: a long symbol.
+            let mut objs = vec![DkObj::Other, DkObj::Other];
+            let sym = match encode_symbol_small(&name) {
+                Some(v) => DkVal::I64(v),
+                None => {
+                    objs.push(DkObj::Sym(name.clone()));
+                    DkVal::Opaque { tag: 74, id: 2 }
+                }
+            };
+            let mut elems = vec![sym];
+            let payload = class.map(|(tag, obj)| {
+                objs[1] = obj;
+                DkVal::Opaque { tag, id: 1 }
+            });
+            elems.extend(payload.clone());
+            objs[0] = DkObj::Vec(elems);
+            let mut ev = DkEval {
+                module,
+                mem: HashMap::new(),
+                sp: DkVal::StackPtr(0),
+                steps: 0,
+                gap_zero: None,
+                limits: DkLimits::STANDARD,
+                proto: None,
+                static_reads: Vec::new(),
+                unlisted_static: false,
+                objs: Some(objs),
+            };
+            let arg = DkVal::Opaque { tag: 75, id: 0 };
+            if ev
+                .eval_call(func_idx, vec![DkVal::StackPtr(OUT), arg], 0)
+                .is_none()
+            {
+                return false;
+            }
+            let disc_ok = ev.mem.get(&OUT) == Some(&(DkVal::I64(k as i64), 8));
+            let payload_ok = payload.is_none_or(|p| ev.mem.get(&(OUT + 8)) == Some(&(p, 8)));
+            // The run's own frames are below the stack pointer it started
+            // with, at negative offsets.
+            let nothing_else = ev
+                .mem
+                .keys()
+                .all(|&at| at < 0 || at == OUT || at == OUT + 8);
+            if disc_ok && payload_ok && !nothing_else {
+                cov_mark::hit!(union_decoder_with_another_write_not_proven);
+            }
+            disc_ok && payload_ok && nothing_else
+        })
+    })
+}
+
+/// A decoded enum argument's discriminant or payload marker
+/// ([`ENUM_DISC_MARK`], [`ENUM_PAYLOAD_MARK`]): a read of the argument, not
+/// a call, so a local holding it is never bound. The union's encoder must
+/// see the marker itself to read the pair back as the argument.
+fn is_enum_arg_part(e: &SorobanExpr) -> bool {
+    matches!(e, SorobanExpr::MethodCall { object, method, args }
+        if args.is_empty()
+            && (method == ENUM_DISC_MARK || method == ENUM_PAYLOAD_MARK)
+            && matches!(**object, SorobanExpr::Param(_)))
+}
+
+/// `a == b` is false on every path: one side is the discriminant of an
+/// absorbed enum argument ([`ENUM_DISC_MARK`]), always a variant index in
+/// `0..n`, and the other a constant outside that range: the out-of-line
+/// decode's failure sentinel, whose test leads to the wrapper's trap. A
+/// test against a variant index stays: that is a `match` on the argument,
+/// which the function's re-lift handles.
+fn enum_disc_never_equals(registry: &TypeRegistry, a: &StackVal, b: &StackVal) -> bool {
+    let disc_of = |v: &StackVal| match v {
+        StackVal::HostCallResult(e) => match &**e {
+            SorobanExpr::MethodCall { object, method, .. } if method == ENUM_DISC_MARK => {
+                match &**object {
+                    SorobanExpr::Param(p) => absorbed_enum_arg_union(p),
+                    _ => None,
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let (union_name, c) = match (disc_of(a), disc_of(b), b, a) {
+        (Some(u), _, StackVal::I64(c), _) | (_, Some(u), _, StackVal::I64(c)) => (u, *c),
+        _ => return false,
+    };
+    let Some(spec) = registry.unions.get(&union_name) else {
+        return false;
+    };
+    let outside = !(0..spec.cases.len() as i64).contains(&c);
+    if outside {
+        cov_mark::hit!(enum_decode_failure_test_folded);
+    }
+    outside
+}
+
 /// Exit a block normally (its `End` reached): keep the block's results, drop
 /// anything between them and the entry height.
 fn dk_exit_block(stack: &mut Vec<DkVal>, fr: &DkFrame) -> Option<()> {
@@ -32590,6 +32921,24 @@ struct DkEval<'m> {
     static_reads: Vec<(u32, u32)>,
     /// A static read whose bytes are not listed in `static_reads`.
     unlisted_static: bool,
+    /// `Some` = the host objects of a decode proof ([`union_decoder_proven`]):
+    /// [`DkVal::Opaque`] `id` indexes it, and the host's read-only `Vec`,
+    /// `Bytes` and `Symbol` queries on those objects are modeled. `None` =
+    /// any such import is out of model, as before.
+    objs: Option<Vec<DkObj>>,
+}
+
+/// A host object behind a [`DkVal::Opaque`] handle in a decode proof.
+#[derive(Clone, Debug, PartialEq)]
+enum DkObj {
+    /// A `Vec` of these elements.
+    Vec(Vec<DkVal>),
+    /// A `Bytes` object; its length only when the type fixes it (`BytesN`).
+    Bytes(Option<u32>),
+    /// A `Symbol` object (more than 9 characters) of this name.
+    Sym(String),
+    /// Any other object: nothing about it may be asked.
+    Other,
 }
 
 /// How far a [`DkEval`] run may go.
@@ -33395,6 +33744,11 @@ impl DkEval<'_> {
                 stack.push(DkVal::SymObj(name));
                 return Some(());
             }
+            // A decode proof's read-only queries on its own host objects.
+            if self.proto.is_none() && self.objs.is_some() {
+                let (hm, name) = (hf.module, hf.name.clone());
+                return self.objs_host_call(hm, &name, stack);
+            }
             // Outside protocol mode any other host import is out of model.
             self.proto.as_ref()?;
             let (hm, name) = (hf.module, hf.name.clone());
@@ -33547,6 +33901,79 @@ impl DkEval<'_> {
         Some(())
     }
 
+    /// The host queries a decode proof may make on its own objects
+    /// ([`DkEval::objs`]), modeled exactly: `vec_len`, `vec_get` in bounds,
+    /// `bytes_len` of a `Bytes` whose type fixes its length, and
+    /// `symbol_index_in_linear_memory` of a symbol in a static name table
+    /// (the host traps when it is absent: out of model here). Anything else
+    /// is out of model.
+    fn objs_host_call(&mut self, hm: HostModule, name: &str, stack: &mut Vec<DkVal>) -> Option<()> {
+        fn u32_val(n: u32) -> DkVal {
+            DkVal::I64(((u64::from(n) << 32) | TAG_U32) as i64)
+        }
+        fn u32_of(v: &DkVal) -> Option<u32> {
+            let x = dk_i64(v)? as u64;
+            (x & 0xFF == TAG_U32).then_some((x >> 32) as u32)
+        }
+        let obj = |ctx: &Self, v: &DkVal| -> Option<DkObj> {
+            let DkVal::Opaque { id, .. } = v else {
+                return None;
+            };
+            ctx.objs.as_ref()?.get(*id as usize).cloned()
+        };
+        match (hm, name) {
+            (HostModule::Vec, "vec_len") => {
+                let v = stack.pop()?;
+                let DkObj::Vec(elems) = obj(self, &v)? else {
+                    return None;
+                };
+                stack.push(u32_val(u32::try_from(elems.len()).ok()?));
+            }
+            (HostModule::Vec, "vec_get") => {
+                let i = u32_of(&stack.pop()?)?;
+                let v = stack.pop()?;
+                let DkObj::Vec(elems) = obj(self, &v)? else {
+                    return None;
+                };
+                stack.push(elems.get(i as usize)?.clone());
+            }
+            (HostModule::Buf, "bytes_len") => {
+                let v = stack.pop()?;
+                let DkObj::Bytes(Some(n)) = obj(self, &v)? else {
+                    return None;
+                };
+                stack.push(u32_val(n));
+            }
+            (HostModule::Buf, "symbol_index_in_linear_memory") => {
+                let len = u32_of(&stack.pop()?)?;
+                let ptr = u32_of(&stack.pop()?)?;
+                let sym = stack.pop()?;
+                if len == 0 || len > 64 {
+                    return None;
+                }
+                let names = self
+                    .module
+                    .data_sections
+                    .read_string_slice_array(ptr, len)?;
+                let idx = match &sym {
+                    DkVal::I64(x) => names
+                        .iter()
+                        .position(|n| encode_symbol_small(n) == Some(*x))?,
+                    DkVal::Opaque { tag: 74, .. } => {
+                        let DkObj::Sym(s) = obj(self, &sym)? else {
+                            return None;
+                        };
+                        names.iter().position(|n| *n == s)?
+                    }
+                    _ => return None,
+                };
+                stack.push(u32_val(u32::try_from(idx).ok()?));
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
     /// Interpret one function body. Outer `None` = anything out of model
     /// (bail the fold); inner value = the function's result (None for void).
     fn eval_call(&mut self, func_idx: u32, args: Vec<DkVal>, depth: u32) -> Option<Option<DkVal>> {
@@ -33642,6 +34069,10 @@ impl DkEval<'_> {
             }
             if let Some(handled) = self.proto_sym_op(ins, &mut stack) {
                 handled?;
+                ip += 1;
+                continue;
+            }
+            if dk_opaque_op(ins, &mut stack) {
                 ip += 1;
                 continue;
             }
@@ -33904,6 +34335,15 @@ impl DkEval<'_> {
                         DkVal::Sym(n) => self.proto_param_store(n, *off, val, 4)?,
                         _ => return None,
                     }
+                }
+                // The low half of a concrete i64, read back by `i32.load`
+                // (a decode proof's iterator length).
+                WI::I64Store32(off) if self.objs.is_some() => {
+                    let val = dk_i64(&stack.pop()?)?;
+                    let DkVal::StackPtr(o) = stack.pop()? else {
+                        return None;
+                    };
+                    self.store(o.checked_add(*off as i32)?, DkVal::I32(val as i32), 4);
                 }
                 WI::I64Store(off) => {
                     let val = stack.pop()?;
@@ -34285,6 +34725,7 @@ fn run_u128_helper(module: &WasmModule, func_idx: u32, x: u128) -> Option<u128> 
         proto: None,
         static_reads: Vec::new(),
         unlisted_static: false,
+        objs: None,
     };
     let args = vec![
         DkVal::StackPtr(OUT),
@@ -34363,6 +34804,7 @@ fn is_proven_muloti4(module: &WasmModule, func_idx: u32) -> bool {
             proto: None,
             static_reads: Vec::new(),
             unlisted_static: false,
+            objs: None,
         };
         let args = vec![
             DkVal::StackPtr(OUT),
@@ -35506,6 +35948,7 @@ fn load_struct_const_key(
                     proto: None,
                     static_reads: Vec::new(),
                     unlisted_static: false,
+                    objs: None,
                 };
                 match ev.eval_call(*t, vec![DkVal::I32(*x)], 0) {
                     Some(Some(result)) => dk_result_to_const_key(&result),
@@ -39753,6 +40196,7 @@ fn detect_fallible_keyed_int128_getter(
         proto: None,
         static_reads: Vec::new(),
         unlisted_static: false,
+        objs: None,
     };
     let Some(Some(result)) = ev.eval_call(*ctor, vec![DkVal::I32(index)], 0) else {
         return None;
@@ -53098,6 +53542,233 @@ mod tests {
         assert!(!source.contains("= true;"), "{source}");
     }
 
+    /// Issue #68: a contract may decode a union argument in a helper of
+    /// its own, `(out, val)`, and not in the function's body
+    /// (soroban-domains' `RecordKeys`, reflector's `Asset`). The helper is
+    /// proven to be that union's decoder by running it on every variant;
+    /// no other function of the module passes, and neither does the
+    /// decoder against another union.
+    #[test]
+    fn a_union_s_out_of_line_decoder_is_proven_by_running_it() {
+        let proven = |wasm: &[u8], union: &str| -> Vec<u32> {
+            let module = WasmModule::parse(wasm).expect("module parses");
+            let registry = TypeRegistry::from_wasm(wasm).expect("registry");
+            let spec = registry.unions.get(union).expect("the union");
+            let first = module.num_imported_functions;
+            (first..first + module.functions.len() as u32)
+                .filter(|f| union_decoder_proven(&module, *f, spec))
+                .collect()
+        };
+        let domains =
+            include_bytes!("../../../../benchmark-data/mainnet/soroban-domains-CATRNPHY.wasm");
+        assert_eq!(proven(domains, "RecordKeys"), [38]);
+        let reflector =
+            include_bytes!("../../../../benchmark-data/mainnet/reflector-CAFJZQWS.wasm");
+        assert_eq!(proven(reflector, "Asset"), [37]);
+        // soroban-domains' decoder does not decode reflector's `Asset`.
+        let module = WasmModule::parse(domains).expect("module parses");
+        let other = TypeRegistry::from_wasm(reflector).expect("registry");
+        assert!(!union_decoder_proven(
+            &module,
+            38,
+            other.unions.get("Asset").expect("the union")
+        ));
+    }
+
+    /// PR #308 review: a helper that decodes the union and also stores
+    /// something else through `out` is not the plain decoder. Absorbed, its
+    /// other write was dropped and the caller read the slot's old value.
+    #[test]
+    fn a_decoder_with_another_write_is_not_proven() {
+        let wasm =
+            include_bytes!("../../../../benchmark-data/mainnet/soroban-domains-CATRNPHY.wasm");
+        let mut module = WasmModule::parse(wasm).expect("module parses");
+        let registry = TypeRegistry::from_wasm(wasm).expect("registry");
+        let spec = registry.unions.get("RecordKeys").expect("the union");
+        assert!(union_decoder_proven(&module, 38, spec));
+        // The same decoder, storing 5 at `out + 16` first.
+        let decoder = (38 - module.num_imported_functions) as usize;
+        module.functions[decoder].body.splice(
+            0..0,
+            [
+                crate::wasm::ir::WasmInstr::LocalGet(0),
+                crate::wasm::ir::WasmInstr::I64Const(5),
+                crate::wasm::ir::WasmInstr::I64Store(16),
+            ],
+        );
+        cov_mark::check!(union_decoder_with_another_write_not_proven);
+        assert!(!union_decoder_proven(&module, 38, spec));
+    }
+
+    /// PR #308 review: the two cells a proven decode call leaves are
+    /// written through the slot write log, which an `if` joins its arms
+    /// from. Inserted into the slots directly, a call made in one arm only
+    /// left the argument's parts in the slots after the `if`, as if both
+    /// paths had decoded it.
+    #[test]
+    fn a_proven_decode_call_logs_the_cells_it_writes() {
+        let wasm =
+            include_bytes!("../../../../benchmark-data/mainnet/soroban-domains-CATRNPHY.wasm");
+        let module = WasmModule::parse(wasm).expect("module parses");
+        let registry = TypeRegistry::from_wasm(wasm).expect("registry");
+        let rt = None;
+        let mut ctx = LiftContext::new(&module, &registry, &[], &rt, vec![], 0);
+        FUNCTION_PARAMS.with(|m| {
+            *m.borrow_mut() = vec![FnParam {
+                name: "key".into(),
+                type_def: ScSpecTypeDef::Udt(stellar_xdr::ScSpecTypeUdt {
+                    name: "RecordKeys".try_into().expect("a name"),
+                }),
+            }]
+        });
+        let absorbed = {
+            cov_mark::check!(enum_decode_call_absorbed);
+            ctx.try_absorb_enum_decode_call(
+                38,
+                &[
+                    StackVal::FrameSlot(1, SlotOffset::at(16)),
+                    StackVal::Param("key".into()),
+                ],
+            )
+        };
+        FUNCTION_PARAMS.with(|m| m.borrow_mut().clear());
+        ABSORBED_ENUM_ARGS.with(|m| m.borrow_mut().clear());
+        assert_eq!(absorbed, Some(true));
+        let logged: Vec<((u32, i32), u32)> = ctx
+            .slot_write_log
+            .borrow()
+            .iter()
+            .map(|w| (w.key, w.width))
+            .collect();
+        assert_eq!(logged, [((1, 16), 8), ((1, 24), 8)]);
+    }
+
+    /// Issue #68: with its decoder proven, the argument a caller decodes
+    /// through it is the argument, and the key the caller builds back from
+    /// the decoded parts is the argument too: soroban-domains reads and
+    /// extends the record under `&key`, where the key was a hole.
+    #[test]
+    fn an_argument_decoded_by_a_helper_is_the_key_it_is_stored_under() {
+        let wasm =
+            include_bytes!("../../../../benchmark-data/mainnet/soroban-domains-CATRNPHY.wasm");
+        cov_mark::check!(enum_decode_call_absorbed);
+        cov_mark::check!(enum_decode_failure_test_folded);
+        // The stored record's own decode walks it with a `next` that tests
+        // exhaustion with `>=u`: lowered, it reads no element of the
+        // record as a part of the key.
+        cov_mark::check!(ge_u_next_lowered_at_a_known_index);
+        let source = crate::decompile(wasm).expect("decompiles");
+        let flat: String = source.split_whitespace().collect::<Vec<_>>().join(" ");
+        for read in [
+            "env.storage().persistent().has(&key)",
+            "env.storage().persistent().get::<_, Val>(&key)",
+            ".extend_ttl(&key, 17280, env.ledger().sequence() + 518400)",
+            "env.storage().persistent().has(&parent)",
+        ] {
+            assert!(flat.contains(read), "{read}\n{source}");
+        }
+        // The decoded parts are not read as an element of a stored record.
+        assert!(!flat.contains(".unwrap().get_unchecked(2)"), "{source}");
+    }
+
+    /// Issue #68: reflector looks its `asset` argument up in the stored
+    /// list, and goes on only where it is listed. With the argument known
+    /// the lookup is real code, so its test must be too: `prices` tests the
+    /// tag of the decoded index as `tag & 1`, which read as unknown and so
+    /// as a test that always passes; and `expires` loads the index ahead of
+    /// its test, where the lift's `.unwrap()` trapped before the contract's
+    /// `AssetMissing`.
+    #[test]
+    fn a_lookup_of_a_decoded_argument_keeps_its_not_found_test() {
+        let wasm = include_bytes!("../../../../benchmark-data/mainnet/reflector-CAFJZQWS.wasm");
+        cov_mark::check!(zero_or_one_select_masked_with_one);
+        cov_mark::check!(select_of_constants_as_a_test_folded);
+        cov_mark::check!(index_unwrap_bound_under_its_test);
+        let source = crate::decompile(wasm).expect("decompiles");
+        let body = |name: &str| -> String {
+            let at = source
+                .find(&format!("pub fn {name}("))
+                .expect("the function");
+            let end = source[at + 1..]
+                .find("\n    pub fn ")
+                .map_or(source.len(), |e| at + 1 + e);
+            source[at..end]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let prices = body("prices");
+        let found = "first_index_of(asset.clone()).is_some() {";
+        let at = prices.find(found).expect("the test in prices");
+        assert!(!prices[..at].contains(".unwrap();"), "{prices}");
+        assert!(prices[at..].contains("\"last_timestamp\""), "{prices}");
+        let expires = body("expires");
+        let missing = "first_index_of(asset.clone()).is_none() { panic_with_error!(&env, Error::AssetMissing); }";
+        let at = expires.find(missing).expect("the test in expires");
+        assert!(!expires[..at].contains(".unwrap()"), "{expires}");
+        let extend = body("extend_asset_ttl");
+        let at = extend.find(found).expect("the test in extend_asset_ttl");
+        assert!(
+            !extend[..at].contains("first_index_of(asset.clone()).unwrap()"),
+            "{extend}"
+        );
+        assert!(
+            extend[at..].contains("first_index_of(asset.clone()).unwrap()"),
+            "{extend}"
+        );
+    }
+
+    /// A `next` that tests exhaustion with `>=u`, walking the function's
+    /// own argument, is the decode of an enum argument in the function's
+    /// body: it stays inlined, and the `match` read from that walk keeps
+    /// every arm (lowered there, `test_constructor`'s `get` lost its
+    /// `Instance` arm).
+    #[test]
+    fn a_ge_u_next_over_an_argument_stays_inlined() {
+        let wasm = include_bytes!("../../../../tests/fixtures/test_constructor.wasm");
+        cov_mark::check!(ge_u_next_over_an_argument_left_inlined);
+        let source = crate::decompile(wasm).expect("decompiles");
+        let flat: String = source.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains("DataKey::Instance(_) => env.storage().instance().get(&key),"),
+            "{source}"
+        );
+    }
+
+    /// One of the constants 0 and 1 picked by a test, masked with 1, is
+    /// itself; any other operand of the mask is unknown as before.
+    #[test]
+    fn a_zero_or_one_select_masked_with_one_is_itself() {
+        let masked = |v: StackVal, mask_first: bool| {
+            let wasm = empty_lift_module();
+            let reg = empty_registry();
+            let rt = None;
+            let mut ctx = LiftContext::new(&wasm, &reg, &[], &rt, vec![], 0);
+            if mask_first {
+                ctx.stack.push(StackVal::I32(1));
+                ctx.stack.push(v);
+            } else {
+                ctx.stack.push(v);
+                ctx.stack.push(StackVal::I32(1));
+            }
+            ctx.lift_instruction(&crate::wasm::ir::WasmInstr::I32And);
+            ctx.stack.pop().expect("a value")
+        };
+        let pick = |then_val: i32, else_val: i32| StackVal::Select {
+            cond: Shared::new(StackVal::Param("c".into())),
+            then_val: Shared::new(StackVal::I32(then_val)),
+            else_val: Shared::new(StackVal::I32(else_val)),
+        };
+        for first in [false, true] {
+            cov_mark::check!(zero_or_one_select_masked_with_one);
+            assert_eq!(masked(pick(1, 0), first), pick(1, 0));
+            assert_eq!(masked(pick(0, 1), first), pick(0, 1));
+        }
+        // 2 has no low bit: the mask would change it.
+        assert_eq!(masked(pick(2, 0), false), StackVal::Unknown);
+        assert_eq!(masked(pick(1, 3), true), StackVal::Unknown);
+    }
+
     /// Issue #68: a key whose integer part is not recovered is named around
     /// the hole (aqua-rewards' `RewardInvDataV2(u32, u64)`): the variant is
     /// proven whatever the integers are. And the read under a key is under
@@ -53280,6 +53951,7 @@ mod tests {
                 proto: None,
                 static_reads: Vec::new(),
                 unlisted_static: false,
+                objs: None,
             };
             ev.store(8, DkVal::Arg(0), 8);
             if record {
@@ -53647,6 +54319,7 @@ mod tests {
                 proto: None,
                 static_reads: Vec::new(),
                 unlisted_static: false,
+                objs: None,
             };
             ev.store(4, DkVal::Arg(0), 4);
             ev.run_instrs(&body, &mut [DkVal::StackPtr(0)], 1, 0)
@@ -60530,6 +61203,7 @@ mod tests {
                 proto: None,
                 static_reads: Vec::new(),
                 unlisted_static: false,
+                objs: None,
             };
             ev.eval_call(target, vec![DkVal::I32(arg)], 0)
         };
@@ -62722,6 +63396,7 @@ mod tests {
                 proto: None,
                 static_reads: Vec::new(),
                 unlisted_static: false,
+                objs: None,
             };
             ev.eval_call(disp, vec![sel, payload], 0)
         };
@@ -63736,6 +64411,7 @@ mod tests {
             proto: None,
             static_reads: Vec::new(),
             unlisted_static: false,
+            objs: None,
         };
         ev.store(0, DkVal::I64(0x1122334455667788), 8);
         ev.store(16, DkVal::Arg(0), 8);
@@ -64113,6 +64789,7 @@ mod tests {
             proto: None,
             static_reads: Vec::new(),
             unlisted_static: false,
+            objs: None,
         };
         assert!(ev.eval_call(9, vec![DkVal::I32(1)], 0).is_none());
     }
