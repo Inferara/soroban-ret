@@ -18,8 +18,8 @@ A slot only the then arm stored to was already marked at the join, and a
 read after the `if` that still saw the arm's value was a hole. A slot
 only the `else` arm stored to was left as that arm left it, for every
 path. It is now marked the same way where the then arm falls through.
-Where the then arm ends the call, only the else path reaches the read
-and the value stands; where the `else` arm ends the call, the read is a
+Where the then arm ends the call, on its own or on both paths of an `if`
+inside it, only the else path reaches the read and the value stands; where the `else` arm ends the call, the read is a
 hole, since the then path never made that value.
 
 One case is left as it was: an `if` that yields a value. An encoder

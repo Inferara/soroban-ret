@@ -15592,8 +15592,11 @@ impl<'a> LiftContext<'a> {
                     // and the payload in a slot on its `else` path, and the
                     // payload is read where the status says it is there.
                     if !matches!(block_type, crate::wasm::ir::BlockType::Value(_)) {
-                        let then_term = then_stmts.iter().any(is_terminator_stmt);
-                        let else_term = else_stmts.iter().any(is_terminator_stmt);
+                        // An arm also ends where an `if` of its own ends
+                        // on both paths; looking at its top-level
+                        // statements only made the value a hole there.
+                        let then_term = then_stmts.iter().any(ends_every_path);
+                        let else_term = else_stmts.iter().any(ends_every_path);
                         // Key, what it held before the arm, what the arm
                         // left, and whether a followed call first wrote it.
                         type ArmWrite = ((u32, i32), Option<StackVal>, StackVal, bool);
@@ -43356,6 +43359,18 @@ fn is_terminator_stmt(s: &SorobanStmt) -> bool {
     )
 }
 
+/// True for a statement nothing runs after: a terminator, or an `if` whose
+/// two arms each hold such a statement.
+fn ends_every_path(s: &SorobanStmt) -> bool {
+    is_terminator_stmt(s)
+        || matches!(
+            s,
+            SorobanStmt::If { then_body, else_body, .. }
+                if then_body.iter().any(ends_every_path)
+                    && else_body.iter().any(ends_every_path)
+        )
+}
+
 /// Pre-optimization recovery of the SDK `Vec<i64>` fold idiom inside a
 /// tuple-payload `match` arm (udt::add UdtD).
 ///
@@ -68668,6 +68683,40 @@ mod tests {
         }
     }
 
+    /// The statements of a whole function that returns a `u32`, lifted as
+    /// a contract function is: the slot holds 7, `then` is the then arm of
+    /// an `if` on the first argument whose `else` arm stores 5, and the
+    /// slot is stored with `$put` after it. A `return` leaves a statement
+    /// only on this path.
+    fn stored_after_a_then_arm(then: &str) -> String {
+        let wat = format!(
+            r#"(module
+                (import "l" "_" (func $put (param i64 i64 i64) (result i64)))
+                (memory 1)
+                (global $sp (mut i32) (i32.const 1048576))
+                (func $caller (param $c i64) (param $n i64) (result i64) (local $f i32)
+                    global.get $sp i32.const 16 i32.sub local.tee $f global.set $sp
+                    {STORE_7}
+                    local.get $c i64.const 1 i64.eq
+                    if {then} else {STORE_5} end
+                    i64.const 14
+                    local.get $f i64.load offset=8
+                    i64.const 1
+                    call $put drop
+                    local.get $f i32.const 16 i32.add global.set $sp
+                    i64.const 12884901892))"#
+        );
+        let wasm = wat::parse_str(wat).expect("wat parses");
+        let m = WasmModule::parse(&wasm).expect("module parses");
+        let params = ["c", "n"].map(|name| FnParam {
+            name: name.into(),
+            type_def: ScSpecTypeDef::Bool,
+        });
+        let lifted =
+            lift_function_body(&m, &empty_registry(), 1, &params, &Some(ScSpecTypeDef::U32));
+        format!("{:?}", lifted.stmts)
+    }
+
     const CALL_WRITE: &str = "local.get $f i32.const 8 i32.add call $write";
     const STORE_5: &str = "local.get $f i64.const 21474836484 i64.store offset=8";
     const STORE_7: &str = "local.get $f i64.const 30064771076 i64.store offset=8";
@@ -68887,6 +68936,41 @@ mod tests {
                 "{STORE_7} local.get $c if unreachable else {STORE_5} end"
             )),
             "U32Literal(5)"
+        );
+    }
+
+    /// Issue #305: a then arm that ends the call on each path of an `if` of
+    /// its own does not fall through either, so the else arm's value stands
+    /// after the outer `if`. Only the arm's top-level statements were
+    /// looked at, and the value became a hole.
+    #[test]
+    fn a_then_arm_that_ends_the_call_in_both_arms_of_an_if_leaves_the_else_value() {
+        cov_mark::check_count!(else_only_slot_write_tainted, 0);
+        const ONE: &str = "i64.const 4294967300 return";
+        const TWO: &str = "i64.const 8589934596 return";
+        for then in [
+            format!("local.get $n i64.const 1 i64.eq if {ONE} else {TWO} end"),
+            format!("local.get $n i64.const 1 i64.eq if {ONE} else unreachable end"),
+        ] {
+            let stmts = stored_after_a_then_arm(&then);
+            assert!(
+                stmts.contains("key: I64Literal(14), value: U32Literal(5) }"),
+                "{stmts}"
+            );
+        }
+    }
+
+    /// Issue #305: a then arm whose inner `if` ends the call in one arm
+    /// only does fall through, and the slot is unknown after the `if`.
+    #[test]
+    fn a_then_arm_that_ends_the_call_in_one_arm_of_an_if_falls_through() {
+        cov_mark::check!(else_only_slot_write_tainted);
+        let stmts = stored_after_a_then_arm(
+            "local.get $n i64.const 1 i64.eq if i64.const 4294967300 return end",
+        );
+        assert!(
+            stmts.contains("key: I64Literal(14), value: UnknownVal }"),
+            "{stmts}"
         );
     }
 
