@@ -7,6 +7,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — an enum argument decoded by a helper of the contract's own is the argument (issue #68)
+
+```rust
+// soroban-domains, `update_address(env, key: RecordKeys, address)`: before
+if !env.storage().persistent().has::<soroban_sdk::Val>(todo!("unknown value")) {
+// after
+if !env.storage().persistent().has(&key) {
+```
+
+The SDK decodes a union argument where the function uses it. Some builds
+keep that decode in one helper, `(out, value)`, that every function with
+such an argument calls. Followed like any other call, the helper left
+the variant and its payload unknown, and the storage key the function
+builds back from them was a hole.
+
+The helper is now proven to be the union's decoder by running it: once
+for each variant and each kind of payload, on a value the run knows only
+the type of, checking that it writes the variant's index and hands the
+payload through unchanged. A proven call leaves the argument's variant
+and payload as the argument's own, and the key built back from them
+reads as the argument (the existing proof of the union's encoder). The
+test of the decoder's failure code is one the SDK's decode of the
+argument makes again.
+
+soroban-domains has 6 storage calls with a lost key where it had 18, and
+210 holes where it had 246. Over the 24 mainnet contracts, 44 of 5043
+storage calls have a lost key, down from 56.
+
+Both reflector builds call such a helper for their `asset` argument, and
+their lookups of it in the stored list are now real code (98 holes each,
+from 107). Two faults that a hole in the argument had hidden came out
+with it, and are fixed here:
+
+- `prices` tests whether the asset is listed as `tag & 1`. The mask of a
+  0-or-1 value read as unknown, an unknown test reads as one that always
+  passes, and the function went on to trap where the contract returns
+  `None`. One of the constants 0 and 1 picked by a test, masked with 1,
+  is now itself.
+- `expires` and `extend_asset_ttl` load the found index ahead of their
+  test for "not listed". The lift names that index `.unwrap()`, and bound
+  where it was loaded it trapped before the contract's `AssetMissing`.
+  Right before the `if` on whether the index was found, it is now bound
+  under that test.
+
+The equivalence gate caught both: 137 cases of one reflector build
+failed differently from the contract. With the fixes neither build has
+any, and 698 of each build's 1280 cases match where 637 did.
+
+Also here: one of two integer constants picked by a `bool` and used as
+an `if`'s test is that `bool` (`if if found { 1 } else { 0 } {` did not
+compile), and a vector iterator's `next` that tests for its end with
+`>=u` is read at a known index as the other build's is, except over the
+function's own argument, where the enum decode in the function's body
+reads it.
+
+Over the whole equivalence gate: 0 divergences, and 22221 cases reach a
+hole where 22343 did, in the same 233 functions.
+
+Not recovered: reflector's `lastprice` still reads the index with no
+test for "not listed" around it, that test lost another way.
+
 ### Fixed — a contract error a function raises in one place only was dropped with its check (issue #66)
 
 ```rust

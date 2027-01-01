@@ -198,6 +198,7 @@ fn optimize_stmts_inner(stmts: Vec<SorobanStmt>, preserve_orphans: bool) -> Vec<
     );
     let stmts = fold_constants(stmts);
     log::trace!("Optimizer pass: fold_constants ({} stmts)", stmts.len());
+    let stmts = crate::ir::correctness::bind_a_found_index_under_its_test(stmts);
     let stmts = fold_constant_conditions(stmts);
     log::trace!(
         "Optimizer pass: fold_constant_conditions ({} stmts)",
@@ -5381,7 +5382,19 @@ fn fold_stmt(stmt: SorobanStmt) -> SorobanStmt {
             then_body,
             else_body,
         } => SorobanStmt::If {
-            condition: fold_expr(condition),
+            condition: {
+                // A test is taken where its value is not zero, so one of two
+                // integer constants picked by a `bool` is a test of that
+                // `bool`: `if (c ? 1 : 0)` is `if c`.
+                let condition = fold_expr(condition);
+                match fold_select_const_compare(&condition, &SorobanExpr::I32Literal(0), false) {
+                    Some(test) => {
+                        cov_mark::hit!(select_of_constants_as_a_test_folded);
+                        test
+                    }
+                    None => condition,
+                }
+            },
             then_body: fold_constants(then_body),
             else_body: fold_constants(else_body),
         },
@@ -15748,6 +15761,51 @@ mod tests {
                 lit(500)
             )),
             SorobanExpr::Eq(..)
+        ));
+    }
+
+    /// A test is taken where its value is not zero, so one of two integer
+    /// constants picked by a `bool`, standing as an `if`'s test, is a test
+    /// of that `bool` (issue #68: `if if found { 1 } else { 0 } {` did not
+    /// compile).
+    #[test]
+    fn a_two_constant_select_as_an_if_test_is_its_condition() {
+        let has = || {
+            SorobanExpr::Lt(
+                Box::new(SorobanExpr::Param("a".into())),
+                Box::new(SorobanExpr::Param("b".into())),
+            )
+        };
+        let test_of = |cond: SorobanExpr, then_val: i32, else_val: i32| {
+            let stmt = fold_stmt(SorobanStmt::If {
+                condition: SorobanExpr::Select {
+                    cond: Box::new(cond),
+                    then_val: Box::new(SorobanExpr::I32Literal(then_val)),
+                    else_val: Box::new(SorobanExpr::I32Literal(else_val)),
+                },
+                then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+                else_body: vec![],
+            });
+            match stmt {
+                SorobanStmt::If { condition, .. } => condition,
+                other => panic!("{other:?}"),
+            }
+        };
+        {
+            cov_mark::check_count!(select_of_constants_as_a_test_folded, 3);
+            assert!(matches!(test_of(has(), 1, 0), SorobanExpr::Lt(..)));
+            assert!(matches!(test_of(has(), 0, 1), SorobanExpr::Ge(..)));
+            // Neither constant is zero: the test always holds.
+            assert!(matches!(
+                test_of(has(), 1, 2),
+                SorobanExpr::BoolLiteral(true)
+            ));
+        }
+        // A condition that is not a `bool` cannot stand as the test.
+        cov_mark::check_count!(select_of_constants_as_a_test_folded, 0);
+        assert!(matches!(
+            test_of(SorobanExpr::Param("n".into()), 1, 0),
+            SorobanExpr::Select { .. }
         ));
     }
 

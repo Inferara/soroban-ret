@@ -431,7 +431,15 @@ const EXECUTED_FN_FLOOR: usize = 616;
 /// fixture's `sum_authed` goes from 48.4% of its contract's 744 cases
 /// matching to 82.3%: its `TooBig` failure matches, where every case
 /// stopped at the unknown test the body stood under.
-const HOLE_CASE_CEILING: usize = 22350;
+///
+/// 22230 with an enum argument decoded by a helper of the contract's own
+/// read as the argument (issue #68), measured at 22221. Each reflector
+/// build goes from 49.8% of its 1280 cases matching to 54.5%: its lookups
+/// of the `asset` argument in the stored list are real code, and a call
+/// for an asset that is not listed fails or returns `None` as the
+/// contract does. soroban-domains stays at 19.0% of 2352: its recovered
+/// keys are read in functions whose cases still stop at a hole first.
+const HOLE_CASE_CEILING: usize = 22230;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
