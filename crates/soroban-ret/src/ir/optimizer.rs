@@ -1089,6 +1089,16 @@ fn fill_sole_unknown_in_consumer(stmt: &SorobanStmt, repl: &SorobanExpr) -> Opti
             mutable: *mutable,
             value: try_fill(value, repl)?,
         }),
+        // What a variable two arms set holds is not known to be the length,
+        // nor a `u32` like it: the code after may take it as a wider number
+        // (PR #311 review).
+        SorobanStmt::Assign { target, value }
+            if *value == SorobanExpr::UnknownVal
+                && crate::pattern::lifter::join_id(target).is_some() =>
+        {
+            cov_mark::hit!(length_not_guessed_into_a_join);
+            None
+        }
         SorobanStmt::Assign { target, value } => Some(SorobanStmt::Assign {
             target: target.clone(),
             value: try_fill(value, repl)?,

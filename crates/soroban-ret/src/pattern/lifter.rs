@@ -2541,7 +2541,7 @@ impl<'a> LiftContext<'a> {
         // Only a body with both, or with copies, can read a slot it later
         // rewrites: no copy of the shared state for the rest.
         let snap = ((!loads.is_empty() && !stores.is_empty()) || copies)
-            .then(|| Box::new(self.snapshot_shared()));
+            .then(|| Box::new((self.snapshot_shared(), JoinUses::with(|u| u.clone()))));
         let pre_rpos = self.slot_read_log.borrow().len();
         let pre_wpos = self.slot_write_log.borrow().len();
         let join_ctr = JOIN_BINDING_CTR.with(|c| c.get());
@@ -2564,7 +2564,9 @@ impl<'a> LiftContext<'a> {
             eprintln!("[LOOPSTALE] {:?} loop={}", stale, self.loop_depth);
         }
         drop(ctx);
-        self.restore_shared(*snap);
+        let (snap, join_uses) = *snap;
+        self.restore_shared(snap);
+        JoinUses::with(|u| *u = join_uses);
         JOIN_BINDING_CTR.with(|c| c.set(join_ctr));
         GUARD_HOLED_SLOTS.with(|r| r.borrow_mut().extend(stale.iter().copied()));
         for key in stale {
@@ -4970,7 +4972,7 @@ impl<'a> LiftContext<'a> {
                     )
                 }),
                 then_val: Shared::new(failed),
-                else_val: Shared::new(value.clone()),
+                else_val: Shared::new(JoinUses::number(value, "u32")),
             },
         };
         cov_mark::hit!(result_u32_encode_by_its_status);
@@ -9467,7 +9469,7 @@ impl<'a> LiftContext<'a> {
                         raw_args.push(self.stack.pop().unwrap_or(StackVal::Unknown));
                     }
                     raw_args.reverse();
-                    note_host_call_args(host_fn, &raw_args);
+                    note_host_call_args(host_fn, &mut raw_args);
 
                     // 128-bit limb tracking (i128/u128 soft-arith reconstruction).
                     // `obj_to_*128_lo64/hi64` extract a limb of a 128-bit value;
@@ -12116,6 +12118,19 @@ impl<'a> LiftContext<'a> {
                             hi: to_u64(&b) == Some(63),
                         });
                     }
+                    // A `u32` parameter decoded with its top bit as the sign.
+                    (StackVal::Param(name), _)
+                        if to_u64(&b) == Some(32)
+                            && plain_int_type(&SorobanExpr::Param(name.clone())) == Some("u32") =>
+                    {
+                        cov_mark::hit!(u32_param_read_signed);
+                        self.stack.push(StackVal::HostCallResult(Shared::new(
+                            SorobanExpr::CastAs {
+                                value: Box::new(SorobanExpr::Param(name.clone())),
+                                target_type: "i32".to_string(),
+                            },
+                        )));
+                    }
                     // Preserve Param/HostCallResult identity through shifts (e.g., >> 8 for I64Small Val-decode).
                     _ if matches!(a, StackVal::Param(_) | StackVal::HostCallResult(_)) => {
                         self.stack.push(a)
@@ -12146,8 +12161,11 @@ impl<'a> LiftContext<'a> {
                 }
             }
             WasmInstr::I64ExtendI32S | WasmInstr::I64ExtendI32U => {
-                let v = self.stack.pop().unwrap_or(StackVal::Unknown);
-                self.stack.push(v);
+                if let Some(v) = self.stack.last() {
+                    JoinUses::widen(v, matches!(instr, WasmInstr::I64ExtendI32S));
+                } else {
+                    self.stack.push(StackVal::Unknown);
+                }
             }
 
             // Memory loads/stores
@@ -14970,6 +14988,8 @@ impl<'a> LiftContext<'a> {
                                         crate::wasm::ir::WasmInstr::Unreachable
                                     ))
                                 )
+                                // Nothing leaves ahead of it.
+                                && !branch_escapes(post, 0)
                                 && acts_beyond_reads(self.wasm_module, post)
                                 && acts_beyond_reads(self.wasm_module, &blocks[i + 1..])
                             {
@@ -22154,32 +22174,186 @@ fn decode_returned_u32_sums(stmts: &mut [SorobanStmt], params: &[FnParam]) {
 /// What the variables two arms set are to the code after them, found from
 /// how it uses them while it is walked (PR #311 review: read off the
 /// constants the arms leave, `25611` stood for an `i128` of 100).
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct JoinUses {
-    /// Handed to the host, or returned, as they are: each holds a `Val`.
+    /// Handed to the host, returned, or put in a list or a struct as they
+    /// are: each holds a `Val`.
     vals: HashSet<u32>,
-    /// Encoded first: each holds a number of this type.
+    /// Encoded first: each holds a number of this type, its own, whatever
+    /// type it is widened to on the way.
     numbers: HashMap<u32, &'static str>,
+    /// Used as two things that are not told apart.
+    unclear: HashSet<u32>,
+    /// Widened from 32 bits to 64: whether with the sign, and `None` where
+    /// both ways.
+    widened: HashMap<u32, Option<bool>>,
+    /// The type of a number some arm sets the variable to
+    /// ([`plain_int_type`]).
+    arm_types: HashMap<u32, &'static str>,
     /// Set to a constant by some arm.
     constant_arms: HashSet<u32>,
 }
 
 impl JoinUses {
+    fn with<T>(f: impl FnOnce(&mut JoinUses) -> T) -> T {
+        JOIN_USES.with(|u| f(&mut u.borrow_mut()))
+    }
+
     fn val(v: &StackVal) {
         if let Some(id) = join_binding(v) {
-            JOIN_USES.with(|u| u.borrow_mut().vals.insert(id));
+            Self::with(|u| u.vals.insert(id));
         }
     }
 
     /// `v` is a variable some arm sets to a constant.
     fn has_constant_arm(v: &StackVal) -> bool {
-        join_binding(v).is_some_and(|id| JOIN_USES.with(|u| u.borrow().constant_arms.contains(&id)))
+        join_binding(v).is_some_and(|id| Self::with(|u| u.constant_arms.contains(&id)))
     }
 
-    fn number(v: &StackVal, ty: &'static str) {
+    /// An `i64.extend_i32_s` or `_u` of `v`.
+    fn widen(v: &StackVal, signed: bool) {
         if let Some(id) = join_binding(v) {
-            JOIN_USES.with(|u| u.borrow_mut().numbers.insert(id, ty));
+            Self::with(|u| {
+                u.widened
+                    .entry(id)
+                    .and_modify(|s| *s = s.filter(|s| *s == signed))
+                    .or_insert(Some(signed));
+            });
         }
+    }
+
+    /// The variable `id` is set to `x` in one arm and to `y` in the other.
+    fn arms(id: u32, x: &StackVal, y: &StackVal) {
+        let ty = |v: &StackVal| {
+            let v = match v {
+                StackVal::I128Limb { value, hi: false } => value,
+                _ => v,
+            };
+            if let Some(from) = join_binding(v) {
+                return Self::with(|u| {
+                    u.arm_types
+                        .get(&from)
+                        .or_else(|| u.numbers.get(&from))
+                        .copied()
+                });
+            }
+            match v {
+                StackVal::Param(name) => plain_int_type(&SorobanExpr::Param(name.clone())),
+                StackVal::HostCallResult(e) => plain_int_type(e),
+                _ => None,
+            }
+        };
+        if let Some(ty) = ty(x).or_else(|| ty(y)) {
+            Self::with(|u| u.arm_types.insert(id, ty));
+        }
+        if [x, y]
+            .iter()
+            .any(|v| to_u64(v).is_some() || Self::has_constant_arm(v))
+        {
+            Self::with(|u| u.constant_arms.insert(id));
+        }
+    }
+
+    /// `v`, encoded as a `ty`, as the value of that type: the variable, or a
+    /// cast of it where its own type is another one (`var as u64` of a `u32`,
+    /// `var as u32` of a test). Anything but a variable two arms set is
+    /// itself.
+    fn number(v: &StackVal, ty: &'static str) -> StackVal {
+        let Some(id) = join_binding(v) else {
+            return v.clone();
+        };
+        let cast = |value: SorobanExpr, ty: &str| SorobanExpr::CastAs {
+            value: Box::new(value),
+            target_type: ty.to_string(),
+        };
+        let word = |e| StackVal::HostCallResult(Shared::new(e));
+        let whole = SorobanExpr::Local(id);
+        if bool_join_binding(v).is_some() {
+            cov_mark::hit!(encoded_test_is_a_number);
+            return word(cast(whole, ty));
+        }
+        let narrow = |ty: &str| matches!(ty, "u32" | "i32");
+        let wide128 = |ty: &str| matches!(ty, "u128" | "i128");
+        let widened = Self::with(|u| u.widened.get(&id).copied());
+        // What the code reads the variable as, ahead of the widening.
+        let read = match widened {
+            Some(_) if narrow(ty) => ty,
+            Some(Some(true)) => "i32",
+            Some(Some(false)) => "u32",
+            Some(None) => {
+                cov_mark::hit!(joined_number_widened_both_ways);
+                Self::with(|u| u.unclear.insert(id));
+                return StackVal::Unknown;
+            }
+            None => ty,
+        };
+        let own = Self::with(|u| {
+            let arm = u.arm_types.get(&id).copied();
+            *u.numbers.entry(id).or_insert(arm.unwrap_or(read))
+        });
+        // The high half of a 64-bit number made a 128-bit one is not seen
+        // here.
+        if widened.is_none() && wide128(ty) && matches!(own, "u64" | "i64" | "i32") {
+            cov_mark::hit!(joined_number_of_an_unseen_half);
+            Self::with(|u| u.unclear.insert(id));
+            return StackVal::Unknown;
+        }
+        if own == ty {
+            return v.clone();
+        }
+        cov_mark::hit!(joined_number_widened);
+        let (value, at) = if own != read && narrow(own) && narrow(read) {
+            (cast(whole, read), read)
+        } else {
+            (whole, own)
+        };
+        word(if at == ty { value } else { cast(value, ty) })
+    }
+}
+
+/// The integer type `e` is known to have: a parameter's, a read's, a
+/// length's, a cast's. `None` for arithmetic, which a wider type may have
+/// been computed in.
+fn plain_int_type(e: &SorobanExpr) -> Option<&'static str> {
+    use SorobanExpr as E;
+    let named = |ty: &str| {
+        ["u32", "i32", "u64", "i64", "u128", "i128"]
+            .into_iter()
+            .find(|t| *t == ty)
+    };
+    match e {
+        E::Param(name) => FUNCTION_PARAMS.with(|p| {
+            Some(
+                match p.borrow().iter().find(|p| p.name == *name)?.type_def {
+                    ScSpecTypeDef::U32 => "u32",
+                    ScSpecTypeDef::I32 => "i32",
+                    ScSpecTypeDef::U64 => "u64",
+                    ScSpecTypeDef::I64 => "i64",
+                    ScSpecTypeDef::U128 => "u128",
+                    ScSpecTypeDef::I128 => "i128",
+                    _ => return None,
+                },
+            )
+        }),
+        E::CastAs { target_type, .. } => named(target_type),
+        // Renders as its value.
+        E::ValConvert { value, target_type } => {
+            plain_int_type(value).or_else(|| named(target_type))
+        }
+        E::MethodCall { method, args, .. } if method == "len" && args.is_empty() => Some("u32"),
+        E::LedgerSequence | E::MaxLiveUntilLedger => Some("u32"),
+        E::LedgerTimestamp => Some("u64"),
+        E::Add(..) | E::Sub(..) | E::Mul(..) | E::Div(..) | E::Rem(..) => None,
+        _ => FUNCTION_PARAMS.with(|p| {
+            let p = p.borrow();
+            if is_u32_expr(e, &p) {
+                Some("u32")
+            } else if is_u64_expr(e, &p) {
+                Some("u64")
+            } else {
+                None
+            }
+        }),
     }
 }
 
@@ -22199,19 +22373,21 @@ fn join_binding(v: &StackVal) -> Option<u32> {
 
 /// The arguments of a host call, each a `Val` or a plain number
 /// ([`plain_integer_params`]).
-fn note_host_call_args(host_fn: &crate::wasm::imports::HostFunction, args: &[StackVal]) {
+fn note_host_call_args(host_fn: &crate::wasm::imports::HostFunction, args: &mut [StackVal]) {
     match plain_integer_params(host_fn) {
         None => args.iter().for_each(JoinUses::val),
-        Some(signed) if args.len() == 1 => {
-            JoinUses::number(&args[0], if signed[0] { "i64" } else { "u64" });
+        // The halves of a wider number are none themselves.
+        Some(_) if host_fn.name.ends_with("_pieces") => {}
+        Some(signed) => {
+            for (arg, signed) in args.iter_mut().zip(signed) {
+                *arg = JoinUses::number(arg, if *signed { "i64" } else { "u64" });
+            }
         }
-        Some(_) => {}
     }
 }
 
 /// The two operands of an `i64.or` that makes a small `Val` of a number in a
-/// variable: `var << 32 | 4` of a `u32`, `var << 8 | 6` of a `u64`. A test
-/// so encoded is the number `0` or `1`, and is given as one.
+/// variable: `var << 32 | 4` of a `u32`, `var << 8 | 6` of a `u64`.
 fn note_small_val_encode(stack: &mut [StackVal]) {
     let [.., a, b] = stack else {
         return;
@@ -22230,15 +22406,12 @@ fn note_small_val_encode(stack: &mut [StackVal]) {
             (Some(TAG_I128_SMALL), Some(8)) => "i128",
             _ => continue,
         };
-        if let Some(id) = bool_join_binding(x) {
-            cov_mark::hit!(encoded_test_is_a_number);
-            let number = StackVal::HostCallResult(Shared::new(SorobanExpr::CastAs {
-                value: Box::new(SorobanExpr::Local(id)),
-                target_type: ty.to_string(),
-            }));
-            *word = StackVal::BinOp(Shared::new(number), BinOper::Shl, by.clone());
-        } else {
-            JoinUses::number(x, ty);
+        if join_binding(x).is_some() {
+            *word = StackVal::BinOp(
+                Shared::new(JoinUses::number(x, ty)),
+                BinOper::Shl,
+                by.clone(),
+            );
         }
         return;
     }
@@ -22271,182 +22444,287 @@ fn typed_val_constant(v: i64, registry: &TypeRegistry) -> Option<SorobanExpr> {
     })
 }
 
-/// The uses the statements show: a variable a contract function returns, and
-/// does not encode, is a `Val`, and one copied to another is what that is.
-/// A `Result`'s number, whose status says what it is, is neither.
-fn note_returned_and_copied_joins(
-    stmts: &[SorobanStmt],
-    returns_result: bool,
-    uses: &mut JoinUses,
-) {
-    fn sources(e: &SorobanExpr, out: &mut Vec<u32>) {
+/// The uses only the statements show: where a variable two arms set stands
+/// for a value, and which other one it is copied to.
+#[derive(Default)]
+struct JoinPlaces {
+    /// Stands for a value, not for an operand of arithmetic or of a test.
+    values: HashSet<u32>,
+    /// An operand of arithmetic or of a test.
+    operands: HashSet<u32>,
+    /// `(to, from)`.
+    copies: Vec<(u32, u32)>,
+}
+
+impl JoinPlaces {
+    /// `e`, standing for a value where `value`, else an operand.
+    fn expr(&mut self, e: &SorobanExpr, value: bool) {
+        use SorobanExpr as E;
         match e {
-            SorobanExpr::Local(id) if *id > JOIN_BINDING_BASE => out.push(*id),
-            SorobanExpr::Select {
-                then_val, else_val, ..
-            } => {
-                sources(then_val, out);
-                sources(else_val, out);
+            E::Local(id) if *id > JOIN_BINDING_BASE => {
+                if value {
+                    self.values.insert(*id);
+                } else {
+                    self.operands.insert(*id);
+                }
             }
-            _ => {}
+            E::Select {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                self.expr(cond, false);
+                self.expr(then_val, value);
+                self.expr(else_val, value);
+            }
+            E::CastAs { value: inner, .. } => self.expr(inner, false),
+            _ => {
+                let operand = matches!(
+                    e,
+                    E::Add(..)
+                        | E::Sub(..)
+                        | E::Mul(..)
+                        | E::Div(..)
+                        | E::Rem(..)
+                        | E::Shl(..)
+                        | E::Eq(..)
+                        | E::Ne(..)
+                        | E::Lt(..)
+                        | E::Le(..)
+                        | E::Gt(..)
+                        | E::Ge(..)
+                        | E::And(..)
+                        | E::Or(..)
+                        | E::Not(..)
+                );
+                if let E::StorageGet {
+                    on_missing: Some(d),
+                    ..
+                } = e
+                {
+                    self.expr(d, true);
+                }
+                let inner = std::cell::RefCell::new(Vec::new());
+                let _ = crate::ir::correctness::map_subexprs(e.clone(), &|x| {
+                    inner.borrow_mut().push(x.clone());
+                    x
+                });
+                for x in inner.into_inner() {
+                    self.expr(&x, !operand);
+                }
+            }
         }
     }
-    fn walk(stmts: &[SorobanStmt], returned: &mut Vec<u32>, copies: &mut Vec<(u32, u32)>) {
+
+    /// The value a variable `to` is set to: one it is a copy of is what `to`
+    /// is.
+    fn copy(&mut self, to: Option<u32>, e: &SorobanExpr) {
+        match (e, to) {
+            (SorobanExpr::Local(from), Some(to)) if *from > JOIN_BINDING_BASE => {
+                self.copies.push((to, *from));
+            }
+            (
+                SorobanExpr::Select {
+                    cond,
+                    then_val,
+                    else_val,
+                },
+                _,
+            ) => {
+                self.expr(cond, false);
+                self.copy(to, then_val);
+                self.copy(to, else_val);
+            }
+            _ => self.expr(e, true),
+        }
+    }
+
+    fn stmts(&mut self, stmts: &[SorobanStmt]) {
         for s in stmts {
             match s {
-                SorobanStmt::Return(Some(e)) => sources(e, returned),
+                SorobanStmt::Expr(e) | SorobanStmt::Return(Some(e)) => self.expr(e, true),
                 SorobanStmt::Assign {
                     target: name,
                     value,
                 }
                 | SorobanStmt::Let { name, value, .. } => {
-                    let Some(to) = name.strip_prefix("var_").and_then(|n| n.parse().ok()) else {
-                        continue;
-                    };
-                    let mut from = Vec::new();
-                    sources(value, &mut from);
-                    copies.extend(from.into_iter().map(|f| (to, f)));
+                    self.copy(join_id(name), value);
                 }
                 SorobanStmt::If {
+                    condition,
                     then_body,
                     else_body,
-                    ..
                 } => {
-                    walk(then_body, returned, copies);
-                    walk(else_body, returned, copies);
+                    self.expr(condition, false);
+                    self.stmts(then_body);
+                    self.stmts(else_body);
                 }
-                SorobanStmt::Match { arms, .. } => {
+                SorobanStmt::Match { scrutinee, arms } => {
+                    self.expr(scrutinee, false);
                     for arm in arms {
-                        walk(&arm.body, returned, copies);
+                        self.stmts(&arm.body);
                     }
                 }
-                SorobanStmt::Loop { body } | SorobanStmt::Block(body) => {
-                    walk(body, returned, copies)
+                SorobanStmt::For {
+                    start, end, body, ..
+                } => {
+                    self.expr(start, false);
+                    self.expr(end, false);
+                    self.stmts(body);
                 }
+                SorobanStmt::Loop { body } | SorobanStmt::Block(body) => self.stmts(body),
                 _ => {}
             }
         }
     }
-    let (mut returned, mut copies) = (Vec::new(), Vec::new());
-    walk(stmts, &mut returned, &mut copies);
-    for id in returned {
-        if !returns_result && !uses.numbers.contains_key(&id) {
-            uses.vals.insert(id);
-        }
-    }
+}
+
+/// The variable two arms set that is called `name`.
+pub(crate) fn join_id(name: &str) -> Option<u32> {
+    let id = name.strip_prefix("var_")?.parse().ok()?;
+    (id > JOIN_BINDING_BASE).then_some(id)
+}
+
+/// What a constant two arms set a variable to is written as.
+#[derive(Clone, Copy)]
+enum JoinedAs {
+    /// The value it encodes.
+    Val,
+    /// A number of this type.
+    Number(&'static str),
+    /// A hole.
+    Unknown,
+}
+
+/// The constants two arms set a variable to, as what the code after them
+/// uses it for ([`JoinUses`]): a `Val`'s as the value it encodes, a number's
+/// with its type. One that is neither for sure, yet stands for a value, is a
+/// hole where it is set. An operand alone keeps the constant as it is.
+fn write_joined_constants(stmts: &mut [SorobanStmt], registry: &TypeRegistry) {
+    let mut uses = JoinUses::with(std::mem::take);
+    let mut places = JoinPlaces::default();
+    places.stmts(stmts);
+    let JoinPlaces {
+        mut values,
+        operands,
+        copies,
+    } = places;
     // Each round carries the uses one copy further back.
     for _ in 0..copies.len() {
-        let before = (uses.vals.len(), uses.numbers.len());
+        let size = |u: &JoinUses, v: &HashSet<u32>| {
+            u.vals.len() + u.numbers.len() + u.unclear.len() + v.len()
+        };
+        let before = size(&uses, &values);
         for (to, from) in &copies {
-            if uses.vals.contains(to) {
-                uses.vals.insert(*from);
+            for set in [&mut uses.vals, &mut uses.unclear, &mut values] {
+                if set.contains(to) {
+                    set.insert(*from);
+                }
             }
             if let Some(ty) = uses.numbers.get(to).copied() {
                 uses.numbers.entry(*from).or_insert(ty);
             }
         }
-        if (uses.vals.len(), uses.numbers.len()) == before {
+        if size(&uses, &values) == before {
             break;
+        }
+    }
+    let flag = |id: u32| BOOL_JOIN_BINDINGS.with(|t| t.borrow().contains(&id));
+    let written_as = |id: u32| -> Option<JoinedAs> {
+        let number = uses.numbers.get(&id).copied();
+        if uses.unclear.contains(&id) {
+            return Some(JoinedAs::Unknown);
+        }
+        // A test is a `bool` in every use, cast where it is a number.
+        if flag(id) {
+            return None;
+        }
+        match (uses.vals.contains(&id), number) {
+            (true, None) if !operands.contains(&id) => Some(JoinedAs::Val),
+            (true, _) => Some(JoinedAs::Unknown),
+            (false, Some(ty)) => Some(JoinedAs::Number(ty)),
+            (false, None) if values.contains(&id) => {
+                cov_mark::hit!(joined_constant_of_an_unknown_use);
+                Some(JoinedAs::Unknown)
+            }
+            (false, None) => None,
+        }
+    };
+    write_joined(stmts, &written_as, registry);
+}
+
+fn write_joined(
+    stmts: &mut [SorobanStmt],
+    written_as: &dyn Fn(u32) -> Option<JoinedAs>,
+    registry: &TypeRegistry,
+) {
+    for s in stmts {
+        match s {
+            SorobanStmt::Assign {
+                target: name,
+                value,
+            }
+            | SorobanStmt::Let { name, value, .. } => {
+                if let Some(to) = join_id(name).and_then(written_as) {
+                    let old = std::mem::replace(value, SorobanExpr::UnknownVal);
+                    *value = joined_constant(old, to, registry);
+                }
+            }
+            SorobanStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                write_joined(then_body, written_as, registry);
+                write_joined(else_body, written_as, registry);
+            }
+            SorobanStmt::Match { arms, .. } => {
+                for arm in arms {
+                    write_joined(&mut arm.body, written_as, registry);
+                }
+            }
+            SorobanStmt::Loop { body }
+            | SorobanStmt::Block(body)
+            | SorobanStmt::For { body, .. } => write_joined(body, written_as, registry),
+            _ => {}
         }
     }
 }
 
-/// The constants two arms set a variable to, as what the code after them
-/// uses it for ([`JoinUses`]): a `Val`'s as the value it encodes, a number's
-/// with the type it is encoded as. A variable used as both, or whose `Val`
-/// has no literal, is a hole where it is set to the constant.
-fn write_joined_constants(
-    stmts: &mut [SorobanStmt],
-    returns_result: bool,
-    registry: &TypeRegistry,
-) {
+/// `e` where it is a constant, alone or picked by a `Select`, as `to`.
+fn joined_constant(e: SorobanExpr, to: JoinedAs, registry: &TypeRegistry) -> SorobanExpr {
     use SorobanExpr as E;
-    let mut uses = JOIN_USES.with(|u| std::mem::take(&mut *u.borrow_mut()));
-    note_returned_and_copied_joins(stmts, returns_result, &mut uses);
-    // Inside a built value the elements are `Val`s as well, unless encoded.
-    let inner = std::cell::RefCell::new(HashSet::new());
-    let computed = std::cell::RefCell::new(HashSet::new());
-    let _ = crate::ir::correctness::map_exprs_in_stmts(stmts.to_vec(), &|e| {
-        fn walk(
-            e: &E,
-            inner: &std::cell::RefCell<HashSet<u32>>,
-            computed: &std::cell::RefCell<HashSet<u32>>,
-        ) {
-            let note = |set: &std::cell::RefCell<HashSet<u32>>, e: &E| {
-                if let E::Local(id) = e
-                    && *id > JOIN_BINDING_BASE
-                {
-                    set.borrow_mut().insert(*id);
-                }
+    // A local of 32 bits, or of 64.
+    let (n, narrow) = match e {
+        E::I64Literal(n) => (n, false),
+        E::I32Literal(n) => (i64::from(n), true),
+        E::Select {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            return E::Select {
+                cond,
+                then_val: Box::new(joined_constant(*then_val, to, registry)),
+                else_val: Box::new(joined_constant(*else_val, to, registry)),
             };
-            match e {
-                E::VecConstruct(items) | E::TupleConstruct(items) => {
-                    items.iter().for_each(|i| note(inner, i));
-                }
-                E::Add(a, b)
-                | E::Sub(a, b)
-                | E::Mul(a, b)
-                | E::Div(a, b)
-                | E::Eq(a, b)
-                | E::Ne(a, b)
-                | E::Lt(a, b)
-                | E::Le(a, b)
-                | E::Gt(a, b)
-                | E::Ge(a, b) => {
-                    note(computed, a);
-                    note(computed, b);
-                }
-                _ => {}
-            }
-            let _ = crate::ir::correctness::map_subexprs(e.clone(), &|x| {
-                walk(&x, inner, computed);
-                x
-            });
         }
-        walk(&e, &inner, &computed);
-        e
-    });
-    let (inner, computed) = (inner.into_inner(), computed.into_inner());
-    enum As {
-        Val,
-        Number(&'static str),
-        Unknown,
-    }
-    let use_of = |name: &str| -> Option<As> {
-        let id: u32 = name.strip_prefix("var_")?.parse().ok()?;
-        let val =
-            uses.vals.contains(&id) || (inner.contains(&id) && !uses.numbers.contains_key(&id));
-        match (val, uses.numbers.get(&id)) {
-            (true, None) if !computed.contains(&id) => Some(As::Val),
-            (true, _) => Some(As::Unknown),
-            (false, Some(ty)) => Some(As::Number(ty)),
-            (false, None) => None,
-        }
-    };
-    fn constant(e: E, to: &As, registry: &TypeRegistry) -> E {
-        let n = match &e {
-            E::I64Literal(n) => *n,
-            E::I32Literal(n) => i64::from(*n),
-            E::Select { .. } => {
-                let E::Select {
-                    cond,
-                    then_val,
-                    else_val,
-                } = e
-                else {
-                    unreachable!("matched above")
-                };
-                return E::Select {
-                    cond,
-                    then_val: Box::new(constant(*then_val, to, registry)),
-                    else_val: Box::new(constant(*else_val, to, registry)),
+        // A number of another type is widened where it is set.
+        _ => match (to, plain_int_type(&e)) {
+            (JoinedAs::Number(ty), Some(own)) if own != ty => {
+                cov_mark::hit!(joined_arm_widened);
+                return E::CastAs {
+                    value: Box::new(e),
+                    target_type: ty.to_string(),
                 };
             }
             _ => return e,
-        };
-        match to {
-            As::Unknown => E::UnknownVal,
-            As::Val => match typed_val_constant(n, registry) {
+        },
+    };
+    let ty = match to {
+        JoinedAs::Unknown => return E::UnknownVal,
+        JoinedAs::Val => {
+            return match typed_val_constant(n, registry) {
                 Some(v) => {
                     cov_mark::hit!(joined_val_constant_decoded);
                     v
@@ -22455,62 +22733,29 @@ fn write_joined_constants(
                     cov_mark::hit!(joined_val_constant_with_no_literal);
                     E::UnknownVal
                 }
-            },
-            As::Number(ty) => {
-                cov_mark::hit!(joined_number_typed);
-                let value = match *ty {
-                    "u32" => E::U32Literal(n as u32),
-                    "i32" => E::I32Literal(n as i32),
-                    "u64" => E::U64Literal(n as u64),
-                    "u128" => E::U128Literal(u128::from(n as u64)),
-                    "i128" => E::I128Literal(i128::from(n)),
-                    _ => E::I64Literal(n),
-                };
-                E::CastAs {
-                    value: Box::new(value),
-                    target_type: ty.to_string(),
-                }
-            }
+            };
         }
+        JoinedAs::Number(ty) => ty,
+    };
+    let value = match ty {
+        // Not the 32 bits widened, so not what the variable is.
+        "u32" if !narrow && u32::try_from(n).is_err() => return E::UnknownVal,
+        "i32" if !narrow && i32::try_from(n).is_err() => return E::UnknownVal,
+        "u32" => E::U32Literal(n as u32),
+        "i32" => E::I32Literal(n as i32),
+        // A negative one's upper bits are not in the constant.
+        "u64" | "i64" if narrow && n < 0 => return E::UnknownVal,
+        "u128" | "i128" if n < 0 => return E::UnknownVal,
+        "u64" => E::U64Literal(n as u64),
+        "u128" => E::U128Literal(n as u128),
+        "i128" => E::I128Literal(i128::from(n)),
+        _ => E::I64Literal(n),
+    };
+    cov_mark::hit!(joined_number_typed);
+    E::CastAs {
+        value: Box::new(value),
+        target_type: ty.to_string(),
     }
-    fn write(
-        stmts: &mut [SorobanStmt],
-        use_of: &dyn Fn(&str) -> Option<As>,
-        registry: &TypeRegistry,
-    ) {
-        for s in stmts {
-            match s {
-                SorobanStmt::Assign {
-                    target: name,
-                    value,
-                }
-                | SorobanStmt::Let { name, value, .. } => {
-                    if let Some(to) = use_of(name) {
-                        let old = std::mem::replace(value, E::UnknownVal);
-                        *value = constant(old, &to, registry);
-                    }
-                }
-                SorobanStmt::If {
-                    then_body,
-                    else_body,
-                    ..
-                } => {
-                    write(then_body, use_of, registry);
-                    write(else_body, use_of, registry);
-                }
-                SorobanStmt::Match { arms, .. } => {
-                    for arm in arms {
-                        write(&mut arm.body, use_of, registry);
-                    }
-                }
-                SorobanStmt::Loop { body } | SorobanStmt::Block(body) => {
-                    write(body, use_of, registry)
-                }
-                _ => {}
-            }
-        }
-    }
-    write(stmts, &use_of, registry);
 }
 
 /// In a function that returns a `Result`: a returned variable that some path
@@ -22590,8 +22835,7 @@ fn lift_function_body_exactly(
     if matches!(return_type, Some(ScSpecTypeDef::Result(_))) {
         hole_returned_raw_results(&mut lifted.stmts, registry);
     }
-    let returns_result = matches!(return_type, Some(ScSpecTypeDef::Result(_)));
-    write_joined_constants(&mut lifted.stmts, returns_result, registry);
+    write_joined_constants(&mut lifted.stmts, registry);
     decode_returned_u32_sums(&mut lifted.stmts, params);
     // A decoded enum argument's discriminant or payload read by the body
     // itself (a `match` on the argument): the lifter does not model the parts
@@ -46421,12 +46665,7 @@ fn reconcile_exact_branch_locals(
             && ((test(x) && (test(y) || bit(y))) || (test(y) && bit(x)))
             && !stack_val_contains_unknown(x)
             && !stack_val_contains_unknown(y);
-        if [x, y]
-            .iter()
-            .any(|v| to_u64(v).is_some() || JoinUses::has_constant_arm(v))
-        {
-            JOIN_USES.with(|u| u.borrow_mut().constant_arms.insert(id));
-        }
+        JoinUses::arms(id, x, y);
         if is_flag {
             cov_mark::hit!(exact_join_of_a_test_is_a_flag);
             BOOL_JOIN_BINDINGS.with(|t| t.borrow_mut().insert(id));
@@ -53208,6 +53447,7 @@ fn val_word_to_expr(
     registry: &TypeRegistry,
     frame_slots: Option<&FrameSlotMap>,
 ) -> SorobanExpr {
+    JoinUses::val(val);
     match val {
         StackVal::I64(n) => small_wide_integer(*n),
         _ => None,
@@ -55654,6 +55894,11 @@ mod tests {
         cov_mark::check!(joined_val_constant_decoded);
         cov_mark::check!(joined_number_typed);
         cov_mark::check!(encoded_test_is_a_number);
+        cov_mark::check!(joined_number_widened);
+        cov_mark::check!(joined_arm_widened);
+        cov_mark::check!(joined_number_of_an_unseen_half);
+        cov_mark::check!(u32_param_read_signed);
+        cov_mark::check!(length_not_guessed_into_a_join);
         cov_mark::check!(i128_of_a_joined_half_is_unknown);
         let body = bodies_of(wasm);
         let has = |name: &str, parts: &[&str]| {
@@ -55679,10 +55924,101 @@ mod tests {
         for name in ["flag_num", "flag_one"] {
             has(name, &["=n>5;", "asu32));"]);
         }
+        // In a struct, a call and a key, each a `Val` as well.
+        has("field", &["=7asu32;", "=8asu32;", "a:var_"]);
+        has("argument", &["=7asu32;", "=8asu32;", ".into_val(&env)"]);
+        has(
+            "in_key",
+            &["=0asu32;", "=3asu32;", "into_val(&(var_2097153)"],
+        );
+        // Its own type, and a cast where it is stored as another.
+        has(
+            "two_uses",
+            &["=7asu32;", "&var_2097153);", "&(var_2097153asu64));"],
+        );
+        has("max64", &["=4294967295asu64;", "=5asu64;"]);
+        has("flag64", &["=false;", "=n>5;", "asu64));"]);
+        has("arg64", &["=7asu32;", "&(n_2097153asu64));"]);
+        has("sarg64", &["=-7asi32;", "&(n_2097153asi64));"]);
+        has("bits64", &["=-294967296asi32;", "=nasi32;", "asi64));"]);
+        has("mixed", &["=t;", "=nasu64;", "&t_2097153);"]);
+        // The upper half of the `i128` is not seen, nor what the variable
+        // holds on one path.
+        has("u64to128", &["todo!("]);
+        has("length", &["=7asu64;", "var_2097153=todo!("]);
         // The high half of an `i128` is not the number.
         for name in ["i128s", "event", "ret_i128"] {
             has(name, &["todo!("]);
         }
+    }
+
+    /// A constant whose use is not known, or known as two things, is a
+    /// hole; an operand alone keeps it.
+    #[test]
+    fn a_constant_of_an_unclear_use_is_a_hole() {
+        use SorobanExpr as E;
+        let id = JOIN_BINDING_BASE + 1;
+        let name = format!("var_{id}");
+        let after = |constant: E, used: SorobanStmt| {
+            let mut stmts = vec![
+                SorobanStmt::Assign {
+                    target: name.clone(),
+                    value: constant,
+                },
+                used,
+            ];
+            write_joined_constants(&mut stmts, &empty_registry());
+            match stmts.swap_remove(0) {
+                SorobanStmt::Assign { value, .. } => value,
+                other => panic!("{other:?}"),
+            }
+        };
+        let var = || Box::new(E::Local(id));
+        let held = || SorobanStmt::Expr(E::Some(var()));
+        let tested = || SorobanStmt::If {
+            condition: E::Gt(var(), Box::new(E::I32Literal(3))),
+            then_body: vec![],
+            else_body: vec![],
+        };
+        JoinUses::with(|u| *u = JoinUses::default());
+        {
+            cov_mark::check!(joined_constant_of_an_unknown_use);
+            assert_eq!(after(E::I32Literal(7), held()), E::UnknownVal);
+        }
+        assert_eq!(after(E::I32Literal(7), tested()), E::I32Literal(7));
+        let binding = StackVal::LetBinding(id);
+        {
+            // `Void` has no literal a variable could share with a number.
+            cov_mark::check!(joined_val_constant_with_no_literal);
+            JoinUses::val(&binding);
+            assert_eq!(after(E::I64Literal(2), held()), E::UnknownVal);
+        }
+        // A word handed on as it is, and compared as a number.
+        JoinUses::val(&binding);
+        assert_eq!(after(E::I64Literal(4), tested()), E::UnknownVal);
+        {
+            cov_mark::check!(joined_number_widened_both_ways);
+            JoinUses::widen(&binding, true);
+            JoinUses::widen(&binding, false);
+            assert!(matches!(
+                JoinUses::number(&binding, "u64"),
+                StackVal::Unknown
+            ));
+            assert_eq!(after(E::I32Literal(-1), held()), E::UnknownVal);
+        }
+        // `u32::MAX` of 32 bits, and a word that is not one widened.
+        JoinUses::widen(&binding, false);
+        JoinUses::number(&binding, "u64");
+        assert_eq!(
+            after(E::I32Literal(-1), held()),
+            E::CastAs {
+                value: Box::new(E::U32Literal(u32::MAX)),
+                target_type: "u32".into(),
+            }
+        );
+        JoinUses::widen(&binding, false);
+        JoinUses::number(&binding, "u64");
+        assert_eq!(after(E::I64Literal(-1), held()), E::UnknownVal);
     }
 
     /// What a small `Val` holds, with its type, and nothing for a word that

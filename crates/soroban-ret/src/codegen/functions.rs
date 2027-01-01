@@ -2425,11 +2425,15 @@ fn is_never_rooted(e: &SorobanExpr) -> bool {
 /// uninferable by a bare `!`).
 /// `e` renders as an `as` cast (not one of the `CastAs` turbofish forms).
 fn is_as_cast(e: &SorobanExpr) -> bool {
-    matches!(e, SorobanExpr::CastAs { value, .. }
-    if !matches!(
-        value.as_ref(),
-        SorobanExpr::StorageGet { .. } | SorobanExpr::CollectionNew(_)
-    ))
+    match e {
+        SorobanExpr::CastAs { value, .. } => !matches!(
+            value.as_ref(),
+            SorobanExpr::StorageGet { .. } | SorobanExpr::CollectionNew(_)
+        ),
+        // Renders as its value.
+        SorobanExpr::ValConvert { value, .. } => is_as_cast(value),
+        _ => false,
+    }
 }
 
 /// The element type `T` of a receiver the IR types `Vec<T>`: a storage read

@@ -406,8 +406,8 @@ Two more whose check went missing from the output altogether
   with stellar-cli 30.0.1, which runs none.
 - `test_arm_values.wasm` (`tests/fixtures-src/arm_values`): a value two arms
   pick, each ahead of a store of its own, and the code after them stores,
-  returns, publishes or indexes with, for each type with a small `Val`. The
-  encoded word was stored
+  returns, publishes, indexes or calls with, for each type with a small
+  `Val` and as a wider type than its own. The encoded word was stored
   (`a_constant_two_arms_pick_is_written_with_its_type`). Built as the two
   above.
 - `test_else_arms.wasm` (`tests/fixtures-src/else_arms`): ordinary `if ..

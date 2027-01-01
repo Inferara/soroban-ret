@@ -1,6 +1,9 @@
 #![no_std]
 #![allow(deprecated)]
-use soroban_sdk::{contract, contractimpl, symbol_short, Env, Symbol, Val, Vec};
+use soroban_sdk::{
+    contract, contractimpl, contracttype, symbol_short, vec, Address, Env, IntoVal, Symbol, Val,
+    Vec,
+};
 const W: Symbol = symbol_short!("w");
 const X: Symbol = symbol_short!("x");
 const Z: Symbol = symbol_short!("z");
@@ -10,6 +13,18 @@ fn put(env: &Env, key: &Symbol, v: u32) {
 fn has(env: &Env, key: &Symbol) -> bool {
     env.storage().persistent().has(key)
 }
+#[contracttype]
+pub struct Pair {
+    pub a: u32,
+    pub b: u32,
+}
+
+#[contracttype]
+pub enum Key {
+    A(u32),
+    B(Symbol),
+}
+
 #[contract]
 pub struct Values;
 #[contractimpl]
@@ -298,5 +313,128 @@ impl Values {
         };
         env.storage().persistent().set(&X, &v);
         v
+    }
+    pub fn field(env: Env, n: u32) -> Pair {
+        let a: u32 = if has(&env, &W) {
+            put(&env, &X, 1);
+            7
+        } else {
+            put(&env, &W, 2);
+            8
+        };
+        Pair { a, b: n }
+    }
+    pub fn argument(env: Env, c: Address) {
+        let v: u32 = if has(&env, &W) {
+            put(&env, &X, 1);
+            7
+        } else {
+            put(&env, &W, 2);
+            8
+        };
+        env.invoke_contract::<()>(&c, &symbol_short!("f"), vec![&env, v.into_val(&env)]);
+    }
+    pub fn two_uses(env: Env) {
+        let v: u32 = if has(&env, &W) {
+            put(&env, &X, 1);
+            7
+        } else {
+            put(&env, &W, 2);
+            9
+        };
+        env.storage().persistent().set(&Z, &v);
+        env.storage().persistent().set(&X, &(v as u64));
+    }
+    pub fn max64(env: Env) {
+        let v: u32 = if has(&env, &W) {
+            put(&env, &X, 1);
+            u32::MAX
+        } else {
+            put(&env, &W, 2);
+            5
+        };
+        env.storage().persistent().set(&Z, &(v as u64));
+    }
+    pub fn flag64(env: Env, n: u32) {
+        let v: u32 = if has(&env, &W) {
+            put(&env, &X, 1);
+            0
+        } else {
+            put(&env, &W, 2);
+            (n > 5) as u32
+        };
+        env.storage().persistent().set(&Z, &(v as u64));
+    }
+    pub fn arg64(env: Env, n: u32) {
+        let v: u32 = if has(&env, &W) {
+            put(&env, &X, 1);
+            7
+        } else {
+            put(&env, &W, 2);
+            n
+        };
+        env.storage().persistent().set(&Z, &(v as u64));
+    }
+    pub fn sarg64(env: Env, n: i32) {
+        let v: i32 = if has(&env, &W) {
+            put(&env, &X, 1);
+            -7
+        } else {
+            put(&env, &W, 2);
+            n
+        };
+        env.storage().persistent().set(&Z, &(v as i64));
+    }
+    pub fn bits64(env: Env, n: u32) {
+        let v: u32 = if has(&env, &W) {
+            put(&env, &X, 1);
+            4000000000
+        } else {
+            put(&env, &W, 2);
+            n
+        };
+        env.storage().persistent().set(&Z, &(v as i32 as i64));
+    }
+    pub fn u64to128(env: Env, t: u64) {
+        let v: u64 = if has(&env, &W) {
+            put(&env, &X, 1);
+            100
+        } else {
+            put(&env, &W, 2);
+            t
+        };
+        env.storage().persistent().set(&Z, &(v as i128));
+    }
+    pub fn length(env: Env, m: Vec<u32>) -> u32 {
+        let v: u32 = if has(&env, &W) {
+            put(&env, &X, 1);
+            7
+        } else {
+            put(&env, &W, 2);
+            m.len()
+        };
+        env.storage().persistent().set(&Z, &(v as u64));
+        v
+    }
+    pub fn in_key(env: Env, n: u32) {
+        let v: u32 = if has(&env, &W) {
+            put(&env, &X, 1);
+            0
+        } else {
+            put(&env, &W, 2);
+            3
+        };
+        env.storage().persistent().set(&Key::A(v), &n);
+    }
+
+    pub fn mixed(env: Env, t: u64, n: u32) {
+        let v: u64 = if has(&env, &W) {
+            put(&env, &X, 1);
+            t
+        } else {
+            put(&env, &W, 2);
+            n as u64
+        };
+        env.storage().persistent().set(&Z, &v);
     }
 }
