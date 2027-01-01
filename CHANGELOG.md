@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a storage key of a two-variant enum was written as the other variant (issue #68)
+
+```rust
+// `enum PairKey { Total, ByPair(Pair) }`, `pair(a, b)` puts the two in order: before
+env.storage().persistent().set(&PairKey::Total, &v);
+// after
+if a != b {
+    env.storage().persistent().set(
+        &PairKey::ByPair(Pair(
+            if a > b { b.clone() } else { a.clone() },
+            if a > b { a.clone() } else { b.clone() },
+        )),
+        &v,
+    );
+}
+```
+
+The encoder of an enum with two variants tests the tag against one
+constant, where a wider enum has a switch. It was not recognized as an
+encoder, and read as plain code its last name was the key whatever the
+tag. It is now run on the record like any other encoder. Where the run
+proves no key, the key is a hole.
+
+- A helper that puts two values in order with `match a.cmp(&b)` is a
+  switch whose arms only store. The arms were read one after another, so
+  the last one's order was the result on every path and the error for two
+  equal values was gone. The switch is now read as the tests it stands for.
+- `if has(&key) { return Err(..) }` ahead of a store was dropped where the
+  error is what the skipping path carries out. That path returns it.
+- After an `if` on two compared values, a local both arms set holds the one
+  its path set, also where it came in as a parameter.
+
 ### Added — two tokens a helper puts in order are the storage key they make (issue #68)
 
 ```rust

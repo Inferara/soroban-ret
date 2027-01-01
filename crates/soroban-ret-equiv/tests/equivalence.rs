@@ -445,7 +445,11 @@ const EXECUTED_FN_FLOOR: usize = 616;
 /// soroswap-factory goes from 29.4% of its 632 cases matching to 48.4%:
 /// two equal tokens fail with `CreatePairIdenticalTokens` as the contract
 /// does, and `pair_exists` reaches no hole.
-const HOLE_CASE_CEILING: usize = 22110;
+///
+/// 22214 with the `pair_key` fixture (issue #68): 104 of its 976 cases stop
+/// at a hole, in `key_of`, which hands its argument back, and `mark_once`,
+/// for two equal addresses. Its other cases match the contract.
+const HOLE_CASE_CEILING: usize = 22214;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -577,7 +581,9 @@ const HOLE_CASE_CEILING: usize = 22110;
 /// stand in functions that already reached a hole.
 ///
 /// 232: soroswap-factory's `pair_exists` reaches none (issue #68).
-const HOLE_FN_CEILING: usize = 232;
+///
+/// 234: `key_of` and `mark_once` of the `pair_key` fixture (issue #68).
+const HOLE_FN_CEILING: usize = 234;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against

@@ -6152,6 +6152,23 @@ impl<'a> LiftContext<'a> {
         true
     }
 
+    /// A two-variant enum's encoder ([`is_two_variant_record_encoder`]) over
+    /// a record whose run proved no key: a hole. Inlined, the walk took both
+    /// arms, and the second variant's name was the key whatever the tag
+    /// (issue #68: `Key::ByPair(pair)` was written under `Key::Total`).
+    fn try_hole_two_variant_record_key(&mut self, target_idx: u32, args: &[StackVal]) -> bool {
+        if !matches!(args, [StackVal::FrameSlot(..)])
+            || !is_two_variant_record_encoder(self.wasm_module, target_idx)
+        {
+            return false;
+        }
+        cov_mark::hit!(two_variant_key_not_proven_is_a_hole);
+        self.stack.push(StackVal::HostCallResult(Shared::new(
+            SorobanExpr::UnknownVal,
+        )));
+        true
+    }
+
     /// Fold a *frame-descriptor* DataKey constructor call — the `(i32) -> i64`
     /// descriptor-pointer form of the DataKey dispatcher where the descriptor
     /// row lives in the CALLER's shadow-stack frame, built just before the
@@ -6190,7 +6207,10 @@ impl<'a> LiftContext<'a> {
         }
         // A tuple's encoder packs the row as it is; a key's picks an arm.
         let tuple = is_frame_tuple_encoder(self.wasm_module, target_idx);
-        if !tuple && !is_datakey_dispatcher(self.wasm_module, target_idx) {
+        if !tuple
+            && !is_datakey_dispatcher(self.wasm_module, target_idx)
+            && !is_two_variant_record_encoder(self.wasm_module, target_idx)
+        {
             return false;
         }
         // A synthetic address for the descriptor row, far above the shadow
@@ -9709,8 +9729,9 @@ impl<'a> LiftContext<'a> {
                     // the caller's frame (keyed variants — selector at `+0`,
                     // payload Vals at `+8`…). Folded by executing the ctor over
                     // the abstractly-known row.
-                    let did_key_construct =
-                        did_key_construct || self.try_fold_frame_descriptor_key(*target_idx, &args);
+                    let did_key_construct = did_key_construct
+                        || self.try_fold_frame_descriptor_key(*target_idx, &args)
+                        || self.try_hole_two_variant_record_key(*target_idx, &args);
 
                     // Immediate-selector DataKey *dispatcher*: `(i64 selector, …)
                     // -> i64` br_table'ing over the selector (neither `(i32) ->
@@ -16123,6 +16144,17 @@ impl<'a> LiftContext<'a> {
                             }
                         }
                     }
+                    // One arm leaves `Ok(())` in a local where the other does
+                    // not: the two pick the function's result, and the arm
+                    // that fails returns below, rather than the two `Val`s
+                    // being joined.
+                    let picks_a_result = self.inline_depth == 0
+                        && matches!(self.return_type, Some(ScSpecTypeDef::Result(_)))
+                        && then_ctx
+                            .locals
+                            .iter()
+                            .zip(&else_ctx.locals)
+                            .any(|(t, e)| (*t == StackVal::I64(2)) != (*e == StackVal::I64(2)));
                     if !(then_terminates && else_terminates) {
                         reconcile_branch_locals(
                             &mut self.locals,
@@ -16139,7 +16171,12 @@ impl<'a> LiftContext<'a> {
                             self.params,
                             self.registry,
                             Some(&self.frame_slots.borrow()),
-                            super::restructure::is_exact_if(block_type),
+                            // On a comparison of two objects too: its arms
+                            // are read exactly, and the other join passes
+                            // over a local that came in as a parameter,
+                            // where an optimizer puts the result.
+                            super::restructure::is_exact_if(block_type)
+                                || (is_comparison_of_objects(&cond_val) && !picks_a_result),
                         );
                     }
                     // A variable the merge declared for a local is a `let`
@@ -16510,6 +16547,35 @@ impl<'a> LiftContext<'a> {
                         self.stmts.extend(live);
                         i += 1;
                         continue;
+                    }
+
+                    // `r = Err(..); if c { ..; br out } br end`, the error on
+                    // the stack before the `if`: the path that skips the arm
+                    // only leaves with it, and returns it (issue #68:
+                    // `if has(&key) { return Err(Taken) }` ahead of a store
+                    // was gone, and the function went on to `Ok(())`).
+                    if self.inline_depth == 0
+                        && matches!(self.return_type, Some(ScSpecTypeDef::Result(_)))
+                        && matches!(block_type, crate::wasm::ir::BlockType::Empty)
+                        && else_body.is_empty()
+                        && !then_stmts.is_empty()
+                        && !then_stmts.iter().any(is_terminator_stmt)
+                        && leaves_past_the_rest(then_body, true)
+                        && matches!(
+                            &blocks[i + 1..],
+                            [StructuredBlock::Instruction(crate::wasm::ir::WasmInstr::Br(k))]
+                                if *k >= 1
+                        )
+                        && let Some(error) =
+                            self.stack.last().filter(|v| is_contract_error_const(v))
+                    {
+                        cov_mark::hit!(error_carried_past_an_if_returned);
+                        else_stmts.push(SorobanStmt::Return(Some(stack_val_to_expr(
+                            error,
+                            self.params,
+                            self.registry,
+                            None,
+                        ))));
                     }
 
                     // An `if` on a comparison of two objects with a path that
@@ -23330,6 +23396,18 @@ fn lift_inline_call_in(
     // `Option<CoreData>` getter read the value on both paths).
     let getter = is_option_storage_getter(wasm_module, func)
         || is_result_storage_getter(wasm_module, target_idx, func);
+    let orders_its_arguments = compares_only_its_own_arguments(wasm_module, func, num_wasm_params);
+    // `match a.cmp(&b)` is a switch on the ordering. Its arms only store, so
+    // the match recognizers have nothing to read, and the walk ran them one
+    // after another: the last arm's pair and its status on every path, the
+    // error for two equal values gone (issue #68). As the tests it stands
+    // for, its region is rewritten as any other.
+    if orders_its_arguments
+        && super::restructure::switches_to_tests(&mut structured, ctx.locals.len() as u32)
+    {
+        cov_mark::hit!(switch_on_an_ordering_read_as_tests);
+        ctx.locals.push(StackVal::Unknown);
+    }
     if std::env::var("DBG_NORESTRUCT").is_err() {
         let o = super::restructure::restructure_regions_with_locals(
             &mut structured,
@@ -23338,8 +23416,7 @@ fn lift_inline_call_in(
                     || (getter
                         && (checks_contract_storage(wasm_module, f)
                             || is_contract_data_read(wasm_module, f)))
-                    || (compares_objects(wasm_module, f)
-                        && compares_only_its_own_arguments(wasm_module, func, num_wasm_params))
+                    || (orders_its_arguments && compares_objects(wasm_module, f))
             },
             &super::restructure::ParamLocals::default(),
             &|f| LOOP_REGIONS.with(|c| c.get()) && reads_contract_storage(wasm_module, f),
@@ -30222,11 +30299,13 @@ fn checks_contract_storage(module: &WasmModule, f: u32) -> bool {
     }
 }
 
-/// `f` is a function of the module that calls the host's `obj_cmp`: the
-/// ordering helper `a.cmp(&b)` compiles to.
+/// `f` is the host's `obj_cmp`, or a function of the module that calls it:
+/// the ordering helper `a.cmp(&b)` compiles to.
 fn compares_objects(module: &WasmModule, f: u32) -> bool {
-    module.imports.get_by_index(f).is_none()
-        && function_calls_host_in_chain(module, f, HostModule::Context, "obj_cmp", 1)
+    match module.imports.get_by_index(f) {
+        Some(h) => h.module == HostModule::Context && h.name == "obj_cmp",
+        None => function_calls_host_in_chain(module, f, HostModule::Context, "obj_cmp", 1),
+    }
 }
 
 /// Every comparison of objects `func` makes ([`compares_objects`]) is of
@@ -32863,6 +32942,47 @@ fn is_datakey_dispatcher(module: &WasmModule, func_idx: u32) -> bool {
         }
     }
     has_br_table && func_reaches_symbol_encoder(module, func_idx, 0)
+}
+
+/// A two-variant enum's encoder over a record in memory, `(record: i32) ->
+/// Val`: it tests the tag at the record's start against one constant where a
+/// wider enum has a `br_table` ([`is_datakey_dispatcher`]), and names each
+/// variant. A gate only: the key comes from running it.
+fn is_two_variant_record_encoder(module: &WasmModule, func_idx: u32) -> bool {
+    use crate::wasm::ir::{WasmInstr as W, WasmType as WT};
+    if module.imports.get_by_index(func_idx).is_some()
+        || !module
+            .get_func_type(func_idx)
+            .is_some_and(|t| t.params == [WT::I32] && t.results == [WT::I64])
+    {
+        return false;
+    }
+    module.get_function(func_idx).is_some_and(|f| {
+        let body = &f.body;
+        body.len() <= DK_MAX_BODY
+            && !body
+                .iter()
+                .any(|i| matches!(i, W::Loop { .. } | W::CallIndirect(_) | W::BrTable { .. }))
+            && body.windows(4).any(|w| {
+                matches!(
+                    w,
+                    [
+                        W::LocalGet(0),
+                        W::I64Load(0),
+                        W::I64Const(_),
+                        W::I64Ne | W::I64Eq
+                    ] | [
+                        W::LocalGet(0),
+                        W::I32Load(0),
+                        W::I32Const(_),
+                        W::I32Ne | W::I32Eq
+                    ] | [W::LocalGet(0), W::I64Load(0), W::I64Eqz, _]
+                        | [W::LocalGet(0), W::I32Load(0), W::I32Eqz, _]
+                        | [W::LocalGet(0), W::I32Load(0), W::If { .. } | W::BrIf(_), _]
+                )
+            })
+    }) && is_pure_key_ctor(module, func_idx)
+        && func_reaches_symbol_encoder(module, func_idx, 0)
 }
 
 /// A two-variant enum's key constructor: `(selector, payload) -> key` that
@@ -49304,6 +49424,9 @@ fn fold_constant_select_compare(a: &StackVal, b: &StackVal, ne: bool) -> Option<
             });
         }
     }
+    if let Some(f) = fold_ordering_byte_is_greater(a, b, ne) {
+        return Some(f);
+    }
     if let Some(f) = fold_bool_select_compare(a, b, ne) {
         return Some(f);
     }
@@ -49321,6 +49444,41 @@ fn fold_constant_select_compare(a: &StackVal, b: &StackVal, ne: bool) -> Option<
         (false, true) => StackVal::Eqz(Shared::new(cond)),
         (t, _) => StackVal::I32(t as i32),
     })
+}
+
+/// An `Ordering` byte of `r = obj_cmp(a, b)` ([`is_obj_cmp_ordering`], its
+/// `-1` also as the `255` of its low byte) against `1`, `Greater`: `r > 0`.
+fn fold_ordering_byte_is_greater(a: &StackVal, b: &StackVal, ne: bool) -> Option<StackVal> {
+    let byte = match (as_i32_const(a), as_i32_const(b)) {
+        (None, Some(1)) => a,
+        (Some(1), None) => b,
+        _ => return None,
+    };
+    let StackVal::Select {
+        cond,
+        then_val,
+        else_val,
+    } = byte
+    else {
+        return None;
+    };
+    if !matches!(as_i32_const(then_val), Some(-1 | 255)) {
+        return None;
+    }
+    let ordering = StackVal::Select {
+        cond: cond.clone(),
+        then_val: Shared::new(StackVal::I32(-1)),
+        else_val: else_val.clone(),
+    };
+    if !is_obj_cmp_ordering(&ordering) {
+        return None;
+    }
+    let StackVal::Compare(r, _, zero) = &**cond else {
+        return None;
+    };
+    cov_mark::hit!(ordering_byte_greater_folded);
+    let op = if ne { CmpOp::LeS } else { CmpOp::GtS };
+    Some(StackVal::Compare(r.clone(), op, zero.clone()))
 }
 
 /// `select(r < 0, -1, r != 0)` with `r` an `obj_cmp`: `Ordering` as a byte.
@@ -54064,6 +54222,104 @@ mod tests {
         assert!(check < key, "{body}");
     }
 
+    /// Issue #68: a key whose enum has two variants. Its encoder tests the
+    /// tag where a wider enum has a switch, and was walked through both
+    /// arms: the last name was the key whatever the tag. The pair in the key
+    /// is the result of `match a.cmp(&b)`, a switch whose arms only store:
+    /// walked, the last arm's order was the pair on every path, and the
+    /// error for two equal addresses was gone.
+    #[test]
+    fn a_pair_put_in_order_by_a_switch_is_the_key() {
+        let wasm = include_bytes!("../../../../tests/fixtures/sdk30_1/test_pair_key.wasm");
+        cov_mark::check!(switch_on_an_ordering_read_as_tests);
+        cov_mark::check!(ordering_byte_greater_folded);
+        cov_mark::check!(error_carried_past_an_if_returned);
+        cov_mark::check!(two_variant_key_not_proven_is_a_hole);
+        let source = crate::decompile(wasm).expect("decompiles");
+        let body = |name: &str| -> String {
+            let at = source
+                .find(&format!("pub fn {name}("))
+                .expect("the function");
+            let body = &source[at..];
+            let body = &body[..body.find("\n    }").expect("its end")];
+            body.split_whitespace().collect()
+        };
+        let key = "&PairKey::ByPair(Pair(\
+                   ifa>b{b.clone()}else{a.clone()},\
+                   ifa>b{a.clone()}else{b.clone()},))";
+        let mark = body("mark");
+        assert!(
+            mark.ends_with(&format!(
+                "{{ifa!=b{{env.storage().persistent().set({key},&v,);}}"
+            )),
+            "{mark}"
+        );
+        let marked = body("marked");
+        assert!(
+            marked.contains(&format!(
+                "ifa!=b{{env.storage().persistent().has({key})}}else{{false}}"
+            )),
+            "{marked}"
+        );
+        // A pair already stored fails.
+        let once = body("mark_once");
+        assert!(
+            once.contains(&format!("if!env.storage().persistent().has({key}){{")),
+            "{once}"
+        );
+        assert!(
+            once.contains("else{returnErr(PairError::Taken);}"),
+            "{once}"
+        );
+        assert!(body("set_total").contains(".set(&PairKey::Total,&v)"));
+        // The argument handed back is not one variant of it.
+        assert!(!body("key_of").ends_with("PairKey::Total"));
+    }
+
+    /// The encoder of a two-variant enum: one argument, the tag at its
+    /// start tested against a constant, no loop, and nothing but a key made.
+    #[test]
+    fn a_two_variant_encoder_tests_the_record_s_tag() {
+        use crate::wasm::ir::WasmInstr as W;
+        let wasm = include_bytes!("../../../../tests/fixtures/sdk30_1/test_pair_key.wasm");
+        let base = WasmModule::parse(wasm).expect("module parses");
+        let encoders: Vec<u32> = (0..base.num_imported_functions + base.functions.len() as u32)
+            .filter(|f| is_two_variant_record_encoder(&base, *f))
+            .collect();
+        let [encoder] = encoders.as_slice() else {
+            panic!("{encoders:?}");
+        };
+        let local = (encoder - base.num_imported_functions) as usize;
+        let qualifies = |edit: &dyn Fn(&mut Vec<W>)| {
+            let mut m = WasmModule::parse(wasm).expect("module parses");
+            edit(&mut m.functions[local].body);
+            is_two_variant_record_encoder(&m, *encoder)
+        };
+        assert!(qualifies(&|_| {}));
+        assert!(!qualifies(&|b| {
+            let block_type = crate::wasm::ir::BlockType::Empty;
+            b.splice(0..0, [W::Loop { block_type }, W::End]);
+        }));
+        // The tag read from elsewhere in the record.
+        assert!(!qualifies(&|b| {
+            for i in b.iter_mut() {
+                match i {
+                    W::I64Load(at @ 0) | W::I32Load(at @ 0) => *at = 24,
+                    _ => {}
+                }
+            }
+        }));
+        // A storage read: it is a getter, not an encoder.
+        let has = (0..base.num_imported_functions)
+            .find(|f| {
+                base.imports
+                    .get_by_index(*f)
+                    .is_some_and(|h| h.module == HostModule::Ledger)
+            })
+            .expect("the contract uses storage");
+        assert!(!qualifies(&|b| b.insert(0, W::Call(has))));
+    }
+
     /// A helper's branches on a comparison of objects are kept only where
     /// it compares two of its own arguments, as they arrived, and has no
     /// loop: comet's 256-bit arithmetic compares what it computed.
@@ -54075,7 +54331,7 @@ mod tests {
         // `Pair::new(out, a, b)`, and the ordering helper it calls.
         let (pair_new, ordering) = (30u32, 31u32);
         assert!(compares_objects(&base, ordering));
-        // The host's function itself is not such a helper.
+        // So does a helper that calls the host's function itself.
         let host = (0..base.num_imported_functions)
             .find(|f| {
                 base.imports
@@ -54083,7 +54339,7 @@ mod tests {
                     .is_some_and(|h| h.name == "obj_cmp")
             })
             .expect("obj_cmp is imported");
-        assert!(!compares_objects(&base, host));
+        assert!(compares_objects(&base, host));
         let local = (pair_new - base.num_imported_functions) as usize;
         let qualifies = |edit: &dyn Fn(&mut Vec<W>, usize)| {
             let mut m = WasmModule::parse(wasm).expect("module parses");
@@ -64925,6 +65181,37 @@ mod tests {
                 fold_constant_select_compare(&byte, &StackVal::I32(0), false),
                 Some(StackVal::Eqz(Shared::new(ne.clone())))
             );
+        }
+        // Against `1`, `Greater`, it is `r > 0`: `r != 0` where not `r < 0`.
+        {
+            cov_mark::check_count!(ordering_byte_greater_folded, 3);
+            let sign = |op| {
+                Some(StackVal::Compare(
+                    Shared::new(r.clone()),
+                    op,
+                    Shared::new(StackVal::I64(0)),
+                ))
+            };
+            let one = StackVal::I32(1);
+            assert_eq!(
+                fold_constant_select_compare(&byte, &one, false),
+                sign(CmpOp::GtS)
+            );
+            assert_eq!(
+                fold_constant_select_compare(&one, &byte, true),
+                sign(CmpOp::LeS)
+            );
+            assert_eq!(
+                fold_constant_select_compare(&ordering, &one, false),
+                sign(CmpOp::GtS)
+            );
+            // Another constant where the value is less.
+            let seven = StackVal::Select {
+                cond: Shared::new(less.clone()),
+                then_val: Shared::new(StackVal::I32(7)),
+                else_val: Shared::new(ne.clone()),
+            };
+            assert_eq!(fold_ordering_byte_is_greater(&seven, &one, false), None);
         }
         // `r > 0` does not follow from `r != 0`, so `!= 0` of a select whose
         // else is `r > 0` stays unfolded.
