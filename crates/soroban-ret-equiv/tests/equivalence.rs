@@ -555,7 +555,13 @@ const HOLE_CASE_CEILING: usize = 22350;
 /// 232: `h1`, `h2` and `h3` in `deep_store`, each storing a value the
 /// output leaves a hole (issue #68). The four functions of `struct_key`
 /// that reach a hole brought the count from 225 to the 229 above.
-const HOLE_FN_CEILING: usize = 232;
+///
+/// 233: blend-backstop's `__constructor`. Its `BadRequest` check was
+/// dropped with no trace and is now kept under a hole (issue #66), so the
+/// one case that gets that far stops there: 22343 cases in all, within
+/// [`HOLE_CASE_CEILING`]. The other seventeen checks kept the same way
+/// stand in functions that already reached a hole.
+const HOLE_FN_CEILING: usize = 233;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against

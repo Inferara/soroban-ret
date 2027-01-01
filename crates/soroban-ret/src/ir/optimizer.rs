@@ -3754,6 +3754,12 @@ fn is_strong_terminator_stmt(stmt: &SorobanStmt) -> bool {
 /// TOP-LEVEL ONLY — a panic nested inside an if/match arm is a real conditional
 /// error exit and is left untouched (the truncation is exclusively top-level,
 /// since `remove_dead_code` only breaks on top-level strong terminators).
+///
+/// One stray is not dropped. A contract error the function raises nowhere
+/// else is not the leftover exit of a check the lift wrote elsewhere: it is
+/// the only trace of that check, and dropping it leaves a function that can
+/// no longer fail with that error (aqua's pool `swap` went on with swaps
+/// killed, issue #66). Its condition is lost, so it is kept under a hole.
 fn drop_stray_panic_before_continuation(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
     let len = stmts.len();
     if len < 2 {
@@ -3766,19 +3772,52 @@ fn drop_stray_panic_before_continuation(stmts: Vec<SorobanStmt>) -> Vec<SorobanS
     for i in (0..len).rev() {
         suffix_has_real[i] = suffix_has_real[i + 1] || stmt_is_real_continuation(&stmts[i]);
     }
-    let mut result = Vec::with_capacity(len);
-    for (i, stmt) in stmts.into_iter().enumerate() {
-        let is_standalone_panic = matches!(
-            &stmt,
+    let is_stray = |i: usize, stmt: &SorobanStmt| {
+        matches!(
+            stmt,
             SorobanStmt::Expr(SorobanExpr::Panic | SorobanExpr::PanicWithError(_))
-        );
-        if is_standalone_panic && suffix_has_real[i + 1] {
-            cov_mark::hit!(stray_panic_before_continuation_dropped);
+        ) && suffix_has_real[i + 1]
+    };
+    // The contract errors the function raises anywhere but in a stray.
+    let mut raised: Vec<SorobanExpr> = Vec::new();
+    for (i, stmt) in stmts.iter().enumerate() {
+        if is_stray(i, stmt) {
             continue;
         }
-        result.push(stmt);
+        crate::ir::correctness::for_each_expr_in_stmts(std::slice::from_ref(stmt), &mut |e| {
+            collect_raised_errors(e, &mut raised)
+        });
+    }
+    let mut result = Vec::with_capacity(len);
+    for (i, stmt) in stmts.into_iter().enumerate() {
+        if !is_stray(i, &stmt) {
+            result.push(stmt);
+            continue;
+        }
+        match stmt {
+            SorobanStmt::Expr(e @ SorobanExpr::PanicWithError(_)) if !raised.contains(&e) => {
+                cov_mark::hit!(only_trace_of_a_contract_error_kept);
+                raised.push(e.clone());
+                result.push(SorobanStmt::If {
+                    condition: SorobanExpr::UnknownVal,
+                    then_body: vec![SorobanStmt::Expr(e)],
+                    else_body: vec![],
+                });
+            }
+            _ => {
+                cov_mark::hit!(stray_panic_before_continuation_dropped);
+            }
+        }
     }
     result
+}
+
+/// Every `panic_with_error!` in `e`, itself included, pushed onto `out`.
+fn collect_raised_errors(e: &SorobanExpr, out: &mut Vec<SorobanExpr>) {
+    if matches!(e, SorobanExpr::PanicWithError(_)) && !out.contains(e) {
+        out.push(e.clone());
+    }
+    crate::ir::correctness::for_each_subexpr(e, &mut |c| collect_raised_errors(c, out));
 }
 
 /// A statement that represents live work the function must perform. Used by
@@ -12497,21 +12536,27 @@ mod tests {
 
     #[test]
     fn drop_stray_panic_two_consecutive_before_real_body() {
-        // The estimate_swap shape: [Panic, PanicWithError, Let, Return]. The
-        // first stray's live continuation sits *past* the second stray, so the
-        // whole tail must be scanned — both panics are dropped.
+        // The estimate_swap shape: a check the lift wrote, then [Panic,
+        // PanicWithError, Let, Return]. The first stray's live continuation
+        // sits *past* the second stray, so the whole tail must be scanned —
+        // both panics are dropped.
+        let fail = || SorobanExpr::PanicWithError(Box::new(SorobanExpr::I64Literal(2002)));
         let stmts = vec![
+            SorobanStmt::If {
+                condition: param("unsorted"),
+                then_body: vec![SorobanStmt::Expr(fail())],
+                else_body: vec![],
+            },
             SorobanStmt::Expr(SorobanExpr::Panic),
-            SorobanStmt::Expr(SorobanExpr::PanicWithError(Box::new(
-                SorobanExpr::I64Literal(2002),
-            ))),
+            SorobanStmt::Expr(fail()),
             let_var(2, param("x")),
             ret(local(2)),
         ];
         let out = drop_stray_panic_before_continuation(stmts);
-        assert_eq!(out.len(), 2, "both stray panics dropped");
-        assert!(matches!(&out[0], SorobanStmt::Let { .. }));
-        assert!(matches!(&out[1], SorobanStmt::Return(_)));
+        assert_eq!(out.len(), 3, "both stray panics dropped");
+        assert!(matches!(&out[0], SorobanStmt::If { .. }));
+        assert!(matches!(&out[1], SorobanStmt::Let { .. }));
+        assert!(matches!(&out[2], SorobanStmt::Return(_)));
     }
 
     #[test]
@@ -12600,6 +12645,91 @@ mod tests {
                 .any(|s| matches!(s, SorobanStmt::Expr(SorobanExpr::Panic))),
             "stray panic not removed"
         );
+    }
+
+    /// A contract error standing alone before live code, which the function
+    /// raises nowhere else, is the only trace of a check: it is kept under
+    /// a hole. Where the function raises the same error under a test of its
+    /// own, the stray is that check's leftover exit and is dropped, as a
+    /// plain `panic!()` is.
+    #[test]
+    fn the_only_trace_of_a_contract_error_is_kept_under_a_hole() {
+        let fail = |code: u32| SorobanExpr::PanicWithError(Box::new(SorobanExpr::U32Literal(code)));
+        let body = |stray: SorobanExpr, guarded: u32| {
+            vec![
+                SorobanStmt::Expr(SorobanExpr::RequireAuth(Box::new(param("user")))),
+                SorobanStmt::If {
+                    condition: SorobanExpr::Gt(
+                        Box::new(param("fee")),
+                        Box::new(SorobanExpr::U32Literal(100)),
+                    ),
+                    then_body: vec![SorobanStmt::Expr(fail(guarded))],
+                    else_body: vec![],
+                },
+                SorobanStmt::Expr(stray),
+                SorobanStmt::Expr(SorobanExpr::StorageRemove {
+                    storage_type: StorageType::Persistent,
+                    key: Box::new(param("key")),
+                }),
+            ]
+        };
+        // Error 7 is raised nowhere else: kept.
+        {
+            cov_mark::check!(only_trace_of_a_contract_error_kept);
+            let out = optimize_stmts(body(fail(7), 3));
+            assert!(
+                matches!(
+                    out.as_slice(),
+                    [
+                        SorobanStmt::Expr(SorobanExpr::RequireAuth(_)),
+                        SorobanStmt::If { .. },
+                        SorobanStmt::If {
+                            condition: SorobanExpr::UnknownVal,
+                            then_body,
+                            else_body,
+                        },
+                        SorobanStmt::Expr(SorobanExpr::StorageRemove { .. }),
+                    ] if matches!(then_body.as_slice(), [SorobanStmt::Expr(e)] if *e == fail(7))
+                        && else_body.is_empty()
+                ),
+                "{out:?}"
+            );
+        }
+        // Error 3 is raised under the fee test: the stray is dropped. So is
+        // a plain `panic!()`.
+        for stray in [fail(3), SorobanExpr::Panic] {
+            cov_mark::check_count!(only_trace_of_a_contract_error_kept, 0);
+            let out = optimize_stmts(body(stray, 3));
+            assert!(
+                matches!(
+                    out.as_slice(),
+                    [
+                        SorobanStmt::Expr(SorobanExpr::RequireAuth(_)),
+                        SorobanStmt::If { .. },
+                        SorobanStmt::Expr(SorobanExpr::StorageRemove { .. }),
+                    ]
+                ),
+                "{out:?}"
+            );
+        }
+        // Two strays of one error: the first is kept, the second dropped.
+        let mut twice = body(fail(7), 3);
+        twice.insert(3, SorobanStmt::Expr(fail(7)));
+        let out = optimize_stmts(twice);
+        let holes = out
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s,
+                    SorobanStmt::If {
+                        condition: SorobanExpr::UnknownVal,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(holes, 1, "{out:?}");
+        assert_eq!(out.len(), 4, "{out:?}");
     }
 
     // ----- Bool comparison folding -----
