@@ -811,6 +811,10 @@ enum SlotTaintKind {
     /// surviving then-write observes a value from a path that provably did
     /// not fall through.
     DeadThen,
+    /// The mirror of `DeadThen` (issue #305): the ELSE arm terminated and
+    /// only it wrote the slot, so code after the `if` runs on the then
+    /// path, which never produced the value the shared map holds.
+    DeadElse,
     /// Set after a loop body lifts against the shared slot map: the map holds
     /// ONE-ITERATION values for every slot the body wrote — wrong for a loop
     /// that runs zero times (the slot holds its pre-loop value at runtime)
@@ -11964,6 +11968,7 @@ impl<'a> LiftContext<'a> {
                                         SlotTaintKind::CrossArm => "else-rbw",
                                         SlotTaintKind::Conditional => "cond-read",
                                         SlotTaintKind::DeadThen => "dead-then-read",
+                                        SlotTaintKind::DeadElse => "dead-else-read",
                                         SlotTaintKind::LoopVariant => "loop-variant-read",
                                     };
                                     let mut vdbg = format!("{v:?}");
@@ -15569,6 +15574,70 @@ impl<'a> LiftContext<'a> {
                             } else {
                                 t.kind = SlotTaintKind::Conditional;
                             }
+                        }
+                    }
+
+                    // The mirror of the taints above, for a slot only the
+                    // else arm wrote (issue #305). The shared map keeps the
+                    // else value, which the then path never produced: after
+                    // `x = 7; if c {} else { x = 5 }` a read of `x` was 5 on
+                    // both paths. Where the then arm falls through, a read
+                    // after the `if` that still sees the else value is a
+                    // hole. Where the then arm ended the call, only the
+                    // else path falls through and the value stands.
+                    //
+                    // Not for an `if` that yields a value. That value says
+                    // which arm ran, and the slot's reads are under a test
+                    // of it: an encoder leaves a status as the `if`'s value
+                    // and the payload in a slot on its `else` path, and the
+                    // payload is read where the status says it is there.
+                    if !matches!(block_type, crate::wasm::ir::BlockType::Value(_)) {
+                        // An arm also ends where an `if` of its own ends
+                        // on both paths; looking at its top-level
+                        // statements only made the value a hole there.
+                        let then_term = then_stmts.iter().any(ends_every_path);
+                        let else_term = else_stmts.iter().any(ends_every_path);
+                        // Key, what it held before the arm, what the arm
+                        // left, and whether a followed call first wrote it.
+                        type ArmWrite = ((u32, i32), Option<StackVal>, StackVal, bool);
+                        let mut per_key: Vec<ArmWrite> = Vec::new();
+                        for w in &self.slot_write_log.borrow()[else_wpos..else_end] {
+                            if w.depth != self.inline_depth || w.untaken {
+                                continue;
+                            }
+                            match per_key.iter_mut().find(|(pk, _, _, _)| *pk == w.key) {
+                                Some((_, _, last, fresh)) => {
+                                    *last = w.new.clone();
+                                    *fresh &= w.of_a_call;
+                                }
+                                None => per_key.push((
+                                    w.key,
+                                    w.prev.clone(),
+                                    w.new.clone(),
+                                    w.of_a_call && w.prev.is_none(),
+                                )),
+                            }
+                        }
+                        let mut taints = self.slot_taints.borrow_mut();
+                        for (k, prev, new, fresh) in per_key {
+                            // A write that puts back what the slot held, a
+                            // slot the then arm wrote as well (joined
+                            // below), and a slot a followed call first
+                            // wrote (as for the then arm) are left alone.
+                            if then_term
+                                || fresh
+                                || prev.as_ref() == Some(&new)
+                                || then_finals.iter().any(|(t, _, _)| *t == k)
+                            {
+                                continue;
+                            }
+                            cov_mark::hit!(else_only_slot_write_tainted);
+                            let kind = if else_term {
+                                SlotTaintKind::DeadElse
+                            } else {
+                                SlotTaintKind::Conditional
+                            };
+                            taints.insert(k, SlotTaint { kind, val: new });
                         }
                     }
 
@@ -43290,6 +43359,18 @@ fn is_terminator_stmt(s: &SorobanStmt) -> bool {
     )
 }
 
+/// True for a statement nothing runs after: a terminator, or an `if` whose
+/// two arms each hold such a statement.
+fn ends_every_path(s: &SorobanStmt) -> bool {
+    is_terminator_stmt(s)
+        || matches!(
+            s,
+            SorobanStmt::If { then_body, else_body, .. }
+                if then_body.iter().any(ends_every_path)
+                    && else_body.iter().any(ends_every_path)
+        )
+}
+
 /// Pre-optimization recovery of the SDK `Vec<i64>` fold idiom inside a
 /// tuple-payload `match` arm (udt::add UdtD).
 ///
@@ -68602,6 +68683,40 @@ mod tests {
         }
     }
 
+    /// The statements of a whole function that returns a `u32`, lifted as
+    /// a contract function is: the slot holds 7, `then` is the then arm of
+    /// an `if` on the first argument whose `else` arm stores 5, and the
+    /// slot is stored with `$put` after it. A `return` leaves a statement
+    /// only on this path.
+    fn stored_after_a_then_arm(then: &str) -> String {
+        let wat = format!(
+            r#"(module
+                (import "l" "_" (func $put (param i64 i64 i64) (result i64)))
+                (memory 1)
+                (global $sp (mut i32) (i32.const 1048576))
+                (func $caller (param $c i64) (param $n i64) (result i64) (local $f i32)
+                    global.get $sp i32.const 16 i32.sub local.tee $f global.set $sp
+                    {STORE_7}
+                    local.get $c i64.const 1 i64.eq
+                    if {then} else {STORE_5} end
+                    i64.const 14
+                    local.get $f i64.load offset=8
+                    i64.const 1
+                    call $put drop
+                    local.get $f i32.const 16 i32.add global.set $sp
+                    i64.const 12884901892))"#
+        );
+        let wasm = wat::parse_str(wat).expect("wat parses");
+        let m = WasmModule::parse(&wasm).expect("module parses");
+        let params = ["c", "n"].map(|name| FnParam {
+            name: name.into(),
+            type_def: ScSpecTypeDef::Bool,
+        });
+        let lifted =
+            lift_function_body(&m, &empty_registry(), 1, &params, &Some(ScSpecTypeDef::U32));
+        format!("{:?}", lifted.stmts)
+    }
+
     const CALL_WRITE: &str = "local.get $f i32.const 8 i32.add call $write";
     const STORE_5: &str = "local.get $f i64.const 21474836484 i64.store offset=8";
     const STORE_7: &str = "local.get $f i64.const 30064771076 i64.store offset=8";
@@ -68779,6 +68894,111 @@ mod tests {
         assert_eq!(
             sure,
             [false, true, true, false, false, false, false, false, false]
+        );
+    }
+
+    /// Issue #305: a slot only the `else` arm stores to holds that arm's
+    /// value in the shared map, which the then path never produced. Where
+    /// the then arm falls through, the read after the `if` is a hole, as
+    /// for a slot only the then arm wrote; it read as 5 on both paths.
+    #[test]
+    fn a_slot_only_the_else_arm_wrote_is_unknown_after_the_if() {
+        cov_mark::check!(else_only_slot_write_tainted);
+        for body in [
+            // The slot held 7 before, and holds it where `c` holds.
+            format!("{STORE_7} local.get $c if else {STORE_5} end"),
+            // It held nothing before.
+            format!("local.get $c if else {STORE_5} end"),
+            // The arm's write is a followed helper's.
+            format!("{STORE_7} local.get $c if else {CALL_WRITE} end"),
+            // The else arm ends the call: what follows runs where `c`
+            // holds, and the slot holds 7 there.
+            format!("{STORE_7} local.get $c if else {STORE_5} unreachable end"),
+        ] {
+            assert_eq!(stored_after(&body), "UnknownVal", "{body}");
+        }
+    }
+
+    /// Issue #305, what stays a value: a store on every path after the
+    /// `if`, and an `else` arm's store where the then arm ends the call,
+    /// so that only the else path reaches the read.
+    #[test]
+    fn a_slot_the_else_arm_wrote_is_read_where_every_path_has_its_value() {
+        assert_eq!(
+            stored_after(&format!(
+                "{STORE_7} local.get $c if else {STORE_5} end {STORE_5}"
+            )),
+            "U32Literal(5)"
+        );
+        cov_mark::check_count!(else_only_slot_write_tainted, 0);
+        assert_eq!(
+            stored_after(&format!(
+                "{STORE_7} local.get $c if unreachable else {STORE_5} end"
+            )),
+            "U32Literal(5)"
+        );
+    }
+
+    /// Issue #305: a then arm that ends the call on each path of an `if` of
+    /// its own does not fall through either, so the else arm's value stands
+    /// after the outer `if`. Only the arm's top-level statements were
+    /// looked at, and the value became a hole.
+    #[test]
+    fn a_then_arm_that_ends_the_call_in_both_arms_of_an_if_leaves_the_else_value() {
+        cov_mark::check_count!(else_only_slot_write_tainted, 0);
+        const ONE: &str = "i64.const 4294967300 return";
+        const TWO: &str = "i64.const 8589934596 return";
+        for then in [
+            format!("local.get $n i64.const 1 i64.eq if {ONE} else {TWO} end"),
+            format!("local.get $n i64.const 1 i64.eq if {ONE} else unreachable end"),
+        ] {
+            let stmts = stored_after_a_then_arm(&then);
+            assert!(
+                stmts.contains("key: I64Literal(14), value: U32Literal(5) }"),
+                "{stmts}"
+            );
+        }
+    }
+
+    /// Issue #305: a then arm whose inner `if` ends the call in one arm
+    /// only does fall through, and the slot is unknown after the `if`.
+    #[test]
+    fn a_then_arm_that_ends_the_call_in_one_arm_of_an_if_falls_through() {
+        cov_mark::check!(else_only_slot_write_tainted);
+        let stmts = stored_after_a_then_arm(
+            "local.get $n i64.const 1 i64.eq if i64.const 4294967300 return end",
+        );
+        assert!(
+            stmts.contains("key: I64Literal(14), value: UnknownVal }"),
+            "{stmts}"
+        );
+    }
+
+    /// Issue #305, the mirror of the then arm's rule (issue #303): a slot
+    /// that held nothing before the `if`, first written by a followed
+    /// helper in the `else` arm, is still read after it.
+    #[test]
+    fn a_slot_a_followed_helper_first_wrote_in_the_else_arm_is_read_after_the_if() {
+        cov_mark::check_count!(else_only_slot_write_tainted, 0);
+        assert_eq!(
+            stored_after(&format!("local.get $c if else {CALL_WRITE} end")),
+            "LedgerSequence"
+        );
+    }
+
+    /// Issue #305, left as it was: an `if` that yields a value. The value
+    /// says which arm ran, and an encoder's payload slot, written on its
+    /// `else` path, is read under a test of it. So the slot is not marked,
+    /// and a read with no such test still sees the else arm's value.
+    #[test]
+    fn a_slot_the_else_arm_of_an_if_with_a_value_wrote_is_left_to_that_values_test() {
+        cov_mark::check_count!(else_only_slot_write_tainted, 0);
+        assert_eq!(
+            stored_after(&format!(
+                "{STORE_7} local.get $c if (result i64) i64.const 1 \
+                 else {STORE_5} i64.const 0 end drop"
+            )),
+            "U32Literal(5)"
         );
     }
 }

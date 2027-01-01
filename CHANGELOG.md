@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a slot only the `else` arm of an `if` stored to read as that arm's value on both paths (issue #305)
+
+```rust
+// the contract stores 7 where `c` holds, 5 where not
+env.storage().persistent().set(&14, &5);
+```
+
+A slot only the then arm stored to was already marked at the join, and a
+read after the `if` that still saw the arm's value was a hole. A slot
+only the `else` arm stored to was left as that arm left it, for every
+path. It is now marked the same way where the then arm falls through.
+Where the then arm ends the call, on its own or on both paths of an `if`
+inside it, only the else path reaches the read and the value stands; where the `else` arm ends the call, the read is a
+hole, since the then path never made that value.
+
+One case is left as it was: an `if` that yields a value. An encoder
+leaves a status as the `if`'s value and writes its payload to a slot on
+the `else` path, and the payload is read where the status says it is
+there. Marking those slots turned the stored value into a hole in 18 of
+the test builds (`set(&k, &a)` for a `u128` or `i128` argument). A read
+of such a slot with no test of the status still sees the else arm's
+value.
+
+No output changes: the 24 mainnet contracts and the 2331 test builds
+decompile as before. The case was found on a hand-written module.
+
 ### Fixed — a slot a helper wrote in one arm of an `if` read as the other arm's value (issue #303)
 
 A helper that is given the address of a slot in its caller's stack frame
@@ -56,9 +82,6 @@ a value one arm's helper left over an earlier one, and is now a hole. Its
 count of holes goes 206 → 204, since the address held two itself. No
 wrong value of this kind was seen in a mainnet contract; the case was
 found on a hand-written module in review.
-
-Not changed: a slot only the `else` arm writes still reads as that arm's
-value after the `if`, for a helper's store as for the arm's own.
 
 ### Fixed — a read six calls deep lost its key, and the `extend_ttl` before it was missing (issue #68)
 
