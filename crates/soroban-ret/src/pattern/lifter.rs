@@ -16155,6 +16155,10 @@ impl<'a> LiftContext<'a> {
                             .iter()
                             .zip(&else_ctx.locals)
                             .any(|(t, e)| (*t == StackVal::I64(2)) != (*e == StackVal::I64(2)));
+                    // Before the join writes what each arm leaves in a local
+                    // into it: an arm that only sets one and jumps has no
+                    // code of its own (PR #310 review).
+                    let (then_empty, else_empty) = (then_stmts.is_empty(), else_stmts.is_empty());
                     if !(then_terminates && else_terminates) {
                         reconcile_branch_locals(
                             &mut self.locals,
@@ -16551,9 +16555,11 @@ impl<'a> LiftContext<'a> {
 
                     // `r = Err(..); if c { ..; br out } br end`, the error on
                     // the stack before the `if`: the path that skips the arm
-                    // only leaves with it, and returns it (issue #68:
+                    // only leaves with it, and returns it where the branch
+                    // leads to the function's `return` and nothing else
+                    // (PR #310 review). Issue #68:
                     // `if has(&key) { return Err(Taken) }` ahead of a store
-                    // was gone, and the function went on to `Ok(())`).
+                    // was gone, and the function went on to `Ok(())`.
                     if self.inline_depth == 0
                         && matches!(self.return_type, Some(ScSpecTypeDef::Result(_)))
                         && matches!(block_type, crate::wasm::ir::BlockType::Empty)
@@ -16563,8 +16569,10 @@ impl<'a> LiftContext<'a> {
                         && leaves_past_the_rest(then_body, true)
                         && matches!(
                             &blocks[i + 1..],
-                            [StructuredBlock::Instruction(crate::wasm::ir::WasmInstr::Br(k))]
-                                if *k >= 1
+                            [StructuredBlock::Instruction(br @ crate::wasm::ir::WasmInstr::Br(_))]
+                                if RETURNING_BRANCHES.with(|r| {
+                                    r.borrow().contains(&(br as *const _ as usize))
+                                })
                         )
                         && let Some(error) =
                             self.stack.last().filter(|v| is_contract_error_const(v))
@@ -16582,19 +16590,19 @@ impl<'a> LiftContext<'a> {
                     // is in neither arm's statements (PR #309 review).
                     if !then_stmts.iter().chain(&else_stmts).any(is_terminator_stmt)
                         && is_comparison_of_objects(&cond_val)
-                        && (then_stmts.is_empty() || else_stmts.is_empty())
+                        && (then_empty || else_empty)
                     {
                         let hole = || SorobanStmt::Return(Some(SorobanExpr::UnknownVal));
                         if else_body.is_empty()
                             && leaves_past_the_rest(then_body, i + 1 < blocks.len())
-                            && (!then_stmts.is_empty() || self.only_picks_a_result(then_body))
+                            && (!then_empty || self.only_picks_a_result(then_body))
                         {
                             // The arm jumps past what follows the `if`, so
                             // that is the other path's (see
                             // `leaves_past_the_rest`). An arm that only
                             // jumps is itself the path not written.
                             cov_mark::hit!(path_of_a_compared_pair_is_a_hole_if);
-                            if then_stmts.is_empty() {
+                            if then_empty {
                                 then_stmts.push(hole());
                             } else {
                                 else_stmts.push(hole());
@@ -16624,12 +16632,12 @@ impl<'a> LiftContext<'a> {
                                         }
                                     })
                             };
-                            if else_stmts.is_empty()
+                            if else_empty
                                 && let Some(fail) = fails(&else_ctx.locals, &then_ctx.locals)
                             {
                                 cov_mark::hit!(failing_arm_of_a_compared_pair_returns);
                                 else_stmts.push(fail);
-                            } else if then_stmts.is_empty()
+                            } else if then_empty
                                 && let Some(fail) = fails(&then_ctx.locals, &else_ctx.locals)
                             {
                                 cov_mark::hit!(failing_arm_of_a_compared_pair_returns);
@@ -22528,6 +22536,12 @@ fn lift_function_body_once(
         *r = ReturnedValueBlocks::default();
         register_returned_value_blocks(&structured, true, &mut r);
         register_returned_value_blocks(&unrewritten, true, &mut r);
+        RETURNING_BRANCHES.with(|b| {
+            let mut b = b.borrow_mut();
+            b.clear();
+            register_returning_branches(&structured, true, &mut b);
+            register_returning_branches(&unrewritten, true, &mut b);
+        });
     });
     I128_LOWER_FAILURES.with(|c| c.set(0));
     ctx.exact_function = restructured;
@@ -23402,10 +23416,16 @@ fn lift_inline_call_in(
     // after another: the last arm's pair and its status on every path, the
     // error for two equal values gone (issue #68). As the tests it stands
     // for, its region is rewritten as any other.
-    if orders_its_arguments
-        && super::restructure::switches_to_tests(&mut structured, ctx.locals.len() as u32)
-    {
-        cov_mark::hit!(switch_on_an_ordering_read_as_tests);
+    // Only that switch, and only where its region is then rewritten: a
+    // `match` on anything else keeps the shape its recognizers read (PR #310
+    // review: each arm of a `match k` in such a helper ran).
+    let with_its_switches = structured.clone();
+    let selector_local = ctx.locals.len() as u32;
+    let mut switch_as_tests = orders_its_arguments
+        && super::restructure::switches_to_tests(&mut structured, selector_local, &|before| {
+            selects_on_a_comparison(wasm_module, before)
+        });
+    if switch_as_tests {
         ctx.locals.push(StackVal::Unknown);
     }
     if std::env::var("DBG_NORESTRUCT").is_err() {
@@ -23432,6 +23452,13 @@ fn lift_inline_call_in(
         ctx.locals
             .extend((0..o.synthetic_locals).map(|_| StackVal::Unknown));
         ctx.exact_function = o.regions > 0;
+        if switch_as_tests && o.regions == 0 {
+            structured = with_its_switches;
+            switch_as_tests = false;
+        }
+    }
+    if switch_as_tests {
+        cov_mark::hit!(switch_on_an_ordering_read_as_tests);
     }
     // Debug affordance: dump the structured body of an *inlined* (non-exported)
     // function by index. `DBG_STRUCT` only reaches lifted entrypoints; the big
@@ -29198,6 +29225,12 @@ fn is_option_part_read(e: &SorobanExpr) -> bool {
 /// [`PROTO_BINDING_BASE`]'s range, so a merge never takes a local's name.
 const JOIN_BINDING_BASE: u32 = 1 << 21;
 thread_local! {
+    /// The addresses of the `br`s of the function being lifted that leave
+    /// with the value it returns ([`register_returning_branches`]).
+    static RETURNING_BRANCHES: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
+}
+
+thread_local! {
     /// Per-function counter for [`JOIN_BINDING_BASE`] ids; reset by
     /// `lift_function_body`.
     static JOIN_BINDING_CTR: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -30306,6 +30339,61 @@ fn compares_objects(module: &WasmModule, f: u32) -> bool {
         Some(h) => h.module == HostModule::Context && h.name == "obj_cmp",
         None => function_calls_host_in_chain(module, f, HostModule::Context, "obj_cmp", 1),
     }
+}
+
+/// Whether the value `before` leaves on the stack is made of a comparison of
+/// two objects ([`compares_objects`]) and constants alone: the selector of
+/// `match a.cmp(&b)`.
+fn selects_on_a_comparison(
+    module: &WasmModule,
+    before: &[super::structurize::StructuredBlock],
+) -> bool {
+    use super::structurize::StructuredBlock as B;
+    use crate::wasm::ir::WasmInstr as W;
+    #[derive(Clone, Copy, PartialEq)]
+    enum V {
+        Ordering,
+        Constant,
+        Other,
+    }
+    let mut stack: Vec<V> = Vec::new();
+    let mut locals: HashMap<u32, V> = HashMap::new();
+    for b in before {
+        let B::Instruction(i) = b else {
+            return false;
+        };
+        match i {
+            W::LocalGet(l) => stack.push(locals.get(l).copied().unwrap_or(V::Other)),
+            W::LocalSet(l) | W::LocalTee(l) => {
+                let Some(v) = stack.pop() else {
+                    return false;
+                };
+                locals.insert(*l, v);
+                if matches!(i, W::LocalTee(_)) {
+                    stack.push(v);
+                }
+            }
+            W::I32Const(_) | W::I64Const(_) => stack.push(V::Constant),
+            W::Call(f) if compares_objects(module, *f) => {
+                if stack.pop().is_none() || stack.pop().is_none() {
+                    return false;
+                }
+                stack.push(V::Ordering);
+            }
+            W::I32And | W::I32Sub | W::I64GtS | W::I64LtS | W::I64Eq | W::I64Ne => {
+                let (Some(b), Some(a)) = (stack.pop(), stack.pop()) else {
+                    return false;
+                };
+                stack.push(match (a, b) {
+                    (V::Other, _) | (_, V::Other) => V::Other,
+                    (V::Constant, V::Constant) => V::Constant,
+                    _ => V::Ordering,
+                });
+            }
+            _ => return false,
+        }
+    }
+    stack.last() == Some(&V::Ordering)
 }
 
 /// Every comparison of objects `func` makes ([`compares_objects`]) is of
@@ -50536,6 +50624,100 @@ struct ReturnedValueBlocks {
     returns_before: HashMap<usize, usize>,
 }
 
+/// Registers every `br` in `seq` out of a block whose value the function
+/// returns as it is: after the block there is only the shadow stack's reset
+/// and the `return`, or the body's end (`top`), with the value possibly kept
+/// in a local on the way. Unlike [`register_returned_value_blocks`], nothing
+/// else may run there: a store after the block runs on this path too.
+fn register_returning_branches(
+    seq: &[super::structurize::StructuredBlock],
+    top: bool,
+    out: &mut HashSet<usize>,
+) {
+    use super::structurize::StructuredBlock as B;
+    use crate::wasm::ir::{BlockType, WasmInstr as W};
+    // Follows the block's value, `true` on a stack of other values.
+    fn returns_it(rest: &[B], top: bool) -> bool {
+        let mut stack = vec![true];
+        let mut kept: Option<u32> = None;
+        for b in rest {
+            let B::Instruction(i) = b else {
+                return false;
+            };
+            match i {
+                W::LocalGet(l) => stack.push(kept == Some(*l)),
+                W::LocalSet(l) | W::LocalTee(l) => {
+                    let Some(v) = stack.pop() else {
+                        return false;
+                    };
+                    if v {
+                        kept = Some(*l);
+                    } else if kept == Some(*l) {
+                        kept = None;
+                    }
+                    if matches!(i, W::LocalTee(_)) {
+                        stack.push(v);
+                    }
+                }
+                W::I32Const(_) => stack.push(false),
+                W::I32Add => {
+                    if stack.pop() != Some(false) || stack.pop() != Some(false) {
+                        return false;
+                    }
+                    stack.push(false);
+                }
+                W::GlobalSet(0) => {
+                    if stack.pop() != Some(false) {
+                        return false;
+                    }
+                }
+                W::Return => return stack.last() == Some(&true),
+                _ => return false,
+            }
+        }
+        top && stack.last() == Some(&true)
+    }
+    fn branches(seq: &[B], depth: u32, out: &mut HashSet<usize>) {
+        for b in seq {
+            match b {
+                B::Instruction(i @ W::Br(k)) if *k == depth => {
+                    out.insert(i as *const W as usize);
+                }
+                B::Block { body, .. } | B::Loop { body, .. } => branches(body, depth + 1, out),
+                B::IfElse {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    branches(then_body, depth + 1, out);
+                    branches(else_body, depth + 1, out);
+                }
+                _ => {}
+            }
+        }
+    }
+    for (i, b) in seq.iter().enumerate() {
+        match b {
+            B::Block { body, block_type } => {
+                if matches!(block_type, BlockType::Value(_)) && returns_it(&seq[i + 1..], top) {
+                    branches(body, 0, out);
+                }
+                register_returning_branches(body, false, out);
+            }
+            B::Loop { body, .. } => register_returning_branches(body, false, out),
+            B::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                register_returning_branches(then_body, false, out);
+                register_returning_branches(else_body, false, out);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Registers the value blocks of `seq` (and of the blocks and `if` arms in
 /// it) whose result the function returns: only straight-line code runs
 /// after the block, up to a `return` or, at the body's top level
@@ -54522,6 +54704,129 @@ mod tests {
             ] if else_body.is_empty()),
             "{stmts:?}"
         );
+    }
+
+    /// PR #310 review: the error arm sets a local and jumps, and `Ok(())` is
+    /// set after the block. The join writes that local into the arm, and the
+    /// hole went to the other one: success for two equal values.
+    #[test]
+    fn the_hole_is_on_the_side_that_fails() {
+        let caller = format!(
+            "block block local.get $f i32.load if i64.const 4294967299 local.set $b br 2 end
+                 {PUT_W} end
+             i64.const 2 local.set $b end local.get $b local.set $a"
+        );
+        let stmts = lift_caller_of_a_comparison("i32", ["1", "0"], &caller);
+        // `if a == b { .. return todo!() }`, and no hole in the other arm.
+        let holes = |arm: &[SorobanStmt]| {
+            arm.iter()
+                .any(|s| matches!(s, SorobanStmt::Return(Some(SorobanExpr::UnknownVal))))
+        };
+        let on = stmts.iter().find_map(|s| match s {
+            SorobanStmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => Some((format!("{condition:?}"), holes(then_body), holes(else_body))),
+            _ => None,
+        });
+        let Some((condition, then_hole, else_hole)) = on else {
+            panic!("{stmts:?}");
+        };
+        assert!(then_hole && !else_hole, "{stmts:?}");
+        assert!(condition.contains("then_val: I32Literal(1)"), "{condition}");
+    }
+
+    /// PR #310 review: an error a path carries out of an `if` is returned
+    /// only where the branch leads to the function's `return`: not with a
+    /// store after the block, nor out of a block with no value, where the
+    /// error is dropped.
+    #[test]
+    fn a_carried_error_is_returned_only_where_the_branch_returns_it() {
+        let status = "local.get $f i32.load";
+        let error = "i64.const 4294967299";
+        let returns_it = |caller: &str| {
+            let stmts = lift_caller_of_a_comparison("i32", ["1", "0"], caller);
+            format!("{stmts:?}").contains("Return(Some(ContractError")
+                || format!("{stmts:?}").contains("Return(Some(ErrorFromCode")
+        };
+        {
+            cov_mark::check!(error_carried_past_an_if_returned);
+            assert!(returns_it(&format!(
+                "block (result i64) block (result i64) {error} {status} i32.eqz
+                     if {PUT_W} i64.const 2 br 2 end br 1 end end local.set $a"
+            )));
+        }
+        cov_mark::check_count!(error_carried_past_an_if_returned, 0);
+        assert!(!returns_it(&format!(
+            "block (result i64) block {error} {status} i32.eqz
+                 if {PUT_W} i64.const 2 br 2 end br 1 end unreachable end
+             local.set $a {PUT_W}"
+        )));
+        assert!(!returns_it(&format!(
+            "block block {error} {status} i32.eqz if {PUT_W} br 2 end br 1 end end
+             {PUT_W} i64.const 2 local.set $a"
+        )));
+    }
+
+    /// PR #310 review: a helper that compares two of its arguments and has a
+    /// `match` on another keeps the `match`: only the switch on the ordering
+    /// is its tests.
+    #[test]
+    fn a_match_beside_a_comparison_stays_a_match() {
+        let put = |k: i64| format!("i64.const {k} i64.const 4294967300 i64.const 1 call $put drop");
+        let same = "local.get $a local.get $b call $order i32.const 255 i32.and i32.eqz
+                    if unreachable end";
+        let pick = format!(
+            "block block block block local.get $k br_table 0 1 2 end {} br 2 end {} br 1 end {} end",
+            put(15374),
+            put(15630),
+            put(16142)
+        );
+        for body in [format!("{same} {pick}"), format!("{pick} {same}")] {
+            let wat = format!(
+                r#"(module
+                    (import "x" "0" (func $cmp (param i64 i64) (result i64)))
+                    (import "l" "_" (func $put (param i64 i64 i64) (result i64)))
+                    (memory 1)
+                    (func $order (param i64 i64) (result i32)
+                        local.get 0 local.get 1 call $cmp local.tee 1
+                        i64.const 0 i64.gt_s
+                        local.get 1 i64.const 0 i64.lt_s
+                        i32.sub)
+                    (func $pick (param $a i64) (param $b i64) (param $k i32) {body})
+                    (func (param $a i64) (param $b i64) (param $c i64) (result i64)
+                        local.get $a local.get $b
+                        local.get $c i64.const 32 i64.shr_u i32.wrap_i64
+                        call $pick
+                        i64.const 2))"#
+            );
+            let m = WasmModule::parse(&wat::parse_str(wat).expect("wat parses"))
+                .expect("module parses");
+            let params = [
+                ("a", ScSpecTypeDef::Address),
+                ("b", ScSpecTypeDef::Address),
+                ("c", ScSpecTypeDef::U32),
+            ]
+            .map(|(name, type_def)| FnParam {
+                name: name.into(),
+                type_def,
+            });
+            cov_mark::check_count!(switch_on_an_ordering_read_as_tests, 0);
+            let stmts = lift_function_body(&m, &empty_registry(), 4, &params, &None).stmts;
+            assert!(
+                stmts
+                    .iter()
+                    .any(|s| matches!(s, SorobanStmt::Match { arms, .. } if arms.len() == 3)),
+                "{stmts:?}"
+            );
+            assert!(
+                !stmts
+                    .iter()
+                    .any(|s| matches!(s, SorobanStmt::Expr(SorobanExpr::StorageSet { .. }))),
+                "{stmts:?}"
+            );
+        }
     }
 
     /// A helper's arm that only stores its status is not a path the output

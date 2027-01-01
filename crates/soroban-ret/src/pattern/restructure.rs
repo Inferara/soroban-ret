@@ -2247,15 +2247,21 @@ pub fn restructure_regions_with_locals(
 
 /// Every `br_table` of at most four cases in `seq` written as what it
 /// means: its selector kept in the local `tmp`, one `br_if` per case on
-/// `selector == k`, and a `br` to the default. Whether there was one.
-pub fn switches_to_tests(seq: &mut Vec<StructuredBlock>, tmp: u32) -> bool {
+/// `selector == k`, and a `br` to the default. Only where `on` accepts the
+/// code before it in its sequence, which makes the selector. Whether there
+/// was one.
+pub fn switches_to_tests(
+    seq: &mut Vec<StructuredBlock>,
+    tmp: u32,
+    on: &dyn Fn(&[StructuredBlock]) -> bool,
+) -> bool {
     const MOST_CASES: usize = 4;
     let mut any = false;
     let mut out = Vec::with_capacity(seq.len());
     for mut b in std::mem::take(seq) {
         match &mut b {
             StructuredBlock::Instruction(WasmInstr::BrTable { targets, default })
-                if targets.len() <= MOST_CASES =>
+                if targets.len() <= MOST_CASES && on(&out) =>
             {
                 any = true;
                 out.push(StructuredBlock::Instruction(WasmInstr::LocalSet(tmp)));
@@ -2274,15 +2280,15 @@ pub fn switches_to_tests(seq: &mut Vec<StructuredBlock>, tmp: u32) -> bool {
                 continue;
             }
             StructuredBlock::Block { body, .. } | StructuredBlock::Loop { body, .. } => {
-                any |= switches_to_tests(body, tmp);
+                any |= switches_to_tests(body, tmp, on);
             }
             StructuredBlock::IfElse {
                 then_body,
                 else_body,
                 ..
             } => {
-                any |= switches_to_tests(then_body, tmp);
-                any |= switches_to_tests(else_body, tmp);
+                any |= switches_to_tests(then_body, tmp, on);
+                any |= switches_to_tests(else_body, tmp, on);
             }
             _ => {}
         }
@@ -4060,7 +4066,7 @@ mod tests {
             }]
         };
         let mut seq = switch(vec![1, 0]);
-        assert!(switches_to_tests(&mut seq, 7));
+        assert!(switches_to_tests(&mut seq, 7, &|_| true));
         let want = [
             W::LocalGet(0),
             W::LocalSet(7),
@@ -4081,7 +4087,7 @@ mod tests {
         // A wide table, and no table, are left as they are.
         for mut seq in [switch(vec![0, 1, 0, 1, 0]), vec![i(W::Nop)]] {
             let before = format!("{seq:?}");
-            assert!(!switches_to_tests(&mut seq, 7));
+            assert!(!switches_to_tests(&mut seq, 7, &|_| true));
             assert_eq!(format!("{seq:?}"), before);
         }
     }
