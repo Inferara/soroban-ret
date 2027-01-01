@@ -458,7 +458,10 @@ const EXECUTED_FN_FLOOR: usize = 616;
 /// 1352 cases stop at a hole in `each`, a loop over a list, and 224 of 792
 /// in `result` and `second`, whose error is not read, and `by_helper`, whose
 /// helper's result is not.
-const HOLE_CASE_CEILING: usize = 22646;
+///
+/// 22726 with the `arm_values` fixture (issue #66): 80 of 856 cases stop at
+/// a hole, an `i128` or a `bool` two arms pick as constants.
+const HOLE_CASE_CEILING: usize = 22726;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -597,7 +600,10 @@ const HOLE_CASE_CEILING: usize = 22646;
 ///
 /// 239: `each` of the `arm_exits` fixture, and `result`, `second` and
 /// `by_helper` of `result_arms` (issue #66).
-const HOLE_FN_CEILING: usize = 239;
+///
+/// 244: `bools`, `event`, `flag_bool`, `i128s` and `ret_i128` of the
+/// `arm_values` fixture (issue #66).
+const HOLE_FN_CEILING: usize = 244;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against
