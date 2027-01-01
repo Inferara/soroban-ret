@@ -3304,8 +3304,11 @@ fn type_free_collection_type(value: &SorobanExpr) -> Option<&'static str> {
 ///
 /// A discarded `.unwrap()` is dropped: the `if` decides what "not found"
 /// does. A bound one moves to the start of the arm where the index was
-/// found, or after the `if` where the other arm leaves; it stays where it
-/// is when the name is read where the index may not be there.
+/// found, or after the `if` where the other arm leaves and the found arm
+/// is empty (an arm with statements may change the list the lookup reads,
+/// and the lookup would then run on the changed list). It stays where it
+/// is otherwise, and when the name is read where the index may not be
+/// there.
 pub fn bind_a_found_index_under_its_test(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
     /// The `first_index_of` call `e` unwraps.
     fn unwrapped(e: &SorobanExpr) -> Option<&SorobanExpr> {
@@ -3411,7 +3414,7 @@ pub fn bind_a_found_index_under_its_test(stmts: Vec<SorobanStmt>) -> Vec<Soroban
                 0
             } else if !read_after {
                 1
-            } else if leaves(other_arm) && !reads(found_arm) {
+            } else if leaves(other_arm) && found_arm.is_empty() {
                 2
             } else {
                 0
@@ -12914,6 +12917,21 @@ mod tests {
             vec![
                 bind(),
                 test(call("is_some", option()), vec![], vec![read()]),
+            ],
+            // The found arm has a statement of its own, which may change
+            // the list: the lookup is not moved past it.
+            vec![
+                bind(),
+                test(
+                    call("is_none", option()),
+                    vec![fail()],
+                    vec![SorobanStmt::Expr(SorobanExpr::MethodCall {
+                        object: Box::new(SorobanExpr::Param("list".into())),
+                        method: "push_front".into(),
+                        args: vec![SorobanExpr::Param("base".into())],
+                    })],
+                ),
+                read(),
             ],
             vec![
                 bind(),

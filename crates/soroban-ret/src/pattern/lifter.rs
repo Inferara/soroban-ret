@@ -4004,10 +4004,12 @@ impl<'a> LiftContext<'a> {
                 args: Vec::new(),
             }))
         };
-        let mut slots = self.frame_slots.borrow_mut();
-        slots.insert((*id, base.base), mark(ENUM_DISC_MARK));
-        slots.insert((*id, base.base + 8), mark(ENUM_PAYLOAD_MARK));
-        drop(slots);
+        // Through `store_frame_slot`, logged: an `if` whose arm alone
+        // makes the call joins these writes with what the other path left
+        // in the slots (PR #308 review: inserted directly, the markers
+        // stood after the `if` as if both paths had decoded the argument).
+        self.store_frame_slot(*id, base.base, mark(ENUM_DISC_MARK), 8);
+        self.store_frame_slot(*id, base.base + 8, mark(ENUM_PAYLOAD_MARK), 8);
         self.note_slot_written((*id, base.base));
         self.note_slot_written((*id, base.base + 8));
         ABSORBED_ENUM_ARGS.with(|m| m.borrow_mut().insert(param.clone(), union_name));
@@ -32719,6 +32721,11 @@ fn opaque_payload_classes(ty: &ScSpecTypeDef) -> Option<Vec<(u8, DkObj)>> {
 /// ([`DkEval::objs_host_call`]). An opaque value bails on anything but its
 /// tag, so each run covers every value of its class. A variant with more
 /// than one payload field, or a payload of another type, is not proven.
+///
+/// Those two cells are all it may write on the caller's side: a helper
+/// that also stores something else through `out` is not the plain decoder,
+/// and the call is followed like any other (PR #308 review: absorbed, its
+/// third write was dropped and the caller read the slot's old value).
 fn union_decoder_proven(
     module: &WasmModule,
     func_idx: u32,
@@ -32791,7 +32798,16 @@ fn union_decoder_proven(
             }
             let disc_ok = ev.mem.get(&OUT) == Some(&(DkVal::I64(k as i64), 8));
             let payload_ok = payload.is_none_or(|p| ev.mem.get(&(OUT + 8)) == Some(&(p, 8)));
-            disc_ok && payload_ok
+            // The run's own frames are below the stack pointer it started
+            // with, at negative offsets.
+            let nothing_else = ev
+                .mem
+                .keys()
+                .all(|&at| at < 0 || at == OUT || at == OUT + 8);
+            if disc_ok && payload_ok && !nothing_else {
+                cov_mark::hit!(union_decoder_with_another_write_not_proven);
+            }
+            disc_ok && payload_ok && nothing_else
         })
     })
 }
@@ -53557,6 +53573,74 @@ mod tests {
             38,
             other.unions.get("Asset").expect("the union")
         ));
+    }
+
+    /// PR #308 review: a helper that decodes the union and also stores
+    /// something else through `out` is not the plain decoder. Absorbed, its
+    /// other write was dropped and the caller read the slot's old value.
+    #[test]
+    fn a_decoder_with_another_write_is_not_proven() {
+        let wasm =
+            include_bytes!("../../../../benchmark-data/mainnet/soroban-domains-CATRNPHY.wasm");
+        let mut module = WasmModule::parse(wasm).expect("module parses");
+        let registry = TypeRegistry::from_wasm(wasm).expect("registry");
+        let spec = registry.unions.get("RecordKeys").expect("the union");
+        assert!(union_decoder_proven(&module, 38, spec));
+        // The same decoder, storing 5 at `out + 16` first.
+        let decoder = (38 - module.num_imported_functions) as usize;
+        module.functions[decoder].body.splice(
+            0..0,
+            [
+                crate::wasm::ir::WasmInstr::LocalGet(0),
+                crate::wasm::ir::WasmInstr::I64Const(5),
+                crate::wasm::ir::WasmInstr::I64Store(16),
+            ],
+        );
+        cov_mark::check!(union_decoder_with_another_write_not_proven);
+        assert!(!union_decoder_proven(&module, 38, spec));
+    }
+
+    /// PR #308 review: the two cells a proven decode call leaves are
+    /// written through the slot write log, which an `if` joins its arms
+    /// from. Inserted into the slots directly, a call made in one arm only
+    /// left the argument's parts in the slots after the `if`, as if both
+    /// paths had decoded it.
+    #[test]
+    fn a_proven_decode_call_logs_the_cells_it_writes() {
+        let wasm =
+            include_bytes!("../../../../benchmark-data/mainnet/soroban-domains-CATRNPHY.wasm");
+        let module = WasmModule::parse(wasm).expect("module parses");
+        let registry = TypeRegistry::from_wasm(wasm).expect("registry");
+        let rt = None;
+        let mut ctx = LiftContext::new(&module, &registry, &[], &rt, vec![], 0);
+        FUNCTION_PARAMS.with(|m| {
+            *m.borrow_mut() = vec![FnParam {
+                name: "key".into(),
+                type_def: ScSpecTypeDef::Udt(stellar_xdr::ScSpecTypeUdt {
+                    name: "RecordKeys".try_into().expect("a name"),
+                }),
+            }]
+        });
+        let absorbed = {
+            cov_mark::check!(enum_decode_call_absorbed);
+            ctx.try_absorb_enum_decode_call(
+                38,
+                &[
+                    StackVal::FrameSlot(1, SlotOffset::at(16)),
+                    StackVal::Param("key".into()),
+                ],
+            )
+        };
+        FUNCTION_PARAMS.with(|m| m.borrow_mut().clear());
+        ABSORBED_ENUM_ARGS.with(|m| m.borrow_mut().clear());
+        assert_eq!(absorbed, Some(true));
+        let logged: Vec<((u32, i32), u32)> = ctx
+            .slot_write_log
+            .borrow()
+            .iter()
+            .map(|w| (w.key, w.width))
+            .collect();
+        assert_eq!(logged, [((1, 16), 8), ((1, 24), 8)]);
     }
 
     /// Issue #68: with its decoder proven, the argument a caller decodes

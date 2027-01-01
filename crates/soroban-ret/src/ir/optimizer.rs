@@ -5386,14 +5386,7 @@ fn fold_stmt(stmt: SorobanStmt) -> SorobanStmt {
                 // A test is taken where its value is not zero, so one of two
                 // integer constants picked by a `bool` is a test of that
                 // `bool`: `if (c ? 1 : 0)` is `if c`.
-                let condition = fold_expr(condition);
-                match fold_select_const_compare(&condition, &SorobanExpr::I32Literal(0), false) {
-                    Some(test) => {
-                        cov_mark::hit!(select_of_constants_as_a_test_folded);
-                        test
-                    }
-                    None => condition,
-                }
+                truth_value_of_a_test(fold_expr(condition), false)
             },
             then_body: fold_constants(then_body),
             else_body: fold_constants(else_body),
@@ -5503,6 +5496,64 @@ fn decode_raw_val_len_compare(expr: SorobanExpr) -> SorobanExpr {
             None => SorobanExpr::Ge(a, b),
         },
         other => other,
+    }
+}
+
+/// An `if`'s test with every integer picked by a `bool` in it read as that
+/// `bool`: the test itself, and through `!`, `&&` and `||` (PR #308
+/// review: `if !(if a < b { 1 } else { 0 })` did not compile either).
+///
+/// The test as a whole, and the operand of a `!`, is taken where it is not
+/// zero, so any two constants do. An operand of `&&` / `||` may have been
+/// a bitwise operation on integers, which is the logical one only on 0 and
+/// 1: there (`bits`) the constants must be those two.
+fn truth_value_of_a_test(test: SorobanExpr, bits: bool) -> SorobanExpr {
+    let both = |a: Box<SorobanExpr>, b: Box<SorobanExpr>| {
+        (
+            Box::new(truth_value_of_a_test(*a, true)),
+            Box::new(truth_value_of_a_test(*b, true)),
+        )
+    };
+    match test {
+        SorobanExpr::Not(inner) => {
+            let before = inner.clone();
+            let inner = truth_value_of_a_test(*inner, bits);
+            if inner == *before {
+                SorobanExpr::Not(before)
+            } else {
+                fold_expr(SorobanExpr::Not(Box::new(inner)))
+            }
+        }
+        SorobanExpr::And(a, b) => {
+            let (a, b) = both(a, b);
+            SorobanExpr::And(a, b)
+        }
+        SorobanExpr::Or(a, b) => {
+            let (a, b) = both(a, b);
+            SorobanExpr::Or(a, b)
+        }
+        SorobanExpr::Select {
+            ref then_val,
+            ref else_val,
+            ..
+        } if bits
+            && !matches!(
+                (&**then_val, &**else_val),
+                (
+                    SorobanExpr::I32Literal(0 | 1),
+                    SorobanExpr::I32Literal(0 | 1)
+                )
+            ) =>
+        {
+            test
+        }
+        test => match fold_select_const_compare(&test, &SorobanExpr::I32Literal(0), false) {
+            Some(truth) => {
+                cov_mark::hit!(select_of_constants_as_a_test_folded);
+                truth
+            }
+            None => test,
+        },
     }
 }
 
@@ -15802,10 +15853,58 @@ mod tests {
             ));
         }
         // A condition that is not a `bool` cannot stand as the test.
+        {
+            cov_mark::check_count!(select_of_constants_as_a_test_folded, 0);
+            assert!(matches!(
+                test_of(SorobanExpr::Param("n".into()), 1, 0),
+                SorobanExpr::Select { .. }
+            ));
+        }
+        // Through `!`, `&&` and `||` (PR #308 review).
+        let pick = |then_val: i32, else_val: i32| SorobanExpr::Select {
+            cond: Box::new(has()),
+            then_val: Box::new(SorobanExpr::I32Literal(then_val)),
+            else_val: Box::new(SorobanExpr::I32Literal(else_val)),
+        };
+        let folded = |condition: SorobanExpr| match fold_stmt(SorobanStmt::If {
+            condition,
+            then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+            else_body: vec![],
+        }) {
+            SorobanStmt::If { condition, .. } => condition,
+            other => panic!("{other:?}"),
+        };
+        let flag = || Box::new(SorobanExpr::Param("flag".into()));
+        {
+            cov_mark::check_count!(select_of_constants_as_a_test_folded, 4);
+            // `!(a < b ? 1 : 0)` is `a >= b`.
+            assert!(matches!(
+                folded(SorobanExpr::Not(Box::new(pick(1, 0)))),
+                SorobanExpr::Ge(..)
+            ));
+            assert!(matches!(
+                folded(SorobanExpr::And(Box::new(pick(1, 0)), flag())),
+                SorobanExpr::And(a, _) if matches!(*a, SorobanExpr::Lt(..))
+            ));
+            assert!(matches!(
+                folded(SorobanExpr::Or(flag(), Box::new(pick(0, 1)))),
+                SorobanExpr::Or(_, b) if matches!(*b, SorobanExpr::Ge(..))
+            ));
+            assert!(matches!(
+                folded(SorobanExpr::Not(Box::new(SorobanExpr::And(
+                    Box::new(pick(1, 0)),
+                    flag()
+                )))),
+                SorobanExpr::Not(inner)
+                    if matches!(&*inner, SorobanExpr::And(a, _) if matches!(**a, SorobanExpr::Lt(..)))
+            ));
+        }
+        // An operand of `&&` may have been a bitwise `&`: constants other
+        // than 0 and 1 are not the same under the two.
         cov_mark::check_count!(select_of_constants_as_a_test_folded, 0);
         assert!(matches!(
-            test_of(SorobanExpr::Param("n".into()), 1, 0),
-            SorobanExpr::Select { .. }
+            folded(SorobanExpr::And(Box::new(pick(1, 2)), flag())),
+            SorobanExpr::And(a, _) if matches!(*a, SorobanExpr::Select { .. })
         ));
     }
 

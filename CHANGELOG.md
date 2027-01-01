@@ -24,8 +24,8 @@ builds back from them was a hole.
 
 The helper is now proven to be the union's decoder by running it: once
 for each variant and each kind of payload, on a value the run knows only
-the type of, checking that it writes the variant's index and hands the
-payload through unchanged. A proven call leaves the argument's variant
+the type of, checking that it writes the variant's index, hands the
+payload through unchanged, and writes nothing else for its caller. A proven call leaves the argument's variant
 and payload as the argument's own, and the key built back from them
 reads as the argument (the existing proof of the union's encoder). The
 test of the decoder's failure code is one the SDK's decode of the
@@ -56,8 +56,8 @@ failed differently from the contract. With the fixes neither build has
 any, and 698 of each build's 1280 cases match where 637 did.
 
 Also here: one of two integer constants picked by a `bool` and used as
-an `if`'s test is that `bool` (`if if found { 1 } else { 0 } {` did not
-compile), and a vector iterator's `next` that tests for its end with
+an `if`'s test is that `bool`, also under `!`, `&&` and `||`
+(`if if found { 1 } else { 0 } {` did not compile), and a vector iterator's `next` that tests for its end with
 `>=u` is read at a known index as the other build's is, except over the
 function's own argument, where the enum decode in the function's body
 reads it.
