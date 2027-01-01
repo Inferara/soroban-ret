@@ -27,6 +27,8 @@ fn optimize_stmts_to_fixpoint(stmts: Vec<SorobanStmt>, preserve_orphans: bool) -
     let mut lifted = LiftedHasGuards::default();
     lifted.record(&stmts);
     let previous = LIFTED_HAS_GUARDS.with(|g| g.replace(Some(lifted)));
+    // While the check of the value's tag is there to read its type from.
+    let stmts = crate::ir::correctness::type_compared_gets_by_their_tag(stmts);
     let out = optimize_stmts_to_fixpoint_in(stmts, preserve_orphans);
     LIFTED_HAS_GUARDS.with(|g| g.replace(previous));
     out

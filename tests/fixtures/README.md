@@ -391,6 +391,12 @@ Two more whose check went missing from the output altogether
   store alone; they read `if a.len() != b.len()` and `if n >= 4 &&
   items.len() != 5`
   (`sdk30_1_check_that_branches_around_a_shared_panic_is_kept`). No hole.
+- `test_else_arms.wasm` (`tests/fixtures-src/else_arms`): ordinary `if ..
+  else ..` on each kind of test a contract makes, errors returned ahead of a
+  store, and the same `if` in a helper. Not passed through `wasm-opt`
+  (`scripts/build-fixtures-sdk.sh 30.1.0 else_arms` with stellar-cli 30.0.1,
+  which runs none), so an `if` with two arms is one block in another. Both
+  arms ran (`an_if_else_laid_out_as_blocks_runs_one_arm`).
 - `test_pair_key.wasm` (`tests/fixtures-src/pair_key`): a storage key made
   of two addresses a helper puts in order (`match a.cmp(&b)`, a switch whose
   arms only store), with an error for two equal ones. The key's enum has two

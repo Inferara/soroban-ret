@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — an `if .. else ..` in a build without `wasm-opt` ran both arms (issue #66)
+
+```rust
+// `if has(&w) { set(x, 1) } else { set(w, 2) }`: before
+if !env.storage().persistent().has(&symbol_short!("w")) {
+    env.storage().persistent().set(&symbol_short!("w"), &2u32);
+}
+env.storage().persistent().set(&symbol_short!("x"), &1u32);
+// after
+if env.storage().persistent().has(&symbol_short!("w")) {
+    env.storage().persistent().set(&symbol_short!("x"), &1u32);
+} else {
+    env.storage().persistent().set(&symbol_short!("w"), &2u32);
+}
+```
+
+rustc lays out an `if` with two arms as one block in another, and the
+jump from the first arm over the second was read as no jump. The second
+arm ran on every path, with no hole. It happened on a stored key, a
+stored value, an `i128` or an address, in a function or a helper, in
+builds not passed through `wasm-opt`, which writes the `if` itself. The
+24 mainnet contracts are all optimized and do not change.
+
+- The same for an error returned ahead of a store: `if a <= 0 { return
+  Err(..) }`, `if paused { return Err(..) }` and two `helper(..)?` in a
+  row. The function returned the error on success, or never.
+- An arm that stores and returns a value keeps its `return`.
+- A switch on a number or a flag the function is given is read as its
+  tests, `if !f { .. }` where `match f { 0 => .. }` did not compile.
+- `match n { 1 => .., 2 => .. }` tests `n == 1`, where `n - 1 == 0` trapped
+  for `n` of 0.
+- A stored value compared with a number is read with its type, which the
+  contract's own check of it proves: `get::<_, u32>(..)`.
+
 ### Fixed — a storage key of a two-variant enum was written as the other variant (issue #68)
 
 ```rust

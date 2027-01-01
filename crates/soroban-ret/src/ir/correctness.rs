@@ -2293,6 +2293,101 @@ pub(crate) fn is_map_or_empty_get(e: &SorobanExpr) -> bool {
         if matches!(d.as_ref(), SorobanExpr::CollectionNew(c) if c == "Map"))
 }
 
+/// Give a stored value compared with a number the type its own tag check
+/// proves: `if get(&k).unwrap() > 2` has none the compiler can find (E0284),
+/// and right before it the contract traps unless the value is a `U32Val`
+/// (issue #66: `get(&k).unwrap_or(0) > 2` with an arm on each side). The
+/// check goes later, as the `get::<_, u32>` makes it.
+///
+/// Only the reads an `if` compares, of the same key, until it is stored
+/// again.
+pub fn type_compared_gets_by_their_tag(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    type Known = Vec<(SorobanExpr, &'static str)>;
+    fn tag_test(c: &SorobanExpr) -> Option<(SorobanExpr, &'static str)> {
+        let SorobanExpr::Ne(a, b) = c else {
+            return None;
+        };
+        let (SorobanExpr::ValTag(read), SorobanExpr::ValTagName(tag)) = (&**a, &**b) else {
+            return None;
+        };
+        let ty = match tag.as_str() {
+            "U32Val" => "u32",
+            "I32Val" => "i32",
+            _ => return None,
+        };
+        is_bare_unwrapped_get(read).then(|| ((**read).clone(), ty))
+    }
+    fn typed(e: SorobanExpr, known: &Known) -> SorobanExpr {
+        use SorobanExpr as E;
+        let side = |e: Box<E>, other: &E| {
+            let number = matches!(
+                other,
+                E::U32Literal(_) | E::I32Literal(_) | E::I64Literal(_)
+            );
+            match known.iter().find(|(read, _)| number && *read == *e) {
+                Some((_, ty)) => {
+                    cov_mark::hit!(compared_get_typed_by_its_tag);
+                    Box::new(annotate_with(*e, ty))
+                }
+                None => e,
+            }
+        };
+        macro_rules! both {
+            ($op:path, $a:expr, $b:expr) => {{
+                let (a, b) = ($a, $b);
+                let a = side(a, &b);
+                $op(a, b)
+            }};
+        }
+        match e {
+            E::Gt(a, b) => both!(E::Gt, a, b),
+            E::Ge(a, b) => both!(E::Ge, a, b),
+            E::Lt(a, b) => both!(E::Lt, a, b),
+            E::Le(a, b) => both!(E::Le, a, b),
+            E::Not(a) => E::Not(Box::new(typed(*a, known))),
+            e => e,
+        }
+    }
+    fn walk(stmts: Vec<SorobanStmt>, known: &Known) -> Vec<SorobanStmt> {
+        let mut known = known.clone();
+        stmts
+            .into_iter()
+            .map(|s| match s {
+                SorobanStmt::If {
+                    condition,
+                    then_body,
+                    else_body,
+                } => {
+                    known.extend(tag_test(&condition));
+                    let condition = typed(condition, &known);
+                    let then_body = walk(then_body, &known);
+                    let else_body = walk(else_body, &known);
+                    // An arm may store the key.
+                    if !then_body.is_empty() || !else_body.is_empty() {
+                        known.clear();
+                    }
+                    SorobanStmt::If {
+                        condition,
+                        then_body,
+                        else_body,
+                    }
+                }
+                s => {
+                    // A store or a call may change what is stored.
+                    if !matches!(
+                        s,
+                        SorobanStmt::Expr(SorobanExpr::StorageGet { .. }) | SorobanStmt::Let { .. }
+                    ) {
+                        known.clear();
+                    }
+                    s
+                }
+            })
+            .collect()
+    }
+    walk(stmts, &Vec::new())
+}
+
 fn is_bare_unwrapped_get(e: &SorobanExpr) -> bool {
     matches!(
         e,
@@ -17909,6 +18004,66 @@ mod tests {
             matches!(&out[0], SorobanStmt::Expr(SorobanExpr::Ne(..))),
             "a scalar comparison must survive: {out:?}"
         );
+    }
+
+    /// A stored value compared with a number has the type its own tag check
+    /// proves, until something may store it again (issue #66).
+    #[test]
+    fn a_compared_get_is_typed_by_its_tag_check() {
+        let read = || {
+            Box::new(SorobanExpr::StorageGet {
+                storage_type: StorageType::Persistent,
+                key: Box::new(SorobanExpr::SymbolLiteral("z".into())),
+                unwrap: true,
+                on_missing: None,
+            })
+        };
+        let tag_check = |tag: &str| SorobanStmt::If {
+            condition: SorobanExpr::Ne(
+                Box::new(SorobanExpr::ValTag(read())),
+                Box::new(SorobanExpr::ValTagName(tag.into())),
+            ),
+            then_body: vec![],
+            else_body: vec![],
+        };
+        let compare = || SorobanStmt::If {
+            condition: SorobanExpr::Gt(read(), Box::new(SorobanExpr::I64Literal(2))),
+            then_body: vec![SorobanStmt::Return(None)],
+            else_body: vec![],
+        };
+        let typed = |stmts: Vec<SorobanStmt>| {
+            type_compared_gets_by_their_tag(stmts)
+                .iter()
+                .filter_map(|s| match s {
+                    SorobanStmt::If {
+                        condition: SorobanExpr::Gt(a, _),
+                        ..
+                    } => Some(match &**a {
+                        SorobanExpr::CastAs { target_type, .. } => target_type.clone(),
+                        _ => String::new(),
+                    }),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        {
+            cov_mark::check!(compared_get_typed_by_its_tag);
+            assert_eq!(typed(vec![tag_check("U32Val"), compare()]), ["u32"]);
+        }
+        assert_eq!(typed(vec![tag_check("I32Val"), compare()]), ["i32"]);
+        assert_eq!(typed(vec![compare()]), [""]);
+        assert_eq!(typed(vec![tag_check("U64Object"), compare()]), [""]);
+        // An arm may have stored the key: not known after the `if`.
+        assert_eq!(
+            typed(vec![tag_check("U32Val"), compare(), compare()]),
+            ["u32", ""]
+        );
+        let store = SorobanStmt::Expr(SorobanExpr::StorageSet {
+            storage_type: StorageType::Persistent,
+            key: Box::new(SorobanExpr::SymbolLiteral("z".into())),
+            value: Box::new(SorobanExpr::U32Literal(1)),
+        });
+        assert_eq!(typed(vec![tag_check("U32Val"), store, compare()]), [""]);
     }
 
     /// Each pick of an ordered pair moves one of two handles the other pick
