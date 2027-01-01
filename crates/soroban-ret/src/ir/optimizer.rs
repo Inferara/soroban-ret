@@ -3760,6 +3760,11 @@ fn is_strong_terminator_stmt(stmt: &SorobanStmt) -> bool {
 /// the only trace of that check, and dropping it leaves a function that can
 /// no longer fail with that error (aqua's pool `swap` went on with swaps
 /// killed, issue #66). Its condition is lost, so it is kept under a hole.
+///
+/// "Raises" is any way the function fails with the error: a
+/// `panic_with_error!`, an `Err(E)` it returns, a read's `.ok_or(E)` or
+/// `.unwrap_or_else(|| panic_with_error!(..))`. A stray whose error is
+/// itself unknown is evidence of nothing, and is dropped as before.
 fn drop_stray_panic_before_continuation(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
     let len = stmts.len();
     if len < 2 {
@@ -3778,7 +3783,7 @@ fn drop_stray_panic_before_continuation(stmts: Vec<SorobanStmt>) -> Vec<SorobanS
             SorobanStmt::Expr(SorobanExpr::Panic | SorobanExpr::PanicWithError(_))
         ) && suffix_has_real[i + 1]
     };
-    // The contract errors the function raises anywhere but in a stray.
+    // The errors the function fails with anywhere but in a stray.
     let mut raised: Vec<SorobanExpr> = Vec::new();
     for (i, stmt) in stmts.iter().enumerate() {
         if is_stray(i, stmt) {
@@ -3795,12 +3800,15 @@ fn drop_stray_panic_before_continuation(stmts: Vec<SorobanStmt>) -> Vec<SorobanS
             continue;
         }
         match stmt {
-            SorobanStmt::Expr(e @ SorobanExpr::PanicWithError(_)) if !raised.contains(&e) => {
+            SorobanStmt::Expr(SorobanExpr::PanicWithError(err))
+                if !expr_contains(&err, &SorobanExpr::UnknownVal)
+                    && !raised.iter().any(|r| is_same_error(r, &err)) =>
+            {
                 cov_mark::hit!(only_trace_of_a_contract_error_kept);
-                raised.push(e.clone());
+                raised.push((*err).clone());
                 result.push(SorobanStmt::If {
                     condition: SorobanExpr::UnknownVal,
-                    then_body: vec![SorobanStmt::Expr(e)],
+                    then_body: vec![SorobanStmt::Expr(SorobanExpr::PanicWithError(err))],
                     else_body: vec![],
                 });
             }
@@ -3812,12 +3820,54 @@ fn drop_stray_panic_before_continuation(stmts: Vec<SorobanStmt>) -> Vec<SorobanS
     result
 }
 
-/// Every `panic_with_error!` in `e`, itself included, pushed onto `out`.
+/// Every error `e` fails with, pushed onto `out`: what a
+/// `panic_with_error!` in it raises, and a contract error it holds as a
+/// value (returned as `Err(E)`, or a read's `.ok_or(E)`).
 fn collect_raised_errors(e: &SorobanExpr, out: &mut Vec<SorobanExpr>) {
-    if matches!(e, SorobanExpr::PanicWithError(_)) && !out.contains(e) {
-        out.push(e.clone());
+    let err = match e {
+        SorobanExpr::PanicWithError(err) => Some(&**err),
+        SorobanExpr::ContractError { .. } => Some(e),
+        _ => None,
+    };
+    if let Some(err) = err
+        && !out.contains(err)
+    {
+        out.push(err.clone());
+    }
+    // What a read does for a missing key is not among the subexpressions
+    // `for_each_subexpr` visits.
+    if let SorobanExpr::StorageGet {
+        on_missing: Some(miss),
+        ..
+    } = e
+    {
+        collect_raised_errors(miss, out);
     }
     crate::ir::correctness::for_each_subexpr(e, &mut |c| collect_raised_errors(c, out));
+}
+
+/// The same error: equal, or two contract errors of one code (one of them
+/// may have been named and the other not).
+fn is_same_error(a: &SorobanExpr, b: &SorobanExpr) -> bool {
+    match (a, b) {
+        (
+            SorobanExpr::ContractError { error_code: x, .. },
+            SorobanExpr::ContractError { error_code: y, .. },
+        ) => x == y,
+        _ => a == b,
+    }
+}
+
+/// `if todo!() { panic!() }` with no `else`: a trap whose test is lost
+/// (what [`drop_stray_panic_before_continuation`] keeps of a contract
+/// error raised in one place only). It produces no value.
+fn is_trap_under_a_hole(stmt: &SorobanStmt) -> bool {
+    matches!(stmt, SorobanStmt::If { condition: SorobanExpr::UnknownVal, then_body, else_body }
+    if else_body.is_empty()
+        && matches!(
+            then_body.as_slice(),
+            [SorobanStmt::Expr(SorobanExpr::Panic | SorobanExpr::PanicWithError(_))]
+        ))
 }
 
 /// A statement that represents live work the function must perform. Used by
@@ -10794,6 +10844,13 @@ fn bind_unbound_locals(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
                 SorobanStmt::Expr(SorobanExpr::Panic | SorobanExpr::PanicWithError(_)) => {
                     i = i.checked_sub(1)?;
                 }
+                // Nor does a trap kept under a hole hold one (PR #307
+                // review: kept between a read and its use, it left the
+                // read's local unbound).
+                s if is_trap_under_a_hole(s) => {
+                    cov_mark::hit!(unbound_local_bound_across_a_trap_under_a_hole);
+                    i = i.checked_sub(1)?;
+                }
                 // An operation that returns `()` holds no value a local
                 // could have kept (issue #66: comet's `swap_exact_amount_in`
                 // bound its lost i256 product as `extend_ttl(..)`).
@@ -10842,6 +10899,9 @@ fn bind_unbound_locals(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
                 }
                 expr_pos = Some(i);
                 break;
+            }
+            if is_trap_under_a_hole(&stmts[i]) {
+                continue;
             }
             // Stop searching if we hit a non-Expr statement (Let, If, Match, etc.)
             // to avoid binding expressions from unrelated code sections
@@ -12730,6 +12790,145 @@ mod tests {
             .count();
         assert_eq!(holes, 1, "{out:?}");
         assert_eq!(out.len(), 4, "{out:?}");
+    }
+
+    /// PR #307 review: an error the function fails with another way is
+    /// raised too (a read's missing-key error, a returned `Err(E)`), and a
+    /// stray whose error is unknown is evidence of no check: each is
+    /// dropped as before, with no second, invented check.
+    #[test]
+    fn a_stray_of_an_error_raised_another_way_is_dropped() {
+        let fail = |err: SorobanExpr| SorobanStmt::Expr(SorobanExpr::PanicWithError(Box::new(err)));
+        let auth = || SorobanStmt::Expr(SorobanExpr::RequireAuth(Box::new(param("user"))));
+        let remove = || {
+            SorobanStmt::Expr(SorobanExpr::StorageRemove {
+                storage_type: StorageType::Persistent,
+                key: Box::new(param("key")),
+            })
+        };
+        let named = |name: Option<&str>| SorobanExpr::ContractError {
+            error_code: 7,
+            error_type: name.map(|_| "Error".to_string()),
+            variant_name: name.map(str::to_string),
+        };
+        let get = |on_missing: SorobanExpr| SorobanExpr::StorageGet {
+            storage_type: StorageType::Instance,
+            key: Box::new(SorobanExpr::SymbolLiteral("cfg".into())),
+            unwrap: false,
+            on_missing: Some(Box::new(on_missing)),
+        };
+        let holes = |stmts: Vec<SorobanStmt>| {
+            let out = optimize_stmts(stmts);
+            let n = out
+                .iter()
+                .filter(|s| {
+                    matches!(
+                        s,
+                        SorobanStmt::If {
+                            condition: SorobanExpr::UnknownVal,
+                            ..
+                        }
+                    )
+                })
+                .count();
+            (n, format!("{out:?}"))
+        };
+        let cases = [
+            // `.get(&k).unwrap_or_else(|| panic_with_error!(&env, 7))`.
+            vec![
+                auth(),
+                SorobanStmt::Let {
+                    name: "var_1".into(),
+                    mutable: false,
+                    value: get(SorobanExpr::PanicWithError(Box::new(
+                        SorobanExpr::U32Literal(7),
+                    ))),
+                },
+                fail(SorobanExpr::U32Literal(7)),
+                remove(),
+                ret(local(1)),
+            ],
+            // `.get(&k).ok_or(Error::E)`, the stray's error not yet named.
+            vec![
+                auth(),
+                SorobanStmt::Let {
+                    name: "var_1".into(),
+                    mutable: false,
+                    value: get(named(Some("E"))),
+                },
+                fail(named(None)),
+                remove(),
+                ret(local(1)),
+            ],
+            // `return Err(Error::E)` under the function's own check.
+            vec![
+                auth(),
+                SorobanStmt::If {
+                    condition: param("c"),
+                    then_body: vec![ret(named(Some("E")))],
+                    else_body: vec![],
+                },
+                fail(named(Some("E"))),
+                remove(),
+                ret(SorobanExpr::U32Literal(1)),
+            ],
+            // An error the lift lost.
+            vec![
+                auth(),
+                SorobanStmt::If {
+                    condition: param("c"),
+                    then_body: vec![fail(SorobanExpr::U32Literal(7))],
+                    else_body: vec![],
+                },
+                fail(SorobanExpr::UnknownVal),
+                remove(),
+            ],
+        ];
+        for case in cases {
+            cov_mark::check_count!(only_trace_of_a_contract_error_kept, 0);
+            let (n, out) = holes(case);
+            assert_eq!(n, 0, "{out}");
+        }
+    }
+
+    /// PR #307 review: the kept check holds no value, so a local whose
+    /// value is the read before it is still bound to that read.
+    #[test]
+    fn a_kept_check_does_not_unbind_the_read_before_it() {
+        cov_mark::check!(only_trace_of_a_contract_error_kept);
+        cov_mark::check!(unbound_local_bound_across_a_trap_under_a_hole);
+        let out = optimize_stmts(vec![
+            SorobanStmt::Expr(SorobanExpr::RequireAuth(Box::new(param("user")))),
+            SorobanStmt::Expr(SorobanExpr::StorageGet {
+                storage_type: StorageType::Instance,
+                key: Box::new(SorobanExpr::SymbolLiteral("cfg".into())),
+                unwrap: true,
+                on_missing: None,
+            }),
+            SorobanStmt::Expr(SorobanExpr::PanicWithError(Box::new(
+                SorobanExpr::U32Literal(7),
+            ))),
+            ret(local(5)),
+        ]);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [
+                    SorobanStmt::Expr(SorobanExpr::RequireAuth(_)),
+                    SorobanStmt::Let {
+                        name,
+                        value: SorobanExpr::StorageGet { .. },
+                        ..
+                    },
+                    SorobanStmt::If {
+                        condition: SorobanExpr::UnknownVal,
+                        ..
+                    },
+                    SorobanStmt::Return(Some(SorobanExpr::NamedLocal(read))),
+                ] if name == read
+            ),
+            "{out:?}"
+        );
     }
 
     // ----- Bool comparison folding -----

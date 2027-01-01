@@ -34,7 +34,12 @@ killed.
 
 Such an error is now kept, under a hole for the condition the lift lost.
 An error the function also raises elsewhere is dropped as before, and so
-is a plain `panic!()`.
+is a plain `panic!()`. "Raises" counts every way the function fails with
+the error: a `panic_with_error!`, an `Err(E)` it returns, and a storage
+read's `.ok_or(E)` or `.unwrap_or_else(|| panic_with_error!(..))`. A
+stray whose error code is itself lost is dropped too: it is evidence of
+no check. The kept check holds no value, so a read right before it is
+still bound to the local that uses it.
 
 Over the 24 mainnet contracts seven change, by 18 checks in all, each
 now a hole where there was nothing:
