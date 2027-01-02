@@ -10451,20 +10451,24 @@ fn a_constant_integer_val_keeps_its_type() {
         );
         assert!(flat.contains(&format!(",), {literal});")), "{flat}");
     }
-    // An `i32` is what a bare literal is. An `i64` is bare too: its literal
-    // is also every plain number of a type the lift does not know, so it has
-    // no type to give. A method is called on the negative number, not on its
-    // digits.
-    for (c, literal, receiver) in [
-        (wide(5, 5), "5", "5"),
-        (wide(-5, 5), "-5", "(-5)"),
-        (small(5, 7), "5", "5"),
-        (small(-5, 7), "-5", "(-5)"),
-    ] {
+    // An `i32` is what a bare literal is. A method is called on the negative
+    // number, not on its digits.
+    for (c, literal, receiver) in [(wide(5, 5), "5", "5"), (wide(-5, 5), "-5", "(-5)")] {
         let flat = with_a_constant_val(c);
         assert!(flat.contains(&format!(", &{literal});")), "{flat}");
         assert!(
             flat.contains(&format!("vec![&env, {receiver}.into_val(&env)]")),
+            "{flat}"
+        );
+        assert!(flat.contains(&format!(",), {literal});")), "{flat}");
+    }
+    // An `i64` literal is also every plain number of a type the lift does
+    // not know, and is bare there: the type is given by a cast.
+    for (c, literal) in [(small(5, 7), "5 as i64"), (small(-5, 7), "-5 as i64")] {
+        let flat = with_a_constant_val(c);
+        assert!(flat.contains(&format!(", &({literal}));")), "{flat}");
+        assert!(
+            flat.contains(&format!("vec![&env, ({literal}).into_val(&env)]")),
             "{flat}"
         );
         assert!(flat.contains(&format!(",), {literal});")), "{flat}");
