@@ -437,4 +437,86 @@ impl Values {
         };
         env.storage().persistent().set(&Z, &v);
     }
+    pub fn mixed_time(env: Env, n: u32) {
+        let v: u64 = if has(&env, &W) {
+            put(&env, &X, 1);
+            n as u64
+        } else {
+            put(&env, &W, 2);
+            env.ledger().timestamp()
+        };
+        env.storage().persistent().set(&Z, &v);
+    }
+    pub fn mixed_rev(env: Env, n: u32, t: u64) {
+        let v: u64 = if has(&env, &W) {
+            put(&env, &X, 1);
+            n as u64
+        } else {
+            put(&env, &W, 2);
+            t
+        };
+        env.storage().persistent().set(&Z, &v);
+    }
+    pub fn signed(env: Env, n: i32, t: i64) {
+        let v: i64 = if has(&env, &W) {
+            put(&env, &X, 1);
+            n as i64
+        } else {
+            put(&env, &W, 2);
+            t
+        };
+        env.storage().persistent().set(&Z, &v);
+    }
+    pub fn signed_rev(env: Env, n: i32, t: i64) {
+        let v: i64 = if has(&env, &W) {
+            put(&env, &X, 1);
+            t
+        } else {
+            put(&env, &W, 2);
+            n as i64
+        };
+        env.storage().persistent().set(&Z, &v);
+    }
+    pub fn unfit(env: Env, n: i32, t: u64) {
+        let v: u64 = if has(&env, &W) {
+            put(&env, &X, 1);
+            n as u64
+        } else {
+            put(&env, &W, 2);
+            t
+        };
+        env.storage().persistent().set(&Z, &v);
+    }
+    pub fn sum_narrow(env: Env, n: u32, t: u64) {
+        let v: u64 = if has(&env, &W) {
+            put(&env, &X, 1);
+            n as u64 + 1
+        } else {
+            put(&env, &W, 2);
+            t
+        };
+        env.storage().persistent().set(&Z, &v);
+    }
+    pub fn sum_wide(env: Env, n: u32, t: u64) {
+        let v: u64 = if has(&env, &W) {
+            put(&env, &X, 1);
+            t + 1
+        } else {
+            put(&env, &W, 2);
+            n as u64
+        };
+        env.storage().persistent().set(&Z, &v);
+    }
+
+    /// A second caller keeps the decoder of the time a function.
+    pub fn time_rev(env: Env, n: u32) {
+        let v: u64 = if has(&env, &W) {
+            put(&env, &X, 1);
+            env.ledger().timestamp()
+        } else {
+            put(&env, &W, 2);
+            n as u64
+        };
+        env.storage().persistent().set(&Z, &v);
+    }
 }

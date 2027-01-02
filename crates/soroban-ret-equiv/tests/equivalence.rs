@@ -459,10 +459,10 @@ const EXECUTED_FN_FLOOR: usize = 616;
 /// in `result` and `second`, whose error is not read, and `by_helper`, whose
 /// helper's result is not.
 ///
-/// 22772 with the `arm_values` fixture (issue #66): 126 of 1504 cases stop
+/// 23192 with the `arm_values` fixture (issue #66): 546 of 3136 cases stop
 /// at a hole, an `i128` or a `bool` two arms pick as constants, a `u64` made
-/// an `i128`, and a length.
-const HOLE_CASE_CEILING: usize = 22772;
+/// an `i128`, a length, a sum made wider, and two numbers no type holds.
+const HOLE_CASE_CEILING: usize = 23192;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -602,9 +602,10 @@ const HOLE_CASE_CEILING: usize = 22772;
 /// 239: `each` of the `arm_exits` fixture, and `result`, `second` and
 /// `by_helper` of `result_arms` (issue #66).
 ///
-/// 246: `bools`, `event`, `flag_bool`, `i128s`, `length`, `ret_i128` and
-/// `u64to128` of the `arm_values` fixture (issue #66).
-const HOLE_FN_CEILING: usize = 246;
+/// 248: `bools`, `event`, `flag_bool`, `i128s`, `length`, `ret_i128`,
+/// `sum_narrow`, `u64to128` and `unfit` of the `arm_values` fixture (issue
+/// #66).
+const HOLE_FN_CEILING: usize = 248;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against

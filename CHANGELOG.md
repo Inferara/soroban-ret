@@ -36,8 +36,9 @@ block. Both ran, and the test was lost.
   type: a constant was written as its encoded word (`var = 4294967300` for
   an index of 1, `25611` for an `i128` of 100), a number stored later as an
   `i32`, and a test kept as a number as a `bool`. One stored as a wider type
-  keeps its own and is cast there. What a helper's arms write to its
-  caller's memory is a hole, not the last arm's.
+  keeps its own and is cast there, and two arms of different types share the
+  wider. What a helper's arms write to its caller's memory is a hole, not
+  the last arm's.
 - A returned `i128` or `u128` constant is the number, not its encoded word.
 - `n + 1` keeps its overflow check, `n == u32::MAX`, which read as
   `n == 0`, and the trap at the end of an arm.
