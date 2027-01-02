@@ -1,0 +1,40 @@
+# Source for the `tests/fixtures/sdk30_1/test_pair_key.wasm` fixture
+# (issue #68).
+#
+# A storage key made of two addresses a helper puts in order, as an exchange
+# keys its pairs. The helper is a `match a.cmp(&b)`, a switch on the
+# ordering whose arms only store, and returns an error for two equal ones.
+# The key's enum has two variants, so its encoder tests the tag against one
+# constant where a wider enum has a switch. `key_of` names the key types in
+# a signature: stellar-cli 30 drops from the spec every type no exported
+# function mentions.
+#
+# Built with soroban-sdk 30.1.0 under the release profile of a `stellar
+# contract init` project, then `wasm-opt -O3`
+# (`WASM_OPT=wasm-opt scripts/build-fixtures-sdk.sh 30.1.0 pair_key`).
+# Standalone (`[workspace]`) so it is not pulled into the main cargo
+# workspace.
+[package]
+name = "test_pair_key"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = "=26.0.1"
+
+[profile.release]
+opt-level = "z"
+overflow-checks = true
+debug = 0
+strip = "symbols"
+debug-assertions = false
+panic = "abort"
+codegen-units = 1
+lto = true
+
+[workspace]

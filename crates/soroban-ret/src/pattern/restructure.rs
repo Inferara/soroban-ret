@@ -2245,6 +2245,59 @@ pub fn restructure_regions_with_locals(
     out
 }
 
+/// Every `br_table` of at most four cases in `seq` written as what it
+/// means: its selector kept in the local `tmp`, one `br_if` per case on
+/// `selector == k`, and a `br` to the default. Only where `on` accepts the
+/// code before it in its sequence, which makes the selector. Whether there
+/// was one.
+pub fn switches_to_tests(
+    seq: &mut Vec<StructuredBlock>,
+    tmp: u32,
+    on: &dyn Fn(&[StructuredBlock]) -> bool,
+) -> bool {
+    const MOST_CASES: usize = 4;
+    let mut any = false;
+    let mut out = Vec::with_capacity(seq.len());
+    for mut b in std::mem::take(seq) {
+        match &mut b {
+            StructuredBlock::Instruction(WasmInstr::BrTable { targets, default })
+                if targets.len() <= MOST_CASES && on(&out) =>
+            {
+                any = true;
+                out.push(StructuredBlock::Instruction(WasmInstr::LocalSet(tmp)));
+                for (k, target) in targets.iter().enumerate() {
+                    out.extend(
+                        [
+                            WasmInstr::LocalGet(tmp),
+                            WasmInstr::I32Const(k as i32),
+                            WasmInstr::I32Eq,
+                            WasmInstr::BrIf(*target),
+                        ]
+                        .map(StructuredBlock::Instruction),
+                    );
+                }
+                out.push(StructuredBlock::Instruction(WasmInstr::Br(*default)));
+                continue;
+            }
+            StructuredBlock::Block { body, .. } | StructuredBlock::Loop { body, .. } => {
+                any |= switches_to_tests(body, tmp, on);
+            }
+            StructuredBlock::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                any |= switches_to_tests(then_body, tmp, on);
+                any |= switches_to_tests(else_body, tmp, on);
+            }
+            _ => {}
+        }
+        out.push(b);
+    }
+    *seq = out;
+    any
+}
+
 /// The operands `ins` pops and pushes, when it falls through and its effect
 /// is known (`call_arity` gives a call's). None for a branch that never falls
 /// through and for anything not modelled.
@@ -3991,6 +4044,51 @@ mod tests {
     fn blk() -> WasmInstr {
         Block {
             block_type: BlockType::Empty,
+        }
+    }
+
+    /// A `br_table` is its tests: a case branches where the table has it,
+    /// and everything else goes to the default.
+    #[test]
+    fn a_switch_is_written_as_its_tests() {
+        use WasmInstr as W;
+        let i = StructuredBlock::Instruction;
+        let switch = |targets: Vec<u32>| {
+            vec![StructuredBlock::Block {
+                block_type: BlockType::Empty,
+                body: vec![
+                    i(W::LocalGet(0)),
+                    i(W::BrTable {
+                        targets,
+                        default: 2,
+                    }),
+                ],
+            }]
+        };
+        let mut seq = switch(vec![1, 0]);
+        assert!(switches_to_tests(&mut seq, 7, &|_| true));
+        let want = [
+            W::LocalGet(0),
+            W::LocalSet(7),
+            W::LocalGet(7),
+            W::I32Const(0),
+            W::I32Eq,
+            W::BrIf(1),
+            W::LocalGet(7),
+            W::I32Const(1),
+            W::I32Eq,
+            W::BrIf(0),
+            W::Br(2),
+        ];
+        let StructuredBlock::Block { body, .. } = &seq[0] else {
+            panic!("a block");
+        };
+        assert_eq!(format!("{body:?}"), format!("{:?}", want.map(i).to_vec()));
+        // A wide table, and no table, are left as they are.
+        for mut seq in [switch(vec![0, 1, 0, 1, 0]), vec![i(W::Nop)]] {
+            let before = format!("{seq:?}");
+            assert!(!switches_to_tests(&mut seq, 7, &|_| true));
+            assert_eq!(format!("{seq:?}"), before);
         }
     }
 

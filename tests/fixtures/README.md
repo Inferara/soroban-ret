@@ -391,6 +391,14 @@ Two more whose check went missing from the output altogether
   store alone; they read `if a.len() != b.len()` and `if n >= 4 &&
   items.len() != 5`
   (`sdk30_1_check_that_branches_around_a_shared_panic_is_kept`). No hole.
+- `test_pair_key.wasm` (`tests/fixtures-src/pair_key`): a storage key made
+  of two addresses a helper puts in order (`match a.cmp(&b)`, a switch whose
+  arms only store), with an error for two equal ones. The key's enum has two
+  variants, so its encoder tests the tag where a wider enum has a switch.
+  The key was written under the other variant
+  (`a_pair_put_in_order_by_a_switch_is_the_key`). Built with
+  `WASM_OPT=wasm-opt scripts/build-fixtures-sdk.sh 30.1.0 pair_key` under
+  stellar-cli 30.0.1.
 - `test_struct_key.wasm` (`tests/fixtures-src/struct_key`): storage keys
   whose payload is a struct (issue #68), under the `stellar contract init`
   release profile and `wasm-opt -O3`, where the key encoder is a function
