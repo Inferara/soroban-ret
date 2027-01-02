@@ -1,0 +1,35 @@
+# Source for the `tests/fixtures/sdk30_1/test_number_types_o3.wasm` fixture
+# (issue #66).
+#
+# A copy of the source of `number_types`, at `opt-level = 3`, where the SDK's
+# encodings are folded into the shifts around them.
+#
+# Built with soroban-sdk 30.1.0 under the release profile of a `stellar
+# contract init` project and not passed through `wasm-opt`
+# (`scripts/build-fixtures-sdk.sh 30.1.0 number_types_o3` with stellar-cli
+# 30.0.1, which runs none). Standalone (`[workspace]`) so it is not pulled
+# into the main cargo workspace.
+[package]
+name = "test_number_types_o3"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = "=26.0.1"
+
+[profile.release]
+opt-level = 3
+overflow-checks = true
+debug = 0
+strip = "symbols"
+debug-assertions = false
+panic = "abort"
+codegen-units = 1
+lto = true
+
+[workspace]

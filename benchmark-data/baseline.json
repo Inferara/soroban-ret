@@ -17,12 +17,12 @@
     {
       "file": "aqua-rewards-CCY2PXGM.wasm",
       "entity": "Aqua Rewards",
-      "restoration_pct": 91.7,
+      "restoration_pct": 91.8,
       "spec_functions": 76,
       "fn_clean": 40,
       "fn_partial": 36,
       "fn_logic_lost": 0,
-      "artifacts_total": 3046,
+      "artifacts_total": 3009,
       "wasm_size": 54833,
       "error": null
     },
@@ -53,12 +53,12 @@
     {
       "file": "blend-backstop-CAQQR5SW.wasm",
       "entity": "Blend Backstop",
-      "restoration_pct": 92.7,
+      "restoration_pct": 92.8,
       "spec_functions": 17,
       "fn_clean": 2,
       "fn_partial": 14,
       "fn_logic_lost": 1,
-      "artifacts_total": 236,
+      "artifacts_total": 235,
       "wasm_size": 30772,
       "error": null
     },
@@ -82,7 +82,7 @@
       "fn_clean": 8,
       "fn_partial": 16,
       "fn_logic_lost": 3,
-      "artifacts_total": 1680,
+      "artifacts_total": 1678,
       "wasm_size": 57328,
       "error": null
     },
@@ -106,7 +106,7 @@
       "fn_clean": 8,
       "fn_partial": 16,
       "fn_logic_lost": 3,
-      "artifacts_total": 1680,
+      "artifacts_total": 1678,
       "wasm_size": 57328,
       "error": null
     },

@@ -948,6 +948,21 @@ fn generate_expr_base(expr: &SorobanExpr) -> TokenStream {
                 let e = generate_expr(a);
                 return quote! { #obj.#method_ident(#e as #elem) };
             }
+            // A wide integer put in a list says its type: a bare `0` makes a
+            // list nothing else types one of `i32`s (issue #66).
+            if matches!(method.as_str(), "push_back" | "push_front")
+                && let [a] = args.as_slice()
+                && matches!(
+                    a,
+                    SorobanExpr::U64Literal(_)
+                        | SorobanExpr::U128Literal(_)
+                        | SorobanExpr::I128Literal(_)
+                )
+            {
+                cov_mark::hit!(wide_literal_in_a_list_typed);
+                let e = generate_suffixed_scalar(a);
+                return quote! { #obj.#method_ident(#e) };
+            }
             // The `vec_slice` / `bytes_slice` host functions take `start, end`;
             // the SDK's `Vec::slice` / `Bytes::slice` take one
             // `impl RangeBounds<u32>` (E0061/E0277 with two arguments): the
@@ -4819,6 +4834,25 @@ mod generate_expr_tests {
             target_type: "u64".into(),
         };
         assert_eq!(collapse(&s(generate_expr(&e))), "7");
+    }
+
+    /// Nothing else types the elements of a list only `0`s are put in.
+    #[test]
+    fn a_wide_literal_put_in_a_list_says_its_type() {
+        cov_mark::check!(wide_literal_in_a_list_typed);
+        let push = |a: SorobanExpr| {
+            collapse(&s(generate_expr(&SorobanExpr::MethodCall {
+                object: boxed(SorobanExpr::NamedLocal("v".into())),
+                method: "push_back".into(),
+                args: vec![a],
+            })))
+        };
+        assert_eq!(push(SorobanExpr::U128Literal(0)), "v . push_back (0u128)");
+        assert_eq!(
+            push(SorobanExpr::I128Literal(-1)),
+            "v . push_back (- 1i128)"
+        );
+        assert_eq!(push(SorobanExpr::U32Literal(3)), "v . push_back (3)");
     }
 
     #[test]

@@ -462,7 +462,11 @@ const EXECUTED_FN_FLOOR: usize = 616;
 /// 23192 with the `arm_values` fixture (issue #66): 546 of 3136 cases stop
 /// at a hole, an `i128` or a `bool` two arms pick as constants, a `u64` made
 /// an `i128`, a length, a sum made wider, and two numbers no type holds.
-const HOLE_CASE_CEILING: usize = 23192;
+///
+/// 23312 with the `number_types` and `number_types_o3` fixtures (issue #66):
+/// 120 of 4800 cases stop at a hole, a list filled in a loop and, at
+/// `opt-level = 3`, an `i128` field of a struct argument.
+const HOLE_CASE_CEILING: usize = 23312;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -605,7 +609,10 @@ const HOLE_CASE_CEILING: usize = 23192;
 /// 248: `bools`, `event`, `flag_bool`, `i128s`, `length`, `ret_i128`,
 /// `sum_narrow`, `u64to128` and `unfit` of the `arm_values` fixture (issue
 /// #66).
-const HOLE_FN_CEILING: usize = 248;
+///
+/// 251: `zeros` of `number_types`, and `zeros` and `first_field` of
+/// `number_types_o3` (issue #66).
+const HOLE_FN_CEILING: usize = 251;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against

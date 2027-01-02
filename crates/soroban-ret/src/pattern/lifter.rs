@@ -4805,6 +4805,63 @@ impl<'a> LiftContext<'a> {
         }
     }
 
+    /// The SDK's `TryIntoVal` of a wide integer to an out pointer, in any
+    /// build ([`number_encode_out`]), of a constant or of a number of a known
+    /// type: `Ok` and that value. Walked, its two arms ran one after the
+    /// other, and the large one encoded what the small one had encoded
+    /// (issue #66: a field of `7` was `1798`).
+    #[inline(never)]
+    fn try_lower_number_encode_out(
+        &mut self,
+        target_idx: u32,
+        args: &[StackVal],
+        num_results: usize,
+    ) -> Option<bool> {
+        let [StackVal::FrameSlot(id, at), number @ ..] = args else {
+            return None;
+        };
+        if num_results != 0 || !at.is_static() {
+            return None;
+        }
+        let literal = |e| StackVal::HostCallResult(Shared::new(e));
+        let ty = number_encode_out(self.wasm_module, target_idx)?;
+        let v = match number {
+            [StackVal::I64(k)] if ty == "u64" => literal(SorobanExpr::U64Literal(*k as u64)),
+            [StackVal::I64(k)] => literal(typed_i64(*k)),
+            // A `Val` the walk decoded and prints as it is has no such type.
+            [StackVal::HostCallResult(e)]
+                if matches!(&**e, SorobanExpr::ValConvert { value, .. }
+                    if plain_int_type(value).is_none()) =>
+            {
+                return None;
+            }
+            [v] => {
+                stack_int_type(v)?;
+                number_as(v, ty)
+            }
+            [StackVal::I64(lo), StackVal::I64(hi)] => {
+                let v = (i128::from(*hi) << 64) | i128::from(*lo as u64);
+                literal(if ty == "u128" {
+                    SorobanExpr::U128Literal(v as u128)
+                } else {
+                    SorobanExpr::I128Literal(v)
+                })
+            }
+            [lo, hi] => widened_to_128(lo, hi, ty)?,
+            _ => return None,
+        };
+        cov_mark::hit!(number_encoded_to_memory);
+        let (id, at) = (*id, at.base);
+        {
+            let mut slots = self.frame_slots.borrow_mut();
+            slots.insert((id, at), StackVal::I64(0));
+            slots.insert((id, at + 8), v);
+        }
+        self.note_slot_written((id, at));
+        self.note_slot_written((id, at + 8));
+        Some(true)
+    }
+
     /// The SDK's `i128`/`u128` `IntoVal` ([`SdkHelper::I128Encode`],
     /// [`SdkHelper::U128Encode`], known by exact shape) encodes exactly the
     /// value its `(lo, hi)` limbs make up. Walked, its small-value arm
@@ -4830,6 +4887,10 @@ impl<'a> LiftContext<'a> {
         let [lo, hi] = args else {
             return None;
         };
+        if let Some(v) = widened_to_128(lo, hi, want) {
+            self.stack.push(v);
+            return Some(true);
+        }
         // Only the builds whose unproven case was settled (issue #73) make
         // that case a hole; for the others it is left to the walk.
         let settled = is_lightecho_or_xycloans_int_encode(self.wasm_module, target_idx);
@@ -9498,6 +9559,11 @@ impl<'a> LiftContext<'a> {
                             // `obj_from_*128_pieces(hi, lo)` recomposes the value: if
                             // both args are limbs of the SAME source, recover it whole.
                             "obj_from_i128_pieces" | "obj_from_u128_pieces" => {
+                                let want = if host_fn.name == "obj_from_i128_pieces" {
+                                    "i128"
+                                } else {
+                                    "u128"
+                                };
                                 if let [
                                     StackVal::I128Limb {
                                         value: hv,
@@ -9510,7 +9576,7 @@ impl<'a> LiftContext<'a> {
                                 ] = raw_args.as_slice()
                                     && hv == lv
                                 {
-                                    self.stack.push((**hv).clone());
+                                    self.stack.push(number_as(hv, want));
                                     return;
                                 }
                                 // An open-coded add/sub of limbs (`q + 1`'s
@@ -9519,6 +9585,10 @@ impl<'a> LiftContext<'a> {
                                 if let [hi, lo] = raw_args.as_slice() {
                                     if let Some(v) = exact_i128_pair(lo, hi) {
                                         cov_mark::hit!(i128_pieces_reconstructed);
+                                        self.stack.push(number_as(&v, want));
+                                        return;
+                                    }
+                                    if let Some(v) = widened_to_128(lo, hi, want) {
                                         self.stack.push(v);
                                         return;
                                     }
@@ -9574,6 +9644,9 @@ impl<'a> LiftContext<'a> {
                             }
                             // Every argument of any other host function is
                             // a `Val`.
+                            (StackVal::I64(n), None) if *n as u64 & 0xFF == TAG_I64_SMALL => {
+                                typed_i64(*n >> 8)
+                            }
                             (StackVal::I64(n), None) => {
                                 small_wide_integer(*n).unwrap_or_else(|| {
                                     stack_val_to_expr(
@@ -10888,6 +10961,12 @@ impl<'a> LiftContext<'a> {
                             // `IntoVal`: the value itself (issue #66).
                             handled
                         } else if let Some(handled) =
+                            self.try_lower_number_encode_out(*target_idx, &args, num_results)
+                        {
+                            // A wide integer's `TryIntoVal` to an out
+                            // pointer: `Ok` and the value (issue #66).
+                            handled
+                        } else if let Some(handled) =
                             self.try_lower_sdk_int_encode(*target_idx, &args, num_results)
                         {
                             // The SDK's 128-bit `IntoVal`: the value its
@@ -11699,6 +11778,17 @@ impl<'a> LiftContext<'a> {
                     (Some(av), Some(bv)) => {
                         self.stack.push(StackVal::I64((av >> (bv & 63)) as i64))
                     }
+                    // `w >> 24` of a `U32Val`: its number, 8 bits up, ready
+                    // for a wider `Val`'s tag.
+                    (_, Some(24)) if let Some(word) = number_8_bits_up(&a, "u32") => {
+                        self.stack.push(word);
+                    }
+                    // The bits of an `i32`, without its sign.
+                    (_, Some(32))
+                        if matches!(a, StackVal::Param(_)) && stack_int_type(&a) == Some("i32") =>
+                    {
+                        self.stack.push(number_as(&a, "u32"));
+                    }
                     // Shift by exactly 32: Val-decode that strips `(inner << 32) | tag` → `inner`.
                     // For Params this just returns the Param unchanged (they are the Rust-level value).
                     (_, Some(32)) => self.stack.push(strip_val_encode(a)),
@@ -11736,6 +11826,14 @@ impl<'a> LiftContext<'a> {
                 let a = self.stack.pop().unwrap_or(StackVal::Unknown);
                 match (to_u64(&a), to_u64(&b)) {
                     (Some(av), Some(bv)) => self.stack.push(StackVal::I64((av & bv) as i64)),
+                    // A number 8 bits up has nothing under them.
+                    (_, Some(0xFF_FFFF_FF00 | 0xFFFF_FFFF_FFFF_FF00))
+                        if matches!(&a, StackVal::BinOp(x, BinOper::Shl, by)
+                            if to_u64(by) == Some(8)
+                                && matches!(stack_int_type(x), Some("u32" | "i32"))) =>
+                    {
+                        self.stack.push(a);
+                    }
                     // `lo & hi` of one `i128`: kept for the `== -1` test
                     // (`fold_limb_all_ones_test`); anything else renders it
                     // as unknown, as before.
@@ -11796,6 +11894,15 @@ impl<'a> LiftContext<'a> {
                             BinOper::And,
                             Shared::new(StackVal::I64(LEN_VAL_MASK as i64)),
                         ));
+                    }
+                    // An `I32Val` whose tag 5 the mask makes a 4: its bits
+                    // as a `u32`.
+                    (_, Some(0xFFFF_FFFF_0000_0004))
+                        if matches!(a, StackVal::Param(_) | StackVal::HostCallResult(_))
+                            && stack_int_type(&a) == Some("i32") =>
+                    {
+                        cov_mark::hit!(i32_val_retagged_as_u32);
+                        self.stack.push(number_as(&a, "u32"));
                     }
                     // Param/HostCallResult & val-preserving-mask: mask clears tag bits
                     // but keeps the value field. This is inline Val arithmetic (e.g., v+1
@@ -12118,6 +12225,12 @@ impl<'a> LiftContext<'a> {
                             hi: to_u64(&b) == Some(63),
                         });
                     }
+                    (_, _)
+                        if to_u64(&b) == Some(24)
+                            && let Some(word) = number_8_bits_up(&a, "i32") =>
+                    {
+                        self.stack.push(word);
+                    }
                     // A `u32` parameter decoded with its top bit as the sign.
                     (StackVal::Param(name), _)
                         if to_u64(&b) == Some(32)
@@ -12141,8 +12254,17 @@ impl<'a> LiftContext<'a> {
 
             // Conversion
             WasmInstr::I32WrapI64 => {
-                let v = self.stack.pop().unwrap_or(StackVal::Unknown);
+                let mut v = self.stack.pop().unwrap_or(StackVal::Unknown);
                 JoinUses::wrap(&v);
+                // An `i32` decoded: the shift alone left its bits.
+                if let StackVal::HostCallResult(e) = &v
+                    && let SorobanExpr::CastAs { value, target_type } = &**e
+                    && target_type == "u32"
+                    && plain_int_type(value) == Some("i32")
+                    && let SorobanExpr::Param(name) = &**value
+                {
+                    v = StackVal::Param(name.clone());
+                }
                 match v {
                     StackVal::I64(x) => self.stack.push(StackVal::I32(x as i32)),
                     // The low word of a computed `u64`: `v as u32`.
@@ -12162,8 +12284,14 @@ impl<'a> LiftContext<'a> {
                 }
             }
             WasmInstr::I64ExtendI32S | WasmInstr::I64ExtendI32U => {
-                if let Some(v) = self.stack.last() {
-                    JoinUses::widen(v, matches!(instr, WasmInstr::I64ExtendI32S));
+                if let Some(v) = self.stack.last_mut() {
+                    let signed = matches!(instr, WasmInstr::I64ExtendI32S);
+                    JoinUses::widen(v, signed);
+                    // The bits of an `i32`, without its sign: `n as u32`.
+                    if !signed && stack_int_type(v) == Some("i32") {
+                        cov_mark::hit!(i32_widened_without_its_sign);
+                        *v = number_as(v, "u32");
+                    }
                 } else {
                     self.stack.push(StackVal::Unknown);
                 }
@@ -12377,6 +12505,23 @@ impl<'a> LiftContext<'a> {
                     StackVal::LetBinding(idx)
                 } else {
                     StackVal::Unknown
+                };
+                // The low byte of a field's word is its tag (issue #66:
+                // `if u.e != 4 { panic!() }` for the check that `u.e` is a
+                // `u32`). A `bool`'s is the value as well.
+                let loaded = match loaded {
+                    StackVal::HostCallResult(e)
+                        if matches!(instr, WasmInstr::I32Load8U(_) | WasmInstr::I64Load8U(_))
+                            && param_field_type(&e).is_some_and(|ty| ty != ScSpecTypeDef::Bool) =>
+                    {
+                        cov_mark::hit!(tag_byte_of_a_field);
+                        StackVal::BinOp(
+                            Shared::new(StackVal::HostCallResult(e)),
+                            BinOper::And,
+                            Shared::new(StackVal::I64(0xFF)),
+                        )
+                    }
+                    loaded => loaded,
                 };
                 self.stack.push(loaded);
             }
@@ -22294,10 +22439,10 @@ impl JoinUses {
     /// `v`, encoded as a `ty`, as the value of that type: the variable, or a
     /// cast of it where its own type is another one (`var as u64` of a `u32`,
     /// `var as u32` of a test). Anything but a variable two arms set is
-    /// itself.
+    /// [`number_as`].
     fn number(v: &StackVal, ty: &'static str) -> StackVal {
         let Some(id) = join_binding(v) else {
-            return v.clone();
+            return number_as(v, ty);
         };
         let cast = |value: SorobanExpr, ty: &str| SorobanExpr::CastAs {
             value: Box::new(value),
@@ -22360,25 +22505,66 @@ fn int_type_named(ty: &str) -> Option<&'static str> {
         .find(|t| *t == ty)
 }
 
+/// The declared type of each field of the struct parameters among `params`,
+/// by the parameter's name and the field's.
+fn param_field_types(
+    params: &[FnParam],
+    registry: &TypeRegistry,
+) -> HashMap<(String, String), ScSpecTypeDef> {
+    let mut types = HashMap::new();
+    for p in params {
+        let ScSpecTypeDef::Udt(udt) = &p.type_def else {
+            continue;
+        };
+        let Some(spec) = udt
+            .name
+            .to_utf8_string()
+            .ok()
+            .and_then(|name| registry.structs.get(&name))
+        else {
+            continue;
+        };
+        for f in spec.fields.iter() {
+            if let Ok(field) = f.name.to_utf8_string() {
+                types.insert((p.name.clone(), field), f.type_.clone());
+            }
+        }
+    }
+    types
+}
+
+/// The declared type of `e`, a field of a struct parameter.
+fn param_field_type(e: &SorobanExpr) -> Option<ScSpecTypeDef> {
+    let SorobanExpr::FieldAccess { object, field } = e else {
+        return None;
+    };
+    let SorobanExpr::Param(name) = &**object else {
+        return None;
+    };
+    PARAM_FIELD_TYPES.with(|t| t.borrow().get(&(name.clone(), field.clone())).cloned())
+}
+
+fn int_type_of_spec(ty: &ScSpecTypeDef) -> Option<&'static str> {
+    Some(match ty {
+        ScSpecTypeDef::U32 => "u32",
+        ScSpecTypeDef::I32 => "i32",
+        ScSpecTypeDef::U64 => "u64",
+        ScSpecTypeDef::I64 => "i64",
+        ScSpecTypeDef::U128 => "u128",
+        ScSpecTypeDef::I128 => "i128",
+        _ => return None,
+    })
+}
+
 /// The integer type `e` is known to have: a parameter's, a read's, a
 /// length's, a cast's. `None` for arithmetic, which a wider type may have
 /// been computed in.
 fn plain_int_type(e: &SorobanExpr) -> Option<&'static str> {
     use SorobanExpr as E;
     match e {
-        E::Param(name) => FUNCTION_PARAMS.with(|p| {
-            Some(
-                match p.borrow().iter().find(|p| p.name == *name)?.type_def {
-                    ScSpecTypeDef::U32 => "u32",
-                    ScSpecTypeDef::I32 => "i32",
-                    ScSpecTypeDef::U64 => "u64",
-                    ScSpecTypeDef::I64 => "i64",
-                    ScSpecTypeDef::U128 => "u128",
-                    ScSpecTypeDef::I128 => "i128",
-                    _ => return None,
-                },
-            )
-        }),
+        E::Param(name) => FUNCTION_PARAMS
+            .with(|p| int_type_of_spec(&p.borrow().iter().find(|p| p.name == *name)?.type_def)),
+        E::FieldAccess { .. } => int_type_of_spec(&param_field_type(e)?),
         E::CastAs { target_type, .. } => int_type_named(target_type),
         // Renders as its value.
         E::ValConvert { value, target_type } => {
@@ -22476,7 +22662,14 @@ fn join_binding(v: &StackVal) -> Option<u32> {
 /// ([`plain_integer_params`]).
 fn note_host_call_args(host_fn: &crate::wasm::imports::HostFunction, args: &mut [StackVal]) {
     match plain_integer_params(host_fn) {
-        None => args.iter().for_each(JoinUses::val),
+        None => {
+            for arg in args {
+                if let Some(word) = encoded_sum(arg) {
+                    *arg = word;
+                }
+                JoinUses::val(arg);
+            }
+        }
         // The halves of a wider number are none themselves.
         Some(_) if host_fn.name.ends_with("_pieces") => {}
         Some(signed) => {
@@ -22485,6 +22678,189 @@ fn note_host_call_args(host_fn: &crate::wasm::imports::HostFunction, args: &mut 
             }
         }
     }
+}
+
+/// The integer type of the number `v`, where it is known.
+fn stack_int_type(v: &StackVal) -> Option<&'static str> {
+    match v {
+        StackVal::Param(name) => plain_int_type(&SorobanExpr::Param(name.clone())),
+        StackVal::HostCallResult(e) => plain_int_type(e),
+        StackVal::I128Limb { value, .. } => stack_int_type(value),
+        _ => None,
+    }
+}
+
+/// `e as ty`, without the casts on the way that change nothing of it.
+fn cast_number(mut e: SorobanExpr, ty: &str) -> SorobanExpr {
+    let bits = |t: &str| t[1..].parse::<u32>().unwrap_or(0);
+    loop {
+        if plain_int_type(&e) == Some(ty) {
+            return e;
+        }
+        match e {
+            SorobanExpr::CastAs { value, target_type }
+                if bits(&target_type) >= bits(ty)
+                    && plain_int_type(&value).is_some_and(|t| bits(t) >= bits(ty)) =>
+            {
+                e = *value;
+            }
+            e => {
+                return SorobanExpr::CastAs {
+                    value: Box::new(e),
+                    target_type: ty.to_string(),
+                };
+            }
+        }
+    }
+}
+
+/// The number `v`, which the contract encodes as a `ty`, as a value of that
+/// type: a cast of it where its own is another (issue #66: a `u32` stored as
+/// a `u64` was stored as a `u32`). A sum in 64 bits is one of its operands
+/// cast. Whatever has no known type is itself.
+fn number_as(v: &StackVal, ty: &'static str) -> StackVal {
+    let wide = matches!(ty, "u64" | "i64");
+    match v {
+        StackVal::Param(_) | StackVal::HostCallResult(_) | StackVal::I128Limb { .. } => {
+            // The low half of a low half is that half.
+            let mut whole = v;
+            while let StackVal::I128Limb { value, hi } = whole {
+                if *hi {
+                    return v.clone();
+                }
+                whole = value;
+            }
+            match stack_int_type(whole) {
+                Some(own) if own != ty => {}
+                _ => return v.clone(),
+            }
+            let e = match whole {
+                StackVal::Param(name) => SorobanExpr::Param(name.clone()),
+                StackVal::HostCallResult(e) => (**e).clone(),
+                _ => return v.clone(),
+            };
+            cov_mark::hit!(number_encoded_as_another_type);
+            StackVal::HostCallResult(Shared::new(cast_number(e, ty)))
+        }
+        StackVal::BinOp(a, op @ (BinOper::Add | BinOper::Sub | BinOper::Mul), b) if wide => {
+            StackVal::BinOp(
+                Shared::new(number_as(a, ty)),
+                *op,
+                Shared::new(number_as(b, ty)),
+            )
+        }
+        StackVal::Select {
+            cond,
+            then_val,
+            else_val,
+        } => StackVal::Select {
+            cond: cond.clone(),
+            then_val: Shared::new(number_as(then_val, ty)),
+            else_val: Shared::new(number_as(else_val, ty)),
+        },
+        _ => v.clone(),
+    }
+}
+
+/// `w >> 24` of the `U32Val` or `I32Val` `w`: its number `<< 8`, as an `as_`.
+fn number_8_bits_up(w: &StackVal, as_: &'static str) -> Option<StackVal> {
+    if !matches!(w, StackVal::Param(_) | StackVal::HostCallResult(_))
+        || !matches!(stack_int_type(w), Some("u32" | "i32"))
+    {
+        return None;
+    }
+    cov_mark::hit!(number_moved_to_a_wider_val);
+    Some(StackVal::BinOp(
+        Shared::new(number_as(w, as_)),
+        BinOper::Shl,
+        Shared::new(StackVal::I64(8)),
+    ))
+}
+
+/// The number a small `Val`'s `word` holds above its tag, for a word the
+/// compiler folded the shift into: `n * 256000` is `n * 1000` 8 bits up,
+/// and a masked `U32Val` is its number 32 bits up.
+fn unfold_shift(word: &StackVal, tag: u64) -> Option<(StackVal, u64)> {
+    let StackVal::BinOp(x, op, k) = word else {
+        return None;
+    };
+    let k = to_u64(k)?;
+    match op {
+        BinOper::Mul if small_number_type(tag, 8).is_some() && k > 0 && k & 0xFF == 0 => {
+            stack_int_type(x)?;
+            Some((
+                StackVal::BinOp(
+                    x.clone(),
+                    BinOper::Mul,
+                    Shared::new(StackVal::I64((k >> 8) as i64)),
+                ),
+                8,
+            ))
+        }
+        BinOper::And if k == LEN_VAL_MASK && small_number_type(tag, 32).is_some() => {
+            (stack_int_type(x)? != small_number_type(tag, 32)?).then(|| ((**x).clone(), 32))
+        }
+        _ => None,
+    }
+}
+
+/// `n << 8` plus a constant that holds another number and the tag: the
+/// `Val` of the sum. Only for a word known to be a `Val`.
+fn encoded_sum(word: &StackVal) -> Option<StackVal> {
+    let StackVal::BinOp(a, BinOper::Add, b) = word else {
+        return None;
+    };
+    let StackVal::BinOp(x, BinOper::Shl, by) = &**a else {
+        return None;
+    };
+    let k = to_u64(b)?;
+    let (tag, n) = (k & 0xFF, k >> 8);
+    if to_u64(by) != Some(8) || n == 0 || n > i64::MAX as u64 >> 8 {
+        return None;
+    }
+    let ty = small_number_type(tag, 8).filter(|ty| matches!(*ty, "u64" | "i64"))?;
+    stack_int_type(x)?;
+    cov_mark::hit!(sum_encoded_in_one_step);
+    let sum = StackVal::BinOp(
+        Shared::new(number_as(x, ty)),
+        BinOper::Add,
+        Shared::new(StackVal::I64(n as i64)),
+    );
+    Some(StackVal::BinOp(
+        Shared::new(StackVal::BinOp(Shared::new(sum), BinOper::Shl, by.clone())),
+        BinOper::Or,
+        Shared::new(StackVal::I64(tag as i64)),
+    ))
+}
+
+/// The `i64` constant `n`, with its type: bare it would be an `i32`, or a
+/// word nothing is known of.
+fn typed_i64(n: i64) -> SorobanExpr {
+    cov_mark::hit!(i64_constant_typed);
+    SorobanExpr::CastAs {
+        value: Box::new(SorobanExpr::I64Literal(n)),
+        target_type: "i64".to_string(),
+    }
+}
+
+/// The 128-bit number of a `want` whose halves are a number of at most 64
+/// bits and its extension: `0`, or its sign (`n >> 63`, which reads as `n`).
+fn widened_to_128(lo: &StackVal, hi: &StackVal, want: &str) -> Option<StackVal> {
+    let own = stack_int_type(lo).filter(|t| !matches!(*t, "u128" | "i128"))?;
+    let e = match lo {
+        StackVal::Param(name) => SorobanExpr::Param(name.clone()),
+        StackVal::HostCallResult(e) => (**e).clone(),
+        _ => return None,
+    };
+    let signed = own.starts_with('i');
+    let e = match hi {
+        StackVal::I64(0) if signed => cast_number(e, "u64"),
+        StackVal::I64(0) => e,
+        _ if signed && hi == lo => e,
+        _ => return None,
+    };
+    cov_mark::hit!(number_widened_to_128_bits);
+    Some(StackVal::HostCallResult(Shared::new(cast_number(e, want))))
 }
 
 /// The type of the number in a small `Val`, `number << shift | tag`.
@@ -22535,6 +22911,16 @@ fn note_small_val_encode(stack: &mut [StackVal]) {
     };
     let (tag_of_a, tag_of_b) = (b.clone(), a.clone());
     for (word, tag) in [(a, tag_of_a), (b, tag_of_b)] {
+        if let Some(tag) = to_u64(&tag)
+            && let Some((x, by)) = unfold_shift(word, tag)
+        {
+            cov_mark::hit!(shift_folded_into_a_number);
+            *word = StackVal::BinOp(
+                Shared::new(x),
+                BinOper::Shl,
+                Shared::new(StackVal::I64(by as i64)),
+            );
+        }
         let StackVal::BinOp(x, BinOper::Shl, by) = &*word else {
             continue;
         };
@@ -22544,13 +22930,8 @@ fn note_small_val_encode(stack: &mut [StackVal]) {
         else {
             continue;
         };
-        if join_binding(x).is_some() {
-            *word = StackVal::BinOp(
-                Shared::new(JoinUses::number(x, ty)),
-                BinOper::Shl,
-                by.clone(),
-            );
-        }
+        let number = JoinUses::number(x, ty);
+        *word = StackVal::BinOp(Shared::new(number), BinOper::Shl, by.clone());
         return;
     }
 }
@@ -23342,6 +23723,7 @@ fn lift_function_body_once(
     LOWERED_ENUM_PARAMS.with(|c| c.borrow_mut().clear());
     ABSORBED_ENUM_ARGS.with(|m| m.borrow_mut().clear());
     FUNCTION_PARAMS.with(|m| *m.borrow_mut() = params.to_vec());
+    PARAM_FIELD_TYPES.with(|m| *m.borrow_mut() = param_field_types(params, registry));
     STRUCT_OPTION_BINDINGS.with(|m| m.borrow_mut().clear());
     ARM_STACK_RETURNS.with(|m| m.borrow_mut().clear());
     STRUCT_INVOKE_BINDINGS.with(|m| m.borrow_mut().clear());
@@ -26910,8 +27292,8 @@ fn is_i32_param(v: &StackVal, params: &[FnParam]) -> bool {
 }
 
 /// An operand for which `x & LEN_VAL_MASK` is exactly `x << 32` in the u32
-/// domain: a `*_len` host-call result, or a declared `u32` parameter the SDK
-/// decoded in place (`decimals != 7`, contract `CA35B5JS...`).
+/// domain: a `*_len` host-call result, or a declared `u32` parameter, or a
+/// `u32` field of a struct parameter, the SDK decoded in place (`decimals != 7`, contract `CA35B5JS...`).
 ///
 /// Every arm that reads a value the `I64And` arm marked must gate on THIS, not
 /// on one of its halves. Mark a value and then fail to admit it, and keeping
@@ -26919,7 +27301,10 @@ fn is_i32_param(v: &StackVal, params: &[FnParam]) -> bool {
 /// `UnknownVal` — the decode below is reached only for `Eq`/`Ne`, so an ordered
 /// compare would print `todo!("unknown value") >= K` for `d >= K`.
 fn is_masked_u32_operand(v: &StackVal, params: &[FnParam]) -> bool {
-    is_len_call(v) || is_u32_param(v, params)
+    is_len_call(v)
+        || is_u32_param(v, params)
+        || matches!(v, StackVal::HostCallResult(e)
+            if param_field_type(e) == Some(ScSpecTypeDef::U32))
 }
 
 /// `(len_val & LEN_VAL_MASK) ==/!= (N << 32)` is exactly `len ==/!= N`: with
@@ -30617,6 +31002,10 @@ thread_local! {
     /// consumed, inlined helpers included (their own `params` are empty);
     /// reset per function.
     static ABSORBED_ENUM_ARGS: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    /// The declared type of each field of its struct parameters, by the
+    /// parameter's name and the field's.
+    static PARAM_FIELD_TYPES: RefCell<HashMap<(String, String), ScSpecTypeDef>> =
+        RefCell::new(HashMap::new());
     /// The spec parameters of the function being lifted: what a
     /// `SorobanExpr::Param` names, inlined helpers included (their own
     /// `params` are empty).
@@ -31716,6 +32105,79 @@ fn is_result_u32_encode(module: &WasmModule, registry: &TypeRegistry, idx: u32) 
             .error_enums
             .values()
             .any(|e| !e.cases.is_empty() && e.cases.iter().all(|c| encodes_error(c.value)))
+}
+
+/// The integer type whose `TryIntoVal` to an out pointer `idx` is, `(out,
+/// v)` or `(out, lo, hi)`: `out = [0, val]` with `val` the small encoding
+/// where the number fits, else the object the host makes of it. Found by
+/// running it on a few numbers ([`is_result_u32_encode`]); the one host call
+/// takes the arguments as they are.
+fn number_encode_out(module: &WasmModule, idx: u32) -> Option<&'static str> {
+    use crate::wasm::ir::{WasmInstr as W, WasmType as WT};
+    let (func, ft) = (module.get_function(idx)?, module.get_func_type(idx)?);
+    let halves = match ft.params[..] {
+        [WT::I32, WT::I64] => false,
+        [WT::I32, WT::I64, WT::I64] => true,
+        _ => return None,
+    };
+    if !ft.results.is_empty() || func.body.len() > SDK_HELPER_MAX_BODY {
+        return None;
+    }
+    let mut calls = func
+        .body
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| matches!(i, W::Call(_) | W::CallIndirect(_)));
+    let (at, W::Call(host)) = calls.next()? else {
+        return None;
+    };
+    let args_as_they_are = match &func.body[..at] {
+        [.., W::LocalGet(2), W::LocalGet(1)] if halves => true,
+        [.., W::LocalGet(1)] => !halves,
+        _ => false,
+    };
+    if !args_as_they_are || calls.next().is_some() {
+        return None;
+    }
+    let host = module.imports.get_by_index(*host)?;
+    let (ty, tag) = match host.name.as_str() {
+        _ if host.module != HostModule::Int => return None,
+        "obj_from_u64" if !halves => ("u64", TAG_U64_SMALL),
+        "obj_from_i64" if !halves => ("i64", TAG_I64_SMALL),
+        "obj_from_u128_pieces" if halves => ("u128", TAG_U128_SMALL),
+        "obj_from_i128_pieces" if halves => ("i128", TAG_I128_SMALL),
+        _ => return None,
+    };
+    let signed = ty.starts_with('i');
+    let run = |v: i64, hi: i64| {
+        let mut ev = DkEval {
+            module,
+            mem: HashMap::new(),
+            sp: DkVal::StackPtr(0),
+            steps: 0,
+            gap_zero: None,
+            limits: DkLimits::STANDARD,
+            proto: None,
+            static_reads: Vec::new(),
+            unlisted_static: false,
+            objs: None,
+        };
+        let mut args = vec![DkVal::StackPtr(-64), DkVal::I64(v)];
+        args.extend(halves.then_some(DkVal::I64(hi)));
+        ev.eval_call(idx, args, 0)?;
+        let cell = |at: i32| match ev.mem.get(&at) {
+            Some((DkVal::I64(v), 8)) => Some(*v),
+            _ => None,
+        };
+        (cell(-64)? == 0).then(|| cell(-56)).flatten()
+    };
+    let small = |v: i64, hi: i64| run(v, hi) == Some((v << 8) | tag as i64);
+    let fits = [0, 1, 77, 1 << 40].into_iter().all(|v| small(v, 0));
+    let sign = [-1, -300, -(1 << 50)]
+        .into_iter()
+        .all(|v| small(v, -1) == signed && (!halves || run(v, 0).is_none()));
+    let large = run(1 << 60, 0).is_none() && (!halves || run(5, 1).is_none());
+    (fits && sign && large).then_some(ty)
 }
 
 /// Whether the value `before` leaves on the stack is made of a comparison of
@@ -53697,7 +54159,11 @@ fn val_word_to_expr(
     frame_slots: Option<&FrameSlotMap>,
 ) -> SorobanExpr {
     JoinUses::val(val);
+    if let Some(word) = encoded_sum(val) {
+        return stack_val_to_expr(&word, params, registry, frame_slots);
+    }
     match val {
+        StackVal::I64(n) if *n as u64 & 0xFF == TAG_I64_SMALL => Some(typed_i64(*n >> 8)),
         StackVal::I64(n) => small_wide_integer(*n),
         _ => None,
     }
@@ -56220,6 +56686,139 @@ mod tests {
         for name in ["i128s", "event", "ret_i128"] {
             has(name, &["todo!("]);
         }
+    }
+
+    /// Issue #66: the number in a `Val` has the type of its tag, whatever its
+    /// own is: each conversion was dropped, and a `u32` was stored where the
+    /// contract stores a `u64`. At `opt-level = "z"` the encoders are
+    /// functions, at 3 they are folded into the shifts.
+    #[test]
+    fn a_stored_number_has_the_type_its_tag_says() {
+        cov_mark::check!(i32_val_retagged_as_u32);
+        cov_mark::check!(i32_widened_without_its_sign);
+        cov_mark::check!(i64_constant_typed);
+        cov_mark::check!(number_encoded_as_another_type);
+        cov_mark::check!(number_encoded_to_memory);
+        cov_mark::check!(number_moved_to_a_wider_val);
+        cov_mark::check!(number_widened_to_128_bits);
+        cov_mark::check!(shift_folded_into_a_number);
+        cov_mark::check!(sum_encoded_in_one_step);
+        cov_mark::check!(tag_byte_of_a_field);
+        for wasm in [
+            &include_bytes!("../../../../tests/fixtures/sdk30_1/test_number_types.wasm")[..],
+            &include_bytes!("../../../../tests/fixtures/sdk30_1/test_number_types_o3.wasm")[..],
+        ] {
+            let body = bodies_of(wasm);
+            let types = ["u32", "i32", "u64", "i64", "u128", "i128"];
+            let mut read = 0;
+            for from in types {
+                for to in types.into_iter().filter(|to| *to != from) {
+                    let got = &body[&format!("{from}_{to}")];
+                    let cast = format!("P.set((\"z\"),&(nas{to}),);");
+                    assert!(
+                        got.contains(&cast) || got.contains(&cast.replace(",);", ");")),
+                        "{from}_{to}\n{got}"
+                    );
+                    read += 1;
+                }
+            }
+            assert_eq!(read, 30);
+            let has = |name: &str, parts: &[&str]| {
+                for part in parts {
+                    assert!(body[name].contains(part), "{name}: {part}\n{}", body[name]);
+                }
+            };
+            has("sum", &["nasu64"]);
+            has("plus_seven", &["nasu64+7"]);
+            has("times_thousand", &["nasu64*1000"]);
+            has("event", &["nasu64"]);
+            has("bits_then_u64", &["nasu32asu64"]);
+            has("sign_then_i64", &["nasi32asi64"]);
+            has("return_i128", &["nasi128"]);
+            has("return_u64", &["nasu64"]);
+            has("fields", &["a:nasi128", "c:nasu64"]);
+            has("constant_fields", &["a:1,b:n,c:7"]);
+            has("stored_fields", &["a:-5,b:n,c:7"]);
+            has(
+                "large_fields",
+                &["a:1237940039285380274899124224,", "c:18446744073709551615"],
+            );
+            has("unsigned_fields", &["d:1,", "f:7"]);
+            has("seven_u64", &["&7u64"]);
+            has("seven_i64", &["&(-7asi64)"]);
+            has("seven_u128", &["&7u128"]);
+            // The check of a field's type is no test of the field.
+            for name in ["first_field", "last_field", "tested_field"] {
+                assert!(!body[name].contains("panic!"), "{name}\n{}", body[name]);
+            }
+            has("tested_field", &["ift.k==4{"]);
+        }
+    }
+
+    /// The encoders to memory are known by what they do: one whose tag is
+    /// another type's, or that calls another host function, is none.
+    #[test]
+    fn an_encoder_to_memory_is_known_by_running_it() {
+        let wasm = include_bytes!("../../../../tests/fixtures/sdk30_1/test_number_types.wasm");
+        let mut m = WasmModule::parse(wasm).expect("parses");
+        let first = m.num_imported_functions;
+        let found = |m: &WasmModule| -> Vec<(u32, &'static str)> {
+            (first..first + m.functions.len() as u32)
+                .filter_map(|f| Some((f, number_encode_out(m, f)?)))
+                .collect()
+        };
+        let all = found(&m);
+        let mut types: Vec<&str> = all.iter().map(|(_, ty)| *ty).collect();
+        types.sort_unstable();
+        assert_eq!(types, ["i128", "i64", "u128", "u64"]);
+        let (u64_encoder, _) = *all.iter().find(|(_, ty)| *ty == "u64").expect("found");
+        let body = &mut m.functions[(u64_encoder - first) as usize].body;
+        for i in body.iter_mut() {
+            if let crate::wasm::ir::WasmInstr::I64Const(6) = i {
+                *i = crate::wasm::ir::WasmInstr::I64Const(7);
+            }
+        }
+        assert_eq!(number_encode_out(&m, u64_encoder), None);
+    }
+
+    /// A cast chain keeps only what changes the number.
+    #[test]
+    fn a_cast_of_a_cast_is_written_once() {
+        use SorobanExpr as E;
+        FUNCTION_PARAMS.with(|p| {
+            *p.borrow_mut() = vec![FnParam {
+                name: "n".into(),
+                type_def: ScSpecTypeDef::I32,
+            }];
+        });
+        let n = || E::Param("n".into());
+        let cast = |e: E, ty: &str| E::CastAs {
+            value: Box::new(e),
+            target_type: ty.into(),
+        };
+        assert_eq!(cast_number(n(), "i32"), n());
+        assert_eq!(cast_number(n(), "u64"), cast(n(), "u64"));
+        // The bits of the 32 are the same either way.
+        assert_eq!(cast_number(cast(n(), "u32"), "i32"), n());
+        // Without its sign, then wider: both casts count.
+        assert_eq!(
+            cast_number(cast(n(), "u32"), "u64"),
+            cast(cast(n(), "u32"), "u64")
+        );
+        let word = |e: E| StackVal::HostCallResult(Shared::new(e));
+        let zero = StackVal::I64(0);
+        let param = StackVal::Param("n".into());
+        // An `i32` with its sign above it, and with zeros.
+        assert_eq!(
+            widened_to_128(&param, &param, "i128"),
+            Some(word(cast(n(), "i128")))
+        );
+        assert_eq!(
+            widened_to_128(&param, &zero, "i128"),
+            Some(word(cast(cast(n(), "u64"), "i128")))
+        );
+        assert_eq!(widened_to_128(&param, &StackVal::I64(1), "i128"), None);
+        assert_eq!(widened_to_128(&zero, &zero, "i128"), None);
     }
 
     /// The type two arms' numbers share holds both, in either order.

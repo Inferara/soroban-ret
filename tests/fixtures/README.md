@@ -404,6 +404,12 @@ Two more whose check went missing from the output altogether
   `what_two_arms_pick_is_the_value_or_a_hole`). Neither is passed through
   `wasm-opt`: `scripts/build-fixtures-sdk.sh 30.1.0 arm_exits result_arms`
   with stellar-cli 30.0.1, which runs none.
+- `test_number_types.wasm` (`tests/fixtures-src/number_types`) and
+  `test_number_types_o3.wasm` (a copy of its source, at `opt-level = 3`):
+  each integer type made every other before it is stored, returned,
+  published or put in a struct, and constants of each. The number was
+  written without the cast, so with its own type
+  (`a_stored_number_has_the_type_its_tag_says`). Built as the two above.
 - `test_arm_values.wasm` (`tests/fixtures-src/arm_values`): a value two arms
   pick, each ahead of a store of its own, and the code after them stores,
   returns, publishes, indexes or calls with, for each type with a small
