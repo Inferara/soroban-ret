@@ -404,6 +404,12 @@ Two more whose check went missing from the output altogether
   `what_two_arms_pick_is_the_value_or_a_hole`). Neither is passed through
   `wasm-opt`: `scripts/build-fixtures-sdk.sh 30.1.0 arm_exits result_arms`
   with stellar-cli 30.0.1, which runs none.
+- `test_skipped_block.wasm` (`tests/fixtures-src/skipped_block`) and
+  `test_skipped_block_o3.wasm` (a copy of its source, at `opt-level = 3`):
+  a value set in an `if` beside a store and read after it, for each kind of
+  constant, as a key, in a test, in a helper, and where the block can end
+  the call. One of the two values was written on both paths
+  (`a_value_set_in_a_skipped_block_is_set_there`). Built as the two below.
 - `test_number_types.wasm` (`tests/fixtures-src/number_types`) and
   `test_number_types_o3.wasm` (a copy of its source, at `opt-level = 3`):
   each integer type made every other before it is stored, returned,

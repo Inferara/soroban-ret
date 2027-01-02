@@ -467,7 +467,12 @@ const EXECUTED_FN_FLOOR: usize = 616;
 /// 4168 of 18752 cases stop at a hole, a list filled in a loop, a difference
 /// not told to be signed or not, a `u64` moved by a signed number, and bits
 /// of the contract's own that look like an encoded number.
-const HOLE_CASE_CEILING: usize = 27360;
+///
+/// 29344 with the `skipped_block` and `skipped_block_o3` fixtures (issue
+/// #66): 1984 of 16128 cases stop at a hole, a value set in a block the
+/// contract also returns from, and one set in the second of two blocks or
+/// returned by a helper at `opt-level = 3`.
+const HOLE_CASE_CEILING: usize = 29344;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -617,7 +622,11 @@ const HOLE_CASE_CEILING: usize = 27360;
 /// (`own_or`, `own_or_compared`, `own_shift_compared`, the three `if_own_`),
 /// `minus_five_i128` of the first, and `first_field`, `add_seven_then_u64`
 /// and `const_minus_checked` of the second.
-const HOLE_FN_CEILING: usize = 274;
+///
+/// 280: `left_early` and `left_with_an_error` of `skipped_block`, and
+/// `counted`, `helper_returns`, `left_with_an_error` and `twice` of
+/// `skipped_block_o3` (issue #66).
+const HOLE_FN_CEILING: usize = 280;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against

@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a value set in an `if` was set on every path, or on none (issue #66)
+
+```rust
+// `let mut t = 3; if n > 5 { set(&x, &n); t = 9 } set(&z, &t)`: before
+if n >= 6 {
+    env.storage().persistent().set(&symbol_short!("x"), &n);
+}
+env.storage().persistent().set(&symbol_short!("z"), &3u32);
+// after
+let mut var_1 = 3 as u32;
+if n >= 6 {
+    env.storage().persistent().set(&symbol_short!("x"), &n);
+    var_1 = 9 as u32;
+}
+env.storage().persistent().set(&symbol_short!("z"), &var_1);
+```
+
+- A constant the contract replaces in an `if` beside a store or another call
+  is a variable, set where the contract sets it: a number, a `bool`, or the
+  key of a later store. Also in a helper, in a local that held an argument,
+  and where the block can end the call.
+- A value the block computes is set there too (`t = m`), and one the output
+  cannot write again, or from a block the contract also returns from, is a
+  hole rather than the value from before it.
+- Two such numbers added up have the type they are stored with, not `i32`.
+- With two arms (`opt-level = 3`) each arm sets it, and a test of it after
+  the `if` is no longer dropped.
+- `if m > 9 { panic!() }` inside such an arm is kept where the panic is a
+  call that never returns with nothing after it.
+
 ### Fixed — a stored number lost its type (issue #66)
 
 ```rust

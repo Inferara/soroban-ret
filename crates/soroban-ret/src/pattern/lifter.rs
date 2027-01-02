@@ -15326,6 +15326,18 @@ impl<'a> LiftContext<'a> {
                                         else_body.push(hole);
                                     }
                                 }
+                                if else_body.is_empty()
+                                    && !body_terminates
+                                    && !is_static_condition(&cond_val)
+                                {
+                                    self.join_constants_set_in_a_skipped_block(
+                                        &pre_branch_locals,
+                                        &body_ctx.locals,
+                                        post,
+                                        &blocks[i + 1..],
+                                        &mut then_stmts,
+                                    );
+                                }
                                 if !then_stmts.is_empty() {
                                     self.stmts.push(SorobanStmt::If {
                                         condition: negated,
@@ -16459,6 +16471,21 @@ impl<'a> LiftContext<'a> {
                             }
                         }
                     }
+                    // An arm that ends in a call which never returns, with
+                    // the `unreachable` after it proved dead: the helper's
+                    // own trap had no statement, and the arm read as empty.
+                    if exact_if {
+                        for (arm, stmts) in
+                            [(then_body, &mut then_stmts), (else_body, &mut else_stmts)]
+                        {
+                            if ends_in_a_call_that_never_returns(self.wasm_module, arm)
+                                && !stmts.iter().any(is_terminator_stmt)
+                            {
+                                cov_mark::hit!(arm_ending_in_a_diverging_call_panics);
+                                stmts.push(SorobanStmt::Expr(SorobanExpr::Panic));
+                            }
+                        }
+                    }
                     if !then_terminates
                         && !else_terminates
                         && then_stmts.is_empty()
@@ -16553,6 +16580,20 @@ impl<'a> LiftContext<'a> {
                     // into it: an arm that only sets one and jumps has no
                     // code of its own (PR #310 review).
                     let (then_empty, else_empty) = (then_stmts.is_empty(), else_stmts.is_empty());
+                    if !then_terminates
+                        && !else_terminates
+                        && !super::restructure::is_exact_if(block_type)
+                        && !picks_a_result
+                    {
+                        self.join_constants_of_arms(
+                            &pre_locals,
+                            [
+                                (then_body, &mut then_ctx.locals, &mut then_stmts),
+                                (else_body, &mut else_ctx.locals, &mut else_stmts),
+                            ],
+                            blocks.get(i + 1),
+                        );
+                    }
                     if !(then_terminates && else_terminates) {
                         reconcile_branch_locals(
                             &mut self.locals,
@@ -18583,6 +18624,132 @@ impl<'a> LiftContext<'a> {
                 *cur = StackVal::Unknown;
                 self.guard_holed_locals.borrow_mut().insert(*l);
             }
+        }
+    }
+
+    /// After `block { c; br_if 0; body }`, a constant a local held before it
+    /// and `body` replaced is either of the two: a variable set to the first
+    /// and, where `body` runs, to the second (issue #66: `let mut t = 0; if n
+    /// > 5 { .. ; t = 9 } set(&k, &t)` stored one of them on both paths).
+    ///
+    /// Only where the code after the block reads it, and the body reaches the
+    /// block's end whatever it does.
+    #[inline(never)]
+    fn join_constants_set_in_a_skipped_block(
+        &mut self,
+        pre: &[StackVal],
+        after: &[StackVal],
+        body: &[super::structurize::StructuredBlock],
+        rest: &[super::structurize::StructuredBlock],
+        then_stmts: &mut Vec<SorobanStmt>,
+    ) {
+        if self.loop_depth != 0 || never_falls_through(body) {
+            return;
+        }
+        // A path of it that goes elsewhere is not in the value.
+        let leaves = branch_escapes_but_to_a_trap(body, 0);
+        if leaves && !(self.inline_depth == 0 && acts_beyond_reads(self.wasm_module, body)) {
+            return;
+        }
+        for l in 0..pre.len().min(after.len()).min(self.locals.len()) {
+            let (was, now) = (&pre[l], &after[l]);
+            if was == now || !is_a_constant_or_joined(was) {
+                continue;
+            }
+            if !is_read_before_set(rest, l as u32) {
+                continue;
+            }
+            // Computed in the block, or read there: one that can be written
+            // again at its end, or not known.
+            if leaves || !is_a_constant_or_joined(now) && !can_be_written_again(now) {
+                cov_mark::hit!(value_of_a_skipped_block_is_a_hole);
+                self.locals[l] = StackVal::Unknown;
+                continue;
+            }
+            cov_mark::hit!(constant_set_in_a_skipped_block_joined);
+            let id = fresh_join_binding();
+            let name = format!("var_{id}");
+            let value = |v: &StackVal| stack_val_to_arith_expr(v, self.params, self.registry, None);
+            JoinUses::arms(id, was, now);
+            self.stmts.push(SorobanStmt::Let {
+                name: name.clone(),
+                mutable: true,
+                value: value(was),
+            });
+            then_stmts.push(SorobanStmt::Assign {
+                target: name,
+                value: arm_value(now, &value, self.registry),
+            });
+            self.locals[l] = StackVal::LetBinding(id);
+        }
+    }
+
+    /// The constants the arms of an `if` leave in a local, different ones
+    /// where it goes on from both: a variable each arm sets (issue #66: at
+    /// `opt-level = 3` the value was unknown after it, and a test of it was
+    /// dropped). Only where an arm does something the output shows, and both
+    /// go on to the code after the `if`: the last of an arm may be a branch
+    /// to where that code branches.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn join_constants_of_arms(
+        &mut self,
+        pre: &[StackVal],
+        arms: [(
+            &[super::structurize::StructuredBlock],
+            &mut Vec<StackVal>,
+            &mut Vec<SorobanStmt>,
+        ); 2],
+        next: Option<&super::structurize::StructuredBlock>,
+    ) {
+        use super::structurize::StructuredBlock as SB;
+        use crate::wasm::ir::WasmInstr as W;
+        if self.loop_depth != 0 {
+            return;
+        }
+        let [(a_body, a_locals, a_stmts), (b_body, b_locals, b_stmts)] = arms;
+        let goes_on = |arm: &[SB]| {
+            let arm = match (arm, next) {
+                ([rest @ .., SB::Instruction(W::Br(l))], Some(SB::Instruction(W::Br(k))))
+                    if *l == k + 1 =>
+                {
+                    rest
+                }
+                _ => arm,
+            };
+            !branch_escapes_but_to_a_trap(arm, 0) && !never_falls_through(arm)
+        };
+        if !(acts_beyond_reads(self.wasm_module, a_body)
+            || acts_beyond_reads(self.wasm_module, b_body))
+            || !goes_on(a_body)
+            || !goes_on(b_body)
+        {
+            return;
+        }
+        let n = pre.len().min(a_locals.len()).min(b_locals.len());
+        for l in 0..n {
+            let (a, b) = (&a_locals[l], &b_locals[l]);
+            if a == b || !is_a_constant_or_joined(a) || !is_a_constant_or_joined(b) {
+                continue;
+            }
+            cov_mark::hit!(constants_of_arms_joined);
+            let id = fresh_join_binding();
+            let name = format!("var_{id}");
+            let value = |v: &StackVal| stack_val_to_arith_expr(v, self.params, self.registry, None);
+            JoinUses::arms(id, a, b);
+            self.stmts.push(SorobanStmt::Let {
+                name: name.clone(),
+                mutable: true,
+                value: SorobanExpr::Deferred,
+            });
+            for (stmts, v) in [(&mut *a_stmts, a), (&mut *b_stmts, b)] {
+                stmts.push(SorobanStmt::Assign {
+                    target: name.clone(),
+                    value: value(v),
+                });
+            }
+            a_locals[l] = StackVal::LetBinding(id);
+            b_locals[l] = StackVal::LetBinding(id);
         }
     }
 
@@ -22843,6 +23010,11 @@ fn cast_number(mut e: SorobanExpr, ty: &str) -> SorobanExpr {
 /// known type is itself, and a number no type fits is unknown.
 fn number_as(v: &StackVal, ty: &'static str) -> StackVal {
     match v {
+        // An operand of 64-bit arithmetic, which nothing else may type.
+        v if join_binding(v).is_some() => {
+            cov_mark::hit!(joined_operand_typed);
+            JoinUses::number(v, ty)
+        }
         StackVal::Param(_) | StackVal::HostCallResult(_) | StackVal::I128Limb { .. } => {
             // The low half of a low half is that half.
             let mut whole = v;
@@ -22896,7 +23068,7 @@ fn number_as(v: &StackVal, ty: &'static str) -> StackVal {
                     cov_mark::hit!(wide_arithmetic_cut_to_32_bits);
                     a_hole()
                 }
-                Err(NoTree::UnknownType) => v.clone(),
+                Err(NoTree::UnknownType) => joined_operands_as(v, ty),
                 Err(NoTree::NoOneType) => {
                     cov_mark::hit!(arithmetic_of_no_one_type);
                     a_hole()
@@ -22931,13 +23103,57 @@ fn number_as(v: &StackVal, ty: &'static str) -> StackVal {
             cond,
             then_val,
             else_val,
-        } => StackVal::Select {
-            cond: cond.clone(),
-            then_val: Shared::new(number_as(then_val, ty)),
-            else_val: Shared::new(number_as(else_val, ty)),
-        },
+        } => {
+            // A constant picked beside another has nothing else to type it.
+            let arm = |v: &StackVal| match v {
+                StackVal::I32(k) => typed_number(i64::from(*k), ty).unwrap_or_else(|| v.clone()),
+                StackVal::I64(k) => typed_number(*k, ty).unwrap_or_else(|| v.clone()),
+                v => number_as(v, ty),
+            };
+            StackVal::Select {
+                cond: cond.clone(),
+                then_val: Shared::new(arm(then_val)),
+                else_val: Shared::new(arm(else_val)),
+            }
+        }
         _ => v.clone(),
     }
+}
+
+/// The arithmetic `v`, encoded as a `ty` of its own width, with the variables
+/// two arms set to constants in it of that type: nothing else gives them one,
+/// and a sum of two was stored as an `i32`.
+fn joined_operands_as(v: &StackVal, ty: &'static str) -> StackVal {
+    match v {
+        StackVal::BinOp(a, op @ (BinOper::Add | BinOper::Sub | BinOper::Mul), b) => {
+            StackVal::BinOp(
+                Shared::new(joined_operands_as(a, ty)),
+                *op,
+                Shared::new(joined_operands_as(b, ty)),
+            )
+        }
+        v if join_binding(v).is_some() => JoinUses::number(v, ty),
+        v => v.clone(),
+    }
+}
+
+/// The number `k` as a literal of the type `ty`; `None` where it is none.
+fn typed_number(k: i64, ty: &str) -> Option<StackVal> {
+    let e = match ty {
+        // The bits of a local of 32.
+        "u32" => SorobanExpr::U32Literal(
+            u32::try_from(k)
+                .ok()
+                .or(i32::try_from(k).ok().map(|k| k as u32))?,
+        ),
+        "i32" => SorobanExpr::I32Literal(i32::try_from(k).ok()?),
+        "u64" => SorobanExpr::U64Literal(u64::try_from(k).ok()?),
+        "i64" => return Some(StackVal::HostCallResult(Shared::new(typed_i64(k)))),
+        "u128" => SorobanExpr::U128Literal(u128::try_from(k).ok()?),
+        "i128" => SorobanExpr::I128Literal(i128::from(k)),
+        _ => return None,
+    };
+    Some(StackVal::HostCallResult(Shared::new(e)))
 }
 
 /// A value the walk cannot read, written as a hole where it is used. An
@@ -29241,10 +29457,100 @@ fn are_acting_arms(
             .iter()
             .any(|i| matches!(i, W::I64Const(TWO_POW_55 | TWO_POW_56_LESS_1)))
     };
-    acts_beyond_reads(module, a)
-        && acts_beyond_reads(module, b)
+    // `if c { set(..); t = 9 } else { t = 3 }`: one arm acts, and what the
+    // other does is set the value the code after them reads.
+    let sets_beside = |sets: &[super::structurize::StructuredBlock],
+                       acts: &[super::structurize::StructuredBlock]| {
+        acts_beyond_reads(module, acts)
+            && !acts_beyond_reads(module, sets)
+            && constants_set(sets)
+                .iter()
+                .any(|l| constants_set(acts).contains(l))
+    };
+    ((acts_beyond_reads(module, a) && acts_beyond_reads(module, b))
+        || sets_beside(a, b)
+        || sets_beside(b, a))
         && !encodes_in_place(a)
         && !encodes_in_place(b)
+}
+
+/// The locals `seq` sets to a constant.
+fn constants_set(seq: &[super::structurize::StructuredBlock]) -> Vec<u32> {
+    use crate::wasm::ir::WasmInstr as W;
+    let mut instrs = Vec::new();
+    collect_instrs(seq, &mut instrs);
+    instrs
+        .windows(2)
+        .filter_map(|w| match w {
+            [W::I32Const(_) | W::I64Const(_), W::LocalSet(l)] => Some(*l),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A constant, or what an earlier `if` left of some: a variable, or a pick.
+fn is_a_constant_or_joined(v: &StackVal) -> bool {
+    let constant = |v: &StackVal| matches!(v, StackVal::I32(_) | StackVal::I64(_));
+    constant(v)
+        || join_binding(v).is_some()
+        || matches!(v, StackVal::Select { then_val, else_val, .. }
+            if constant(then_val) && constant(else_val))
+}
+
+/// A value computed from arguments and variables that the output writes as it
+/// is: a sum, a product, a comparison, or the encoding of one. A shift or a
+/// mask is not written, and `m >> 3` would read as `m`.
+fn can_be_written_again(v: &StackVal) -> bool {
+    if stack_val_contains_unknown(v) || !stack_val_is_pure(v) {
+        return false;
+    }
+    if let Some(ValShape::Construct { payload, .. }) = recognize_val_shape(v) {
+        return can_be_written_again(&payload);
+    }
+    match v {
+        StackVal::BinOp(a, BinOper::Add | BinOper::Sub | BinOper::Mul, b)
+        | StackVal::Compare(a, _, b) => can_be_written_again(a) && can_be_written_again(b),
+        // The number of a 32-bit argument where it is, for a comparison.
+        StackVal::BinOp(a, BinOper::And, mask) => {
+            to_u64(mask) == Some(0xFFFF_FFFF_0000_0000) && matches!(**a, StackVal::Param(_))
+        }
+        StackVal::BinOp(..) => false,
+        StackVal::Eqz(a) => can_be_written_again(a),
+        StackVal::I128Limb { value, .. } => can_be_written_again(value),
+        StackVal::Select {
+            cond,
+            then_val,
+            else_val,
+        } => [cond, then_val, else_val]
+            .into_iter()
+            .all(|v| can_be_written_again(v)),
+        _ => true,
+    }
+}
+
+/// Whether the local `l` may be read in `seq` before it is set on the way
+/// there: a set inside a block, a loop or an `if` may be skipped.
+fn is_read_before_set(seq: &[super::structurize::StructuredBlock], l: u32) -> bool {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as W;
+    for b in seq {
+        match b {
+            SB::Instruction(W::LocalGet(k)) if *k == l => return true,
+            SB::Instruction(W::LocalSet(k) | W::LocalTee(k)) if *k == l => return false,
+            SB::Instruction(_) | SB::SafetyNetUnreachable => {}
+            nested => {
+                let mut instrs = Vec::new();
+                collect_instrs(std::slice::from_ref(nested), &mut instrs);
+                if instrs
+                    .iter()
+                    .any(|i| matches!(i, W::LocalGet(k) if *k == l))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Whether `seq` calls a function that has an effect beyond reads
@@ -47941,6 +48247,21 @@ fn fn_can_return(module: &WasmModule, f: u32, depth: u32) -> bool {
     top_ok && matches!(body.last(), None | Some(SB::Instruction(_)))
 }
 
+/// True when `arm` ends in a call of a local function that never returns,
+/// followed only by the `unreachable` that is dead because of it.
+fn ends_in_a_call_that_never_returns(
+    module: &WasmModule,
+    arm: &[super::structurize::StructuredBlock],
+) -> bool {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr;
+    matches!(
+        arm,
+        [.., SB::Instruction(WasmInstr::Call(f)), SB::SafetyNetUnreachable]
+            if module.get_function(*f).is_some() && !fn_can_return(module, *f, 0)
+    )
+}
+
 /// Drop the standalone top-level panics of an exact `if` arm that falls
 /// through (see the `IfElse` arm of `lift_structured`). Nested panics are
 /// conditional exits and stay.
@@ -49592,6 +49913,34 @@ fn branch_escapes(blocks: &[super::structurize::StructuredBlock], depth: u32) ->
             WasmInstr::Block { .. } | WasmInstr::Loop { .. } | WasmInstr::If { .. },
         ) => true,
         _ => false,
+    })
+}
+
+/// [`branch_escapes`], for a branch that leads to code that goes on: a
+/// `br_if` to a label that only traps ([`TRAP_BOUND_BRANCHES`]) is allowed.
+fn branch_escapes_but_to_a_trap(
+    blocks: &[super::structurize::StructuredBlock],
+    depth: u32,
+) -> bool {
+    use super::structurize::StructuredBlock as SB;
+    use crate::wasm::ir::WasmInstr as W;
+    blocks.iter().any(|b| match b {
+        SB::Instruction(ins @ W::BrIf(k)) => {
+            *k >= depth
+                && !TRAP_BOUND_BRANCHES.with(|t| t.borrow().contains(&(ins as *const W as usize)))
+        }
+        SB::Block { body, .. } | SB::Loop { body, .. } => {
+            branch_escapes_but_to_a_trap(body, depth + 1)
+        }
+        SB::IfElse {
+            then_body,
+            else_body,
+            ..
+        } => {
+            branch_escapes_but_to_a_trap(then_body, depth + 1)
+                || branch_escapes_but_to_a_trap(else_body, depth + 1)
+        }
+        b => branch_escapes(std::slice::from_ref(b), depth),
     })
 }
 
@@ -57285,6 +57634,106 @@ mod tests {
                 (name, body)
             })
             .collect()
+    }
+
+    /// Issue #66: `let mut t = 3; if n > 5 { set(&x, &n); t = 9 } set(&z,
+    /// &t)` stored one of the two whether the block ran or not.
+    #[test]
+    fn a_value_set_in_a_skipped_block_is_set_there() {
+        cov_mark::check!(constant_set_in_a_skipped_block_joined);
+        cov_mark::check!(constants_of_arms_joined);
+        cov_mark::check!(value_of_a_skipped_block_is_a_hole);
+        cov_mark::check!(joined_operand_typed);
+        cov_mark::check!(arm_ending_in_a_diverging_call_panics);
+        let z = bodies_of(include_bytes!(
+            "../../../../tests/fixtures/sdk30_1/test_skipped_block.wasm"
+        ));
+        let o3 = bodies_of(include_bytes!(
+            "../../../../tests/fixtures/sdk30_1/test_skipped_block_o3.wasm"
+        ));
+        // Variable names come from a counter.
+        let body = |of: &HashMap<String, String>, name: &str| {
+            let b = of[name]
+                .replace("var_2097153", "t")
+                .replace("var_2097154", "u");
+            b[b.find('{').expect("a body") + 1..].to_string()
+        };
+        // `t` is what it was, unless the block ran.
+        let skipped = |was: &str, now: &str, ty: &str| {
+            format!(
+                "letmutt={was}as{ty};ifn>=6{{P.set((\"x\"),&n);t={now}as{ty};}}P.set((\"z\"),&t);"
+            )
+        };
+        for of in [&z, &o3] {
+            for (name, was, now, ty) in [
+                ("from_zero", "0", "9", "u32"),
+                ("from_three", "3", "9", "u32"),
+                ("below_zero", "0", "-9", "i32"),
+                ("from_zero_u64", "0", "9", "u64"),
+                ("from_zero_i128", "0", "9", "i128"),
+            ] {
+                assert_eq!(body(of, name), skipped(was, now, ty), "{name}");
+            }
+            assert_eq!(
+                body(of, "flag"),
+                "letmutt=false;ifn>=6{P.set((\"x\"),&n);t=true;}P.set((\"z\"),&t);"
+            );
+            // The key of the store after the block.
+            assert_eq!(
+                body(of, "key"),
+                "letmutt=symbol_short!(\"x\");ifn>=6{P.set((\"y\"),&n);\
+                 t=symbol_short!(\"z\");}P.set(&t,&n);"
+            );
+            // The block may end the call: a sum that does not fit, an error.
+            assert_eq!(
+                body(of, "over_a_checked_sum"),
+                "letmutt=3asu32;ifn>=6{P.set((\"x\"),&(m+n));t=9asu32;}P.set((\"z\"),&t);"
+            );
+            assert_eq!(
+                body(of, "over_an_error"),
+                "letmutt=3asu32;ifn>=6{ifm>9{panic_with_error!(&env,SkipError::A);}\
+                 P.set((\"x\"),&n);t=9asu32;}P.set((\"z\"),&t);"
+            );
+            // A local that held an argument, and a helper's own.
+            assert_eq!(
+                body(of, "argument_reused"),
+                "P.set((\"x\"),&n);letmutt=5asu32;ifm>=4{P.set((\"y\"),&m);t=6asu32;}\
+                 P.set((\"z\"),&t);"
+            );
+            assert_eq!(
+                body(of, "helper_twice"),
+                "letmutt=3asu32;ifn>4{P.set((\"x\"),&n);t=9asu32;}letmutu=3asu32;\
+                 ifm>5{P.set((\"x\"),&m);u=9asu32;}t+u"
+            );
+        }
+        for of in [&z, &o3] {
+            // A value the block computes, and a sum that only the encoding
+            // after it types.
+            assert_eq!(
+                body(of, "computed"),
+                "letmutt=2asu32;ifn>=6{P.set((\"x\"),&n);t=m;}P.set((\"z\"),&t);"
+            );
+            assert_eq!(
+                body(of, "helper_u64s"),
+                "letmutt=3asu64;ifn>4{P.set((\"x\"),&n);t=9asu64;}letmutu=3asu64;\
+                 ifm>6{P.set((\"x\"),&m);u=9asu64;}P.set((\"z\"),&(t+u));"
+            );
+            // The block may return: which value is stored is not known.
+            let left = body(of, "left_with_an_error");
+            assert!(left.contains("(\"z\"),todo!("), "{left}");
+        }
+        // At `opt-level = 3` the block is an `if`: each arm sets it, and the
+        // test after it is there.
+        assert_eq!(
+            body(&o3, "tested"),
+            "letmutt;ifn>5{P.set((\"x\"),&n);t=7;}else{t=2;}ift<m{P.set((\"z\"),&m);}"
+        );
+        // The panic is a call that never returns, with nothing after it.
+        assert_eq!(
+            body(&o3, "over_a_panic"),
+            "letmutt;ifn>=6{P.set((\"x\"),&n);ifm>=10{panic!();}t=9asu32;}else{t=3asu32;}\
+             P.set((\"z\"),&t);"
+        );
     }
 
     /// Issue #66: arms that leave the function. At `opt-level = 3` the
