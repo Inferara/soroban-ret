@@ -9,7 +9,7 @@
 //! this follows the value instead of guessing from the code around the `if`:
 //! what is not known to be written exactly says no.
 
-use crate::wasm::ir::{BlockType, WasmFunction, WasmInstr};
+use crate::wasm::ir::{BlockType, WasmInstr};
 use crate::wasm::parser::WasmModule;
 use std::collections::{HashMap, HashSet};
 
@@ -20,6 +20,10 @@ const FOLLOWED: u8 = 1;
 const COMPUTED: u8 = 2;
 /// A comparison of the value followed.
 const COMPARED: u8 = 4;
+
+/// Made by an instruction the lifter has no name for, which leaves an
+/// operand of it for its result.
+const UNREAD: u8 = 8;
 
 /// Calls followed into functions of the contract.
 const MAX_DEPTH: u32 = 6;
@@ -63,16 +67,19 @@ struct Frame {
 struct Found {
     /// The flags of what it returns.
     returned: u8,
+    /// The flags of what memory holds after it: what was there, and what it
+    /// stored, a result it writes to its caller's frame among it.
+    memory: u8,
     /// A computed value is set to the local followed.
     set_computed: bool,
 }
 
-/// The functions being followed, and what was found of each with arguments of
-/// these flags.
+/// The functions being followed, and what was found of each with arguments and
+/// memory of these flags.
 #[derive(Default)]
 struct Calls {
     active: HashSet<u32>,
-    found: HashMap<(u32, Vec<u8>), Option<Found>>,
+    found: HashMap<(u32, Vec<u8>, u8), Option<Found>>,
 }
 
 /// What a function does with its local `l`.
@@ -85,7 +92,15 @@ pub(super) struct LocalUse {
 }
 
 pub(super) fn use_of_local(module: &WasmModule, body: &[WasmInstr], l: u32) -> LocalUse {
-    match follow(module, body, &[], Some(l), 0, 0, &mut Calls::default()) {
+    match follow(
+        module,
+        body,
+        &Given::default(),
+        Some(l),
+        0,
+        0,
+        &mut Calls::default(),
+    ) {
         Some(found) => LocalUse {
             as_a_whole: true,
             set_plainly: !found.set_computed,
@@ -116,20 +131,29 @@ fn tagged_params(body: &[WasmInstr]) -> HashSet<u32> {
         .collect()
 }
 
-/// Follows the value of the local `l`, or the flags of the arguments, through
+/// What a function starts with.
+#[derive(Default)]
+struct Given {
+    /// The flags of its arguments.
+    args: Vec<u8>,
+    /// The flags of what memory holds.
+    memory: u8,
+}
+
+/// Follows the value of the local `l`, or what the function is given, through
 /// `body`. `None` where something not known to be written exactly is done
 /// with it.
 fn follow(
     module: &WasmModule,
     body: &[WasmInstr],
-    args: &[u8],
+    given: &Given,
     l: Option<u32>,
     results: usize,
     depth: u32,
     calls: &mut Calls,
 ) -> Option<Found> {
-    let mut locals: Vec<u8> = args.to_vec();
-    let mut memory = 0;
+    let mut locals: Vec<u8> = given.args.clone();
+    let mut memory = given.memory;
     let tagged = tagged_params(body);
     let encodes = body
         .iter()
@@ -162,7 +186,7 @@ fn follow(
         pass.leave_for(0);
         let found = pass.found;
         if (locals.clone(), memory) == before {
-            return Some(found);
+            return Some(Found { memory, ..found });
         }
     }
 }
@@ -225,6 +249,9 @@ impl Pass<'_> {
 
     fn set(&mut self, k: u32, v: Value) -> Option<()> {
         if self.l == Some(k) {
+            if v.is(UNREAD) {
+                return None;
+            }
             self.found.set_computed |= v.is(COMPUTED | COMPARED);
         } else {
             if self.locals.len() <= k as usize {
@@ -271,6 +298,32 @@ impl Pass<'_> {
         Some(())
     }
 
+    /// A load, of a `whole` word of 64 bits or of what may be a part of one.
+    fn load(&mut self, whole: bool) -> Option<()> {
+        if self.pop().is(FOLLOWED | COMPARED) {
+            return None;
+        }
+        let part = if whole { 0 } else { COMPUTED };
+        let flags = *self.memory | part;
+        self.push(flags);
+        Some(())
+    }
+
+    /// A store, of a `whole` value or of its low bits.
+    fn store(&mut self, whole: bool) -> Option<()> {
+        let (v, to) = (self.pop(), self.pop());
+        if to.is(FOLLOWED | COMPARED) || (!whole && v.is(FOLLOWED)) {
+            return None;
+        }
+        *self.memory |= v.flags;
+        // What a loop stores may be what it read there, changed.
+        let copied = v.is(FOLLOWED) && !v.is(COMPUTED);
+        if *self.memory & FOLLOWED != 0 && !copied && self.frames.iter().any(|f| f.is_loop) {
+            return None;
+        }
+        Some(())
+    }
+
     /// Whether a tag is put in the word the instruction at `at` makes.
     fn is_tagged_next(&self, at: usize) -> bool {
         use WasmInstr as W;
@@ -286,26 +339,46 @@ impl Pass<'_> {
         let mut args: Vec<u8> = (0..params).map(|_| self.pop().flags).collect();
         args.reverse();
         let followed = args.iter().any(|a| a & (FOLLOWED | COMPARED) != 0);
+        // What it is given in memory is not told apart from what else is
+        // there.
+        let followed = followed || *self.memory & (FOLLOWED | COMPARED) != 0;
         let flags = match self.module.get_function(f) {
             // The host takes a `Val` or a number, and gives one.
             None => 0,
-            Some(_) if !followed && results == 0 => 0,
             Some(func) => {
-                let key = (f, args);
+                let key = (f, args, *self.memory);
                 let called = if let Some(found) = calls.found.get(&key) {
                     *found
                 } else if self.depth >= MAX_DEPTH || !calls.active.insert(f) {
                     None
                 } else {
-                    let found = follow_call(self.module, func, &key.1, results, self.depth, calls);
+                    let given = Given {
+                        args: key.1.clone(),
+                        memory: key.2,
+                    };
+                    let found = follow(
+                        self.module,
+                        &func.body,
+                        &given,
+                        None,
+                        results,
+                        self.depth + 1,
+                        calls,
+                    );
                     calls.active.remove(&f);
                     calls.found.insert(key, found);
                     found
                 };
                 match called {
-                    Some(found) => found.returned,
+                    Some(found) => {
+                        *self.memory |= found.memory;
+                        found.returned
+                    }
                     None if followed => return None,
-                    None => COMPUTED,
+                    None => {
+                        *self.memory |= COMPUTED;
+                        COMPUTED
+                    }
                 }
             }
         };
@@ -453,8 +526,8 @@ impl Pass<'_> {
                     ..a
                 });
             }
+            W::I64Load(_) => self.load(true)?,
             W::I32Load(_)
-            | W::I64Load(_)
             | W::I32Load8S(_)
             | W::I32Load8U(_)
             | W::I32Load16S(_)
@@ -464,26 +537,13 @@ impl Pass<'_> {
             | W::I64Load16S(_)
             | W::I64Load16U(_)
             | W::I64Load32S(_)
-            | W::I64Load32U(_) => {
-                if self.pop().is(FOLLOWED | COMPARED) {
-                    return None;
-                }
-                let flags = *self.memory;
-                self.push(flags);
-            }
-            W::I32Store(_)
-            | W::I64Store(_)
-            | W::I32Store8(_)
+            | W::I64Load32U(_) => self.load(false)?,
+            W::I32Store(_) | W::I64Store(_) => self.store(true)?,
+            W::I32Store8(_)
             | W::I32Store16(_)
             | W::I64Store8(_)
             | W::I64Store16(_)
-            | W::I64Store32(_) => {
-                let (v, to) = (self.pop(), self.pop());
-                if to.is(FOLLOWED | COMPARED) {
-                    return None;
-                }
-                *self.memory |= v.flags;
-            }
+            | W::I64Store32(_) => self.store(false)?,
             W::Block { block_type } => self.enter(block_type, false),
             W::Loop { block_type } => self.enter(block_type, true),
             W::If { block_type } => {
@@ -564,7 +624,7 @@ impl Pass<'_> {
                     return None;
                 }
                 for v in self.stack.iter_mut().rev().take(3) {
-                    *v = Value::of(v.flags | COMPUTED);
+                    *v = Value::of(v.flags | COMPUTED | UNREAD);
                 }
             }
         }
@@ -587,18 +647,7 @@ fn compared(flags: u8) -> u8 {
     } else {
         0
     };
-    of_it | flags & COMPUTED
-}
-
-fn follow_call(
-    module: &WasmModule,
-    func: &WasmFunction,
-    args: &[u8],
-    results: usize,
-    depth: u32,
-    calls: &mut Calls,
-) -> Option<Found> {
-    follow(module, &func.body, args, None, results, depth + 1, calls)
+    of_it | flags & (COMPUTED | UNREAD)
 }
 
 #[cfg(test)]
@@ -610,6 +659,7 @@ mod tests {
     fn used(functions: &str, rest: &str) -> LocalUse {
         let wat = format!(
             "(module (import \"l\" \"_\" (func $host (param i64 i64 i64) (result i64)))
+               (memory 1)
                {functions}
                (func (export \"f\") (param i64 i64) (local i32 i32 i64)
                  i32.const 2 local.set 2
@@ -659,6 +709,11 @@ mod tests {
             "local.get 2 i32.const 9 i32.lt_u i64.extend_i32_u local.get 1 i64.add drop",
             "i32.const 0 local.get 2 i32.store
              i32.const 0 i32.load i32.const 2 i32.shl drop",
+            // Changed where it is, and a half of it.
+            "i32.const 0 local.get 2 i32.store
+             loop i32.const 0 i32.const 0 i32.load i32.const 1 i32.sub i32.store
+               i32.const 0 i32.load br_if 0 end",
+            "i32.const 0 local.get 2 i32.store8",
         ] {
             assert!(!used("", rest).as_a_whole, "{rest}");
         }
@@ -681,13 +736,46 @@ mod tests {
     }
 
     #[test]
+    fn a_value_is_followed_through_memory_across_a_call() {
+        // A result written to the caller's frame.
+        let gives = "(func $g (param i32 i32) local.get 0 local.get 1 i32.store)";
+        let shifted = "i32.const 8 i32.load i32.const 2 i32.shl drop";
+        assert!(!used(gives, &format!("i32.const 8 local.get 2 call $g {shifted}")).as_a_whole);
+        assert!(used(gives, &format!("i32.const 8 i32.const 1 call $g {shifted}")).as_a_whole);
+        // A struct passed by reference.
+        let takes = "(func $g (param i32) local.get 0 i32.load i32.const 2 i32.shl drop)";
+        let counts = "(func $g (param i32)
+            loop local.get 0 local.get 0 i32.load i32.const 1 i32.sub i32.store
+              local.get 0 i32.load br_if 0 end)";
+        let reads = "(func $g (param i32) local.get 0 i32.load drop)";
+        let passed = "i32.const 8 local.get 2 i32.store i32.const 8 call $g";
+        assert!(!used(takes, passed).as_a_whole);
+        assert!(!used(counts, passed).as_a_whole);
+        assert!(used(reads, passed).as_a_whole);
+    }
+
+    #[test]
+    fn what_an_unnamed_instruction_makes_is_not_read() {
+        for set in [
+            "local.get 1 i32.wrap_i64 i32.clz",
+            "local.get 1 i32.wrap_i64 i32.const 3 i32.rotl",
+        ] {
+            let found = used("", &format!("{set} local.set 2 local.get 2 drop"));
+            assert!(!found.as_a_whole, "{set}");
+        }
+    }
+
+    #[test]
     fn a_computed_value_is_not_set_plainly() {
         let tag = "local.get 1 i64.const 255 i64.and i64.const 4 i64.ne if unreachable end";
         for (set, plain) in [
             ("local.get 1 i64.const 32 i64.shr_u i32.wrap_i64", true),
             ("local.get 1 i64.const 35 i64.shr_u i32.wrap_i64", false),
             ("local.get 1 i64.const 9 i64.gt_u", true),
-            ("local.get 1 i32.wrap_i64 i32.clz", false),
+            (
+                "i32.const 8 local.get 1 i64.store i32.const 8 i64.load16_u i32.wrap_i64",
+                false,
+            ),
             ("local.get 1 i32.wrap_i64 i32.const 9 i32.add", false),
             (
                 "local.get 1 i64.const 32 i64.shr_u i32.wrap_i64 call $g",

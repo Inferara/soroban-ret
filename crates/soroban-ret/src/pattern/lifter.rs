@@ -22961,6 +22961,48 @@ fn unsigned_compared_constant(e: SorobanExpr) -> SorobanExpr {
     }
 }
 
+/// `t == -1` of a variable two arms set, the overflow check of `t + 1`, as
+/// `t == u32::MAX`: the constant has the type of the variable, which holds no
+/// negative number.
+fn maximum_compared_with(e: SorobanExpr, numbers: &HashMap<u32, &'static str>) -> SorobanExpr {
+    use SorobanExpr as E;
+    fn type_of(e: &E, numbers: &HashMap<u32, &'static str>) -> Option<&'static str> {
+        match e {
+            E::Local(id) => numbers.get(id).copied(),
+            E::Add(a, b) | E::Sub(a, b) | E::Mul(a, b) => {
+                type_of(a, numbers).or_else(|| type_of(b, numbers))
+            }
+            _ => None,
+        }
+    }
+    let e = crate::ir::correctness::map_subexprs(e, &|x| maximum_compared_with(x, numbers));
+    let maximum = |a: &E, b: Box<E>| {
+        let k = match *b {
+            E::I32Literal(k) => i64::from(k),
+            E::I64Literal(k) => k,
+            _ => return b,
+        };
+        let of = match type_of(a, numbers) {
+            Some("u32") if k < 0 => E::U32Literal(k as u32),
+            Some("u64") if k < 0 => E::U64Literal(k as u64),
+            _ => return b,
+        };
+        cov_mark::hit!(joined_number_compared_with_its_maximum);
+        Box::new(of)
+    };
+    match e {
+        E::Eq(a, b) => {
+            let b = maximum(&a, b);
+            E::Eq(a, b)
+        }
+        E::Ne(a, b) => {
+            let b = maximum(&a, b);
+            E::Ne(a, b)
+        }
+        e => e,
+    }
+}
+
 /// The one of two integer types that holds every value of both.
 fn wider_int_type(a: &'static str, b: &'static str) -> Option<&'static str> {
     let holds = |a: &str, b: &str| {
@@ -24285,6 +24327,10 @@ fn write_joined_constants(
         }
     };
     write_joined(stmts, &written_as, registry);
+    let numbers = uses.numbers.clone();
+    *stmts = crate::ir::correctness::map_exprs_in_stmts(std::mem::take(stmts), &|e| {
+        maximum_compared_with(e, &numbers)
+    });
     // A hole among what such a variable is set to: it is one where it is
     // used, and so is each variable set to it.
     loop {
@@ -57869,6 +57915,7 @@ mod tests {
         cov_mark::check!(value_of_a_skipped_block_is_a_hole);
         cov_mark::check!(joined_operand_typed);
         cov_mark::check!(joined_hole_moved_to_its_use);
+        cov_mark::check!(joined_number_compared_with_its_maximum);
         cov_mark::check!(arms_behind_a_lost_test_not_joined);
         cov_mark::check!(arm_ending_in_a_diverging_call_panics);
         let z = bodies_of(include_bytes!(
@@ -57965,11 +58012,37 @@ mod tests {
                 "product_as_u64",
                 "bits_counted",
                 "sum_that_wraps",
+                "rotated",
+                "low_bits",
             ] {
                 let b = body(of, name);
                 assert!(
                     b.starts_with("ifn>=6{P.set((\"x\"),&n);}P.set::<")
                         && b.ends_with("((\"z\"),todo!(\"unknownvalue\"));"),
+                    "{name}: {b}"
+                );
+            }
+            // Through memory: returned in a tuple, or in a struct passed by
+            // reference, and changed there.
+            assert_eq!(
+                body(of, "back_in_a_tuple"),
+                "letmutt=2asu32;ifn>=6{P.set((\"x\"),&n);t=7asu32;}P.set((\"y\"),&t);\
+                 P.set((\"x\"),&m);P.set((\"z\"),&t);"
+            );
+            assert_eq!(
+                body(of, "read_by_reference"),
+                "letmutt=2asu32;ifn>=6{P.set((\"x\"),&n);t=7asu32;}P.set((\"z\"),&t);\
+                 P.set((\"y\"),&m);P.set((\"z\"),&m);P.set((\"y\"),&t);"
+            );
+            let b = body(of, "raised_by_reference");
+            assert!(
+                b.contains("ift==4294967295{panic!();}") && b.contains("P.set((\"z\"),&(t+1+1));"),
+                "{b}"
+            );
+            for name in ["changed_from_a_tuple", "changed_by_reference"] {
+                let b = body(of, name);
+                assert!(
+                    b.contains("todo!(") && !b.contains("letmutt"),
                     "{name}: {b}"
                 );
             }

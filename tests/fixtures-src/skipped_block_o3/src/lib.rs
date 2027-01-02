@@ -86,6 +86,37 @@ fn count_down(e: &Env, mut t: u32) {
     }
 }
 
+/// Two numbers, passed by reference.
+pub struct Pair {
+    a: u32,
+    b: u32,
+}
+
+#[inline(never)]
+fn both(t: u32, m: u32) -> (u32, u32) {
+    (t, m)
+}
+
+#[inline(never)]
+fn count_down_first(e: &Env, p: &mut Pair) {
+    while p.a > 0 {
+        e.storage().persistent().set(&Z, &(p.a));
+        p.a -= 1;
+    }
+    e.storage().persistent().set(&Y, &(p.b));
+}
+
+#[inline(never)]
+fn store_both(e: &Env, p: &Pair) {
+    e.storage().persistent().set(&Z, &(p.a));
+    e.storage().persistent().set(&Y, &(p.b));
+}
+
+#[inline(never)]
+fn raise_first(p: &mut Pair) {
+    p.a += 1;
+}
+
 #[contract]
 pub struct Skipped;
 
@@ -617,5 +648,88 @@ impl Skipped {
             t = 7;
         }
         count_down(&env, t);
+    }
+
+    pub fn back_in_a_tuple(env: Env, n: u32, m: u32) {
+        let mut t = 2u32;
+        if n > 5 {
+            env.storage().persistent().set(&X, &(n));
+            t = 7;
+        }
+        let (a, b) = both(t, m);
+        env.storage().persistent().set(&Y, &(a));
+        let (a, b) = both(m, t);
+        env.storage().persistent().set(&X, &(a));
+        env.storage().persistent().set(&Z, &(b));
+    }
+
+    pub fn changed_from_a_tuple(env: Env, n: u32, m: u32) {
+        let mut t = 2u32;
+        if n > 5 {
+            env.storage().persistent().set(&X, &(n));
+            t = 7;
+        }
+        let (mut a, b) = both(t, m);
+        while a < b {
+            env.storage().persistent().set(&Y, &(a));
+            a += 1;
+            if a > 12 {
+                break;
+            }
+        }
+        let (a, b) = both(m, t);
+        env.storage().persistent().set(&X, &(a));
+        env.storage().persistent().set(&Z, &(b));
+    }
+
+    pub fn read_by_reference(env: Env, n: u32, m: u32) {
+        let mut t = 2u32;
+        if n > 5 {
+            env.storage().persistent().set(&X, &(n));
+            t = 7;
+        }
+        store_both(&env, &Pair { a: t, b: m });
+        store_both(&env, &Pair { a: m, b: t });
+    }
+
+    pub fn changed_by_reference(env: Env, n: u32, m: u32) {
+        let mut t = 2u32;
+        if n > 5 {
+            env.storage().persistent().set(&X, &(n));
+            t = 7;
+        }
+        count_down_first(&env, &mut Pair { a: t, b: m });
+        count_down_first(&env, &mut Pair { a: m % 5, b: t });
+    }
+
+    pub fn raised_by_reference(env: Env, n: u32, m: u32) {
+        let mut t = 2u32;
+        if n > 5 {
+            env.storage().persistent().set(&X, &(n));
+            t = 7;
+        }
+        let mut p = Pair { a: t, b: m };
+        raise_first(&mut p);
+        raise_first(&mut p);
+        env.storage().persistent().set(&Z, &(p.a));
+        env.storage().persistent().set(&Y, &(p.b));
+    }
+
+    pub fn rotated(env: Env, n: u32, m: u32) {
+        let mut t = 2u32;
+        if n > 5 {
+            env.storage().persistent().set(&X, &(n));
+            t = m.rotate_left(3);
+        }
+        env.storage().persistent().set(&Z, &(t));
+    }
+
+    pub fn low_bits(env: Env, n: u32, m: u64) {
+        let mut t = 2u64;
+        if n > 5 {
+            env.storage().persistent().set(&X, &(n));
+            t = (m as u16) as u64;
+        }
+        env.storage().persistent().set(&Z, &(t));
     }
 }

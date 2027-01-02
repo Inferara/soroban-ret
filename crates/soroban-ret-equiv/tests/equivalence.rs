@@ -468,13 +468,13 @@ const EXECUTED_FN_FLOOR: usize = 616;
 /// not told to be signed or not, a `u64` moved by a signed number, and bits
 /// of the contract's own that look like an encoded number.
 ///
-/// 39424 with the `skipped_block` and `skipped_block_o3` fixtures (issue
-/// #66): 12064 of 27888 cases stop at a hole, a value set in a block the
+/// 42288 with the `skipped_block` and `skipped_block_o3` fixtures (issue
+/// #66): 14928 of 33056 cases stop at a hole, a value set in a block the
 /// contract also returns from, one it computes, one it or a helper shifts,
 /// adds as half of an `i128` or changes in a loop later, an `Option`, and
 /// one set in the second of two blocks or returned by a helper at `opt-level
 /// = 3`.
-const HOLE_CASE_CEILING: usize = 39424;
+const HOLE_CASE_CEILING: usize = 42288;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -625,15 +625,16 @@ const HOLE_CASE_CEILING: usize = 39424;
 /// `minus_five_i128` of the first, and `first_field`, `add_seven_then_u64`
 /// and `const_minus_checked` of the second.
 ///
-/// 315: `bits_counted`, `changed_in_a_loop`, `copy_changed_in_a_loop`,
-/// `counted`, `cut_to_32_bits`, `divided`, `helper_adds_i128s`,
-/// `helper_counts_down`, `helper_in_an_if`, `left_with_an_error`,
-/// `maybe_seven`, `maybe_stored`, `product_as_u64`, `remainder`,
+/// 323: `bits_counted`, `changed_by_reference`, `changed_from_a_tuple`,
+/// `changed_in_a_loop`, `copy_changed_in_a_loop`, `counted`,
+/// `cut_to_32_bits`, `divided`, `helper_adds_i128s`, `helper_counts_down`,
+/// `helper_in_an_if`, `left_with_an_error`, `low_bits`, `maybe_seven`,
+/// `maybe_stored`, `product_as_u64`, `remainder`, `rotated`,
 /// `shifted_after`, `some_either_way`, `sum_of_i128s` and `sum_that_wraps`
 /// of `skipped_block` and of `skipped_block_o3`, `from_zero_i128` and
 /// `left_early` of the first, and `helper_returns`, `tested_inside` and
 /// `twice` of the second (issue #66).
-const HOLE_FN_CEILING: usize = 315;
+const HOLE_FN_CEILING: usize = 323;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against
