@@ -4,13 +4,14 @@
 use super::findings::clip;
 use super::link::Durability;
 use super::storage::{self, Access, Use};
-use super::theme;
+use super::{page, theme, ui};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::{Position, Rect};
-use ratatui::style::{Color, Style};
-use ratatui::widgets::{Block, Clear};
+use ratatui::style::{Color, Style, Stylize};
+use ratatui::text::Line;
+use ratatui::widgets::Block;
 
 /// A function that uses an entry, and the lines where it does.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,7 +101,7 @@ const KINDS: [Durability; 3] = [
     Durability::Temporary,
 ];
 
-fn kind_color(kind: Durability) -> Color {
+pub fn kind_color(kind: Durability) -> Color {
     match kind {
         Durability::Instance => Color::Cyan,
         Durability::Persistent => Color::Green,
@@ -116,7 +117,7 @@ fn kind_note(kind: Durability) -> &'static str {
     }
 }
 
-const WRITE: Color = Color::Magenta;
+pub const WRITE: Color = Color::Magenta;
 const READ: Color = theme::CALL;
 
 impl Map {
@@ -380,14 +381,19 @@ pub fn draw(frame: &mut Frame, map: &mut Map, cursor: fn(bool) -> Style) {
     map.hits.clear();
     let block = Block::bordered()
         .border_style(Style::new().cyan())
-        .title(" Storage map: what writes each entry, and what reads it ")
-        .title_bottom(if width >= 96 {
-            " Up Down choose   Left Right to the writers or readers   Enter go to the code   Esc close "
+        .title(Line::from(" Storage map: what writes each entry, and what reads it ").bold())
+        .title_bottom(page::hints(if width >= 96 {
+            &[
+                ("Up Down", "choose"),
+                ("Left Right", "to the writers or readers"),
+                ("Enter", "go to the code"),
+                ("Esc", "close"),
+            ]
         } else {
-            " Arrows move   Enter go to the code   Esc close "
-        });
+            &[("Arrows", "move"), ("Enter", "go"), ("Esc", "close")]
+        }));
     let inner = block.inner(area);
-    frame.render_widget(Clear, area);
+    ui::clear_around(frame, area);
     frame.render_widget(block, area);
     if inner.width < 40 || inner.height < 7 {
         return;

@@ -383,7 +383,7 @@ fn numbered(line: &str) -> (String, &str) {
 
 /// Style `code`, **bold** and *italic* parts, and [links](address). A mark that
 /// is never closed stays.
-fn inline(text: &str, style: Style) -> Vec<Span<'static>> {
+pub fn inline(text: &str, style: Style) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let mut rest = text;
     let mut plain = String::new();
@@ -466,6 +466,13 @@ fn underline(spans: Vec<Span<'static>>, links: &[(Range<usize>, Mention)]) -> Ve
         }
     }
     out
+}
+
+/// Styled text in lines of at most `width` columns, those after the first
+/// indented.
+pub fn fold(spans: Vec<Span<'static>>, width: usize, indent: usize) -> Vec<Line<'static>> {
+    let rows = wrap(spans, width, indent, &[]);
+    rows.into_iter().map(|row| row.line).collect()
 }
 
 /// Break styled text into rows, at spaces where possible. Rows after the first

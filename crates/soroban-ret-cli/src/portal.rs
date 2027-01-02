@@ -143,11 +143,6 @@ impl Finding {
     pub fn description(&self) -> Option<&str> {
         self.description.as_deref().filter(|d| !d.trim().is_empty())
     }
-
-    /// One line for a list of findings.
-    pub fn summary(&self) -> String {
-        format!("{:<8} {} ({})", self.severity(), self.title(), self.who())
-    }
 }
 
 #[cfg(test)]
@@ -198,7 +193,10 @@ pub mod tests {
         let (portal, requests) = serve(vec![("200 OK", PAGE), ("200 OK", DETAIL)]);
         let page = portal.search("missing auth & more").unwrap();
         let found = &page.items.unwrap()[0];
-        assert_eq!(found.summary(), "high     Anyone can drain (Pool)");
+        assert_eq!(
+            (found.severity(), found.title()),
+            ("high", "Anyone can drain")
+        );
         let finding = portal.finding(found.id).unwrap();
         assert!(finding.facts().contains(&"found by Firm".to_string()));
         assert_eq!(finding.description(), Some("No **auth** check."));

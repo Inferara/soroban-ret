@@ -13,6 +13,8 @@ pub mod link;
 mod markdown;
 mod mention;
 pub mod names;
+mod overview;
+mod page;
 pub mod rust_doc;
 mod storage;
 mod storage_map;

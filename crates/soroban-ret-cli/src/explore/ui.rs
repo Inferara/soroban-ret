@@ -1,22 +1,24 @@
 //! Draws the explorer. Every state has a symbol besides its color, so none is
 //! told by color alone.
 
-use super::app::{App, Focus, OVERVIEW_WIDTH, Pane, Popup, State};
+use super::app::{App, Focus, Pane, Popup, State};
 use super::chat_ui::{self, About};
 use super::findings;
 use super::help;
+use super::page;
 use super::rust_doc::{RustDoc, TokenKind};
 use super::storage_map;
 use super::theme::{self, Theme};
 use ratatui::Frame;
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Style, Stylize};
+use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Clear, Paragraph};
 use soroban_ret::FnStatus;
 use std::ops::Range;
 use std::time::Duration;
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub const HELP: &str = " The decompiled Rust and the contract's bytecode are shown side by side.
  Move in one, and the other scrolls to the matching code.
@@ -175,7 +177,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_code(frame, app, Focus::Rust);
     draw_code(frame, app, Focus::Wat);
 
-    let area = frame_pane(frame, chat, "4 Chat", app.chat.focused);
+    let mut area = frame_pane(frame, chat, "4 Chat", app.chat.focused);
+    if area.width > 2 {
+        (area.x, area.width) = (area.x + 1, area.width - 2);
+    }
     // Beside the title, on the border.
     let room = usize::from(chat.width).saturating_sub(12);
     if let Some(line) = chat_ui::status_line(&app.chat, room) {
@@ -207,6 +212,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     };
     frame.render_widget(Line::from(format!(" {text}")), status);
     frame.render_widget(key_hints(app, keys.width), keys);
+    if app.storage_map.is_some() || app.popup.is_some() {
+        recede(frame.buffer_mut(), status);
+    }
     if let Some(map) = &mut app.storage_map {
         storage_map::draw(frame, map, cursor_style);
     }
@@ -556,7 +564,7 @@ fn draw_rows(frame: &mut Frame, area: Rect, lines: Vec<Line>, styles: &[Style]) 
 }
 
 /// Change the style of some characters of a line.
-fn restyle<'a>(
+pub fn restyle<'a>(
     spans: Vec<Span<'a>>,
     range: Range<usize>,
     style: impl Fn(Style) -> Style,
@@ -638,7 +646,7 @@ fn wrap(text: &str, width: usize, max_rows: usize, breaks: &[char]) -> Wrapped {
 }
 
 /// Append the characters of `spans` that fall in `range`.
-fn slice<'a>(spans: &[Span<'a>], range: Range<usize>, out: &mut Vec<Span<'a>>) {
+pub fn slice<'a>(spans: &[Span<'a>], range: Range<usize>, out: &mut Vec<Span<'a>>) {
     let mut at = 0;
     for span in spans {
         let len = span.content.chars().count();
@@ -759,44 +767,102 @@ pub fn wat_spans(line: &str) -> Vec<Span<'_>> {
     ]
 }
 
-fn draw_choices(frame: &mut Frame, popup: &mut Popup) {
-    let screen = frame.area();
-    let width = if popup.findings.is_empty() { 110 } else { 140 };
+/// Fade everything on screen but `status`, so that a box over it stands out.
+fn recede(buffer: &mut Buffer, status: Rect) {
+    let width = usize::from(buffer.area.width.max(1));
+    for (i, cell) in buffer.content.iter_mut().enumerate() {
+        if i / width != usize::from(status.y - buffer.area.y) {
+            (cell.fg, cell.bg) = (theme::BORDER, Color::Reset);
+            cell.modifier = Modifier::empty();
+        }
+    }
+}
+
+/// Make room for a box, with a margin that keeps the code off its border.
+pub fn clear_around(frame: &mut Frame, area: Rect) {
+    let wider = Rect {
+        x: area.x.saturating_sub(1),
+        width: area.width + 2,
+        ..area
+    };
+    frame.render_widget(Clear, wider.intersection(frame.area()));
+}
+
+/// A box in the middle of the screen, as its area and its frame.
+fn boxed(screen: Rect, popup: &Popup, width: u16, rows: usize) -> (Rect, Block<'static>) {
     let width = width.min(screen.width);
-    let rows = popup.rows.len().min(usize::from(screen.height));
-    let height = (rows as u16 + 2).min(screen.height);
+    let rows = rows.min(usize::from(screen.height)) as u16;
+    let height = (rows + 2).min(screen.height);
     let area = Rect {
         x: (screen.width - width) / 2,
         y: (screen.height - height) / 2,
         width,
         height,
     };
-    let rows = usize::from(height.saturating_sub(2));
+    let block = Block::bordered()
+        .border_style(Style::new().cyan())
+        .title(Line::from(format!(" {} ", popup.title)).bold());
+    (area, block)
+}
+
+fn draw_choices(frame: &mut Frame, popup: &mut Popup) {
+    let screen = frame.area();
+    let width = if popup.findings.is_empty() {
+        let longest = popup.rows.iter().map(Line::width).max().unwrap_or(0);
+        // Borders and a margin on both sides.
+        (longest.max(popup.title.width() + 2) + 4).clamp(70, 120) as u16
+    } else {
+        140
+    };
+    let (area, mut block) = boxed(screen, popup, width, popup.rows.len());
+    let inner = block.inner(area);
+    let rows = usize::from(inner.height);
     let top = (popup.selected + 1).saturating_sub(rows);
     (popup.area, popup.top) = (area, top);
-    let inside = usize::from(width.saturating_sub(3));
+    let inside = usize::from(inner.width);
     let who = findings::who_width(&popup.findings, inside);
+    let mut styles = Vec::with_capacity(rows);
     let lines: Vec<Line> = (popup.rows.iter().enumerate())
         .skip(top)
         .take(rows)
         .map(|(i, row)| {
-            let line = match popup.findings.get(i) {
-                Some(finding) => findings::row(finding, inside, who),
-                None => Line::from(format!(" {:<1$}", row, usize::from(width))),
-            };
-            line.style(if i == popup.selected {
+            styles.push(if i == popup.selected {
                 cursor_style(true)
             } else {
                 Style::new()
-            })
+            });
+            if let Some(finding) = popup.findings.get(i) {
+                return findings::row(finding, inside, who);
+            }
+            let mut spans = vec![Span::from(" ")];
+            if row.width() + 2 > inside {
+                slice(&row.spans, 0..inside.saturating_sub(3), &mut spans);
+                spans.push(Span::from("…").dim());
+            } else {
+                spans.extend(row.spans.iter().cloned());
+            }
+            Line::from(spans)
         })
         .collect();
-    let block = Block::bordered()
-        .border_style(Style::new().cyan())
-        .title(format!(" {} ", popup.title))
-        .title_bottom(" j k move, Enter open, Esc close ");
-    frame.render_widget(Clear, area);
-    frame.render_widget(Paragraph::new(lines).block(block), area);
+    block = block.title_bottom(page::hints(&[
+        ("j k", "move"),
+        ("Enter", "open"),
+        ("Esc", "close"),
+    ]));
+    let note = if popup.rows.len() > rows {
+        format!(" {} of {} ", popup.selected + 1, popup.rows.len())
+    } else if !popup.sources.is_empty() {
+        " or :load and a file, an address or a link ".into()
+    } else {
+        String::new()
+    };
+    // The keys take 37 columns on the same border.
+    if !note.is_empty() && note.width() + 40 <= inside {
+        block = block.title_bottom(Line::from(note).reset().dim().right_aligned());
+    }
+    clear_around(frame, area);
+    frame.render_widget(block, area);
+    draw_rows(frame, inner, lines, &styles);
 }
 
 fn draw_popup(frame: &mut Frame, popup: &mut Popup) {
@@ -807,47 +873,41 @@ fn draw_popup(frame: &mut Frame, popup: &mut Popup) {
     if popup.help {
         return help::draw(frame, popup);
     }
-    let width = match (&popup.finding, popup.wide) {
+    let width = match (&popup.finding, popup.page.wide) {
         (Some(_), _) => 110,
-        (None, true) => OVERVIEW_WIDTH as u16 + 3,
-        (None, false) => 80,
+        (None, true) => 104,
+        (None, false) => 84,
     };
-    let width = width.min(screen.width);
+    let inside = usize::from(width.min(screen.width).saturating_sub(2));
     let lines = match &popup.finding {
         // Laid out to fit, with a margin on both sides.
         Some(finding) => {
-            let lines = findings::detail(finding, usize::from(width.saturating_sub(4)));
+            let lines = findings::detail(finding, inside.saturating_sub(2));
             let indent = |mut line: Line<'static>| {
                 line.spans.insert(0, Span::from(" "));
                 line
             };
             lines.into_iter().map(indent).collect()
         }
-        None => help::styled(&popup.text, false, usize::from(width.saturating_sub(2))),
+        None => popup.page.lines(inside),
     };
-    let text = Paragraph::new(lines).wrap(Wrap { trim: false });
-    let rows = text.line_count(width.saturating_sub(2)) as u16;
-    let height = rows.saturating_add(2).min(screen.height);
-    let hidden = (rows + 2).saturating_sub(height);
+    let (area, block) = boxed(screen, popup, width, lines.len());
+    let hidden = (lines.len() as u16 + 2).saturating_sub(area.height);
     popup.scroll = popup.scroll.min(hidden);
-    let area = Rect {
-        x: (screen.width - width) / 2,
-        y: (screen.height - height) / 2,
-        width,
-        height,
-    };
     popup.area = area;
-    let keys = if hidden > 0 {
-        " j k scroll, any other key closes "
+    let block = block.title_bottom(closing_hints(hidden));
+    clear_around(frame, area);
+    let text = Paragraph::new(lines).scroll((popup.scroll, 0));
+    frame.render_widget(text.block(block), area);
+}
+
+/// The keys of a box of text that has this many rows out of sight.
+pub fn closing_hints(hidden: u16) -> Line<'static> {
+    page::hints(if hidden > 0 {
+        &[("j k", "scroll"), ("any other key", "close")]
     } else {
-        " any key closes "
-    };
-    let block = Block::bordered()
-        .border_style(Style::new().cyan())
-        .title(format!(" {} ", popup.title))
-        .title_bottom(keys);
-    frame.render_widget(Clear, area);
-    frame.render_widget(text.scroll((popup.scroll, 0)).block(block), area);
+        &[("any key", "close")]
+    })
 }
 
 #[cfg(test)]

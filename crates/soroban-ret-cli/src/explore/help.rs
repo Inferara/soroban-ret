@@ -1,13 +1,12 @@
-//! How the text of a box is drawn: headings stand out, and in the help each
-//! key looks like a key.
+//! How the help is drawn: headings stand out, and each key looks like a key.
 
 use super::app::Popup;
-use super::theme;
+use super::{markdown, theme};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Paragraph};
 
 /// Where the help's text has its keys, and where what they do begins.
 const KEYS_AT: usize = 3;
@@ -71,15 +70,11 @@ fn keys(text: &str) -> Vec<Span<'static>> {
     spans
 }
 
-/// The lines of a box's text. With `with_keys`, rows of the help's shape get
-/// their keys framed.
-pub fn styled(text: &str, with_keys: bool, width: usize) -> Vec<Line<'static>> {
+/// The lines of the help, with the keys of its rows framed.
+fn styled(text: &str, width: usize) -> Vec<Line<'static>> {
     let line = |line: &str| {
         if let Some((name, note)) = heading(line) {
             return heading_line(name, note, width);
-        }
-        if !with_keys {
-            return Line::from(line.to_string());
         }
         let chars: Vec<char> = line.chars().collect();
         let part = |from: usize, to: usize| -> String {
@@ -99,7 +94,16 @@ pub fn styled(text: &str, with_keys: bool, width: usize) -> Vec<Line<'static>> {
             Line::from(line.to_string())
         }
     };
-    text.lines().map(line).collect()
+    // What a key does goes on under itself where the window is narrow.
+    let fold = |text: &str| {
+        let indent = if text.starts_with(&" ".repeat(KEYS_AT)) {
+            2 + KEYS_WIDTH
+        } else {
+            1
+        };
+        markdown::fold(line(text).spans, width, indent)
+    };
+    text.lines().flat_map(fold).collect()
 }
 
 /// The help: in two columns where the screen is wide enough for them.
@@ -108,8 +112,8 @@ pub fn draw(frame: &mut Frame, popup: &mut Popup) {
     let two = screen.width >= 2 * COLUMN + 5;
     let column = COLUMN.min(screen.width.saturating_sub(2));
     // Sections stay whole, so the columns divide between two of them.
-    let sections: Vec<Vec<Line>> = (popup.text.split("\n\n"))
-        .map(|section| styled(section, true, usize::from(column)))
+    let sections: Vec<Vec<Line>> = (super::ui::HELP.split("\n\n"))
+        .map(|section| styled(section, usize::from(column)))
         .collect();
     let rows = |sections: &[Vec<Line>]| -> usize {
         sections
@@ -141,14 +145,7 @@ pub fn draw(frame: &mut Frame, popup: &mut Popup) {
         .map(join)
         .collect();
 
-    // On a screen narrower than a column, long lines go on below.
-    let columns: Vec<Paragraph> = (columns.into_iter())
-        .map(|lines| Paragraph::new(lines).wrap(Wrap { trim: false }))
-        .collect();
-    let tallest = (columns.iter())
-        .map(|text| text.line_count(column))
-        .max()
-        .unwrap_or(0) as u16;
+    let tallest = columns.iter().map(Vec::len).max().unwrap_or(0) as u16;
     let width = (column * columns.len() as u16 + columns.len() as u16 + 1).min(screen.width);
     let height = tallest.saturating_add(2).min(screen.height);
     let hidden = (tallest + 2).saturating_sub(height);
@@ -160,25 +157,21 @@ pub fn draw(frame: &mut Frame, popup: &mut Popup) {
         height,
     };
     popup.area = area;
-    let keys = if hidden > 0 {
-        " j k scroll, any other key closes "
-    } else {
-        " any key closes "
-    };
     let block = Block::bordered()
         .border_style(Style::new().cyan())
-        .title(format!(" {} ", popup.title))
-        .title_bottom(keys);
+        .title(Line::from(format!(" {} ", popup.title)).bold())
+        .title_bottom(super::ui::closing_hints(hidden));
     let inner = block.inner(area);
-    frame.render_widget(Clear, area);
+    super::ui::clear_around(frame, area);
     frame.render_widget(block, area);
-    for (i, text) in columns.into_iter().enumerate() {
+    for (i, lines) in columns.into_iter().enumerate() {
         let x = inner.x + i as u16 * (column + 1);
         let place = Rect {
             x,
             width: column.min(inner.right().saturating_sub(x)),
             ..inner
         };
+        let text = Paragraph::new(lines);
         frame.render_widget(text.scroll((popup.scroll, 0)), place);
     }
 }
@@ -210,7 +203,7 @@ mod tests {
 
     #[test]
     fn keys_are_framed_and_their_text_stays_in_line() {
-        let lines = styled(super::super::ui::HELP, true, 80);
+        let lines = styled(super::super::ui::HELP, 80);
         let row = |start: &str| {
             let found = lines
                 .iter()

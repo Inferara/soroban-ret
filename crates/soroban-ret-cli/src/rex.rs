@@ -53,15 +53,10 @@ pub fn pick() -> Result<Source, String> {
 
 /// The contracts to choose from inside the explorer, each with the line that
 /// shows it.
-pub fn offered() -> Vec<(Source, String)> {
+pub fn offered() -> Vec<(Source, String, String)> {
     let folder = std::env::current_dir().ok();
     let items = items(folder.as_deref(), recent_contracts());
-    let width = items.iter().map(|i| i.title.chars().count()).max();
-    let width = width.unwrap_or(0).min(56);
-    let shown = |item: Item| {
-        let line = format!("{:<width$}  {}", item.title, item.subtitle);
-        (item.source, line)
-    };
+    let shown = |item: Item| (item.source, item.title, item.subtitle);
     items.into_iter().map(shown).collect()
 }
 

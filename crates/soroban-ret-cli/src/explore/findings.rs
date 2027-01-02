@@ -77,7 +77,9 @@ pub fn detail(finding: &Finding, width: usize) -> Vec<Line<'static>> {
         .map(|row| row.line)
         .collect();
     lines.push(Line::default());
-    let mut facts = vec![severity(finding.severity())];
+    let mut label = severity(finding.severity());
+    label.content = format!(" {} ", label.content.trim()).into();
+    let mut facts = vec![label];
     for fact in finding.facts() {
         facts.push(Span::from("  ·  ").dim());
         facts.push(Span::from(fact));

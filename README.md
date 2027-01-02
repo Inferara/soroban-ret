@@ -142,8 +142,8 @@ explorer, its SDK version, and what each function does as far as its host calls
 show: whether it requires authorization, which kind of storage it writes,
 whether it publishes events, calls other contracts or can replace the
 contract's code. Functions that change the contract's data or code without
-requiring authorization are listed apart, and so are those that only call other
-contracts. Press `s` for the storage map: every entry, grouped into instance,
+requiring authorization, and those that can replace its code, are listed first,
+and functions that change nothing are listed apart. Press `s` for the storage map: every entry, grouped into instance,
 persistent and temporary, with the functions that write or delete the chosen
 entry on its left and those that read it on its right, joined to it by lines.
 An entry that nothing writes, or nothing reads, says so. The arrow keys move

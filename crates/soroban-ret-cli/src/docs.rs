@@ -9,11 +9,11 @@ use std::sync::LazyLock;
 #[derive(serde::Deserialize)]
 pub struct HostFunctionDoc {
     pub name: String,
-    module: String,
+    pub module: String,
     /// Name and type of each argument.
     args: Vec<(String, String)>,
     returns: String,
-    docs: String,
+    pub docs: String,
 }
 
 static DOCS: LazyLock<Vec<HostFunctionDoc>> = LazyLock::new(|| {
@@ -30,15 +30,17 @@ pub fn find(name: &str) -> Option<&'static HostFunctionDoc> {
 }
 
 impl HostFunctionDoc {
-    pub fn render(&self) -> String {
+    pub fn signature(&self) -> String {
         let args: Vec<String> = (self.args.iter())
             .map(|(name, ty)| format!("{name}: {ty}"))
             .collect();
+        format!("{}({}) -> {}", self.name, args.join(", "), self.returns)
+    }
+
+    pub fn render(&self) -> String {
         format!(
-            "{}({}) -> {}\nHost module: {}\n\n{}",
-            self.name,
-            args.join(", "),
-            self.returns,
+            "{}\nHost module: {}\n\n{}",
+            self.signature(),
             self.module,
             self.docs
         )

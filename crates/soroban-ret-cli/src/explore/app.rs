@@ -7,10 +7,13 @@ use super::facts::Facts;
 use super::link::{Durability, Links, Target};
 use super::mention::Mention;
 use super::names::{self, Names, Symbol};
+use super::overview;
+use super::page::{self, Page};
 use super::rust_doc::RustDoc;
 use super::storage::{self, Access};
 use super::storage_map::{self, Outcome};
 use super::theme::{self, Theme};
+use super::ui;
 use super::view::{Place, Spot};
 use super::wat_doc::{WatAnchor, WatDoc};
 use super::wat_words;
@@ -21,9 +24,10 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
+use ratatui::style::Stylize;
+use ratatui::text::{Line, Span};
 use soroban_ret::{FnRecovery, RecoveryReport};
 use std::cell::OnceCell;
-use std::fmt::Write as _;
 use std::io::{ErrorKind, Write};
 use std::ops::Range;
 use std::sync::Arc;
@@ -106,8 +110,8 @@ pub enum Focus {
     Wat,
 }
 
-/// Columns of text in the box that says what the contract is.
-pub const OVERVIEW_WIDTH: usize = 96;
+/// The title of the box that says what the contract is.
+const ABOUT: &str = "About this contract";
 const ORDER: [Focus; 3] = [Focus::Functions, Focus::Rust, Focus::Wat];
 
 pub enum State {
@@ -194,20 +198,19 @@ pub fn is_control(key: &KeyEvent) -> bool {
 /// A box of text over the panes.
 pub struct Popup {
     pub title: String,
-    pub text: String,
+    pub page: Page,
     pub scroll: u16,
     /// Findings to choose from, shown in place of the text.
     pub findings: Vec<portal::Finding>,
     /// The finding that is shown, in place of the text.
     pub finding: Option<portal::Finding>,
-    /// Places in the code to choose from, and how each is shown.
+    /// Places in the code to choose from.
     pub places: Vec<(Focus, names::Place)>,
-    pub rows: Vec<String>,
+    /// How each choice is shown; findings are laid out when drawn.
+    pub rows: Vec<Line<'static>>,
     /// Contracts to choose from, one for each row.
     pub sources: Vec<Source>,
     pub selected: usize,
-    /// Text laid out for a wider box than usual.
-    pub wide: bool,
     /// The help, whose keys are drawn as keys.
     pub help: bool,
     /// Where it was drawn, border included, and its first row.
@@ -1199,29 +1202,52 @@ impl App {
     }
 
     fn show_places(&mut self, pane: Focus, title: &str, places: Vec<names::Place>) {
-        let row = |place: &names::Place| {
-            let line = place.line;
-            let (text, function) = match pane {
-                Focus::Wat => {
-                    let function = self.wat_doc.function_at(line);
-                    let name = function.map(|f| format!("function {}", f.index));
-                    (self.wat_doc.lines[line].as_str(), name)
-                }
-                _ => {
-                    let function = self.rust_doc.function_at(line);
-                    (self.rust_doc.line(line), function.map(|f| f.name.clone()))
-                }
-            };
-            // Embedded data can be thousands of characters long.
-            let text: String = text.trim_start().chars().take(200).collect();
-            let function = function.unwrap_or_default();
-            format!("{:>6}  {function:<24}  {text}", line + 1)
+        let function = |place: &names::Place| match pane {
+            Focus::Wat => {
+                let function = self.wat_doc.function_at(place.line);
+                function.map(|f| format!("function {}", f.index))
+            }
+            _ => (self.rust_doc.function_at(place.line)).map(|f| f.name.clone()),
         };
-        let rows: Vec<String> = places.iter().map(row).collect();
+        let functions: Vec<String> = (places.iter())
+            .map(|place| function(place).unwrap_or_default())
+            .collect();
+        let longest = functions.iter().map(|name| name.chars().count()).max();
+        let width = longest.unwrap_or(0).min(40);
+        let row = |(i, place): (usize, &names::Place)| {
+            let line = place.line;
+            let (text, code) = match pane {
+                Focus::Wat => {
+                    let text = self.wat_doc.lines[line].as_str();
+                    (text, ui::wat_spans(text))
+                }
+                _ => (
+                    self.rust_doc.line(line),
+                    ui::rust_spans(&self.rust_doc, line),
+                ),
+            };
+            let name = Span::from(format!("{:<width$}  ", functions[i]));
+            // A function is named in color once, where its uses begin.
+            let repeated = i > 0 && functions[i] == functions[i - 1];
+            let mut spans = vec![
+                Span::from(format!("{:>5}  ", line + 1)).dim(),
+                if repeated {
+                    name.dim()
+                } else {
+                    name.fg(theme::CALL)
+                },
+            ];
+            let code = ui::restyle(code, place.columns.clone(), |s| s.underlined().bold());
+            // Embedded data can be thousands of characters long.
+            let from = text.len() - text.trim_start().len();
+            ui::slice(&code, from..from + 200, &mut spans);
+            Line::from(page::owned(spans))
+        };
+        let rows: Vec<Line> = places.iter().enumerate().map(row).collect();
         let here = self.code_pane(pane).cursor;
         let selected = places.iter().position(|p| p.line >= here).unwrap_or(0);
         self.findings = None;
-        self.show_popup(title, String::new());
+        self.show_popup(title, Page::default());
         if let Some(popup) = &mut self.popup {
             popup.places = places.into_iter().map(|place| (pane, place)).collect();
             popup.rows = rows;
@@ -1545,10 +1571,7 @@ impl App {
 
     fn show_overview(&mut self) {
         self.findings = None;
-        self.show_popup("About this contract", self.about());
-        if let Some(popup) = &mut self.popup {
-            popup.wide = true;
-        }
+        self.show_popup(ABOUT, overview::page(self));
     }
 
     /// Show the map of the contract's storage: each entry, with the places in
@@ -1597,18 +1620,23 @@ impl App {
             return;
         }
         self.findings = None;
-        self.show_popup(
-            "Open a contract (or :load and a file, an address or a link)",
-            String::new(),
-        );
+        self.show_popup("Open a contract", Page::default());
+        let titles = offered.iter().map(|(_, title, _)| title.chars().count());
+        let width = titles.max().unwrap_or(0).min(56);
         if let Some(popup) = &mut self.popup {
-            (popup.sources, popup.rows) = offered.into_iter().unzip();
+            for (source, title, subtitle) in offered {
+                popup.sources.push(source);
+                popup.rows.push(Line::from(vec![
+                    Span::from(format!("{title:<width$}  ")),
+                    Span::from(subtitle).cyan(),
+                ]));
+            }
         }
     }
 
     /// A function's name with its arguments and what it returns, as far as
     /// the Rust has it.
-    fn signature(&self, name: &str) -> String {
+    pub fn signature(&self, name: &str) -> String {
         let Some(lines) = self.rust_lines(name) else {
             return name.into();
         };
@@ -1632,7 +1660,7 @@ impl App {
     }
 
     /// What a function does, as far as its host calls show.
-    fn facts(&self, name: &str) -> Option<Facts> {
+    pub fn facts(&self, name: &str) -> Option<Facts> {
         let export = self.wat_doc.exports.iter().find(|e| e.name == name)?;
         let mut facts = Facts::of(export)?;
         // A helper that is given the kind hides it in the bytecode, where the
@@ -1656,177 +1684,15 @@ impl App {
         Some(facts)
     }
 
-    fn storage(&self) -> &[storage::Use] {
+    pub fn storage(&self) -> &[storage::Use] {
         self.storage.get_or_init(|| storage::uses(&self.rust_doc))
     }
 
     /// The kinds of storage that the Rust shows a function writing.
-    fn written<'a>(&'a self, function: &'a str) -> impl Iterator<Item = Durability> + 'a {
+    pub fn written<'a>(&'a self, function: &'a str) -> impl Iterator<Item = Durability> + 'a {
         (self.storage().iter())
             .filter(move |u| u.function == function && u.access != Access::Read)
             .map(|u| u.kind)
-    }
-
-    /// What the contract is, and what each of its functions does.
-    pub fn about(&self) -> String {
-        let mut out = String::new();
-        let mut fact = |name: &str, value: &str| {
-            let _ = writeln!(out, " {name:<12} {value}");
-        };
-        fact("Contract", &self.name);
-        fact("Code hash", &self.hash);
-        fact("Size", &format!("{} bytes", self.wat_doc.size));
-        if let Some(known) = &self.known {
-            let sdk = known.sdk_version.as_deref().unwrap_or("not recorded");
-            fact("soroban-sdk", sdk.split('#').next().unwrap_or(sdk));
-            if !known.interfaces.is_empty() {
-                fact("Implements", &known.interfaces.join(", "));
-            }
-        }
-        match (&self.state, &self.summary) {
-            (State::Loading { .. }, _) => fact("Recovered", "still decompiling"),
-            (State::Failed(error), _) => fact("Recovered", &format!("nothing: {error}")),
-            (State::Ready, Some(summary)) => fact("Recovered", summary),
-            (State::Ready, None) => {}
-        }
-
-        let facts: Vec<(&str, Option<Facts>)> = (self.items.iter())
-            .map(|item| (item.name.as_str(), self.facts(&item.name)))
-            .collect();
-        out += "\n WHAT EACH FUNCTION DOES\n";
-        for (name, facts) in &facts {
-            let phrases = match facts {
-                Some(facts) => facts.phrases().join(", "),
-                None => "too many host calls to tell".into(),
-            };
-            // A long one goes on under its first argument.
-            let signature = self.signature(name);
-            let mut rest = signature.as_str();
-            let under = rest.find('(').map_or(1, |at| at + 2);
-            let mut indent = 1;
-            while rest.chars().count() + indent > OVERVIEW_WIDTH
-                && let Some(at) = (rest.char_indices())
-                    .take(OVERVIEW_WIDTH - indent)
-                    .filter(|(at, _)| rest[*at..].starts_with(", "))
-                    .map(|(at, _)| at + 1)
-                    .last()
-            {
-                let _ = writeln!(out, "{:indent$}{}", "", &rest[..at]);
-                rest = rest[at..].trim_start();
-                indent = under;
-            }
-            let _ = writeln!(out, "{:indent$}{rest}", "");
-            for line in wrapped(&phrases, OVERVIEW_WIDTH - 6) {
-                let _ = writeln!(out, "     {line}");
-            }
-        }
-
-        let uses = self.storage();
-        if !uses.is_empty() {
-            out += "\n STORAGE (press s for the map)\n";
-        }
-        let mut entries: Vec<(&str, Durability)> = uses.iter().map(|u| (&*u.key, u.kind)).collect();
-        entries.dedup();
-        for (key, kind) in entries {
-            // The Rust may lack a use: its key or its function was not recovered.
-            let by = |act: &str, done: &str, wanted: &dyn Fn(Access) -> bool| {
-                let mut names: Vec<&str> = (uses.iter())
-                    .filter(|u| (&*u.key, u.kind) == (key, kind) && wanted(u.access))
-                    .map(|u| u.function.as_str())
-                    .collect();
-                names.sort();
-                names.dedup();
-                match names.len() {
-                    0 => format!("no {act} found in the Rust"),
-                    1..=4 => format!("{done} by {}", names.join(", ")),
-                    n => format!("{done} by {n} functions"),
-                }
-            };
-            let _ = writeln!(out, " {key}, {}", storage::kind_name(kind));
-            let users = format!(
-                "{}; {}",
-                by("write", "written", &|access| access != Access::Read),
-                by("read", "read", &|access| access == Access::Read),
-            );
-            for line in wrapped(&users, OVERVIEW_WIDTH - 6) {
-                let _ = writeln!(out, "     {line}");
-            }
-        }
-        // The bytecode shows every write, so it tells where the list is short.
-        let mut missing = Vec::new();
-        for (name, facts) in &facts {
-            let written: Vec<Durability> = self.written(name).collect();
-            let kinds = facts.iter().flat_map(|f| f.writes.iter().flatten());
-            for kind in kinds.filter(|kind| !written.contains(kind)) {
-                missing.push(format!("{name} ({})", storage::kind_name(*kind)));
-            }
-            if facts.as_ref().is_some_and(|f| f.writes.contains(&None)) {
-                missing.push(format!("{name} (kind not shown)"));
-            }
-        }
-        if !missing.is_empty() && matches!(self.state, State::Ready) {
-            out += "\n Writes that are in the bytecode but not in the list above, because the Rust lacks them:\n";
-            for line in wrapped(&missing.join(", "), OVERVIEW_WIDTH - 4) {
-                let _ = writeln!(out, "   {line}");
-            }
-        }
-
-        let names = |wanted: &dyn Fn(&Facts) -> bool| -> String {
-            let mut names = Vec::new();
-            for (name, facts) in &facts {
-                // Only deploying the contract runs its constructor.
-                if *name != "__constructor" && facts.as_ref().is_some_and(wanted) {
-                    names.push(*name);
-                }
-            }
-            names.join(", ")
-        };
-        let mut worth = |title: &str, names: String, note: &str| {
-            if !names.is_empty() {
-                let _ = writeln!(out, "\n {title}");
-                for line in wrapped(&names, OVERVIEW_WIDTH - 4) {
-                    let _ = writeln!(out, "   {line}");
-                }
-                if !note.is_empty() {
-                    let _ = writeln!(out, "   {note}");
-                }
-            }
-        };
-        worth(
-            "CAN REPLACE THE CONTRACT'S CODE",
-            names(&|f| f.upgrades),
-            "",
-        );
-        worth(
-            "CHANGE THIS CONTRACT'S DATA OR CODE WITHOUT REQUIRING AUTHORIZATION",
-            names(&|f| f.changes_itself() && !f.authorizes),
-            "Often meant, as for a one-time setup or a step anyone may take. Worth reading first.",
-        );
-        worth(
-            "MAY DO MORE THAN IS SEEN HERE, WITHOUT REQUIRING AUTHORIZATION",
-            names(&|f| f.may_do_more() && !f.changes_itself() && !f.authorizes),
-            "They make a call that could not be followed. Nothing shows that they change anything.",
-        );
-        worth(
-            "ONLY CALL OTHER CONTRACTS, WITHOUT REQUIRING AUTHORIZATION THEMSELVES",
-            names(&|f| f.calls_out && !f.changes_itself() && !f.may_do_more() && !f.authorizes),
-            "The contract that is called may require it.",
-        );
-        out += "\n HOW FAR TO TRUST THIS\n \
-                What each function does is read from the bytecode, not from the recovered Rust. So\n \
-                what is named here is in the code that the function can run, though it may sit\n \
-                behind a condition. And a write, a call to another contract, a deployment or a\n \
-                change of code that is not named is not there, with two exceptions: what another\n \
-                contract does or requires when it is called, and a call that could not be followed,\n \
-                which is said where it happens.\n \
-                The storage list is read from the recovered Rust, so it is as complete as the Rust\n \
-                is: an entry can be missing or without a name where the Rust has gaps.\n\n \
-                WORDS\n \
-                requires authorization  the call fails unless an address signs it; the Rust shows which\n \
-                instance storage        kept with the contract itself: settings, such as the admin\n \
-                persistent storage      kept until it is removed: balances, positions\n \
-                temporary storage       gone after a while by itself: allowances, price quotes\n";
-        out
     }
 
     /// Ask for the Security Portal's API key on the status line.
@@ -1891,10 +1757,10 @@ impl App {
         });
     }
 
-    fn show_popup(&mut self, title: &str, text: String) {
+    fn show_popup(&mut self, title: &str, page: Page) {
         self.popup = Some(Popup {
             title: title.into(),
-            text,
+            page,
             scroll: 0,
             findings: Vec::new(),
             finding: None,
@@ -1902,7 +1768,6 @@ impl App {
             rows: Vec::new(),
             sources: Vec::new(),
             selected: 0,
-            wide: false,
             help: false,
             area: Rect::default(),
             top: 0,
@@ -1941,6 +1806,11 @@ impl App {
             KeyCode::Enter if !popup.findings.is_empty() => {
                 let id = popup.findings[popup.selected].id;
                 self.look_up(PortalQuestion::Finding(id));
+            }
+            // The box offers the map, which takes its place.
+            KeyCode::Char('s') if popup.title == ABOUT => {
+                self.show_storage();
+                return;
             }
             _ => {
                 // From a finding, back to the list it was opened from.
@@ -2006,16 +1876,16 @@ impl App {
                 };
                 let title = format!("{title}: {} of {}", findings.len(), page.total);
                 self.findings = None;
-                self.show_popup(&title, String::new());
+                self.show_popup(&title, Page::default());
                 if let Some(popup) = &mut self.popup {
-                    popup.rows = findings.iter().map(|f| f.summary()).collect();
+                    popup.rows = vec![Line::default(); findings.len()];
                     popup.findings = findings;
                 }
             }
             Ok(PortalAnswer::Finding(finding)) => {
                 self.findings = self.popup.take();
                 // It is drawn from the finding itself, not from a text.
-                self.show_popup("Finding, from the Stellar Security Portal", String::new());
+                self.show_popup("Finding, from the Stellar Security Portal", Page::default());
                 if let Some(popup) = &mut self.popup {
                     popup.finding = Some(*finding);
                 }
@@ -2025,7 +1895,7 @@ impl App {
     }
 
     fn show_help(&mut self) {
-        self.show_popup("Help", super::ui::HELP.into());
+        self.show_popup("Help", Page::default());
         if let Some(popup) = &mut self.popup {
             popup.help = true;
         }
@@ -2053,7 +1923,7 @@ impl App {
     }
 
     /// What the current name is, with the code that defines it.
-    fn explain_symbol(&self) -> Option<String> {
+    fn explain_symbol(&self) -> Option<Page> {
         const MAX_LINES: usize = 20;
         let symbol = self.current_symbol()?;
         let line = |n: usize| match self.focus {
@@ -2064,15 +1934,32 @@ impl App {
         let indent = |n: usize| line(n).len() - line(n).trim_start().len();
         let least = shown.clone().filter(|n| !line(*n).trim().is_empty());
         let least = least.map(indent).min().unwrap_or(0);
-        let mut text = symbol.describe() + "\n";
+        let mut page = Page::default();
+        let described = symbol.describe();
+        let rest = described.strip_prefix(&symbol.name).unwrap_or_default();
+        page.row(
+            0,
+            vec![
+                Span::from(symbol.name.clone()).fg(theme::CALL).bold(),
+                Span::from(rest.to_string()).dim(),
+            ],
+        );
+        page.blank();
         for n in shown {
-            let code: String = line(n).chars().skip(least).take(200).collect();
-            text += &format!("\n{:>6} {code}", n + 1);
+            let code = match self.focus {
+                Focus::Wat => ui::wat_spans(line(n)),
+                _ => ui::rust_spans(&self.rust_doc, n),
+            };
+            let mut row = vec![Span::from(format!("{:>5}  ", n + 1)).dim()];
+            ui::slice(&code, least..least + 200, &mut row);
+            let deeper = indent(n).saturating_sub(least);
+            page.row(7 + deeper + 2, page::owned(row));
         }
         if symbol.lines.len() > MAX_LINES {
-            text += &format!("\n       ... {} more lines", symbol.lines.len() - MAX_LINES);
+            let more = format!("       ... {} more lines", symbol.lines.len() - MAX_LINES);
+            page.row(0, vec![Span::from(more).dim()]);
         }
-        Some(text)
+        Some(page)
     }
 
     fn explain(&mut self, name: Option<&str>) {
@@ -2090,11 +1977,31 @@ impl App {
         let line = (name.is_none() && self.focus == Focus::Wat)
             .then(|| wat_words::explain(&self.wat_doc, self.wat.cursor))
             .flatten();
-        let found: Vec<String> = (line.clone().into_iter())
+        let explained = line.as_ref().map(|line| {
+            let mut page = Page::default();
+            page.prose(line);
+            page
+        });
+        let documented = |doc: &docs::HostFunctionDoc| {
+            let mut page = Page::default();
+            page.row(
+                doc.name.chars().count() + 1,
+                page::signature(&doc.signature()),
+            );
+            page.row(
+                0,
+                vec![Span::from(format!("Host module: {}", doc.module)).dim()],
+            );
+            page.blank();
+            page.prose(&doc.docs);
+            page
+        };
+        let found: Vec<Page> = (explained.into_iter())
             .chain(
-                (names.iter())
+                names
+                    .iter()
                     .filter_map(|name| docs::find(name))
-                    .map(|doc| doc.render()),
+                    .map(documented),
             )
             .chain(symbol)
             .collect();
@@ -2111,7 +2018,14 @@ impl App {
             (false, None) if found.len() > names.len() => "This line",
             (false, _) => "Host function",
         };
-        self.show_popup(title, found.join("\n\n"));
+        let mut page = Page::default();
+        for part in found {
+            if !page.is_empty() {
+                page.rule();
+            }
+            page.extend(part);
+        }
+        self.show_popup(title, page);
     }
 
     /// The function being read, by name, or by index in the bytecode.
@@ -2527,73 +2441,66 @@ fn source(named: &str) -> Source {
     }
 }
 
-/// A list in lines of at most `width`, broken after its commas.
-fn wrapped(list: &str, width: usize) -> Vec<String> {
-    let mut lines = vec![String::new()];
-    for item in list.split_inclusive(", ") {
-        let line = lines.last_mut().expect("there is a first line");
-        if !line.is_empty() && line.chars().count() + item.trim_end().chars().count() > width {
-            *line = line.trim_end().to_string();
-            lines.push(String::new());
-        }
-        *lines.last_mut().expect("there is a first line") += item;
-    }
-    lines
-}
-
 /// The tool servers of the chat, whether each is on, and how to turn it on.
 /// `servers` are those that the agent reported with its last answer.
-fn tools(portal: bool, raven: bool, servers: &[(String, String)]) -> String {
-    // Lines are broken here, since wrapping would lose their indent.
-    let state = |name: &str, on: bool, turn_on: &str| {
+fn tools(portal: bool, raven: bool, servers: &[(String, String)]) -> Page {
+    let mut page = Page::default();
+    page.prose("The agent in the chat looks things up with these tools.");
+    let on = || Span::from("● on").green();
+    page.heading("THIS CONTRACT", vec![on()]);
+    page.prose(
+        "Its Rust and bytecode, what was not recovered, and the documentation of host \
+         functions. It is always on.",
+    );
+    let mut tool = |title: &str, about: &str, name: &str, set: bool, turn_on: &str, off: &str| {
         let found = servers.iter().find(|(n, _)| n == name);
-        match found.map(|(_, state)| state.as_str()) {
+        let (state, says) = match found.map(|(_, state)| state.as_str()) {
             // Also when the user added it to the agent themselves.
-            Some("connected") => "It is on, and was connected for the last answer.".into(),
-            _ if !on => format!("It is off.\n {turn_on}"),
-            Some("needs-auth") => format!("It is on, but not signed in.\n {turn_on}"),
-            Some(_) => {
-                format!("It is on, but could not be reached for the last answer.\n {turn_on}")
-            }
-            None => "It is on.".into(),
-        }
+            Some("connected") => (on(), "It was connected for the last answer."),
+            _ if !set => (Span::from("○ off").dim(), ""),
+            Some("needs-auth") => (Span::from("○ on, but not signed in").yellow(), ""),
+            Some(_) => (
+                Span::from("○ on, but could not be reached").yellow(),
+                "The last answer had to do without it.",
+            ),
+            None => (on(), ""),
+        };
+        let works = state.content == on().content;
+        page.heading(title, vec![state]);
+        page.prose(about);
+        page.prose(says);
+        page.prose(if works { off } else { turn_on });
     };
-    let portal = state(
+    tool(
+        "STELLAR SECURITY PORTAL",
+        "Audit findings and known vulnerabilities in Stellar contracts.",
         agent::PORTAL_NAME,
         portal,
-        "To turn it on, type :portal key. It asks for an API key, which you\n \
-         create on your profile at stellarsecurityportal.com.",
+        "Type `:portal key` to turn it on. It asks for an API key, which you create on your \
+         profile at stellarsecurityportal.com.",
+        "Type `:portal off` to turn it off.",
     );
-    let raven_how = if raven {
-        "Type :raven to sign in through the browser."
-    } else {
-        "To turn it on, type :raven and sign in through the browser."
-    };
-    let raven = state(agent::RAVEN_NAME, raven, raven_how);
-    format!(
-        " The agent in the chat (press a) looks things up with these tools.\n\n \
-         THIS CONTRACT\n \
-         Its Rust and bytecode, what was not recovered, and the documentation\n \
-         of host functions. It is always on.\n\n \
-         STELLAR SECURITY PORTAL\n \
-         Audit findings and known vulnerabilities in Stellar contracts.\n \
-         {portal}\n \
-         :portal off turns it off.\n\n \
-         STELLAR RAVEN\n \
-         Stellar's own assistant: the documentation, and live data from the network.\n \
-         {raven}\n \
-         :raven off turns it off.\n\n \
-         What you have added to Claude Code for all your projects, or to Codex,\n \
-         is there too.\n"
-    )
+    tool(
+        "STELLAR RAVEN",
+        "Stellar's own assistant: the documentation, and live data from the network.",
+        agent::RAVEN_NAME,
+        raven,
+        "Type `:raven` to turn it on and sign in through the browser.",
+        "Type `:raven off` to turn it off.",
+    );
+    page.blank();
+    page.prose(
+        "What you have added to Claude Code for all your projects, or to Codex, is there too.",
+    );
+    page
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::explore::ui;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::style::Modifier;
 
     /// An app showing a fixture, already decompiled.
     fn explore(fixture: &str) -> (App, Terminal<TestBackend>) {
@@ -2800,7 +2707,10 @@ mod tests {
         press(&mut app, &mut terminal, "q");
         app.choose_name(app.wat.cursor, 0);
         let screen = press(&mut app, &mut terminal, "K");
-        assert!(screen.contains("explained below."), "{screen}");
+        assert!(
+            screen.contains("which is explained") && screen.contains(" below. Its arguments"),
+            "{screen}"
+        );
         assert!(screen.contains("require_auth_for_args(address"), "{screen}");
         // The Rust is words already.
         app.focus = Focus::Rust;
@@ -3112,6 +3022,32 @@ mod tests {
     }
 
     #[test]
+    fn a_box_stands_out_from_the_code_around_it() {
+        let (mut app, mut terminal) = explore("test_udt");
+        press(&mut app, &mut terminal, ":colors dark\n");
+        let colors = |terminal: &Terminal<TestBackend>, inside: Rect| {
+            let buffer = terminal.backend().buffer();
+            let outside = buffer.area.rows().filter(|r| r.y < inside.y).skip(1);
+            let cells = outside.flat_map(Rect::columns).map(|c| &buffer[(c.x, c.y)]);
+            cells
+                .map(|c| c.fg)
+                .collect::<std::collections::HashSet<_>>()
+        };
+        let top = Rect::new(0, 8, 1, 1);
+        assert!(colors(&terminal, top).len() > 3);
+        press(&mut app, &mut terminal, ":refs UdtEnum\n");
+        let popup = app.popup.as_ref().unwrap();
+        assert!(popup.area.y > 2);
+        assert_eq!(colors(&terminal, popup.area).len(), 1);
+        // The code of each use is in color, with the name underlined.
+        for row in &popup.rows {
+            let marked = |s: &&Span| s.style.add_modifier.contains(Modifier::UNDERLINED);
+            let marked: Vec<&str> = (row.iter().filter(marked)).map(|s| &*s.content).collect();
+            assert_eq!(marked, ["UdtEnum"], "{row}");
+        }
+    }
+
+    #[test]
     fn the_mouse_stays_in_an_open_popup() {
         let (mut app, mut terminal) = explore("test_udt");
         press(&mut app, &mut terminal, "\n:refs UdtEnum\n");
@@ -3368,25 +3304,34 @@ mod tests {
             assert!(screen.contains("About this contract"), "{screen}");
             assert!(screen.contains("Code hash"), "{screen}");
             assert!(
-                screen.contains(" fn2(a: Address, sub: Address) -> u64 "),
+                screen.contains("   fn2(a: Address, sub: Address) -> u64 "),
                 "{screen}"
             );
             assert!(
-                screen.contains("     requires authorization, calls other"),
+                screen.contains("       requires authorization · calls other contracts"),
                 "{screen}"
             );
         }
         // What stands out is listed by itself, and the words are explained.
-        let (app, _) = explore("test_contract_data");
-        let about = app.about();
-        let after = about.split("WITHOUT REQUIRING AUTHORIZATION\n").nth(1);
-        assert!(after.unwrap().starts_with("   del, put\n"), "{about}");
-        assert!(about.contains(" the argument `key`, persistent"), "{about}");
-        assert!(about.contains(" HOW FAR TO TRUST THIS"), "{about}");
+        let (mut app, mut terminal) = explore("test_contract_data");
+        let about = overview::page(&app).words();
+        let after = about.split("code without requiring authorization ").nth(1);
+        assert!(after.unwrap().starts_with("del, put Often"), "{about}");
         assert!(
-            about.contains(" persistent storage      kept until"),
+            about.contains("writes persistent storage · requires no authorization"),
             "{about}"
         );
+        assert!(
+            about.contains("FUNCTIONS THAT CHANGE NOTHING 1 "),
+            "{about}"
+        );
+        assert!(about.contains("the argument `key` persistent"), "{about}");
+        assert!(about.contains("HOW FAR TO TRUST THIS"), "{about}");
+        assert!(about.contains("persistent storage kept until"), "{about}");
+        // The storage map takes its place, as the box says.
+        let screen = press(&mut app, &mut terminal, "os");
+        assert!(app.popup.is_none(), "{screen}");
+        assert!(screen.contains("Storage map"), "{screen}");
     }
 
     /// A contract from the mainnet set that the benchmark uses.
@@ -3402,15 +3347,16 @@ mod tests {
     #[test]
     fn the_overview_says_where_it_falls_short() {
         // The Rust lacks the write that records a deployed pool.
-        let about = explore_mainnet("blend-pool-factory-CDSYOAVX").about();
-        let missing = about.split("because the Rust lacks them:\n").nth(1);
+        let about = overview::page(&explore_mainnet("blend-pool-factory-CDSYOAVX")).words();
+        let missing = about.split("because the Rust lacks them: ").nth(1);
         assert!(
-            missing.unwrap().starts_with("   deploy (persistent)\n"),
+            missing.unwrap().starts_with("deploy (persistent) "),
             "{about}"
         );
         // Only deploying runs the constructor, so it does not stand out.
         assert!(
-            !about.contains("WITHOUT REQUIRING AUTHORIZATION"),
+            !about.contains("without requiring authorization")
+                && !about.contains("requires no authorization"),
             "{about}"
         );
 
@@ -3419,8 +3365,8 @@ mod tests {
         let app = explore_mainnet("phoenix-amm-CCLZRD4E");
         let simulate = app.facts("simulate_swap").unwrap();
         assert_eq!(simulate.phrases(), ["calls other contracts"]);
-        let about = app.about();
-        let only_call = about.split("ONLY CALL OTHER CONTRACTS").nth(1);
+        let about = overview::page(&app).words();
+        let only_call = about.split("Only call other contracts").nth(1);
         assert!(only_call.unwrap().contains("simulate_swap"), "{about}");
 
         // Where the Rust lacks writes, one of a hidden kind stays said.
@@ -3430,10 +3376,11 @@ mod tests {
             phrases.iter().any(|p| p.ends_with("of a kind not shown")),
             "{phrases:?}"
         );
-        assert!(app.about().contains("get_unused_reward (kind not shown)"));
+        let short = overview::page(&app).words();
+        assert!(short.contains("get_unused_reward (kind not shown)"));
 
         // The admin's key is text, and is listed as that.
-        assert!(about.contains(" \"p_admin\", instance\n"), "{about}");
+        assert!(about.contains("▌ \"p_admin\" instance written"), "{about}");
 
         // Where a helper hides the kind of storage, the Rust has it.
         let (app, _) = explore("test_liquidity_pool");
@@ -3467,7 +3414,7 @@ mod tests {
             input: "a.wasm".into(),
             network: None,
         };
-        app.show_popup("Open a contract", String::new());
+        app.show_popup("Open a contract", Page::default());
         let popup = app.popup.as_mut().unwrap();
         (popup.sources, popup.rows) = (vec![listed.clone()], vec!["a.wasm".into()]);
         press(&mut app, &mut terminal, "\n");
@@ -3477,21 +3424,34 @@ mod tests {
 
     #[test]
     fn the_chats_tools_say_how_to_turn_each_on() {
+        let tools = |portal, raven, servers: &[(String, String)]| {
+            super::tools(portal, raven, servers).words()
+        };
         let off = tools(false, false, &[]);
-        assert!(off.contains("type :portal key") && off.contains("type :raven and sign in"));
+        assert!(off.contains("STELLAR RAVEN ○ off"), "{off}");
+        assert!(
+            off.contains("Type :portal key to turn it on")
+                && off.contains("Type :raven to turn it on and sign in"),
+            "{off}"
+        );
         let state = |state: &str| vec![(agent::RAVEN_NAME.to_string(), state.to_string())];
         let on = tools(true, true, &state("connected"));
         assert!(
-            on.contains("It is on, and was connected for the last answer"),
+            on.contains("STELLAR RAVEN ● on")
+                && on.contains("It was connected for the last answer"),
             "{on}"
         );
         assert!(!on.contains(":portal key"), "{on}");
         // One that the user added to the agent is on without `:raven`.
         let own = tools(false, false, &state("connected"));
-        assert!(own.contains("STELLAR RAVEN\n Stellar's own assistant: the documentation, and live data from the network.\n It is on, and was connected"), "{own}");
+        assert!(
+            own.contains("STELLAR RAVEN ● on") && own.contains("PORTAL ○ off"),
+            "{own}"
+        );
         let unsigned = tools(true, true, &state("needs-auth"));
         assert!(
-            unsigned.contains("not signed in.\n Type :raven to sign in"),
+            unsigned.contains("RAVEN ○ on, but not signed in")
+                && unsigned.contains("Type :raven to"),
             "{unsigned}"
         );
 
@@ -3564,8 +3524,8 @@ mod tests {
     #[test]
     fn storage_is_listed_and_leads_to_the_code() {
         let (mut app, mut terminal) = explore("test_liquidity_pool");
-        let about = app.about();
-        assert!(about.contains("STORAGE (press s"), "{about}");
+        let about = overview::page(&app).words();
+        assert!(about.contains("STORAGE press s for the map"), "{about}");
         let screen = press(&mut app, &mut terminal, "s");
         assert!(screen.contains("Storage map"), "{screen}");
         assert!(

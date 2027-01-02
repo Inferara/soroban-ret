@@ -25,6 +25,21 @@ pub struct Facts {
     pub indirect: bool,
 }
 
+/// What kind of thing a phrase about a function says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effect {
+    Authorizes,
+    Upgrades,
+    Writes,
+    CallsOut,
+    Deploys,
+    Uploads,
+    Events,
+    /// It may do what is not seen here.
+    Unseen,
+    Nothing,
+}
+
 impl Facts {
     /// `None` when the function reaches too many host calls to list.
     pub fn of(export: &WatExport) -> Option<Self> {
@@ -88,12 +103,20 @@ impl Facts {
 
     /// The facts as phrases, the most telling first.
     pub fn phrases(&self) -> Vec<String> {
+        self.effects()
+            .into_iter()
+            .map(|(_, phrase)| phrase)
+            .collect()
+    }
+
+    /// Each fact with its phrase.
+    pub fn effects(&self) -> Vec<(Effect, String)> {
         let mut phrases = Vec::new();
         if self.authorizes {
-            phrases.push("requires authorization".to_string());
+            phrases.push((Effect::Authorizes, "requires authorization".to_string()));
         }
         if self.upgrades {
-            phrases.push("can replace the contract's code".into());
+            phrases.push((Effect::Upgrades, "can replace the contract's code".into()));
         }
         if !self.writes.is_empty() {
             let kinds: Vec<&str> = (self.writes.iter().flatten())
@@ -101,38 +124,43 @@ impl Facts {
                 .collect();
             // A helper that is given the kind does not show which it writes.
             let hidden = self.writes.contains(&None);
-            phrases.push(match (kinds.is_empty(), hidden) {
+            let phrase = match (kinds.is_empty(), hidden) {
                 (true, _) => "writes storage".into(),
                 (false, false) => format!("writes {} storage", kinds.join(" and ")),
                 (false, true) => format!(
                     "writes {} storage and storage of a kind not shown",
                     kinds.join(" and ")
                 ),
-            });
+            };
+            phrases.push((Effect::Writes, phrase));
         }
         if self.calls_out {
-            phrases.push("calls other contracts".into());
+            phrases.push((Effect::CallsOut, "calls other contracts".into()));
         }
         if self.deploys {
-            phrases.push("deploys contracts".into());
+            phrases.push((Effect::Deploys, "deploys contracts".into()));
         }
         if self.uploads {
-            phrases.push("uploads code".into());
+            phrases.push((Effect::Uploads, "uploads code".into()));
         }
         if self.events {
-            phrases.push("publishes events".into());
+            phrases.push((Effect::Events, "publishes events".into()));
         }
         if self.unknown {
-            phrases.push("calls a host function that is not known here".into());
+            phrases.push((
+                Effect::Unseen,
+                "calls a host function that is not known here".into(),
+            ));
         }
         if self.indirect {
-            phrases.push(
+            phrases.push((
+                Effect::Unseen,
                 "may do more through a function chosen while running, which could not be followed"
                     .into(),
-            );
+            ));
         }
         if !self.changes() {
-            phrases.push("changes nothing".into());
+            phrases.push((Effect::Nothing, "changes nothing".into()));
         }
         phrases
     }
