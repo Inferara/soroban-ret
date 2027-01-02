@@ -461,4 +461,86 @@ impl Skipped {
         }
         env.storage().persistent().set(&Z, &(t));
     }
+
+    pub fn changed_in_a_loop(env: Env, n: u32, m: u32) {
+        let mut t = 2u32;
+        if n > 5 {
+            env.storage().persistent().set(&X, &(n));
+            t = 7;
+        }
+        let mut i = 0u32;
+        while i < m % 4 {
+            env.storage().persistent().set(&Z, &(t));
+            t += 1;
+            i += 1;
+        }
+    }
+
+    pub fn sum_of_i128s(env: Env, n: u32, m: i128) {
+        let mut t = 2i128;
+        if n > 5 {
+            env.storage().persistent().set(&X, &(n));
+            t = 7;
+        }
+        env.storage().persistent().set(&Z, &(m + t));
+    }
+
+    pub fn shifted_after(env: Env, n: u32, m: u32) {
+        let mut t = 2u32;
+        if n > 5 {
+            env.storage().persistent().set(&X, &(n));
+            t = 7;
+        }
+        env.storage().persistent().set(&Z, &(t));
+        env.storage().persistent().set(&Y, &(t << 2));
+        env.storage().persistent().set(&X, &(m & t));
+    }
+
+    pub fn nested_two(env: Env, n: u32, m: u32) {
+        let mut u = 1u32;
+        let mut t = 2u32;
+        if n > 5 {
+            env.storage().persistent().set(&Y, &(n));
+            t = 3;
+            u = 9;
+            if m > 8 {
+                env.storage().persistent().set(&X, &(n));
+                u = 11;
+            }
+        }
+        env.storage().persistent().set(&Z, &(t));
+        env.storage().persistent().set(&X, &(u));
+    }
+
+    pub fn two_in_a_row(env: Env, n: u32, m: u32) {
+        let mut u = 1u32;
+        let mut t = 2u32;
+        if m > 3 {
+            env.storage().persistent().set(&X, &(m));
+            u = 5;
+        }
+        if n > 5 {
+            env.storage().persistent().set(&Y, &(n));
+            t = u;
+            u = 9;
+            if m > 8 {
+                env.storage().persistent().set(&X, &(n));
+                u = 11;
+            }
+        }
+        env.storage().persistent().set(&Z, &(t));
+        env.storage().persistent().set(&X, &(u));
+    }
+
+    pub fn tested_inside(env: Env, n: u32, m: u32) {
+        let mut t = 2u32;
+        if n > 5 {
+            if m > 8 {
+                env.storage().persistent().set(&Y, &(m));
+                t = 11u32;
+            }
+            env.storage().persistent().set(&X, &(n));
+        }
+        env.storage().persistent().set(&Z, &(t));
+    }
 }

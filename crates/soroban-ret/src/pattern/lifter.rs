@@ -891,6 +891,8 @@ struct LiftContext<'a> {
     /// Number of WASM-level parameters (env + contract params). Used to distinguish
     /// body-local slots (idx >= num_wasm_params) from parameter slots.
     num_wasm_params: u32,
+    /// The instructions of the function this context lifts, all of them.
+    function_body: &'a [crate::wasm::ir::WasmInstr],
     /// Recursion depth for function inlining. Zero at the top-level call site;
     /// incremented each time we inline into a callee. Capped at 2 to avoid
     /// unbounded expansion.
@@ -1179,6 +1181,7 @@ impl<'a> LiftContext<'a> {
             guard_holed_locals: Rc::new(RefCell::new(HashSet::new())),
             reads_guard_holed: false,
             num_wasm_params,
+            function_body: &[],
             inline_depth: 0,
             frame_slots: Rc::new(RefCell::new(HashMap::new())),
             next_frame_id: Rc::new(RefCell::new(0)),
@@ -1254,6 +1257,7 @@ impl<'a> LiftContext<'a> {
             guard_holed_locals: Rc::clone(&self.guard_holed_locals),
             reads_guard_holed: false,
             num_wasm_params: self.num_wasm_params,
+            function_body: self.function_body,
             inline_depth: self.inline_depth,
             frame_slots: Rc::clone(&self.frame_slots),
             next_frame_id: Rc::clone(&self.next_frame_id),
@@ -9656,10 +9660,13 @@ impl<'a> LiftContext<'a> {
                                     // constant only the low half adds (it
                                     // dropped `swap`'s `+ 1`): that sum is
                                     // not known instead.
+                                    // So is one with a hole in it.
                                     if matches!(
                                         lo,
-                                        StackVal::BinOp(_, BinOper::Add | BinOper::Sub, k)
+                                        StackVal::BinOp(a, BinOper::Add | BinOper::Sub, k)
                                             if matches!(**k, StackVal::I64(c) if c != 0)
+                                                || **a == a_hole()
+                                                || **k == a_hole()
                                     ) {
                                         cov_mark::hit!(i128_pieces_limb_arith_unknown);
                                         self.stack.push(StackVal::Unknown);
@@ -16591,7 +16598,8 @@ impl<'a> LiftContext<'a> {
                                 (then_body, &mut then_ctx.locals, &mut then_stmts),
                                 (else_body, &mut else_ctx.locals, &mut else_stmts),
                             ],
-                            blocks.get(i + 1),
+                            &blocks[..i],
+                            &blocks[i + 1..],
                         );
                     }
                     if !(then_terminates && else_terminates) {
@@ -18654,7 +18662,9 @@ impl<'a> LiftContext<'a> {
         let bits = computes_with_bits(body);
         for l in 0..pre.len().min(after.len()).min(self.locals.len()) {
             let (was, now) = (&pre[l], &after[l]);
-            if was == now || !is_a_constant_or_joined(was) {
+            // What was not known before the block is not where it is skipped.
+            let lost = stack_val_contains_unknown(was) && is_a_constant_or_joined(now);
+            if was == now || !(lost || is_a_constant_or_joined(was)) {
                 continue;
             }
             if !is_read_before_set(rest, l as u32) {
@@ -18662,9 +18672,13 @@ impl<'a> LiftContext<'a> {
             }
             // Computed in the block, or read there: one that can be written
             // again at its end, or not known.
-            if leaves || !is_a_constant_or_joined(now) && (bits || !can_be_written_again(now)) {
+            if leaves
+                || lost
+                || !can_be_joined(self.function_body, l as u32)
+                || !is_a_constant_or_joined(now) && (bits || !can_be_written_again(now))
+            {
                 cov_mark::hit!(value_of_a_skipped_block_is_a_hole);
-                self.locals[l] = StackVal::Unknown;
+                self.locals[l] = a_hole();
                 continue;
             }
             cov_mark::hit!(constant_set_in_a_skipped_block_joined);
@@ -18702,16 +18716,27 @@ impl<'a> LiftContext<'a> {
             &mut Vec<StackVal>,
             &mut Vec<SorobanStmt>,
         ); 2],
-        next: Option<&super::structurize::StructuredBlock>,
+        before: &[super::structurize::StructuredBlock],
+        rest: &[super::structurize::StructuredBlock],
     ) {
         use super::structurize::StructuredBlock as SB;
         use crate::wasm::ir::WasmInstr as W;
         if self.loop_depth != 0 {
             return;
         }
+        // A branch ahead of the `if` that skips it and the code after this
+        // block: the walk loses its test, and what the arms set would read as
+        // set on that path too.
+        if before.iter().any(|b| {
+            matches!(b, SB::Instruction(W::BrIf(1..)))
+                && branch_escapes_but_to_a_trap(std::slice::from_ref(b), 1)
+        }) {
+            cov_mark::hit!(arms_behind_a_lost_test_not_joined);
+            return;
+        }
         let [(a_body, a_locals, a_stmts), (b_body, b_locals, b_stmts)] = arms;
         let goes_on = |arm: &[SB]| {
-            let arm = match (arm, next) {
+            let arm = match (arm, rest.first()) {
                 ([rest @ .., SB::Instruction(W::Br(l))], Some(SB::Instruction(W::Br(k))))
                     if *l == k + 1 =>
                 {
@@ -18731,7 +18756,11 @@ impl<'a> LiftContext<'a> {
         let n = pre.len().min(a_locals.len()).min(b_locals.len());
         for l in 0..n {
             let (a, b) = (&a_locals[l], &b_locals[l]);
-            if a == b || !is_a_constant_or_joined(a) || !is_a_constant_or_joined(b) {
+            if a == b
+                || !is_a_constant_or_joined(a)
+                || !is_a_constant_or_joined(b)
+                || !can_be_joined(self.function_body, l as u32)
+            {
                 continue;
             }
             cov_mark::hit!(constants_of_arms_joined);
@@ -22887,7 +22916,36 @@ fn unsigned_compared_constant(e: SorobanExpr) -> SorobanExpr {
             *b = E::U64Literal(*k as u64);
         }
     };
+    // `w >= 9 << 32` of a whole `U32Val` `w`, whose tag is under the bits
+    // compared (PR #313 review: written so it is no `u32`).
+    let whole_word = |a: &E, b: &mut E, low: u64| {
+        if let E::I64Literal(k) = b
+            && *k as u64 > u64::from(u32::MAX)
+            && *k as u64 & 0xFFFF_FFFF == low
+            && matches!(a, E::Param(_))
+            && plain_int_type(a) == Some("u32")
+        {
+            cov_mark::hit!(whole_u32_val_compared_with_a_constant);
+            *b = E::I64Literal((*k as u64 >> 32) as i64);
+        }
+    };
     match e {
+        E::Ge(a, mut b) => {
+            whole_word(&a, &mut b, 0);
+            E::Ge(a, b)
+        }
+        E::Lt(a, mut b) => {
+            whole_word(&a, &mut b, 0);
+            E::Lt(a, b)
+        }
+        E::Gt(a, mut b) => {
+            whole_word(&a, &mut b, 0xFFFF_FFFF);
+            E::Gt(a, b)
+        }
+        E::Le(a, mut b) => {
+            whole_word(&a, &mut b, 0xFFFF_FFFF);
+            E::Le(a, b)
+        }
         E::Eq(a, mut b) => {
             constant(&a, &mut b);
             E::Eq(a, b)
@@ -24926,6 +24984,7 @@ fn lift_function_body_once(
         locals,
         num_wasm_params,
     );
+    ctx.function_body = &func.body;
     ctx.func_index = Some(func_index);
 
     let raw_u32_param_locals = Rc::new(unwritten_u32_param_locals(func, params, num_wasm_params));
@@ -25024,7 +25083,7 @@ fn lift_function_body_once(
                     i128s: &i128_locals,
                     u32s: U32_REGIONS.with(|c| c.get()).then_some(u32_tests),
                     acting_arms: Some(&|a, b| {
-                        are_acting_arms(wasm_module, a, b)
+                        are_acting_arms(wasm_module, &func.body, a, b)
                             || (matches!(return_type, Some(ScSpecTypeDef::Result(_)))
                                 && ((acts_beyond_reads(wasm_module, a) && only_sets_a_local(b))
                                     || (acts_beyond_reads(wasm_module, b)
@@ -25248,6 +25307,7 @@ fn lift_function_body_once(
             fresh_locals,
             num_wasm_params,
         );
+        plain.function_body = &func.body;
         plain.raw_u32_param_locals = Rc::clone(&compared_raw);
         plain.bool_param_locals = Rc::clone(&bool_param_locals);
         plain.func_index = Some(func_index);
@@ -26004,6 +26064,7 @@ fn lift_inline_call_in(
         locals,
         num_wasm_params,
     );
+    ctx.function_body = &func.body;
     // Defence in depth: the only current call-site already gates on the
     // depth, but a future caller could forget. Bail out cleanly rather than
     // recursing past the bound.
@@ -26138,7 +26199,7 @@ fn lift_inline_call_in(
         if o.regions == 0
             && func_type.results.is_empty()
             && super::restructure::helper_blocks_as_if_else(&mut structured, &|a, b| {
-                are_acting_arms(wasm_module, a, b)
+                are_acting_arms(wasm_module, &func.body, a, b)
             }) > 0
         {
             arms_written_as_an_if = true;
@@ -29592,6 +29653,7 @@ fn only_sets_a_local(seq: &[super::structurize::StructuredBlock]) -> bool {
 /// is the test of the 56-bit range, written in place.
 fn are_acting_arms(
     module: &WasmModule,
+    body: &[crate::wasm::ir::WasmInstr],
     a: &[super::structurize::StructuredBlock],
     b: &[super::structurize::StructuredBlock],
 ) -> bool {
@@ -29609,11 +29671,11 @@ fn are_acting_arms(
     // other does is set the value the code after them reads.
     let sets_beside = |sets: &[super::structurize::StructuredBlock],
                        acts: &[super::structurize::StructuredBlock]| {
-        acts_beyond_reads(module, acts)
-            && !acts_beyond_reads(module, sets)
-            && constants_set(sets)
-                .iter()
-                .any(|l| constants_set(acts).contains(l))
+        acts_beyond_reads(module, acts) && !acts_beyond_reads(module, sets) && {
+            let set = values_set(sets);
+            let both = |l: &&u32| values_set(acts).contains(l);
+            set.iter().any(|l| both(&l)) && set.iter().filter(both).all(|l| can_be_joined(body, *l))
+        }
     };
     ((acts_beyond_reads(module, a) && acts_beyond_reads(module, b))
         || sets_beside(a, b)
@@ -29622,15 +29684,58 @@ fn are_acting_arms(
         && !encodes_in_place(b)
 }
 
-/// The locals `seq` sets to a constant.
-fn constants_set(seq: &[super::structurize::StructuredBlock]) -> Vec<u32> {
+/// Whether the local `l` of a function can be a variable where an `if` left
+/// one of two constants in it: what the function does with it is written of a
+/// variable as it is. Not a shift or a mask of it, nor 128-bit arithmetic,
+/// both read off constants or arguments only, and not one a loop changes,
+/// which would be read at its first value (PR #313 review).
+fn can_be_joined(body: &[crate::wasm::ir::WasmInstr], l: u32) -> bool {
+    use crate::wasm::ir::WasmInstr as W;
+    let mut nested: Vec<bool> = Vec::new();
+    for i in body {
+        match i {
+            W::Loop { .. } => nested.push(true),
+            W::Block { .. } | W::If { .. } => nested.push(false),
+            W::End => {
+                nested.pop();
+            }
+            W::LocalSet(k) | W::LocalTee(k) if *k == l && nested.contains(&true) => return false,
+            _ => {}
+        }
+    }
+    let is_64_bits = body
+        .windows(2)
+        .any(|w| matches!(w, [W::I64Const(_), W::LocalSet(k)] if *k == l));
+    leaves_numbers_whole(&body.iter().collect::<Vec<_>>(), is_64_bits)
+}
+
+/// Whether `instrs` do nothing that is not written of a variable as it is:
+/// no shift or mask of the contract's own ([`bits_computed`]), which may be
+/// of the variable through any other local, and where it has 64 bits no
+/// 128-bit arithmetic, whose halves it would be.
+fn leaves_numbers_whole(instrs: &[&crate::wasm::ir::WasmInstr], is_64_bits: bool) -> bool {
+    use crate::wasm::ir::WasmInstr as W;
+    let wide = || {
+        instrs.iter().any(|i| matches!(i, W::I64Xor))
+            || instrs
+                .windows(2)
+                .any(|w| matches!(w, [W::I64ExtendI32U, W::I64Add | W::I64Sub]))
+    };
+    !bits_computed(instrs) && !(is_64_bits && wide())
+}
+
+/// The locals `seq` sets to a constant or to another local.
+fn values_set(seq: &[super::structurize::StructuredBlock]) -> Vec<u32> {
     use crate::wasm::ir::WasmInstr as W;
     let mut instrs = Vec::new();
     collect_instrs(seq, &mut instrs);
     instrs
         .windows(2)
         .filter_map(|w| match w {
-            [W::I32Const(_) | W::I64Const(_), W::LocalSet(l)] => Some(*l),
+            [
+                W::I32Const(_) | W::I64Const(_) | W::LocalGet(_),
+                W::LocalSet(l),
+            ] => Some(*l),
             _ => None,
         })
         .collect()
@@ -29685,21 +29790,43 @@ fn can_be_written_again(v: &StackVal) -> bool {
 /// `w >> 35` of a `u32` argument as the argument (PR #313 review: `t = m / 8`
 /// was written `t = m`).
 fn computes_with_bits(seq: &[super::structurize::StructuredBlock]) -> bool {
-    use crate::wasm::ir::WasmInstr as W;
     let mut instrs = Vec::new();
     collect_instrs(seq, &mut instrs);
+    bits_computed(&instrs)
+}
+
+/// [`computes_with_bits`], of instructions.
+fn bits_computed(instrs: &[&crate::wasm::ir::WasmInstr]) -> bool {
+    use crate::wasm::ir::WasmInstr as W;
     instrs.iter().enumerate().any(|(at, i)| {
-        let by = match at.checked_sub(1).map(|k| &instrs[k]) {
+        let by = match at.checked_sub(1).map(|k| instrs[k]) {
             Some(W::I64Const(k)) => Some(*k as u64),
+            Some(W::I32Const(k)) => Some(u64::from(*k as u32)),
             _ => None,
         };
         match i {
-            W::I64Shl | W::I64ShrU | W::I64ShrS => !matches!(by, Some(8 | 32)),
+            W::I64Shl | W::I64ShrU => !matches!(by, Some(8 | 32)),
+            // 63: the sign of a small 128-bit argument.
+            W::I64ShrS => !matches!(by, Some(8 | 32 | 63)),
             W::I64And => !matches!(
                 by,
                 Some(0xFF | 0xFFFF_FFFF_0000_0000 | 0xFFFF_FFFF_0000_0004 | 0xFFFF_FFFF_0000_0005)
             ),
-            W::I32Shl | W::I32ShrU | W::I32ShrS | W::I32And | W::I32Xor | W::I64Xor => true,
+            // The flag of the SDK's loop that fills an event's topics is
+            // only ever 0 or 1, and `& 1` of it is the flag.
+            W::I32And if by == Some(1) => {
+                let flag = match at.checked_sub(2).map(|k| instrs[k]) {
+                    Some(W::LocalGet(k)) => *k,
+                    _ => return true,
+                };
+                let mut sets = instrs
+                    .windows(2)
+                    .filter(|w| matches!(w[1], W::LocalSet(k) | W::LocalTee(k) if *k == flag))
+                    .peekable();
+                sets.peek().is_none() || !sets.all(|w| matches!(w[0], W::I32Const(0 | 1)))
+            }
+            W::I32And => by != Some(0xFF),
+            W::I32Shl | W::I32ShrU | W::I32ShrS | W::I32Xor => true,
             _ => false,
         }
     })
@@ -57822,6 +57949,7 @@ mod tests {
         cov_mark::check!(value_of_a_skipped_block_is_a_hole);
         cov_mark::check!(joined_operand_typed);
         cov_mark::check!(joined_hole_moved_to_its_use);
+        cov_mark::check!(arms_behind_a_lost_test_not_joined);
         cov_mark::check!(arm_ending_in_a_diverging_call_panics);
         let z = bodies_of(include_bytes!(
             "../../../../tests/fixtures/sdk30_1/test_skipped_block.wasm"
@@ -57848,10 +57976,16 @@ mod tests {
                 ("from_three", "3", "9", "u32"),
                 ("below_zero", "0", "-9", "i32"),
                 ("from_zero_u64", "0", "9", "u64"),
-                ("from_zero_i128", "0", "9", "i128"),
             ] {
                 assert_eq!(body(of, name), skipped(was, now, ty), "{name}");
             }
+            // In the first build the two halves are encoded by a helper, and
+            // one that is a variable is not the number.
+            let b = body(of, "from_zero_i128");
+            assert!(
+                b == skipped("0", "9", "i128") || b.ends_with("((\"z\"),todo!(\"unknownvalue\"));"),
+                "{b}"
+            );
             assert_eq!(
                 body(of, "flag"),
                 "letmutt=false;ifn>=6{P.set((\"x\"),&n);t=true;}P.set((\"z\"),&t);"
@@ -57924,6 +58058,35 @@ mod tests {
                     "{name}: {b}"
                 );
             }
+            // Changed in a loop, shifted, or half of a 128-bit sum: what the
+            // function does with it is not written of a variable.
+            for name in ["changed_in_a_loop", "shifted_after"] {
+                let b = body(of, name);
+                assert!(
+                    b.contains("((\"z\"),todo!(") && !b.contains("letmut"),
+                    "{name}: {b}"
+                );
+            }
+            let b = body(of, "sum_of_i128s");
+            assert!(b.contains("todo!(") && !b.contains("letmut"), "{b}");
+            // Two such blocks, the second with an `if` of its own: each
+            // keeps its test, and the constant compared with is a `u32`.
+            let b = body(of, "two_in_a_row");
+            assert!(
+                b.contains("ifm>3{P.set((\"x\"),&m);")
+                    && b.contains("ifn>5{P.set((\"y\"),&n);ifm>=9{P.set((\"x\"),&n);"),
+                "{b}"
+            );
+            let b = body(of, "tested_inside");
+            assert!(
+                b.contains("((\"z\"),todo!(") || b.contains("ifn<6{}else{ifm>8{"),
+                "{b}"
+            );
+            let b = body(of, "nested_two");
+            assert!(
+                b.contains("ifn>=6{P.set((\"y\"),&n);") && b.contains("ifm>=9{P.set((\"x\"),&n);"),
+                "{b}"
+            );
             // The block may return: which value is stored is not known.
             let left = body(of, "left_with_an_error");
             assert!(left.contains("(\"z\"),todo!("), "{left}");
@@ -58803,11 +58966,11 @@ mod tests {
         let store = || vec![i(W::I64Const(1)), i(W::Call(0))];
         let mut split = store();
         split.insert(0, i(W::I64Const(1 << 55)));
-        assert!(are_acting_arms(&m, &store(), &store()));
-        assert!(!are_acting_arms(&m, &split, &store()));
-        assert!(!are_acting_arms(&m, &store(), &split));
+        assert!(are_acting_arms(&m, &[], &store(), &store()));
+        assert!(!are_acting_arms(&m, &[], &split, &store()));
+        assert!(!are_acting_arms(&m, &[], &store(), &split));
         // A read is no action.
-        assert!(!are_acting_arms(&m, &store(), &[i(W::Call(1))]));
+        assert!(!are_acting_arms(&m, &[], &store(), &[i(W::Call(1))]));
     }
 
     /// A switch is taken as tests only where its selector is made of the

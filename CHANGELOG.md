@@ -31,10 +31,13 @@ env.storage().persistent().set(&symbol_short!("z"), &var_1);
 - A value the block computes is set there too (`t = m`, `t = m + 1`). One
   the output cannot write again (a shift, a mask, a `u64` cut to 32 bits, an
   `Option`), or from a block the contract also returns from, is a hole where
-  it is used rather than the value from before the block.
+  it is used rather than the value from before the block. So is one the
+  function later shifts, adds as half of an `i128`, or changes in a loop.
 - Two such numbers added up have the type they are stored with, not `i32`.
 - With two arms (`opt-level = 3`) each arm sets it, and a test of it after
   the `if` is no longer dropped.
+- A `u32` argument compared as a whole `Val` is compared with the number:
+  `m >= 9`, not `m >= 38654705664`.
 - `if m > 9 { panic!() }` inside such an arm is kept where the panic is a
   call that never returns with nothing after it.
 
