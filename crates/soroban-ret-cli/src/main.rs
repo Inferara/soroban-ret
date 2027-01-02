@@ -180,7 +180,8 @@ fn main() {
     // the client's log.
     let done = match &cli.command {
         Some(Command::Tui { input, .. }) => {
-            let another = |source, say: input::Say| input.with(source).open_saying(say);
+            let named = input.clone();
+            let another = move |source, say: input::Say| named.with(source).open_saying(say);
             // Without a contract, one is chosen from a list first.
             let first = if input.is_given() {
                 input.open()

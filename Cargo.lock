@@ -3541,6 +3541,7 @@ dependencies = [
  "tempfile",
  "terminal-colorsaurus",
  "tokio",
+ "unicode-segmentation",
  "unicode-width",
  "ureq",
  "wasmparser 0.250.0",

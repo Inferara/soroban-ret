@@ -36,6 +36,7 @@ sha2 = "0.10"
 dirs = { workspace = true }
 rpassword = "7"
 # How wide the text of a conversation is.
+unicode-segmentation = "1"
 unicode-width = "0.2"
 # The `mcp` server.
 rmcp = { version = "3", default-features = false, features = ["macros", "schemars", "server", "transport-io"] }

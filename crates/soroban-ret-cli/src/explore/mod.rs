@@ -43,7 +43,7 @@ use rust_doc::RustDoc;
 use sha2::{Digest, Sha256};
 use std::io::{IsTerminal, stdout};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 use theme::Theme;
 use view::View;
@@ -59,16 +59,19 @@ const CHAT_NOT_KEPT: &str = "Another window has saved a newer chat about this co
 /// said on the way that the user should still read.
 type Opened = (Contract, Arc<WatDoc>, Option<String>);
 
+/// Finds a contract, which may have to be downloaded first.
+type Open = dyn Fn(Source) -> Result<Opened, String> + Send + Sync;
+
 /// `open` finds the contract that the user names inside the explorer.
 pub fn run(
     contract: Contract,
-    open: impl Fn(Source, Say) -> Result<Contract, String>,
+    open: impl Fn(Source, Say) -> Result<Contract, String> + Send + Sync + 'static,
 ) -> Result<(), String> {
     if !stdout().is_terminal() || !std::io::stdin().is_terminal() {
         return Err("the explorer needs an interactive terminal".into());
     }
     let wat = Arc::new(WatDoc::new(&contract.wasm)?);
-    let open = |source: Source| -> Result<Opened, String> {
+    let open: Arc<Open> = Arc::new(move |source| {
         // Nothing may be printed while the explorer has the screen.
         let note = std::cell::RefCell::new(None);
         let contract = open(source, &|line, matters| {
@@ -78,7 +81,7 @@ pub fn run(
         })?;
         let wat = Arc::new(WatDoc::new(&contract.wasm)?);
         Ok((contract, wat, note.into_inner()))
-    };
+    });
     let detected = Theme::detect();
     let mut terminal = ratatui::try_init().map_err(|e| e.to_string())?;
     // The decompiler turns its own panics into errors, so only a panic in this
@@ -129,7 +132,7 @@ fn session(
     terminal: &mut ratatui::DefaultTerminal,
     (contract, wat, note): Opened,
     detected: Theme,
-    open: &impl Fn(Source) -> Result<Opened, String>,
+    open: &Arc<Open>,
     said: &mut Said,
 ) -> Result<Option<Opened>, String> {
     let mut app = App::new(contract.name, contract.rust_file, wat.clone());
@@ -394,11 +397,12 @@ fn event_loop(
     updates: &Receiver<Update>,
     lookups: &Sender<Update>,
     keep: &mut impl FnMut(&mut App) -> std::io::Result<bool>,
-    open: &impl Fn(Source) -> Result<Opened, String>,
+    open: &Arc<Open>,
 ) -> Result<Option<Opened>, String> {
     // Since when there is something to keep. It is not left until the end,
     // because closing the terminal's window ends the explorer at once.
     let mut changed: Option<Instant> = None;
+    let mut opening: Option<Receiver<Result<Opened, String>>> = None;
     while !app.quit {
         while let Ok(update) = updates.try_recv() {
             app.update(update);
@@ -410,14 +414,26 @@ fn event_loop(
             let _ = keep(app);
         }
         if let Some(source) = app.load_request.take() {
-            // Finding it can take a while over the network.
-            app.message = Some(format!("Opening {}...", source.input));
-            terminal
-                .draw(|frame| ui::draw(frame, app))
-                .map_err(|e| e.to_string())?;
-            match open(source) {
-                Ok(opened) => return Ok(Some(opened)),
-                Err(error) => app.message = Some(format!("Not opened: {error}")),
+            // Finding it can take a while over the network, and this contract
+            // can be read meanwhile.
+            app.opening = Some(source.input.clone());
+            let (send, receive) = channel();
+            let open = open.clone();
+            std::thread::spawn(move || {
+                let _ = send.send(open(source));
+            });
+            opening = Some(receive);
+        }
+        // The user may have stopped it. What is being typed is not for another
+        // contract, so that is finished first.
+        if app.opening.is_none() {
+            opening = None;
+        } else if let Some(receive) = opening.as_ref().filter(|_| !app.is_typing()) {
+            match receive.try_recv() {
+                Ok(Ok(opened)) => return Ok(Some(opened)),
+                Ok(Err(error)) => app.not_opened(&error),
+                Err(TryRecvError::Disconnected) => app.not_opened("an internal error"),
+                Err(TryRecvError::Empty) => {}
             }
         }
         if let Some(request) = app.full_request.take() {

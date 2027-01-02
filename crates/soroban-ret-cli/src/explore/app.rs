@@ -301,6 +301,8 @@ pub struct App {
     pub raven_request: Option<bool>,
     /// Another contract to show in place of this one.
     pub load_request: Option<Source>,
+    /// The contract that is being looked for, as the user named it.
+    pub opening: Option<String>,
     /// Number of the lookup being waited for. A late answer to another one, or
     /// to one the user gave up on, is dropped.
     waiting: Option<usize>,
@@ -377,6 +379,7 @@ impl App {
             portal_key_request: None,
             secret: None,
             load_request: None,
+            opening: None,
             waiting: None,
             checking: false,
             notice: None,
@@ -393,11 +396,25 @@ impl App {
         matches!(self.state, State::Loading { .. })
     }
 
+    /// Whether something typed is not finished, which must not be lost.
+    pub fn is_typing(&self) -> bool {
+        self.secret.is_some()
+            || self.search.typing
+            || self.prompt.line.is_some()
+            || (self.chat.focused && !self.chat.input.text.is_empty())
+    }
+
+    pub fn not_opened(&mut self, error: &str) {
+        self.opening = None;
+        self.message = Some(format!("Not opened: {error}"));
+    }
+
     /// Whether something in the background will change the screen.
     pub fn is_waiting(&self) -> bool {
         self.is_loading()
             || self.checking
             || self.waiting.is_some()
+            || self.opening.is_some()
             || self.chat.running.is_some()
             || self.chat.account_pending
     }
@@ -667,6 +684,14 @@ impl App {
             return self.show_help();
         }
         if key.code == KeyCode::Esc && !typing && self.waiting.take().is_some() {
+            return;
+        }
+        // Esc is for what is in front first.
+        let covered = typing || self.popup.is_some() || self.storage_map.is_some();
+        let asking =
+            self.chat.focused && (self.chat.running.is_some() || !self.chat.input.text.is_empty());
+        if key.code == KeyCode::Esc && !covered && !asking && self.opening.take().is_some() {
+            self.message = Some("Stopped: this contract stays open".into());
             return;
         }
         let elsewhere = self.search.typing
@@ -1433,8 +1458,9 @@ impl App {
 
     pub fn candidates(&self, line: &str) -> Vec<String> {
         // Only for the commands that need them.
-        let named = line.starts_with("def ") || line.starts_with("refs ");
-        let names = named.then(|| self.names(Focus::Rust)).flatten();
+        let names = command::takes_symbol(line)
+            .then(|| self.names(Focus::Rust))
+            .flatten();
         let symbols = names.into_iter().flat_map(|names| names.global());
         let symbols = symbols.map(|(_, symbol)| symbol.name.as_str());
         command::candidates(line, self.items.iter().map(|i| i.name.as_str()), symbols)
@@ -3639,5 +3665,23 @@ mod tests {
         app.key(control('d'));
         press(&mut app, &mut terminal, "r");
         assert!(app.popup.is_none());
+    }
+
+    #[test]
+    fn a_contract_is_read_on_while_another_is_looked_for() {
+        let (mut app, mut terminal) = explore("test_auth");
+        app.opening = Some("CABC".into());
+        assert!(app.is_waiting());
+        let screen = press(&mut app, &mut terminal, "\nj");
+        assert!(screen.contains("Opening CABC... (Esc to stop)"), "{screen}");
+        // What is being typed is finished first, and Esc is for that.
+        press(&mut app, &mut terminal, ":f");
+        assert!(app.is_typing());
+        press(&mut app, &mut terminal, "\x1b?");
+        press(&mut app, &mut terminal, "\x1b");
+        assert!(app.opening.is_some() && app.popup.is_none() && !app.is_typing());
+        let screen = press(&mut app, &mut terminal, "\x1b");
+        assert!(app.opening.is_none());
+        assert!(screen.contains("this contract stays open"), "{screen}");
     }
 }

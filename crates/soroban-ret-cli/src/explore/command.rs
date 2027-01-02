@@ -120,6 +120,20 @@ fn pane(name: &str) -> Result<Focus, String> {
         .ok_or_else(|| "Name a pane: functions, rust, bytecode or chat".into())
 }
 
+/// The command that `word` is the name of, or a shorter name.
+fn full_name(word: &str) -> Option<&'static str> {
+    NAMES
+        .iter()
+        .find(|(name, short)| *name == word || short.contains(&word))
+        .map(|(name, _)| *name)
+}
+
+/// Whether what is typed goes on with something that is defined in the Rust.
+pub fn takes_symbol(line: &str) -> bool {
+    let word = line.split_once(' ').and_then(|(word, _)| full_name(word));
+    matches!(word, Some("def" | "refs"))
+}
+
 /// `Ok(None)` for an empty line.
 pub fn parse(line: &str) -> Result<Option<Command>, String> {
     let line = line.trim();
@@ -136,11 +150,7 @@ pub fn parse(line: &str) -> Result<Option<Command>, String> {
         "wq!" | "x!" => ("wq", true),
         _ => (word, false),
     };
-    let name = NAMES
-        .iter()
-        .find(|(name, short)| *name == word || short.contains(&word))
-        .map(|(name, _)| *name)
-        .ok_or_else(|| format!("Not a command: {word}"))?;
+    let name = full_name(word).ok_or_else(|| format!("Not a command: {word}"))?;
     let command = match (name, argument) {
         ("quit", _) => Command::Quit,
         ("new", _) => Command::New,
@@ -211,16 +221,16 @@ pub fn candidates<'a>(
         let names = NAMES.iter().map(|(name, _)| name.to_string());
         return names.filter(|n| n.starts_with(line)).collect();
     };
-    let options: Vec<&str> = match word {
-        "fn" | "f" => functions.collect(),
+    let options: Vec<&str> = match full_name(word).unwrap_or_default() {
+        "fn" => functions.collect(),
         "def" | "refs" => symbols.collect(),
         "doc" => docs::all().iter().map(|d| d.name.as_str()).collect(),
-        "show" | "hide" | "only" | "on" => {
+        "show" | "hide" | "only" => {
             let panes = PANES.iter().map(|(name, _)| *name);
             panes.chain([CHAT]).collect()
         }
         "colors" => theme::CHOICES.iter().map(|(name, _)| *name).collect(),
-        "set" | "se" => vec!["nowrap", "wrap"],
+        "set" => vec!["nowrap", "wrap"],
         _ => Vec::new(),
     };
     let matching = options.into_iter().filter(|o| o.starts_with(argument));
@@ -309,5 +319,18 @@ mod tests {
         assert_eq!(ok("show c"), Command::Chat(true));
         assert_eq!(ok("only chat"), Command::OnlyChat);
         assert!(parse("hide").is_err());
+    }
+
+    #[test]
+    fn short_names_are_completed_like_the_full_ones() {
+        let options = |line| candidates(line, ["swap"].into_iter(), ["KEY"].into_iter());
+        for line in ["def K", "definition K", "ref K", "references K"] {
+            assert!(takes_symbol(line));
+            assert_eq!(options(line), ["KEY"], "{line}");
+        }
+        assert_eq!(options("f s"), ["swap"]);
+        assert_eq!(options("colo da"), ["dark"]);
+        assert!(options("K require_auth").contains(&"require_auth".to_string()));
+        assert!(!takes_symbol("load K") && options("nothing K").is_empty());
     }
 }

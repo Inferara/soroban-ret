@@ -7,7 +7,8 @@ use super::ui::{rust_spans, wat_spans};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use std::ops::Range;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Row {
@@ -487,6 +488,16 @@ fn wrap(
     let chars: Vec<(char, Style)> = (spans.iter())
         .flat_map(|s| s.content.chars().map(|c| (c, s.style)))
         .collect();
+    // How many characters make up each sign, and its width: an emoji can be
+    // several, which are not to be measured or parted one by one.
+    let mut signs: Vec<(usize, usize)> = vec![(1, 0); chars.len()];
+    let text: String = chars.iter().map(|(c, _)| *c).collect();
+    let mut at = 0;
+    for sign in text.graphemes(true) {
+        let count = sign.chars().count();
+        signs[at] = (count, sign.width());
+        at += count;
+    }
     let mut rows = Vec::new();
     let mut start = 0;
     loop {
@@ -494,12 +505,12 @@ fn wrap(
         let mut column = margin;
         let mut end = start;
         while end < chars.len() {
-            let wide = chars[end].0.width().unwrap_or(0);
+            let (count, wide) = signs[end];
             if column + wide > width && end > start {
                 break;
             }
             column += wide;
-            end += 1;
+            end += count;
         }
         let mut next = end;
         if end < chars.len() {
@@ -543,6 +554,7 @@ fn wrap(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use unicode_width::UnicodeWidthChar;
 
     fn lay_out(text: &str, width: usize) -> Vec<Row> {
         let functions = &["transfer".to_string()];
@@ -694,5 +706,19 @@ mod tests {
         let rows = text(&lay_out("```let x = 1;```\nplain words", 40));
         assert!(rows[0].contains("let x = 1;"), "{rows:?}");
         assert_eq!(rows[1], "plain words");
+    }
+
+    #[test]
+    fn an_emoji_of_several_characters_is_measured_and_kept_whole() {
+        // `lay_out` checks that no row is too wide.
+        for width in 2..12 {
+            let rows = text(&lay_out("⚠️⚠️⚠️ 1️⃣2️⃣3️⃣ 👩‍👩‍👧👩‍👩‍👧 ok", width));
+            let whole: String = rows.concat().split(' ').collect();
+            assert_eq!(whole, "⚠️⚠️⚠️1️⃣2️⃣3️⃣👩‍👩‍👧👩‍👩‍👧ok", "width {width}");
+            assert!(
+                rows.iter().all(|row| !row.starts_with('\u{fe0f}')),
+                "{rows:?}"
+            );
+        }
     }
 }

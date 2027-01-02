@@ -38,7 +38,7 @@ impl Network {
     }
 }
 
-#[derive(Args, Debug)]
+#[derive(Args, Clone, Debug)]
 pub struct InputArgs {
     /// WASM file, the address (C...) of a deployed contract, or a link to the
     /// contract on a block explorer such as stellar.expert

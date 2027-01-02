@@ -208,7 +208,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     } else if let Some(line) = &app.prompt.line {
         format!(":{line}█")
     } else {
-        app.message.clone().unwrap_or_else(|| app.describe())
+        let opening = |named: &String| format!("Opening {named}... (Esc to stop)");
+        (app.message.clone())
+            .or_else(|| app.opening.as_ref().map(opening))
+            .unwrap_or_else(|| app.describe())
     };
     frame.render_widget(Line::from(format!(" {text}")), status);
     frame.render_widget(key_hints(app, keys.width), keys);
