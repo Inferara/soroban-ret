@@ -208,7 +208,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     } else if let Some(line) = &app.prompt.line {
         format!(":{line}█")
     } else {
-        let opening = |named: &String| format!("Opening {named}... (Esc to stop)");
+        let opening = |named: &String| match (app.is_found, app.chat.running.is_some()) {
+            (false, _) => format!("Opening {named}... (Esc to stop)"),
+            (true, true) => format!("{named} is ready: it opens after the answer"),
+            (true, false) => format!("{named} is ready: it opens when you are done here"),
+        };
         (app.message.clone())
             .or_else(|| app.opening.as_ref().map(opening))
             .unwrap_or_else(|| app.describe())

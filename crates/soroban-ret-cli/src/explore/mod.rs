@@ -403,6 +403,7 @@ fn event_loop(
     // because closing the terminal's window ends the explorer at once.
     let mut changed: Option<Instant> = None;
     let mut opening: Option<Receiver<Result<Opened, String>>> = None;
+    let mut found: Option<Result<Opened, String>> = None;
     while !app.quit {
         while let Ok(update) = updates.try_recv() {
             app.update(update);
@@ -422,19 +423,7 @@ fn event_loop(
             std::thread::spawn(move || {
                 let _ = send.send(open(source));
             });
-            opening = Some(receive);
-        }
-        // The user may have stopped it. What is being typed is not for another
-        // contract, so that is finished first.
-        if app.opening.is_none() {
-            opening = None;
-        } else if let Some(receive) = opening.as_ref().filter(|_| !app.is_typing()) {
-            match receive.try_recv() {
-                Ok(Ok(opened)) => return Ok(Some(opened)),
-                Ok(Err(error)) => app.not_opened(&error),
-                Err(TryRecvError::Disconnected) => app.not_opened("an internal error"),
-                Err(TryRecvError::Empty) => {}
-            }
+            (opening, found) = (Some(receive), None);
         }
         if let Some(request) = app.full_request.take() {
             run_agent(terminal, app, request)?;
@@ -450,6 +439,28 @@ fn event_loop(
         }
         if let Some(request) = app.chat_request.take() {
             converse(app, request, lookups.clone());
+        }
+        // After the requests above: what the user has just asked for here comes
+        // before the other contract, and may make it wait.
+        if app.opening.is_none() {
+            // The user stopped it.
+            (opening, found) = (None, None);
+        }
+        if let Some(receive) = &opening {
+            found = match receive.try_recv() {
+                Ok(answer) => Some(answer),
+                Err(TryRecvError::Disconnected) => Some(Err("an internal error".into())),
+                Err(TryRecvError::Empty) => None,
+            };
+            if found.is_some() {
+                opening = None;
+            }
+        }
+        app.is_found = matches!(found, Some(Ok(_)));
+        match found.take() {
+            Some(Ok(opened)) if !app.is_busy() => return Ok(Some(opened)),
+            Some(Err(error)) if !app.is_typing() => app.not_opened(&error),
+            waits => found = waits,
         }
         if app.chat.shown && !app.chat.account_asked {
             app.chat.account_asked = true;

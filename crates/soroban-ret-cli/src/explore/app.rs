@@ -303,6 +303,8 @@ pub struct App {
     pub load_request: Option<Source>,
     /// The contract that is being looked for, as the user named it.
     pub opening: Option<String>,
+    /// It was found, and waits until the user is done here.
+    pub is_found: bool,
     /// Number of the lookup being waited for. A late answer to another one, or
     /// to one the user gave up on, is dropped.
     waiting: Option<usize>,
@@ -380,6 +382,7 @@ impl App {
             secret: None,
             load_request: None,
             opening: None,
+            is_found: false,
             waiting: None,
             checking: false,
             notice: None,
@@ -402,6 +405,17 @@ impl App {
             || self.search.typing
             || self.prompt.line.is_some()
             || (self.chat.focused && !self.chat.input.text.is_empty())
+    }
+
+    /// Whether the user is in the middle of something that opening another
+    /// contract would end: typing, an answer, or a box that is read.
+    pub fn is_busy(&self) -> bool {
+        self.is_typing()
+            || self.chat.running.is_some()
+            || self.chat.queued.is_some()
+            || self.waiting.is_some()
+            || self.popup.is_some()
+            || self.storage_map.is_some()
     }
 
     pub fn not_opened(&mut self, error: &str) {
@@ -3671,15 +3685,29 @@ mod tests {
     fn a_contract_is_read_on_while_another_is_looked_for() {
         let (mut app, mut terminal) = explore("test_auth");
         app.opening = Some("CABC".into());
-        assert!(app.is_waiting());
+        assert!(app.is_waiting() && !app.is_busy());
         let screen = press(&mut app, &mut terminal, "\nj");
         assert!(screen.contains("Opening CABC... (Esc to stop)"), "{screen}");
         // What is being typed is finished first, and Esc is for that.
         press(&mut app, &mut terminal, ":f");
         assert!(app.is_typing());
         press(&mut app, &mut terminal, "\x1b?");
+        // Nor does another contract take the place of a box that is read, of a
+        // lookup, or of an answer.
+        assert!(app.is_busy() && !app.is_typing());
         press(&mut app, &mut terminal, "\x1b");
         assert!(app.opening.is_some() && app.popup.is_none() && !app.is_typing());
+        app.waiting = Some(1);
+        assert!(app.is_busy());
+        app.waiting = None;
+        app.chat.begin("why?".into());
+        assert!(app.is_busy());
+        app.is_found = true;
+        let screen = press(&mut app, &mut terminal, "j");
+        assert!(
+            screen.contains("CABC is ready: it opens after the answer"),
+            "{screen}"
+        );
         let screen = press(&mut app, &mut terminal, "\x1b");
         assert!(app.opening.is_none());
         assert!(screen.contains("this contract stays open"), "{screen}");
