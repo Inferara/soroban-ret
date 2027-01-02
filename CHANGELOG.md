@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a new reward configuration read as always failing (issue #68)
+
+aqua-rewards' `set_rewards_config` refuses a configuration with the
+expiry already stored, and one whose expiry is in the past. It read as
+failing for every new expiry:
+
+```rust
+            if expired_at != /* the stored expiry */ {
+                if env.ledger().timestamp() > expired_at {
+                    panic_with_error!(&env, RewardsError::PastTimeNotAllowed);
+                }
+            }
+            panic_with_error!(&env, RewardsError::SameRewardsConfig);
+```
+
+The bytecode is `if tps != 0 { if expired_at != stored { if now >
+expired_at { fail }; ..; br 2 } fail(SameRewardsConfig) } rest`: the arm
+with the time check leaves for the end of the sequence the outer `if` is
+in. It never reaches the failure after it, and never runs `rest`. That
+branch was not followed. The failure is now the arm's guard, and `rest`
+the outer `if`'s `else`:
+
+```rust
+            if expired_at == /* the stored expiry */ {
+                panic_with_error!(&env, RewardsError::SameRewardsConfig);
+            }
+            if env.ledger().timestamp() > expired_at {
+                panic_with_error!(&env, RewardsError::PastTimeNotAllowed);
+            }
+```
+
+Taken only for an arm of straight-line code with a check of its own
+(`if c { trap }`), no call and no other branch, whose last instruction
+leaves for the end of the outer `if`'s sequence. An arm that leaves for
+anywhere else skips code that would be shown as running, and is left as
+it was. An arm without a check that carries a value out is a decode's
+small form, and one with a call decodes its result; both are read off
+their own shape and are left alone.
+
+One mainnet function changes; no other build of the 2331 swept does.
+
 ### Fixed — a stored number lost its type (issue #66)
 
 ```rust

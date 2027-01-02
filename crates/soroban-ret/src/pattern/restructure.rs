@@ -2831,13 +2831,21 @@ fn apply(
 /// `Y`'s branches past it are retargeted for the new label. Applied in
 /// every nested sequence; returns how many it rewrote.
 pub fn else_the_rest(seq: &mut Vec<StructuredBlock>) -> usize {
-    else_the_rest_in(seq, false, 0)
+    // The function's end may take its result.
+    else_the_rest_in(seq, false, 0, true)
 }
 
 /// `seq` is a loop body when `loop_body`; `same` labels past its own end at
 /// the same point as it (each construct between is the last item of a
-/// sequence that is not a loop body).
-fn else_the_rest_in(seq: &mut Vec<StructuredBlock>, loop_body: bool, same: u32) -> usize {
+/// sequence that is not a loop body). `value_end`: the construct `seq` is
+/// in, or one of those `same` labels, has a result, so a branch to it
+/// carries a value.
+fn else_the_rest_in(
+    seq: &mut Vec<StructuredBlock>,
+    loop_body: bool,
+    same: u32,
+    value_end: bool,
+) -> usize {
     let mut n = 0;
     let len = seq.len();
     for (i, b) in seq.iter_mut().enumerate() {
@@ -2847,16 +2855,20 @@ fn else_the_rest_in(seq: &mut Vec<StructuredBlock>, loop_body: bool, same: u32) 
         } else {
             0
         };
+        let value = |own: &BlockType| !matches!(own, BlockType::Empty) || (inner > 0 && value_end);
         match b {
-            StructuredBlock::Block { body, .. } => n += else_the_rest_in(body, false, inner),
-            StructuredBlock::Loop { body, .. } => n += else_the_rest_in(body, true, 0),
+            StructuredBlock::Block { body, block_type } => {
+                n += else_the_rest_in(body, false, inner, value(block_type));
+            }
+            StructuredBlock::Loop { body, .. } => n += else_the_rest_in(body, true, 0, false),
             StructuredBlock::IfElse {
                 then_body,
                 else_body,
-                ..
+                block_type,
             } => {
-                n += else_the_rest_in(then_body, false, inner);
-                n += else_the_rest_in(else_body, false, inner);
+                let value = value(block_type);
+                n += else_the_rest_in(then_body, false, inner, value);
+                n += else_the_rest_in(else_body, false, inner, value);
             }
             _ => {}
         }
@@ -2916,8 +2928,35 @@ fn else_the_rest_in(seq: &mut Vec<StructuredBlock>, loop_body: bool, same: u32) 
             let from = seq.len();
             seq.extend(x);
             let mut tail = seq.split_off(from);
-            n += 1 + else_the_rest_in(&mut tail, false, same);
+            n += 1 + else_the_rest_in(&mut tail, false, same, value_end);
             seq.extend(tail);
+            break;
+        }
+        // `if A { ..; if B { X; br k } trap } Y`, with `X` a checked arm
+        // that leaves for the end of this sequence: `X` never reaches the
+        // trap and never runs `Y`. That is `if A { ..; if !B { trap } X }
+        // else { Y }`, both at once: with the trap made the guard alone,
+        // `X` would run on into `Y` (PR #298 review).
+        // Not where that end takes a value: the branch carries it, and
+        // without the branch the operands under it shift (PR #298 review).
+        if else_body.is_empty()
+            && !value_end
+            && let Some(arm) = guarded_arm_leaving_for_the_end(then_body, same)
+            && let Some(rest) = shift_free_branches(&seq[i + 1..], 0)
+        {
+            cov_mark::hit!(guard_before_an_arm_leaving_for_the_end);
+            seq.truncate(i + 1);
+            let StructuredBlock::IfElse {
+                then_body,
+                else_body,
+                ..
+            } = &mut seq[i]
+            else {
+                unreachable!("matched above")
+            };
+            *then_body = arm;
+            *else_body = rest;
+            n += 1 + else_the_rest_in(else_body, false, same + 1, value_end);
             break;
         }
         if !else_body.is_empty() || !leaves_to_the_end(then_body, same, only_traps(&seq[i + 1..])) {
@@ -2953,7 +2992,7 @@ fn else_the_rest_in(seq: &mut Vec<StructuredBlock>, loop_body: bool, same: u32) 
             let from = seq.len();
             seq.extend(x);
             let mut tail = seq.split_off(from);
-            n += 1 + else_the_rest_in(&mut tail, false, same);
+            n += 1 + else_the_rest_in(&mut tail, false, same, value_end);
             seq.extend(tail);
             break;
         }
@@ -2969,10 +3008,99 @@ fn else_the_rest_in(seq: &mut Vec<StructuredBlock>, loop_body: bool, same: u32) 
             unreachable!("matched above")
         };
         *else_body = rest;
-        n += 1 + else_the_rest_in(else_body, false, same + 1);
+        n += 1 + else_the_rest_in(else_body, false, same + 1, value_end);
         break;
     }
     n
+}
+
+/// `outer` is an `if`'s arm `..; if B { X; br k } trap`, all of it
+/// straight-line code but for that `if`, where `X` has a check of its own
+/// (`if c { trap }`) and its last instruction, the one branch in it, leaves
+/// for the end of the sequence the outer `if` is in (`k` is 2, or one of the
+/// `same` labels past that end at the same point). Gives the arm with the
+/// trap as `X`'s guard and without the branch: `..; if !B { trap } X`.
+///
+/// aqua's `set_rewards_config` is `if tps != 0 { if expired_at != stored { if
+/// now > expired_at { fail }; expired_at' = expired_at; br 2 }
+/// fail(SameRewardsConfig) } ..`: with the `br 2` not followed, a new
+/// configuration ran into the failure (issue #68).
+///
+/// Kept this narrow because `X` moves out of its `if`. An `X` without a
+/// check that carries a value out on the stack is a decode's small form
+/// (`x >> 63; ..; x >> 8; br 2`), and one with a call decodes its result;
+/// both are read off their original shape.
+fn guarded_arm_leaving_for_the_end(
+    outer: &[StructuredBlock],
+    same: u32,
+) -> Option<Vec<StructuredBlock>> {
+    use StructuredBlock as SB;
+    let straight = |seq: &[SB], calls: bool| {
+        seq.iter().all(|b| match b {
+            SB::Instruction(i) => {
+                !matches!(
+                    i,
+                    WasmInstr::Br(_)
+                        | WasmInstr::BrIf(_)
+                        | WasmInstr::BrTable { .. }
+                        | WasmInstr::Return
+                        | WasmInstr::Unreachable
+                ) && (calls || !matches!(i, WasmInstr::Call(_) | WasmInstr::CallIndirect { .. }))
+            }
+            _ => false,
+        })
+    };
+    let at = outer.iter().position(|b| matches!(b, SB::IfElse { .. }))?;
+    let (pre, rest) = outer.split_at(at);
+    let (
+        SB::IfElse {
+            block_type: BlockType::Empty,
+            then_body: x,
+            else_body,
+        },
+        trap,
+    ) = rest.split_first()?
+    else {
+        return None;
+    };
+    // The trap: straight-line code and then `unreachable`.
+    let (SB::Instruction(WasmInstr::Unreachable), fail) = trap.split_last()? else {
+        return None;
+    };
+    let (SB::Instruction(WasmInstr::Br(k)), init) = x.split_last()? else {
+        return None;
+    };
+    let checked = init.iter().any(|b| matches!(b, SB::IfElse { .. }))
+        && init.iter().all(|b| match b {
+            SB::IfElse {
+                block_type: BlockType::Empty,
+                then_body,
+                else_body,
+            } => {
+                else_body.is_empty() && only_traps(then_body) && {
+                    let (_, fail) = then_body.split_last().expect("ends in a trap");
+                    straight(fail, true)
+                }
+            }
+            b => straight(std::slice::from_ref(b), false),
+        });
+    if !else_body.is_empty()
+        || !straight(pre, false)
+        || !straight(fail, true)
+        || !checked
+        || !(2..=2 + same).contains(k)
+    {
+        return None;
+    }
+    let mut arm = pre.to_vec();
+    arm.push(SB::Instruction(WasmInstr::I32Eqz));
+    arm.push(SB::IfElse {
+        block_type: BlockType::Empty,
+        then_body: trap.to_vec(),
+        else_body: Vec::new(),
+    });
+    arm.extend(init.iter().cloned());
+    Some(arm)
 }
 
 /// `arm` is straight-line code `..; br_if k; ..; call f; br k + 1`: a value's
@@ -6114,6 +6242,91 @@ mod tests {
             assert!(!is_two_exit_encode_arm(&other), "{other:?}");
         }
         assert!(is_two_exit_encode_arm(&arm(1, 2)));
+    }
+
+    /// `block { if a { if b { x; if d { trap }; br 2 } trap } rest }`: the
+    /// arm with a check of its own leaves for the end of the sequence the
+    /// outer `if` is in. It never reaches the trap and never runs the rest,
+    /// so the trap becomes its guard and the rest the outer `if`'s `else`.
+    #[test]
+    fn a_checked_arm_that_leaves_for_the_end_gets_its_trap_as_a_guard_and_the_rest_as_else() {
+        cov_mark::check!(guard_before_an_arm_leaving_for_the_end);
+        let x = || {
+            vec![
+                ins(LocalGet(1)),
+                ins(LocalSet(0)),
+                ins(LocalGet(2)),
+                if_(trap(), vec![]),
+            ]
+        };
+        let arm = |out| [x(), vec![ins(Br(out))]].concat();
+        let rest = |out| vec![ins(LocalGet(4)), ins(BrIf(out))];
+        let nested = |inner: Vec<StructuredBlock>| {
+            [vec![ins(LocalGet(5)), if_(inner, vec![])], trap()].concat()
+        };
+        // More code follows the block: its end is not the function's.
+        let mut body = vec![
+            block([vec![ins(LocalGet(3)), if_(nested(arm(2)), vec![])], rest(1)].concat()),
+            ins(Nop),
+        ];
+        assert_eq!(else_the_rest(&mut body), 1);
+        let want = vec![
+            block(vec![
+                ins(LocalGet(3)),
+                if_(
+                    [
+                        vec![ins(LocalGet(5)), ins(I32Eqz), if_(trap(), vec![])],
+                        x(),
+                    ]
+                    .concat(),
+                    rest(2),
+                ),
+            ]),
+            ins(Nop),
+        ];
+        assert_eq!(format!("{body:?}"), format!("{want:?}"));
+        // Left as it was (PR #298 review): the arm leaves for another place
+        // than the end of the outer `if`'s sequence, so code would be shown
+        // as running that the branch skips.
+        for out in [1, 3] {
+            assert!(guarded_arm_leaving_for_the_end(&nested(arm(out)), 0).is_none());
+        }
+        // A label that ends at the same point is that end.
+        assert!(guarded_arm_leaving_for_the_end(&nested(arm(3)), 1).is_some());
+        // Not where the end takes a value, which the branch carries (PR #298
+        // review): in a block with a result, or at the function's end.
+        let shape = || [vec![ins(LocalGet(3)), if_(nested(arm(2)), vec![])], rest(1)].concat();
+        let value_block = |body: Vec<StructuredBlock>| {
+            vec![StructuredBlock::Block {
+                block_type: BlockType::Value(crate::wasm::ir::WasmType::I64),
+                body,
+            }]
+        };
+        for mut body in [
+            value_block(shape()),
+            shape(),
+            // A plain block that ends where a block with a result does.
+            value_block(vec![ins(Nop), block(shape())]),
+        ] {
+            let before = format!("{body:?}");
+            assert_eq!(else_the_rest(&mut body), 0, "{before}");
+            assert_eq!(format!("{body:?}"), before);
+        }
+        // Not an arm without a check (a decode's small form, which carries a
+        // value out on the stack), one that makes a call, or one with
+        // another branch.
+        let others: [Vec<StructuredBlock>; 3] = [
+            vec![ins(LocalGet(1)), ins(LocalSet(0)), ins(Br(2))],
+            [vec![ins(Call(7))], arm(2)].concat(),
+            [vec![ins(LocalGet(0)), ins(BrIf(1))], arm(2)].concat(),
+        ];
+        for other in others {
+            assert!(
+                guarded_arm_leaving_for_the_end(&nested(other.clone()), 0).is_none(),
+                "{other:?}"
+            );
+        }
+        assert!(guarded_arm_leaving_for_the_end(&nested(arm(2)), 0).is_some());
     }
 
     /// The same check with the encode the other way round (PR #280 review):

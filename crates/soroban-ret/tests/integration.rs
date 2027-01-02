@@ -10885,6 +10885,103 @@ fn a_loop_with_another_way_out_is_not_given_the_functions_end() {
     assert!(!fn_body_squashed(&src, "f").contains("return 7"), "{src}");
 }
 
+/// aqua-rewards' `set_rewards_config` checks a new configuration twice: `if
+/// tps != 0 { if expired_at != stored { if now > expired_at { fail(PastTime)
+/// }; br 2 } fail(SameRewardsConfig) }`. The arm with the time check leaves
+/// past the sequence its `if` is in, and that branch was not followed: a
+/// new expiry ran on into `SameRewardsConfig`. The failure after the `if`
+/// is the guard, and the time check follows it (issue #68).
+#[test]
+fn aqua_rewards_checks_a_new_reward_expiry_for_the_same_and_for_the_past() {
+    cov_mark::check!(guard_before_an_arm_leaving_for_the_end);
+    let aqua = decompile(include_bytes!(
+        "../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm"
+    ))
+    .expect("aqua-rewards should decompile");
+    let flat = fn_body_squashed(&aqua, "set_rewards_config");
+    assert!(
+        flat.contains(
+            ".expired_at { panic_with_error!(&env, RewardsError::SameRewardsConfig); } \
+             if env.ledger().timestamp() > expired_at { \
+             panic_with_error!(&env, RewardsError::PastTimeNotAllowed); } }"
+        ),
+        "{flat}"
+    );
+    assert!(flat.contains("if expired_at == env"), "{flat}");
+}
+
+/// `f(a: u64, b: u64) -> u64` on a small module, with `body` as its code.
+fn lift_f_of_two_u64(body: &str) -> String {
+    let wat = format!(
+        r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\00\06")
+      (import "env" "w" (func $w (param i64)))
+      (import "x" "5" (func $fail (param i64) (result i64)))
+      (func (export "f") (param $a i64) (param $b i64) (result i64)
+        {body}))"#
+    );
+    let wasm = wat::parse_str(&wat).expect("wat assembles");
+    decompile(&wasm).expect("decompile")
+}
+
+/// PR #298 review: an arm that leaves past the block its `if` is in skips
+/// the code after that block. It is not the shape rewritten (the outer
+/// construct is a block, not an `if`), and is left as it was: the write of
+/// key 5 would otherwise be shown on a path that skips it.
+#[test]
+fn an_arm_that_leaves_past_a_block_is_left_as_it_was() {
+    cov_mark::check_count!(guard_before_an_arm_leaving_for_the_end, 0);
+    let src = lift_f_of_two_u64(
+        r#"(block
+          (block
+            (br_if 0 (i64.eq (local.get $a) (i64.const 6)))
+            (if (i64.ne (local.get $b) (i64.const 7)) (then
+              (if (i64.gt_u (local.get $a) (local.get $b)) (then
+                (drop (call $fail (i64.const 4294967299))) (unreachable)))
+              (br 2)))
+            (drop (call $fail (i64.const 8589934595))) (unreachable))
+          (call $w (i64.const 5)))
+        (call $w (i64.const 9))
+        (i64.const 2)"#,
+    );
+    let body = fn_body_squashed(&src, "f");
+    assert!(body.contains("if b != 7 {"), "{src}");
+    assert!(!body.contains("if b == 7 {"), "{src}");
+}
+
+/// PR #298 review: the arm's branch carries a value to a block with a
+/// result. Without the branch the value is lost and the operands under it
+/// shift: the write of key 5 was shown as a write of 5 under key 9. Not
+/// rewritten; the keys stay where they are.
+#[test]
+fn an_arm_that_carries_a_value_out_is_left_as_it_was() {
+    cov_mark::check_count!(guard_before_an_arm_leaving_for_the_end, 0);
+    let wat = r#"(module
+      (@custom "contractspecv0" "\00\00\00\00\00\00\00\00\00\00\00\01\66\00\00\00\00\00\00\02\00\00\00\00\00\00\00\01\61\00\00\00\00\00\00\06\00\00\00\00\00\00\00\01\62\00\00\00\00\00\00\06\00\00\00\01\00\00\00\06")
+      (import "l" "_" (func $put (param i64 i64 i64) (result i64)))
+      (import "x" "5" (func $fail (param i64) (result i64)))
+      (func (export "f") (param $a i64) (param $b i64) (result i64)
+        (drop (call $put (i64.const 38654705668)
+          (call $put (i64.const 21474836484)
+            (block (result i64)
+              (if (i64.ne (local.get $a) (i64.const 6)) (then
+                (if (i64.ne (local.get $b) (i64.const 7)) (then
+                  (if (i64.gt_u (local.get $a) (local.get $b)) (then
+                    (drop (call $fail (i64.const 4294967299))) (unreachable)))
+                  (i64.const 12884901892) (br 2)))
+                (drop (call $fail (i64.const 8589934595))) (unreachable)))
+              (i64.const 30064771076))
+            (i64.const 1))
+          (i64.const 1)))
+        (i64.const 2566)))"#;
+    let wasm = wat::parse_str(wat).expect("wat assembles");
+    let src = decompile(&wasm).expect("decompile");
+    let body = fn_body_squashed(&src, "f");
+    // Key 9 takes the result of the write to key 5, whose value is a hole.
+    assert!(body.contains("&9, &env"), "{src}");
+    assert!(body.contains("(&5, todo!("), "{src}");
+}
+
 /// Issue #68: aqua-rewards writes a reward page from a helper five calls
 /// deep, in a loop of its caller. The helper stores the key's variant in
 /// its frame, copies the key with a routine that switches on the variant,
