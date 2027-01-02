@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — a stored number lost its type (issue #66)
+
+```rust
+// `set(&k, &(n as u64))` of a `u32`, `set(&k, &(n as i128))`: before
+env.storage().persistent().set(&k, &n);
+env.storage().persistent().set(&k, &0);
+// after
+env.storage().persistent().set(&k, &(n as u64));
+env.storage().persistent().set(&k, &(n as i128));
+```
+
+The number in a `Val` has the type its tag says. Where the contract made it
+of a number of another type, the cast was dropped: the entry, the returned
+value, the event or the field had the other type, or did not compile.
+
+- Every conversion between `u32`, `i32`, `u64`, `i64`, `u128` and `i128`
+  parameters is written, also where the SDK's encoding is folded into the
+  shifts around it (`opt-level = 3`), which was a hole.
+- Arithmetic is cast where the contract widens it: `(a + b) as u64` of two
+  `u32`s computed in 32 bits, `a as u64 + b as u64` in 64. With a sign,
+  stored without one, it is cast as a whole: `(a as i64 + b as i64) as u64`.
+  What can be either is a hole.
+- A constant in a struct field, a list or an `i64` entry is the number, with
+  its type: a field of `7` was `1798`, and `-7i64` was stored as an `i32`.
+- The check that a struct argument's field has its type is no longer a test
+  of the field: `if u.e != 4 { panic!() }` refused every other value.
+- aqua-rewards has 37 fewer holes, among them the reserves and fees it sets
+  to zero, and the Blend contracts have 5 fewer.
+
 ### Fixed — an arm that leaves the function was followed by the other (issue #66)
 
 ```rust
