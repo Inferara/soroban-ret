@@ -73,6 +73,19 @@ fn set_and_test(env: &Env, n: u32, k: u32) {
     }
 }
 
+#[inline(never)]
+fn store_the_sum(e: &Env, m: i128, t: i128) {
+    e.storage().persistent().set(&Z, &(m + t));
+}
+
+#[inline(never)]
+fn count_down(e: &Env, mut t: u32) {
+    while t > 0 {
+        e.storage().persistent().set(&Z, &(t));
+        t -= 1;
+    }
+}
+
 #[contract]
 pub struct Skipped;
 
@@ -369,6 +382,15 @@ impl Skipped {
         env.storage().persistent().set(&Z, &(t));
     }
 
+    pub fn helper_in_an_if(env: Env, n: u32, m: u32) {
+        let mut r = 1u32;
+        if m > 3 {
+            r = set_and_return(&env, n, 4);
+        }
+        env.storage().persistent().set(&Z, &(r));
+        set_and_return(&env, m, 8);
+    }
+
     pub fn helper_u64s(env: Env, n: u32, m: u32) {
         let a = set_and_return_u64(&env, n, 4);
         let b = set_and_return_u64(&env, m, 6);
@@ -542,5 +564,58 @@ impl Skipped {
             env.storage().persistent().set(&X, &(n));
         }
         env.storage().persistent().set(&Z, &(t));
+    }
+
+    pub fn bits_counted(env: Env, n: u32, m: u32) {
+        let mut t = 2u32;
+        if n > 5 {
+            env.storage().persistent().set(&X, &(n));
+            t = m.count_ones();
+        }
+        env.storage().persistent().set(&Z, &(t));
+    }
+
+    pub fn sum_that_wraps(env: Env, n: u32, m: u32) {
+        let mut t = 2u32;
+        if n > 5 {
+            env.storage().persistent().set(&X, &(n));
+            t = m.wrapping_add(9);
+        }
+        env.storage().persistent().set(&Z, &(t));
+    }
+
+    pub fn helper_adds_i128s(env: Env, n: u32, m: i128) {
+        let mut t = 2i128;
+        if n > 5 {
+            env.storage().persistent().set(&X, &(n));
+            t = 7;
+        }
+        store_the_sum(&env, m, t);
+    }
+
+    pub fn copy_changed_in_a_loop(env: Env, n: u32, m: u32) {
+        let mut t = 2u32;
+        if n > 5 {
+            env.storage().persistent().set(&X, &(n));
+            t = 7;
+        }
+        let mut k = t;
+        while k < m {
+            env.storage().persistent().set(&Z, &(k));
+            k += 1;
+            if k > 12 {
+                break;
+            }
+        }
+        env.storage().persistent().set(&Y, &(t));
+    }
+
+    pub fn helper_counts_down(env: Env, n: u32) {
+        let mut t = 2u32;
+        if n > 5 {
+            env.storage().persistent().set(&X, &(n));
+            t = 7;
+        }
+        count_down(&env, t);
     }
 }

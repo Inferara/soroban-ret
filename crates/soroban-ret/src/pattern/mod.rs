@@ -8,5 +8,6 @@ pub mod host_calls;
 pub mod lifter;
 pub mod restructure;
 pub mod structurize;
+mod value_flow;
 
 pub use lifter::lift_functions;

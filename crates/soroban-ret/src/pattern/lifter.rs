@@ -18659,7 +18659,6 @@ impl<'a> LiftContext<'a> {
         if leaves && !(self.inline_depth == 0 && acts_beyond_reads(self.wasm_module, body)) {
             return;
         }
-        let bits = computes_with_bits(body);
         for l in 0..pre.len().min(after.len()).min(self.locals.len()) {
             let (was, now) = (&pre[l], &after[l]);
             // What was not known before the block is not where it is skipped.
@@ -18672,10 +18671,13 @@ impl<'a> LiftContext<'a> {
             }
             // Computed in the block, or read there: one that can be written
             // again at its end, or not known.
+            let used =
+                super::value_flow::use_of_local(self.wasm_module, self.function_body, l as u32);
             if leaves
                 || lost
-                || !can_be_joined(self.function_body, l as u32)
-                || !is_a_constant_or_joined(now) && (bits || !can_be_written_again(now))
+                || !used.as_a_whole
+                || !is_a_constant_or_joined(now)
+                    && (!used.set_plainly || !can_be_written_again(now))
             {
                 cov_mark::hit!(value_of_a_skipped_block_is_a_hole);
                 self.locals[l] = a_hole();
@@ -18759,7 +18761,8 @@ impl<'a> LiftContext<'a> {
             if a == b
                 || !is_a_constant_or_joined(a)
                 || !is_a_constant_or_joined(b)
-                || !can_be_joined(self.function_body, l as u32)
+                || !super::value_flow::use_of_local(self.wasm_module, self.function_body, l as u32)
+                    .as_a_whole
             {
                 continue;
             }
@@ -29674,7 +29677,11 @@ fn are_acting_arms(
         acts_beyond_reads(module, acts) && !acts_beyond_reads(module, sets) && {
             let set = values_set(sets);
             let both = |l: &&u32| values_set(acts).contains(l);
-            set.iter().any(|l| both(&l)) && set.iter().filter(both).all(|l| can_be_joined(body, *l))
+            set.iter().any(|l| both(&l))
+                && set
+                    .iter()
+                    .filter(both)
+                    .all(|l| super::value_flow::use_of_local(module, body, *l).as_a_whole)
         }
     };
     ((acts_beyond_reads(module, a) && acts_beyond_reads(module, b))
@@ -29682,46 +29689,6 @@ fn are_acting_arms(
         || sets_beside(b, a))
         && !encodes_in_place(a)
         && !encodes_in_place(b)
-}
-
-/// Whether the local `l` of a function can be a variable where an `if` left
-/// one of two constants in it: what the function does with it is written of a
-/// variable as it is. Not a shift or a mask of it, nor 128-bit arithmetic,
-/// both read off constants or arguments only, and not one a loop changes,
-/// which would be read at its first value (PR #313 review).
-fn can_be_joined(body: &[crate::wasm::ir::WasmInstr], l: u32) -> bool {
-    use crate::wasm::ir::WasmInstr as W;
-    let mut nested: Vec<bool> = Vec::new();
-    for i in body {
-        match i {
-            W::Loop { .. } => nested.push(true),
-            W::Block { .. } | W::If { .. } => nested.push(false),
-            W::End => {
-                nested.pop();
-            }
-            W::LocalSet(k) | W::LocalTee(k) if *k == l && nested.contains(&true) => return false,
-            _ => {}
-        }
-    }
-    let is_64_bits = body
-        .windows(2)
-        .any(|w| matches!(w, [W::I64Const(_), W::LocalSet(k)] if *k == l));
-    leaves_numbers_whole(&body.iter().collect::<Vec<_>>(), is_64_bits)
-}
-
-/// Whether `instrs` do nothing that is not written of a variable as it is:
-/// no shift or mask of the contract's own ([`bits_computed`]), which may be
-/// of the variable through any other local, and where it has 64 bits no
-/// 128-bit arithmetic, whose halves it would be.
-fn leaves_numbers_whole(instrs: &[&crate::wasm::ir::WasmInstr], is_64_bits: bool) -> bool {
-    use crate::wasm::ir::WasmInstr as W;
-    let wide = || {
-        instrs.iter().any(|i| matches!(i, W::I64Xor))
-            || instrs
-                .windows(2)
-                .any(|w| matches!(w, [W::I64ExtendI32U, W::I64Add | W::I64Sub]))
-    };
-    !bits_computed(instrs) && !(is_64_bits && wide())
 }
 
 /// The locals `seq` sets to a constant or to another local.
@@ -29750,9 +29717,10 @@ fn is_a_constant_or_joined(v: &StackVal) -> bool {
             if constant(then_val) && constant(else_val))
 }
 
-/// A value computed from arguments and variables that the output writes as it
-/// is: a sum, a product, a comparison, or the encoding of one. A shift or a
-/// mask is not written, and `m >> 3` would read as `m`.
+/// An argument, a number read, or a comparison of them, which the output
+/// writes at the end of a block as where the contract has it. Arithmetic may
+/// wrap there or have its check elsewhere, and a shift or a mask is not
+/// written: `m >> 3` would read as `m`.
 fn can_be_written_again(v: &StackVal) -> bool {
     if stack_val_contains_unknown(v) || !stack_val_is_pure(v) {
         return false;
@@ -29761,8 +29729,7 @@ fn can_be_written_again(v: &StackVal) -> bool {
         return can_be_written_again(&payload);
     }
     match v {
-        StackVal::BinOp(a, BinOper::Add | BinOper::Sub | BinOper::Mul, b)
-        | StackVal::Compare(a, _, b) => can_be_written_again(a) && can_be_written_again(b),
+        StackVal::Compare(a, _, b) => can_be_written_again(a) && can_be_written_again(b),
         // The number of a 32-bit argument where it is, for a comparison.
         StackVal::BinOp(a, BinOper::And, mask) => {
             to_u64(mask) == Some(0xFFFF_FFFF_0000_0000) && matches!(**a, StackVal::Param(_))
@@ -29783,53 +29750,6 @@ fn can_be_written_again(v: &StackVal) -> bool {
         StackVal::HostCallResult(_) => join_binding(v).is_some() || stack_int_type(v).is_some(),
         _ => true,
     }
-}
-
-/// Whether `seq` computes with the bits of a value: a shift or a mask that
-/// neither takes a number out of its `Val` nor puts it in one. The walk reads
-/// `w >> 35` of a `u32` argument as the argument (PR #313 review: `t = m / 8`
-/// was written `t = m`).
-fn computes_with_bits(seq: &[super::structurize::StructuredBlock]) -> bool {
-    let mut instrs = Vec::new();
-    collect_instrs(seq, &mut instrs);
-    bits_computed(&instrs)
-}
-
-/// [`computes_with_bits`], of instructions.
-fn bits_computed(instrs: &[&crate::wasm::ir::WasmInstr]) -> bool {
-    use crate::wasm::ir::WasmInstr as W;
-    instrs.iter().enumerate().any(|(at, i)| {
-        let by = match at.checked_sub(1).map(|k| instrs[k]) {
-            Some(W::I64Const(k)) => Some(*k as u64),
-            Some(W::I32Const(k)) => Some(u64::from(*k as u32)),
-            _ => None,
-        };
-        match i {
-            W::I64Shl | W::I64ShrU => !matches!(by, Some(8 | 32)),
-            // 63: the sign of a small 128-bit argument.
-            W::I64ShrS => !matches!(by, Some(8 | 32 | 63)),
-            W::I64And => !matches!(
-                by,
-                Some(0xFF | 0xFFFF_FFFF_0000_0000 | 0xFFFF_FFFF_0000_0004 | 0xFFFF_FFFF_0000_0005)
-            ),
-            // The flag of the SDK's loop that fills an event's topics is
-            // only ever 0 or 1, and `& 1` of it is the flag.
-            W::I32And if by == Some(1) => {
-                let flag = match at.checked_sub(2).map(|k| instrs[k]) {
-                    Some(W::LocalGet(k)) => *k,
-                    _ => return true,
-                };
-                let mut sets = instrs
-                    .windows(2)
-                    .filter(|w| matches!(w[1], W::LocalSet(k) | W::LocalTee(k) if *k == flag))
-                    .peekable();
-                sets.peek().is_none() || !sets.all(|w| matches!(w[0], W::I32Const(0 | 1)))
-            }
-            W::I32And => by != Some(0xFF),
-            W::I32Shl | W::I32ShrU | W::I32ShrS | W::I32Xor => true,
-            _ => false,
-        }
-    })
 }
 
 /// Whether the local `l` may be read in `seq` before it is set on the way
@@ -58043,6 +57963,8 @@ mod tests {
                 "cut_to_32_bits",
                 "maybe_stored",
                 "product_as_u64",
+                "bits_counted",
+                "sum_that_wraps",
             ] {
                 let b = body(of, name);
                 assert!(
@@ -58051,6 +57973,12 @@ mod tests {
                     "{name}: {b}"
                 );
             }
+            // What a helper sets in an `if` is known there only.
+            let b = body(of, "helper_in_an_if");
+            assert!(
+                b.contains("((\"z\"),todo!(") && !b.contains("=todo!("),
+                "{b}"
+            );
             for name in ["maybe_seven", "some_either_way"] {
                 let b = body(of, name);
                 assert!(
@@ -58060,15 +57988,22 @@ mod tests {
             }
             // Changed in a loop, shifted, or half of a 128-bit sum: what the
             // function does with it is not written of a variable.
-            for name in ["changed_in_a_loop", "shifted_after"] {
+            for name in [
+                "changed_in_a_loop",
+                "copy_changed_in_a_loop",
+                "helper_counts_down",
+                "shifted_after",
+            ] {
                 let b = body(of, name);
                 assert!(
                     b.contains("((\"z\"),todo!(") && !b.contains("letmut"),
                     "{name}: {b}"
                 );
             }
-            let b = body(of, "sum_of_i128s");
-            assert!(b.contains("todo!(") && !b.contains("letmut"), "{b}");
+            for name in ["sum_of_i128s", "helper_adds_i128s"] {
+                let b = body(of, name);
+                assert!(b.contains("todo!(") && !b.contains("letmut"), "{name}: {b}");
+            }
             // Two such blocks, the second with an `if` of its own: each
             // keeps its test, and the constant compared with is a `u32`.
             let b = body(of, "two_in_a_row");
