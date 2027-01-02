@@ -5,6 +5,7 @@
 //! `Val` has the type of its tag.
 use soroban_sdk::{contract, contractimpl, contracttype, symbol_short, Env, Symbol, Vec};
 
+const X: Symbol = symbol_short!("x");
 const Z: Symbol = symbol_short!("z");
 
 #[contracttype]
@@ -365,5 +366,86 @@ impl Numbers {
 
     pub fn own_shift_compared(env: Env, n: u32, m: u64) -> bool {
         (((n as u64) << 8) | 6) == m
+    }
+
+    pub fn signed_add_as_u64(env: Env, a: i32, b: i32) {
+        env.storage()
+            .persistent()
+            .set(&Z, &((a as i64 + b as i64) as u64));
+    }
+
+    pub fn signed_mul_as_u64(env: Env, a: i32, b: i32) {
+        env.storage()
+            .persistent()
+            .set(&Z, &((a as i64 * b as i64) as u64));
+    }
+
+    pub fn signed_add_const_as_u64(env: Env, a: i32) {
+        env.storage()
+            .persistent()
+            .set(&Z, &((a as i64 + 1000) as u64));
+    }
+
+    pub fn signed_add_as_u128(env: Env, a: i32, b: i32) {
+        env.storage()
+            .persistent()
+            .set(&Z, &((a as i64 + b as i64) as u128));
+    }
+
+    pub fn time_moved(env: Env, b: i32) {
+        env.storage().persistent().set(
+            &Z,
+            &(env
+                .ledger()
+                .timestamp()
+                .checked_add_signed(b as i64)
+                .unwrap()),
+        );
+    }
+
+    pub fn own_max(env: Env, a: u32) {
+        let end = a as u64 + 604800;
+        if end > u32::MAX as u64 {
+            env.storage().persistent().set(&X, &(1u32));
+        }
+        env.storage().persistent().set(&Z, &(end));
+    }
+
+    pub fn own_max_product(env: Env, a: u32) {
+        let end = a as u64 * 1000;
+        if end > u32::MAX as u64 {
+            env.storage().persistent().set(&X, &(1u32));
+        }
+        env.storage().persistent().set(&Z, &(end));
+    }
+
+    pub fn own_max_trap(env: Env, a: u32) {
+        let end = a as u64 + 604800;
+        if end > u32::MAX as u64 {
+            panic!()
+        }
+        env.storage().persistent().set(&Z, &(end));
+    }
+
+    pub fn times_then_u64(env: Env, a: u32) {
+        env.storage().persistent().set(&Z, &((a * 1000) as u64));
+    }
+
+    pub fn if_own_bits(env: Env, n: u32, m: u64) {
+        if (((n as u64) << 8) | 6) > m {
+            env.storage().persistent().set(&Z, &(m));
+        }
+    }
+
+    pub fn if_own_bits_equal(env: Env, n: u32, m: u64) {
+        if (((n as u64) << 8) | 6) == m {
+            env.storage().persistent().set(&Z, &(m));
+        }
+    }
+
+    pub fn if_own_signed_bits(env: Env, n: i32, m: i64) {
+        if (((n as i64) << 8) | 7) < m {
+            env.storage().persistent().set(&Z, &(m));
+        }
     }
 }
