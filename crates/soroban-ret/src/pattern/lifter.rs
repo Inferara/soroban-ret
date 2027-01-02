@@ -22969,9 +22969,21 @@ enum NumberTree {
     /// A constant, of whatever type it is used with.
     Constant(i64),
     /// 64-bit arithmetic on 32-bit numbers: of a 64-bit type it does not
-    /// say. With whether the contract compares the operands, or the sum with
-    /// one, as the check of an unsigned one does.
-    Open(BinOper, Box<NumberTree>, Box<NumberTree>, bool),
+    /// say, but by how the contract tests the operands.
+    Open(BinOper, Box<NumberTree>, Box<NumberTree>, OperandTest),
+}
+
+/// What the contract tests of the operands of 64-bit arithmetic.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum OperandTest {
+    /// Nothing that traps: no check that it is unsigned.
+    None,
+    /// What the check of an unsigned difference, or sum, does: a compare of
+    /// the operands, or of the sum with one of them.
+    Unsigned,
+    /// A trapping test of one that is not read as its check (PR #312 review:
+    /// `a == 0` for `a as u64 * 1000 - 500`).
+    Unclear,
 }
 
 /// Why a value has no [`NumberTree`].
@@ -22989,9 +23001,9 @@ impl NumberTree {
     ///
     /// 64-bit arithmetic on 32-bit numbers stays within an `i64`, so there it
     /// is the contract's whatever its type: with a sign, or for a difference,
-    /// it is written so and cast as a whole. A compare of its operands is the
-    /// check an unsigned difference makes, which traps; a sum with a sign
-    /// stored without one is refused where it is compared like that.
+    /// it is written so and cast as a whole, unless the contract tests the
+    /// operands: that is the check an unsigned one makes, which traps
+    /// ([`OperandTest`]).
     fn into_type(self, ty: &str) -> Option<SorobanExpr> {
         if !self.can_be(ty) {
             return None;
@@ -23019,8 +23031,8 @@ impl NumberTree {
             _ if ty.starts_with('i') => self.can_be(ty),
             NumberTree::Known(_, own) => own.starts_with('u'),
             NumberTree::Constant(k) => *k >= 0,
-            NumberTree::Open(op, a, b, compared) => {
-                (*op != BinOper::Sub || *compared)
+            NumberTree::Open(op, a, b, test) => {
+                (*op != BinOper::Sub || *test == OperandTest::Unsigned)
                     && a.is_cast_by_operand(ty)
                     && b.is_cast_by_operand(ty)
             }
@@ -23028,7 +23040,7 @@ impl NumberTree {
     }
 
     fn can_be(&self, ty: &str) -> bool {
-        let NumberTree::Open(op, a, b, compared) = self else {
+        let NumberTree::Open(op, a, b, test) = self else {
             return true;
         };
         if !(a.can_be(ty) && b.can_be(ty)) {
@@ -23038,11 +23050,12 @@ impl NumberTree {
         match op {
             // `a < b` traps, or is the contract's own: with a sign the
             // difference goes on below zero.
-            BinOper::Sub if *compared => ty.starts_with('u') && !signed,
+            BinOper::Sub if *test == OperandTest::Unsigned => ty.starts_with('u') && !signed,
+            BinOper::Sub if *test == OperandTest::Unclear => false,
             // 64 bits of an `i64` are no 128 without one.
             _ if !signed && *op != BinOper::Sub => true,
             _ if ty == "u128" => false,
-            _ => ty.starts_with('i') || (!*compared && self.fits_an_i64()),
+            _ => ty.starts_with('i') || (*test == OperandTest::None && self.fits_an_i64()),
         }
     }
 
@@ -23129,9 +23142,7 @@ fn number_tree(v: &StackVal, narrow: bool) -> Result<NumberTree, NoTree> {
         return Err(NoTree::NoOneType);
     }
     let narrow = narrow || widened.is_some();
-    // `a <u b`, or for a sum `a + b <u a`.
-    let compared = operands_are_compared(a, b)
-        || (*op == BinOper::Add && (operands_are_compared(v, a) || operands_are_compared(v, b)));
+    let test = operand_test(v, a, *op, b);
     let (a, b) = (number_tree(a, narrow)?, number_tree(b, narrow)?);
     // `a + -5` is `a - 5`.
     let (op, b) = match (op, b) {
@@ -23189,7 +23200,7 @@ fn number_tree(v: &StackVal, narrow: bool) -> Result<NumberTree, NoTree> {
                 _ => T::Known(e, t),
             })
         }
-        (a, b) => Ok(T::Open(op, Box::new(a), Box::new(b), compared)),
+        (a, b) => Ok(T::Open(op, Box::new(a), Box::new(b), test)),
     }
 }
 
@@ -23279,6 +23290,9 @@ struct TrapChecks {
     constants: HashSet<u64>,
     /// The half of a word above 32 bits.
     upper_half: bool,
+    /// Whether one, and whether one that goes on either way, orders two
+    /// values that are no constants.
+    pairs: (bool, bool),
 }
 
 /// Notes the tests of the function `idx` whose one side is a trap: a compare
@@ -23307,6 +23321,32 @@ fn note_trap_checks(module: &WasmModule, idx: u32) {
             matches!(next, Some(W::Unreachable))
         };
         for (at, i) in body.iter().enumerate() {
+            if let W::I32LtU
+            | W::I32LeU
+            | W::I32GtU
+            | W::I32GeU
+            | W::I64LtU
+            | W::I64LeU
+            | W::I64GtU
+            | W::I64GeU = i
+                && !body[at.saturating_sub(2)..at]
+                    .iter()
+                    .any(|i| matches!(i, W::I32Const(_) | W::I64Const(_)))
+            {
+                let used = at + 1 + usize::from(matches!(body.get(at + 1), Some(W::I32Eqz)));
+                let trapping = match body.get(used) {
+                    Some(W::BrIf(d)) => {
+                        traps(used + 1) || branch_target(body, used, *d).is_some_and(traps)
+                    }
+                    Some(W::If { .. }) => traps(used + 1),
+                    _ => false,
+                };
+                if trapping {
+                    t.pairs.0 = true;
+                } else {
+                    t.pairs.1 = true;
+                }
+            }
             let one_side_traps = match i {
                 W::BrIf(d) => traps(at + 1) || branch_target(body, at, *d).is_some_and(traps),
                 W::If { .. } => traps(at + 1),
@@ -23316,7 +23356,9 @@ fn note_trap_checks(module: &WasmModule, idx: u32) {
                 continue;
             }
             let mut test = &body[at.saturating_sub(6)..at];
-            if let [rest @ .., W::I32Eqz] = test {
+            // `x == 0`, or what follows turned around.
+            if let [rest @ .., W::I32Eqz | W::I64Eqz] = test {
+                t.constants.insert(0);
                 test = rest;
             }
             // What is between the test before this one and this one.
@@ -23341,19 +23383,65 @@ fn note_trap_checks(module: &WasmModule, idx: u32) {
     });
 }
 
-/// Whether the contract compares `a` with `b`: the check a difference of two
-/// unsigned numbers makes, or one of its own.
-fn operands_are_compared(a: &StackVal, b: &StackVal) -> bool {
-    if let Some(k) = to_u64(b) {
-        return compared_constants(a, false)
+/// How the contract tests the operands of the 64-bit `v`, `a op b`.
+fn operand_test(v: &StackVal, a: &StackVal, op: BinOper, b: &StackVal) -> OperandTest {
+    let pair = |a: &StackVal, b: &StackVal| {
+        COMPARED.with(|c| {
+            c.borrow()
+                .iter()
+                .any(|(x, y)| (x == a && y == b) || (x == b && y == a))
+        })
+    };
+    // `x <u k`, or `x <=u k - 1`.
+    let below = |x: &StackVal, k: u64| {
+        compared_constants(x, true)
             .iter()
-            .any(|c| (k.saturating_sub(1)..=k).contains(c));
+            .any(|c| (k.saturating_sub(1)..=k).contains(c))
+    };
+    // `a + -5` is `a - 5`.
+    let taken = |k: &StackVal| match (op, to_u64(k).map(|k| k as i64)) {
+        (BinOper::Sub, Some(k)) if k > 0 => Some(k as u64),
+        (BinOper::Add, Some(k)) if k < 0 => Some(k.unsigned_abs()),
+        _ => None,
+    };
+    let unsigned = match (taken(a), taken(b)) {
+        (_, Some(k)) => below(a, k),
+        // `5 - b` traps where `b >u 5`.
+        (Some(k), _) if op == BinOper::Sub => below(b, k.saturating_add(1)),
+        (Some(k), _) => below(b, k),
+        _ if pair(a, b) || (op == BinOper::Add && (pair(v, a) || pair(v, b))) => {
+            // Which of the function's compares of two values traps is not
+            // told apart.
+            match TRAP_CHECKS.with(|t| t.borrow().pairs) {
+                (true, false) => true,
+                (true, true) => return OperandTest::Unclear,
+                (false, _) => false,
+            }
+        }
+        _ => false,
+    };
+    if unsigned {
+        OperandTest::Unsigned
+    } else if has_a_trapping_test(v) {
+        cov_mark::hit!(trapping_test_of_an_operand);
+        OperandTest::Unclear
+    } else {
+        OperandTest::None
     }
-    COMPARED.with(|c| {
-        c.borrow()
-            .iter()
-            .any(|(x, y)| (x == a && y == b) || (x == b && y == a))
-    })
+}
+
+/// Whether the contract compares `v`, or a number in it, with a constant of a
+/// test that traps on one side.
+fn has_a_trapping_test(v: &StackVal) -> bool {
+    match v {
+        StackVal::I32(_) | StackVal::I64(_) => false,
+        StackVal::BinOp(a, BinOper::Add | BinOper::Sub | BinOper::Mul, b) => {
+            !compared_constants(v, true).is_empty()
+                || has_a_trapping_test(a)
+                || has_a_trapping_test(b)
+        }
+        _ => !compared_constants(v, true).is_empty(),
+    }
 }
 
 /// Whether the 64-bit `v` is a sum or product the contract checks to fit 32
@@ -23504,26 +23592,38 @@ fn unfolded_val(word: &StackVal) -> Option<StackVal> {
             }
         }
         StackVal::BinOp(a, BinOper::Add, b) => {
-            let k = to_u64(b)?;
-            let (tag, n) = (k & 0xFF, k >> 8);
-            let StackVal::BinOp(x, BinOper::Shl, by) = &**a else {
+            let k = to_u64(b)? as i64;
+            let (tag, n) = (k as u64 & 0xFF, k >> 8);
+            let ty = small_number_type(tag, 8)?;
+            if n == 0 {
+                return None;
+            }
+            let up = match &**a {
+                StackVal::BinOp(x, BinOper::Shl, by) if to_u64(by) == Some(8) => {
+                    Some((**x).clone())
+                }
+                // `n * 256000 - 127994` is `n * 1000 - 500`.
+                StackVal::BinOp(x, BinOper::Mul, by)
+                    if is_a_number_read(x) && to_u64(by).is_some_and(|k| k & 0xFF == 0) =>
+                {
+                    let by = constant(to_u64(by)? as i64 >> 8);
+                    Some(StackVal::BinOp(x.clone(), BinOper::Mul, by))
+                }
+                _ => None,
+            };
+            let Some(up) = up.filter(|_| matches!(ty, "u64" | "i64")) else {
                 // A number the walk carried through a shift it does not
                 // read, with more than one constant folded into the word.
-                return (small_number_type(tag, 8).is_some()
-                    && n != 0
-                    && stack_int_type(a).is_some_and(narrow_int))
-                .then(|| {
+                let narrow = |v: &StackVal| stack_int_type(v).is_some_and(narrow_int);
+                let folded = narrow(a)
+                    || matches!(&**a, StackVal::BinOp(x, _, k) if narrow(x) && to_u64(k).is_some());
+                return folded.then(|| {
                     cov_mark::hit!(encoded_sum_not_read);
                     a_hole()
                 });
             };
-            if to_u64(by) != Some(8) || n == 0 || n > i64::MAX as u64 >> 8 {
-                return None;
-            }
-            let ty = small_number_type(tag, 8).filter(|ty| matches!(*ty, "u64" | "i64"))?;
-            stack_int_type(x)?;
             cov_mark::hit!(sum_encoded_in_one_step);
-            let sum = StackVal::BinOp(x.clone(), BinOper::Add, constant(n as i64));
+            let sum = StackVal::BinOp(Shared::new(up), BinOper::Add, constant(n));
             Some(encoded(number_as(&sum, ty), 8, tag))
         }
         _ => None,
@@ -57502,6 +57602,7 @@ mod tests {
         cov_mark::check!(arithmetic_checked_in_32_bits);
         cov_mark::check!(unsigned_difference_of_narrow_numbers);
         cov_mark::check!(signed_arithmetic_cast_as_a_whole);
+        cov_mark::check!(trapping_test_of_an_operand);
         cov_mark::check!(number_that_looks_encoded);
         let z = bodies_of(include_bytes!(
             "../../../../tests/fixtures/sdk30_1/test_number_types.wasm"
@@ -57555,6 +57656,18 @@ mod tests {
         both("own_max_product", "&(aasu64*1000)");
         both("own_max_trap", "(a+604800)asu64");
         both("times_then_u64", "(a*1000)asu64");
+        // A difference with a constant, by its check (round 3): checked, it
+        // traps below zero, and without the check it has a sign.
+        both("checked_minus_const", "aasu64-1000");
+        both("checked_minus_one", "aasu64-1)");
+        both("sum_minus_const", "basu64+aasu64-500");
+        hole_or("const_minus_checked", "5000-aasu64");
+        both("signed_minus_const", "(aasi64-1000)asu64");
+        both("signed_product_minus_const", "aasi64*1000-500");
+        // `a == 0` is its check, and is not read as one.
+        both("product_minus_const", "todo!(");
+        // The contract's own test of the same constant, that goes on.
+        both("own_below_const", "(aasi64-1000)asu64");
         // A test that is not read is a hole, not gone.
         for name in ["if_own_bits", "if_own_bits_equal", "if_own_signed_bits"] {
             both(name, "iftodo!(");
@@ -57604,7 +57717,10 @@ mod tests {
         assert_eq!(of(&sum("i", "b"), "u64"), "((i+basi64))asu64");
         assert_eq!(of(&sum("t", "i"), "u64"), "todo!(\"unknownvalue\")");
         // The check an unsigned sum makes: which one it is is not known.
+        TRAP_CHECKS.with(|t| *t.borrow_mut() = TrapChecks::default());
         note_compared(&sum("n", "b"), &StackVal::Param("n".into()));
+        assert_eq!(of(&sum("n", "b"), "u64"), "((nasi64+basi64))asu64");
+        TRAP_CHECKS.with(|t| t.borrow_mut().pairs = (true, false));
         assert_eq!(of(&sum("n", "b"), "u64"), "todo!(\"unknownvalue\")");
         assert_eq!(of(&sum("n", "b"), "i64"), "(nasi64+basi64)");
     }

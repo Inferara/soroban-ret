@@ -448,4 +448,53 @@ impl Numbers {
             env.storage().persistent().set(&Z, &(m));
         }
     }
+
+    pub fn checked_minus_const(env: Env, a: u32) {
+        env.storage()
+            .persistent()
+            .set(&Z, &((a as u64 - 1000) as u64));
+    }
+
+    pub fn checked_minus_one(env: Env, a: u32) {
+        env.storage().persistent().set(&Z, &((a as u64 - 1) as u64));
+    }
+
+    pub fn signed_minus_const(env: Env, a: u32) {
+        env.storage()
+            .persistent()
+            .set(&Z, &((a as i64 - 1000) as u64));
+    }
+
+    pub fn const_minus_checked(env: Env, a: u32) {
+        env.storage()
+            .persistent()
+            .set(&Z, &((5000 - a as u64) as u64));
+    }
+
+    pub fn sum_minus_const(env: Env, a: u32, b: u32) {
+        env.storage()
+            .persistent()
+            .set(&Z, &((a as u64 + b as u64 - 500) as u64));
+    }
+
+    pub fn product_minus_const(env: Env, a: u32) {
+        env.storage()
+            .persistent()
+            .set(&Z, &((a as u64 * 1000 - 500) as u64));
+    }
+
+    pub fn signed_product_minus_const(env: Env, a: u32) {
+        env.storage()
+            .persistent()
+            .set(&Z, &((a as i64 * 1000 - 500) as i64));
+    }
+
+    pub fn own_below_const(env: Env, a: u32) {
+        if a < 1000 {
+            env.storage().persistent().set(&X, &(1u32));
+        }
+        env.storage()
+            .persistent()
+            .set(&Z, &((a as i64 - 1000) as u64));
+    }
 }
