@@ -7,6 +7,81 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — an arm that leaves the function was followed by the other (issue #66)
+
+```rust
+// `if has(&w) { set(x, 1); n } else { set(w, 2); 7 }` at `opt-level = 3`: before
+env.storage().persistent().set(&symbol_short!("w"), &2u32);
+env.storage().persistent().set(&symbol_short!("x"), &1u32);
+n
+// after
+if !env.storage().persistent().has(&symbol_short!("w")) {
+    env.storage().persistent().set(&symbol_short!("w"), &2u32);
+    return 7;
+}
+env.storage().persistent().set(&symbol_short!("x"), &1u32);
+n
+```
+
+At `opt-level = 3` the block that checks the arguments is around the first
+arm, which returns from inside it, and the other arm comes after that
+block. Both ran, and the test was lost.
+
+- A `Result<u32, E>` encoded by the SDK's out-of-line helper keeps its
+  status. The function returned `Ok(1)` where the contract fails with its
+  error 1.
+- A contract error is no longer raised a second time behind the store its
+  check guards: `if n > 3 { panic_with_error!(..) } set(..)` always failed.
+- What two arms leave for the code after them is the value it is, with its
+  type: a constant was written as its encoded word (`var = 4294967300` for
+  an index of 1, `25611` for an `i128` of 100), a number stored later as an
+  `i32`, and a test kept as a number as a `bool`. One stored as a wider type
+  keeps its own and is cast there, and two arms of different types share the
+  wider. What a helper's arms write to its caller's memory is a hole, not
+  the last arm's.
+- A returned `i128` or `u128` constant is the number, not its encoded word.
+- `n + 1` keeps its overflow check, `n == u32::MAX`, which read as
+  `n == 0`, and the trap at the end of an arm.
+- A stored number tested with `==` is compared with the number:
+  `== 8589934592` for `== 2`.
+- Blend's `set_reserve` checks the queued change is unlocked
+  (`InitNotUnlocked`) before it removes it and writes the reserve, as the
+  contract does, and adds the reserve to the list only where it is new.
+
+### Fixed — an `if .. else ..` in a build without `wasm-opt` ran both arms (issue #66)
+
+```rust
+// `if has(&w) { set(x, 1) } else { set(w, 2) }`: before
+if !env.storage().persistent().has(&symbol_short!("w")) {
+    env.storage().persistent().set(&symbol_short!("w"), &2u32);
+}
+env.storage().persistent().set(&symbol_short!("x"), &1u32);
+// after
+if env.storage().persistent().has(&symbol_short!("w")) {
+    env.storage().persistent().set(&symbol_short!("x"), &1u32);
+} else {
+    env.storage().persistent().set(&symbol_short!("w"), &2u32);
+}
+```
+
+rustc lays out an `if` with two arms as one block in another, and the
+jump from the first arm over the second was read as no jump. The second
+arm ran on every path, with no hole. It happened on a stored key, a
+stored value, an `i128` or an address, in a function or a helper, in
+builds not passed through `wasm-opt`, which writes the `if` itself. The
+24 mainnet contracts are all optimized and do not change.
+
+- The same for an error returned ahead of a store: `if a <= 0 { return
+  Err(..) }`, `if paused { return Err(..) }` and two `helper(..)?` in a
+  row. The function returned the error on success, or never.
+- An arm that stores and returns a value keeps its `return`.
+- A switch on a number or a flag the function is given is read as its
+  tests, `if !f { .. }` where `match f { 0 => .. }` did not compile.
+- `match n { 1 => .., 2 => .. }` tests `n == 1`, where `n - 1 == 0` trapped
+  for `n` of 0.
+- A stored value compared with a number is read with its type, which the
+  contract's own check of it proves: `get::<_, u32>(..)`.
+
 ### Fixed — a storage key of a two-variant enum was written as the other variant (issue #68)
 
 ```rust

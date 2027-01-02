@@ -391,6 +391,31 @@ Two more whose check went missing from the output altogether
   store alone; they read `if a.len() != b.len()` and `if n >= 4 &&
   items.len() != 5`
   (`sdk30_1_check_that_branches_around_a_shared_panic_is_kept`). No hole.
+- `test_arm_exits.wasm` (`tests/fixtures-src/arm_exits`): `if .. else ..`
+  whose arms leave the function, nested, in a loop, and on joined tests, at
+  `opt-level = 3`, where the first arm returns from inside the block that
+  checks the arguments and the other comes after it
+  (`an_arm_that_returns_is_not_followed_by_the_other`).
+- `test_result_arms.wasm` (`tests/fixtures-src/result_arms`): a
+  `Result<u32, E>` whose arms return a value or an error through the SDK's
+  out-of-line encoding, an arm that fails ahead of a store, and arms that
+  pick an element, a key or a number for the code after them
+  (`a_result_is_encoded_by_its_status`,
+  `what_two_arms_pick_is_the_value_or_a_hole`). Neither is passed through
+  `wasm-opt`: `scripts/build-fixtures-sdk.sh 30.1.0 arm_exits result_arms`
+  with stellar-cli 30.0.1, which runs none.
+- `test_arm_values.wasm` (`tests/fixtures-src/arm_values`): a value two arms
+  pick, each ahead of a store of its own, and the code after them stores,
+  returns, publishes, indexes or calls with, for each type with a small
+  `Val` and as a wider type than its own. The encoded word was stored
+  (`a_constant_two_arms_pick_is_written_with_its_type`). Built as the two
+  above.
+- `test_else_arms.wasm` (`tests/fixtures-src/else_arms`): ordinary `if ..
+  else ..` on each kind of test a contract makes, errors returned ahead of a
+  store, and the same `if` in a helper. Not passed through `wasm-opt`
+  (`scripts/build-fixtures-sdk.sh 30.1.0 else_arms` with stellar-cli 30.0.1,
+  which runs none), so an `if` with two arms is one block in another. Both
+  arms ran (`an_if_else_laid_out_as_blocks_runs_one_arm`).
 - `test_pair_key.wasm` (`tests/fixtures-src/pair_key`): a storage key made
   of two addresses a helper puts in order (`match a.cmp(&b)`, a switch whose
   arms only store), with an error for two equal ones. The key's enum has two

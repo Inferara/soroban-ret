@@ -1867,12 +1867,11 @@ pub fn generate_stmt_result_wrapped(stmt: &SorobanStmt) -> TokenStream {
             let e = generate_expr(expr);
             if is_error_like_expr(expr) {
                 quote! { return Err(#e); }
+            } else if matches!(expr, SorobanExpr::Void) {
+                quote! { return Ok(()); }
             } else if matches!(
                 expr,
-                SorobanExpr::Void
-                    | SorobanExpr::UnknownVal
-                    | SorobanExpr::CyclicSlot { .. }
-                    | SorobanExpr::Panic
+                SorobanExpr::UnknownVal | SorobanExpr::CyclicSlot { .. } | SorobanExpr::Panic
             ) {
                 quote! { return #e; }
             } else {
@@ -2426,11 +2425,15 @@ fn is_never_rooted(e: &SorobanExpr) -> bool {
 /// uninferable by a bare `!`).
 /// `e` renders as an `as` cast (not one of the `CastAs` turbofish forms).
 fn is_as_cast(e: &SorobanExpr) -> bool {
-    matches!(e, SorobanExpr::CastAs { value, .. }
-    if !matches!(
-        value.as_ref(),
-        SorobanExpr::StorageGet { .. } | SorobanExpr::CollectionNew(_)
-    ))
+    match e {
+        SorobanExpr::CastAs { value, .. } => !matches!(
+            value.as_ref(),
+            SorobanExpr::StorageGet { .. } | SorobanExpr::CollectionNew(_)
+        ),
+        // Renders as its value.
+        SorobanExpr::ValConvert { value, .. } => is_as_cast(value),
+        _ => false,
+    }
 }
 
 /// The element type `T` of a receiver the IR types `Vec<T>`: a storage read
@@ -5179,11 +5182,11 @@ mod generate_stmt_tests {
     // -------- generate_stmt_result_wrapped with control flow --------
 
     #[test]
-    fn stmt_result_wrapped_void_return_passes_through() {
+    fn stmt_result_wrapped_void_return_is_ok_unit() {
         let stmt = SorobanStmt::Return(Some(SorobanExpr::Void));
         let out = collapse(&s(generate_stmt_result_wrapped(&stmt)));
-        // Void/UnknownVal/Panic skip Ok() wrapping.
-        assert_eq!(out, "return () ;");
+        // An early `return ();` does not compile in a `Result` function.
+        assert_eq!(out, "return Ok (()) ;");
     }
 
     #[test]

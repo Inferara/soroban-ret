@@ -2041,6 +2041,7 @@ pub fn restructure_regions(
             bools: bool_locals,
             i128s: i128_locals,
             u32s: None,
+            acting_arms: None,
         },
         loop_call,
         None,
@@ -2060,6 +2061,86 @@ pub struct ParamLocals<'a> {
     /// branches on one compared with a constant, in a function made only of
     /// tests read exactly; see [`reads_only_proven_tests`]).
     pub u32s: Option<U32Tests<'a>>,
+    /// Whether two pieces of code are the arms of an `if` of the contract's
+    /// own, each doing something the output must show. Given, a region laid
+    /// out as `if c { A } else { B }` is rewritten where its arms are (see
+    /// [`is_two_acting_arms`]).
+    pub acting_arms: Option<ActingArms<'a>>,
+}
+
+/// Whether two pieces of code are the arms of a contract's own `if`.
+pub type ActingArms<'a> = &'a dyn Fn(&[StructuredBlock], &[StructuredBlock]) -> bool;
+
+/// Whether the body of a block is an `if` with two arms as a compiler lays
+/// it out, `block { ..; A; br 1 } B`, and they are `arms`. However `c` is
+/// made: a test of several parts leaves the inner block by branches from
+/// inside another (`get(&k).unwrap_or(0) > 7`). And however deep `A` is: at
+/// `opt-level = 3` a block for the checks of the arguments is around it, and
+/// it leaves by `br 2`.
+fn is_two_acting_arms(body: &[StructuredBlock], arms: ActingArms<'_>) -> bool {
+    use StructuredBlock as SB;
+    fn jumps_to(seq: &[StructuredBlock], label: u32) -> bool {
+        seq.iter().any(|b| match b {
+            SB::Instruction(WasmInstr::Br(k)) => *k == label,
+            SB::Block { body, .. } | SB::Loop { body, .. } => jumps_to(body, label + 1),
+            SB::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => jumps_to(then_body, label + 1) || jumps_to(else_body, label + 1),
+            _ => false,
+        })
+    }
+    body.iter().enumerate().any(|(at, b)| {
+        matches!(b, SB::Block { block_type: BlockType::Empty, body: inner }
+            if (jumps_to(inner, 1) || has_return(inner)) && arms(inner, &body[at + 1..]))
+    })
+}
+
+/// Whether a block inside a region's body, `depth` blocks deep, has the two
+/// arms of an `if` ([`is_two_acting_arms`]) and a branch to the region's own
+/// end. That block alone cannot be rewritten, as the branch joins outside
+/// it: the region with both can (issue #66: `if c { A; v } else { B; if d {
+/// Err } else { w } }`, whose error path skips the encoding of a value).
+fn holds_arms_that_leave_for_its_end(
+    body: &[StructuredBlock],
+    depth: u32,
+    arms: ActingArms<'_>,
+) -> bool {
+    use StructuredBlock as SB;
+    fn branches_to(seq: &[StructuredBlock], label: u32) -> bool {
+        seq.iter().any(|b| match b {
+            SB::Instruction(WasmInstr::Br(k) | WasmInstr::BrIf(k)) => *k == label,
+            SB::Block { body, .. } | SB::Loop { body, .. } => branches_to(body, label + 1),
+            SB::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => branches_to(then_body, label + 1) || branches_to(else_body, label + 1),
+            _ => false,
+        })
+    }
+    body.iter().any(|b| {
+        matches!(b, SB::Block { block_type: BlockType::Empty, body: inner }
+            if (is_two_acting_arms(inner, arms) && branches_to(inner, depth + 1))
+                || holds_arms_that_leave_for_its_end(inner, depth + 1, arms))
+    })
+}
+
+/// Whether `seq` has a `return`, at any depth: an arm that leaves the
+/// function where another jumps past the other arm.
+fn has_return(seq: &[StructuredBlock]) -> bool {
+    use StructuredBlock as SB;
+    seq.iter().any(|b| match b {
+        SB::Instruction(WasmInstr::Return) => true,
+        SB::Block { body, .. } | SB::Loop { body, .. } => has_return(body),
+        SB::IfElse {
+            then_body,
+            else_body,
+            ..
+        } => has_return(then_body) || has_return(else_body),
+        _ => false,
+    })
 }
 
 /// What [`reads_only_proven_tests`] needs to know of the module.
@@ -2193,7 +2274,11 @@ pub fn restructure_regions_with_locals(
                 && locals
                     .u32s
                     .is_some_and(|t| reads_only_proven_tests(rbody, &t) == Some(true));
-            let otherwise = calls_user_code(rbody, user_call)
+            let otherwise = locals.acting_arms.is_some_and(|arms| {
+                is_two_acting_arms(rbody, arms)
+                    || holds_arms_that_leave_for_its_end(rbody, 0, arms)
+                    || (has_return(rbody) && arms(rbody, info.after))
+            }) || calls_user_code(rbody, user_call)
                 || branches_on_user_bool(rbody, locals.bools)
                 || reads_local(rbody, locals.i128s)
                 || (has_escaping_loop(rbody) && calls_user_code(rbody, loop_call));
@@ -2576,6 +2661,8 @@ fn rewrite_guards(
 /// What [`restructure_regions`] knows about one `block`.
 struct BlockInfo<'a> {
     item: &'a StructuredBlock,
+    /// What follows it in its sequence.
+    after: &'a [StructuredBlock],
     /// The labels outside it, outermost first (as [`Builder::build`] sees
     /// them).
     labels: Vec<Label>,
@@ -2592,7 +2679,7 @@ fn collect_block_contexts<'a>(
     a: &Builder,
     out: &mut HashMap<*const StructuredBlock, BlockInfo<'a>>,
 ) {
-    for item in seq {
+    for (at, item) in seq.iter().enumerate() {
         match item {
             StructuredBlock::Block { body, .. } => {
                 let p: *const StructuredBlock = item;
@@ -2600,6 +2687,7 @@ fn collect_block_contexts<'a>(
                     p,
                     BlockInfo {
                         item,
+                        after: &seq[at + 1..],
                         labels: labels.clone(),
                         ancestors: ancestors.clone(),
                     },
@@ -3976,6 +4064,106 @@ fn lands_on_a_trap(seq: &[StructuredBlock]) -> bool {
     })
 }
 
+/// In a helper that returns nothing, `if c { A } else { B }` as a compiler
+/// lays it out, one block in another, or one block at the helper's top:
+///
+/// ```text
+/// block                                     block
+///   block  pre; br_if 0 (not c); A; br 1  end    pre; br_if 0 (not c); A; return
+///   B                                       end
+/// end                                       B
+/// ```
+///
+/// The walk reads neither the `br 1` nor the `return` as an exit, so `B`
+/// ran after `A` on every path (issue #66: both stores of `if has(&k) {
+/// set(w) } else { set(x) }`, in every build not passed through `wasm-opt`,
+/// which writes the `if` itself). Written as the `if` it is, innermost
+/// first. Only where `arms` says that both do something the output must
+/// show: an `if` that only picks a value is read off its own shape by the
+/// recognizers of the SDK's conversions. And only where the one branch to
+/// `B` is that `br_if`. Returns how many it rewrote.
+///
+/// A function of its own is rebuilt by [`restructure_regions`] instead.
+pub fn helper_blocks_as_if_else(body: &mut Vec<StructuredBlock>, arms: ActingArms<'_>) -> usize {
+    let mut n = nested_blocks_as_if_else(body, arms);
+    if let Some(new_body) = two_arms(body, &WasmInstr::Return, arms) {
+        *body = new_body;
+        n += 1;
+    }
+    n
+}
+
+/// The blocks in `seq` laid out as [`helper_blocks_as_if_else`] says.
+fn nested_blocks_as_if_else(seq: &mut [StructuredBlock], arms: ActingArms<'_>) -> usize {
+    use StructuredBlock as SB;
+    let mut n = 0;
+    for b in seq.iter_mut() {
+        match b {
+            SB::Block { block_type, body } => {
+                n += nested_blocks_as_if_else(body, arms);
+                if matches!(block_type, BlockType::Empty)
+                    && let Some(new_body) = two_arms(body, &WasmInstr::Br(1), arms)
+                {
+                    *body = new_body;
+                    n += 1;
+                }
+            }
+            SB::Loop { body, .. } => n += nested_blocks_as_if_else(body, arms),
+            SB::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                n += nested_blocks_as_if_else(then_body, arms);
+                n += nested_blocks_as_if_else(else_body, arms);
+            }
+            _ => {}
+        }
+    }
+    n
+}
+
+/// `body`, a block in it ending in `exit`, with that block's code and what
+/// follows it as the two arms of an `if`.
+fn two_arms(
+    body: &[StructuredBlock],
+    exit: &WasmInstr,
+    arms: ActingArms<'_>,
+) -> Option<Vec<StructuredBlock>> {
+    use StructuredBlock as SB;
+    let leaves = |b: Option<&SB>| match (b, exit) {
+        (Some(SB::Instruction(WasmInstr::Br(k))), WasmInstr::Br(to)) => k == to,
+        (Some(SB::Instruction(WasmInstr::Return)), WasmInstr::Return) => true,
+        _ => false,
+    };
+    let at = body.iter().position(
+        |b| matches!(b, SB::Block { block_type: BlockType::Empty, body } if leaves(body.last())),
+    )?;
+    let SB::Block { body: inner, .. } = &body[at] else {
+        return None;
+    };
+    let test = inner
+        .iter()
+        .position(|b| matches!(b, SB::Instruction(WasmInstr::BrIf(0))))?;
+    let (pre, arm) = (&inner[..test], &inner[test + 1..inner.len() - 1]);
+    let rest = &body[at + 1..];
+    if !arms(arm, rest) {
+        return None;
+    }
+    // `pre` moves out of the inner block; the arm changes that block for
+    // the `if`. Neither may branch to where the block ended, `B`.
+    let pre = unshift_branches(pre, 0)?;
+    unshift_branches(arm, 0)?;
+    let mut out = body[..at].to_vec();
+    out.extend(pre);
+    out.push(SB::IfElse {
+        block_type: BlockType::Empty,
+        then_body: shift_free_branches(rest, 0)?,
+        else_body: arm.to_vec(),
+    });
+    Some(out)
+}
+
 /// `seq` with every branch past its own labels (a target `>= depth`)
 /// moved one label further out; `None` for a `br_table` with such a
 /// target.
@@ -4044,6 +4232,76 @@ mod tests {
     fn blk() -> WasmInstr {
         Block {
             block_type: BlockType::Empty,
+        }
+    }
+
+    /// Two arms laid out as blocks are an `if`: the arm the `br_if` skips
+    /// to is its `then`, one label deeper, and the code before the test
+    /// moves out of the block it was in.
+    #[test]
+    fn two_arms_laid_out_as_blocks_are_an_if() {
+        use WasmInstr as W;
+        let i = StructuredBlock::Instruction;
+        let block = |body: Vec<StructuredBlock>| StructuredBlock::Block {
+            block_type: BlockType::Empty,
+            body,
+        };
+        let acts = |a: &[StructuredBlock], b: &[StructuredBlock]| {
+            let calls = |s: &[StructuredBlock]| {
+                s.iter()
+                    .any(|b| matches!(b, StructuredBlock::Instruction(W::Call(_))))
+            };
+            calls(a) && calls(b)
+        };
+        let laid_out = |exit: W, arm: W| {
+            vec![
+                block(vec![
+                    i(W::BrIf(2)),
+                    i(W::LocalGet(0)),
+                    i(W::BrIf(0)),
+                    i(arm),
+                    i(exit),
+                ]),
+                i(W::Call(2)),
+                i(W::BrIf(1)),
+            ]
+        };
+        let want = vec![
+            i(W::BrIf(1)),
+            i(W::LocalGet(0)),
+            StructuredBlock::IfElse {
+                block_type: BlockType::Empty,
+                then_body: vec![i(W::Call(2)), i(W::BrIf(2))],
+                else_body: vec![i(W::Call(1))],
+            },
+        ];
+        // In a block, left by `br 1`.
+        let mut seq = vec![block(laid_out(W::Br(1), W::Call(1)))];
+        assert_eq!(helper_blocks_as_if_else(&mut seq, &acts), 1);
+        assert_eq!(
+            format!("{seq:?}"),
+            format!("{:?}", vec![block(want.clone())])
+        );
+        // At the helper's top, left by `return`.
+        let mut seq = laid_out(W::Return, W::Call(1));
+        assert_eq!(helper_blocks_as_if_else(&mut seq, &acts), 1);
+        assert_eq!(format!("{seq:?}"), format!("{want:?}"));
+        // An arm that does nothing, a `br 1` at the top, and a second way
+        // to the other arm are left as they are.
+        for mut seq in [
+            laid_out(W::Return, W::Nop),
+            laid_out(W::Br(1), W::Call(1)),
+            {
+                let mut seq = laid_out(W::Return, W::Call(1));
+                if let StructuredBlock::Block { body, .. } = &mut seq[0] {
+                    body.insert(4, i(W::BrIf(0)));
+                }
+                seq
+            },
+        ] {
+            let before = format!("{seq:?}");
+            assert_eq!(helper_blocks_as_if_else(&mut seq, &acts), 0);
+            assert_eq!(format!("{seq:?}"), before);
         }
     }
 

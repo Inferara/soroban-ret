@@ -449,7 +449,20 @@ const EXECUTED_FN_FLOOR: usize = 616;
 /// 22214 with the `pair_key` fixture (issue #68): 104 of its 976 cases stop
 /// at a hole, in `key_of`, which hands its argument back, and `mark_once`,
 /// for two equal addresses. Its other cases match the contract.
-const HOLE_CASE_CEILING: usize = 22214;
+///
+/// 22398 with the `else_arms` fixture (issue #66): 184 of its 1200 cases stop
+/// at a hole, all in `twice`, whose error is not read for two equal
+/// addresses. Its other twelve functions match the contract in every case.
+///
+/// 22646 with the `arm_exits` and `result_arms` fixtures (issue #66): 24 of
+/// 1352 cases stop at a hole in `each`, a loop over a list, and 224 of 792
+/// in `result` and `second`, whose error is not read, and `by_helper`, whose
+/// helper's result is not.
+///
+/// 23192 with the `arm_values` fixture (issue #66): 546 of 3136 cases stop
+/// at a hole, an `i128` or a `bool` two arms pick as constants, a `u64` made
+/// an `i128`, a length, a sum made wider, and two numbers no type holds.
+const HOLE_CASE_CEILING: usize = 23192;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -583,7 +596,16 @@ const HOLE_CASE_CEILING: usize = 22214;
 /// 232: soroswap-factory's `pair_exists` reaches none (issue #68).
 ///
 /// 234: `key_of` and `mark_once` of the `pair_key` fixture (issue #68).
-const HOLE_FN_CEILING: usize = 234;
+///
+/// 235: `twice` of the `else_arms` fixture (issue #66).
+///
+/// 239: `each` of the `arm_exits` fixture, and `result`, `second` and
+/// `by_helper` of `result_arms` (issue #66).
+///
+/// 248: `bools`, `event`, `flag_bool`, `i128s`, `length`, `ret_i128`,
+/// `sum_narrow`, `u64to128` and `unfit` of the `arm_values` fixture (issue
+/// #66).
+const HOLE_FN_CEILING: usize = 248;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against
