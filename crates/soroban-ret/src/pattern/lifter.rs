@@ -18651,6 +18651,7 @@ impl<'a> LiftContext<'a> {
         if leaves && !(self.inline_depth == 0 && acts_beyond_reads(self.wasm_module, body)) {
             return;
         }
+        let bits = computes_with_bits(body);
         for l in 0..pre.len().min(after.len()).min(self.locals.len()) {
             let (was, now) = (&pre[l], &after[l]);
             if was == now || !is_a_constant_or_joined(was) {
@@ -18661,7 +18662,7 @@ impl<'a> LiftContext<'a> {
             }
             // Computed in the block, or read there: one that can be written
             // again at its end, or not known.
-            if leaves || !is_a_constant_or_joined(now) && !can_be_written_again(now) {
+            if leaves || !is_a_constant_or_joined(now) && (bits || !can_be_written_again(now)) {
                 cov_mark::hit!(value_of_a_skipped_block_is_a_hole);
                 self.locals[l] = StackVal::Unknown;
                 continue;
@@ -18671,6 +18672,7 @@ impl<'a> LiftContext<'a> {
             let name = format!("var_{id}");
             let value = |v: &StackVal| stack_val_to_arith_expr(v, self.params, self.registry, None);
             JoinUses::arms(id, was, now);
+            JoinUses::with(|u| u.beside_code.insert(id));
             self.stmts.push(SorobanStmt::Let {
                 name: name.clone(),
                 mutable: true,
@@ -18737,6 +18739,7 @@ impl<'a> LiftContext<'a> {
             let name = format!("var_{id}");
             let value = |v: &StackVal| stack_val_to_arith_expr(v, self.params, self.registry, None);
             JoinUses::arms(id, a, b);
+            JoinUses::with(|u| u.beside_code.insert(id));
             self.stmts.push(SorobanStmt::Let {
                 name: name.clone(),
                 mutable: true,
@@ -22615,6 +22618,9 @@ struct JoinUses {
     /// Set by some arm to a sum that is not encoded: as a `Val` it is not
     /// the number it reads as (`n + 262` for an encoded `n + 1`).
     raw_sums: HashSet<u32>,
+    /// Set where code the output shows runs between the set and the use: a
+    /// hole there would end the call ahead of that code.
+    beside_code: HashSet<u32>,
 }
 
 impl JoinUses {
@@ -24139,7 +24145,11 @@ enum JoinedAs {
 /// uses it for ([`JoinUses`]): a `Val`'s as the value it encodes, a number's
 /// with its type. One that is neither for sure, yet stands for a value, is a
 /// hole where it is set. An operand alone keeps the constant as it is.
-fn write_joined_constants(stmts: &mut Vec<SorobanStmt>, registry: &TypeRegistry) {
+fn write_joined_constants(
+    stmts: &mut Vec<SorobanStmt>,
+    return_type: &Option<ScSpecTypeDef>,
+    registry: &TypeRegistry,
+) {
     let mut uses = JoinUses::with(std::mem::take);
     let mut places = JoinPlaces::default();
     places.stmts(stmts);
@@ -24168,12 +24178,29 @@ fn write_joined_constants(stmts: &mut Vec<SorobanStmt>, registry: &TypeRegistry)
             break;
         }
     }
-    let untyped: HashSet<u32> = uses
+    let mut untyped: HashSet<u32> = uses
         .vals
         .intersection(&uses.raw_sums)
         .chain(&uses.unclear)
         .copied()
         .collect();
+    // `None` beside `Some(..)`: the `Val` of one of them has no literal, and
+    // a hole where the variable is set would run ahead of the code between
+    // it and the use (PR #313 review).
+    let holds_a_val = |id: u32| uses.vals.contains(&id) && !uses.numbers.contains_key(&id);
+    sets_of_no_literal(stmts, &holds_a_val, registry, &mut untyped);
+    // What is returned as an `Option` is `Some` of it, or `None`.
+    if matches!(return_type, Some(ScSpecTypeDef::Option(_))) {
+        returned_joined(stmts, &mut untyped);
+    }
+    // And each one set to one of these.
+    for _ in 0..copies.len() {
+        for (to, from) in &copies {
+            if untyped.contains(from) {
+                untyped.insert(*to);
+            }
+        }
+    }
     if !untyped.is_empty() {
         cov_mark::hit!(joined_value_of_no_one_type);
         *stmts = without_joined(std::mem::take(stmts), &untyped);
@@ -24197,6 +24224,127 @@ fn write_joined_constants(stmts: &mut Vec<SorobanStmt>, registry: &TypeRegistry)
         }
     };
     write_joined(stmts, &written_as, registry);
+    // A hole among what such a variable is set to: it is one where it is
+    // used, and so is each variable set to it.
+    loop {
+        let mut holes = HashSet::new();
+        sets_to_a_hole(stmts, &uses.beside_code, &mut holes);
+        if holes.is_empty() {
+            break;
+        }
+        cov_mark::hit!(joined_hole_moved_to_its_use);
+        *stmts = without_joined(std::mem::take(stmts), &holes);
+    }
+}
+
+/// Adds those of the variables `ids` that `stmts` set to a value with a hole
+/// in it.
+fn sets_to_a_hole(stmts: &[SorobanStmt], ids: &HashSet<u32>, out: &mut HashSet<u32>) {
+    fn has_hole(e: &SorobanExpr) -> bool {
+        if matches!(e, SorobanExpr::UnknownVal) {
+            return true;
+        }
+        let found = std::cell::Cell::new(false);
+        let _ = crate::ir::correctness::map_subexprs(e.clone(), &|x| {
+            found.set(found.get() || has_hole(&x));
+            x
+        });
+        found.get()
+    }
+    for s in stmts {
+        if let SorobanStmt::Assign {
+            target: name,
+            value,
+        }
+        | SorobanStmt::Let { name, value, .. } = s
+            && let Some(id) = join_id(name).filter(|id| ids.contains(id))
+            && has_hole(value)
+        {
+            out.insert(id);
+        }
+        for body in nested_bodies(s) {
+            sets_to_a_hole(body, ids, out);
+        }
+    }
+}
+
+/// The bodies nested directly in `s`.
+fn nested_bodies(s: &SorobanStmt) -> Vec<&[SorobanStmt]> {
+    match s {
+        SorobanStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => vec![then_body, else_body],
+        SorobanStmt::Match { arms, .. } => arms.iter().map(|a| a.body.as_slice()).collect(),
+        SorobanStmt::Loop { body } | SorobanStmt::Block(body) | SorobanStmt::For { body, .. } => {
+            vec![body]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Adds the variables `holds_a_val` names that `stmts` set to a `Val` with no
+/// literal.
+fn sets_of_no_literal(
+    stmts: &[SorobanStmt],
+    holds_a_val: &dyn Fn(u32) -> bool,
+    registry: &TypeRegistry,
+    out: &mut HashSet<u32>,
+) {
+    fn has_none(e: &SorobanExpr, registry: &TypeRegistry) -> bool {
+        match e {
+            SorobanExpr::I64Literal(n) => typed_val_constant(*n, registry).is_none(),
+            SorobanExpr::Select {
+                then_val, else_val, ..
+            } => has_none(then_val, registry) || has_none(else_val, registry),
+            _ => false,
+        }
+    }
+    for s in stmts {
+        if let SorobanStmt::Assign {
+            target: name,
+            value,
+        }
+        | SorobanStmt::Let { name, value, .. } = s
+            && let Some(id) = join_id(name)
+            && holds_a_val(id)
+            && has_none(value, registry)
+        {
+            cov_mark::hit!(joined_val_constant_with_no_literal);
+            out.insert(id);
+        }
+        for body in nested_bodies(s) {
+            sets_of_no_literal(body, holds_a_val, registry, out);
+        }
+    }
+}
+
+/// Adds the variables two arms set that `stmts`, the body of a function,
+/// returns.
+fn returned_joined(stmts: &[SorobanStmt], out: &mut HashSet<u32>) {
+    fn joined(e: &SorobanExpr, out: &mut HashSet<u32>) {
+        match e {
+            SorobanExpr::Local(id) if *id > JOIN_BINDING_BASE => {
+                out.insert(*id);
+            }
+            SorobanExpr::ValConvert { value, .. } | SorobanExpr::CastAs { value, .. } => {
+                joined(value, out)
+            }
+            _ => {}
+        }
+    }
+    if let Some(SorobanStmt::Expr(e)) = stmts.last() {
+        joined(e, out);
+    }
+    for s in stmts {
+        if let SorobanStmt::Return(Some(e)) = s {
+            joined(e, out);
+        }
+        for body in nested_bodies(s) {
+            returned_joined(body, out);
+        }
+    }
 }
 
 /// `stmts` with a hole for each use of the variables `ids`, which hold no
@@ -24481,7 +24629,7 @@ fn lift_function_body_exactly(
     if matches!(return_type, Some(ScSpecTypeDef::Result(_))) {
         hole_returned_raw_results(&mut lifted.stmts, registry);
     }
-    write_joined_constants(&mut lifted.stmts, registry);
+    write_joined_constants(&mut lifted.stmts, return_type, registry);
     lifted.stmts = crate::ir::correctness::map_exprs_in_stmts(
         std::mem::take(&mut lifted.stmts),
         &unsigned_compared_constant,
@@ -29524,8 +29672,37 @@ fn can_be_written_again(v: &StackVal) -> bool {
         } => [cond, then_val, else_val]
             .into_iter()
             .all(|v| can_be_written_again(v)),
+        // A variable the block declared, or a number of a type not known: a
+        // `u64` cut to 32 bits in place reads as the `u64` (PR #313 review).
+        StackVal::LetBinding(_) => join_binding(v).is_some(),
+        StackVal::HostCallResult(_) => join_binding(v).is_some() || stack_int_type(v).is_some(),
         _ => true,
     }
+}
+
+/// Whether `seq` computes with the bits of a value: a shift or a mask that
+/// neither takes a number out of its `Val` nor puts it in one. The walk reads
+/// `w >> 35` of a `u32` argument as the argument (PR #313 review: `t = m / 8`
+/// was written `t = m`).
+fn computes_with_bits(seq: &[super::structurize::StructuredBlock]) -> bool {
+    use crate::wasm::ir::WasmInstr as W;
+    let mut instrs = Vec::new();
+    collect_instrs(seq, &mut instrs);
+    instrs.iter().enumerate().any(|(at, i)| {
+        let by = match at.checked_sub(1).map(|k| &instrs[k]) {
+            Some(W::I64Const(k)) => Some(*k as u64),
+            _ => None,
+        };
+        match i {
+            W::I64Shl | W::I64ShrU | W::I64ShrS => !matches!(by, Some(8 | 32)),
+            W::I64And => !matches!(
+                by,
+                Some(0xFF | 0xFFFF_FFFF_0000_0000 | 0xFFFF_FFFF_0000_0004 | 0xFFFF_FFFF_0000_0005)
+            ),
+            W::I32Shl | W::I32ShrU | W::I32ShrS | W::I32And | W::I32Xor | W::I64Xor => true,
+            _ => false,
+        }
+    })
 }
 
 /// Whether the local `l` may be read in `seq` before it is set on the way
@@ -57644,6 +57821,7 @@ mod tests {
         cov_mark::check!(constants_of_arms_joined);
         cov_mark::check!(value_of_a_skipped_block_is_a_hole);
         cov_mark::check!(joined_operand_typed);
+        cov_mark::check!(joined_hole_moved_to_its_use);
         cov_mark::check!(arm_ending_in_a_diverging_call_panics);
         let z = bodies_of(include_bytes!(
             "../../../../tests/fixtures/sdk30_1/test_skipped_block.wasm"
@@ -57718,6 +57896,34 @@ mod tests {
                 "letmutt=3asu64;ifn>4{P.set((\"x\"),&n);t=9asu64;}letmutu=3asu64;\
                  ifm>6{P.set((\"x\"),&m);u=9asu64;}P.set((\"z\"),&(t+u));"
             );
+            assert_eq!(
+                body(of, "signed"),
+                skipped("2", "m", "i32").replace("masi32", "m")
+            );
+            // `m / 2` and `m % 4` read as `m` in one build or the other, `m
+            // as u32` as the `u64`, and the `Val` of `None` has no literal:
+            // a hole where the value is used, and nothing ahead of it.
+            for name in [
+                "divided",
+                "remainder",
+                "cut_to_32_bits",
+                "maybe_stored",
+                "product_as_u64",
+            ] {
+                let b = body(of, name);
+                assert!(
+                    b.starts_with("ifn>=6{P.set((\"x\"),&n);}P.set::<")
+                        && b.ends_with("((\"z\"),todo!(\"unknownvalue\"));"),
+                    "{name}: {b}"
+                );
+            }
+            for name in ["maybe_seven", "some_either_way"] {
+                let b = body(of, name);
+                assert!(
+                    b.contains("P.set((\"y\"),&n);todo!(") && !b.contains("letmut"),
+                    "{name}: {b}"
+                );
+            }
             // The block may return: which value is stored is not known.
             let left = body(of, "left_with_an_error");
             assert!(left.contains("(\"z\"),todo!("), "{left}");
@@ -58341,7 +58547,7 @@ mod tests {
                 },
                 used,
             ];
-            write_joined_constants(&mut stmts, &empty_registry());
+            write_joined_constants(&mut stmts, &None, &empty_registry());
             match stmts.swap_remove(0) {
                 SorobanStmt::Assign { value, .. } => value,
                 // The variable is gone, and its use is the hole.

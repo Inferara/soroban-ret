@@ -387,4 +387,78 @@ impl Skipped {
         env.storage().persistent().set(&Z, &(t));
         Ok(t)
     }
+
+    pub fn divided(env: Env, n: u32, m: u32) {
+        let mut t = 2u32;
+        if n > 5 {
+            env.storage().persistent().set(&X, &(n));
+            t = m / 2;
+        }
+        env.storage().persistent().set(&Z, &(t));
+    }
+
+    pub fn remainder(env: Env, n: u32, m: u32) {
+        let mut t = 2u32;
+        if n > 5 {
+            env.storage().persistent().set(&X, &(n));
+            t = m % 4;
+        }
+        env.storage().persistent().set(&Z, &(t));
+    }
+
+    pub fn cut_to_32_bits(env: Env, n: u32, m: u64) {
+        let mut t = 2u32;
+        if n > 5 {
+            env.storage().persistent().set(&X, &(n));
+            t = m as u32;
+        }
+        env.storage().persistent().set(&Z, &(t));
+    }
+
+    pub fn signed(env: Env, n: u32, m: i32) {
+        let mut t = 2i32;
+        if n > 5 {
+            env.storage().persistent().set(&X, &(n));
+            t = m;
+        }
+        env.storage().persistent().set(&Z, &(t));
+    }
+
+    pub fn maybe_seven(env: Env, n: u32) -> Option<u32> {
+        let mut t = None;
+        if n > 5 {
+            env.storage().persistent().set(&X, &(n));
+            t = Some(7u32);
+        }
+        env.storage().persistent().set(&Y, &(n));
+        t
+    }
+
+    pub fn maybe_stored(env: Env, n: u32) {
+        let mut t: Option<u32> = None;
+        if n > 5 {
+            env.storage().persistent().set(&X, &(n));
+            t = Some(7);
+        }
+        env.storage().persistent().set(&Z, &(t));
+    }
+
+    pub fn some_either_way(env: Env, n: u32) -> Option<u32> {
+        let mut t: Option<u32> = Some(3);
+        if n > 5 {
+            env.storage().persistent().set(&X, &(n));
+            t = Some(7);
+        }
+        env.storage().persistent().set(&Y, &(n));
+        t
+    }
+
+    pub fn product_as_u64(env: Env, n: u32, m: u32) {
+        let mut t = 1u64;
+        if n >= 6 {
+            env.storage().persistent().set(&X, &(n));
+            t = m as u64 * 3;
+        }
+        env.storage().persistent().set(&Z, &(t));
+    }
 }

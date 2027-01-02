@@ -28,9 +28,10 @@ env.storage().persistent().set(&symbol_short!("z"), &var_1);
   is a variable, set where the contract sets it: a number, a `bool`, or the
   key of a later store. Also in a helper, in a local that held an argument,
   and where the block can end the call.
-- A value the block computes is set there too (`t = m`), and one the output
-  cannot write again, or from a block the contract also returns from, is a
-  hole rather than the value from before it.
+- A value the block computes is set there too (`t = m`, `t = m + 1`). One
+  the output cannot write again (a shift, a mask, a `u64` cut to 32 bits, an
+  `Option`), or from a block the contract also returns from, is a hole where
+  it is used rather than the value from before the block.
 - Two such numbers added up have the type they are stored with, not `i32`.
 - With two arms (`opt-level = 3`) each arm sets it, and a test of it after
   the `if` is no longer dropped.
