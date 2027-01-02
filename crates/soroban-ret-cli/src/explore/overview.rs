@@ -33,13 +33,22 @@ fn is_open(name: &str, facts: &Facts) -> bool {
     name != "__constructor" && facts.changes_itself() && !facts.authorizes
 }
 
+/// A function's name. An export can have any text as its name, also none.
+fn shown(name: &str) -> String {
+    if name.is_empty() || name.contains(char::is_control) {
+        format!("{name:?}")
+    } else {
+        name.into()
+    }
+}
+
 fn list(names: &[&str], style: Style) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     for (i, name) in names.iter().enumerate() {
         if i > 0 {
             spans.push(Span::from(", ").dim());
         }
-        spans.push(Span::styled(name.to_string(), style));
+        spans.push(Span::styled(shown(name), style));
     }
     spans
 }
@@ -217,7 +226,12 @@ fn functions(app: &App, facts: &[(&str, Option<Facts>)], page: &mut Page) {
             };
             // A long one goes on under its first argument.
             let mut row = vec![mark];
-            row.extend(page::signature(&app.signature(name)));
+            let signature = app.signature(name);
+            if signature == **name {
+                row.push(Span::from(shown(name)).fg(theme::CALL).bold());
+            } else {
+                row.extend(page::signature(&signature));
+            }
             page.row(name.chars().count() + 3, row);
 
             let mut effects: Vec<(Style, String)> = match facts {

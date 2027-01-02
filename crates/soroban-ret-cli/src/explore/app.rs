@@ -3334,6 +3334,17 @@ mod tests {
         assert!(screen.contains("Storage map"), "{screen}");
     }
 
+    #[test]
+    fn an_export_without_a_printable_name_is_listed() {
+        // `(module (func) (export "" (func 0)) (export "a\nb" (func 0)))`
+        let wasm = b"\0asm\x01\0\0\0\x01\x04\x01\x60\0\0\x03\x02\x01\0\
+                     \x07\x0a\x02\0\0\0\x03a\nb\0\0\x0a\x04\x01\x02\0\x0b";
+        let (mut app, mut terminal) = explore_code("odd", wasm);
+        let screen = press(&mut app, &mut terminal, "o");
+        assert!(screen.contains("   \"\" "), "{screen}");
+        assert!(screen.contains(r#"   "a\nb" "#), "{screen}");
+    }
+
     /// A contract from the mainnet set that the benchmark uses.
     fn explore_mainnet(name: &str) -> App {
         let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../benchmark-data/mainnet");

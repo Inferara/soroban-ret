@@ -66,6 +66,9 @@ impl RustDoc {
             lines.push(start..start + line.trim_end_matches(['\n', '\r']).len());
             start += line.len();
         }
+        if lines.is_empty() {
+            lines.push(0..0);
+        }
         let tokens = tokenize(&text);
         RustDoc {
             text,
