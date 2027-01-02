@@ -27,6 +27,8 @@ fn optimize_stmts_to_fixpoint(stmts: Vec<SorobanStmt>, preserve_orphans: bool) -
     let mut lifted = LiftedHasGuards::default();
     lifted.record(&stmts);
     let previous = LIFTED_HAS_GUARDS.with(|g| g.replace(Some(lifted)));
+    // While the check of the value's tag is there to read its type from.
+    let stmts = crate::ir::correctness::type_compared_gets_by_their_tag(stmts);
     let out = optimize_stmts_to_fixpoint_in(stmts, preserve_orphans);
     LIFTED_HAS_GUARDS.with(|g| g.replace(previous));
     out
@@ -198,6 +200,7 @@ fn optimize_stmts_inner(stmts: Vec<SorobanStmt>, preserve_orphans: bool) -> Vec<
     );
     let stmts = fold_constants(stmts);
     log::trace!("Optimizer pass: fold_constants ({} stmts)", stmts.len());
+    let stmts = crate::ir::correctness::bind_a_found_index_under_its_test(stmts);
     let stmts = fold_constant_conditions(stmts);
     log::trace!(
         "Optimizer pass: fold_constant_conditions ({} stmts)",
@@ -643,6 +646,139 @@ fn remove_orphan_has_before_get_stmt(stmt: SorobanStmt) -> SorobanStmt {
     }
 }
 
+/// `if !has(k) { return todo!() }`: what the contract does where `k` is
+/// missing is not known. The hole is under a `return` because a bare hole
+/// statement is an artifact the passes drop.
+pub(crate) fn missing_key_hole(storage_type: StorageType, key: Box<SorobanExpr>) -> SorobanStmt {
+    SorobanStmt::If {
+        condition: SorobanExpr::Not(Box::new(SorobanExpr::StorageHas { storage_type, key })),
+        then_body: vec![SorobanStmt::Return(Some(SorobanExpr::UnknownVal))],
+        else_body: vec![],
+    }
+}
+
+/// The storage kind and key of a [`missing_key_hole`].
+pub(crate) fn missing_key_hole_of(stmt: &SorobanStmt) -> Option<(&StorageType, &SorobanExpr)> {
+    let SorobanStmt::If {
+        condition: SorobanExpr::Not(has),
+        then_body,
+        else_body,
+    } = stmt
+    else {
+        return None;
+    };
+    let SorobanExpr::StorageHas { storage_type, key } = has.as_ref() else {
+        return None;
+    };
+    (else_body.is_empty()
+        && matches!(
+            then_body.as_slice(),
+            [SorobanStmt::Return(Some(SorobanExpr::UnknownVal))]
+        ))
+    .then_some((storage_type, key.as_ref()))
+}
+
+/// A hole for the arm of a missing key ([`missing_key_hole`]) stays only
+/// where the lift went on to read that key at once with a read that traps
+/// without it, `get(k).unwrap()`: that trap is what the dropped arm made
+/// wrong. Where the code after reads the key as an `Option`, or not at all,
+/// the output claims nothing for a missing key that the hole would take
+/// back (aqua-rewards reads `RewardBoostToken` as an `Option` and tests
+/// it).
+///
+/// Run once on a function's body as the lift left it, in every nested
+/// sequence. Judged while lifting, a hole was taken for one with no read
+/// after it whenever a nested block ended before the read was lifted
+/// (PR #301 review).
+pub(crate) fn drop_missing_key_holes_with_no_read(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    let mut out: Vec<SorobanStmt> = Vec::with_capacity(stmts.len());
+    let mut iter = stmts.into_iter().peekable();
+    while let Some(stmt) = iter.next() {
+        if let Some((st, key)) = missing_key_hole_of(&stmt) {
+            let read_next = iter
+                .peek()
+                .is_some_and(|next| stmt_unwraps_matching_get_at_once(next, st, key));
+            if !read_next {
+                cov_mark::hit!(missing_key_hole_with_no_read_after_dropped);
+                continue;
+            }
+            out.push(stmt);
+            continue;
+        }
+        let r = drop_missing_key_holes_with_no_read;
+        out.push(match stmt {
+            SorobanStmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => SorobanStmt::If {
+                condition,
+                then_body: r(then_body),
+                else_body: r(else_body),
+            },
+            SorobanStmt::Match { scrutinee, arms } => SorobanStmt::Match {
+                scrutinee,
+                arms: arms
+                    .into_iter()
+                    .map(|arm| MatchArm {
+                        pattern: arm.pattern,
+                        body: r(arm.body),
+                    })
+                    .collect(),
+            },
+            SorobanStmt::Loop { body } => SorobanStmt::Loop { body: r(body) },
+            SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body,
+            } => SorobanStmt::For {
+                var,
+                start,
+                end,
+                step,
+                body: r(body),
+            },
+            SorobanStmt::Block(body) => SorobanStmt::Block(r(body)),
+            other => other,
+        });
+    }
+    out
+}
+
+/// Whether `stmt` evaluates, before any branch of its own, a `get` of the
+/// key that traps where the key is missing (`get(k).unwrap()`): its value,
+/// or an `if`'s condition. A read in an `if`'s arm may be under a test of
+/// the key, and an `Option` or a defaulting read does not trap.
+pub(crate) fn stmt_unwraps_matching_get_at_once(
+    stmt: &SorobanStmt,
+    storage_type: &StorageType,
+    key: &SorobanExpr,
+) -> bool {
+    fn unwraps(expr: &SorobanExpr, st: &StorageType, key: &SorobanExpr) -> bool {
+        matches!(expr, SorobanExpr::StorageGet {
+            storage_type,
+            key: get_key,
+            unwrap: true,
+            on_missing: None,
+        } if storage_type == st && get_key.as_ref() == key)
+            || expr_children(expr)
+                .into_iter()
+                .any(|child| unwraps(child, st, key))
+    }
+    match stmt {
+        SorobanStmt::Let { value, .. } | SorobanStmt::Assign { value, .. } => {
+            unwraps(value, storage_type, key)
+        }
+        SorobanStmt::Return(Some(expr)) | SorobanStmt::Expr(expr) => {
+            unwraps(expr, storage_type, key)
+        }
+        SorobanStmt::If { condition, .. } => unwraps(condition, storage_type, key),
+        _ => false,
+    }
+}
+
 /// Check if a statement (or any expression within it) contains a `StorageGet`
 /// with the given storage type and key.
 fn stmt_contains_matching_get(
@@ -953,6 +1089,16 @@ fn fill_sole_unknown_in_consumer(stmt: &SorobanStmt, repl: &SorobanExpr) -> Opti
             mutable: *mutable,
             value: try_fill(value, repl)?,
         }),
+        // What a variable two arms set holds is not known to be the length,
+        // nor a `u32` like it: the code after may take it as a wider number
+        // (PR #311 review).
+        SorobanStmt::Assign { target, value }
+            if *value == SorobanExpr::UnknownVal
+                && crate::pattern::lifter::join_id(target).is_some() =>
+        {
+            cov_mark::hit!(length_not_guessed_into_a_join);
+            None
+        }
         SorobanStmt::Assign { target, value } => Some(SorobanStmt::Assign {
             target: target.clone(),
             value: try_fill(value, repl)?,
@@ -3621,6 +3767,17 @@ fn is_strong_terminator_stmt(stmt: &SorobanStmt) -> bool {
 /// TOP-LEVEL ONLY — a panic nested inside an if/match arm is a real conditional
 /// error exit and is left untouched (the truncation is exclusively top-level,
 /// since `remove_dead_code` only breaks on top-level strong terminators).
+///
+/// One stray is not dropped. A contract error the function raises nowhere
+/// else is not the leftover exit of a check the lift wrote elsewhere: it is
+/// the only trace of that check, and dropping it leaves a function that can
+/// no longer fail with that error (aqua's pool `swap` went on with swaps
+/// killed, issue #66). Its condition is lost, so it is kept under a hole.
+///
+/// "Raises" is any way the function fails with the error: a
+/// `panic_with_error!`, an `Err(E)` it returns, a read's `.ok_or(E)` or
+/// `.unwrap_or_else(|| panic_with_error!(..))`. A stray whose error is
+/// itself unknown is evidence of nothing, and is dropped as before.
 fn drop_stray_panic_before_continuation(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
     let len = stmts.len();
     if len < 2 {
@@ -3633,19 +3790,97 @@ fn drop_stray_panic_before_continuation(stmts: Vec<SorobanStmt>) -> Vec<SorobanS
     for i in (0..len).rev() {
         suffix_has_real[i] = suffix_has_real[i + 1] || stmt_is_real_continuation(&stmts[i]);
     }
-    let mut result = Vec::with_capacity(len);
-    for (i, stmt) in stmts.into_iter().enumerate() {
-        let is_standalone_panic = matches!(
-            &stmt,
+    let is_stray = |i: usize, stmt: &SorobanStmt| {
+        matches!(
+            stmt,
             SorobanStmt::Expr(SorobanExpr::Panic | SorobanExpr::PanicWithError(_))
-        );
-        if is_standalone_panic && suffix_has_real[i + 1] {
-            cov_mark::hit!(stray_panic_before_continuation_dropped);
+        ) && suffix_has_real[i + 1]
+    };
+    // The errors the function fails with anywhere but in a stray.
+    let mut raised: Vec<SorobanExpr> = Vec::new();
+    for (i, stmt) in stmts.iter().enumerate() {
+        if is_stray(i, stmt) {
             continue;
         }
-        result.push(stmt);
+        crate::ir::correctness::for_each_expr_in_stmts(std::slice::from_ref(stmt), &mut |e| {
+            collect_raised_errors(e, &mut raised)
+        });
+    }
+    let mut result = Vec::with_capacity(len);
+    for (i, stmt) in stmts.into_iter().enumerate() {
+        if !is_stray(i, &stmt) {
+            result.push(stmt);
+            continue;
+        }
+        match stmt {
+            SorobanStmt::Expr(SorobanExpr::PanicWithError(err))
+                if !expr_contains(&err, &SorobanExpr::UnknownVal)
+                    && !raised.iter().any(|r| is_same_error(r, &err)) =>
+            {
+                cov_mark::hit!(only_trace_of_a_contract_error_kept);
+                raised.push((*err).clone());
+                result.push(SorobanStmt::If {
+                    condition: SorobanExpr::UnknownVal,
+                    then_body: vec![SorobanStmt::Expr(SorobanExpr::PanicWithError(err))],
+                    else_body: vec![],
+                });
+            }
+            _ => {
+                cov_mark::hit!(stray_panic_before_continuation_dropped);
+            }
+        }
     }
     result
+}
+
+/// Every error `e` fails with, pushed onto `out`: what a
+/// `panic_with_error!` in it raises, and a contract error it holds as a
+/// value (returned as `Err(E)`, or a read's `.ok_or(E)`).
+fn collect_raised_errors(e: &SorobanExpr, out: &mut Vec<SorobanExpr>) {
+    let err = match e {
+        SorobanExpr::PanicWithError(err) => Some(&**err),
+        SorobanExpr::ContractError { .. } => Some(e),
+        _ => None,
+    };
+    if let Some(err) = err
+        && !out.contains(err)
+    {
+        out.push(err.clone());
+    }
+    // What a read does for a missing key is not among the subexpressions
+    // `for_each_subexpr` visits.
+    if let SorobanExpr::StorageGet {
+        on_missing: Some(miss),
+        ..
+    } = e
+    {
+        collect_raised_errors(miss, out);
+    }
+    crate::ir::correctness::for_each_subexpr(e, &mut |c| collect_raised_errors(c, out));
+}
+
+/// The same error: equal, or two contract errors of one code (one of them
+/// may have been named and the other not).
+fn is_same_error(a: &SorobanExpr, b: &SorobanExpr) -> bool {
+    match (a, b) {
+        (
+            SorobanExpr::ContractError { error_code: x, .. },
+            SorobanExpr::ContractError { error_code: y, .. },
+        ) => x == y,
+        _ => a == b,
+    }
+}
+
+/// `if todo!() { panic!() }` with no `else`: a trap whose test is lost
+/// (what [`drop_stray_panic_before_continuation`] keeps of a contract
+/// error raised in one place only). It produces no value.
+fn is_trap_under_a_hole(stmt: &SorobanStmt) -> bool {
+    matches!(stmt, SorobanStmt::If { condition: SorobanExpr::UnknownVal, then_body, else_body }
+    if else_body.is_empty()
+        && matches!(
+            then_body.as_slice(),
+            [SorobanStmt::Expr(SorobanExpr::Panic | SorobanExpr::PanicWithError(_))]
+        ))
 }
 
 /// A statement that represents live work the function must perform. Used by
@@ -5159,7 +5394,12 @@ fn fold_stmt(stmt: SorobanStmt) -> SorobanStmt {
             then_body,
             else_body,
         } => SorobanStmt::If {
-            condition: fold_expr(condition),
+            condition: {
+                // A test is taken where its value is not zero, so one of two
+                // integer constants picked by a `bool` is a test of that
+                // `bool`: `if (c ? 1 : 0)` is `if c`.
+                truth_value_of_a_test(fold_expr(condition), false)
+            },
             then_body: fold_constants(then_body),
             else_body: fold_constants(else_body),
         },
@@ -5268,6 +5508,64 @@ fn decode_raw_val_len_compare(expr: SorobanExpr) -> SorobanExpr {
             None => SorobanExpr::Ge(a, b),
         },
         other => other,
+    }
+}
+
+/// An `if`'s test with every integer picked by a `bool` in it read as that
+/// `bool`: the test itself, and through `!`, `&&` and `||` (PR #308
+/// review: `if !(if a < b { 1 } else { 0 })` did not compile either).
+///
+/// The test as a whole, and the operand of a `!`, is taken where it is not
+/// zero, so any two constants do. An operand of `&&` / `||` may have been
+/// a bitwise operation on integers, which is the logical one only on 0 and
+/// 1: there (`bits`) the constants must be those two.
+fn truth_value_of_a_test(test: SorobanExpr, bits: bool) -> SorobanExpr {
+    let both = |a: Box<SorobanExpr>, b: Box<SorobanExpr>| {
+        (
+            Box::new(truth_value_of_a_test(*a, true)),
+            Box::new(truth_value_of_a_test(*b, true)),
+        )
+    };
+    match test {
+        SorobanExpr::Not(inner) => {
+            let before = inner.clone();
+            let inner = truth_value_of_a_test(*inner, bits);
+            if inner == *before {
+                SorobanExpr::Not(before)
+            } else {
+                fold_expr(SorobanExpr::Not(Box::new(inner)))
+            }
+        }
+        SorobanExpr::And(a, b) => {
+            let (a, b) = both(a, b);
+            SorobanExpr::And(a, b)
+        }
+        SorobanExpr::Or(a, b) => {
+            let (a, b) = both(a, b);
+            SorobanExpr::Or(a, b)
+        }
+        SorobanExpr::Select {
+            ref then_val,
+            ref else_val,
+            ..
+        } if bits
+            && !matches!(
+                (&**then_val, &**else_val),
+                (
+                    SorobanExpr::I32Literal(0 | 1),
+                    SorobanExpr::I32Literal(0 | 1)
+                )
+            ) =>
+        {
+            test
+        }
+        test => match fold_select_const_compare(&test, &SorobanExpr::I32Literal(0), false) {
+            Some(truth) => {
+                cov_mark::hit!(select_of_constants_as_a_test_folded);
+                truth
+            }
+            None => test,
+        },
     }
 }
 
@@ -10622,6 +10920,13 @@ fn bind_unbound_locals(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
                 SorobanStmt::Expr(SorobanExpr::Panic | SorobanExpr::PanicWithError(_)) => {
                     i = i.checked_sub(1)?;
                 }
+                // Nor does a trap kept under a hole hold one (PR #307
+                // review: kept between a read and its use, it left the
+                // read's local unbound).
+                s if is_trap_under_a_hole(s) => {
+                    cov_mark::hit!(unbound_local_bound_across_a_trap_under_a_hole);
+                    i = i.checked_sub(1)?;
+                }
                 // An operation that returns `()` holds no value a local
                 // could have kept (issue #66: comet's `swap_exact_amount_in`
                 // bound its lost i256 product as `extend_ttl(..)`).
@@ -10670,6 +10975,9 @@ fn bind_unbound_locals(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
                 }
                 expr_pos = Some(i);
                 break;
+            }
+            if is_trap_under_a_hole(&stmts[i]) {
+                continue;
             }
             // Stop searching if we hit a non-Expr statement (Let, If, Match, etc.)
             // to avoid binding expressions from unrelated code sections
@@ -12364,21 +12672,27 @@ mod tests {
 
     #[test]
     fn drop_stray_panic_two_consecutive_before_real_body() {
-        // The estimate_swap shape: [Panic, PanicWithError, Let, Return]. The
-        // first stray's live continuation sits *past* the second stray, so the
-        // whole tail must be scanned — both panics are dropped.
+        // The estimate_swap shape: a check the lift wrote, then [Panic,
+        // PanicWithError, Let, Return]. The first stray's live continuation
+        // sits *past* the second stray, so the whole tail must be scanned —
+        // both panics are dropped.
+        let fail = || SorobanExpr::PanicWithError(Box::new(SorobanExpr::I64Literal(2002)));
         let stmts = vec![
+            SorobanStmt::If {
+                condition: param("unsorted"),
+                then_body: vec![SorobanStmt::Expr(fail())],
+                else_body: vec![],
+            },
             SorobanStmt::Expr(SorobanExpr::Panic),
-            SorobanStmt::Expr(SorobanExpr::PanicWithError(Box::new(
-                SorobanExpr::I64Literal(2002),
-            ))),
+            SorobanStmt::Expr(fail()),
             let_var(2, param("x")),
             ret(local(2)),
         ];
         let out = drop_stray_panic_before_continuation(stmts);
-        assert_eq!(out.len(), 2, "both stray panics dropped");
-        assert!(matches!(&out[0], SorobanStmt::Let { .. }));
-        assert!(matches!(&out[1], SorobanStmt::Return(_)));
+        assert_eq!(out.len(), 3, "both stray panics dropped");
+        assert!(matches!(&out[0], SorobanStmt::If { .. }));
+        assert!(matches!(&out[1], SorobanStmt::Let { .. }));
+        assert!(matches!(&out[2], SorobanStmt::Return(_)));
     }
 
     #[test]
@@ -12466,6 +12780,230 @@ mod tests {
             !out.iter()
                 .any(|s| matches!(s, SorobanStmt::Expr(SorobanExpr::Panic))),
             "stray panic not removed"
+        );
+    }
+
+    /// A contract error standing alone before live code, which the function
+    /// raises nowhere else, is the only trace of a check: it is kept under
+    /// a hole. Where the function raises the same error under a test of its
+    /// own, the stray is that check's leftover exit and is dropped, as a
+    /// plain `panic!()` is.
+    #[test]
+    fn the_only_trace_of_a_contract_error_is_kept_under_a_hole() {
+        let fail = |code: u32| SorobanExpr::PanicWithError(Box::new(SorobanExpr::U32Literal(code)));
+        let body = |stray: SorobanExpr, guarded: u32| {
+            vec![
+                SorobanStmt::Expr(SorobanExpr::RequireAuth(Box::new(param("user")))),
+                SorobanStmt::If {
+                    condition: SorobanExpr::Gt(
+                        Box::new(param("fee")),
+                        Box::new(SorobanExpr::U32Literal(100)),
+                    ),
+                    then_body: vec![SorobanStmt::Expr(fail(guarded))],
+                    else_body: vec![],
+                },
+                SorobanStmt::Expr(stray),
+                SorobanStmt::Expr(SorobanExpr::StorageRemove {
+                    storage_type: StorageType::Persistent,
+                    key: Box::new(param("key")),
+                }),
+            ]
+        };
+        // Error 7 is raised nowhere else: kept.
+        {
+            cov_mark::check!(only_trace_of_a_contract_error_kept);
+            let out = optimize_stmts(body(fail(7), 3));
+            assert!(
+                matches!(
+                    out.as_slice(),
+                    [
+                        SorobanStmt::Expr(SorobanExpr::RequireAuth(_)),
+                        SorobanStmt::If { .. },
+                        SorobanStmt::If {
+                            condition: SorobanExpr::UnknownVal,
+                            then_body,
+                            else_body,
+                        },
+                        SorobanStmt::Expr(SorobanExpr::StorageRemove { .. }),
+                    ] if matches!(then_body.as_slice(), [SorobanStmt::Expr(e)] if *e == fail(7))
+                        && else_body.is_empty()
+                ),
+                "{out:?}"
+            );
+        }
+        // Error 3 is raised under the fee test: the stray is dropped. So is
+        // a plain `panic!()`.
+        for stray in [fail(3), SorobanExpr::Panic] {
+            cov_mark::check_count!(only_trace_of_a_contract_error_kept, 0);
+            let out = optimize_stmts(body(stray, 3));
+            assert!(
+                matches!(
+                    out.as_slice(),
+                    [
+                        SorobanStmt::Expr(SorobanExpr::RequireAuth(_)),
+                        SorobanStmt::If { .. },
+                        SorobanStmt::Expr(SorobanExpr::StorageRemove { .. }),
+                    ]
+                ),
+                "{out:?}"
+            );
+        }
+        // Two strays of one error: the first is kept, the second dropped.
+        let mut twice = body(fail(7), 3);
+        twice.insert(3, SorobanStmt::Expr(fail(7)));
+        let out = optimize_stmts(twice);
+        let holes = out
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s,
+                    SorobanStmt::If {
+                        condition: SorobanExpr::UnknownVal,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(holes, 1, "{out:?}");
+        assert_eq!(out.len(), 4, "{out:?}");
+    }
+
+    /// PR #307 review: an error the function fails with another way is
+    /// raised too (a read's missing-key error, a returned `Err(E)`), and a
+    /// stray whose error is unknown is evidence of no check: each is
+    /// dropped as before, with no second, invented check.
+    #[test]
+    fn a_stray_of_an_error_raised_another_way_is_dropped() {
+        let fail = |err: SorobanExpr| SorobanStmt::Expr(SorobanExpr::PanicWithError(Box::new(err)));
+        let auth = || SorobanStmt::Expr(SorobanExpr::RequireAuth(Box::new(param("user"))));
+        let remove = || {
+            SorobanStmt::Expr(SorobanExpr::StorageRemove {
+                storage_type: StorageType::Persistent,
+                key: Box::new(param("key")),
+            })
+        };
+        let named = |name: Option<&str>| SorobanExpr::ContractError {
+            error_code: 7,
+            error_type: name.map(|_| "Error".to_string()),
+            variant_name: name.map(str::to_string),
+        };
+        let get = |on_missing: SorobanExpr| SorobanExpr::StorageGet {
+            storage_type: StorageType::Instance,
+            key: Box::new(SorobanExpr::SymbolLiteral("cfg".into())),
+            unwrap: false,
+            on_missing: Some(Box::new(on_missing)),
+        };
+        let holes = |stmts: Vec<SorobanStmt>| {
+            let out = optimize_stmts(stmts);
+            let n = out
+                .iter()
+                .filter(|s| {
+                    matches!(
+                        s,
+                        SorobanStmt::If {
+                            condition: SorobanExpr::UnknownVal,
+                            ..
+                        }
+                    )
+                })
+                .count();
+            (n, format!("{out:?}"))
+        };
+        let cases = [
+            // `.get(&k).unwrap_or_else(|| panic_with_error!(&env, 7))`.
+            vec![
+                auth(),
+                SorobanStmt::Let {
+                    name: "var_1".into(),
+                    mutable: false,
+                    value: get(SorobanExpr::PanicWithError(Box::new(
+                        SorobanExpr::U32Literal(7),
+                    ))),
+                },
+                fail(SorobanExpr::U32Literal(7)),
+                remove(),
+                ret(local(1)),
+            ],
+            // `.get(&k).ok_or(Error::E)`, the stray's error not yet named.
+            vec![
+                auth(),
+                SorobanStmt::Let {
+                    name: "var_1".into(),
+                    mutable: false,
+                    value: get(named(Some("E"))),
+                },
+                fail(named(None)),
+                remove(),
+                ret(local(1)),
+            ],
+            // `return Err(Error::E)` under the function's own check.
+            vec![
+                auth(),
+                SorobanStmt::If {
+                    condition: param("c"),
+                    then_body: vec![ret(named(Some("E")))],
+                    else_body: vec![],
+                },
+                fail(named(Some("E"))),
+                remove(),
+                ret(SorobanExpr::U32Literal(1)),
+            ],
+            // An error the lift lost.
+            vec![
+                auth(),
+                SorobanStmt::If {
+                    condition: param("c"),
+                    then_body: vec![fail(SorobanExpr::U32Literal(7))],
+                    else_body: vec![],
+                },
+                fail(SorobanExpr::UnknownVal),
+                remove(),
+            ],
+        ];
+        for case in cases {
+            cov_mark::check_count!(only_trace_of_a_contract_error_kept, 0);
+            let (n, out) = holes(case);
+            assert_eq!(n, 0, "{out}");
+        }
+    }
+
+    /// PR #307 review: the kept check holds no value, so a local whose
+    /// value is the read before it is still bound to that read.
+    #[test]
+    fn a_kept_check_does_not_unbind_the_read_before_it() {
+        cov_mark::check!(only_trace_of_a_contract_error_kept);
+        cov_mark::check!(unbound_local_bound_across_a_trap_under_a_hole);
+        let out = optimize_stmts(vec![
+            SorobanStmt::Expr(SorobanExpr::RequireAuth(Box::new(param("user")))),
+            SorobanStmt::Expr(SorobanExpr::StorageGet {
+                storage_type: StorageType::Instance,
+                key: Box::new(SorobanExpr::SymbolLiteral("cfg".into())),
+                unwrap: true,
+                on_missing: None,
+            }),
+            SorobanStmt::Expr(SorobanExpr::PanicWithError(Box::new(
+                SorobanExpr::U32Literal(7),
+            ))),
+            ret(local(5)),
+        ]);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [
+                    SorobanStmt::Expr(SorobanExpr::RequireAuth(_)),
+                    SorobanStmt::Let {
+                        name,
+                        value: SorobanExpr::StorageGet { .. },
+                        ..
+                    },
+                    SorobanStmt::If {
+                        condition: SorobanExpr::UnknownVal,
+                        ..
+                    },
+                    SorobanStmt::Return(Some(SorobanExpr::NamedLocal(read))),
+                ] if name == read
+            ),
+            "{out:?}"
         );
     }
 
@@ -15289,6 +15827,99 @@ mod tests {
         ));
     }
 
+    /// A test is taken where its value is not zero, so one of two integer
+    /// constants picked by a `bool`, standing as an `if`'s test, is a test
+    /// of that `bool` (issue #68: `if if found { 1 } else { 0 } {` did not
+    /// compile).
+    #[test]
+    fn a_two_constant_select_as_an_if_test_is_its_condition() {
+        let has = || {
+            SorobanExpr::Lt(
+                Box::new(SorobanExpr::Param("a".into())),
+                Box::new(SorobanExpr::Param("b".into())),
+            )
+        };
+        let test_of = |cond: SorobanExpr, then_val: i32, else_val: i32| {
+            let stmt = fold_stmt(SorobanStmt::If {
+                condition: SorobanExpr::Select {
+                    cond: Box::new(cond),
+                    then_val: Box::new(SorobanExpr::I32Literal(then_val)),
+                    else_val: Box::new(SorobanExpr::I32Literal(else_val)),
+                },
+                then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+                else_body: vec![],
+            });
+            match stmt {
+                SorobanStmt::If { condition, .. } => condition,
+                other => panic!("{other:?}"),
+            }
+        };
+        {
+            cov_mark::check_count!(select_of_constants_as_a_test_folded, 3);
+            assert!(matches!(test_of(has(), 1, 0), SorobanExpr::Lt(..)));
+            assert!(matches!(test_of(has(), 0, 1), SorobanExpr::Ge(..)));
+            // Neither constant is zero: the test always holds.
+            assert!(matches!(
+                test_of(has(), 1, 2),
+                SorobanExpr::BoolLiteral(true)
+            ));
+        }
+        // A condition that is not a `bool` cannot stand as the test.
+        {
+            cov_mark::check_count!(select_of_constants_as_a_test_folded, 0);
+            assert!(matches!(
+                test_of(SorobanExpr::Param("n".into()), 1, 0),
+                SorobanExpr::Select { .. }
+            ));
+        }
+        // Through `!`, `&&` and `||` (PR #308 review).
+        let pick = |then_val: i32, else_val: i32| SorobanExpr::Select {
+            cond: Box::new(has()),
+            then_val: Box::new(SorobanExpr::I32Literal(then_val)),
+            else_val: Box::new(SorobanExpr::I32Literal(else_val)),
+        };
+        let folded = |condition: SorobanExpr| match fold_stmt(SorobanStmt::If {
+            condition,
+            then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+            else_body: vec![],
+        }) {
+            SorobanStmt::If { condition, .. } => condition,
+            other => panic!("{other:?}"),
+        };
+        let flag = || Box::new(SorobanExpr::Param("flag".into()));
+        {
+            cov_mark::check_count!(select_of_constants_as_a_test_folded, 4);
+            // `!(a < b ? 1 : 0)` is `a >= b`.
+            assert!(matches!(
+                folded(SorobanExpr::Not(Box::new(pick(1, 0)))),
+                SorobanExpr::Ge(..)
+            ));
+            assert!(matches!(
+                folded(SorobanExpr::And(Box::new(pick(1, 0)), flag())),
+                SorobanExpr::And(a, _) if matches!(*a, SorobanExpr::Lt(..))
+            ));
+            assert!(matches!(
+                folded(SorobanExpr::Or(flag(), Box::new(pick(0, 1)))),
+                SorobanExpr::Or(_, b) if matches!(*b, SorobanExpr::Ge(..))
+            ));
+            assert!(matches!(
+                folded(SorobanExpr::Not(Box::new(SorobanExpr::And(
+                    Box::new(pick(1, 0)),
+                    flag()
+                )))),
+                SorobanExpr::Not(inner)
+                    if matches!(&*inner, SorobanExpr::And(a, _) if matches!(**a, SorobanExpr::Lt(..)))
+            ));
+        }
+        // An operand of `&&` may have been a bitwise `&`: constants other
+        // than 0 and 1 are not the same under the two.
+        cov_mark::check_count!(select_of_constants_as_a_test_folded, 0);
+        assert!(matches!(
+            folded(SorobanExpr::And(Box::new(pick(1, 2)), flag())),
+            SorobanExpr::And(a, _) if matches!(*a, SorobanExpr::Select { .. })
+        ));
+    }
+
     /// `S { a: v.unwrap().a, b: v.unwrap().b }` is `v.unwrap()`; a field
     /// from elsewhere, a misnamed field, or a computed source keeps the
     /// literal.
@@ -16223,5 +16854,207 @@ mod typed_call_dedup_tests {
         ];
         let out = format!("{:?}", remove_redundant_lets(stmts));
         assert_eq!(out.matches("balance").count(), 2, "{out}");
+    }
+
+    /// `if !has(k) { return todo!() }` is told from other guards, a read
+    /// that traps without its key from other reads, and the pair goes
+    /// through the passes as it is (issue #68, comet's allowance).
+    #[test]
+    fn a_missing_key_hole_goes_through_the_passes() {
+        let key = || Box::new(SorobanExpr::Param("k".into()));
+        let st = StorageType::Temporary;
+        let has = || SorobanExpr::StorageHas {
+            storage_type: st,
+            key: key(),
+        };
+        let hole_stmt = || SorobanStmt::Return(Some(SorobanExpr::UnknownVal));
+        let hole = missing_key_hole(st, key());
+        assert!(matches!(
+            missing_key_hole_of(&hole),
+            Some((StorageType::Temporary, SorobanExpr::Param(k))) if k == "k"
+        ));
+        for other in [
+            // The key is present.
+            SorobanStmt::If {
+                condition: has(),
+                then_body: vec![hole_stmt()],
+                else_body: vec![],
+            },
+            // A trap, an `else`, another statement.
+            SorobanStmt::If {
+                condition: SorobanExpr::Not(Box::new(has())),
+                then_body: vec![SorobanStmt::Expr(SorobanExpr::Panic)],
+                else_body: vec![],
+            },
+            SorobanStmt::If {
+                condition: SorobanExpr::Not(Box::new(has())),
+                then_body: vec![hole_stmt()],
+                else_body: vec![hole_stmt()],
+            },
+            SorobanStmt::If {
+                condition: SorobanExpr::Not(Box::new(has())),
+                then_body: vec![SorobanStmt::Expr(SorobanExpr::LedgerSequence), hole_stmt()],
+                else_body: vec![],
+            },
+            // A test of something else.
+            SorobanStmt::If {
+                condition: SorobanExpr::Not(Box::new(SorobanExpr::Param("flag".into()))),
+                then_body: vec![hole_stmt()],
+                else_body: vec![],
+            },
+        ] {
+            assert!(missing_key_hole_of(&other).is_none(), "{other:?}");
+        }
+
+        let get = |unwrap| SorobanExpr::StorageGet {
+            storage_type: st,
+            key: key(),
+            unwrap,
+            on_missing: None,
+        };
+        let bind = |value| SorobanStmt::Let {
+            name: "v".into(),
+            mutable: false,
+            value,
+        };
+        let at_once = |s: &SorobanStmt| stmt_unwraps_matching_get_at_once(s, &st, &key());
+        assert!(at_once(&bind(get(true))));
+        assert!(at_once(&SorobanStmt::Expr(SorobanExpr::RequireAuth(
+            Box::new(get(true))
+        ))));
+        assert!(at_once(&SorobanStmt::Return(Some(get(true)))));
+        // Before the `if`'s own branch, not under it.
+        assert!(at_once(&SorobanStmt::If {
+            condition: SorobanExpr::Eq(Box::new(get(true)), Box::new(SorobanExpr::I64Literal(0))),
+            then_body: vec![],
+            else_body: vec![],
+        }));
+        assert!(!at_once(&SorobanStmt::If {
+            condition: SorobanExpr::Param("flag".into()),
+            then_body: vec![bind(get(true))],
+            else_body: vec![],
+        }));
+        // An `Option`, a default, another key or kind of storage.
+        assert!(!at_once(&bind(get(false))));
+        assert!(!at_once(&bind(SorobanExpr::StorageGet {
+            storage_type: st,
+            key: key(),
+            unwrap: true,
+            on_missing: Some(Box::new(SorobanExpr::I64Literal(0))),
+        })));
+        assert!(!stmt_unwraps_matching_get_at_once(
+            &bind(get(true)),
+            &StorageType::Persistent,
+            &key()
+        ));
+        assert!(!stmt_unwraps_matching_get_at_once(
+            &bind(get(true)),
+            &st,
+            &SorobanExpr::Param("other".into())
+        ));
+
+        let out = optimize_stmts(vec![
+            hole.clone(),
+            bind(get(true)),
+            SorobanStmt::Return(Some(SorobanExpr::NamedLocal("v".into()))),
+        ]);
+        assert_eq!(format!("{:?}", out[0]), format!("{hole:?}"), "{out:?}");
+        assert!(
+            format!("{:?}", &out[1..]).contains("unwrap: true"),
+            "{out:?}"
+        );
+    }
+
+    /// The hole stays only right before a read of its key that traps
+    /// without it.
+    #[test]
+    fn a_missing_key_hole_stays_only_before_its_read() {
+        let key = || Box::new(SorobanExpr::Param("k".into()));
+        let st = StorageType::Temporary;
+        let hole = || missing_key_hole(st, key());
+        let get = |st, key, unwrap| {
+            SorobanStmt::Expr(SorobanExpr::StorageGet {
+                storage_type: st,
+                key,
+                unwrap,
+                on_missing: None,
+            })
+        };
+        let kept = vec![
+            hole(),
+            SorobanStmt::Let {
+                name: "v".into(),
+                mutable: false,
+                value: SorobanExpr::CastAs {
+                    value: Box::new(SorobanExpr::StorageGet {
+                        storage_type: st,
+                        key: key(),
+                        unwrap: true,
+                        on_missing: None,
+                    }),
+                    target_type: "Val".into(),
+                },
+            },
+        ];
+        let want = format!("{kept:?}");
+        let kept = {
+            cov_mark::check_count!(missing_key_hole_with_no_read_after_dropped, 0);
+            drop_missing_key_holes_with_no_read(kept)
+        };
+        assert_eq!(format!("{kept:?}"), want);
+        // In a nested sequence too.
+        let nested = |body: Vec<SorobanStmt>| {
+            vec![SorobanStmt::Loop {
+                body: vec![SorobanStmt::If {
+                    condition: SorobanExpr::Param("flag".into()),
+                    then_body: body,
+                    else_body: vec![],
+                }],
+            }]
+        };
+        let inner = vec![hole(), get(st, key(), true)];
+        assert_eq!(
+            format!(
+                "{:?}",
+                drop_missing_key_holes_with_no_read(nested(inner.clone()))
+            ),
+            format!("{:?}", nested(inner))
+        );
+        {
+            cov_mark::check!(missing_key_hole_with_no_read_after_dropped);
+            assert_eq!(
+                format!(
+                    "{:?}",
+                    drop_missing_key_holes_with_no_read(nested(vec![hole()]))
+                ),
+                format!("{:?}", nested(vec![]))
+            );
+        }
+        let other_key = || Box::new(SorobanExpr::Param("other".into()));
+        for after in [
+            // Read as an `Option`.
+            vec![get(st, key(), false)],
+            // Another key, another kind of storage.
+            vec![get(st, other_key(), true)],
+            vec![get(StorageType::Persistent, key(), true)],
+            // Not at once.
+            vec![
+                SorobanStmt::Expr(SorobanExpr::LedgerSequence),
+                get(st, key(), true),
+            ],
+            // Under a test of its own.
+            vec![SorobanStmt::If {
+                condition: SorobanExpr::Param("flag".into()),
+                then_body: vec![get(st, key(), true)],
+                else_body: vec![],
+            }],
+            vec![],
+        ] {
+            let mut stmts = vec![hole()];
+            stmts.extend(after.clone());
+            cov_mark::check!(missing_key_hole_with_no_read_after_dropped);
+            let stmts = drop_missing_key_holes_with_no_read(stmts);
+            assert_eq!(format!("{stmts:?}"), format!("{after:?}"));
+        }
     }
 }

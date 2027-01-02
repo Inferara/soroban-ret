@@ -62,7 +62,7 @@ run `soroban-ret --info <fixture>` to read it back.
 | `test_contracttrait_path_super.wasm` | rs-soroban-sdk | Trait referenced via `super::` path |
 | `test_workspace_contract.wasm` | rs-soroban-sdk | Multi-crate workspace contract |
 | `sdk30/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the five fixtures-src contracts rebuilt with soroban-sdk 30.0.0 (see below) |
-| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and thirty-six small contracts built only that way (see below) |
+| `sdk30_1/test_*.wasm` | this repo (`tests/fixtures-src/*`) | the same five rebuilt with soroban-sdk 30.1.0 and `wasm-opt`, and thirty-eight small contracts built only that way (see below) |
 
 ## Rebuilds with newer SDKs (`sdk30/`)
 
@@ -391,8 +391,58 @@ Two more whose check went missing from the output altogether
   store alone; they read `if a.len() != b.len()` and `if n >= 4 &&
   items.len() != 5`
   (`sdk30_1_check_that_branches_around_a_shared_panic_is_kept`). No hole.
+- `test_arm_exits.wasm` (`tests/fixtures-src/arm_exits`): `if .. else ..`
+  whose arms leave the function, nested, in a loop, and on joined tests, at
+  `opt-level = 3`, where the first arm returns from inside the block that
+  checks the arguments and the other comes after it
+  (`an_arm_that_returns_is_not_followed_by_the_other`).
+- `test_result_arms.wasm` (`tests/fixtures-src/result_arms`): a
+  `Result<u32, E>` whose arms return a value or an error through the SDK's
+  out-of-line encoding, an arm that fails ahead of a store, and arms that
+  pick an element, a key or a number for the code after them
+  (`a_result_is_encoded_by_its_status`,
+  `what_two_arms_pick_is_the_value_or_a_hole`). Neither is passed through
+  `wasm-opt`: `scripts/build-fixtures-sdk.sh 30.1.0 arm_exits result_arms`
+  with stellar-cli 30.0.1, which runs none.
+- `test_arm_values.wasm` (`tests/fixtures-src/arm_values`): a value two arms
+  pick, each ahead of a store of its own, and the code after them stores,
+  returns, publishes, indexes or calls with, for each type with a small
+  `Val` and as a wider type than its own. The encoded word was stored
+  (`a_constant_two_arms_pick_is_written_with_its_type`). Built as the two
+  above.
+- `test_else_arms.wasm` (`tests/fixtures-src/else_arms`): ordinary `if ..
+  else ..` on each kind of test a contract makes, errors returned ahead of a
+  store, and the same `if` in a helper. Not passed through `wasm-opt`
+  (`scripts/build-fixtures-sdk.sh 30.1.0 else_arms` with stellar-cli 30.0.1,
+  which runs none), so an `if` with two arms is one block in another. Both
+  arms ran (`an_if_else_laid_out_as_blocks_runs_one_arm`).
+- `test_pair_key.wasm` (`tests/fixtures-src/pair_key`): a storage key made
+  of two addresses a helper puts in order (`match a.cmp(&b)`, a switch whose
+  arms only store), with an error for two equal ones. The key's enum has two
+  variants, so its encoder tests the tag where a wider enum has a switch.
+  The key was written under the other variant
+  (`a_pair_put_in_order_by_a_switch_is_the_key`). Built with
+  `WASM_OPT=wasm-opt scripts/build-fixtures-sdk.sh 30.1.0 pair_key` under
+  stellar-cli 30.0.1.
+- `test_struct_key.wasm` (`tests/fixtures-src/struct_key`): storage keys
+  whose payload is a struct (issue #68), under the `stellar contract init`
+  release profile and `wasm-opt -O3`, where the key encoder is a function
+  of its own. `has_seven` keys by a struct with a constant `i128` field and
+  reads `has(&K::Amt(AmtKey { amt: 7, user }))`; the constant came out as
+  the bits of its small `Val`, `1803`
+  (`a_constant_i128_field_of_a_struct_key_is_its_value`). `sweep` builds a
+  key for each element of a list and `allowance` reads one with a default:
+  both name the variant and leave the struct a hole.
+- `test_deep_store.wasm` (`tests/fixtures-src/deep_store`): three
+  functions that store their `i128` argument after a check, at `opt-level
+  = "z"` with no LTO and not passed through `wasm-opt`, so nothing of the
+  SDK is inlined and the argument's encode sits six calls deep. The
+  stored value is a hole, and never the result of the call before it
+  (`a_value_six_calls_deep_is_a_hole_not_the_call_before_it`). The check
+  before the store is not in the output either (issue #66); the hole
+  stops every run of these functions before that can matter.
 
-Fifteen of the thirty-six carry holes, so the compile-back gate skips them
+Seventeen of the thirty-eight carry holes, so the compile-back gate skips them
 (not `test_bounded_store`, `test_flag_store`, `test_checked_flag`,
 `test_checked_len`, `test_u32_above`, `test_u32_at`, `test_u32_error`,
 `test_arm_u32`, `test_arm_i32`, `test_i32_at`, `test_i32_pick`,

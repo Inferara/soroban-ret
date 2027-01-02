@@ -1,0 +1,36 @@
+# Source for the `tests/fixtures/sdk30_1/test_result_arms.wasm` fixture
+# (issue #66).
+#
+# A `Result<u32, E>` whose arms return a value or an error, encoded by the
+# SDK's out-of-line `(status, value)` helper, and an arm that fails with a
+# contract error ahead of a store.
+#
+# Built with soroban-sdk 30.1.0 under the release profile of a `stellar
+# contract init` project and not passed through `wasm-opt`
+# (`scripts/build-fixtures-sdk.sh 30.1.0 result_arms` with stellar-cli
+# 30.0.1, which runs none). Standalone (`[workspace]`) so it is not pulled
+# into the main cargo workspace.
+[package]
+name = "test_result_arms"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = "=26.0.1"
+
+[profile.release]
+opt-level = "z"
+overflow-checks = true
+debug = 0
+strip = "symbols"
+debug-assertions = false
+panic = "abort"
+codegen-units = 1
+lto = true
+
+[workspace]

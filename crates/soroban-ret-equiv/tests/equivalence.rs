@@ -431,7 +431,38 @@ const EXECUTED_FN_FLOOR: usize = 616;
 /// fixture's `sum_authed` goes from 48.4% of its contract's 744 cases
 /// matching to 82.3%: its `TooBig` failure matches, where every case
 /// stopped at the unknown test the body stood under.
-const HOLE_CASE_CEILING: usize = 22350;
+///
+/// 22230 with an enum argument decoded by a helper of the contract's own
+/// read as the argument (issue #68), measured at 22221. Each reflector
+/// build goes from 49.8% of its 1280 cases matching to 54.5%: its lookups
+/// of the `asset` argument in the stored list are real code, and a call
+/// for an asset that is not listed fails or returns `None` as the
+/// contract does. soroban-domains stays at 19.0% of 2352: its recovered
+/// keys are read in functions whose cases still stop at a hole first.
+///
+/// 22110 with the two tokens soroswap's `Pair::new` puts in order read as
+/// the storage key they make (issue #68), measured at 22101.
+/// soroswap-factory goes from 29.4% of its 632 cases matching to 48.4%:
+/// two equal tokens fail with `CreatePairIdenticalTokens` as the contract
+/// does, and `pair_exists` reaches no hole.
+///
+/// 22214 with the `pair_key` fixture (issue #68): 104 of its 976 cases stop
+/// at a hole, in `key_of`, which hands its argument back, and `mark_once`,
+/// for two equal addresses. Its other cases match the contract.
+///
+/// 22398 with the `else_arms` fixture (issue #66): 184 of its 1200 cases stop
+/// at a hole, all in `twice`, whose error is not read for two equal
+/// addresses. Its other twelve functions match the contract in every case.
+///
+/// 22646 with the `arm_exits` and `result_arms` fixtures (issue #66): 24 of
+/// 1352 cases stop at a hole in `each`, a loop over a list, and 224 of 792
+/// in `result` and `second`, whose error is not read, and `by_helper`, whose
+/// helper's result is not.
+///
+/// 23192 with the `arm_values` fixture (issue #66): 546 of 3136 cases stop
+/// at a hole, an `i128` or a `bool` two arms pick as constants, a `u64` made
+/// an `i128`, a length, a sum made wider, and two numbers no type holds.
+const HOLE_CASE_CEILING: usize = 23192;
 
 /// Maximum functions with at least one case reaching a hole. Unlike the case
 /// count this does not grow with the number of states.
@@ -551,7 +582,30 @@ const HOLE_CASE_CEILING: usize = 22350;
 /// 229: aqua-amm's `pool_gauge_switch_token` and aqua-rewards'
 /// `claim_protocol_fees` reach none; aqua-rewards'
 /// `gauge_schedule_reward` reaches one at its start (issue #68).
-const HOLE_FN_CEILING: usize = 229;
+///
+/// 232: `h1`, `h2` and `h3` in `deep_store`, each storing a value the
+/// output leaves a hole (issue #68). The four functions of `struct_key`
+/// that reach a hole brought the count from 225 to the 229 above.
+///
+/// 233: blend-backstop's `__constructor`. Its `BadRequest` check was
+/// dropped with no trace and is now kept under a hole (issue #66), so the
+/// one case that gets that far stops there: 22343 cases in all, within
+/// [`HOLE_CASE_CEILING`]. The other seventeen checks kept the same way
+/// stand in functions that already reached a hole.
+///
+/// 232: soroswap-factory's `pair_exists` reaches none (issue #68).
+///
+/// 234: `key_of` and `mark_once` of the `pair_key` fixture (issue #68).
+///
+/// 235: `twice` of the `else_arms` fixture (issue #66).
+///
+/// 239: `each` of the `arm_exits` fixture, and `result`, `second` and
+/// `by_helper` of `result_arms` (issue #66).
+///
+/// 248: `bools`, `event`, `flag_bool`, `i128s`, `length`, `ret_i128`,
+/// `sum_narrow`, `u64to128` and `unfit` of the `arm_values` fixture (issue
+/// #66).
+const HOLE_FN_CEILING: usize = 248;
 
 /// Minimum executed functions with at least one case where both sides
 /// returned the same value (not the same error). The second guard against

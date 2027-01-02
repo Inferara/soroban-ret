@@ -2293,6 +2293,188 @@ pub(crate) fn is_map_or_empty_get(e: &SorobanExpr) -> bool {
         if matches!(d.as_ref(), SorobanExpr::CollectionNew(c) if c == "Map"))
 }
 
+/// Give a stored value compared with a number the type its own tag check
+/// proves: `if get(&k).unwrap() > 2` has none the compiler can find (E0284),
+/// and right before it the contract traps unless the value is a `U32Val`
+/// (issue #66: `get(&k).unwrap_or(0) > 2` with an arm on each side). The
+/// check goes later, as the `get::<_, u32>` makes it.
+///
+/// Only the reads an `if` compares, of the same key, until it is stored
+/// again.
+pub fn type_compared_gets_by_their_tag(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    type Known = Vec<(SorobanExpr, &'static str)>;
+    fn tag_test(c: &SorobanExpr) -> Option<(SorobanExpr, &'static str)> {
+        let SorobanExpr::Ne(a, b) = c else {
+            return None;
+        };
+        let (SorobanExpr::ValTag(read), SorobanExpr::ValTagName(tag)) = (&**a, &**b) else {
+            return None;
+        };
+        let ty = match tag.as_str() {
+            "U32Val" => "u32",
+            "I32Val" => "i32",
+            _ => return None,
+        };
+        is_bare_unwrapped_get(read).then(|| ((**read).clone(), ty))
+    }
+    // The read with its type; a binding's `unwrap()` has it already.
+    fn with_type(read: SorobanExpr, ty: &str) -> SorobanExpr {
+        if is_bare_unwrapped_get(&read) {
+            annotate_with(read, ty)
+        } else {
+            read
+        }
+    }
+    // `let v = get::<_, u32>(&k)`, an `Option` read by `v.unwrap()`.
+    fn typed_option(s: &SorobanStmt) -> Option<(SorobanExpr, &'static str)> {
+        let SorobanStmt::Let {
+            name,
+            value: SorobanExpr::CastAs { value, target_type },
+            ..
+        } = s
+        else {
+            return None;
+        };
+        let id = name.strip_prefix("var_")?.parse().ok()?;
+        let ty = match target_type.as_str() {
+            "u32" => "u32",
+            "i32" => "i32",
+            _ => return None,
+        };
+        matches!(
+            **value,
+            SorobanExpr::StorageGet {
+                unwrap: false,
+                on_missing: None,
+                ..
+            }
+        )
+        .then(|| {
+            (
+                SorobanExpr::MethodCall {
+                    object: Box::new(SorobanExpr::Local(id)),
+                    method: "unwrap".to_string(),
+                    args: Vec::new(),
+                },
+                ty,
+            )
+        })
+    }
+    fn typed(e: SorobanExpr, known: &Known) -> SorobanExpr {
+        use SorobanExpr as E;
+        let side = |e: Box<E>, other: &E| {
+            let number = matches!(
+                other,
+                E::U32Literal(_) | E::I32Literal(_) | E::I64Literal(_)
+            );
+            match known.iter().find(|(read, _)| number && *read == *e) {
+                Some((_, ty)) => {
+                    cov_mark::hit!(compared_get_typed_by_its_tag);
+                    Box::new(with_type(*e, ty))
+                }
+                None => e,
+            }
+        };
+        macro_rules! both {
+            ($op:path, $a:expr, $b:expr) => {{
+                let (a, b) = ($a, $b);
+                let a = side(a, &b);
+                $op(a, b)
+            }};
+        }
+        let equal = matches!(e, E::Eq(..));
+        match e {
+            E::Gt(a, b) => both!(E::Gt, a, b),
+            E::Ge(a, b) => both!(E::Ge, a, b),
+            E::Lt(a, b) => both!(E::Lt, a, b),
+            E::Le(a, b) => both!(E::Le, a, b),
+            // Equality is tested on the whole word, `n << 32` with the tag
+            // masked off: the constant goes back to `n` (PR #311 review: `==
+            // 8589934592` for `== 2`). Any other word is no `n`.
+            E::Eq(a, b) | E::Ne(a, b)
+                if (is_bare_unwrapped_get(&a) || known.iter().any(|(read, _)| *read == *a))
+                    && matches!(*b, E::I64Literal(v) if v as u64 > u64::from(u32::MAX)) =>
+            {
+                let E::I64Literal(v) = *b else {
+                    unreachable!("matched above")
+                };
+                let Some((_, ty)) = known.iter().find(|(read, _)| *read == *a) else {
+                    return E::UnknownVal;
+                };
+                if v as u64 & 0xFFFF_FFFF != 0 {
+                    return E::UnknownVal;
+                }
+                cov_mark::hit!(compared_get_word_decoded);
+                let n = (v as u64 >> 32) as u32;
+                let n = if *ty == "i32" {
+                    E::I32Literal(n as i32)
+                } else {
+                    E::U32Literal(n)
+                };
+                let a = Box::new(with_type(*a, ty));
+                if equal {
+                    E::Eq(a, Box::new(n))
+                } else {
+                    E::Ne(a, Box::new(n))
+                }
+            }
+            E::Eq(a, b) => both!(E::Eq, a, b),
+            E::Ne(a, b) => both!(E::Ne, a, b),
+            // `if get(&k).unwrap()` is the value tested against `0`.
+            e if known.iter().any(|(read, _)| *read == e) => {
+                let ty = known
+                    .iter()
+                    .find(|(read, _)| *read == e)
+                    .map_or("u32", |(_, ty)| *ty);
+                cov_mark::hit!(get_tested_as_a_number);
+                E::Ne(Box::new(with_type(e, ty)), Box::new(E::I32Literal(0)))
+            }
+            E::Not(a) => E::Not(Box::new(typed(*a, known))),
+            e => e,
+        }
+    }
+    fn walk(stmts: Vec<SorobanStmt>, known: &Known) -> Vec<SorobanStmt> {
+        let mut known = known.clone();
+        stmts
+            .into_iter()
+            .map(|s| match s {
+                SorobanStmt::If {
+                    condition,
+                    then_body,
+                    else_body,
+                } => {
+                    known.extend(tag_test(&condition));
+                    let condition = typed(condition, &known);
+                    let then_body = walk(then_body, &known);
+                    let else_body = walk(else_body, &known);
+                    // An arm may store the key.
+                    if !then_body.is_empty() || !else_body.is_empty() {
+                        known.retain(|(read, _)| !is_bare_unwrapped_get(read));
+                    }
+                    SorobanStmt::If {
+                        condition,
+                        then_body,
+                        else_body,
+                    }
+                }
+                s => {
+                    // A store or a call may change what is stored.
+                    if !matches!(
+                        s,
+                        SorobanStmt::Expr(SorobanExpr::StorageGet { .. }) | SorobanStmt::Let { .. }
+                    ) {
+                        // What a binding holds does not change.
+                        known.retain(|(read, _)| !is_bare_unwrapped_get(read));
+                    }
+                    known.extend(typed_option(&s));
+                    s
+                }
+            })
+            .collect()
+    }
+    walk(stmts, &Vec::new())
+}
+
 fn is_bare_unwrapped_get(e: &SorobanExpr) -> bool {
     matches!(
         e,
@@ -3290,6 +3472,167 @@ fn type_free_collection_type(value: &SorobanExpr) -> Option<&'static str> {
         } => empty(miss),
         other => empty(other),
     }
+}
+
+/// `v.first_index_of(x).unwrap()` right before an `if` on whether that
+/// index was found is moved under the test.
+///
+/// The lift names the index of a decoded `first_index_of` result
+/// `.unwrap()` and binds it where the contract loads it, which may be
+/// ahead of the contract's own test for "not found". The contract makes no
+/// call there: bound first, the `.unwrap()` trapped where the contract
+/// goes on to its test (reflector's `expires` raises `AssetMissing` for an
+/// asset that is not listed, and `extend_asset_ttl` likewise).
+///
+/// A discarded `.unwrap()` is dropped: the `if` decides what "not found"
+/// does. A bound one moves to the start of the arm where the index was
+/// found, or after the `if` where the other arm leaves and the found arm
+/// is empty (an arm with statements may change the list the lookup reads,
+/// and the lookup would then run on the changed list). It stays where it
+/// is otherwise, and when the name is read where the index may not be
+/// there.
+pub fn bind_a_found_index_under_its_test(stmts: Vec<SorobanStmt>) -> Vec<SorobanStmt> {
+    /// The `first_index_of` call `e` unwraps.
+    fn unwrapped(e: &SorobanExpr) -> Option<&SorobanExpr> {
+        match e {
+            SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            } if method == "unwrap"
+                && args.is_empty()
+                && matches!(&**object, SorobanExpr::MethodCall { method, .. }
+                    if method == "first_index_of") =>
+            {
+                Some(object)
+            }
+            _ => None,
+        }
+    }
+    /// Whether `cond` holds exactly when `option` is `Some` (`true`) or
+    /// exactly when it is `None` (`false`).
+    fn tests(cond: &SorobanExpr, option: &SorobanExpr) -> Option<bool> {
+        match cond {
+            SorobanExpr::MethodCall {
+                object,
+                method,
+                args,
+            } if args.is_empty() && **object == *option => match method.as_str() {
+                "is_some" => Some(true),
+                "is_none" => Some(false),
+                _ => None,
+            },
+            SorobanExpr::Not(inner) => tests(inner, option).map(|found| !found),
+            SorobanExpr::Select {
+                cond,
+                then_val,
+                else_val,
+            } => match (&**then_val, &**else_val) {
+                (SorobanExpr::I32Literal(1), SorobanExpr::I32Literal(0)) => tests(cond, option),
+                (SorobanExpr::I32Literal(0), SorobanExpr::I32Literal(1)) => {
+                    tests(cond, option).map(|found| !found)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    fn leaves(list: &[SorobanStmt]) -> bool {
+        list.iter().any(|s| {
+            matches!(
+                s,
+                SorobanStmt::Return(_)
+                    | SorobanStmt::Break
+                    | SorobanStmt::Continue
+                    | SorobanStmt::Expr(SorobanExpr::Panic | SorobanExpr::PanicWithError(_))
+            )
+        })
+    }
+    map_bodies(stmts, &|list| {
+        let mut out: Vec<SorobanStmt> = Vec::with_capacity(list.len());
+        let mut rest = list.into_iter().peekable();
+        while let Some(stmt) = rest.next() {
+            let (value, name) = match &stmt {
+                SorobanStmt::Expr(e) => (e, None),
+                SorobanStmt::Let {
+                    name,
+                    mutable: false,
+                    value,
+                } => (value, Some(name.clone())),
+                _ => {
+                    out.push(stmt);
+                    continue;
+                }
+            };
+            let found = unwrapped(value).and_then(|option| match rest.peek() {
+                Some(SorobanStmt::If { condition, .. }) => tests(condition, option),
+                _ => None,
+            });
+            let Some(found) = found else {
+                out.push(stmt);
+                continue;
+            };
+            let Some(name) = name else {
+                cov_mark::hit!(discarded_index_unwrap_before_its_test_dropped);
+                continue;
+            };
+            let Some(SorobanStmt::If {
+                condition,
+                mut then_body,
+                mut else_body,
+            }) = rest.next()
+            else {
+                unreachable!("peeked an if");
+            };
+            let after: Vec<SorobanStmt> = rest.by_ref().collect();
+            let reads = |list: &[SorobanStmt]| collect_referenced_names(list).contains(&name);
+            let (found_arm, other_arm) = if found {
+                (&mut then_body, &else_body)
+            } else {
+                (&mut else_body, &then_body)
+            };
+            let read_after = reads(&after);
+            let place = if reads(other_arm) {
+                0
+            } else if !read_after {
+                1
+            } else if leaves(other_arm) && found_arm.is_empty() {
+                2
+            } else {
+                0
+            };
+            match place {
+                1 => {
+                    cov_mark::hit!(index_unwrap_bound_under_its_test);
+                    found_arm.insert(0, stmt);
+                    out.push(SorobanStmt::If {
+                        condition,
+                        then_body,
+                        else_body,
+                    });
+                }
+                2 => {
+                    cov_mark::hit!(index_unwrap_bound_after_its_test);
+                    out.push(SorobanStmt::If {
+                        condition,
+                        then_body,
+                        else_body,
+                    });
+                    out.push(stmt);
+                }
+                _ => {
+                    out.push(stmt);
+                    out.push(SorobanStmt::If {
+                        condition,
+                        then_body,
+                        else_body,
+                    });
+                }
+            }
+            rest = after.into_iter().peekable();
+        }
+        out
+    })
 }
 
 /// Applies `f` to every body in `stmts`, innermost first, and to `stmts`.
@@ -7005,7 +7348,9 @@ pub fn hole_conditions_of_mid_block_traps(stmts: Vec<SorobanStmt>) -> Vec<Soroba
 /// `BytesN<32>` and `caller` is an `Address`; issue #66: soroban-domains)
 /// was given some other value: Rust would not have compiled the original
 /// otherwise, so the lifter traced the payload to the wrong slot. The
-/// payload is a hole.
+/// payload is a hole. So is a field of a declared struct given a parameter
+/// of another type than the field's (issue #68: a key's struct payload,
+/// `PoolDataKey::Auction(AuctionKey { auct_type, user })`).
 pub fn hole_mistyped_param_payloads(
     stmts: Vec<SorobanStmt>,
     params: &[FnParam],
@@ -7023,18 +7368,10 @@ fn hole_mistyped_param_payload(
     registry: &crate::spec::registry::TypeRegistry,
 ) -> SorobanExpr {
     let expr = map_subexprs(expr, &|e| hole_mistyped_param_payload(e, params, registry));
-    let SorobanExpr::EnumConstruct {
-        type_name,
-        variant,
-        mut fields,
-    } = expr
-    else {
-        return expr;
-    };
-    if let [field] = fields.as_mut_slice() {
-        // The value passed along under a conversion is the parameter all the
-        // same (blend's `ResData(min_collateral)`, an `i128` for an `Address`).
-        let mut passed: &SorobanExpr = field;
+    // The parameter a value is, passed along as it is: under a conversion
+    // it is the parameter all the same (blend's `ResData(min_collateral)`,
+    // an `i128` for an `Address`), and so is its clone.
+    let param_type = |mut passed: &SorobanExpr| -> Option<&ScSpecTypeDef> {
         while let SorobanExpr::ValConvert { value, .. } = passed {
             passed = value;
         }
@@ -7050,24 +7387,63 @@ fn hole_mistyped_param_payload(
             },
             _ => None,
         };
-        let param_ty = param
+        param
             .and_then(|p| params.iter().find(|fp| fp.name == *p))
             .map(|fp| &fp.type_def)
-            .filter(|t| !matches!(t, ScSpecTypeDef::Val));
+            .filter(|t| !matches!(t, ScSpecTypeDef::Val))
+    };
+    // An `Option<T>` given where `T` is taken is the `Some` value (the
+    // host encodes `Some(x)` as `x`): the right slot, missing only its
+    // unwrap (blend-backstop's `PoolBalance(to_remove)`).
+    let differ = |pt: &ScSpecTypeDef, vt: &ScSpecTypeDef| {
+        !matches!(pt, ScSpecTypeDef::Option(o) if *o.value_type == *vt)
+            && matches!(
+                (
+                    crate::pipeline::spec_type_to_string(pt),
+                    crate::pipeline::spec_type_to_string(vt),
+                ),
+                (Some(pt), Some(vt)) if pt != vt
+            )
+    };
+    let expr = match expr {
+        SorobanExpr::StructConstruct {
+            type_name,
+            mut fields,
+        } => {
+            if let Some(spec) = registry.structs.get(&type_name) {
+                for (name, value) in fields.iter_mut() {
+                    let declared = spec
+                        .fields
+                        .iter()
+                        .find(|f| f.name.to_utf8_string().ok().as_deref() == Some(name.as_str()))
+                        .map(|f| &f.type_)
+                        .filter(|t| !matches!(t, ScSpecTypeDef::Val));
+                    if let (Some(pt), Some(ft)) = (param_type(value), declared)
+                        && differ(pt, ft)
+                    {
+                        cov_mark::hit!(mistyped_param_struct_field_holed);
+                        *value = SorobanExpr::UnknownVal;
+                    }
+                }
+            }
+            return SorobanExpr::StructConstruct { type_name, fields };
+        }
+        other => other,
+    };
+    let SorobanExpr::EnumConstruct {
+        type_name,
+        variant,
+        mut fields,
+    } = expr
+    else {
+        return expr;
+    };
+    if let [field] = fields.as_mut_slice() {
         let payload_ty = registry
             .find_variant_data_type(&type_name, &variant)
             .filter(|t| !matches!(t, ScSpecTypeDef::Val));
-        // An `Option<T>` given where `T` is taken is the `Some` value (the
-        // host encodes `Some(x)` as `x`): the right slot, missing only its
-        // unwrap (blend-backstop's `PoolBalance(to_remove)`).
-        let some_of = |pt: &ScSpecTypeDef, vt: &ScSpecTypeDef| matches!(pt, ScSpecTypeDef::Option(o) if *o.value_type == *vt);
-        if let (Some(pt), Some(vt)) = (param_ty, payload_ty)
-            && !some_of(pt, &vt)
-            && let (Some(pt), Some(vt)) = (
-                crate::pipeline::spec_type_to_string(pt),
-                crate::pipeline::spec_type_to_string(&vt),
-            )
-            && pt != vt
+        if let (Some(pt), Some(vt)) = (param_type(field), payload_ty)
+            && differ(pt, &vt)
         {
             cov_mark::hit!(mistyped_param_payload_holed);
             *field = SorobanExpr::UnknownVal;
@@ -7134,6 +7510,7 @@ pub fn clone_reused_move_params(stmts: Vec<SorobanStmt>, params: &[FnParam]) -> 
         return stmts;
     }
     let stmts = map_exprs_in_stmts(stmts, &|e| clone_elements_read_again(e, &eligible));
+    let stmts = map_exprs_in_stmts(stmts, &|e| clone_picked_handles(e, &eligible));
     let mut counts: HashMap<String, u32> = HashMap::new();
     for_each_expr_in_stmts(&stmts, &mut |e| {
         count_enum_field_params(e, &eligible, &mut counts)
@@ -7156,6 +7533,38 @@ pub fn clone_reused_move_params(stmts: Vec<SorobanStmt>, params: &[FnParam]) -> 
         return stmts;
     }
     map_exprs_in_stmts(stmts, &|e| clone_enum_field_params(e, &to_clone))
+}
+
+/// `if a >= b { b } else { a }` moves the handle it picks, and the other
+/// pick of the same two (`if a >= b { a } else { b }`, the pair in order)
+/// reads both again (E0382, issue #68: soroswap's token pair): each arm
+/// that is such a handle is a clone.
+fn clone_picked_handles(e: SorobanExpr, eligible: &HashSet<String>) -> SorobanExpr {
+    let e = map_subexprs(e, &|c| clone_picked_handles(c, eligible));
+    let SorobanExpr::Select {
+        cond,
+        then_val,
+        else_val,
+    } = e
+    else {
+        return e;
+    };
+    let clone = |arm: Box<SorobanExpr>| match var_name_of(&arm) {
+        Some(n) if eligible.contains(&n) => {
+            cov_mark::hit!(picked_handle_cloned);
+            Box::new(SorobanExpr::MethodCall {
+                object: arm,
+                method: "clone".to_string(),
+                args: vec![],
+            })
+        }
+        _ => arm,
+    };
+    SorobanExpr::Select {
+        cond,
+        then_val: clone(then_val),
+        else_val: clone(else_val),
+    }
 }
 
 /// `vec![&env, token, gauges.get(token)]` moves `token` into the vector before
@@ -12631,6 +13040,132 @@ mod tests {
         format!("{t:?}")
     }
 
+    /// Issue #68: the lift's `.unwrap()` of a `first_index_of` result,
+    /// right before the `if` on whether the index was found, goes under
+    /// that test; it stays where its name is read on the other path.
+    #[test]
+    fn an_index_unwrap_right_before_its_test_is_bound_under_it() {
+        let option = || SorobanExpr::MethodCall {
+            object: Box::new(SorobanExpr::Param("list".into())),
+            method: "first_index_of".into(),
+            args: vec![SorobanExpr::Param("asset".into())],
+        };
+        let call = |method: &str, object: SorobanExpr| SorobanExpr::MethodCall {
+            object: Box::new(object),
+            method: method.into(),
+            args: vec![],
+        };
+        let bind = || issue68_let(7, false, call("unwrap", option()));
+        let read = || SorobanStmt::Expr(SorobanExpr::RequireAuth(Box::new(SorobanExpr::Local(7))));
+        let fail = || {
+            SorobanStmt::Expr(SorobanExpr::PanicWithError(Box::new(
+                SorobanExpr::U32Literal(2),
+            )))
+        };
+        let test = |condition, then_body, else_body| SorobanStmt::If {
+            condition,
+            then_body,
+            else_body,
+        };
+        let run = |list: Vec<SorobanStmt>| dbg68(&bind_a_found_index_under_its_test(list));
+        // Found in the then arm: bound at its start.
+        {
+            cov_mark::check!(index_unwrap_bound_under_its_test);
+            assert_eq!(
+                run(vec![
+                    bind(),
+                    test(call("is_some", option()), vec![read()], vec![]),
+                    fail(),
+                ]),
+                dbg68(&vec![
+                    test(call("is_some", option()), vec![bind(), read()], vec![]),
+                    fail(),
+                ])
+            );
+        }
+        // The same test as the lift leaves it, and negated: the else arm.
+        let as_lifted = || SorobanExpr::Select {
+            cond: Box::new(call("is_none", option())),
+            then_val: Box::new(SorobanExpr::I32Literal(1)),
+            else_val: Box::new(SorobanExpr::I32Literal(0)),
+        };
+        assert_eq!(
+            run(vec![bind(), test(as_lifted(), vec![fail()], vec![read()])]),
+            dbg68(&vec![test(as_lifted(), vec![fail()], vec![bind(), read()])])
+        );
+        // "Not found" leaves, and the name is read after the `if`.
+        {
+            cov_mark::check!(index_unwrap_bound_after_its_test);
+            assert_eq!(
+                run(vec![
+                    bind(),
+                    test(call("is_none", option()), vec![fail()], vec![]),
+                    read(),
+                ]),
+                dbg68(&vec![
+                    test(call("is_none", option()), vec![fail()], vec![]),
+                    bind(),
+                    read(),
+                ])
+            );
+        }
+        // Discarded: the `if` decides what "not found" does.
+        {
+            cov_mark::check!(discarded_index_unwrap_before_its_test_dropped);
+            assert_eq!(
+                run(vec![
+                    SorobanStmt::Expr(call("unwrap", option())),
+                    test(call("is_none", option()), vec![fail()], vec![]),
+                ]),
+                dbg68(&vec![test(call("is_none", option()), vec![fail()], vec![])])
+            );
+        }
+        // Left as they are: the name read where the index may be missing
+        // (in the other arm; after an `if` whose other arm falls through),
+        // a test of another lookup, and a statement in between.
+        let other = || SorobanExpr::MethodCall {
+            object: Box::new(SorobanExpr::Param("list".into())),
+            method: "first_index_of".into(),
+            args: vec![SorobanExpr::Param("base".into())],
+        };
+        for kept in [
+            vec![
+                bind(),
+                test(call("is_some", option()), vec![], vec![read()]),
+            ],
+            // The found arm has a statement of its own, which may change
+            // the list: the lookup is not moved past it.
+            vec![
+                bind(),
+                test(
+                    call("is_none", option()),
+                    vec![fail()],
+                    vec![SorobanStmt::Expr(SorobanExpr::MethodCall {
+                        object: Box::new(SorobanExpr::Param("list".into())),
+                        method: "push_front".into(),
+                        args: vec![SorobanExpr::Param("base".into())],
+                    })],
+                ),
+                read(),
+            ],
+            vec![
+                bind(),
+                test(call("is_none", option()), vec![], vec![]),
+                read(),
+            ],
+            vec![bind(), test(call("is_some", other()), vec![read()], vec![])],
+            vec![
+                bind(),
+                fail(),
+                test(call("is_some", option()), vec![read()], vec![]),
+            ],
+        ] {
+            cov_mark::check_count!(index_unwrap_bound_under_its_test, 0);
+            cov_mark::check_count!(index_unwrap_bound_after_its_test, 0);
+            assert_eq!(run(kept.clone()), dbg68(&kept));
+        }
+    }
+
     fn issue68_read(key: &str) -> SorobanExpr {
         SorobanExpr::StorageGet {
             storage_type: StorageType::Instance,
@@ -16686,6 +17221,84 @@ mod tests {
         assert!(matches!(payload(2), SorobanExpr::Param(_)));
     }
 
+    /// A field of a declared struct given a parameter of another type is a
+    /// hole; one of the field's type, its `Option`, a value that is no
+    /// parameter, and a field of a struct not declared are kept.
+    #[test]
+    fn a_param_of_another_type_as_a_struct_field_is_a_hole() {
+        use stellar_xdr::ScSpecTypeOption;
+        let registry = field_registry();
+        let params = vec![
+            FnParam {
+                name: "caller".into(),
+                type_def: ScSpecTypeDef::Address,
+            },
+            FnParam {
+                name: "id".into(),
+                type_def: ScSpecTypeDef::U32,
+            },
+            FnParam {
+                name: "maybe".into(),
+                type_def: ScSpecTypeDef::Option(Box::new(ScSpecTypeOption {
+                    value_type: Box::new(ScSpecTypeDef::U32),
+                })),
+            },
+            FnParam {
+                name: "any".into(),
+                type_def: ScSpecTypeDef::Val,
+            },
+        ];
+        let p = |n: &str| SorobanExpr::Param(n.into());
+        let made = |ty: &str, asset: SorobanExpr, total: SorobanExpr| {
+            SorobanStmt::Expr(SorobanExpr::StructConstruct {
+                type_name: ty.into(),
+                fields: vec![("asset".into(), asset), ("total".into(), total)],
+            })
+        };
+        let cloned = SorobanExpr::MethodCall {
+            object: Box::new(p("caller")),
+            method: "clone".into(),
+            args: vec![],
+        };
+        let converted = SorobanExpr::ValConvert {
+            value: Box::new(p("caller")),
+            target_type: "u32".into(),
+        };
+        let cast = SorobanExpr::CastAs {
+            value: Box::new(p("caller")),
+            target_type: "u32".into(),
+        };
+        let body = vec![
+            made("Pool", p("caller"), p("id")),
+            made("Pool", cloned, p("maybe")),
+            made("Pool", converted, p("any")),
+            made("Pool", cast, SorobanExpr::I32Literal(1)),
+            made("Undeclared", p("caller"), p("caller")),
+        ];
+        let out = {
+            cov_mark::check_count!(mistyped_param_struct_field_holed, 3);
+            hole_mistyped_param_payloads(body, &params, &registry)
+        };
+        let field = |i: usize, f: usize| match &out[i] {
+            SorobanStmt::Expr(SorobanExpr::StructConstruct { fields, .. }) => fields[f].1.clone(),
+            other => panic!("{other:?}"),
+        };
+        // An `Address` for a `u32`, as it is, cloned, or under a conversion.
+        assert!(matches!(field(0, 0), SorobanExpr::UnknownVal));
+        assert!(matches!(field(1, 0), SorobanExpr::UnknownVal));
+        assert!(matches!(field(2, 0), SorobanExpr::UnknownVal));
+        // A `u32`, its `Option`, a `Val`.
+        assert!(matches!(field(0, 1), SorobanExpr::Param(_)));
+        assert!(matches!(field(1, 1), SorobanExpr::Param(_)));
+        assert!(matches!(field(2, 1), SorobanExpr::Param(_)));
+        // A cast makes the field's type of it: kept. So is a literal.
+        assert!(matches!(field(3, 0), SorobanExpr::CastAs { .. }));
+        assert!(matches!(field(3, 1), SorobanExpr::I32Literal(1)));
+        // No declaration to check against.
+        assert!(matches!(field(4, 0), SorobanExpr::Param(_)));
+        assert!(matches!(field(4, 1), SorobanExpr::Param(_)));
+    }
+
     /// A hole matched against integer literals gets a `_ => todo!()` arm.
     #[test]
     fn a_hole_literal_match_gets_a_default() {
@@ -17478,6 +18091,163 @@ mod tests {
             matches!(&out[0], SorobanStmt::Expr(SorobanExpr::Ne(..))),
             "a scalar comparison must survive: {out:?}"
         );
+    }
+
+    /// A stored value compared with a number has the type its own tag check
+    /// proves, until something may store it again (issue #66).
+    #[test]
+    fn a_compared_get_is_typed_by_its_tag_check() {
+        let read = || {
+            Box::new(SorobanExpr::StorageGet {
+                storage_type: StorageType::Persistent,
+                key: Box::new(SorobanExpr::SymbolLiteral("z".into())),
+                unwrap: true,
+                on_missing: None,
+            })
+        };
+        let tag_check = |tag: &str| SorobanStmt::If {
+            condition: SorobanExpr::Ne(
+                Box::new(SorobanExpr::ValTag(read())),
+                Box::new(SorobanExpr::ValTagName(tag.into())),
+            ),
+            then_body: vec![],
+            else_body: vec![],
+        };
+        let compare = || SorobanStmt::If {
+            condition: SorobanExpr::Gt(read(), Box::new(SorobanExpr::I64Literal(2))),
+            then_body: vec![SorobanStmt::Return(None)],
+            else_body: vec![],
+        };
+        let typed = |stmts: Vec<SorobanStmt>| {
+            type_compared_gets_by_their_tag(stmts)
+                .iter()
+                .filter_map(|s| match s {
+                    SorobanStmt::If {
+                        condition: SorobanExpr::Gt(a, _),
+                        ..
+                    } => Some(match &**a {
+                        SorobanExpr::CastAs { target_type, .. } => target_type.clone(),
+                        _ => String::new(),
+                    }),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        {
+            cov_mark::check!(compared_get_typed_by_its_tag);
+            assert_eq!(typed(vec![tag_check("U32Val"), compare()]), ["u32"]);
+        }
+        assert_eq!(typed(vec![tag_check("I32Val"), compare()]), ["i32"]);
+        assert_eq!(typed(vec![compare()]), [""]);
+        assert_eq!(typed(vec![tag_check("U64Object"), compare()]), [""]);
+        // An arm may have stored the key: not known after the `if`.
+        assert_eq!(
+            typed(vec![tag_check("U32Val"), compare(), compare()]),
+            ["u32", ""]
+        );
+        let store = SorobanStmt::Expr(SorobanExpr::StorageSet {
+            storage_type: StorageType::Persistent,
+            key: Box::new(SorobanExpr::SymbolLiteral("z".into())),
+            value: Box::new(SorobanExpr::U32Literal(1)),
+        });
+        assert_eq!(typed(vec![tag_check("U32Val"), store, compare()]), [""]);
+    }
+
+    /// PR #311 review: `==` tests the whole word, whose constant goes back to
+    /// the number, and a bare read as a test is one against `0`. A word that
+    /// is no number, or a read whose type is not proven, is a hole.
+    #[test]
+    fn a_get_tested_for_equality_is_a_number() {
+        let read = || {
+            Box::new(SorobanExpr::StorageGet {
+                storage_type: StorageType::Persistent,
+                key: Box::new(SorobanExpr::SymbolLiteral("z".into())),
+                unwrap: true,
+                on_missing: None,
+            })
+        };
+        let iff = |condition: SorobanExpr| SorobanStmt::If {
+            condition,
+            then_body: vec![],
+            else_body: vec![],
+        };
+        let after = |tag: Option<&str>, condition: SorobanExpr| {
+            let mut stmts = Vec::new();
+            if let Some(tag) = tag {
+                stmts.push(iff(SorobanExpr::Ne(
+                    Box::new(SorobanExpr::ValTag(read())),
+                    Box::new(SorobanExpr::ValTagName(tag.into())),
+                )));
+            }
+            stmts.push(iff(condition));
+            match type_compared_gets_by_their_tag(stmts).pop() {
+                Some(SorobanStmt::If { condition, .. }) => condition,
+                other => panic!("{other:?}"),
+            }
+        };
+        let word = |v: i64| SorobanExpr::Ne(read(), Box::new(SorobanExpr::I64Literal(v)));
+        {
+            cov_mark::check!(compared_get_word_decoded);
+            assert!(matches!(
+                after(Some("U32Val"), word(2 << 32)),
+                SorobanExpr::Ne(a, b)
+                    if matches!(*a, SorobanExpr::CastAs { ref target_type, .. } if target_type == "u32")
+                        && *b == SorobanExpr::U32Literal(2)
+            ));
+        }
+        assert!(matches!(
+            after(Some("I32Val"), word(-2i64 << 32)),
+            SorobanExpr::Ne(_, b) if *b == SorobanExpr::I32Literal(-2)
+        ));
+        assert_eq!(
+            after(Some("U32Val"), word((2 << 32) + 9)),
+            SorobanExpr::UnknownVal
+        );
+        assert_eq!(after(None, word(2 << 32)), SorobanExpr::UnknownVal);
+        cov_mark::check!(get_tested_as_a_number);
+        assert!(matches!(
+            after(Some("U32Val"), *read()),
+            SorobanExpr::Ne(_, b) if *b == SorobanExpr::I32Literal(0)
+        ));
+    }
+
+    /// Each pick of an ordered pair moves one of two handles the other pick
+    /// reads (issue #68): both arms are clones. A number is copied, and a
+    /// handle only the test reads is not moved.
+    #[test]
+    fn a_handle_picked_by_an_if_is_cloned() {
+        let p = |n: &str| Box::new(SorobanExpr::Param(n.into()));
+        let pick = SorobanStmt::Expr(SorobanExpr::Select {
+            cond: Box::new(SorobanExpr::Ge(p("a"), p("b"))),
+            then_val: p("b"),
+            else_val: p("n"),
+        });
+        cov_mark::check_count!(picked_handle_cloned, 1);
+        let out = clone_reused_move_params(
+            vec![pick],
+            &[
+                addr_param("a"),
+                addr_param("b"),
+                FnParam {
+                    name: "n".into(),
+                    type_def: ScSpecTypeDef::U32,
+                },
+            ],
+        );
+        let [
+            SorobanStmt::Expr(SorobanExpr::Select {
+                cond,
+                then_val,
+                else_val,
+            }),
+        ] = out.as_slice()
+        else {
+            panic!("{out:?}");
+        };
+        assert!(matches!(&**cond, SorobanExpr::Ge(a, b)
+            if matches!(**a, SorobanExpr::Param(_)) && matches!(**b, SorobanExpr::Param(_))));
+        assert!(matches!(&**then_val, SorobanExpr::MethodCall { method, .. } if method == "clone"));
+        assert!(matches!(&**else_val, SorobanExpr::Param(n) if n == "n"));
     }
 
     #[test]

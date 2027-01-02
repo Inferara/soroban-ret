@@ -445,21 +445,23 @@ fn test_decompile_blend_backstop_user_balance_body() {
     let wasm = include_bytes!("../../../benchmark-data/mainnet/blend-backstop-CAQQR5SW.wasm");
     let source = decompile(wasm).expect("decompilation failed");
 
-    // The real persistent-storage protocol is recovered, NOT a bare `panic!()`.
-    // The key is a hole: the constructor reads a `PoolUserKey` row the caller
-    // builds in its frame, and no constant names the variant. It rendered as
-    // `UserBalance(todo!())`, the enum's first variant, which is right here
-    // and wrong at `deposit`'s pool and emissions keys (issue #80).
-    assert_in_fn(
-        &source,
-        "pub fn user_balance",
-        &[
-            ".persistent()",
-            ".has::<soroban_sdk::Val>(todo!(",
-            ".get::<soroban_sdk::Val, Val>(todo!(",
-            ".extend_ttl::<soroban_sdk::Val>(",
-        ],
-    );
+    // The real persistent-storage protocol is recovered, NOT a bare `panic!()`,
+    // under the key the contract builds: the variant the caller stores in the
+    // key record, with the `PoolUserKey` struct the encoder makes of the
+    // record's two addresses (issue #68). Before the struct was followed the
+    // key was a hole; before that it rendered as `UserBalance(todo!())`, the
+    // enum's first variant, right here and wrong at `deposit`'s emissions
+    // keys (issue #80).
+    let flat = fn_body_squashed(&source, "user_balance");
+    let key =
+        "&BackstopDataKey::UserBalance(PoolUserKey { pool: pool.clone(), user: user.clone(), })";
+    for call in [
+        format!(".persistent() .has({key})"),
+        format!(".persistent() .get::<_, Val>({key})"),
+        format!(".persistent().extend_ttl( {key}, 1728000, 2073600, )"),
+    ] {
+        assert!(flat.contains(&call), "no `{call}` in:\n{flat}");
+    }
 
     // The misleading `panic!()` is gone: a lost value is an honest `todo!()`
     // hole, never a fabricated diverging panic. (`panic!()` as a substring would
@@ -4059,9 +4061,8 @@ fn contract_call_value_is_read_through_one_binding() {
     assert!(refund.contains("balance.into_val(&env),"), "{refund}");
 
     // soroswap factory's `create_pair` calls the new pair's `initialize`
-    // once; its result check is a hole (it called `initialize` again). The
-    // tokens it passes are the sorted pair, holes until the sort is read
-    // back (see `a_sorted_pair_is_not_read_unsorted`).
+    // once (it called `initialize` again). The tokens it passes are the
+    // pair in order (see `a_sorted_pair_is_not_read_unsorted`).
     let factory = decompile(include_bytes!(
         "../../../benchmark-data/mainnet/soroswap-CA4HEQTL.wasm"
     ))
@@ -4069,8 +4070,17 @@ fn contract_call_value_is_read_through_one_binding() {
     let create_pair = body_of(&factory, "create_pair");
     assert_eq!(
         create_pair
-            .matches("self_addr.into_val(&env),todo!(\"unknownvalue\"),todo!(\"unknownvalue\")")
+            .matches(
+                "self_addr.into_val(&env),\
+                 (iftoken_a>=token_b{token_b.clone()}else{token_a.clone()}).into_val(&env),\
+                 (iftoken_a>=token_b{token_a.clone()}else{token_b.clone()}).into_val(&env)"
+            )
             .count(),
+        1,
+        "{create_pair}"
+    );
+    assert_eq!(
+        create_pair.matches("\"initialize\"").count(),
         1,
         "{create_pair}"
     );
@@ -4419,7 +4429,8 @@ fn an_unjoined_branch_local_is_unknown_after_the_if() {
 /// early. The early exit was no exit: the second write ran on every path,
 /// and every caller read the tokens unsorted (`sort_tokens` returned them
 /// as given; the pair address was derived from the unsorted salt). The
-/// slots are now unknown after the sort: holes, not the wrong order.
+/// salt is now the two in order, each a pick on the tokens' comparison
+/// (issue #68); `sort_tokens` itself is still a hole, not the wrong order.
 #[test]
 fn a_sorted_pair_is_not_read_unsorted() {
     let src = decompile(include_bytes!(
@@ -4430,6 +4441,14 @@ fn a_sorted_pair_is_not_read_unsorted() {
     assert!(!sort.contains("token_a, token_b"), "{sort}");
     let pair = body_after(&src, "pub fn router_pair_for(");
     assert!(!pair.contains("token_a.to_xdr"), "{pair}");
+    let pair: String = pair.split_whitespace().collect();
+    assert!(
+        pair.contains(
+            "append(&iftoken_a>=token_b{token_b.clone()}else{token_a.clone()}.to_xdr(&env),);\
+             bytes_acc.append(&iftoken_a>=token_b{token_a.clone()}else{token_b.clone()}.to_xdr(&env),);"
+        ),
+        "{pair}"
+    );
 
     let factory = decompile(include_bytes!(
         "../../../benchmark-data/mainnet/soroswap-CA4HEQTL.wasm"
@@ -7796,7 +7815,7 @@ fn reflector_prices_does_not_return_the_timestamp() {
     );
     assert!(
         flat.contains(
-            "if todo!(\"unknown value\") { return todo!(\"unknown value\"); } let vec = Vec::new(&env);"
+            "if todo!(\"unknown value\") { return todo!(\"unknown value\"); } let vec = Vec::<Val>::new(&env);"
         ),
         "prices keeps its early exit as a hole:\n{src}"
     );
@@ -9274,7 +9293,7 @@ fn a_return_at_the_end_of_a_block_in_an_arm_is_written() {
     .expect("reflector should decompile");
     assert!(
         fn_body_squashed(&reflector, "extend_asset_ttl").ends_with(
-            ".set(&String::from_str(&env, \"expiration\"), &var_1048595); \
+            ".set(&String::from_str(&env, \"expiration\"), &var_1048590); \
              return todo!(\"unknown value\"); } \
              panic_with_error!(&env, Error::AssetMissing); } \
              panic_with_error!(&env, Error::InvalidAmount) }"
@@ -9570,17 +9589,17 @@ fn a_returned_digest_is_converted_to_its_declared_bytes() {
 /// A hole searched for in a read typed `Vec<T>` is typed `T` (issue #66):
 /// reflector's `first_index_of(todo!())` on its `Vec<Asset>` of assets
 /// left the SDK's `impl Borrow<Asset>` parameter to fall back to `()`
-/// (E0277).
+/// (E0277). Those searches now have their argument (issue #68: the
+/// contract decodes `asset` in a helper of its own), so the typed hole is
+/// checked on the expression itself, in the code generator's tests; here,
+/// that no search is for an untyped hole.
 #[test]
 fn a_hole_searched_for_in_a_typed_vec_is_typed() {
     let src = decompile(include_bytes!(
         "../../../benchmark-data/mainnet/reflector-CALI2BYU.wasm"
     ))
     .expect("reflector should decompile");
-    assert!(
-        src.contains(".first_index_of(todo!(\"unknown value\") as Asset)"),
-        "{src}"
-    );
+    assert!(src.contains(".first_index_of(asset.clone())"), "{src}");
     assert!(
         !src.contains(".first_index_of(todo!(\"unknown value\"))"),
         "{src}"
@@ -11108,4 +11127,279 @@ fn fxdao_oracle_counts_the_request_it_serves() {
         ),
         "{body}"
     );
+}
+
+/// Issue #68: a storage key whose payload is a struct. Blend's pool keys
+/// an auction by `PoolDataKey::Auction(AuctionKey { auct_type, user })`:
+/// the caller stores the variant and the two fields in a key record, and
+/// the encoder builds the struct with `map_new_from_linear_memory` over
+/// the field names in static data. The key evaluator did not follow that
+/// call, so every auction was tested, read and removed under a hole.
+///
+/// The struct is the one declared struct with exactly those field names,
+/// each field the part the record holds.
+#[test]
+fn a_key_with_a_struct_payload_is_written_as_its_struct() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/blend-fixed-pool-CAJJZSGM.wasm");
+    cov_mark::check!(dk_struct_built_from_linear_memory);
+    cov_mark::check!(frame_descriptor_key_struct_part);
+    let src = decompile(wasm).expect("decompile");
+    let body: String = fn_body_squashed(&src, "del_auction")
+        .split_whitespace()
+        .collect();
+    let key = "&PoolDataKey::Auction(AuctionKey{auct_type:auction_typeasu32,user:user.clone(),})";
+    for call in [
+        format!(".temporary().has({key})"),
+        format!(".temporary().remove({key})"),
+    ] {
+        assert!(body.contains(&call), "no `{call}` in:\n{body}");
+    }
+    assert!(
+        !body.contains(r#".temporary().has::<soroban_sdk::Val>(todo!("unknownvalue"))"#),
+        "{body}"
+    );
+    // A constant the caller stores is the field's value: a user's own
+    // liquidation is auction type 0.
+    let body: String = fn_body_squashed(&src, "submit")
+        .split_whitespace()
+        .collect();
+    assert!(
+        body.contains(
+            ".temporary().has(&PoolDataKey::Auction(AuctionKey{auct_type:0,user:from.clone(),}))"
+        ),
+        "{body}"
+    );
+}
+
+/// Issue #68: blend-backstop keys a user's balance and emissions by
+/// `PoolUserKey { pool, user }`. In `deposit` both are the parameters. In
+/// `claim` the pool is the element of the list a loop walks; the walk
+/// last saw that slot hold the high half of a token amount, which is no
+/// `Val`, so the field is a hole and not that amount.
+///
+/// With every persistent write keyed, the list `drop` reads is typed by
+/// its write, and the pair pushed onto it is written as the tuple it is.
+#[test]
+fn blend_backstop_keys_balances_by_pool_and_user() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/blend-backstop-CAQQR5SW.wasm");
+    cov_mark::check!(key_part_that_is_half_an_integer_is_unknown);
+    cov_mark::check!(tuple_pushed_to_a_typed_list);
+    let src = decompile(wasm).expect("decompile");
+    let tight: String = src.split_whitespace().collect();
+    for lost in [
+        r#".persistent().set::<soroban_sdk::Val,_>(todo!("unknownvalue")"#,
+        r#".persistent().get::<soroban_sdk::Val,Val>(todo!("unknownvalue")"#,
+        r#".persistent().has::<soroban_sdk::Val>(todo!("unknownvalue")"#,
+    ] {
+        assert!(!tight.contains(lost), "`{lost}` in:\n{src}");
+    }
+    let body: String = fn_body_squashed(&src, "deposit")
+        .split_whitespace()
+        .collect();
+    let pair = "(PoolUserKey{pool:pool_address.clone(),user:from.clone(),})";
+    for call in [
+        format!(".persistent().has(&BackstopDataKey::UserBalance{pair})"),
+        format!(".persistent().has(&BackstopDataKey::UEmisData{pair})"),
+        format!("&BackstopDataKey::UEmisData{pair},todo!(\"unknownvalue\"),"),
+    ] {
+        assert!(body.contains(&call), "no `{call}` in:\n{body}");
+    }
+    let body: String = fn_body_squashed(&src, "claim").split_whitespace().collect();
+    assert!(
+        body.contains(
+            r#"&BackstopDataKey::UEmisData(PoolUserKey{pool:todo!("unknownvalue"),user:from.clone(),})"#
+        ),
+        "{body}"
+    );
+    assert!(
+        !body.contains("pool:dep_tokn_amt_in_get_lp_tokns_out"),
+        "{body}"
+    );
+    let body: String = fn_body_squashed(&src, "drop").split_whitespace().collect();
+    assert!(
+        body.contains(
+            r#".get::<_,Vec<(Address,i128)>>(&symbol_short!("DropList")).unwrap().push_back((env.current_contract_address(),"#
+        ),
+        "{body}"
+    );
+}
+
+/// Issue #68: two more contracts key by a struct. fxdao's vault read its
+/// index under the bare symbol `VaultIndex`, a key the contract never
+/// uses; comet's token read its allowance under a hole.
+#[test]
+fn struct_keys_in_fxdao_vault_and_comet() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/fxdao-vault-CCUN4RXU.wasm");
+    let src = decompile(wasm).expect("decompile");
+    let tight: String = src.split_whitespace().collect();
+    assert!(
+        tight.contains(
+            "&VaultsDataKeys::VaultIndex(VaultIndexKey{denomination,user:vault_key.account,})"
+        ),
+        "{src}"
+    );
+    assert!(
+        !tight.contains(r#"(&Symbol::new(&env,"VaultIndex"))"#),
+        "{src}"
+    );
+
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm");
+    let src = decompile(wasm).expect("decompile");
+    let body: String = fn_body_squashed(&src, "allowance")
+        .split_whitespace()
+        .collect();
+    assert!(
+        body.contains(
+            ".temporary().get::<_,Val>(&DataKeyToken::Allowance(AllowanceDataKey{from:from.clone(),spender:spender.clone(),}))"
+        ),
+        "{body}"
+    );
+}
+
+/// Issue #68: comet's token reads an allowance as `if !has(k) { 0 } else {
+/// get(k) }`. The lift drops that `if` (nothing of its arms is kept, and
+/// the arm's branch out reads as a no-op), so the read after it ran for a
+/// missing key too: `get(k).unwrap()` trapped for an owner who never
+/// approved anyone, where the contract answers 0. With the key a hole the
+/// hole hid it; with the key recovered, the missing key is the hole.
+#[test]
+fn a_read_after_a_dropped_test_of_its_key_has_a_hole_for_a_missing_key() {
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/comet-blnd-usdc-amm-CAS3FL6T.wasm");
+    let src = decompile(wasm).expect("decompile");
+    let key =
+        "&DataKeyToken::Allowance(AllowanceDataKey{from:from.clone(),spender:spender.clone(),})";
+    for name in ["allowance", "burn_from", "transfer_from"] {
+        let body: String = fn_body_squashed(&src, name).split_whitespace().collect();
+        assert!(
+            body.contains(&format!(
+                r#"if!env.storage().temporary().has({key}){{returntodo!("unknownvalue");}}"#
+            )),
+            "{name}: {body}"
+        );
+        // Right before the read it stands for.
+        let read = format!(
+            r#"returntodo!("unknownvalue");}}env.storage().temporary().get::<_,Val>({key}).unwrap();"#
+        );
+        let bound = format!(
+            r#"returntodo!("unknownvalue");}}letallowance=env.storage().temporary().get::<_,Val>({key}).unwrap();"#
+        );
+        assert!(
+            body.contains(&read) || body.contains(&bound),
+            "{name}: {body}"
+        );
+    }
+
+    // aqua-rewards reads a user's reward data the same way, and its boost
+    // token as an `Option` it then tests: no hole is added there.
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/aqua-rewards-CCY2PXGM.wasm");
+    let src = decompile(wasm).expect("decompile");
+    let tight: String = src.split_whitespace().collect();
+    let user_data = r#"has(&vec![&env,IntoVal::<_,Val>::into_val(&(Symbol::new(&env,"UserRewardData")),&env),IntoVal::<_,Val>::into_val(&(user),&env),]){returntodo!("unknownvalue");}env.storage().persistent().get::<_,Val>(&vec![&env,IntoVal::<_,Val>::into_val(&(Symbol::new(&env,"UserRewardData")),&env),IntoVal::<_,Val>::into_val(&(user),&env),]).unwrap()"#;
+    assert_eq!(tight.matches(user_data).count(), 9, "{src}");
+    assert!(
+        !tight.contains(r#"Symbol::new(&env,"RewardBoostToken")]){returntodo!"#),
+        "{src}"
+    );
+    assert!(
+        tight.contains(r#"letreward_boost_token=env.storage().instance().get::<_,Address>(&vec![&env,Symbol::new(&env,"RewardBoostToken")]);ifreward_boost_token.is_some(){"#),
+        "{src}"
+    );
+
+    // A read behind a test that traps keeps its `unwrap` and gets no hole:
+    // band's admin check is `if !has(Admin) { trap }`.
+    let wasm = include_bytes!("../../../benchmark-data/mainnet/band-protocol-CCQXWMZV.wasm");
+    let src = decompile(wasm).expect("decompile");
+    let body: String = fn_body_squashed(&src, "upgrade")
+        .split_whitespace()
+        .collect();
+    assert!(
+        body.starts_with(
+            "{env.storage().instance().get::<_,Address>(&DataKey::Admin).unwrap().require_auth();"
+        ),
+        "{body}"
+    );
+}
+
+/// Issue #68, PR #301 review: a struct key with a constant `i128` field.
+/// The SDK stores the small `Val` `7 << 8 | 11` in the key's record, and
+/// the key came out as `AmtKey { amt: 1803, .. }`, which names another
+/// storage entry.
+#[test]
+fn a_constant_i128_field_of_a_struct_key_is_its_value() {
+    let wasm = include_bytes!("../../../tests/fixtures/sdk30_1/test_struct_key.wasm");
+    let src = decompile(wasm).expect("decompile");
+    let body: String = fn_body_squashed(&src, "has_seven")
+        .split_whitespace()
+        .collect();
+    assert_eq!(
+        body, "{env.storage().temporary().has(&K::Amt(AmtKey{amt:7,user}))}",
+        "{src}"
+    );
+    assert!(!src.contains("1803"), "{src}");
+    // The key built for each element of a list names its variant; the
+    // struct is a hole there, and never the first pass's element.
+    let body: String = fn_body_squashed(&src, "sweep").split_whitespace().collect();
+    assert!(
+        body.contains(r#".remove(&K::Allow(todo!("unknownvalue")));"#),
+        "{src}"
+    );
+    assert!(!body.contains("AllowKey{from:all.get"), "{src}");
+}
+
+/// Issue #68: each Blend pool reads a reserve as `extend_ttl(&key, ..);
+/// get(&key)`, and the `extend_ttl` is two helpers that only hand the key's
+/// address on. Six calls deep, in the loop over a request's reserves, the
+/// first of them was not followed: its `extend_ttl` was missing from the
+/// output, and the key's record counted as overwritten, so the read after
+/// it had no key at all.
+#[test]
+fn a_blend_pool_reserve_read_six_calls_deep_keeps_its_key() {
+    for wasm in [
+        &include_bytes!("../../../benchmark-data/mainnet/blend-fixed-pool-CAJJZSGM.wasm")[..],
+        &include_bytes!("../../../benchmark-data/mainnet/blend-yieldblox-pool-CCCCIQSD.wasm")[..],
+    ] {
+        let src = decompile(wasm).expect("decompile");
+        let tight: String = src.split_whitespace().collect();
+        // No read or test is left without a key.
+        for call in ["get", "has"] {
+            assert!(
+                !tight.contains(&format!(".persistent().{call}::<soroban_sdk::Val")),
+                "{call}: {src}"
+            );
+        }
+        let body: String = fn_body_squashed(&src, "submit")
+            .split_whitespace()
+            .collect();
+        for variant in ["ResConfig", "ResData"] {
+            let key = format!(r#"&PoolDataKey::{variant}(todo!("unknownvalue"))"#);
+            let extend = format!(".persistent().extend_ttl({key},777600,794880,);");
+            let read = format!(".persistent().get::<_,Val>({key})");
+            let at = body
+                .find(&extend)
+                .unwrap_or_else(|| panic!("{variant}: {src}"));
+            assert!(body[at..].contains(&read), "{variant}: {src}");
+        }
+    }
+}
+
+/// Issue #68: a helper that only hands its arguments on is followed past
+/// the depth limit only where it returns nothing. In this build the
+/// `i128` argument's encode sits six calls deep behind helpers that return
+/// a value; following those wrote the store's value as the result of the
+/// call before it (`set(&f, &sequence)` for `set(&f, &a)`). The value is a
+/// hole.
+#[test]
+fn a_value_six_calls_deep_is_a_hole_not_the_call_before_it() {
+    let wasm = include_bytes!("../../../tests/fixtures/sdk30_1/test_deep_store.wasm");
+    let src = decompile(wasm).expect("decompile");
+    for f in ["h1", "h2", "h3"] {
+        let body: String = fn_body_squashed(&src, f).split_whitespace().collect();
+        assert!(
+            body.ends_with(
+                r#".persistent().set::<_,soroban_sdk::Val>(&f,todo!("unknownvalue"));}"#
+            ),
+            "{f}: {src}"
+        );
+        assert!(!body.contains("let"), "{f}: {src}");
+    }
 }

@@ -1796,6 +1796,51 @@ fn is_error_like_expr(expr: &SorobanExpr) -> bool {
     )
 }
 
+/// A returned pick of which one side is an error, `if c { E::Other } else {
+/// () }`: each side is its own `Err(..)` or `Ok(..)`. One `Ok(..)` around
+/// the pick does not compile (PR #309 review).
+fn result_picked_by_a_test(expr: &SorobanExpr) -> Option<TokenStream> {
+    fn has_an_error(e: &SorobanExpr) -> bool {
+        match e {
+            SorobanExpr::Select {
+                then_val, else_val, ..
+            } => has_an_error(then_val) || has_an_error(else_val),
+            e => is_error_like_expr(e),
+        }
+    }
+    fn side(e: &SorobanExpr) -> TokenStream {
+        if let Some(pick) = result_picked_by_a_test(e) {
+            return pick;
+        }
+        if is_error_like_expr(e) {
+            let e = generate_expr(e);
+            return quote! { Err(#e) };
+        }
+        match e {
+            SorobanExpr::Void => quote! { Ok(()) },
+            e if is_never_rooted(e) => generate_tail_expr(e),
+            e => {
+                let e = generate_expr(e);
+                quote! { Ok(#e) }
+            }
+        }
+    }
+    let SorobanExpr::Select {
+        cond,
+        then_val,
+        else_val,
+    } = expr
+    else {
+        return None;
+    };
+    if !has_an_error(expr) || is_never_rooted(expr) {
+        return None;
+    }
+    cov_mark::hit!(returned_pick_of_an_error_written_per_side);
+    let (c, a, b) = (generate_tail_expr(cond), side(then_val), side(else_val));
+    Some(quote! { if #c { #a } else { #b } })
+}
+
 /// Stricter check: true only for ContractError with a known contracterror enum type.
 /// Used for PanicWithError → Err conversion: raw error codes (ErrorFromCode) and
 /// unresolved errors should stay as panic_with_error!, not be converted to Err.
@@ -1816,15 +1861,17 @@ fn is_typed_contract_error(expr: &SorobanExpr) -> bool {
 pub fn generate_stmt_result_wrapped(stmt: &SorobanStmt) -> TokenStream {
     match stmt {
         SorobanStmt::Return(Some(expr)) => {
+            if let Some(pick) = result_picked_by_a_test(expr) {
+                return quote! { return #pick; };
+            }
             let e = generate_expr(expr);
             if is_error_like_expr(expr) {
                 quote! { return Err(#e); }
+            } else if matches!(expr, SorobanExpr::Void) {
+                quote! { return Ok(()); }
             } else if matches!(
                 expr,
-                SorobanExpr::Void
-                    | SorobanExpr::UnknownVal
-                    | SorobanExpr::CyclicSlot { .. }
-                    | SorobanExpr::Panic
+                SorobanExpr::UnknownVal | SorobanExpr::CyclicSlot { .. } | SorobanExpr::Panic
             ) {
                 quote! { return #e; }
             } else {
@@ -1903,6 +1950,9 @@ fn generate_stmt_tail_result_wrapped(stmt: &SorobanStmt) -> TokenStream {
             // Ok()/Err() wrapping: the expression is nested inside Ok()/Err(),
             // so use generate_expr (parens needed for correct precedence).
             // Only bare tail expressions (Void/UnknownVal/Panic) use generate_tail_expr.
+            if let Some(pick) = result_picked_by_a_test(expr) {
+                return pick;
+            }
             let e = generate_expr(expr);
             if is_error_like_expr(expr) {
                 quote! { Err(#e) }
@@ -2375,11 +2425,15 @@ fn is_never_rooted(e: &SorobanExpr) -> bool {
 /// uninferable by a bare `!`).
 /// `e` renders as an `as` cast (not one of the `CastAs` turbofish forms).
 fn is_as_cast(e: &SorobanExpr) -> bool {
-    matches!(e, SorobanExpr::CastAs { value, .. }
-    if !matches!(
-        value.as_ref(),
-        SorobanExpr::StorageGet { .. } | SorobanExpr::CollectionNew(_)
-    ))
+    match e {
+        SorobanExpr::CastAs { value, .. } => !matches!(
+            value.as_ref(),
+            SorobanExpr::StorageGet { .. } | SorobanExpr::CollectionNew(_)
+        ),
+        // Renders as its value.
+        SorobanExpr::ValConvert { value, .. } => is_as_cast(value),
+        _ => false,
+    }
 }
 
 /// The element type `T` of a receiver the IR types `Vec<T>`: a storage read
@@ -5128,11 +5182,11 @@ mod generate_stmt_tests {
     // -------- generate_stmt_result_wrapped with control flow --------
 
     #[test]
-    fn stmt_result_wrapped_void_return_passes_through() {
+    fn stmt_result_wrapped_void_return_is_ok_unit() {
         let stmt = SorobanStmt::Return(Some(SorobanExpr::Void));
         let out = collapse(&s(generate_stmt_result_wrapped(&stmt)));
-        // Void/UnknownVal/Panic skip Ok() wrapping.
-        assert_eq!(out, "return () ;");
+        // An early `return ();` does not compile in a `Result` function.
+        assert_eq!(out, "return Ok (()) ;");
     }
 
     #[test]
@@ -5296,6 +5350,46 @@ mod generate_stmt_tests {
         let stmts = vec![SorobanStmt::Return(None)];
         let out = render_stmts_with_tail_result_wrapped(&stmts);
         assert_eq!(out, "");
+    }
+
+    /// PR #309 review: `Ok(if a == b { E::Other } else { () })` does not
+    /// compile.
+    #[test]
+    fn a_returned_pick_of_an_error_is_written_per_side() {
+        cov_mark::check!(returned_pick_of_an_error_written_per_side);
+        let error = || SorobanExpr::ContractError {
+            error_type: Some("E".into()),
+            error_code: 2,
+            variant_name: Some("Other".into()),
+        };
+        let pick = |then_val: SorobanExpr, else_val: SorobanExpr| {
+            SorobanStmt::Return(Some(SorobanExpr::Select {
+                cond: Box::new(SorobanExpr::Param("c".into())),
+                then_val: Box::new(then_val),
+                else_val: Box::new(else_val),
+            }))
+        };
+        let unit = pick(error(), SorobanExpr::Void);
+        assert_eq!(
+            collapse(&s(generate_stmt_tail_result_wrapped(&unit))),
+            "if c { Err (E :: Other) } else { Ok (()) }"
+        );
+        assert_eq!(
+            collapse(&s(generate_stmt_result_wrapped(&unit))),
+            "return if c { Err (E :: Other) } else { Ok (()) } ;"
+        );
+        let value = pick(SorobanExpr::U32Literal(5), error());
+        assert_eq!(
+            collapse(&s(generate_stmt_tail_result_wrapped(&value))),
+            "if c { Ok (5) } else { Err (E :: Other) }"
+        );
+        // No error on either side: one value, as before.
+        let plain = pick(SorobanExpr::U32Literal(5), SorobanExpr::U32Literal(6));
+        let plain = collapse(&s(generate_stmt_tail_result_wrapped(&plain)));
+        assert!(
+            plain.starts_with("Ok (") && plain.matches("Ok").count() == 1,
+            "{plain}"
+        );
     }
 
     #[test]

@@ -1,0 +1,36 @@
+# Source for the `tests/fixtures/sdk30_1/test_arm_exits.wasm` fixture
+# (issue #66).
+#
+# `if .. else ..` whose arms leave the function, nested, in a loop, on tests
+# joined by `&&` and `||`, and with a value or an error returned from an arm.
+# At `opt-level = 3` the block that checks the arguments is around the first
+# arm, which returns from inside it, and the other arm is after that block.
+#
+# Built with soroban-sdk 30.1.0 and not passed through `wasm-opt`
+# (`scripts/build-fixtures-sdk.sh 30.1.0 arm_exits` with stellar-cli 30.0.1,
+# which runs none). Standalone (`[workspace]`) so it is not pulled into the
+# main cargo workspace.
+[package]
+name = "test_arm_exits"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = "=26.0.1"
+
+[profile.release]
+opt-level = 3
+overflow-checks = true
+debug = 0
+strip = "symbols"
+debug-assertions = false
+panic = "abort"
+codegen-units = 1
+lto = true
+
+[workspace]

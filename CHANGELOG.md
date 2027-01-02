@@ -48,6 +48,541 @@ their own shape and are left alone.
 
 One mainnet function changes; no other build of the 2331 swept does.
 
+### Fixed — an arm that leaves the function was followed by the other (issue #66)
+
+```rust
+// `if has(&w) { set(x, 1); n } else { set(w, 2); 7 }` at `opt-level = 3`: before
+env.storage().persistent().set(&symbol_short!("w"), &2u32);
+env.storage().persistent().set(&symbol_short!("x"), &1u32);
+n
+// after
+if !env.storage().persistent().has(&symbol_short!("w")) {
+    env.storage().persistent().set(&symbol_short!("w"), &2u32);
+    return 7;
+}
+env.storage().persistent().set(&symbol_short!("x"), &1u32);
+n
+```
+
+At `opt-level = 3` the block that checks the arguments is around the first
+arm, which returns from inside it, and the other arm comes after that
+block. Both ran, and the test was lost.
+
+- A `Result<u32, E>` encoded by the SDK's out-of-line helper keeps its
+  status. The function returned `Ok(1)` where the contract fails with its
+  error 1.
+- A contract error is no longer raised a second time behind the store its
+  check guards: `if n > 3 { panic_with_error!(..) } set(..)` always failed.
+- What two arms leave for the code after them is the value it is, with its
+  type: a constant was written as its encoded word (`var = 4294967300` for
+  an index of 1, `25611` for an `i128` of 100), a number stored later as an
+  `i32`, and a test kept as a number as a `bool`. One stored as a wider type
+  keeps its own and is cast there, and two arms of different types share the
+  wider. What a helper's arms write to its caller's memory is a hole, not
+  the last arm's.
+- A returned `i128` or `u128` constant is the number, not its encoded word.
+- `n + 1` keeps its overflow check, `n == u32::MAX`, which read as
+  `n == 0`, and the trap at the end of an arm.
+- A stored number tested with `==` is compared with the number:
+  `== 8589934592` for `== 2`.
+- Blend's `set_reserve` checks the queued change is unlocked
+  (`InitNotUnlocked`) before it removes it and writes the reserve, as the
+  contract does, and adds the reserve to the list only where it is new.
+
+### Fixed — an `if .. else ..` in a build without `wasm-opt` ran both arms (issue #66)
+
+```rust
+// `if has(&w) { set(x, 1) } else { set(w, 2) }`: before
+if !env.storage().persistent().has(&symbol_short!("w")) {
+    env.storage().persistent().set(&symbol_short!("w"), &2u32);
+}
+env.storage().persistent().set(&symbol_short!("x"), &1u32);
+// after
+if env.storage().persistent().has(&symbol_short!("w")) {
+    env.storage().persistent().set(&symbol_short!("x"), &1u32);
+} else {
+    env.storage().persistent().set(&symbol_short!("w"), &2u32);
+}
+```
+
+rustc lays out an `if` with two arms as one block in another, and the
+jump from the first arm over the second was read as no jump. The second
+arm ran on every path, with no hole. It happened on a stored key, a
+stored value, an `i128` or an address, in a function or a helper, in
+builds not passed through `wasm-opt`, which writes the `if` itself. The
+24 mainnet contracts are all optimized and do not change.
+
+- The same for an error returned ahead of a store: `if a <= 0 { return
+  Err(..) }`, `if paused { return Err(..) }` and two `helper(..)?` in a
+  row. The function returned the error on success, or never.
+- An arm that stores and returns a value keeps its `return`.
+- A switch on a number or a flag the function is given is read as its
+  tests, `if !f { .. }` where `match f { 0 => .. }` did not compile.
+- `match n { 1 => .., 2 => .. }` tests `n == 1`, where `n - 1 == 0` trapped
+  for `n` of 0.
+- A stored value compared with a number is read with its type, which the
+  contract's own check of it proves: `get::<_, u32>(..)`.
+
+### Fixed — a storage key of a two-variant enum was written as the other variant (issue #68)
+
+```rust
+// `enum PairKey { Total, ByPair(Pair) }`, `pair(a, b)` puts the two in order: before
+env.storage().persistent().set(&PairKey::Total, &v);
+// after
+if a != b {
+    env.storage().persistent().set(
+        &PairKey::ByPair(Pair(
+            if a > b { b.clone() } else { a.clone() },
+            if a > b { a.clone() } else { b.clone() },
+        )),
+        &v,
+    );
+}
+```
+
+The encoder of an enum with two variants tests the tag against one
+constant, where a wider enum has a switch. It was not recognized as an
+encoder, and read as plain code its last name was the key whatever the
+tag. It is now run on the record like any other encoder. Where the run
+proves no key, the key is a hole.
+
+- A helper that puts two values in order with `match a.cmp(&b)` is a
+  switch whose arms only store. The arms were read one after another, so
+  the last one's order was the result on every path and the error for two
+  equal values was gone. The switch is now read as the tests it stands for.
+- `if has(&key) { return Err(..) }` ahead of a store was dropped where the
+  error is what the skipping path carries out. That path returns it.
+- After an `if` on two compared values, a local both arms set holds the one
+  its path set, also where it came in as a parameter.
+
+### Added — two tokens a helper puts in order are the storage key they make (issue #68)
+
+```rust
+// soroswap-factory, `pair_exists(env, token_a, token_b)`: before, the whole tail
+todo!("unknown value")
+// after
+if token_a == token_b {
+    return Err(FactoryError::CreatePairIdenticalTokens);
+}
+Ok(env
+    .storage()
+    .persistent()
+    .has(&DataKey::PairAddressesByTokens(Pair(
+        if token_a >= token_b { token_b.clone() } else { token_a.clone() },
+        if token_a >= token_b { token_a.clone() } else { token_b.clone() },
+    ))))
+```
+
+soroswap stores a pair under its two tokens in order. One helper,
+`Pair::new`, compares them, returns an error for two equal tokens, and
+otherwise hands back the two in order. Its branches were not read as
+branches, so the key was a hole, and `pair_exists` and `get_pair` did
+not have the check for equal tokens at all.
+
+- A helper with no loop that compares two of its own arguments, as they
+  arrived, keeps its branches. What it returns is then a pick between two
+  values on that comparison, and the comparison is written out
+  (`token_a == token_b`).
+- A key whose variant is declared to hold a tuple struct is written with
+  that struct, `PairAddressesByTokens(Pair(..))`.
+- An address picked by an `if` expression is a clone, so that the same
+  two can be picked from again.
+- Where a caller's path for the helper's error is not read, it is a hole
+  (`else { return todo!(..) }`), or the error where that is known: with
+  the comparison written out, the function would otherwise go on to
+  `Ok(())`. A returned pick of an error and a value is written as
+  `if c { Err(..) } else { Ok(..) }`.
+
+`create_pair` also extended the lifetime of `DataKey::TotalPairs` where
+the contract extends the pair's own record; that key is now the pair's.
+
+soroswap-factory has no storage call with a lost key where it had 7, and
+9 holes where it had 25. soroswap-router, which puts two tokens in order
+the same way, has 201 holes, from 223. Over the 24 mainnet contracts, 37
+of 5044 storage calls have a lost key, down from 44 of 5043.
+
+Run against the original, soroswap-factory matches it in 48.4% of 632
+cases, up from 29.4%, with no divergence on any contract.
+
+### Added — an enum argument decoded by a helper of the contract's own is the argument (issue #68)
+
+```rust
+// soroban-domains, `update_address(env, key: RecordKeys, address)`: before
+if !env.storage().persistent().has::<soroban_sdk::Val>(todo!("unknown value")) {
+// after
+if !env.storage().persistent().has(&key) {
+```
+
+The SDK decodes a union argument where the function uses it. Some builds
+keep that decode in one helper, `(out, value)`, that every function with
+such an argument calls. Followed like any other call, the helper left
+the variant and its payload unknown, and the storage key the function
+builds back from them was a hole.
+
+The helper is now proven to be the union's decoder by running it: once
+for each variant and each kind of payload, on a value the run knows only
+the type of, checking that it writes the variant's index, hands the
+payload through unchanged, and writes nothing else for its caller. A proven call leaves the argument's variant
+and payload as the argument's own, and the key built back from them
+reads as the argument (the existing proof of the union's encoder). The
+test of the decoder's failure code is one the SDK's decode of the
+argument makes again.
+
+soroban-domains has 6 storage calls with a lost key where it had 18, and
+210 holes where it had 246. Over the 24 mainnet contracts, 44 of 5043
+storage calls have a lost key, down from 56.
+
+Both reflector builds call such a helper for their `asset` argument, and
+their lookups of it in the stored list are now real code (98 holes each,
+from 107). Two faults that a hole in the argument had hidden came out
+with it, and are fixed here:
+
+- `prices` tests whether the asset is listed as `tag & 1`. The mask of a
+  0-or-1 value read as unknown, an unknown test reads as one that always
+  passes, and the function went on to trap where the contract returns
+  `None`. One of the constants 0 and 1 picked by a test, masked with 1,
+  is now itself.
+- `expires` and `extend_asset_ttl` load the found index ahead of their
+  test for "not listed". The lift names that index `.unwrap()`, and bound
+  where it was loaded it trapped before the contract's `AssetMissing`.
+  Right before the `if` on whether the index was found, it is now bound
+  under that test.
+
+The equivalence gate caught both: 137 cases of one reflector build
+failed differently from the contract. With the fixes neither build has
+any, and 698 of each build's 1280 cases match where 637 did.
+
+Also here: one of two integer constants picked by a `bool` and used as
+an `if`'s test is that `bool`, also under `!`, `&&` and `||`
+(`if if found { 1 } else { 0 } {` did not compile), and a vector iterator's `next` that tests for its end with
+`>=u` is read at a known index as the other build's is, except over the
+function's own argument, where the enum decode in the function's body
+reads it.
+
+Over the whole equivalence gate: 0 divergences, and 22221 cases reach a
+hole where 22343 did, in the same 233 functions.
+
+Not recovered: reflector's `lastprice` still reads the index with no
+test for "not listed" around it, that test lost another way.
+
+### Fixed — a contract error a function raises in one place only was dropped with its check (issue #66)
+
+```rust
+// aqua-rewards, `swap`: before
+    panic_with_error!(&env, LiquidityPoolValidationError::CannotSwapSameToken);
+}
+env.storage().instance().extend_ttl(2592000, 3110400);
+
+// after
+    panic_with_error!(&env, LiquidityPoolValidationError::CannotSwapSameToken);
+}
+if todo!("unknown value") {
+    panic_with_error!(&env, LiquidityPoolError::PoolSwapKilled);
+}
+env.storage().instance().extend_ttl(2592000, 3110400);
+```
+
+A `panic_with_error!` standing alone in a function's own statement list,
+with live code after it, is dropped as a stray: where the lift wrote a
+check elsewhere, its failing exit can be left behind a second time. But
+where the function raises that error nowhere else, the stray is the only
+trace of the check, and dropping it left a function that could no longer
+fail with that error at all: the pool's `swap` above went on with swaps
+killed.
+
+Such an error is now kept, under a hole for the condition the lift lost.
+An error the function also raises elsewhere is dropped as before, and so
+is a plain `panic!()`. "Raises" counts every way the function fails with
+the error: a `panic_with_error!`, an `Err(E)` it returns, and a storage
+read's `.ok_or(E)` or `.unwrap_or_else(|| panic_with_error!(..))`. A
+stray whose error code is itself lost is dropped too: it is evidence of
+no check. The kept check holds no value, so a read right before it is
+still bound to the local that uses it.
+
+Over the 24 mainnet contracts seven change, by 18 checks in all, each
+now a hole where there was nothing:
+
+| Contract | Function: error kept |
+| --- | --- |
+| aqua-rewards | `deposit`: `PoolDepositKilled`; `swap`, `swap_strict_receive`: `PoolSwapKilled` |
+| aqua-amm | `pool_gauge_schedule_reward`: `RewardDurationTooShort`; `swap_chained`: `PathIsEmpty` |
+| blend-backstop | `__constructor`: `BadRequest` |
+| blend-fixed-pool, blend-yieldblox-pool (each) | `accept_admin`, `queue_set_reserve`: `BadRequest`; `set_reserve`: `InitNotUnlocked`; `get_reserve`, `gulp`: `InternalError` |
+| reflector (both builds) | `set_price`: `AssetLimitExceeded` |
+
+Not changed: a stray error the function raises elsewhere too may still
+be a second check of its own, and a plain `panic!()` may be the
+contract's check or a conversion the SDK writes again. Neither can be
+told apart here.
+
+### Fixed — a slot only the `else` arm of an `if` stored to read as that arm's value on both paths (issue #305)
+
+```rust
+// the contract stores 7 where `c` holds, 5 where not
+env.storage().persistent().set(&14, &5);
+```
+
+A slot only the then arm stored to was already marked at the join, and a
+read after the `if` that still saw the arm's value was a hole. A slot
+only the `else` arm stored to was left as that arm left it, for every
+path. It is now marked the same way where the then arm falls through.
+Where the then arm ends the call, on its own or on both paths of an `if`
+inside it, only the else path reaches the read and the value stands; where the `else` arm ends the call, the read is a
+hole, since the then path never made that value.
+
+One case is left as it was: an `if` that yields a value. An encoder
+leaves a status as the `if`'s value and writes its payload to a slot on
+the `else` path, and the payload is read where the status says it is
+there. Marking those slots turned the stored value into a hole in 18 of
+the test builds (`set(&k, &a)` for a `u128` or `i128` argument). A read
+of such a slot with no test of the status still sees the else arm's
+value.
+
+No output changes: the 24 mainnet contracts and the 2331 test builds
+decompile as before. The case was found on a hand-written module.
+
+### Fixed — a slot a helper wrote in one arm of an `if` read as the other arm's value (issue #303)
+
+A helper that is given the address of a slot in its caller's stack frame
+stores to that slot. With the helper called in one arm of an `if` and a
+store to the same slot in the other, the code after the `if` read the
+other arm's value on both paths, with no hole to mark it:
+
+```rust
+// the contract stores the ledger sequence where `c` holds, 5 where not
+env.storage().persistent().set(&14, &5);
+```
+
+The join after an `if` reads what each arm wrote from a log, and counts
+only the stores made at its own call depth, so that a helper's stores to
+its own frame are not taken for the arm's. A store through a pointer
+into the caller's frame was left out with them. After a followed call,
+each slot of a frame the caller already had that the call wrote is now
+logged for the caller as well. The join then sees it:
+
+- with a store in the other arm, the slot is `if c { .. } else { .. }`
+  of the two values;
+- where the slot held a value before the `if` and only the helper's arm
+  wrote it, the read after the `if` is a hole, as for a store of the
+  arm's own. It read as the helper's value on both paths;
+- where the slot held nothing before the `if`, the read is kept. The
+  other path has no value of its own there: a getter fills a struct
+  where the entry exists, and the read is past the other path's trap.
+  Without this, two right reads in fxdao-liquidity-locking-pool would
+  have become holes.
+
+The same holds for a loop: a slot a helper writes in the body holds one
+pass's value after it.
+
+Two things keep a helper's write in step with a store of the arm's own.
+A store the arm makes itself after the helper's is the arm's: the read
+after the `if` is a hole, as without the call. And a helper's write
+clears the mark an earlier `if` or loop left on the slot, as a store
+does, where the helper has no branch in it and so writes on every call,
+and loads nothing from memory, so what it stores is no one path's value;
+a helper that stores under a test of its own, or stores back what it
+read from the slot, leaves the mark.
+
+Over the 24 mainnet contracts one changes. In soroswap's `swap` loops
+the pair address passed to two calls was
+`env.deployer().with_address(factory, sha256(<two holes>)).deployed_address()`,
+a value one arm's helper left over an earlier one, and is now a hole. Its
+count of holes goes 206 → 204, since the address held two itself. No
+wrong value of this kind was seen in a mainnet contract; the case was
+found on a hand-written module in review.
+
+### Fixed — a read six calls deep lost its key, and the `extend_ttl` before it was missing (issue #68)
+
+Each Blend pool reads a reserve as `extend_ttl(&key, ..); get(&key)`. In
+the loop over a request's reserves that read is six calls deep, one past
+how deep calls are followed, and it came out as
+
+```rust
+                    env.storage()
+                        .persistent()
+                        .get::<soroban_sdk::Val, Val>(todo!("unknown value"))
+                        .unwrap();
+```
+
+The `extend_ttl` is two small helpers that only hand the key's address
+on. The first was the call not followed: its effect was missing from the
+output, and since it was given the address of the key's record, the
+record counted as overwritten and the read after it had no key. The read
+is now
+
+```rust
+                    env.storage().persistent().extend_ttl(
+                        &PoolDataKey::ResConfig(todo!("unknown value")),
+                        777600,
+                        794880,
+                    );
+                    env.storage()
+                        .persistent()
+                        .get::<_, Val>(&PoolDataKey::ResConfig(todo!("unknown value")))
+                        .unwrap();
+```
+
+A helper that only hands its arguments on is followed up to two calls
+past the limit. It returns nothing, has no control flow, writes no
+local, and touches neither memory nor a global: all it does is in the
+calls it makes, with its arguments, constants and a `u32` packed as a
+`Val`. What it calls is judged as any call at that depth is.
+
+One that returns a value is left unfollowed. Followed, it gave a wrong
+value in a build where nothing of the SDK is inlined: a function that
+stores its `i128` argument came out as `set(&f, &sequence)`, the result
+of the call before the store. The new fixture `test_deep_store` holds
+that value to a hole.
+
+A followed helper is walked in a context of its own, which shares the
+frame but not the variables the caller's loops carry frame slots in. A
+slot the helper stored to, or that a call inside it left unknown, kept
+its variable's value from before the call: a sum a loop carried was
+stored after a helper had overwritten it. After any followed call such a
+variable is now assigned a hole, and the caller drops its loop-indexed
+entries of a frame a call inside the helper left unknown. Only the
+caller's own view is touched: what the helper stored after such a call
+is still the slot's value. That unknown is also logged as a write of the
+caller's, so the join after an `if` sees it: with the helper called in
+one arm and a store to the same slot in the other, the slot read as the
+other arm's value on both paths. A slot the calling arm's own loop
+carries is logged too: its variable is that arm's alone. One pair is
+left alone: the capacity and pointer of a proven `RawVec` populate loop,
+which its grow helper writes and the proof answers for. The stale value
+was already there for helpers within the depth limit; following helpers
+past it reached calls that were holes before (PR #302 review). The
+output of the 24 mainnet contracts does not change.
+
+Storage calls with no key at all, over the 24 mainnet contracts: 102 →
+56. Each Blend pool 25 → 2: its 23 keyless reads and tests are gone, and
+the two left are `extend_ttl` calls that were not in the output before.
+Calls that were missing and are now written: 33 `extend_ttl` in each
+Blend pool; in aqua-rewards 54 `extend_ttl` and 13 writes of the working
+supply where it is not stored yet. Holes: each Blend pool 1493 → 1529,
+aqua-rewards 2371 → 2447, nearly all of them the unknown parts of keys
+in the calls now written. All 24 still compile.
+
+### Fixed — a storage key whose payload is a struct was a hole (issue #68)
+
+Blend's pool keys an auction by a struct, and its backstop keys a user's
+balance by one. Every such key was lost:
+
+```rust
+        if !env.storage().temporary().has::<soroban_sdk::Val>(todo!("unknown value")) {
+            panic_with_error!(&env, PoolError::BadRequest);
+        }
+```
+
+It is now the key the contract builds:
+
+```rust
+        if !env.storage().temporary().has(&PoolDataKey::Auction(AuctionKey {
+            auct_type: auction_type as u32,
+            user: user.clone(),
+        })) {
+            panic_with_error!(&env, PoolError::BadRequest);
+        }
+```
+
+Storage calls with no key at all, over the 24 mainnet contracts: 224 →
+102. blend-backstop 51 → 0, each Blend pool 55 → 25, comet 9 → 0,
+fxdao-vault 2 → 0. Holes: blend-backstop 229 → 188, each Blend pool
+1510 → 1493, comet 421 → 403, fxdao-vault 14 → 12; aqua-rewards gains 9
+(below). All 24 still compile.
+Of 2331 other test builds one changes, a copy of blend-backstop.
+
+fxdao-vault read its vault index under the bare symbol `VaultIndex`, a
+key the contract never uses. It reads it under
+`VaultsDataKeys::VaultIndex(VaultIndexKey { denomination, user })`.
+
+**The cause.** The SDK encodes a struct as a map: the caller stores the
+key's variant and the struct's fields in a record, and the encoder calls
+`map_new_from_linear_memory` over the field names, which are string
+slices in static data, and the values, which it has put in its frame.
+The evaluator that runs a key encoder's bytecode knew the call that
+builds a `Vec` and not this one, so it gave up on the whole key.
+
+It now follows the call. The names must be valid symbols in strictly
+ascending order, as the host requires (it traps otherwise), and the
+values must be frame slots the run filled. The names are refused where
+the module has a store to their bytes at an address it names as a
+constant; a store through a computed address or a bulk memory operation
+is not seen (the bytes are the field names of a Rust struct, which Rust
+code does not write). The struct is the one declared struct with exactly
+those field names.
+
+Where the map cannot be read, or none or two declared structs have the
+names, the variant is still proven and its payload is a hole
+(`Auction(todo!())`), not the bare variant the lift printed before. A
+field whose value is of another kind than the field is declared (a `u64`
+the encoder made for a `u32` field, a constant `Val` of another type) is
+a hole in the struct. A tuple struct is never matched: the SDK encodes
+one as a `Vec`.
+
+A small constant in a key is written as its value: `AmtKey { amt: 7, .. }`
+for an `i128` field holding 7, which first came out as the bits of its
+`Val`, `1803`. A small constant `Timepoint`, `Duration`, `U256` or `I256`,
+for which the output has no literal, is a hole. In a loop, a field that
+reads a list's element at a constant index is a hole too: the walk makes
+one pass, and `all.get_unchecked(0)` would name the first pass's key for
+every pass. An element the lift bound for the loop stays.
+
+**Four wrong or uncompilable results this uncovered, each closed:**
+
+- *A key field shown as half of a token amount.* blend-backstop's
+  `claim` walks a list of pools; the walk last saw the slot of the
+  loop's pool hold the high half of an `i128`. Half an integer is no
+  `Val`, so a key part that is one is a hole. Before this change the
+  whole key was a hole there.
+- *A struct field given a parameter of another type.* The existing rule
+  for an enum payload (a parameter of another declared type was traced
+  to the wrong slot, so it is a hole) now covers a field of a declared
+  struct.
+- *A pair pushed onto a list of pairs.* With every persistent write in
+  blend-backstop keyed, the list `drop` reads is typed by its write,
+  `Vec<(Address, i128)>`, and the `vec![..]` of two parts pushed onto it
+  no longer compiled. The SDK encodes a tuple as the `Vec` of its parts:
+  a list of as many parts as the tuple has, pushed onto a typed list of
+  tuples, is written as the tuple.
+- *A read that trapped where the contract answers 0.* comet's token
+  reads an allowance as `if !has(k) { 0 } else { get(k) }`. The lift
+  drops an `if` it keeps nothing of and reads the arm's branch out as a
+  no-op, so the read after it ran for a missing key too, as
+  `get(k).unwrap()`. While the key was a hole, the hole stopped the
+  function first. With the key recovered, `allowance` trapped for an
+  owner who never approved anyone, where the contract answers 0: 373
+  cases of the equivalence gate, in `allowance`, `burn_from` and
+  `transfer_from`. Such an `if` on whether a key is stored, whose arm
+  for a missing key branches past the code after it, now leaves a hole
+  for that arm in front of a read of the key that traps without it:
+
+  ```rust
+          if !env.storage().temporary().has(&DataKeyToken::Allowance(AllowanceDataKey {
+              from: from.clone(),
+              spender: spender.clone(),
+          })) {
+              return todo!("unknown value");
+          }
+  ```
+
+  The gate is back to no divergence; those cases stop at the hole.
+  aqua-rewards reads a user's reward data the same way, and 9 of its
+  reads get the hole. A test that branches to a trap is another shape
+  (band's admin check, `if !has(Admin) { trap }`): its read keeps its
+  `unwrap` and gets no hole. Nor does a read the output already has as
+  an `Option` (aqua-rewards' boost token).
+
+Not recovered: 25 reads in each Blend pool, where the walk does not know
+which variant the key record holds, and a struct field that is itself a
+struct (a hole in the struct). Not detected: a field's value is what the
+walk holds for the record's slot, as for every other key payload, so a
+stale value of the field's own type would be printed (the loop rule
+above covers a struct's fields only; a plain payload in a loop is as
+before). An `if` the lift
+drops is given a hole only in the one shape above: a test of anything
+other than a stored key, or an arm for a present key that leaves, is
+dropped as before.
+
 ### Fixed — a reward page written and read under a hole, five calls deep (issue #68)
 
 aqua-rewards writes a page of its reward history from a helper five
