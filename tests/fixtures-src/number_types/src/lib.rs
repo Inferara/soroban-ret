@@ -276,4 +276,94 @@ impl Numbers {
         }
         env.storage().persistent().set(&Z, &v);
     }
+
+    pub fn add_then_u64(env: Env, a: u32, b: u32) {
+        env.storage().persistent().set(&Z, &((a + b) as u64));
+    }
+
+    pub fn mul_then_u64(env: Env, a: u32, b: u32) {
+        env.storage().persistent().set(&Z, &((a * b) as u64));
+    }
+
+    pub fn add_then_i128(env: Env, a: u32, b: u32) {
+        env.storage().persistent().set(&Z, &((a + b) as i128));
+    }
+
+    pub fn add_seven_then_u64(env: Env, a: u32) {
+        env.storage().persistent().set(&Z, &((a + 7) as u64));
+    }
+
+    pub fn sub_then_i64(env: Env, a: u32, b: u32) {
+        env.storage().persistent().set(&Z, &((a - b) as i64));
+    }
+
+    pub fn signed_sub_then_i64(env: Env, a: i32, b: i32) {
+        env.storage().persistent().set(&Z, &((a - b) as i64));
+    }
+
+    pub fn signed_sub_then_u64(env: Env, a: i32, b: i32) {
+        env.storage().persistent().set(&Z, &((a - b) as u64));
+    }
+
+    pub fn wide_add(env: Env, a: u32, b: u32) {
+        env.storage().persistent().set(&Z, &(a as u64 + b as u64));
+    }
+
+    pub fn wide_sub(env: Env, a: u32, b: u32) {
+        env.storage().persistent().set(&Z, &(a as i64 - b as i64));
+    }
+
+    pub fn wide_sub_unsigned(env: Env, a: u32, b: u32) {
+        env.storage().persistent().set(&Z, &(a as u64 - b as u64));
+    }
+
+    pub fn wide_sub_as_u64(env: Env, a: u32, b: u32) {
+        env.storage()
+            .persistent()
+            .set(&Z, &((a as i64 - b as i64) as u64));
+    }
+
+    pub fn i64_sub_as_u64(env: Env, a: i64, b: i64) {
+        env.storage().persistent().set(&Z, &((a - b) as u64));
+    }
+
+    pub fn u64_sub_as_i64(env: Env, a: u64, b: u64) {
+        env.storage().persistent().set(&Z, &((a - b) as i64));
+    }
+
+    pub fn mixed_sub_as_u64(env: Env, a: u32, b: i64) {
+        env.storage().persistent().set(&Z, &((a as i64 - b) as u64));
+    }
+
+    pub fn field_bits(env: Env, t: Mixed) {
+        env.storage().persistent().set(&Z, &(t.g as u32 as u64));
+    }
+
+    pub fn times_minus_five(env: Env, n: i32) {
+        env.storage().persistent().set(&Z, &(n as i64 * -5));
+    }
+
+    pub fn minus_five_i128(env: Env, n: i32) {
+        env.storage().persistent().set(&Z, &(n as i128 * -5));
+    }
+
+    pub fn thousand_u128(env: Env, n: u32) {
+        env.storage().persistent().set(&Z, &(n as u128 * 1000));
+    }
+
+    pub fn thousand_i128(env: Env, n: u32) {
+        env.storage().persistent().set(&Z, &(n as i128 * 1000));
+    }
+
+    pub fn own_or(env: Env, n: u32) {
+        env.storage().persistent().set(&Z, &((n as u64 * 2560) | 6));
+    }
+
+    pub fn own_or_compared(env: Env, n: u32, m: u64) -> bool {
+        ((n as u64 * 2560) | 6) == m
+    }
+
+    pub fn own_shift_compared(env: Env, n: u32, m: u64) -> bool {
+        (((n as u64) << 8) | 6) == m
+    }
 }

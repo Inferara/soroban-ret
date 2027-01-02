@@ -231,6 +231,14 @@ fn generate_expr_prec(expr: &SorobanExpr, parent_prec: u8, is_right: bool) -> To
     };
 
     let left = generate_expr_prec(a, own_prec, false);
+    // `x as T < n` parses `T<` as the start of generic arguments (PR #312
+    // review: nothing was written for the contract).
+    let left = if matches!(expr, SorobanExpr::Lt(..)) && ends_in_a_cast(a) {
+        cov_mark::hit!(cast_before_less_than_in_parentheses);
+        quote! { (#left) }
+    } else {
+        left
+    };
     let right = generate_expr_prec(b, own_prec, true);
 
     let inner = match expr {
@@ -238,7 +246,12 @@ fn generate_expr_prec(expr: &SorobanExpr, parent_prec: u8, is_right: bool) -> To
         SorobanExpr::Sub(..) => {
             // Emit `0 - x` as `-x` for cleaner negation
             if is_zero_literal_expr(a) {
-                quote! { -#right }
+                // `-x as T` negates before the cast.
+                if is_as_cast(b) {
+                    quote! { -(#right) }
+                } else {
+                    quote! { -#right }
+                }
             } else {
                 quote! { #left - #right }
             }
@@ -2438,6 +2451,20 @@ fn is_never_rooted(e: &SorobanExpr) -> bool {
 /// `todo!()` coerces to any expected type, `&T` included. Only used at sites
 /// whose parameter type is concrete (an unconstrained generic would be left
 /// uninferable by a bare `!`).
+/// The last thing `e`, an operand of a comparison, renders is a cast's type:
+/// a cast, or arithmetic with one on the right (`a + b as u64`).
+fn ends_in_a_cast(e: &SorobanExpr) -> bool {
+    match e {
+        SorobanExpr::Add(_, b)
+        | SorobanExpr::Sub(_, b)
+        | SorobanExpr::Mul(_, b)
+        | SorobanExpr::Div(_, b)
+        | SorobanExpr::Rem(_, b) => ends_in_a_cast(b),
+        SorobanExpr::ValConvert { value, .. } => ends_in_a_cast(value),
+        e => is_as_cast(e),
+    }
+}
+
 /// `e` renders as an `as` cast (not one of the `CastAs` turbofish forms).
 fn is_as_cast(e: &SorobanExpr) -> bool {
     match e {
@@ -4834,6 +4861,39 @@ mod generate_expr_tests {
             target_type: "u64".into(),
         };
         assert_eq!(collapse(&s(generate_expr(&e))), "7");
+    }
+
+    /// `x as T < n` is the start of generic arguments to Rust, and `-x as T`
+    /// negates before the cast (PR #312 review).
+    #[test]
+    fn a_cast_operand_is_in_parentheses_where_it_reads_otherwise() {
+        cov_mark::check!(cast_before_less_than_in_parentheses);
+        let n = || SorobanExpr::Param("n".into());
+        let m = || boxed(SorobanExpr::Param("m".into()));
+        let cast = || {
+            boxed(SorobanExpr::CastAs {
+                value: boxed(n()),
+                target_type: "u32".into(),
+            })
+        };
+        let text = |e: SorobanExpr| collapse(&s(generate_expr(&e)));
+        let compare = |e: SorobanExpr| {
+            let t = text(e);
+            t.strip_prefix('(')
+                .and_then(|t| t.strip_suffix(')'))
+                .map_or(t.clone(), String::from)
+        };
+        assert_eq!(compare(SorobanExpr::Lt(cast(), m())), "(n as u32) < m");
+        let sum = SorobanExpr::Add(m(), cast());
+        assert_eq!(
+            compare(SorobanExpr::Lt(boxed(sum), m())),
+            "(m + n as u32) < m"
+        );
+        assert_eq!(compare(SorobanExpr::Gt(cast(), m())), "n as u32 > m");
+        assert_eq!(
+            compare(SorobanExpr::Sub(boxed(SorobanExpr::I64Literal(0)), cast())),
+            "- (n as u32)"
+        );
     }
 
     /// Nothing else types the elements of a list only `0`s are put in.

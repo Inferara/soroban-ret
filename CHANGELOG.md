@@ -24,8 +24,10 @@ value, the event or the field had the other type, or did not compile.
 
 - Every conversion between `u32`, `i32`, `u64`, `i64`, `u128` and `i128`
   parameters is written, also where the SDK's encoding is folded into the
-  shifts around it (`opt-level = 3`), which was a hole, and in 64-bit sums
-  and products of such numbers.
+  shifts around it (`opt-level = 3`), which was a hole.
+- Arithmetic is cast where the contract widens it: `(a - b) as i64` of two
+  `u32`s computed in 32 bits, `a as i64 - b as i64` in 64. A difference that
+  can be either is a hole.
 - A constant in a struct field, a list or an `i64` entry is the number, with
   its type: a field of `7` was `1798`, and `-7i64` was stored as an `i32`.
 - The check that a struct argument's field has its type is no longer a test
